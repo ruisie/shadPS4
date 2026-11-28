@@ -1133,21 +1133,49 @@ Frame* Presenter::GetRenderFrame() {
                             std::min(counts.vendorInfoCount, 16u));
                         counts.addressInfoCount = static_cast<u32>(addresses.size());
                         counts.vendorInfoCount = static_cast<u32>(vendors.size());
-                        counts.vendorBinarySize = 0;
+                        // Request the full optional NVIDIA/vendor crash dump when supported.
+                        // Keep the dump bounded in case the device reports a corrupt size.
+                        constexpr size_t MaxVendorDumpSize = 4 * 1024 * 1024;
+                        const size_t vendor_size = instance.IsDeviceFaultVendorBinaryEnabled()
+                                                       ? std::min(static_cast<size_t>(counts.vendorBinarySize),
+                                                                  MaxVendorDumpSize)
+                                                       : 0;
+                        std::vector<u8> vendor_binary(vendor_size);
+                        counts.vendorBinarySize = vendor_binary.size();
 
                         VkDeviceFaultInfoEXT fault_info{};
                         fault_info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
                         fault_info.pAddressInfos = addresses.data();
                         fault_info.pVendorInfos = vendors.data();
+                        fault_info.pVendorBinaryData =
+                            vendor_binary.empty() ? nullptr : vendor_binary.data();
                         const VkResult fault_result =
                             get_fault_info(raw_device, &counts, &fault_info);
                         LOG_ERROR(Render_Vulkan, "[GPU_FAULT] detail_result={} description={}",
                                   static_cast<int>(fault_result), fault_info.description);
                         if (fault_result == VK_SUCCESS || fault_result == VK_INCOMPLETE) {
+                            if (!vendor_binary.empty()) {
+                                const size_t bytes_to_save = std::min(
+                                    vendor_binary.size(), static_cast<size_t>(counts.vendorBinarySize));
+                                const auto dump_path =
+                                    Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
+                                    "vk_device_fault.bin";
+                                std::ofstream dump{dump_path, std::ios::binary};
+                                if (dump.is_open()) {
+                                    dump.write(reinterpret_cast<const char*>(vendor_binary.data()),
+                                               static_cast<std::streamsize>(bytes_to_save));
+                                    LOG_ERROR(Render_Vulkan,
+                                              "[GPU_FAULT] Saved {} vendor diagnostic bytes to {}",
+                                              bytes_to_save, dump_path.string());
+                                } else {
+                                    LOG_ERROR(Render_Vulkan,
+                                              "[GPU_FAULT] Could not save GPU diagnostic binary");
+                                }
+                            }
                             for (u32 i = 0; i < counts.addressInfoCount; ++i) {
                                 const auto& address = addresses[i];
                                 LOG_ERROR(Render_Vulkan,
-                                          "[GPU_FAULT] address_type={} address={:#x} precision={}",
+                                          "[GPU_FAULT] address_type={} (4=unknown instruction pointer) address={:#x} precision={}",
                                           static_cast<u32>(address.addressType),
                                           address.reportedAddress, address.addressPrecision);
                             }
