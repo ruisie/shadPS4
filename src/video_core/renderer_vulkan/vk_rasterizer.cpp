@@ -186,6 +186,7 @@ void Rasterizer::EliminateFastClear() {
 }
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+    scheduler.RecordGuestCommand();
     RENDERER_TRACE;
 
     FlushPeriodically();
@@ -242,6 +243,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
+    scheduler.RecordGuestCommand();
     RENDERER_TRACE;
 
     FlushPeriodically();
@@ -323,6 +325,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 }
 
 void Rasterizer::DispatchDirect() {
+    scheduler.RecordGuestCommand();
     RENDERER_TRACE;
 
     FlushPeriodically();
@@ -359,6 +362,7 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    scheduler.RecordGuestCommand();
     RENDERER_TRACE;
 
     FlushPeriodically();
