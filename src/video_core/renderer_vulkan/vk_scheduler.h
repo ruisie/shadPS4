@@ -356,6 +356,13 @@ public:
     explicit Scheduler(const Instance& instance);
     ~Scheduler();
 
+    // Called on guest draw/dispatch entry; disabled unless GPU progress diagnostics is enabled.
+    void RecordGuestCommand() noexcept {
+        if (progress_diag_enabled) {
+            progress_guest_commands.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     /// Sends the current execution context to the GPU
     /// and increments the scheduler timeline semaphore.
     void Flush(SubmitInfo& info);
@@ -483,6 +490,13 @@ private:
     RenderState render_state;
     bool is_rendering = false;
     tracy::VkCtxScope* profiler_scope{};
+    bool progress_diag_enabled = false;
+    std::atomic<u64> progress_guest_commands{0};
+    std::atomic<u64> progress_submit_entry{0};
+    std::atomic<u64> progress_vk_submit_entry{0};
+    std::atomic<u64> progress_vk_submit_return{0};
+    // The last member is destroyed first, joining before the Vulkan semaphore is destroyed.
+    std::jthread progress_diag_thread;
 };
 
 } // namespace Vulkan
