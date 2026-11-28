@@ -3,7 +3,7 @@ name: Windows Diagnostic Build
 on:
   push:
     branches:
-      - 'diagnostics/got-vk-device-fault-20261128'
+      - 'diagnostics/got-gpu-progress-integrated-20261128'
   workflow_dispatch:
 
 permissions:
@@ -18,17 +18,6 @@ jobs:
   windows-sdl:
     runs-on: windows-2025-vs2026
     steps:
-      - name: Cancel obsolete CI runs
-        shell: pwsh
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          foreach ($id in @(46133803088, 46133807195, 46137351767, 46137366673)) {
-            gh api --method POST "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/cancel" 2>&1 | Out-Null
-            Write-Host "Requested cancellation of obsolete run $id"
-          }
-
       - uses: actions/checkout@v6
         with:
           submodules: recursive
