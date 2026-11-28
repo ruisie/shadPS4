@@ -1115,8 +1115,8 @@ Frame* Presenter::GetRenderFrame() {
             if (instance.IsDeviceFaultReportingEnabled()) {
                 const VkDevice raw_device = static_cast<VkDevice>(device);
                 const auto get_fault_info = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
-                    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(
-                        raw_device, "vkGetDeviceFaultInfoEXT"));
+                    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(raw_device,
+                                                                      "vkGetDeviceFaultInfoEXT"));
                 if (get_fault_info) {
                     VkDeviceFaultCountsEXT counts{};
                     counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
