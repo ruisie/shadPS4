@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cstdlib>
+#include <string_view>
+
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/logging/log.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -20,6 +25,45 @@ Scheduler::Scheduler(const Instance& instance)
     BeginSession();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
+
+    // This monitor runs independently of Vulkan submissions and waits only on a stop-aware timer.
+    // It does not query the device; KnownGpuTick is the last observed (possibly stale) tick.
+    if (const char* env = std::getenv("SHADPS4_GPU_PROGRESS_DIAG");
+        env && std::string_view{env} == "1") {
+        progress_diag_enabled = true;
+        progress_diag_thread = std::jthread([this](std::stop_token stoken) {
+            Common::SetCurrentThreadName("shadPS4:GpuProgressDiag");
+            std::mutex timer_mutex;
+            std::condition_variable_any timer_cv;
+            u64 last_guest = 0;
+            u64 last_submit = 0;
+            u64 last_vk_submit = 0;
+            u64 last_vk_return = 0;
+            while (!stoken.stop_requested()) {
+                std::unique_lock lock(timer_mutex);
+                timer_cv.wait_for(lock, stoken, std::chrono::seconds{5}, [] { return false; });
+                lock.unlock();
+                if (stoken.stop_requested()) {
+                    break;
+                }
+                const u64 guest = progress_guest_commands.load(std::memory_order_relaxed);
+                const u64 submit = progress_submit_entry.load(std::memory_order_relaxed);
+                const u64 vk_submit = progress_vk_submit_entry.load(std::memory_order_relaxed);
+                const u64 vk_return = progress_vk_submit_return.load(std::memory_order_relaxed);
+                LOG_INFO(Render_Vulkan,
+                         "GPU_PROGRESS guest={} (+{}), submit_call={} (+{}), vk_submit_enter={} "
+                         "(+{}), vk_submit_return={} (+{}), known_gpu_tick={} current_tick={}",
+                         guest, guest - last_guest, submit, submit - last_submit, vk_submit,
+                         vk_submit - last_vk_submit, vk_return, vk_return - last_vk_return,
+                         work_semaphore.KnownGpuTick(), work_semaphore.CurrentTick());
+                last_guest = guest;
+                last_submit = submit;
+                last_vk_submit = vk_submit;
+                last_vk_return = vk_return;
+            }
+        });
+        LOG_INFO(Render_Vulkan, "GPU_PROGRESS diagnostics enabled (5-second interval)");
+    }
 }
 
 Scheduler::~Scheduler() {
@@ -187,6 +231,9 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    if (progress_diag_enabled) {
+        progress_submit_entry.fetch_add(1, std::memory_order_relaxed);
+    }
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
 
@@ -241,7 +288,13 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     ImGui::Core::TextureManager::Submit();
+    if (progress_diag_enabled) {
+        progress_vk_submit_entry.fetch_add(1, std::memory_order_relaxed);
+    }
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    if (progress_diag_enabled) {
+        progress_vk_submit_return.fetch_add(1, std::memory_order_relaxed);
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     work_semaphore.Refresh();
