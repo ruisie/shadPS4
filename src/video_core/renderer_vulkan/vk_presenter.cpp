@@ -1110,6 +1110,63 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     while (wait() != vk::Result::eSuccess) {
+        if (result == vk::Result::eErrorDeviceLost) {
+            LOG_ERROR(Render_Vulkan, "[GPU_FAULT] Present fence returned VK_ERROR_DEVICE_LOST");
+            if (instance.IsDeviceFaultReportingEnabled()) {
+                const VkDevice raw_device = static_cast<VkDevice>(device);
+                const auto get_fault_info = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
+                    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(
+                        raw_device, "vkGetDeviceFaultInfoEXT"));
+                if (get_fault_info) {
+                    VkDeviceFaultCountsEXT counts{};
+                    counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+                    const VkResult count_result = get_fault_info(raw_device, &counts, nullptr);
+                    LOG_ERROR(Render_Vulkan,
+                              "[GPU_FAULT] count_result={} addresses={} vendor_infos={} binary={}",
+                              static_cast<int>(count_result), counts.addressInfoCount,
+                              counts.vendorInfoCount, counts.vendorBinarySize);
+                    if (count_result == VK_SUCCESS) {
+                        // Avoid unbounded memory allocations while the GPU is in a lost state.
+                        std::vector<VkDeviceFaultAddressInfoEXT> addresses(
+                            std::min(counts.addressInfoCount, 64u));
+                        std::vector<VkDeviceFaultVendorInfoEXT> vendors(
+                            std::min(counts.vendorInfoCount, 16u));
+                        counts.addressInfoCount = static_cast<u32>(addresses.size());
+                        counts.vendorInfoCount = static_cast<u32>(vendors.size());
+                        counts.vendorBinarySize = 0;
+
+                        VkDeviceFaultInfoEXT fault_info{};
+                        fault_info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+                        fault_info.pAddressInfos = addresses.data();
+                        fault_info.pVendorInfos = vendors.data();
+                        const VkResult fault_result =
+                            get_fault_info(raw_device, &counts, &fault_info);
+                        LOG_ERROR(Render_Vulkan, "[GPU_FAULT] detail_result={} description={}",
+                                  static_cast<int>(fault_result), fault_info.description);
+                        if (fault_result == VK_SUCCESS || fault_result == VK_INCOMPLETE) {
+                            for (u32 i = 0; i < counts.addressInfoCount; ++i) {
+                                const auto& address = addresses[i];
+                                LOG_ERROR(Render_Vulkan,
+                                          "[GPU_FAULT] address_type={} address={:#x} precision={}",
+                                          static_cast<u32>(address.addressType),
+                                          address.reportedAddress, address.addressPrecision);
+                            }
+                            for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
+                                const auto& vendor = vendors[i];
+                                LOG_ERROR(Render_Vulkan,
+                                          "[GPU_FAULT] vendor={} code={:#x} data={:#x}",
+                                          vendor.description, vendor.vendorFaultCode,
+                                          vendor.vendorFaultData);
+                            }
+                        }
+                    }
+                } else {
+                    LOG_ERROR(Render_Vulkan, "[GPU_FAULT] vkGetDeviceFaultInfoEXT unavailable");
+                }
+            } else {
+                LOG_ERROR(Render_Vulkan, "[GPU_FAULT] Device fault reporting not supported");
+            }
+        }
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
         // Retry if the waiting times out
