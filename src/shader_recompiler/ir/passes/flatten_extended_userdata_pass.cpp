@@ -574,8 +574,8 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
         ++pass_info.unsupported_offsets;
         LOG_ERROR(Render_Recompiler,
                   "[SRT_DIAG] shader={:#018x} unsupported offset opcode={} args={} inst={}",
-                  pass_info.shader_hash, magic_enum::enum_name(inst->GetOpcode()),
-                  inst->NumArgs(), static_cast<const void*>(inst));
+                  pass_info.shader_hash, magic_enum::enum_name(inst->GetOpcode()), inst->NumArgs(),
+                  static_cast<const void*>(inst));
         return false;
     }
 }
@@ -635,7 +635,8 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
                 ++pass_info.skipped_pointers;
                 LOG_ERROR(Render_Recompiler,
                           "[SRT_DIAG] shader={:#018x} failed resource offset opcode={} use={}",
-                          pass_info.shader_hash, magic_enum::enum_name(src_off_dw.Inst()->GetOpcode()),
+                          pass_info.shader_hash,
+                          magic_enum::enum_name(src_off_dw.Inst()->GetOpcode()),
                           magic_enum::enum_name(use->GetOpcode()));
                 continue;
             }
