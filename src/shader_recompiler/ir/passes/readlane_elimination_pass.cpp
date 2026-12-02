@@ -7,49 +7,47 @@
 
 namespace Shader::Optimization {
 
-static IR::Inst* SearchChain(IR::Inst* inst, u32 lane) {
-    while (inst->GetOpcode() == IR::Opcode::WriteLane) {
-        if (inst->Arg(2).U32() == lane) {
-            // We found a possible write lane source, return it.
-            return inst;
+// A dynamic write lane can alias any following read and must stop the walk.
+// An immediate source is a broadcast constant, not an instruction pointer.
+static IR::Value SearchChain(IR::Value value, u32 lane) {
+    while (auto* inst = value.TryInst()) {
+        if (inst->GetOpcode() != IR::Opcode::WriteLane ||
+            !inst->Arg(2).IsImmediate() || (inst->Arg(2).U32() & 63u) == lane) {
+            break;
         }
-        inst = inst->Arg(0).Inst();
+        value = inst->Arg(0);
     }
-    return inst;
+    return value;
 }
 
-static bool IsPossibleToEliminate(IR::Inst* inst, u32 lane) {
-    // Breadth-first search visiting the right most arguments first
+static bool IsMatchingWrite(const IR::Inst* inst, u32 lane) {
+    return inst && inst->GetOpcode() == IR::Opcode::WriteLane &&
+           inst->Arg(2).IsImmediate() && (inst->Arg(2).U32() & 63u) == lane;
+}
+
+static bool IsPossibleToEliminate(IR::Value value, u32 lane) {
     boost::container::small_vector<IR::Inst*, 16> visited;
-    std::queue<IR::Inst*> queue;
-    queue.push(inst);
-
+    std::queue<IR::Value> queue;
+    queue.push(value);
     while (!queue.empty()) {
-        // Pop one instruction from the queue
-        IR::Inst* inst{queue.front()};
+        const auto current = SearchChain(queue.front(), lane);
         queue.pop();
-
-        // If it's a WriteLane search for possible candidates
-        if (inst = SearchChain(inst, lane); inst->GetOpcode() == IR::Opcode::WriteLane) {
-            // We found a possible write lane source, stop looking here.
+        auto* inst = current.TryInst();
+        if (!inst || IsMatchingWrite(inst, lane) ||
+            inst->GetOpcode() == IR::Opcode::UndefU32) {
             continue;
         }
-        // If there are other instructions in-between that use the value we can't eliminate.
-        if (inst->GetOpcode() != IR::Opcode::ReadLane && inst->GetOpcode() != IR::Opcode::Phi &&
-            inst->GetOpcode() != IR::Opcode::UndefU32) {
+        // A readlane, dynamic writelane, or arbitrary vector expression is
+        // not a scalar phi source. Leave the original exchange intact.
+        if (inst->GetOpcode() != IR::Opcode::Phi) {
             return false;
         }
-        for (size_t arg = inst->NumArgs(); arg--;) {
-            auto arg_value{inst->Arg(arg)};
-            if (arg_value.IsImmediate()) {
-                continue;
-            }
-            // Queue instruction if it hasn't been visited
-            IR::Inst* arg_inst{arg_value.Inst()};
-            if (std::ranges::find(visited, arg_inst) == visited.end()) {
-                visited.push_back(arg_inst);
-                queue.push(arg_inst);
-            }
+        if (std::ranges::find(visited, inst) != visited.end()) {
+            continue;
+        }
+        visited.push_back(inst);
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            queue.push(inst->Arg(i));
         }
     }
     return true;
@@ -57,9 +55,13 @@ static bool IsPossibleToEliminate(IR::Inst* inst, u32 lane) {
 
 using PhiMap = std::unordered_map<IR::Inst*, IR::Value>;
 
-static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
-    // If this is a WriteLane op search the chain for a possible candidate.
-    if (inst = SearchChain(inst, lane); inst->GetOpcode() == IR::Opcode::WriteLane) {
+static IR::Value GetRealValue(PhiMap& phi_map, IR::Value value, u32 lane) {
+    const auto source = SearchChain(value, lane);
+    auto* inst = source.TryInst();
+    if (!inst) {
+        return source;
+    }
+    if (IsMatchingWrite(inst, lane)) {
         return inst->Arg(1);
     }
 
@@ -83,7 +85,7 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
         for (size_t arg_index = 0; arg_index < inst->NumArgs(); arg_index++) {
             IR::Value arg = inst->Arg(arg_index);
             if (!arg.IsImmediate()) {
-                arg = GetRealValue(phi_map, arg.Inst(), lane);
+                arg = GetRealValue(phi_map, arg, lane);
             }
             phi_args.push_back(arg);
         }
@@ -110,15 +112,19 @@ void ReadLaneEliminationPass(IR::Program& program) {
                 continue;
             }
 
-            const u32 lane = inst.Arg(1).U32();
-            IR::Inst* prod = inst.Arg(0).Inst();
+            const u32 lane = inst.Arg(1).U32() & 63u;
+            const auto source = SearchChain(inst.Arg(0), lane);
+            auto* prod = source.TryInst();
             IR::Value replacement{};
 
-            // Check simple case of no control flow and phis
-            if (prod = SearchChain(prod, lane); prod->GetOpcode() == IR::Opcode::WriteLane) {
+            // Check simple case of no control flow and phis.
+            if (!prod) {
+                replacement = source;
+            } else if (IsMatchingWrite(prod, lane)) {
                 replacement = prod->Arg(1);
-            } else if (prod->GetOpcode() == IR::Opcode::Phi && IsPossibleToEliminate(prod, lane)) {
-                replacement = GetRealValue(phi_map, prod, lane);
+            } else if (prod->GetOpcode() == IR::Opcode::Phi &&
+                       IsPossibleToEliminate(source, lane)) {
+                replacement = GetRealValue(phi_map, source, lane);
                 for (const auto& [_, phi_value] : phi_map) {
                     worklist.push_back(phi_value.Inst());
                 }
@@ -165,7 +171,9 @@ void ReadLaneEliminationPass(IR::Program& program) {
         }
 
         IR::Block* block = phi->GetParent();
-        ASSERT(!same.IsEmpty());
+        if (same.IsEmpty()) {
+            continue;
+        }
 
         // Add phi users to worklist since they may have become trivial
         for (const auto& [user, operand] : phi->Uses()) {
