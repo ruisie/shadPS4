@@ -252,7 +252,7 @@ struct HwComputeRuntimeInfo {
     u32 shared_memory_size;
     std::array<u32, 3> workgroup_size;
     std::array<bool, 3> tgid_enable;
-    bool tg_size_en{};
+    bool tg_size_en;
 
     bool operator==(const HwComputeRuntimeInfo& other) const noexcept {
         return shared_memory_size == other.shared_memory_size &&

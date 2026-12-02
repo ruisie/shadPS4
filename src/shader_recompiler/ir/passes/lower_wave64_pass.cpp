@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+
 #include "common/logging/classes.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -10,27 +14,10 @@
 
 namespace Shader::Optimization {
 
-// Prove uniformity from a deliberately narrow whitelist of pure operations.
-// A wave-uniform SGPR or a subgroup result is not necessarily workgroup-uniform.
-// Reject phis (including loop-carried cycles), memory reads and unknown operations.
-static bool IsWorkgroupUniform(const IR::Value& value, u32 depth = 0) {
-    if (value.IsImmediate()) {
-        return true;
-    }
-    if (depth >= 32) {
-        return false;
-    }
-    const auto* inst = value.TryInst();
-    if (!inst) {
-        return false;
-    }
-    switch (inst->GetOpcode()) {
-    case IR::Opcode::GetUserData:
-        return true;
-    case IR::Opcode::GetAttributeU32:
-        return inst->Arg(0).Attribute() == IR::Attribute::WorkgroupId ||
-               inst->Arg(0).Attribute() == IR::Attribute::WorkgroupIndex;
-    case IR::Opcode::ConditionRef:
+// Pure integer/boolean operations may be duplicated outside a divergent
+// branch. Do not speculate guest memory, shader side effects, or collectives.
+static bool IsPureArithmetic(IR::Opcode op) {
+    switch (op) {
     case IR::Opcode::LogicalAnd:
     case IR::Opcode::LogicalOr:
     case IR::Opcode::LogicalXor:
@@ -60,22 +47,172 @@ static bool IsWorkgroupUniform(const IR::Value& value, u32 depth = 0) {
     case IR::Opcode::SelectU1:
     case IR::Opcode::SelectU32:
     case IR::Opcode::SelectU64:
-        for (size_t i = 0; i < inst->NumArgs(); ++i) {
-            if (!IsWorkgroupUniform(inst->Arg(i), depth + 1)) {
-                return false;
-            }
-        }
+    case IR::Opcode::BitwiseAnd64:
+    case IR::Opcode::BitwiseOr64:
+    case IR::Opcode::BitwiseXor64:
+    case IR::Opcode::BitwiseNot64:
+    case IR::Opcode::ShiftLeftLogical64:
+    case IR::Opcode::ShiftRightLogical64:
+    case IR::Opcode::ShiftRightArithmetic64:
+    case IR::Opcode::IAdd64:
+    case IR::Opcode::ISub64:
+    case IR::Opcode::PackUint2x32:
+    case IR::Opcode::UnpackUint2x32:
+    case IR::Opcode::CompositeConstructU32x2:
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::FindILsb32:
+    case IR::Opcode::FindILsb64:
+    case IR::Opcode::BitCount32:
         return true;
     default:
         return false;
     }
 }
 
+static bool IsUniformLeaf(const IR::Inst& inst) {
+    if (inst.GetOpcode() == IR::Opcode::GetUserData) {
+        return true;
+    }
+    return inst.GetOpcode() == IR::Opcode::GetAttributeU32 &&
+           (inst.Arg(0).Attribute() == IR::Attribute::WorkgroupId ||
+            inst.Arg(0).Attribute() == IR::Attribute::WorkgroupIndex);
+}
+
+// A phi is uniform if its inputs are uniform AND the control flow choosing
+// its incoming edge is uniform. Prove all control conditions together when
+// admitting loop-carried phi cycles; otherwise use the strict acyclic proof.
+static bool IsWorkgroupUniform(const IR::Value& value, u32 depth = 0) {
+    if (value.IsImmediate()) {
+        return !value.IsEmpty();
+    }
+    if (depth >= 32) {
+        return false;
+    }
+    const auto* inst = value.TryInst();
+    if (!inst) {
+        return false;
+    }
+    if (IsUniformLeaf(*inst)) {
+        return true;
+    }
+    if (!IsPureArithmetic(inst->GetOpcode()) &&
+        inst->GetOpcode() != IR::Opcode::ConditionRef) {
+        return false;
+    }
+    for (size_t i = 0; i < inst->NumArgs(); ++i) {
+        if (!IsWorkgroupUniform(inst->Arg(i), depth + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool IsEntireProgramUniform(const IR::Program& program, bool single_guest_wave) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    std::vector<IR::Value> pending;
+    for (const auto& node : program.syntax_list) {
+        switch (node.type) {
+        case Type::If:
+            pending.push_back(node.data.if_node.cond);
+            break;
+        case Type::Break:
+            pending.push_back(node.data.break_node.cond);
+            break;
+        case Type::Repeat:
+            pending.push_back(node.data.repeat.cond);
+            break;
+        case Type::Unreachable:
+            return false;
+        default:
+            break;
+        }
+    }
+    // This checks the entire dependency graph, including loop-carried cycles.
+    // Inductively, each phi selects the same incoming edge at each iteration.
+    std::unordered_set<const IR::Inst*> visited;
+    while (!pending.empty()) {
+        const auto value = pending.back();
+        pending.pop_back();
+        if (value.IsEmpty()) {
+            return false;
+        }
+        if (value.IsImmediate()) {
+            continue;
+        }
+        const auto* inst = value.TryInst();
+        if (!inst) {
+            return false;
+        }
+        if (!visited.insert(inst).second || IsUniformLeaf(*inst)) {
+            continue;
+        }
+        const auto op = inst->GetOpcode();
+        // These produce one value per logical wave. Only a single-wave
+        // workgroup can treat the result as workgroup-uniform.
+        if (single_guest_wave && (op == IR::Opcode::Ballot ||
+                                  op == IR::Opcode::GroupAny ||
+                                  op == IR::Opcode::ReadFirstLane)) {
+            continue;
+        }
+        if (!IsPureArithmetic(op) && op != IR::Opcode::ConditionRef &&
+            op != IR::Opcode::Phi) {
+            return false;
+        }
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            pending.push_back(inst->Arg(i));
+        }
+    }
+    return true;
+}
+
+// The clone map is local to a header/body pair. Only definitions in that
+// header or speculatable definitions in the immediate body are accepted.
+static std::optional<IR::Value> SpeculateValue(
+    const IR::Value& value, IR::Block& header, const IR::Block& body,
+    std::unordered_map<IR::Inst*, IR::Value>& clones, u32 depth = 0) {
+    if (value.IsEmpty()) {
+        return std::nullopt;
+    }
+    if (value.IsImmediate()) {
+        return value;
+    }
+    auto* inst = value.TryInst();
+    if (!inst || depth >= 32) {
+        return std::nullopt;
+    }
+    if (inst->GetParent() == &header) {
+        return value;
+    }
+    if (inst->GetParent() != &body || !IsPureArithmetic(inst->GetOpcode())) {
+        return std::nullopt;
+    }
+    if (const auto it = clones.find(inst); it != clones.end()) {
+        return it->second;
+    }
+    std::vector<IR::Value> args;
+    for (size_t i = 0; i < inst->NumArgs(); ++i) {
+        auto arg = SpeculateValue(inst->Arg(i), header, body, clones, depth + 1);
+        if (!arg) {
+            return std::nullopt;
+        }
+        args.push_back(*arg);
+    }
+    auto* clone = &*header.PrependNewInst(header.end(), *inst);
+    for (size_t i = 0; i < args.size(); ++i) {
+        clone->SetArg(i, args[i]);
+    }
+    return clones.emplace(inst, IR::Value{clone}).first->second;
+}
+
 // A loop header is also reached on the backedge. It must not be treated as
 // uniform just because it appears before the Loop node in the ASL. Prove every
 // loop exit and internal branch uniform before enabling workgroup barriers.
-static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
+static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program,
+                                                 bool single_guest_wave = false) {
     using Type = IR::AbstractSyntaxNode::Type;
+    if (IsEntireProgramUniform(program, single_guest_wave)) {
+        return {program.blocks.begin(), program.blocks.end()};
+    }
     const auto& syntax = program.syntax_list;
     std::vector<bool> uniform_loops(syntax.size(), true);
     std::vector<size_t> active_loops;
@@ -176,36 +313,38 @@ static void HoistDivergentExchanges(IR::Program& program,
             std::ranges::contains(uniform_blocks, body)) {
             continue;
         }
-        const auto available = [&](const IR::Value& value) {
-            const auto* def = value.TryInst();
-            return value.IsImmediate() || (def && def->GetParent() == header);
-        };
-        if (!available(node.data.if_node.cond)) {
+        std::unordered_map<IR::Inst*, IR::Value> clones;
+        const auto condition = SpeculateValue(node.data.if_node.cond, *header, *body, clones);
+        if (!condition) {
             continue;
         }
         IR::IREmitter ir{*header};
         for (auto& inst : body->Instructions()) {
             const auto op = inst.GetOpcode();
+            if (op == IR::Opcode::Discard || op == IR::Opcode::DiscardCond) {
+                break;
+            }
             if (op != IR::Opcode::Ballot && op != IR::Opcode::GroupAny &&
                 op != IR::Opcode::ReadLane && op != IR::Opcode::Shuffle &&
                 op != IR::Opcode::ShuffleXor) {
                 continue;
             }
-            bool all_available = true;
-            for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
-                all_available &= available(inst.Arg(arg));
-            }
-            if (!all_available) {
+            const auto value_arg = SpeculateValue(inst.Arg(0), *header, *body, clones);
+            if (!value_arg) {
                 continue;
             }
             IR::Value replacement;
             if (op == IR::Opcode::Ballot || op == IR::Opcode::GroupAny) {
-                const auto predicate = ir.LogicalAnd(node.data.if_node.cond, IR::U1{inst.Arg(0)});
+                const auto predicate = ir.LogicalAnd(IR::U1{*condition}, IR::U1{*value_arg});
                 replacement = op == IR::Opcode::Ballot ? IR::Value{ir.Ballot(predicate)}
                                                      : IR::Value{ir.GroupAny(predicate)};
             } else {
-                const IR::U32 value{inst.Arg(0)};
-                const IR::U32 index{inst.Arg(1)};
+                const auto index_arg = SpeculateValue(inst.Arg(1), *header, *body, clones);
+                if (!index_arg) {
+                    continue;
+                }
+                const IR::U32 value{*value_arg};
+                const IR::U32 index{*index_arg};
                 switch (op) {
                 case IR::Opcode::ReadLane:
                     replacement = ir.ReadLane(value, index);
@@ -263,11 +402,9 @@ static void LowerFragmentQuadLds(IR::Program& program) {
             std::ranges::contains(uniform_blocks, body)) {
             continue;
         }
-        const auto available = [&](const IR::Value& value) {
-            const auto* def = value.TryInst();
-            return value.IsImmediate() || (def && def->GetParent() == header);
-        };
-        if (!available(node.data.if_node.cond)) {
+        std::unordered_map<IR::Inst*, IR::Value> clones;
+        const auto condition = SpeculateValue(node.data.if_node.cond, *header, *body, clones);
+        if (!condition) {
             continue;
         }
         IR::IREmitter ir{*header};
@@ -280,11 +417,14 @@ static void LowerFragmentQuadLds(IR::Program& program) {
             if (op != IR::Opcode::FragmentLdsStore) {
                 continue;
             }
-            if (!available(inst.Arg(0)) || !available(inst.Arg(1)) || !available(inst.Arg(2))) {
+            const auto addr = SpeculateValue(inst.Arg(0), *header, *body, clones);
+            const auto value = SpeculateValue(inst.Arg(1), *header, *body, clones);
+            const auto exec = SpeculateValue(inst.Arg(2), *header, *body, clones);
+            if (!addr || !value || !exec) {
                 break;
             }
-            const auto active = ir.LogicalAnd(node.data.if_node.cond, IR::U1{inst.Arg(2)});
-            ir.FragmentLdsStore(IR::U32{inst.Arg(0)}, IR::U32{inst.Arg(1)}, active);
+            const auto active = ir.LogicalAnd(IR::U1{*condition}, IR::U1{*exec});
+            ir.FragmentLdsStore(IR::U32{*addr}, IR::U32{*value}, active);
             inst.Invalidate();
         }
     }
@@ -321,7 +461,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     const u64 total_size = u64{Common::AlignUp(guest_size, 4)} + scratch_size;
     const bool can_use_scratch = total_size <= profile.max_shared_memory_size;
     std::vector<IR::Inst*> worklist;
-    const auto uniform_blocks = FindUniformBlocks(program);
+    const auto uniform_blocks = FindUniformBlocks(program, num_threads <= 64);
     if (emulate_wave && can_use_scratch) {
         HoistDivergentExchanges(program, uniform_blocks);
     }
