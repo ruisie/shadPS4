@@ -180,6 +180,7 @@ set(GCN_TEST_SOURCES
     common/test_readback_range.cpp
     common/test_shader_profile.cpp
     common/test_range_generation.cpp
+    common/test_interval_subtract.cpp
     gcn/test_gcn_instructions.cpp
     gcn/test_control_flow_graph.cpp
     gcn/test_image_address_liveness.cpp

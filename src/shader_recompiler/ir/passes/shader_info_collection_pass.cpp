@@ -171,6 +171,9 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::WriteLane:
         info.uses_group_ballot = true;
         break;
+    case IR::Opcode::GroupAny:
+        info.uses_group_vote = true;
+        break;
     case IR::Opcode::GroupIAdd32:
     case IR::Opcode::GroupSMin32:
     case IR::Opcode::GroupUMin32:
