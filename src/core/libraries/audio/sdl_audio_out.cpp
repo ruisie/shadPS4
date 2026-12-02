@@ -58,7 +58,7 @@ enum ChannelPos : u8 {
 class SDLPortBackend : public PortBackend {
 public:
     explicit SDLPortBackend(const PortOut& port)
-        : frame_size(port.format_info.FrameSize()), guest_buffer_size(port.BufferSize()),
+        : frame_size(port.format_info.FrameSize()),
           buffer_frames(port.buffer_frames), sample_rate(port.sample_rate),
           num_channels(port.format_info.num_channels), is_float(port.format_info.is_float),
           is_std(port.format_info.is_std), channel_layout(port.format_info.channel_layout) {
@@ -568,7 +568,9 @@ private:
 
         // SDL measures queued input bytes, not the guest format. The converter
         // produces float samples and can fold channels to stereo or 5.1.
-        const u32 stream_channels = fold_channels != 0 ? fold_channels : num_channels;
+        const u32 stream_channels = buffer_frames != 0
+                                        ? internal_buffer_size / (buffer_frames * sizeof(float))
+                                        : num_channels;
         const u32 sdl_buffer_size =
             std::max(sdl_buffer_frames, 0) * sizeof(float) * stream_channels;
         queue_threshold = std::max(internal_buffer_size, sdl_buffer_size) * QUEUE_MULTIPLIER;
@@ -701,7 +703,6 @@ private:
 
     // Audio format parameters
     const u32 frame_size;
-    const u32 guest_buffer_size;
     const u32 buffer_frames;
     const u32 sample_rate;
     const u32 num_channels;
