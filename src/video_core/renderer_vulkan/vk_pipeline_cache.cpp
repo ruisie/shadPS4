@@ -590,74 +590,126 @@ bool PipelineCache::RefreshGraphicsStages() {
     infos.fill(nullptr);
     modules.fill(nullptr);
 
-    bind_stage(HwStage::Fragment, SwStage::Fragment);
+    // Frontend translation can dereference guest pointers and fault into the GPU
+    // command processor. Keep it on this thread. A fragment backend, however,
+    // consumes the flattened descriptor data and its own IR; overlap its SPIR-V
+    // emission with the vertex frontend/backend on first use.
+    bool parallel_vs_fs = false;
+    if (regs.stage_enable.Stages() == AmdGpu::ShaderStageEnable::VgtStages::Vs &&
+        regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Fragment)) &&
+        regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Vertex))) {
+        const auto* fs = regs.ProgramForStage(static_cast<u32>(HwStage::Fragment));
+        const auto* vs = regs.ProgramForStage(static_cast<u32>(HwStage::Vertex));
+        if (fs && vs && fs->Address<u32*>() && vs->Address<u32*>()) {
+            const auto params = AmdGpu::GetParams(*fs);
+            const auto vertex_params = AmdGpu::GetParams(*vs);
+            if (params.hash != vertex_params.hash && !program_cache.contains(params.hash)) {
+                auto fragment = std::make_unique<Program>(HwStage::Fragment, SwStage::Fragment, params);
+                auto runtime_info = BuildRuntimeInfo(HwStage::Fragment, SwStage::Fragment);
+                auto fragment_pools = std::make_unique<Shader::Pools>();
+                LOG_INFO(Render_Vulkan, "Compiling fragment shader {:#x} in split-stage mode", params.hash);
+                DumpShader(params.code, params.hash, HwStage::Fragment, 0, "bin");
+                auto ir = Shader::TranslateProgram(params.code, *fragment_pools, fragment->info,
+                                                   runtime_info, profile, params.binary);
+                const auto start = binding;
+                fragment->info.AddBindings(binding);
+                const auto expected_end = binding;
+                key.mrt_mask = fragment->info.mrt_mask;
+                key.num_color_attachments = std::bit_width(key.mrt_mask);
+                auto job = std::async(std::launch::async | std::launch::deferred,
+                    [this, ir = std::move(ir), runtime_info, start, expected_end]() mutable {
+                        auto actual = start;
+                        auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir, actual);
+                        ASSERT_MSG(actual == expected_end, "Fragment binding reservation mismatch");
+                        return spv;
+                    });
+                // No mutation of the fragment program or its pools until the job joins.
+                bind_stage(HwStage::Vertex, SwStage::Vertex);
+                auto spv = job.get();
+                const auto module = FinalizeModule(fragment->info, params.code, 0, std::move(spv));
+                auto spec = Shader::StageSpecialization(fragment->info, runtime_info, profile, start);
+                const auto perm_hash = HashCombine(params.hash, 0);
+                RegisterShaderMeta(fragment->info, spec.fetch_shader_data, spec, perm_hash, 0);
+                fragment->AddPermut(module, std::move(spec));
+                const auto stage = static_cast<u32>(SwStage::Fragment);
+                infos[stage] = &fragment->info;
+                modules[stage] = module;
+                key.stage_hashes[stage] = perm_hash;
+                program_cache.try_emplace(params.hash, std::move(fragment));
+                parallel_vs_fs = true;
+            }
+        }
+    }
 
-    const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
-    key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
-    key.num_color_attachments = std::bit_width(key.mrt_mask);
+    if (!parallel_vs_fs) {
+        bind_stage(HwStage::Fragment, SwStage::Fragment);
+        const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
+        key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
+        key.num_color_attachments = std::bit_width(key.mrt_mask);
 
-    switch (regs.stage_enable.Stages()) {
-    case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
-        if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+        switch (regs.stage_enable.Stages()) {
+        case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
+            if (!instance.IsGeometryStageSupported()) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+                return false;
+            }
+            if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+                return false;
+            }
+            if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+                return false;
+            }
+            break;
+        case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
+            if (!instance.IsTessellationSupported()) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+                return false;
+            }
+            break;
+        case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
+            if (!instance.IsTessellationSupported()) {
+                return false;
+            }
+            if (!instance.IsGeometryStageSupported()) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+                return false;
+            }
+            if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+                return false;
+            }
+            if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+                return false;
+            }
+            break;
+        case AmdGpu::ShaderStageEnable::VgtStages::Vs:
+            bind_stage(HwStage::Vertex, SwStage::Vertex);
+            break;
+        default:
+            LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
             return false;
         }
-        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
-            return false;
-        }
-        if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
-            return false;
-        }
-        break;
-    case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
-        if (!instance.IsTessellationSupported()) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
-            return false;
-        }
-        break;
-    case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
-        if (!instance.IsTessellationSupported()) {
-            return false;
-        }
-        if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
-            return false;
-        }
-        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
-            return false;
-        }
-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
-            return false;
-        }
-        break;
-    case AmdGpu::ShaderStageEnable::VgtStages::Vs:
-        bind_stage(HwStage::Vertex, SwStage::Vertex);
-        break;
-    default:
-        LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
-        return false;
     }
 
     const auto* vs_info = infos[static_cast<u32>(SwStage::Vertex)];
@@ -698,6 +750,11 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto shader_profile = info.hw_stage == HwStage::Compute ? profile.ForCompute() : profile;
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, shader_profile, binary);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(shader_profile, runtime_info, ir_program, binding);
+    return FinalizeModule(info, code, perm_idx, std::move(spv));
+}
+
+vk::ShaderModule PipelineCache::FinalizeModule(Shader::Info& info, std::span<const u32> code,
+                                               size_t perm_idx, std::vector<u32> spv) {
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -711,14 +768,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         module = CompileSPV(spv, instance.GetDevice());
     }
 
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
-
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
+    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     return module;
 }
 

@@ -122,6 +122,8 @@ private:
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding,
                                    std::span<const u32> binary);
+    vk::ShaderModule FinalizeModule(Shader::Info& info, std::span<const u32> code,
+                                    size_t perm_idx, std::vector<u32> spv);
     const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::HwStage stage, Shader::SwStage l_stage);
 
     [[nodiscard]] bool IsPipelineCacheDirty() const {

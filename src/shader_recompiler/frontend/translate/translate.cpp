@@ -324,7 +324,7 @@ void Translator::EmitPrologue(IR::Block* first_block) {
             auto value = ir.BitFieldInsert(ir.Imm32(waves), term, ir.Imm32(6), ir.Imm32(11));
             const auto first = ir.Select(ir.IEqual(wave, ir.Imm32(0)), ir.Imm32(1), ir.Imm32(0));
             value = ir.BitFieldInsert(value, IR::U32{first}, ir.Imm32(31), ir.Imm32(1));
-            ir.SetScalarReg(dst_sreg++, value);
+            ir.SetScalarReg(dst_sreg++, IR::U32{value});
         }
         break;
     case SwStage::Geometry:
