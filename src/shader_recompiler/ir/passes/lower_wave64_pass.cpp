@@ -150,8 +150,7 @@ static bool IsEntireProgramUniform(const IR::Program& program, bool single_guest
         // These produce one value per logical wave. Only a single-wave
         // workgroup can treat the result as workgroup-uniform.
         if (single_guest_wave && (op == IR::Opcode::Ballot ||
-                                  op == IR::Opcode::GroupAny ||
-                                  op == IR::Opcode::ReadFirstLane)) {
+                                  op == IR::Opcode::GroupAny)) {
             continue;
         }
         if (!IsPureArithmetic(op) && op != IR::Opcode::ConditionRef &&
@@ -461,7 +460,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     const u64 total_size = u64{Common::AlignUp(guest_size, 4)} + scratch_size;
     const bool can_use_scratch = total_size <= profile.max_shared_memory_size;
     std::vector<IR::Inst*> worklist;
-    const auto uniform_blocks = FindUniformBlocks(program, num_threads <= 64);
+    const auto uniform_blocks = FindUniformBlocks(program, num_threads <= 64 && (!emulate_wave || can_use_scratch));
     if (emulate_wave && can_use_scratch) {
         HoistDivergentExchanges(program, uniform_blocks);
     }

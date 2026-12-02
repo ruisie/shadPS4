@@ -831,6 +831,13 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
             candidate.info->hw_stage != hw_stage || candidate.info->sw_stage != sw_stage) {
             continue;
         }
+        // Reject incompatible runtime state before executing its SRT walker.
+        // Tessellation constants need to be read to complete the comparison.
+        if (sw_stage != SwStage::TessellationControl &&
+            sw_stage != SwStage::TessellationEval &&
+            candidate.spec.runtime_info != runtime_info) {
+            continue;
+        }
         auto& info = *candidate.info;
         info.pgm_base = params.Base();
         info.user_data = params.user_data;
@@ -863,6 +870,13 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    // Debug UI can request replacement from the presentation thread. Only
+    // the GPU command processor may mutate draw scheduler state or caches.
+    if (std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+        std::optional<vk::ShaderModule> result;
+        liverpool->SendCommand<true>([&] { result = ReplaceShader(module, spv_code); });
+        return result;
+    }
     // Vulkan shader modules must outlive all in-flight pipeline creations.
     for (const auto& [_, pipeline] : graphics_pipelines) {
         pipeline->WaitForCreation();

@@ -230,12 +230,14 @@ struct StageSpecialization {
 
         u32 binding{};
         for (u32 i = 0; i < buffers.size(); i++) {
-            if (other.bitset[binding++] && buffers[i] != other.buffers[i]) {
+            const auto index = binding++;
+            if (other.bitset[index] && (!bitset[index] || buffers[i] != other.buffers[i])) {
                 return false;
             }
         }
         for (u32 i = 0; i < images.size(); i++) {
-            if (other.bitset[binding++] && images[i] != other.images[i]) {
+            const auto index = binding++;
+            if (other.bitset[index] && (!bitset[index] || images[i] != other.images[i])) {
                 return false;
             }
         }
