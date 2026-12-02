@@ -36,6 +36,45 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
 void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
                           RuntimeInfo& runtime_info, const Profile& profile) {
     Gcn::Translator translator{program.info, runtime_info, profile};
+    if (program.info.hw_stage == HwStage::Fragment &&
+        std::distance(cfg.begin(), cfg.end()) == 1) {
+        const auto& block = *cfg.begin();
+        // Restrict to newly supported forms in a single, unconditional block.
+        // The general cross-quad LDS problem is not solved by Vulkan quad operations.
+        bool new_form = false;
+        bool supported = true;
+        for (const auto& inst : program.ins_list) {
+            switch (inst.opcode) {
+            case Gcn::Opcode::DS_WRITE2_B32:
+            case Gcn::Opcode::DS_WRITE2ST64_B32:
+            case Gcn::Opcode::DS_READ2_B32:
+            case Gcn::Opcode::DS_READ2ST64_B32:
+            case Gcn::Opcode::DS_WRITE_B64:
+            case Gcn::Opcode::DS_READ_B64:
+            case Gcn::Opcode::DS_WRITE2_B64:
+            case Gcn::Opcode::DS_READ2_B64:
+            case Gcn::Opcode::DS_WRITE2ST64_B64:
+            case Gcn::Opcode::DS_READ2ST64_B64:
+                new_form = true;
+                supported &= !inst.control.ds.gds;
+                break;
+            case Gcn::Opcode::DS_WRITE_B32:
+            case Gcn::Opcode::DS_READ_B32:
+                new_form |= ((inst.control.ds.offset1 << 8) | inst.control.ds.offset0) % 256 != 0;
+                supported &= !inst.control.ds.gds;
+                break;
+            case Gcn::Opcode::DS_SWIZZLE_B32:
+                break;
+            default:
+                supported &= inst.category != Gcn::InstCategory::DataShare;
+                break;
+            }
+            supported &= !inst.IsCmpx();
+        }
+        if (new_form && supported && block.end_class == Gcn::EndClass::Exit) {
+            translator.EnableLinearQuadLds();
+        }
+    }
     for (auto& block : cfg) {
         const u32 start = block.begin_index;
         const u32 size = block.end_index - start + 1;

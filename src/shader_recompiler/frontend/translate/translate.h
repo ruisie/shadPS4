@@ -71,6 +71,7 @@ public:
 
     // Instruction categories
     void EmitPrologue(IR::Block* first_block);
+    void EnableLinearQuadLds() { linear_quad_lds = true; }
     void EmitFetch(const GcnInst& inst);
     void EmitExport(const GcnInst& inst);
     void EmitFlowControl(const GcnInst& inst);
@@ -396,6 +397,8 @@ private:
     void LogMissingOpcode(const GcnInst& inst);
 
     IR::VectorReg GetScratchVgpr(u32 offset);
+    void WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data);
+    IR::U32 ReadLinearQuadLds(const IR::U32& addr);
 
 private:
     IR::IREmitter ir;
@@ -404,6 +407,8 @@ private:
     const Profile& profile;
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
+    bool linear_quad_lds{};
+    std::vector<std::pair<IR::U32, IR::U32>> quad_lds_stores;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     FetchShaderData fetch_data{};
     bool opcode_missing = false;

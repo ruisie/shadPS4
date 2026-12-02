@@ -231,6 +231,21 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
+        if (linear_quad_lds && !is_gds && (bit_size == 32 || bit_size == 64)) {
+            const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
+            const auto write = [&](u32 imm, IR::VectorReg reg) {
+                const IR::U32 address = ir.IAdd(addr, ir.Imm32(imm));
+                WriteLinearQuadLds(address, ir.GetVectorReg(reg));
+                if (bit_size == 64) {
+                    WriteLinearQuadLds(ir.IAdd(address, ir.Imm32(4)), ir.GetVectorReg(reg + 1));
+                }
+            };
+            write(is_pair ? inst.control.ds.offset0 * stride : offset, data0);
+            if (is_pair) {
+                write(inst.control.ds.offset1 * stride, data1);
+            }
+            return;
+        }
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(GetScratchVgpr(offset), ir.GetVectorReg(data0));
@@ -281,6 +296,21 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
+        if (linear_quad_lds && !is_gds && (bit_size == 32 || bit_size == 64)) {
+            const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
+            const auto read = [&](u32 imm) {
+                const IR::U32 address = ir.IAdd(addr, ir.Imm32(imm));
+                ir.SetVectorReg(dst_reg++, ReadLinearQuadLds(address));
+                if (bit_size == 64) {
+                    ir.SetVectorReg(dst_reg++, ReadLinearQuadLds(ir.IAdd(address, ir.Imm32(4))));
+                }
+            };
+            read(is_pair ? inst.control.ds.offset0 * stride : offset);
+            if (is_pair) {
+                read(inst.control.ds.offset1 * stride);
+            }
+            return;
+        }
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(dst_reg, ir.GetVectorReg(GetScratchVgpr(offset)));
@@ -324,6 +354,25 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
             ir.SetVectorReg(dst_reg++, IR::U32{ir.UConvert(32, IR::U16{data})});
         }
     }
+}
+
+// For a straight-line quad-local LDS sequence, keep each write separately.
+// Compare effective addresses, not just instruction offsets. A later write to a
+// different address must not hide an earlier one. No register slots are consumed.
+void Translator::WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data) {
+    quad_lds_stores.emplace_back(addr, data);
+}
+
+IR::U32 Translator::ReadLinearQuadLds(const IR::U32& addr) {
+    IR::U32 result = ir.Imm32(0);
+    for (const auto& [stored_addr, stored_data] : quad_lds_stores) {
+        for (u32 lane = 0; lane < 4; ++lane) {
+            const auto index = ir.Imm32(lane);
+            const auto hit = ir.IEqual(addr, ir.QuadBroadcast(stored_addr, index));
+            result = IR::U32{ir.Select(hit, ir.QuadBroadcast(stored_data, index), result)};
+        }
+    }
+    return result;
 }
 
 void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
