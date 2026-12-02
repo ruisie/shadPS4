@@ -255,7 +255,8 @@ struct HwComputeRuntimeInfo {
     bool tg_size_en{};
 
     bool operator==(const HwComputeRuntimeInfo& other) const noexcept {
-        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable &&
+        return shared_memory_size == other.shared_memory_size &&
+               workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable &&
                tg_size_en == other.tg_size_en;
     }
 };

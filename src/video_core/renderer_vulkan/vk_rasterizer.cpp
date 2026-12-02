@@ -507,8 +507,10 @@ void Rasterizer::OnFence() {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-        IsComputeImageClear(pipeline)) {
+    const bool ordered = pipeline->IsCompute() &&
+                         pipeline->GetStage(Shader::SwStage::Compute).serial_ordered_count;
+    if (!ordered && (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+                     IsComputeImageClear(pipeline))) {
         return false;
     }
 
