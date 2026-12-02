@@ -774,6 +774,13 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    // Vulkan shader modules must outlive all in-flight pipeline creations.
+    for (const auto& [_, pipeline] : graphics_pipelines) {
+        pipeline->WaitForCreation();
+    }
+    for (const auto& [_, pipeline] : compute_pipelines) {
+        pipeline->WaitForCreation();
+    }
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
