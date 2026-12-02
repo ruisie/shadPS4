@@ -749,6 +749,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
 
+    // Host passes bind pipelines directly on the shared command buffer.
+    draw_scheduler.InvalidateBoundPipelines();
+
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
 
@@ -990,6 +993,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             ImGui::PopStyleColor();
         }
         ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        scheduler.InvalidateBoundPipelines();
 
         if (capture_with_overlays_count > 0) {
             auto& readback = pending_screenshot.emplace(
