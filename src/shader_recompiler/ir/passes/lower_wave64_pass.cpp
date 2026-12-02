@@ -4,82 +4,42 @@
 #include "common/logging/classes.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
-#include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Optimization {
 
-static bool IsDivergentCondition(const IR::U1& condition) {
-    if (condition.IsImmediate()) {
-        return false;
-    }
-    const IR::Inst* const condition_inst = condition.Inst();
-    return IR::BreadthFirstSearch(condition_inst,
-                                  [](const IR::Inst* inst) -> std::optional<bool> {
-                                      switch (inst->GetOpcode()) {
-                                      case IR::Opcode::LaneId:
-                                          return true;
-                                      case IR::Opcode::GetAttributeU32:
-                                          if (inst->Arg(0).Attribute() ==
-                                              IR::Attribute::LocalInvocationId) {
-                                              return true;
-                                          }
-                                          break;
-                                      default:
-                                          break;
-                                      }
-                                      return std::nullopt;
-                                  })
-        .value_or(false);
-}
-
+// Workgroup barriers must be reached by every invocation. Restrict shared-memory
+// lowering to unconditional blocks before any possible early return.
 static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
     using Type = IR::AbstractSyntaxNode::Type;
-
-    struct ConditionalScope {
-        const IR::Block* merge;
-        bool divergent;
-    };
-
     std::vector<IR::Block*> blocks;
-    std::vector<ConditionalScope> conditionals;
-    std::vector<const IR::Block*> loops;
-    u32 divergence_depth{};
-    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+    u32 depth = 0;
+    for (const auto& node : program.syntax_list) {
         switch (node.type) {
-        case Type::If: {
-            const bool divergent = IsDivergentCondition(node.data.if_node.cond);
-            conditionals.push_back({node.data.if_node.merge, divergent});
-            divergence_depth += static_cast<u32>(divergent);
-            break;
-        }
-        case Type::EndIf:
-            ASSERT(!conditionals.empty() && conditionals.back().merge == node.data.end_if.merge);
-            divergence_depth -= static_cast<u32>(conditionals.back().divergent);
-            conditionals.pop_back();
-            break;
+        case Type::If:
         case Type::Loop:
-            loops.push_back(node.data.loop.merge);
+            ++depth;
             break;
+        case Type::EndIf:
         case Type::Repeat:
-            if (loops.empty() || loops.back() != node.data.repeat.merge) {
+            if (depth == 0) {
                 return {};
             }
-            loops.pop_back();
+            --depth;
             break;
+        case Type::Return:
+        case Type::Unreachable:
+            return blocks;
         case Type::Block:
-            if (divergence_depth == 0 && loops.empty()) {
+            if (depth == 0) {
                 blocks.push_back(node.data.block);
             }
             break;
         default:
             break;
         }
-    }
-    if (!conditionals.empty() || !loops.empty()) {
-        return {};
     }
     return blocks;
 }
@@ -103,30 +63,34 @@ static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
 
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 64) {
+    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size != 32) {
         return;
     }
 
     const auto [size_x, size_y, size_z] = runtime_info.hw.cs.workgroup_size;
     const u32 num_threads = size_x * size_y * size_z;
-    if (num_threads <= 32) {
+    if (num_threads <= 32 || num_threads % 32 != 0) {
         return;
     }
 
+    const u32 scratch_size = num_threads * sizeof(u32);
+    const u32 guest_size = runtime_info.hw.cs.shared_memory_size;
+    const u64 total_size = u64{Common::AlignUp(guest_size, 4)} + scratch_size;
+    const bool can_use_scratch = total_size <= profile.max_shared_memory_size;
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program);
     for (IR::Block* block : program.blocks) {
         const bool is_uniform = std::ranges::contains(uniform_blocks, block);
         const auto push_worklist = [&](IR::Inst& inst) {
-            if (is_uniform) {
+            if (is_uniform && can_use_scratch) {
                 worklist.push_back(&inst);
             } else {
-                LOG_WARNING(Render_Recompiler, "{} instruction in non uniform control flow",
+                LOG_WARNING(Render_Recompiler, "{} instruction requires uniform control flow and available LDS",
                             inst.GetOpcode());
             }
         };
         for (IR::Inst& inst : block->Instructions()) {
-            if (inst.GetOpcode() == IR::Opcode::ReadLane && inst.Arg(1).IsImmediate()) {
+            if (inst.GetOpcode() == IR::Opcode::ReadLane) {
                 push_worklist(inst);
             } else if (inst.GetOpcode() == IR::Opcode::Ballot) {
                 const auto is_unpack = [](const IR::Use& use) {
@@ -135,10 +99,12 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 if (std::ranges::any_of(inst.Uses(), is_unpack)) {
                     push_worklist(inst);
                 }
+            } else if (inst.GetOpcode() == IR::Opcode::WaveId) {
+                worklist.push_back(&inst);
             } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
                 IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
                 if (ballot == nullptr ||
-                    std::ranges::contains(uniform_blocks, ballot->GetParent())) {
+                    (can_use_scratch && std::ranges::contains(uniform_blocks, ballot->GetParent()))) {
                     worklist.push_back(&inst);
                 }
             }
@@ -148,33 +114,45 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         return;
     }
 
-    const u32 scratch_size =
-        (Common::AlignUp(num_threads, 64) / profile.subgroup_size) * sizeof(u32);
     Info::SharedMemorySegment& shared_scratch_segment = program.info.shared_scratch_segment;
 
     for (IR::Inst* inst : worklist) {
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());
         IR::IREmitter ir{*inst->GetParent(), IR::Block::InstructionList::s_iterator_to(*inst)};
-        const IR::U32 invocation_index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
         const IR::U32 subgroup_id = ir.SubgroupId();
+        const IR::U32 lane = ir.LaneId();
+        const IR::U32 invocation_index =
+            ir.IAdd(ir.ShiftLeftLogical(subgroup_id, ir.Imm32(5)), lane);
+        const IR::U32 wave_base = ir.BitwiseAnd(invocation_index, ir.Imm32(~63u));
+        const auto byte_offset = [&](const IR::U32& index) {
+            return ir.ShiftLeftLogical(index, ir.Imm32(2));
+        };
         if (inst->GetOpcode() == IR::Opcode::Ballot) {
-            const IR::U32 mask_low =
-                IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(IR::U1{inst->Arg(0)})), 0)};
-            const IR::U32 offset = ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u));
-            ir.WriteSharedU32Scratch(mask_low, offset);
+            const IR::U32 mask_low{
+                ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(IR::U1{inst->Arg(0)})), 0)};
+            // Every invocation owns a distinct slot, avoiding non-atomic
+            // concurrent stores to the same workgroup memory location.
+            ir.WriteSharedU32Scratch(mask_low, byte_offset(invocation_index));
             ir.Barrier();
-            const IR::U64 mask{ir.LoadSharedU64Scratch(offset)};
+            const IR::U32 lo = ir.LoadSharedU32Scratch(byte_offset(wave_base));
+            const IR::U32 hi_index = ir.IAdd(wave_base, ir.Imm32(32));
+            const IR::U1 has_hi = ir.ILessThan(hi_index, ir.Imm32(num_threads), false);
+            const IR::U32 safe_hi{ir.Select(has_hi, hi_index, wave_base)};
+            const IR::U32 hi = ir.LoadSharedU32Scratch(byte_offset(safe_hi));
+            const IR::U32 hi_mask{ir.Select(has_hi, hi, ir.Imm32(0))};
+            const IR::U64 mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi_mask));
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(mask);
             shared_scratch_segment.SetMinSize(scratch_size);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane) {
-            const IR::U32 lane32 = ir.BitwiseAnd(IR::U32{inst->Arg(1)}, ir.Imm32(31));
-            const IR::U32 half = ir.ShiftRightLogical(IR::U32{inst->Arg(1)}, ir.Imm32(5u));
-            const IR::U32 offset = ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u));
-            ir.WriteSharedU32Scratch(ir.ReadLane(IR::U32{inst->Arg(0)}, lane32), offset);
+            const IR::U32 target_lane = ir.BitwiseAnd(IR::U32{inst->Arg(1)}, ir.Imm32(63));
+            ir.WriteSharedU32Scratch(IR::U32{inst->Arg(0)}, byte_offset(invocation_index));
             ir.Barrier();
-            const IR::U32 value = ir.LoadSharedU32Scratch(ir.IAdd(
-                ir.BitwiseAnd(offset, ir.Imm32(~7u)), ir.ShiftLeftLogical(half, ir.Imm32(2u))));
+            const IR::U32 target = ir.IAdd(wave_base, target_lane);
+            const IR::U1 valid = ir.ILessThan(target, ir.Imm32(num_threads), false);
+            const IR::U32 safe_target{ir.Select(valid, target, wave_base)};
+            const IR::U32 loaded = ir.LoadSharedU32Scratch(byte_offset(safe_target));
+            const IR::U32 value{ir.Select(valid, loaded, ir.Imm32(0))};
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(value);
             shared_scratch_segment.SetMinSize(scratch_size);
