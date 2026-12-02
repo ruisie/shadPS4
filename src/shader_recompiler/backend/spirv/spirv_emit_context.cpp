@@ -295,9 +295,17 @@ void EmitContext::DefineWorkgroupIndex() {
     const Id workgroup_x{OpCompositeExtract(U32[1], workgroup_id_val, 0)};
     const Id workgroup_y{OpCompositeExtract(U32[1], workgroup_id_val, 1)};
     const Id workgroup_z{OpCompositeExtract(U32[1], workgroup_id_val, 2)};
-    const Id num_workgroups{OpLoad(U32[3], num_workgroups_id)};
-    const Id num_workgroups_x{OpCompositeExtract(U32[1], num_workgroups, 0)};
-    const Id num_workgroups_y{OpCompositeExtract(U32[1], num_workgroups, 1)};
+    Id num_workgroups_x, num_workgroups_y;
+    if (info.serial_ordered_count) {
+        num_workgroups_x = OpLoad(U32[1], EmitBufferAccess(
+            ordered_count_dispatch_index, ConstU32(0), PointerType::U32));
+        num_workgroups_y = OpLoad(U32[1], EmitBufferAccess(
+            ordered_count_dispatch_index, ConstU32(1), PointerType::U32));
+    } else {
+        const Id num_workgroups{OpLoad(U32[3], num_workgroups_id)};
+        num_workgroups_x = OpCompositeExtract(U32[1], num_workgroups, 0);
+        num_workgroups_y = OpCompositeExtract(U32[1], num_workgroups, 1);
+    }
     workgroup_index_id =
         OpIAdd(U32[1], OpIAdd(U32[1], workgroup_x, OpIMul(U32[1], workgroup_y, num_workgroups_x)),
                OpIMul(U32[1], workgroup_z, OpIMul(U32[1], num_workgroups_x, num_workgroups_y)));
@@ -860,6 +868,8 @@ void EmitContext::DefineBuffers() {
             bda_pagetable_index = buffers.size();
         } else if (desc.buffer_type == BufferType::FaultBuffer) {
             fault_buffer_index = buffers.size();
+        } else if (desc.buffer_type == BufferType::OrderedCountDispatch) {
+            ordered_count_dispatch_index = buffers.size();
         }
 
         // Define aliases depending on the shader usage.

@@ -78,6 +78,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(16, false, false, false, inst);
     case Opcode::DS_CONSUME:
         return DS_CONSUME(inst);
+    case Opcode::DS_ORDERED_COUNT:
+        return DS_ORDERED_COUNT(inst);
     case Opcode::DS_APPEND:
         return DS_APPEND(inst);
     case Opcode::DS_WRITE_B16:
@@ -422,6 +424,23 @@ void Translator::DS_CONSUME(const GcnInst& inst) {
     const IR::U32 gds_offset = ir.IAdd(base, ir.Imm32(inst_offset));
     const IR::U32 prev = ir.DataConsume(ir.ShiftRightLogical(gds_offset, ir.Imm32(2u)));
     SetDst(inst.dst[0], prev);
+}
+
+void Translator::DS_ORDERED_COUNT(const GcnInst& inst) {
+    const u32 flags = (u32(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
+    const u32 op = (flags >> 12) & 3;
+    ASSERT_MSG(info.hw_stage == HwStage::Compute, "Ordered count requires compute");
+    const auto [x, y, z] = runtime_info.hw.cs.workgroup_size;
+    // Host dispatches are serialized in guest workgroup order. Restrict this path
+    // to one native wave per group; no GPU inter-workgroup spinlock is required.
+    ASSERT_MSG(profile.subgroup_size == 64 && u64{x} * y * z <= 64 &&
+                   (flags & 0x100) && ((flags >> 10) & 3) == 0 && op <= 1,
+               "Unsupported ordered-count mode: {:#x}", flags);
+    info.serial_ordered_count = true;
+    const IR::U32 base = ir.BitFieldExtract(ir.GetM0(), ir.Imm32(16), ir.Imm32(16));
+    const IR::U32 offset = ir.IAdd(base, ir.Imm32(u32(inst.control.ds.offset0)));
+    SetDst(inst.dst[0], ir.SerialOrderedCount(ir.ShiftRightLogical(offset, ir.Imm32(2)),
+                                             IR::U32{GetSrc(inst.src[0])}, op == 1));
 }
 
 } // namespace Shader::Gcn

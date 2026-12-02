@@ -477,6 +477,7 @@ OPCODE(BallotFindLsb,                                       U32,            U64,
 OPCODE(InverseBallot,                                       U1,             U64,                                                                            )
 OPCODE(DataAppend,                                          U32,            U32,            U1                                                              )
 OPCODE(DataConsume,                                         U32,            U32,            U1                                                              )
+OPCODE(SerialOrderedCount,                                 U32,            U32,            U32,            U32,            U1                              )
 OPCODE(GroupAny,                                            U1,             U1,                                                                             )
 OPCODE(GroupIAdd32,                                         U32,            U32,                                                                            )
 OPCODE(GroupSMin32,                                         U32,            U32,                                                                            )

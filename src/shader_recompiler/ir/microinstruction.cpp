@@ -130,6 +130,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::DebugPrint:
     case Opcode::EmitVertex:
     case Opcode::EmitPrimitive:
+    case Opcode::SerialOrderedCount:
         return true;
     default:
         return false;

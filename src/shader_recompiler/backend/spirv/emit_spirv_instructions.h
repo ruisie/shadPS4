@@ -503,6 +503,8 @@ Id EmitGroupBitwiseOr32(EmitContext& ctx, Id value);
 Id EmitGroupBitwiseXor32(EmitContext& ctx, Id value);
 Id EmitDataAppend(EmitContext& ctx, Id gds_dw_offset, Id exec);
 Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec);
+Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offset,
+                          Id value, Id exec);
 
 void EmitEmitVertex(EmitContext& ctx);
 void EmitEmitPrimitive(EmitContext& ctx);

@@ -83,6 +83,7 @@ enum class BufferType : u8 {
     GdsBuffer,
     SharedMemory,
     ClipPlanes,
+    OrderedCountDispatch,
 };
 
 struct BufferResource {

@@ -373,6 +373,39 @@ Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec) {
     UNREACHABLE_MSG("SPIR-V Instruction");
 }
 
+Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offset,
+                          Id value, Id exec) {
+    const auto scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup));
+    const auto ballot = ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, exec);
+    const auto all = ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, ctx.true_value);
+    const auto nonempty = ctx.OpGroupNonUniformBallotBitCount(
+        ctx.U32[1], scope, spv::GroupOperation::Reduce, ballot);
+    const auto active = ctx.OpINotEqual(ctx.U1[1], nonempty, ctx.u32_zero_value);
+    // FindLSB is undefined for an empty mask. Use the first participating host lane
+    // as the broadcast source when guest EXEC is empty, but perform no atomic.
+    const auto safe_ballot = ctx.OpSelect(ctx.U32[4], active, ballot, all);
+    const auto first = ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], scope, safe_ballot);
+    const auto elected = ctx.OpLogicalAnd(ctx.U1[1], exec,
+        ctx.OpIEqual(ctx.U1[1], first, EmitLaneId(ctx)));
+    const auto yes = ctx.OpLabel();
+    const auto no = ctx.OpLabel();
+    const auto merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(elected, yes, no);
+    ctx.AddLabel(yes);
+    const auto ptr = ctx.EmitBufferAccess(handle, offset, PointerType::U32);
+    const auto [device_scope, semantics] = BufferAtomicArgs(ctx);
+    const auto result = inst->Flags<u32>() != 0
+        ? ctx.OpAtomicExchange(ctx.U32[1], ptr, device_scope, semantics, value)
+        : ctx.OpAtomicIAdd(ctx.U32[1], ptr, device_scope, semantics, value);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(no);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(merge);
+    const auto previous = ctx.OpPhi(ctx.U32[1], result, yes, ctx.u32_zero_value, no);
+    return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], scope, previous, first);
+}
+
 static Id FMinMaxFallback(EmitContext& ctx, Id ptr, Id value, bool is_min) {
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
 

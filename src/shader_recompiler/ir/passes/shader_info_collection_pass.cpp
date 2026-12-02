@@ -221,6 +221,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::BufferAtomicUMin64:
         info.uses_buffer_int64_atomics = true;
         break;
+    case IR::Opcode::SerialOrderedCount:
     case IR::Opcode::DataAppend:
     case IR::Opcode::DataConsume:
     case IR::Opcode::Ballot:

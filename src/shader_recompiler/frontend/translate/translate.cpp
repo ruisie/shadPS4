@@ -313,6 +313,19 @@ void Translator::EmitPrologue(IR::Block* first_block) {
         if (runtime_info.hw.cs.tgid_enable[2]) {
             ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::WorkgroupId, 2));
         }
+        if (runtime_info.hw.cs.tg_size_en) {
+            const auto [x, y, z] = runtime_info.hw.cs.workgroup_size;
+            const u32 waves = (x * y * z + 63) / 64;
+            ASSERT(waves > 0 && waves < 64);
+            const auto wave = ir.ShiftRightLogical(
+                ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex), ir.Imm32(6));
+            const auto term = ir.IAdd(wave, ir.IMul(
+                ir.GetAttributeU32(IR::Attribute::WorkgroupIndex), ir.Imm32(waves)));
+            auto value = ir.BitFieldInsert(ir.Imm32(waves), term, ir.Imm32(6), ir.Imm32(11));
+            const auto first = ir.Select(ir.IEqual(wave, ir.Imm32(0)), ir.Imm32(1), ir.Imm32(0));
+            value = ir.BitFieldInsert(value, IR::U32{first}, ir.Imm32(31), ir.Imm32(1));
+            ir.SetScalarReg(dst_sreg++, value);
+        }
         break;
     case SwStage::Geometry:
         // The GS wave receives one ES vertex offset per input primitive vertex in V0-V6, with

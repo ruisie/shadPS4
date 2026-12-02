@@ -458,6 +458,15 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
 
+    if (inst.GetOpcode() == IR::Opcode::SerialOrderedCount) {
+        inst.SetArg(0, IR::Value{binding});
+        descriptors.Add(BufferResource{
+            .used_types = IR::Type::U32,
+            .buffer_type = BufferType::OrderedCountDispatch,
+        });
+        return;
+    }
+
     if (inst.GetOpcode() == IR::Opcode::DataAppend || inst.GetOpcode() == IR::Opcode::DataConsume) {
         RemoveAppendBufferLaneOffset(inst);
         const IR::Value replacement =

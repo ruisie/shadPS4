@@ -690,6 +690,12 @@ U32 IREmitter::DataConsume(const U32& gds_dw_offset) {
     return Inst<U32>(Opcode::DataConsume, gds_dw_offset, GetExec());
 }
 
+U32 IREmitter::SerialOrderedCount(const U32& offset, const U32& value, bool swap) {
+    // Resource patching replaces the placeholder handle with the GDS descriptor.
+    return Inst<U32>(Opcode::SerialOrderedCount, Flags{u32(swap)}, Imm32(0), offset,
+                     value, GetExec());
+}
+
 U32 IREmitter::LaneId() {
     return Inst<U32>(Opcode::LaneId);
 }

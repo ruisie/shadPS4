@@ -94,7 +94,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
 
     StartCreation([device, pipeline_cache, module, layout_handle = *pipeline_layout,
-                   require_wave64 = instance.IsSubgroupSize64Supported(), debug_str] {
+                   require_wave64 = instance.IsSubgroupSize64Supported(),
+                   serial_ordered_count = info_.serial_ordered_count, debug_str] {
         const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
             .requiredSubgroupSize = 64,
         };
@@ -106,6 +107,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         };
 
         const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+            .flags = serial_ordered_count ? vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eDispatchBase}
+                                          : vk::PipelineCreateFlags{},
             .stage = shader_ci,
             .layout = layout_handle,
         };
