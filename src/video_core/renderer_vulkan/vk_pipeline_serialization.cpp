@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <thread>
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -14,7 +16,7 @@ namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 static constexpr u32 ShaderBinaryVersion = 0x52550003u;
 static constexpr u32 ShaderMetaVersion = 0x52550001u;
-static constexpr u32 PipelineKeyVersion = 0x52550001u;
+static constexpr u32 PipelineKeyVersion = 0x52550002u;
 } // namespace Serialization
 
 namespace Vulkan {
@@ -135,7 +137,10 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
     return true;
 }
 
-bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar, PreloadJobs& jobs) {
+    infos.fill(nullptr);
+    modules.fill(nullptr);
+    fetch_shader = nullptr;
     ComputePipeline::SerializationSupport sdata{};
     if (!compute_key.Deserialize(ar) || !sdata.Deserialize(ar) || ar.Failed()) {
         return false;
@@ -155,11 +160,18 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     }
 
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    ASSERT(is_new);
-
-    it.value() =
-        std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *infos[0], modules[0], sdata, true);
+    if (!is_new) {
+        return false;
+    }
+    // Programs own immutable shader metadata for the entire warm-up. Workers do not access
+    // mutable cache maps or guest registers, and publish their results only on the caller.
+    jobs.emplace_back(std::async(std::launch::async | std::launch::deferred,
+        [this, key = compute_key, info = infos[0], module = modules[0],
+         sdata = std::move(sdata)]() mutable -> PreloadedPipeline {
+            return PreloadedCompute{key, std::make_unique<ComputePipeline>(
+                instance, scheduler, desc_heap, profile, *pipeline_cache,
+                key, *info, module, sdata, true)};
+        }));
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -189,6 +201,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
     sdata.Write(multisampling);
     sdata.Write(tcs);
     sdata.Write(tes);
+    sdata.Write(fragment);
 }
 
 bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
@@ -200,10 +213,18 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     sdata.Read(multisampling);
     sdata.Read(tcs);
     sdata.Read(tes);
+    sdata.Read(fragment);
+    // Serialized Vulkan pointers never refer to valid objects in this process.
+    multisampling.pNext = nullptr;
+    multisampling.pSampleMask = nullptr;
     return !ar.Failed();
 }
 
-bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, PreloadJobs& jobs) {
+    infos.fill(nullptr);
+    modules.fill(nullptr);
+    fetch_shader = nullptr;
+    std::optional<Shader::Gcn::FetchShaderData> fetch_copy;
     GraphicsPipeline::SerializationSupport sdata{};
     if (!graphics_key.Deserialize(ar) || !sdata.Deserialize(ar) || ar.Failed()) {
         return false;
@@ -227,14 +248,26 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         if (!LoadPipelineStage(meta_ar, stage_idx)) {
             return false;
         }
+        if (fetch_shader) {
+            // Program permutation vectors may reallocate while loading another stage.
+            fetch_copy = *fetch_shader;
+            fetch_shader = nullptr;
+        }
     }
 
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
-    ASSERT(is_new);
-
-    it.value() = std::make_unique<GraphicsPipeline>(
-        instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
-        runtime_infos, fetch_shader, modules, sdata, true);
+    if (!is_new) {
+        return false;
+    }
+    jobs.emplace_back(std::async(std::launch::async | std::launch::deferred,
+        [this, key = graphics_key, stage_infos = infos, stage_modules = modules,
+         stage_runtime = runtime_infos, fetch = std::move(fetch_copy),
+         sdata = std::move(sdata)]() mutable -> PreloadedPipeline {
+            return PreloadedGraphics{key, std::make_unique<GraphicsPipeline>(
+                instance, scheduler, desc_heap, profile, key, *pipeline_cache,
+                stage_infos, stage_runtime, fetch ? &*fetch : nullptr, stage_modules,
+                sdata, true)};
+        }));
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -285,9 +318,17 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             module = it->module;
         } else {
+            // Do not replace a different shader at a cached permutation index: previously
+            // queued pipeline creation may still refer to its shader module.
+            const auto& permutations = it_pgm.value()->modules;
+            if (perm_idx < permutations.size() && permutations[perm_idx].module) {
+                LOG_WARNING(Render_Vulkan, "Conflicting cached shader permutation {}", perm_idx);
+                return false;
+            }
             module = CompileSPV(spv, instance.GetDevice());
         }
     }
+    spec.info = &it_pgm.value()->info;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
     infos[stage] = &it_pgm.value()->info;
@@ -297,6 +338,19 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     }
 
     return true;
+}
+
+void PipelineCache::CompletePreloadJob(PreloadJobs& jobs) {
+    auto result = jobs.front().get();
+    jobs.pop_front();
+    std::visit([this](auto&& entry) {
+        using Entry = std::decay_t<decltype(entry)>;
+        if constexpr (std::is_same_v<Entry, PreloadedCompute>) {
+            compute_pipelines.at(entry.first) = std::move(entry.second);
+        } else {
+            graphics_pipelines.at(entry.first) = std::move(entry.second);
+        }
+    }, std::move(result));
 }
 
 void PipelineCache::WarmUp() {
@@ -337,6 +391,11 @@ void PipelineCache::WarmUp() {
 
     u32 num_pipelines{};
     u32 num_total_pipelines{};
+    // Keep database reads and map mutations on this thread. A bounded set of independent
+    // Vulkan pipeline creations can overlap; all are joined before guest execution.
+    // The cache was created without eExternallySynchronized, so Vulkan synchronizes its access.
+    const auto worker_limit = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+    PreloadJobs jobs;
 
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
@@ -357,11 +416,14 @@ void PipelineCache::WarmUp() {
                 return;
             }
 
+            if (jobs.size() >= worker_limit) {
+                CompletePreloadJob(jobs);
+            }
             bool result{};
             if (is_compute) {
-                result = LoadComputePipeline(ar);
+                result = LoadComputePipeline(ar, jobs);
             } else {
-                result = LoadGraphicsPipeline(ar);
+                result = LoadGraphicsPipeline(ar, jobs);
             }
 
             if (result) {
@@ -369,6 +431,9 @@ void PipelineCache::WarmUp() {
             }
         });
 
+    while (!jobs.empty()) {
+        CompletePreloadJob(jobs);
+    }
     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
     if (num_total_pipelines > num_pipelines) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",

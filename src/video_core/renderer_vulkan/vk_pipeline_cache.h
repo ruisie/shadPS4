@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <deque>
+#include <future>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
@@ -79,10 +81,6 @@ public:
     void WarmUp();
     void Sync();
 
-    bool LoadComputePipeline(Serialization::Archive& ar);
-    bool LoadGraphicsPipeline(Serialization::Archive& ar);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
-
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
 
     const ComputePipeline* GetComputePipeline();
@@ -102,6 +100,16 @@ public:
     }
 
 private:
+    using PreloadedCompute = std::pair<ComputePipelineKey, std::unique_ptr<ComputePipeline>>;
+    using PreloadedGraphics = std::pair<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>>;
+    using PreloadedPipeline = std::variant<PreloadedCompute, PreloadedGraphics>;
+    using PreloadJobs = std::deque<std::future<PreloadedPipeline>>;
+
+    bool LoadComputePipeline(Serialization::Archive& ar, PreloadJobs& jobs);
+    bool LoadGraphicsPipeline(Serialization::Archive& ar, PreloadJobs& jobs);
+    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
+    void CompletePreloadJob(PreloadJobs& jobs);
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
