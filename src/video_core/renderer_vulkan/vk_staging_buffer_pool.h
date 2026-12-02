@@ -5,6 +5,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "common/types.h"
@@ -83,6 +84,8 @@ private:
     Scheduler& scheduler;
 
     std::array<Ring, NUM_TYPES> rings;
+    // Priority readback completion can return a dedicated allocation off the GPU thread.
+    std::mutex large_cache_mutex;
     std::array<std::vector<LargeBuffer>, NUM_TYPES> large_caches;
     u64 frame = 0;
 };

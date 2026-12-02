@@ -195,11 +195,12 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     runtime.CopyBuffer(arena, download.buffer, copies);
 
-    const auto write_data = [this, arena_base, device_addr, size, download, async, snapshot,
+    const auto write_data = [this, arena_base, download, async, snapshot,
                              copies = std::move(copies)] {
         download.Invalidate();
         {
             std::scoped_lock lock{gpu_write_mutex};
+            RangeSet retired_pages;
             for (const auto& copy : copies) {
                 const VAddr copy_start = arena_base + copy.srcOffset;
                 gpu_modified_ranges.Consume(copy_start, copy.size, snapshot,
@@ -207,12 +208,19 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                         const auto src_offset = copy.dstOffset - download.offset + start - copy_start;
                         memory->TryWriteBacking(std::bit_cast<u8*>(start),
                                                 download.mapped + src_offset, end - start);
+                        const auto first = start - start % BYTES_PER_PAGE;
+                        const auto last = end + (BYTES_PER_PAGE - end % BYTES_PER_PAGE) % BYTES_PER_PAGE;
+                        retired_pages.Add(first, last - first);
                     });
             }
-            gpu_modified_ranges.ForEachCleanPage(device_addr, size, BYTES_PER_PAGE,
-                [&](VAddr start, u64 length) {
-                    memory_tracker->UnmarkRegionAsGpuModified(start, length, false);
-                });
+            // Only pages actually retired by this readback can be unprotected. A stale
+            // completion must not alter the state of an unmapped or re-mapped page.
+            retired_pages.ForEach([&](VAddr first, VAddr last) {
+                gpu_modified_ranges.ForEachCleanPage(first, last - first, BYTES_PER_PAGE,
+                    [&](VAddr start, u64 length) {
+                        memory_tracker->UnmarkRegionAsGpuModified(start, length, false);
+                    });
+            });
         }
 
         if (async) {
