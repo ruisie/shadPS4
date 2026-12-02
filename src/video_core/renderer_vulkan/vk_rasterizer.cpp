@@ -11,6 +11,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/ordered_dispatch.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -336,18 +337,12 @@ void Rasterizer::DispatchOrderedWorkgroups(const std::array<u32, 3>& dimensions)
         .memoryBarrierCount = 1,
         .pMemoryBarriers = &barrier,
     };
-    bool first = true;
-    for (u32 z = 0; z < dimensions[2]; ++z) {
-        for (u32 y = 0; y < dimensions[1]; ++y) {
-            for (u32 x = 0; x < dimensions[0]; ++x) {
-                if (!first) {
-                    cmdbuf.pipelineBarrier2(dependency);
-                }
-                first = false;
-                cmdbuf.dispatchBase(x, y, z, 1, 1, 1);
-            }
+    ForEachOrderedWorkgroup(dimensions, [&](u32 x, u32 y, u32 z, bool first) {
+        if (!first) {
+            cmdbuf.pipelineBarrier2(dependency);
         }
-    }
+        cmdbuf.dispatchBase(x, y, z, 1, 1, 1);
+    });
 }
 
 void Rasterizer::DispatchDirect() {
@@ -368,7 +363,11 @@ void Rasterizer::DispatchDirect() {
     }
     if (cs.serial_ordered_count) {
         ordered_dispatch_dimensions = {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z};
-        if (std::ranges::find(ordered_dispatch_dimensions, 0u) != ordered_dispatch_dimensions.end()) {
+        const auto status = ValidateOrderedDispatch(ordered_dispatch_dimensions,
+                                                    instance.MaxComputeWorkgroupCounts());
+        ASSERT_MSG(status != OrderedDispatchStatus::Invalid,
+                   "Ordered dispatch dimensions exceed host or linear-index limits");
+        if (status == OrderedDispatchStatus::Empty) {
             return;
         }
     }
@@ -427,7 +426,11 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         std::memcpy(ordered_dispatch_dimensions.data(), download.mapped, bytes);
         staging.FreeDeferred(download);
         scheduler.PopPendingOperations();
-        if (std::ranges::find(ordered_dispatch_dimensions, 0u) != ordered_dispatch_dimensions.end()) {
+        const auto status = ValidateOrderedDispatch(ordered_dispatch_dimensions,
+                                                    instance.MaxComputeWorkgroupCounts());
+        ASSERT_MSG(status != OrderedDispatchStatus::Invalid,
+                   "Ordered dispatch dimensions exceed host or linear-index limits");
+        if (status == OrderedDispatchStatus::Empty) {
             return;
         }
         if (!BindResources(pipeline)) {

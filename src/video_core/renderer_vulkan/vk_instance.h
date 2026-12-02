@@ -363,6 +363,11 @@ public:
     }
 
     /// Returns the maximum size of compute shared memory.
+    std::array<u32, 3> MaxComputeWorkgroupCounts() const {
+        const auto& counts = properties.limits.maxComputeWorkGroupCount;
+        return {counts[0], counts[1], counts[2]};
+    }
+
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;
     }
