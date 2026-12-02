@@ -177,6 +177,7 @@ set(GCN_TEST_SOURCES
     common/test_serdes.cpp
     common/test_readback_range.cpp
     common/test_shader_profile.cpp
+    common/test_range_generation.cpp
     gcn/test_gcn_instructions.cpp
     gcn/test_image_address_liveness.cpp
 )
