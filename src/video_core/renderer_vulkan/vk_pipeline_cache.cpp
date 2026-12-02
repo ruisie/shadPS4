@@ -605,8 +605,8 @@ bool PipelineCache::RefreshGraphicsStages() {
             const auto vertex_params = AmdGpu::GetParams(*vs);
             if (params.hash != vertex_params.hash && !program_cache.contains(params.hash) &&
                 !program_cache.contains(vertex_params.hash)) {
-                auto fragment = std::make_unique<Program>(HwStage::Fragment, SwStage::Fragment, params);
-                auto vertex = std::make_unique<Program>(HwStage::Vertex, SwStage::Vertex, vertex_params);
+                auto fragment = std::make_unique<Shader::Info>(HwStage::Fragment, SwStage::Fragment, params);
+                auto vertex = std::make_unique<Shader::Info>(HwStage::Vertex, SwStage::Vertex, vertex_params);
                 auto fragment_runtime = BuildRuntimeInfo(HwStage::Fragment, SwStage::Fragment);
                 auto vertex_runtime = BuildRuntimeInfo(HwStage::Vertex, SwStage::Vertex);
                 auto fragment_pools = std::make_unique<Shader::Pools>();
@@ -621,11 +621,11 @@ bool PipelineCache::RefreshGraphicsStages() {
                 std::vector<u32> vertex_binary(vertex_payload.begin(), vertex_payload.end());
                 auto vertex_decode = std::async(std::launch::async | std::launch::deferred,
                     [binary = std::move(vertex_binary), count = vertex_params.code.size(),
-                     &info = vertex->info]() {
+                     &info = *vertex]() {
                         const std::span<const u32> payload{binary};
                         return Shader::DecodeProgram(payload.first(count), info, payload);
                     });
-                auto prepared = Shader::PrepareProgram(params.code, *fragment_pools, fragment->info,
+                auto prepared = Shader::PrepareProgram(params.code, *fragment_pools, *fragment,
                                                         fragment_runtime, profile, params.binary);
                 auto vertex_prepared = vertex_decode.get();
                 const auto start = binding;
@@ -647,24 +647,26 @@ bool PipelineCache::RefreshGraphicsStages() {
                 auto vertex_spv = Shader::Backend::SPIRV::EmitSPIRV(
                     profile, vertex_runtime, vertex_ir, binding);
 
-                const auto publish = [&](auto& program, const Shader::ShaderParams& p,
+                const auto publish = [&](std::unique_ptr<Shader::Info>& info,
+                                         const Shader::ShaderParams& p,
                                          const Shader::RuntimeInfo& runtime,
                                          Shader::Backend::Bindings begin, std::vector<u32> spv) {
-                    const auto module = FinalizeModule(program->info, p.code, 0, std::move(spv));
-                    auto spec = Shader::StageSpecialization(program->info, runtime, profile, begin);
+                    const auto module = FinalizeModule(*info, p.code, 0, std::move(spv));
+                    auto spec = Shader::StageSpecialization(*info, runtime, profile, begin);
                     const auto perm_hash = HashCombine(p.hash, 0);
-                    RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
-                    program->AddPermut(module, std::move(spec));
-                    const auto stage = static_cast<u32>(program->info.sw_stage);
-                    infos[stage] = &program->info;
+                    RegisterShaderMeta(*info, spec.fetch_shader_data, spec, perm_hash, 0);
+                    auto program = std::make_unique<Program>();
+                    const auto stage = static_cast<u32>(info->sw_stage);
+                    infos[stage] = info.get();
                     modules[stage] = module;
                     key.stage_hashes[stage] = perm_hash;
+                    program->AddPermut(module, std::move(info), std::move(spec));
                     if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
                         fetch_shader = &fetch;
                     }
                     program_cache.try_emplace(p.hash, std::move(program));
                 };
-                key.mrt_mask = fragment->info.mrt_mask;
+                key.mrt_mask = fragment->mrt_mask;
                 key.num_color_attachments = std::bit_width(key.mrt_mask);
                 publish(fragment, params, final_runtime, start, std::move(fragment_spv));
                 publish(vertex, vertex_params, vertex_runtime, vertex_start, std::move(vertex_spv));
@@ -814,52 +816,49 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(hw_stage, sw_stage);
+    const auto shader_profile = hw_stage == HwStage::Compute ? profile.ForCompute() : profile;
     auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
     if (new_program) {
-        it_pgm.value() = std::make_unique<Program>(hw_stage, sw_stage, params);
-        auto& program = it_pgm.value();
-        auto start = binding;
-        const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding, params.binary);
-        auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, start);
-        const auto perm_hash = HashCombine(params.hash, 0);
-
-        RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
-        program->AddPermut(module, std::move(spec));
-        if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
+        it_pgm.value() = std::make_unique<Program>();
+    }
+    auto& program = *it_pgm.value();
+    // Rebuild the candidate specialization using that permutation's own SRT
+    // and resource layout. A different permutation may discover different
+    // descriptors or require different auxiliary buffers.
+    for (size_t index = 0; index < program.modules.size(); ++index) {
+        auto& candidate = program.modules[index];
+        if (!candidate.module || !candidate.info ||
+            candidate.info->hw_stage != hw_stage || candidate.info->sw_stage != sw_stage) {
+            continue;
+        }
+        auto& info = *candidate.info;
+        info.pgm_base = params.Base();
+        info.user_data = params.user_data;
+        info.RefreshFlatBuf();
+        const auto spec = Shader::StageSpecialization(info, runtime_info, shader_profile, binding);
+        if (candidate.spec != spec) {
+            continue;
+        }
+        info.AddBindings(binding);
+        if (auto& fetch = candidate.spec.fetch_shader_data; !fetch.Empty()) {
             fetch_shader = &fetch;
         }
-        return std::make_tuple(&program->info, module, perm_hash);
+        return {&info, candidate.module, HashCombine(params.hash, index)};
     }
 
-    auto& program = it_pgm.value();
-    auto& info = program->info;
-    info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
-    info.user_data = params.user_data;
-    info.RefreshFlatBuf();
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-
-    size_t perm_idx = program->modules.size();
-    u64 perm_hash = HashCombine(params.hash, perm_idx);
-
-    vk::ShaderModule module{};
-
-    const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-    if (it == program->modules.end()) {
-        auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding, params.binary);
-
-        RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
-        program->AddPermut(module, std::move(spec));
-    } else {
-        info.AddBindings(binding);
-        module = it->module;
-        perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = HashCombine(params.hash, perm_idx);
-    }
-    if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
+    const size_t perm_idx = program.modules.size();
+    const auto start = binding;
+    auto info = std::make_unique<Shader::Info>(hw_stage, sw_stage, params);
+    const auto module = CompileModule(*info, runtime_info, params.code, perm_idx, binding, params.binary);
+    auto spec = Shader::StageSpecialization(*info, runtime_info, shader_profile, start);
+    const auto perm_hash = HashCombine(params.hash, perm_idx);
+    RegisterShaderMeta(*info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+    program.AddPermut(module, std::move(info), std::move(spec));
+    auto& inserted = program.modules.back();
+    if (auto& fetch = inserted.spec.fetch_shader_data; !fetch.Empty()) {
         fetch_shader = &fetch;
     }
-    return std::make_tuple(&program->info, module, perm_hash);
+    return {inserted.info.get(), module, perm_hash};
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
@@ -871,19 +870,26 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
     for (const auto& [_, pipeline] : compute_pipelines) {
         pipeline->WaitForCreation();
     }
+    scheduler.Finish();
+    scheduler.InvalidateBoundPipelines();
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
+                const auto replacement = CompileSPV(spv_code, d);
+                if (!replacement) {
+                    return std::nullopt;
+                }
                 d.destroyShaderModule(m.module);
-                m.module = CompileSPV(spv_code, d);
+                m.module = replacement;
                 new_module = m.module;
             }
         }
     }
-    if (module_related_pipelines.contains(module)) {
-        auto& pipeline_keys = module_related_pipelines[module];
+    if (new_module && module_related_pipelines.contains(module)) {
+        auto pipeline_keys = std::move(module_related_pipelines[module]);
+        module_related_pipelines.erase(module);
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
@@ -893,6 +899,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                 compute_pipelines.erase(compute_key);
             }
         }
+        // Newly rebuilt pipelines will register under the replacement module.
     }
     return new_module;
 }

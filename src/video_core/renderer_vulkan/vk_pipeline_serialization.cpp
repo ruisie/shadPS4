@@ -14,8 +14,8 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 0x52550013u;
-static constexpr u32 ShaderMetaVersion = 0x52550002u;
+static constexpr u32 ShaderBinaryVersion = 0x52550014u;
+static constexpr u32 ShaderMetaVersion = 0x52550003u;
 static constexpr u32 PipelineKeyVersion = 0x52550002u;
 } // namespace Serialization
 
@@ -277,68 +277,48 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, PreloadJobs
 }
 
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
-    auto program = std::make_unique<Program>();
+    auto info = std::make_unique<Shader::Info>();
     Shader::StageSpecialization spec{};
-    spec.info = &program->info;
+    spec.info = info.get();
     size_t perm_idx{};
-    if (!LoadShaderMeta(ar, program->info, spec, perm_idx)) {
+    if (!LoadShaderMeta(ar, *info, spec, perm_idx)) {
         return false;
     }
 
     std::vector<u32> spv{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
-                                       fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
-                                       spv);
+                                       fmt::format("{:#018x}_{}", info->pgm_hash, perm_idx), spv);
     if (spv.empty()) {
         return false;
     }
 
-    // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
-    // at the exact position rather than append
-
-    vk::ShaderModule module{};
-
-    auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
+    auto [it_pgm, new_program] = program_cache.try_emplace(info->pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
-        it_pgm.value() = std::move(program);
-    } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
-        if (it != it_pgm.value()->modules.end()) {
-            // A matching permutation is valid only at its original index. A different index means
-            // the store holds entries from more than one cache generation, so this pipeline is
-            // left to compile at runtime.
-            const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
-            if (perm_idx != idx) {
-                LOG_WARNING(Render_Vulkan,
-                            "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
-                            "preload",
-                            perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
-                return false;
-            }
-            module = it->module;
-        } else {
-            // Do not replace a different shader at a cached permutation index: previously
-            // queued pipeline creation may still refer to its shader module.
-            const auto& permutations = it_pgm.value()->modules;
-            if (perm_idx < permutations.size() && permutations[perm_idx].module) {
-                LOG_WARNING(Render_Vulkan, "Conflicting cached shader permutation {}", perm_idx);
-                return false;
-            }
-            module = CompileSPV(spv, instance.GetDevice());
-        }
+        it_pgm.value() = std::make_unique<Program>();
     }
-    spec.info = &it_pgm.value()->info;
-    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
-
-    infos[stage] = &it_pgm.value()->info;
-    modules[stage] = module;
-    if (auto& fetch = it_pgm.value()->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
+    auto& program = *it_pgm.value();
+    if (perm_idx < program.modules.size() && program.modules[perm_idx].module) {
+        const auto& candidate = program.modules[perm_idx];
+        if (candidate.spec != spec || spec != candidate.spec) {
+            LOG_WARNING(Render_Vulkan, "Conflicting cached shader permutation {}", perm_idx);
+            return false;
+        }
+    } else {
+        const auto module = CompileSPV(spv, instance.GetDevice());
+        if (!module) {
+            return false;
+        }
+        program.InsertPermut(module, std::move(info), std::move(spec), perm_idx);
+    }
+    auto& selected = program.modules[perm_idx];
+    infos[stage] = selected.info.get();
+    modules[stage] = selected.module;
+    if (auto& fetch = selected.spec.fetch_shader_data; !fetch.Empty()) {
         fetch_shader = &fetch;
     }
-
     return true;
 }
+
 
 void PipelineCache::CompletePreloadJob(PreloadJobs& jobs) {
     auto result = jobs.front().get();
