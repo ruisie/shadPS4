@@ -168,6 +168,7 @@ set(GCN_TEST_SOURCES
     gcn/translator.cpp
 
     # Tests
+    common/test_lru_cache.cpp
     gcn/test_gcn_instructions.cpp
 )
 
