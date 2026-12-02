@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <limits>
+#include <vector>
 #include <boost/icl/discrete_interval.hpp>
 #include <boost/icl/interval_map.hpp>
 #include <boost/icl/split_interval_map.hpp>
@@ -137,6 +139,38 @@ public:
         const VAddr end_address = base_address + size;
         IntervalType interval{base_address, end_address};
         m_ranges_map.add({interval, value});
+    }
+
+    // Replacement, unlike Add, updates the generation of an already covered range.
+    void Set(VAddr base_address, size_t size, const T& value) {
+        if (size == 0 || size > std::numeric_limits<VAddr>::max() - base_address) {
+            return;
+        }
+        const IntervalType interval{base_address, base_address + size};
+        const auto it = m_ranges_map.find(base_address);
+        if (it != m_ranges_map.end() && it->second == value &&
+            boost::icl::contains(it->first, interval)) {
+            return;
+        }
+        m_ranges_map.set({interval, value});
+    }
+
+    // Collect before mutating: subtraction invalidates interval iterators.
+    // Callers must serialize this operation with writes and keep page protection consistent.
+    template <typename Predicate>
+    void SubtractIf(VAddr base_address, size_t size, Predicate&& predicate) {
+        if (size == 0 || size > std::numeric_limits<VAddr>::max() - base_address) {
+            return;
+        }
+        std::vector<IntervalType> retired;
+        ForEachInRange(base_address, size, [&](VAddr start, VAddr end, const T& value) {
+            if (predicate(value)) {
+                retired.emplace_back(start, end);
+            }
+        });
+        for (const auto& interval : retired) {
+            m_ranges_map -= interval;
+        }
     }
 
     void Subtract(VAddr base_address, size_t size) {
