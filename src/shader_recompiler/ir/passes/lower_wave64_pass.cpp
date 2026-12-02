@@ -63,13 +63,14 @@ static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
 
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size != 32) {
+    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 0 ||
+        profile.subgroup_size >= 64) {
         return;
     }
 
     const auto [size_x, size_y, size_z] = runtime_info.hw.cs.workgroup_size;
     const u32 num_threads = size_x * size_y * size_z;
-    if (num_threads <= 32 || num_threads % 32 != 0) {
+    if (num_threads == 0) {
         return;
     }
 
@@ -90,16 +91,16 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             }
         };
         for (IR::Inst& inst : block->Instructions()) {
-            if (inst.GetOpcode() == IR::Opcode::ReadLane) {
+            if (inst.GetOpcode() == IR::Opcode::ReadLane ||
+                inst.GetOpcode() == IR::Opcode::Shuffle ||
+                inst.GetOpcode() == IR::Opcode::ShuffleXor ||
+                inst.GetOpcode() == IR::Opcode::Ballot) {
                 push_worklist(inst);
-            } else if (inst.GetOpcode() == IR::Opcode::Ballot) {
-                const auto is_unpack = [](const IR::Use& use) {
-                    return use.user->GetOpcode() == IR::Opcode::UnpackUint2x32;
-                };
-                if (std::ranges::any_of(inst.Uses(), is_unpack)) {
-                    push_worklist(inst);
-                }
-            } else if (inst.GetOpcode() == IR::Opcode::WaveId) {
+            } else if (inst.GetOpcode() == IR::Opcode::WaveId ||
+                       inst.GetOpcode() == IR::Opcode::LaneId ||
+                       inst.GetOpcode() == IR::Opcode::WriteLane ||
+                       inst.GetOpcode() == IR::Opcode::InverseBallot ||
+                       inst.GetOpcode() == IR::Opcode::BallotFindLsb) {
                 worklist.push_back(&inst);
             } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
                 IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
@@ -119,43 +120,69 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     for (IR::Inst* inst : worklist) {
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());
         IR::IREmitter ir{*inst->GetParent(), IR::Block::InstructionList::s_iterator_to(*inst)};
-        const IR::U32 subgroup_id = ir.SubgroupId();
-        const IR::U32 lane = ir.LaneId();
-        const IR::U32 invocation_index =
-            ir.IAdd(ir.ShiftLeftLogical(subgroup_id, ir.Imm32(5)), lane);
+        // GCN lanes follow the workgroup's linear invocation index. Vulkan does
+        // not require native subgroup IDs to enumerate contiguous guest lanes.
+        const IR::U32 invocation_index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+        const IR::U32 lane = ir.BitwiseAnd(invocation_index, ir.Imm32(63));
         const IR::U32 wave_base = ir.BitwiseAnd(invocation_index, ir.Imm32(~63u));
         const auto byte_offset = [&](const IR::U32& index) {
             return ir.ShiftLeftLogical(index, ir.Imm32(2));
         };
-        if (inst->GetOpcode() == IR::Opcode::Ballot) {
-            const IR::U32 mask_low{
-                ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(IR::U1{inst->Arg(0)})), 0)};
-            // Every invocation owns a distinct slot, avoiding non-atomic
-            // concurrent stores to the same workgroup memory location.
-            ir.WriteSharedU32Scratch(mask_low, byte_offset(invocation_index));
-            ir.Barrier();
-            const IR::U32 lo = ir.LoadSharedU32Scratch(byte_offset(wave_base));
-            const IR::U32 hi_index = ir.IAdd(wave_base, ir.Imm32(32));
-            const IR::U1 has_hi = ir.ILessThan(hi_index, ir.Imm32(num_threads), false);
-            const IR::U32 safe_hi{ir.Select(has_hi, hi_index, wave_base)};
-            const IR::U32 hi = ir.LoadSharedU32Scratch(byte_offset(safe_hi));
-            const IR::U32 hi_mask{ir.Select(has_hi, hi, ir.Imm32(0))};
-            const IR::U64 mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi_mask));
-            ir.Barrier();
-            inst->ReplaceUsesWithAndRemove(mask);
-            shared_scratch_segment.SetMinSize(scratch_size);
-        } else if (inst->GetOpcode() == IR::Opcode::ReadLane) {
-            const IR::U32 target_lane = ir.BitwiseAnd(IR::U32{inst->Arg(1)}, ir.Imm32(63));
-            ir.WriteSharedU32Scratch(IR::U32{inst->Arg(0)}, byte_offset(invocation_index));
-            ir.Barrier();
+        const auto load_lane = [&](const IR::U32& target_lane) {
             const IR::U32 target = ir.IAdd(wave_base, target_lane);
             const IR::U1 valid = ir.ILessThan(target, ir.Imm32(num_threads), false);
             const IR::U32 safe_target{ir.Select(valid, target, wave_base)};
             const IR::U32 loaded = ir.LoadSharedU32Scratch(byte_offset(safe_target));
-            const IR::U32 value{ir.Select(valid, loaded, ir.Imm32(0))};
+            return IR::U32{ir.Select(valid, loaded, ir.Imm32(0))};
+        };
+        if (inst->GetOpcode() == IR::Opcode::Ballot) {
+            // Store one predicate per invocation. This works for partial
+            // workgroups and any native subgroup partition, without relying on
+            // the ordering or population of native subgroup lanes.
+            const IR::U32 bit{ir.Select(IR::U1{inst->Arg(0)}, ir.Imm32(1), ir.Imm32(0))};
+            ir.WriteSharedU32Scratch(bit, byte_offset(invocation_index));
+            ir.Barrier();
+            IR::U32 lo = ir.Imm32(0);
+            IR::U32 hi = ir.Imm32(0);
+            for (u32 i = 0; i < std::min(num_threads, 64u); ++i) {
+                const auto bit_value = load_lane(ir.Imm32(i));
+                const auto shifted = ir.ShiftLeftLogical(bit_value, ir.Imm32(i & 31));
+                if (i < 32) {
+                    lo = ir.BitwiseOr(lo, shifted);
+                } else {
+                    hi = ir.BitwiseOr(hi, shifted);
+                }
+            }
+            const auto mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
+            ir.Barrier();
+            inst->ReplaceUsesWithAndRemove(mask);
+            shared_scratch_segment.SetMinSize(scratch_size);
+        } else if (inst->GetOpcode() == IR::Opcode::ReadLane ||
+                   inst->GetOpcode() == IR::Opcode::Shuffle ||
+                   inst->GetOpcode() == IR::Opcode::ShuffleXor) {
+            const IR::U32 index = inst->GetOpcode() == IR::Opcode::ShuffleXor
+                ? ir.BitwiseXor(lane, IR::U32{inst->Arg(1)})
+                : IR::U32{inst->Arg(1)};
+            const IR::U32 target_lane = ir.BitwiseAnd(index, ir.Imm32(63));
+            ir.WriteSharedU32Scratch(IR::U32{inst->Arg(0)}, byte_offset(invocation_index));
+            ir.Barrier();
+            const auto value = load_lane(target_lane);
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(value);
             shared_scratch_segment.SetMinSize(scratch_size);
+        } else if (inst->GetOpcode() == IR::Opcode::InverseBallot) {
+            const auto shifted = ir.ShiftRightLogical(IR::U64{inst->Arg(0)}, lane);
+            const IR::U32 low{ir.CompositeExtract(ir.UnpackUint2x32(shifted), 0)};
+            inst->ReplaceUsesWithAndRemove(
+                ir.INotEqual(ir.BitwiseAnd(low, ir.Imm32(1)), ir.Imm32(0)));
+        } else if (inst->GetOpcode() == IR::Opcode::BallotFindLsb) {
+            inst->ReplaceUsesWithAndRemove(ir.FindILsb(IR::U64{inst->Arg(0)}));
+        } else if (inst->GetOpcode() == IR::Opcode::WriteLane) {
+            const auto target = ir.BitwiseAnd(IR::U32{inst->Arg(2)}, ir.Imm32(63));
+            inst->ReplaceUsesWithAndRemove(ir.Select(ir.IEqual(lane, target),
+                                                   inst->Arg(1), inst->Arg(0)));
+        } else if (inst->GetOpcode() == IR::Opcode::LaneId) {
+            inst->ReplaceUsesWithAndRemove(lane);
         } else if (inst->GetOpcode() == IR::Opcode::MaskedBitCount32) {
             const IR::U32 subgroup_invocation_id = ir.BitwiseAnd(invocation_index, ir.Imm32(63));
             const IR::U64 mask = ir.ISub(
@@ -166,12 +193,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 ir.BitCount(ir.BitwiseAnd(IR::U32{inst->Arg(0)}, thread_mask))};
             inst->ReplaceUsesWithAndRemove(ir.IAdd(masked_value, IR::U32{inst->Arg(1)}));
         } else if (inst->GetOpcode() == IR::Opcode::WaveId) {
-            u32 subgroup_size = profile.subgroup_size;
-            ASSERT(subgroup_size < 64);
-            ASSERT(std::popcount(subgroup_size) == 1);
-            const u32 scale = 64 / subgroup_size;
-            const u32 shift = std::countr_zero(scale);
-            const IR::U32 scaled_wave_id = ir.ShiftRightLogical(subgroup_id, ir.Imm32(shift));
+            const IR::U32 scaled_wave_id = ir.ShiftRightLogical(invocation_index, ir.Imm32(6));
             inst->ReplaceUsesWithAndRemove(scaled_wave_id);
         }
     }
