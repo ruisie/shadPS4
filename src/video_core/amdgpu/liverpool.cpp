@@ -16,6 +16,7 @@
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/pm4_type0.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -286,10 +287,38 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
         default:
             UNREACHABLE_MSG("Wrong PM4 type {}", type);
             break;
-        case 0:
-            UNREACHABLE_MSG("Unimplemented PM4 type 0, base reg: {}, size: {}",
-                            header->type0.base.Value(), header->type0.NumWords());
-            break;
+        case 0: {
+            constexpr u32 cs_base = Regs::ShRegWordOffset + 0x200;
+            constexpr u32 cs_end = cs_base + sizeof(ComputeProgram) / sizeof(u32);
+            auto* cs = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state);
+            const auto result = ApplyPm4Type0(dcb, regs.reg_array.size(),
+                [&](size_t reg, u32 value) {
+                    if (reg >= cs_base && reg < cs_end) {
+                        cs[reg - cs_base] = value;
+                    } else {
+                        regs.reg_array[reg] = value;
+                    }
+                    // Type-0 has no extent hint contract. Do not reuse a stale
+                    // hint from a preceding SetContextReg after a target change.
+                    for (u32 i = 0; i < NUM_COLOR_BUFFERS; ++i) {
+                        const u32 stride = ContextRegs::CbColor1Base - ContextRegs::CbColor0Base;
+                        const u32 base = ContextRegs::CbColor0Base + i * stride;
+                        if (reg >= base && reg < base + stride) {
+                            last_cb_extent[i].raw = 0;
+                        }
+                    }
+                    if (reg == ContextRegs::DbZInfo) {
+                        last_db_extent.raw = 0;
+                    }
+                });
+            if (result.status != Type0Status::Applied) {
+                LOG_ERROR(Render, "Invalid PM4 type-0 register packet: base={}, count={}, status={}",
+                          header->type0.base.Value(), header->type0.NumWords(),
+                          static_cast<u32>(result.status));
+            }
+            dcb = NextPacket(dcb, result.packet_dwords);
+            continue;
+        }
         case 2:
             // Type-2 packet are used for padding purposes
             dcb = NextPacket(dcb, 1);
