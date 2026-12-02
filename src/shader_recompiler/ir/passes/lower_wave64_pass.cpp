@@ -71,20 +71,64 @@ static bool IsWorkgroupUniform(const IR::Value& value, u32 depth = 0) {
     }
 }
 
-// Workgroup barriers are valid in conditional regions only when every invocation
-// takes the same path. Loops remain conservative until their exit conditions and
-// loop-carried phis can be proven uniform as well.
+// A loop header is also reached on the backedge. It must not be treated as
+// uniform just because it appears before the Loop node in the ASL. Prove every
+// loop exit and internal branch uniform before enabling workgroup barriers.
 static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
     using Type = IR::AbstractSyntaxNode::Type;
+    const auto& syntax = program.syntax_list;
+    std::vector<bool> uniform_loops(syntax.size(), true);
+    std::vector<size_t> active_loops;
+    for (size_t i = 0; i < syntax.size(); ++i) {
+        const auto& node = syntax[i];
+        bool uniform = true;
+        switch (node.type) {
+        case Type::Loop:
+            active_loops.push_back(i);
+            break;
+        case Type::If:
+            uniform = IsWorkgroupUniform(node.data.if_node.cond);
+            break;
+        case Type::Break:
+            uniform = IsWorkgroupUniform(node.data.break_node.cond);
+            break;
+        case Type::Repeat:
+            uniform = IsWorkgroupUniform(node.data.repeat.cond);
+            if (active_loops.empty()) {
+                return {};
+            }
+            if (!uniform) {
+                uniform_loops[active_loops.back()] = false;
+            }
+            active_loops.pop_back();
+            break;
+        case Type::Return:
+        case Type::Unreachable:
+            uniform = false;
+            break;
+        default:
+            break;
+        }
+        if (!uniform) {
+            for (auto loop : active_loops) {
+                uniform_loops[loop] = false;
+            }
+        }
+    }
+    if (!active_loops.empty()) {
+        return {};
+    }
+
     std::vector<IR::Block*> blocks;
     std::vector<bool> uniform{true};
-    for (const auto& node : program.syntax_list) {
+    for (size_t i = 0; i < syntax.size(); ++i) {
+        const auto& node = syntax[i];
         switch (node.type) {
         case Type::If:
             uniform.push_back(uniform.back() && IsWorkgroupUniform(node.data.if_node.cond));
             break;
         case Type::Loop:
-            uniform.push_back(false);
+            uniform.push_back(uniform.back() && uniform_loops[i]);
             break;
         case Type::EndIf:
         case Type::Repeat:
@@ -96,16 +140,89 @@ static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
         case Type::Return:
         case Type::Unreachable:
             return blocks;
-        case Type::Block:
-            if (uniform.back()) {
+        case Type::Block: {
+            const bool nonuniform_header = i + 1 < syntax.size() &&
+                syntax[i + 1].type == Type::Loop && !uniform_loops[i + 1];
+            if (uniform.back() && !nonuniform_header) {
                 blocks.push_back(node.data.block);
             }
             break;
+        }
         default:
             break;
         }
     }
     return blocks;
+}
+
+// Hoist exchanges from the first block of a divergent if into its uniform
+// header when every operand is already available there. Ballot and GroupAny
+// must explicitly mask lanes that do not enter the branch. No guest memory
+// reads or side effects are speculated, and the original branch stays intact.
+static void HoistDivergentExchanges(IR::Program& program,
+                                    const std::vector<IR::Block*>& uniform_blocks) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    const auto& syntax = program.syntax_list;
+    for (size_t i = 1; i + 1 < syntax.size(); ++i) {
+        const auto& node = syntax[i];
+        if (node.type != Type::If || syntax[i - 1].type != Type::Block ||
+            syntax[i + 1].type != Type::Block) {
+            continue;
+        }
+        auto* header = syntax[i - 1].data.block;
+        auto* body = node.data.if_node.body;
+        if (syntax[i + 1].data.block != body ||
+            !std::ranges::contains(uniform_blocks, header) ||
+            std::ranges::contains(uniform_blocks, body)) {
+            continue;
+        }
+        const auto available = [&](const IR::Value& value) {
+            const auto* def = value.TryInst();
+            return value.IsImmediate() || (def && def->GetParent() == header);
+        };
+        if (!available(node.data.if_node.cond)) {
+            continue;
+        }
+        IR::IREmitter ir{*header};
+        for (auto& inst : body->Instructions()) {
+            const auto op = inst.GetOpcode();
+            if (op != IR::Opcode::Ballot && op != IR::Opcode::GroupAny &&
+                op != IR::Opcode::ReadLane && op != IR::Opcode::Shuffle &&
+                op != IR::Opcode::ShuffleXor) {
+                continue;
+            }
+            bool all_available = true;
+            for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
+                all_available &= available(inst.Arg(arg));
+            }
+            if (!all_available) {
+                continue;
+            }
+            IR::Value replacement;
+            if (op == IR::Opcode::Ballot || op == IR::Opcode::GroupAny) {
+                const auto predicate = ir.LogicalAnd(node.data.if_node.cond, IR::U1{inst.Arg(0)});
+                replacement = op == IR::Opcode::Ballot ? IR::Value{ir.Ballot(predicate)}
+                                                     : IR::Value{ir.GroupAny(predicate)};
+            } else {
+                const IR::U32 value{inst.Arg(0)};
+                const IR::U32 index{inst.Arg(1)};
+                switch (op) {
+                case IR::Opcode::ReadLane:
+                    replacement = ir.ReadLane(value, index);
+                    break;
+                case IR::Opcode::Shuffle:
+                    replacement = ir.Shuffle(value, index);
+                    break;
+                case IR::Opcode::ShuffleXor:
+                    replacement = ir.ShuffleXor(value, index);
+                    break;
+                default:
+                    UNREACHABLE();
+                }
+            }
+            inst.ReplaceUsesWithAndRemove(replacement);
+        }
+    }
 }
 
 static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
@@ -145,6 +262,9 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     const bool can_use_scratch = total_size <= profile.max_shared_memory_size;
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program);
+    if (emulate_wave && can_use_scratch) {
+        HoistDivergentExchanges(program, uniform_blocks);
+    }
     for (IR::Block* block : program.blocks) {
         const bool is_uniform = std::ranges::contains(uniform_blocks, block);
         const auto push_worklist = [&](IR::Inst& inst) {
@@ -174,7 +294,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             } else if (inst.GetOpcode() == IR::Opcode::ReadLane ||
                 inst.GetOpcode() == IR::Opcode::Shuffle ||
                 inst.GetOpcode() == IR::Opcode::ShuffleXor ||
-                inst.GetOpcode() == IR::Opcode::Ballot) {
+                inst.GetOpcode() == IR::Opcode::Ballot ||
+                inst.GetOpcode() == IR::Opcode::GroupAny) {
                 push_worklist(inst);
             } else if (inst.GetOpcode() == IR::Opcode::WaveId ||
                        inst.GetOpcode() == IR::Opcode::LaneId ||
@@ -215,7 +336,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             const IR::U32 loaded = ir.LoadSharedU32Scratch(byte_offset(safe_target));
             return IR::U32{ir.Select(valid, loaded, ir.Imm32(0))};
         };
-        if (inst->GetOpcode() == IR::Opcode::Ballot) {
+        if (inst->GetOpcode() == IR::Opcode::Ballot ||
+            inst->GetOpcode() == IR::Opcode::GroupAny) {
             // Initialize one distinct slot per invocation, then atomically OR
             // each half-wave's bits into its first slot. No subgroup layout
             // assumptions and no 64-load gather per invocation.
@@ -230,7 +352,11 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             const auto hi = load_lane(ir.Imm32(32));
             const auto mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
             ir.Barrier();
-            inst->ReplaceUsesWithAndRemove(mask);
+            if (inst->GetOpcode() == IR::Opcode::GroupAny) {
+                inst->ReplaceUsesWithAndRemove(ir.INotEqual(mask, ir.Imm64(u64{0})));
+            } else {
+                inst->ReplaceUsesWithAndRemove(mask);
+            }
             shared_scratch_segment.SetMinSize(scratch_size);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane ||
                    inst->GetOpcode() == IR::Opcode::Shuffle ||
