@@ -590,10 +590,10 @@ bool PipelineCache::RefreshGraphicsStages() {
     infos.fill(nullptr);
     modules.fill(nullptr);
 
-    // Frontend translation can dereference guest pointers and fault into the GPU
-    // command processor. Keep it on this thread. A fragment backend, however,
-    // consumes the flattened descriptor data and its own IR; overlap its SPIR-V
-    // emission with the vertex frontend/backend on first use.
+    // Guest-memory discovery remains on the command processor. Once descriptors
+    // are flattened, finish the fragment IR passes and SPIR-V emission on an
+    // independent worker while preparing the vertex shader. The vertex backend
+    // still starts at the actual ending descriptor binding of the fragment.
     bool parallel_vs_fs = false;
     if (regs.stage_enable.Stages() == AmdGpu::ShaderStageEnable::VgtStages::Vs &&
         regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Fragment)) &&
@@ -603,39 +603,61 @@ bool PipelineCache::RefreshGraphicsStages() {
         if (fs && vs && fs->Address<u32*>() && vs->Address<u32*>()) {
             const auto params = AmdGpu::GetParams(*fs);
             const auto vertex_params = AmdGpu::GetParams(*vs);
-            if (params.hash != vertex_params.hash && !program_cache.contains(params.hash)) {
+            if (params.hash != vertex_params.hash && !program_cache.contains(params.hash) &&
+                !program_cache.contains(vertex_params.hash)) {
                 auto fragment = std::make_unique<Program>(HwStage::Fragment, SwStage::Fragment, params);
-                auto runtime_info = BuildRuntimeInfo(HwStage::Fragment, SwStage::Fragment);
+                auto vertex = std::make_unique<Program>(HwStage::Vertex, SwStage::Vertex, vertex_params);
+                auto fragment_runtime = BuildRuntimeInfo(HwStage::Fragment, SwStage::Fragment);
+                auto vertex_runtime = BuildRuntimeInfo(HwStage::Vertex, SwStage::Vertex);
                 auto fragment_pools = std::make_unique<Shader::Pools>();
-                LOG_INFO(Render_Vulkan, "Compiling fragment shader {:#x} in split-stage mode", params.hash);
+                LOG_INFO(Render_Vulkan, "Compiling fragment and vertex shaders {:#x}, {:#x}",
+                         params.hash, vertex_params.hash);
                 DumpShader(params.code, params.hash, HwStage::Fragment, 0, "bin");
-                auto ir = Shader::TranslateProgram(params.code, *fragment_pools, fragment->info,
-                                                   runtime_info, profile, params.binary);
+                DumpShader(vertex_params.code, vertex_params.hash, HwStage::Vertex, 0, "bin");
+                auto prepared = Shader::PrepareProgram(params.code, *fragment_pools, fragment->info,
+                                                        fragment_runtime, profile, params.binary);
                 const auto start = binding;
-                fragment->info.AddBindings(binding);
-                const auto expected_end = binding;
+                auto job = std::async(std::launch::async | std::launch::deferred,
+                    [this, prepared = std::move(prepared), &fragment_pools,
+                     runtime = fragment_runtime, start]() mutable {
+                        auto actual = start;
+                        auto ir = Shader::FinishProgram(*prepared, *fragment_pools, runtime, profile);
+                        auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, ir, actual);
+                        return std::tuple{std::move(spv), runtime, actual};
+                    });
+                // Both stages own independent IR and descriptors. No guest pointers
+                // are dereferenced by the worker; only this thread runs preparation.
+                auto vertex_prepared = Shader::PrepareProgram(
+                    vertex_params.code, pools, vertex->info, vertex_runtime, profile,
+                    vertex_params.binary);
+                auto [fragment_spv, final_runtime, fragment_end] = job.get();
+                binding = fragment_end;
+                const auto vertex_start = binding;
+                auto vertex_ir = Shader::FinishProgram(*vertex_prepared, pools, vertex_runtime, profile);
+                auto vertex_spv = Shader::Backend::SPIRV::EmitSPIRV(
+                    profile, vertex_runtime, vertex_ir, binding);
+
+                const auto publish = [&](auto& program, const Shader::ShaderParams& p,
+                                         const Shader::RuntimeInfo& runtime,
+                                         Shader::Backend::Bindings begin, std::vector<u32> spv) {
+                    const auto module = FinalizeModule(program->info, p.code, 0, std::move(spv));
+                    auto spec = Shader::StageSpecialization(program->info, runtime, profile, begin);
+                    const auto perm_hash = HashCombine(p.hash, 0);
+                    RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
+                    program->AddPermut(module, std::move(spec));
+                    const auto stage = static_cast<u32>(program->info.sw_stage);
+                    infos[stage] = &program->info;
+                    modules[stage] = module;
+                    key.stage_hashes[stage] = perm_hash;
+                    if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
+                        fetch_shader = &fetch;
+                    }
+                    program_cache.try_emplace(p.hash, std::move(program));
+                };
                 key.mrt_mask = fragment->info.mrt_mask;
                 key.num_color_attachments = std::bit_width(key.mrt_mask);
-                auto job = std::async(std::launch::async | std::launch::deferred,
-                    [this, ir = std::move(ir), runtime_info, start, expected_end]() mutable {
-                        auto actual = start;
-                        auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir, actual);
-                        ASSERT_MSG(actual == expected_end, "Fragment binding reservation mismatch");
-                        return spv;
-                    });
-                // No mutation of the fragment program or its pools until the job joins.
-                bind_stage(HwStage::Vertex, SwStage::Vertex);
-                auto spv = job.get();
-                const auto module = FinalizeModule(fragment->info, params.code, 0, std::move(spv));
-                auto spec = Shader::StageSpecialization(fragment->info, runtime_info, profile, start);
-                const auto perm_hash = HashCombine(params.hash, 0);
-                RegisterShaderMeta(fragment->info, spec.fetch_shader_data, spec, perm_hash, 0);
-                fragment->AddPermut(module, std::move(spec));
-                const auto stage = static_cast<u32>(SwStage::Fragment);
-                infos[stage] = &fragment->info;
-                modules[stage] = module;
-                key.stage_hashes[stage] = perm_hash;
-                program_cache.try_emplace(params.hash, std::move(fragment));
+                publish(fragment, params, final_runtime, start, std::move(fragment_spv));
+                publish(vertex, vertex_params, vertex_runtime, vertex_start, std::move(vertex_spv));
                 parallel_vs_fs = true;
             }
         }
