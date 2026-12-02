@@ -159,7 +159,7 @@ Id EmitSharedAtomicSMin64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicFMin32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicAnd32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicAnd64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicOr32(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicOr32(EmitContext& ctx, IR::Inst* inst, Id offset, Id value);
 Id EmitSharedAtomicOr64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicXor32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicXor64(EmitContext& ctx, Id offset, Id value);

@@ -136,23 +136,18 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             return IR::U32{ir.Select(valid, loaded, ir.Imm32(0))};
         };
         if (inst->GetOpcode() == IR::Opcode::Ballot) {
-            // Store one predicate per invocation. This works for partial
-            // workgroups and any native subgroup partition, without relying on
-            // the ordering or population of native subgroup lanes.
-            const IR::U32 bit{ir.Select(IR::U1{inst->Arg(0)}, ir.Imm32(1), ir.Imm32(0))};
-            ir.WriteSharedU32Scratch(bit, byte_offset(invocation_index));
+            // Initialize one distinct slot per invocation, then atomically OR
+            // each half-wave's bits into its first slot. No subgroup layout
+            // assumptions and no 64-load gather per invocation.
+            ir.WriteSharedU32Scratch(ir.Imm32(0), byte_offset(invocation_index));
             ir.Barrier();
-            IR::U32 lo = ir.Imm32(0);
-            IR::U32 hi = ir.Imm32(0);
-            for (u32 i = 0; i < std::min(num_threads, 64u); ++i) {
-                const auto bit_value = load_lane(ir.Imm32(i));
-                const auto shifted = ir.ShiftLeftLogical(bit_value, ir.Imm32(i & 31));
-                if (i < 32) {
-                    lo = ir.BitwiseOr(lo, shifted);
-                } else {
-                    hi = ir.BitwiseOr(hi, shifted);
-                }
-            }
+            const auto half_base = ir.BitwiseAnd(invocation_index, ir.Imm32(~31u));
+            const IR::U32 bit{ir.Select(IR::U1{inst->Arg(0)}, ir.Imm32(1), ir.Imm32(0))};
+            const auto shifted = ir.ShiftLeftLogical(bit, ir.BitwiseAnd(lane, ir.Imm32(31)));
+            ir.AtomicOrSharedU32Scratch(byte_offset(half_base), shifted);
+            ir.Barrier();
+            const auto lo = load_lane(ir.Imm32(0));
+            const auto hi = load_lane(ir.Imm32(32));
             const auto mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(mask);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+#include "shader_recompiler/ir/shared_memory.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
 namespace Shader::Backend::SPIRV {
@@ -184,8 +185,11 @@ Id EmitSharedAtomicAnd64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicAnd);
 }
 
-Id EmitSharedAtomicOr32(EmitContext& ctx, Id offset, Id value) {
-    return SharedAtomicB32(ctx, offset, value, &Sirit::Module::OpAtomicOr);
+Id EmitSharedAtomicOr32(EmitContext& ctx, IR::Inst* inst, Id offset, Id value) {
+    const bool scratch = inst->Flags<SharedMemory::Flags>().is_scratch.Value();
+    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32, scratch);
+    const auto [scope, semantics] = SharedAtomicArgs(ctx);
+    return ctx.OpAtomicOr(ctx.U32[1], pointer, scope, semantics, value);
 }
 
 Id EmitSharedAtomicOr64(EmitContext& ctx, Id offset, Id value) {

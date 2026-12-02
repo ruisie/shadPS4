@@ -340,6 +340,11 @@ void IREmitter::WriteSharedU32Scratch(const U32& value, const U32& offset) {
     WriteShared(32, value, offset, false, true);
 }
 
+void IREmitter::AtomicOrSharedU32Scratch(const U32& offset, const U32& value) {
+    const SharedMemory::Flags flags{false, true};
+    Inst<U32>(Opcode::SharedAtomicOr32, Flags{flags}, offset, value);
+}
+
 U32U64 IREmitter::SharedAtomicIAdd(const U32& address, const U32U64& data, bool is_gds) {
     switch (data.Type()) {
     case Type::U32:

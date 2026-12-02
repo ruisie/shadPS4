@@ -105,6 +105,7 @@ public:
     [[nodiscard]] U32 LoadSharedU32Scratch(const U32& offset);
     [[nodiscard]] U64 LoadSharedU64Scratch(const U32& offset);
     void WriteSharedU32Scratch(const U32& value, const U32& offset);
+    void AtomicOrSharedU32Scratch(const U32& offset, const U32& value);
 
     [[nodiscard]] U32U64 SharedAtomicIAdd(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicISub(const U32& address, const U32U64& data, bool is_gds);
