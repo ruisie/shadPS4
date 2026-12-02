@@ -622,6 +622,10 @@ void Rasterizer::ResetBindings(bool is_compute) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
         runtime.AccessBuffer(buffer, offset, size, dst_stage, src_access);
+        if (buffer != buffer_cache.GetGdsBuffer() &&
+            (src_access & vk::AccessFlagBits2::eShaderWrite)) {
+            buffer_cache.StampGpuWrite(buffer->CpuAddr() + offset, size);
+        }
     }
     bound_images.clear();
     bound_buffers.clear();
@@ -1310,6 +1314,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                                          VideoCore::ObtainBufferFlags::IsWritten);
     }();
     runtime.FillBuffer(buffer, offset, num_bytes, value);
+    if (!is_gds) {
+        buffer_cache.StampGpuWrite(address, num_bytes);
+    }
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -1344,6 +1351,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         .size = num_bytes,
     };
     runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
+    if (!dst_gds) {
+        buffer_cache.StampGpuWrite(dst, num_bytes);
+    }
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {

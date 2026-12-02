@@ -5,7 +5,7 @@
 #include <limits>
 #include <random>
 #include <gtest/gtest.h>
-#include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/gpu_write_ranges.h"
 
 TEST(RangeGeneration, RetireOnlyCompletedWrites) {
     VideoCore::RangeMap<u64> writes;
@@ -72,4 +72,53 @@ TEST(RangeGeneration, InvalidAndEmptyRanges) {
         EXPECT_EQ(value, 1u);
     });
     EXPECT_EQ(count, 1u);
+}
+
+TEST(GpuWriteRanges, OlderReadbackDoesNotRetireNewerWrites) {
+    VideoCore::GpuWriteRanges writes;
+    writes.Stamp(0, 8192);
+    const auto old = writes.Capture();
+    writes.Stamp(4096 + 16, 16);
+    std::vector<std::pair<VAddr, VAddr>> copied;
+    writes.Consume(0, 8192, old, [&](VAddr start, VAddr end) {
+        copied.emplace_back(start, end);
+    });
+    ASSERT_EQ(copied.size(), 2u);
+    EXPECT_EQ(copied[0], (std::pair<VAddr, VAddr>{0, 4112}));
+    EXPECT_EQ(copied[1], (std::pair<VAddr, VAddr>{4128, 8192}));
+    copied.clear();
+    writes.ForEachCleanPage(0, 8192, 4096, [&](VAddr start, u64 size) {
+        copied.emplace_back(start, start + size);
+    });
+    ASSERT_EQ(copied.size(), 1u);
+    EXPECT_EQ(copied[0], (std::pair<VAddr, VAddr>{0, 4096}));
+    copied.clear();
+    writes.Consume(0, 8192, old, [&](VAddr start, VAddr end) {
+        copied.emplace_back(start, end);
+    });
+    EXPECT_TRUE(copied.empty());
+    writes.Consume(0, 8192, writes.Capture(), [&](VAddr start, VAddr end) {
+        copied.emplace_back(start, end);
+    });
+    ASSERT_EQ(copied.size(), 1u);
+    EXPECT_EQ(copied[0], (std::pair<VAddr, VAddr>{4112, 4128}));
+}
+
+TEST(GpuWriteRanges, AdjacentPendingBytesKeepPageDirty) {
+    VideoCore::GpuWriteRanges writes;
+    writes.Stamp(1, 1);
+    writes.Stamp(4095, 2);
+    writes.Stamp(8192, 1);
+    writes.Discard(1, 1);
+    size_t clean_bytes = 0;
+    writes.ForEachCleanPage(0, 12288, 4096, [&](VAddr, u64 size) {
+        clean_bytes += size;
+    });
+    EXPECT_EQ(clean_bytes, 0u);
+    writes.Discard(4095, 2);
+    writes.ForEachCleanPage(0, 12288, 4096, [&](VAddr start, u64 size) {
+        EXPECT_EQ(start, 0u);
+        clean_bytes += size;
+    });
+    EXPECT_EQ(clean_bytes, 8192u);
 }

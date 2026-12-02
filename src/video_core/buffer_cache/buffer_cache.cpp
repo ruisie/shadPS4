@@ -128,8 +128,9 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
 }
 
 void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write) {
+    std::scoped_lock lock{gpu_write_mutex};
+    gpu_modified_ranges.Discard(device_addr, size);
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
-    gpu_modified_ranges.Subtract(device_addr, size);
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
@@ -165,7 +166,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
-    memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
+    u64 snapshot;
+    {
+        std::scoped_lock lock{gpu_write_mutex};
+        snapshot = gpu_modified_ranges.Capture();
         const auto add_download = [&](VAddr start, VAddr end) {
             const u64 new_offset = start - arena_base;
             const u64 new_size = end - start;
@@ -179,9 +183,8 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
             constexpr u64 mask = ~(align - 1ULL);
             total_size_bytes += (new_size + align - 1) & mask;
         };
-        gpu_modified_ranges.ForEachInRange(address, size, add_download);
-        gpu_modified_ranges.Subtract(address, size);
-    });
+        gpu_modified_ranges.ForEachInRange(device_addr, size, add_download);
+    }
     if (total_size_bytes == 0) {
         return;
     }
@@ -192,15 +195,25 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     runtime.CopyBuffer(arena, download.buffer, copies);
 
-    const auto write_data = [this, arena_base, device_addr, size, download, async,
+    const auto write_data = [this, arena_base, device_addr, size, download, async, snapshot,
                              copies = std::move(copies)] {
         download.Invalidate();
-        for (const auto& copy : copies) {
-            auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-            memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                    copy.size);
+        {
+            std::scoped_lock lock{gpu_write_mutex};
+            for (const auto& copy : copies) {
+                const VAddr copy_start = arena_base + copy.srcOffset;
+                gpu_modified_ranges.Consume(copy_start, copy.size, snapshot,
+                    [&](VAddr start, VAddr end) {
+                        const auto src_offset = copy.dstOffset - download.offset + start - copy_start;
+                        memory->TryWriteBacking(std::bit_cast<u8*>(start),
+                                                download.mapped + src_offset, end - start);
+                    });
+            }
+            gpu_modified_ranges.ForEachCleanPage(device_addr, size, BYTES_PER_PAGE,
+                [&](VAddr start, u64 length) {
+                    memory_tracker->UnmarkRegionAsGpuModified(start, length, false);
+                });
         }
-        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
 
         if (async) {
             staging_pool.FreeDeferred(download);
@@ -211,6 +224,8 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         scheduler.DeferOperation(std::move(write_data));
     } else {
         scheduler.Finish();
+        // Retire earlier deferred copies before publishing this synchronous snapshot.
+        scheduler.PopPendingOperations();
         write_data();
     }
 }
@@ -237,7 +252,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (is_written) {
-        gpu_modified_ranges.Add(device_addr, size);
+        StampGpuWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
 }
@@ -263,8 +278,13 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
 
 void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
     texture_cache.MarkAsMaybeGpuDirty(addr, size);
+    StampGpuWrite(addr, size);
+}
+
+void BufferCache::StampGpuWrite(VAddr addr, u64 size) {
+    std::scoped_lock lock{gpu_write_mutex};
+    gpu_modified_ranges.Stamp(addr, size);
     memory_tracker->MarkRegionAsGpuModified(addr, size);
-    gpu_modified_ranges.Add(addr, size);
 }
 
 void BufferCache::ReadEdgeImagePages(const Image& image) {
@@ -292,9 +312,13 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
         constexpr u64 mask = ~(align - 1ULL);
         total_size_bytes += (new_size + align - 1) & mask;
     };
-    gpu_modified_ranges.ForEachInRange(page_start, image_addr - page_start, add_download);
-    gpu_modified_ranges.ForEachInRange(image_end, page_end - image_end, add_download);
-    gpu_modified_ranges.Subtract(page_start, page_end - page_start);
+    u64 snapshot;
+    {
+        std::scoped_lock lock{gpu_write_mutex};
+        snapshot = gpu_modified_ranges.Capture();
+        gpu_modified_ranges.ForEachInRange(page_start, image_addr - page_start, add_download);
+        gpu_modified_ranges.ForEachInRange(image_end, page_end - image_end, add_download);
+    }
     if (total_size_bytes == 0) {
         return;
     }
@@ -307,14 +331,19 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
     scheduler.EndRendering();
     runtime.CopyBuffer(buffer, download.buffer, copies);
     scheduler.DeferOperation(
-        [this, base = buffer->CpuAddr(), download, copies = std::move(copies)]() {
+        [this, base = buffer->CpuAddr(), download, snapshot, copies = std::move(copies)]() {
             download.Invalidate();
-            auto* memory = Core::Memory::Instance();
-            for (const auto& copy : copies) {
-                const VAddr copy_device_addr = base + copy.srcOffset;
-                const u64 dst_offset = copy.dstOffset - download.offset;
-                memory->TryWriteBacking(std::bit_cast<u8*>(copy_device_addr),
-                                        download.mapped + dst_offset, copy.size);
+            {
+                std::scoped_lock lock{gpu_write_mutex};
+                for (const auto& copy : copies) {
+                    const VAddr copy_start = base + copy.srcOffset;
+                    gpu_modified_ranges.Consume(copy_start, copy.size, snapshot,
+                        [&](VAddr start, VAddr end) {
+                            const u64 src_offset = copy.dstOffset - download.offset + start - copy_start;
+                            memory->TryWriteBacking(std::bit_cast<u8*>(start),
+                                                    download.mapped + src_offset, end - start);
+                        });
+                }
             }
             staging_pool.FreeDeferred(download);
         });
