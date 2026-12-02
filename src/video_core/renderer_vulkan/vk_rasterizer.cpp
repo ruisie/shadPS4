@@ -322,6 +322,34 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     ResetBindings(false);
 }
 
+void Rasterizer::DispatchOrderedWorkgroups(const std::array<u32, 3>& dimensions) {
+    const auto cmdbuf = scheduler.CommandBuffer();
+    // Order whole workgroups at the command level. Unlike a storage-buffer
+    // spin loop, this has no dependency on inter-workgroup forward progress.
+    const vk::MemoryBarrier2 barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+    };
+    const vk::DependencyInfo dependency{
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &barrier,
+    };
+    bool first = true;
+    for (u32 z = 0; z < dimensions[2]; ++z) {
+        for (u32 y = 0; y < dimensions[1]; ++y) {
+            for (u32 x = 0; x < dimensions[0]; ++x) {
+                if (!first) {
+                    cmdbuf.pipelineBarrier2(dependency);
+                }
+                first = false;
+                cmdbuf.dispatchBase(x, y, z, 1, 1, 1);
+            }
+        }
+    }
+}
+
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
 
@@ -335,8 +363,14 @@ void Rasterizer::DispatchDirect() {
     }
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
-    if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
+    if (!cs.serial_ordered_count && ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
         return;
+    }
+    if (cs.serial_ordered_count) {
+        ordered_dispatch_dimensions = {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z};
+        if (std::ranges::find(ordered_dispatch_dimensions, 0u) != ordered_dispatch_dimensions.end()) {
+            return;
+        }
     }
 
     if (!BindResources(pipeline)) {
@@ -353,30 +387,7 @@ void Rasterizer::DispatchDirect() {
     const auto cmdbuf = scheduler.CommandBuffer();
     scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     if (cs.serial_ordered_count) {
-        // Order whole workgroups at the command level. Unlike a storage-buffer
-        // spin loop, this has no dependency on inter-workgroup forward progress.
-        const vk::MemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-        };
-        const vk::DependencyInfo dependency{
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &barrier,
-        };
-        bool first = true;
-        for (u32 z = 0; z < cs_program.dim_z; ++z) {
-            for (u32 y = 0; y < cs_program.dim_y; ++y) {
-                for (u32 x = 0; x < cs_program.dim_x; ++x) {
-                    if (!first) {
-                        cmdbuf.pipelineBarrier2(dependency);
-                    }
-                    first = false;
-                    cmdbuf.dispatchBase(x, y, z, 1, 1, 1);
-                }
-            }
-        }
+        DispatchOrderedWorkgroups(ordered_dispatch_dimensions);
     } else {
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     }
@@ -397,12 +408,47 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         return;
     }
 
+    if (pipeline->GetStage(Shader::SwStage::Compute).serial_ordered_count) {
+        // Snapshot the GPU-produced arguments, not the potentially stale CPU
+        // backing. Do this before descriptor allocation: Finish submits and
+        // invalidates the previous command buffer's bindings.
+        constexpr u64 bytes = sizeof(ordered_dispatch_dimensions);
+        ASSERT_MSG(size >= bytes && address <= std::numeric_limits<VAddr>::max() - offset &&
+                       (address + offset) % sizeof(u32) == 0 &&
+                       IsMapped(address + offset, bytes),
+                   "Invalid indirect ordered-count dispatch arguments");
+        const auto [args, src_offset] = buffer_cache.ObtainBuffer(address + offset, bytes);
+        auto& staging = runtime.GetStagingPool();
+        const auto download = staging.Request(bytes, VideoCore::MemoryType::HostCached, 16, true);
+        const std::array copies{vk::BufferCopy{src_offset, download.offset, bytes}};
+        runtime.CopyBuffer(args, download.buffer, copies);
+        scheduler.Finish();
+        download.Invalidate();
+        std::memcpy(ordered_dispatch_dimensions.data(), download.mapped, bytes);
+        staging.FreeDeferred(download);
+        scheduler.PopPendingOperations();
+        if (std::ranges::find(ordered_dispatch_dimensions, 0u) != ordered_dispatch_dimensions.end()) {
+            return;
+        }
+        if (!BindResources(pipeline)) {
+            return;
+        }
+        if (needs_barrier) {
+            runtime.FlushBarriers();
+        }
+        scheduler.EndRendering();
+        pipeline->BindResources(set_writes, push_data);
+        scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+        DispatchOrderedWorkgroups(ordered_dispatch_dimensions);
+        DebugState.IncDispatch();
+        ResetBindings(true);
+        return;
+    }
+
     if (!BindResources(pipeline)) {
         return;
     }
 
-    ASSERT_MSG(!pipeline->GetStage(Shader::SwStage::Compute).serial_ordered_count,
-               "Indirect ordered-count dispatch not implemented");
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
@@ -835,8 +881,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), src_access);
             } else if (desc.buffer_type == Shader::BufferType::OrderedCountDispatch) {
                 auto& stream = buffer_cache.GetStreamBuffer();
-                const auto& regs = liverpool->GetCsRegs();
-                const std::array<u32, 2> dimensions{regs.dim_x, regs.dim_y};
+                const std::array<u32, 2> dimensions{ordered_dispatch_dimensions[0],
+                                                     ordered_dispatch_dimensions[1]};
                 const auto offset = stream.Copy(dimensions.data(), sizeof(dimensions), alignment);
                 buffer_infos.emplace_back(stream.Handle(), offset, sizeof(dimensions));
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
@@ -873,7 +919,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else if (desc.buffer_type == Shader::BufferType::SharedMemory) {
                 auto& lds_buffer = buffer_cache.GetStreamBuffer();
                 const auto& cs_program = liverpool->GetCsRegs();
-                const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
+                const auto groups = stage.serial_ordered_count
+                    ? u64{ordered_dispatch_dimensions[0]} * ordered_dispatch_dimensions[1] *
+                          ordered_dispatch_dimensions[2]
+                    : u64{cs_program.NumWorkgroups()};
+                const auto lds_size = cs_program.SharedMemSize() * groups;
                 const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
                 std::memset(data, 0, lds_size);
                 lds_buffer.Commit();
