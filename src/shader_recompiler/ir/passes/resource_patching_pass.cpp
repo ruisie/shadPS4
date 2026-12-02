@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include "core/emulator_settings.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -957,6 +958,17 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     Descriptors descriptors{info};
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
+        // Only lower constant-buffer loads whose descriptor cannot be flattened.
+        // Honor the existing explicit DMA opt-in and BDA capability checks.
+        if (inst.GetOpcode() == IR::Opcode::ReadConstBuffer &&
+            !inst.Flags<IR::BufferInstInfo>().sharp_source &&
+            EmulatorSettings.IsDirectMemoryAccessEnabled() && profile.support_bda &&
+            ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
+            inst.ReplaceOpcode(IR::Opcode::ReadConstBufferDma);
+            inst.SetFlags(u64{0});
+            continue;
+        }
         if (IsBufferInstruction(inst)) {
             PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {

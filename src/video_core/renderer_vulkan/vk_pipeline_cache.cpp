@@ -393,6 +393,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),
         .support_bda = instance_.IsBufferDeviceAddressSupported(),
+        .direct_memory_access_enabled = EmulatorSettings.IsDirectMemoryAccessEnabled(),
     };
     WarmUp();
 
