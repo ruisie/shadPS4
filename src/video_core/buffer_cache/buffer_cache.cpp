@@ -119,6 +119,130 @@ void BufferCache::TickFrame() {
     if (std::exchange(fault_process_pending, false)) {
         fault_manager->ProcessFaultBuffer();
     }
+    ReleaseUnmappedMemory();
+}
+
+void BufferCache::MapMemory(VAddr addr, u64 size) {
+    std::scoped_lock lock{unmapped_mutex};
+    unmapped_ranges.Subtract(addr, size);
+}
+
+void BufferCache::UnmapMemory(VAddr addr, u64 size) {
+    std::scoped_lock lock{unmapped_mutex};
+    unmapped_ranges.Add(addr, size);
+    release_pending = true;
+}
+
+bool BufferCache::IsFullyUnmapped(VAddr addr, u64 size) {
+    std::scoped_lock lock{unmapped_mutex};
+    return unmapped_ranges.Contains(addr, size);
+}
+
+void BufferCache::ReleaseUnmappedMemory() {
+    {
+        std::scoped_lock lock{unmapped_mutex};
+        if (!release_pending) {
+            return;
+        }
+    }
+
+    // Retire the previous commands and callbacks before changing residency.
+    // In particular, old BDA addresses may still refer to migrated arenas.
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
+    // A completed DMA-fault callback may have recorded new binds. Submit those on
+    // the next normal flush before attempting to release their backing.
+    if (!pending_binds.empty()) {
+        return;
+    }
+    IntervalList<Backing> released;
+    std::vector<vk::DeviceMemory> allocations;
+    {
+        std::scoped_lock lock{unmapped_mutex};
+        release_pending = false;
+        unmapped_ranges.ForEach([&](VAddr start, VAddr end) {
+            const u64 first = Common::AlignUp(start, block_size) >> block_shift;
+            const u64 last = end >> block_shift;
+            resident_ranges.ForEachInRange(first, last, [&](const Backing& backing) {
+                released.Add(backing.SubRange(std::max(first, backing.start),
+                                              std::min(last, backing.end)));
+            });
+        });
+        for (const Backing& range : released) {
+            const VAddr addr = range.start << block_shift;
+            const u64 size = (range.end - range.start) << block_shift;
+            UnmarkRegionAsGpuModified(addr, size, true);
+            resident_ranges.Subtract(range.start, range.end);
+            auto it = backing_blocks.find(static_cast<VkDeviceMemory>(range.memory));
+            ASSERT(it != backing_blocks.end() && it->second >= range.end - range.start);
+            it->second -= range.end - range.start;
+            if (it->second == 0) {
+                allocations.push_back(range.memory);
+                backing_blocks.erase(it);
+            }
+        }
+    }
+
+    if (released.Empty()) {
+        return;
+    }
+
+    // No guest command is recorded until the unbind is complete. The subsequent
+    // BDA clear is ordered before the next guest command on this same GPU thread.
+    // Unbind every arena alias, not merely the current address_space entry. Unbinding
+    // a previously unbound portion is harmless; old BDA addresses cannot survive.
+    std::vector<ArenaBinds> unbinds;
+    for (const auto& arena : arenas) {
+        ArenaBinds entry{.arena = &arena};
+        const u64 first = arena.cpu_addr >> block_shift;
+        const u64 last = (arena.cpu_addr + arena.size_bytes) >> block_shift;
+        released.ForEachInRange(first, last, [&](const Backing& range) {
+            const u64 start = std::max(first, range.start);
+            const u64 end = std::min(last, range.end);
+            entry.binds.emplace_back(vk::SparseMemoryBind{
+                .resourceOffset = (start - first) << block_shift,
+                .size = (end - start) << block_shift,
+            });
+        });
+        if (!entry.binds.empty()) {
+            unbinds.push_back(std::move(entry));
+        }
+    }
+    std::vector<vk::SparseBufferMemoryBindInfo> binds;
+    binds.reserve(unbinds.size());
+    for (const auto& entry : unbinds) {
+        binds.emplace_back(vk::SparseBufferMemoryBindInfo{
+            .buffer = entry.arena->Handle(),
+            .bindCount = static_cast<u32>(entry.binds.size()),
+            .pBinds = entry.binds.data(),
+        });
+    }
+    const u64 tick = memory_semaphore.NextTick();
+    const auto semaphore = memory_semaphore.Handle();
+    const vk::TimelineSemaphoreSubmitInfo timeline{
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &tick,
+    };
+    const vk::BindSparseInfo info{
+        .pNext = &timeline,
+        .bufferBindCount = static_cast<u32>(binds.size()),
+        .pBufferBinds = binds.data(),
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &semaphore,
+    };
+    {
+        std::scoped_lock lock{Vulkan::Scheduler::submit_mutex};
+        const auto result = instance.GetGraphicsQueue().bindSparse(info);
+        ASSERT_MSG(result == vk::Result::eSuccess, "Sparse unbind failed");
+    }
+    memory_semaphore.Wait(tick);
+    for (const Backing& range : released) {
+        runtime.FillBuffer(bda_pagetable_buffer.get(), range.start * sizeof(vk::DeviceAddress),
+                           (range.end - range.start) * sizeof(vk::DeviceAddress), 0);
+    }
+    for (const auto allocation : allocations) {
+        instance.GetDevice().freeMemory(allocation);
+    }
 }
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
@@ -414,7 +538,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     for (u32 page = 0; page < (first_size >> ARENA_PAGE_BITS); ++page) {
         address_space[base_page + page] = new_arena;
     }
-    base_page = last_page;
+    base_page = last_arena ? last_arena->cpu_addr >> ARENA_PAGE_BITS : last_page;
     for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
         address_space[base_page + page] = new_arena;
     }
@@ -443,6 +567,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         .memoryTypeIndex = arena_memory_type_index,
     };
     const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    backing_blocks.emplace(static_cast<VkDeviceMemory>(device_memory), resident_blocks);
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =

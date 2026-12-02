@@ -176,6 +176,9 @@ void FaultManager::ProcessFaultBuffer() {
                 address / sparse_pagesize >= sparse_num_pages) {
                 continue;
             }
+            if (buffer_cache.IsFullyUnmapped(address, sparse_pagesize)) {
+                continue;
+            }
             fault_ranges.Add(address, sparse_pagesize);
             LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", address);
         }

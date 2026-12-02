@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <boost/container/small_vector.hpp>
 
 #include "common/enum.h"
@@ -91,6 +92,9 @@ public:
     }
 
     void TickFrame();
+    void MapMemory(VAddr addr, u64 size);
+    void UnmapMemory(VAddr addr, u64 size);
+    bool IsFullyUnmapped(VAddr addr, u64 size);
 
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false);
@@ -147,6 +151,7 @@ private:
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+    void ReleaseUnmappedMemory();
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
 
@@ -190,6 +195,10 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    std::unordered_map<VkDeviceMemory, u64> backing_blocks;
+    std::mutex unmapped_mutex;
+    RangeSet unmapped_ranges;
+    bool release_pending{};
 
     u32 arena_memory_type_index{};
     u32 block_size{};
