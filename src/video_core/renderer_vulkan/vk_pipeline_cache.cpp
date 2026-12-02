@@ -394,6 +394,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),
         .support_bda = instance_.IsBufferDeviceAddressSupported(),
         .direct_memory_access_enabled = EmulatorSettings.IsDirectMemoryAccessEnabled(),
+        .force_compute_wave64 = instance.IsSubgroupSize64Supported(),
     };
     WarmUp();
 
@@ -692,8 +693,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const auto shader_profile = info.hw_stage == HwStage::Compute ? profile.ForCompute() : profile;
+    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, shader_profile);
+    auto spv = Shader::Backend::SPIRV::EmitSPIRV(shader_profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;

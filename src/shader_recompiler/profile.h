@@ -56,6 +56,16 @@ struct Profile {
     bool fast_shader_math{};
     bool support_bda{};
     bool direct_memory_access_enabled{};
+    // The compute pipeline can explicitly require wave64 even on a native wave32 device.
+    bool force_compute_wave64{};
+
+    constexpr Profile ForCompute() const {
+        Profile result = *this;
+        if (force_compute_wave64) {
+            result.subgroup_size = 64;
+        }
+        return result;
+    }
 
     bool operator==(const Profile&) const = default;
 };
