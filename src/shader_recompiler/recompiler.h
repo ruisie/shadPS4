@@ -40,6 +40,11 @@ struct PreparedProgram {
     std::optional<Gcn::CFG> cfg;
 };
 
+[[nodiscard]] std::unique_ptr<PreparedProgram> DecodeProgram(
+    std::span<const u32> code, Info& info, std::span<const u32> binary = {});
+void PrepareDecodedProgram(PreparedProgram& prepared, Pools& pools,
+                           RuntimeInfo& runtime_info, const Profile& profile);
+
 [[nodiscard]] std::unique_ptr<PreparedProgram> PrepareProgram(
     const std::span<const u32>& code, Pools& pools, Info& info,
     RuntimeInfo& runtime_info, const Profile& profile, std::span<const u32> binary = {});

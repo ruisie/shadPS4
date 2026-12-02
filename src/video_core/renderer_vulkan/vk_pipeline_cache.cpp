@@ -614,8 +614,20 @@ bool PipelineCache::RefreshGraphicsStages() {
                          params.hash, vertex_params.hash);
                 DumpShader(params.code, params.hash, HwStage::Fragment, 0, "bin");
                 DumpShader(vertex_params.code, vertex_params.hash, HwStage::Vertex, 0, "bin");
+                // Decode only from an owned snapshot on the worker. Resource discovery
+                // and guest-memory reads stay on the submitting thread.
+                const auto vertex_payload = vertex_params.binary.empty()
+                                                ? vertex_params.code : vertex_params.binary;
+                std::vector<u32> vertex_binary(vertex_payload.begin(), vertex_payload.end());
+                auto vertex_decode = std::async(std::launch::async | std::launch::deferred,
+                    [binary = std::move(vertex_binary), count = vertex_params.code.size(),
+                     &info = vertex->info]() {
+                        const std::span<const u32> payload{binary};
+                        return Shader::DecodeProgram(payload.first(count), info, payload);
+                    });
                 auto prepared = Shader::PrepareProgram(params.code, *fragment_pools, fragment->info,
                                                         fragment_runtime, profile, params.binary);
+                auto vertex_prepared = vertex_decode.get();
                 const auto start = binding;
                 auto job = std::async(std::launch::async | std::launch::deferred,
                     [this, prepared = std::move(prepared), &fragment_pools,
@@ -627,9 +639,7 @@ bool PipelineCache::RefreshGraphicsStages() {
                     });
                 // Both stages own independent IR and descriptors. No guest pointers
                 // are dereferenced by the worker; only this thread runs preparation.
-                auto vertex_prepared = Shader::PrepareProgram(
-                    vertex_params.code, pools, vertex->info, vertex_runtime, profile,
-                    vertex_params.binary);
+                Shader::PrepareDecodedProgram(*vertex_prepared, pools, vertex_runtime, profile);
                 auto [fragment_spv, final_runtime, fragment_end] = job.get();
                 binding = fragment_end;
                 const auto vertex_start = binding;

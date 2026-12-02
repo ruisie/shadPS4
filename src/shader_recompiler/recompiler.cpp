@@ -211,10 +211,8 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
     return new_program;
 }
 
-std::unique_ptr<PreparedProgram> PrepareProgram(const std::span<const u32>& code,
-                                                Pools& pools, Info& info,
-                                                RuntimeInfo& runtime_info, const Profile& profile,
-                                                std::span<const u32> binary) {
+std::unique_ptr<PreparedProgram> DecodeProgram(std::span<const u32> code, Info& info,
+                                               std::span<const u32> binary) {
     // Ensure first instruction is expected.
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] != token_mov_vcchi) {
@@ -232,12 +230,19 @@ std::unique_ptr<PreparedProgram> PrepareProgram(const std::span<const u32>& code
         program.ins_list.emplace_back(decoder.decodeInstruction(slice));
     }
 
-    // Clear any previous pooled data.
-    pools.ReleaseContents();
-
-    // Create control flow graph
+    // Resolve static jump tables before dropping the input binary span.
     auto& cfg = prepared->cfg.emplace(prepared->gcn_blocks, program.ins_list,
                                       binary.empty() ? code : binary);
+    cfg.code = {};
+    return prepared;
+}
+
+void PrepareDecodedProgram(PreparedProgram& prepared, Pools& pools,
+                           RuntimeInfo& runtime_info, const Profile& profile) {
+    auto& program = prepared.program;
+    auto& cfg = *prepared.cfg;
+    auto& info = program.info;
+    pools.ReleaseContents();
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
 
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
@@ -276,9 +281,14 @@ std::unique_ptr<PreparedProgram> PrepareProgram(const std::span<const u32>& code
     Shader::Optimization::FlattenExtendedUserdataPass(program);
     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
-    // Static jump tables were resolved while building the CFG. Drop the guest
-    // code span before handing the graph to any host worker.
-    cfg.code = {};
+}
+
+std::unique_ptr<PreparedProgram> PrepareProgram(const std::span<const u32>& code,
+                                                Pools& pools, Info& info,
+                                                RuntimeInfo& runtime_info, const Profile& profile,
+                                                std::span<const u32> binary) {
+    auto prepared = DecodeProgram(code, info, binary);
+    PrepareDecodedProgram(*prepared, pools, runtime_info, profile);
     return prepared;
 }
 
