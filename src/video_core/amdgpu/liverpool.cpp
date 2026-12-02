@@ -1011,43 +1011,52 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     while (!acb.empty()) {
         ProcessCommands();
 
-        auto* header = reinterpret_cast<const PM4Header*>(acb.data());
-        u32 next_dw_off = header->type3.NumWords() + 1;
-
-        // If we have a buffered packet, use it.
-        if (queue.tmp_dwords > 0) [[unlikely]] {
-            header = reinterpret_cast<const PM4Header*>(queue.tmp_packet.data());
-            next_dw_off = header->type3.NumWords() + 1 - queue.tmp_dwords;
-            std::memcpy(queue.tmp_packet.data() + queue.tmp_dwords, acb.data(),
-                        next_dw_off * sizeof(u32));
-            queue.tmp_dwords = 0;
+        Pm4RingPacket packet;
+        if constexpr (is_indirect) {
+            // Indirect buffers are bounded, independent streams; a malformed IB
+            // cannot consume or contaminate the parent ring's partial packet.
+            const auto count = Pm4PacketDwords(acb.front());
+            if (!count || count > acb.size()) {
+                LOG_ERROR(Render, "Malformed compute indirect PM4 packet");
+                break;
+            }
+            packet = {acb.first(count), count, false};
+        } else {
+            packet = queue.packet_assembler.Read(acb);
         }
-
-        // If the packet is split across ring boundary, buffer until next submission
-        if (next_dw_off > acb.size()) [[unlikely]] {
-            std::memcpy(queue.tmp_packet.data(), acb.data(), acb.size_bytes());
-            queue.tmp_dwords = acb.size();
+        const auto next_dw_off = static_cast<u32>(packet.consumed);
+        if (packet.invalid || packet.words.empty()) {
+            if (packet.invalid) {
+                LOG_ERROR(Render, "Reserved PM4 packet type in compute ring");
+            }
             if constexpr (!is_indirect) {
-                *queue.read_addr += acb.size();
-                *queue.read_addr %= queue.ring_size_dw;
+                *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
             }
             break;
         }
-
-        if (header->type == 2) {
-            // Type-2 packet are used for padding purposes
-            next_dw_off = 1;
+        const auto* header = reinterpret_cast<const PM4Header*>(packet.words.data());
+        const auto write_register = [&](size_t reg, u32 value) {
+            constexpr u32 cs_base = Regs::ShRegWordOffset + 0x200;
+            constexpr u32 cs_end = cs_base + sizeof(ComputeProgram) / sizeof(u32);
+            if (reg >= cs_base && reg < cs_end) {
+                auto* cs = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state);
+                cs[reg - cs_base] = value;
+            } else {
+                regs.reg_array[reg] = value;
+            }
+        };
+        if (header->type == 0 || header->type == 2) {
+            if (header->type == 0) {
+                const auto result = ApplyPm4Type0(packet.words, regs.reg_array.size(), write_register);
+                if (result.status != Type0Status::Applied) {
+                    LOG_ERROR(Render, "Invalid compute PM4 type-0 register range");
+                }
+            }
             acb = NextPacket(acb, next_dw_off);
             if constexpr (!is_indirect) {
-                *queue.read_addr += next_dw_off;
-                *queue.read_addr %= queue.ring_size_dw;
+                *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
             }
             continue;
-        }
-
-        if (header->type != 3) {
-            // No other types of packets were spotted so far
-            UNREACHABLE_MSG("Invalid PM4 type {}", header->type.Value());
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
@@ -1136,24 +1145,31 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 break;
             }
             const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
-            while (!rewind->Valid()) {
+            // A split REWIND packet's copied valid bit may be stale while
+            // the producer updates the original ring word.
+            const u32* live_word = &rewind->raw;
+            if constexpr (!is_indirect) {
+                const u64 buffered = packet.words.size() - packet.consumed;
+                const u64 offset = (u64{*queue.read_addr} + queue.ring_size_dw -
+                                    buffered % queue.ring_size_dw + 1) % queue.ring_size_dw;
+                live_word = reinterpret_cast<const u32*>(queue.map_addr) + offset;
+            }
+            while ((std::atomic_ref<u32>{const_cast<u32&>(*live_word)}.load(
+                        std::memory_order_acquire) >> 31) == 0) {
                 YIELD_ASC(vqid);
             }
             break;
         }
         case PM4ItOpcode::SetShReg: {
             const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-            const auto set_size = (header->type3.NumWords() - 1) * sizeof(u32);
-
-            if (set_data->reg_offset >= 0x200 &&
-                set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                ASSERT(set_size <= sizeof(ComputeProgram));
-                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
-                             (set_data->reg_offset - 0x200);
-                std::memcpy(addr, header + 2, set_size);
-            } else {
-                std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                            header + 2, set_size);
+            const size_t first = Regs::ShRegWordOffset + set_data->reg_offset.Value();
+            const auto values = packet.words.subspan(2);
+            if (first >= regs.reg_array.size() || values.size() > regs.reg_array.size() - first) {
+                LOG_ERROR(Render, "Invalid compute SetShReg register range");
+                break;
+            }
+            for (size_t i = 0; i < values.size(); ++i) {
+                write_register(first + i, values[i]);
             }
             break;
         }
@@ -1193,6 +1209,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* dispatch_indirect =
                 reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
             auto& cs_program = GetCsRegs();
+            cs_program.dispatch_initiator = dispatch_indirect->dispatch_initiator;
             const auto ib_address = dispatch_indirect->Address<VAddr>();
             const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
             if (DebugState.DumpingCurrentReg()) {
@@ -1273,8 +1290,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         acb = NextPacket(acb, next_dw_off);
 
         if constexpr (!is_indirect) {
-            *queue.read_addr += next_dw_off;
-            *queue.read_addr %= queue.ring_size_dw;
+            *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
         }
     }
 

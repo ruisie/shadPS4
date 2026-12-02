@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <random>
+#include <gtest/gtest.h>
+#include "video_core/amdgpu/pm4_ring_packet.h"
+
+using namespace AmdGpu;
+
+TEST(Pm4RingPacket, ReassemblesAcrossThreeSubmissions) {
+    Pm4RingAssembler assembler;
+    const std::array<std::uint32_t, 7> packet{0xc0040000, 1, 2, 3, 4, 5, 0xbfffffff};
+    const std::span<const std::uint32_t> stream{packet};
+    auto r = assembler.Read(stream.first(2));
+    EXPECT_EQ(r.consumed, 2u);
+    EXPECT_TRUE(r.words.empty());
+    r = assembler.Read(stream.subspan(2, 1));
+    EXPECT_EQ(r.consumed, 1u);
+    EXPECT_TRUE(r.words.empty());
+    r = assembler.Read(stream.subspan(3));
+    EXPECT_EQ(r.consumed, 3u);
+    EXPECT_TRUE(std::ranges::equal(r.words, stream.first(6)));
+    r = assembler.Read(stream.last(1));
+    EXPECT_EQ(r.consumed, 1u);
+    EXPECT_TRUE(std::ranges::equal(r.words, stream.last(1)));
+}
+
+TEST(Pm4RingPacket, MaximumPacketAndRandomSplits) {
+    std::mt19937 rng(274);
+    for (unsigned trial = 0; trial < 1000; ++trial) {
+        const auto count = trial % 100 == 0 ? 16385u : 2u + rng() % 128u;
+        std::vector<std::uint32_t> packet(count);
+        packet[0] = static_cast<std::uint32_t>((count - 2) << 16);
+        for (size_t i = 1; i < count; ++i) {
+            packet[i] = rng();
+        }
+        Pm4RingAssembler assembler;
+        size_t cursor = 0;
+        while (cursor < count) {
+            const auto n = std::min<size_t>(1 + rng() % 73, count - cursor);
+            const auto r = assembler.Read(std::span<const std::uint32_t>{packet}.subspan(cursor, n));
+            ASSERT_FALSE(r.invalid);
+            ASSERT_EQ(r.consumed, n);
+            cursor += n;
+            if (cursor == count) {
+                EXPECT_TRUE(std::ranges::equal(r.words, packet));
+            } else {
+                EXPECT_TRUE(r.words.empty());
+            }
+        }
+    }
+}
+
+TEST(Pm4RingPacket, ReservedTypeDoesNotPoisonNextSubmission) {
+    Pm4RingAssembler assembler;
+    const std::array<std::uint32_t, 2> reserved{0x40000000, 0};
+    auto r = assembler.Read(reserved);
+    EXPECT_TRUE(r.invalid);
+    EXPECT_EQ(r.consumed, reserved.size());
+    const std::array<std::uint32_t, 1> padding{0xbfffffff};
+    r = assembler.Read(padding);
+    EXPECT_FALSE(r.invalid);
+    EXPECT_TRUE(std::ranges::equal(r.words, padding));
+}
