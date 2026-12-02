@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -27,16 +31,71 @@
 
 using namespace Xbyak::util;
 
-static Xbyak::CodeGenerator g_srt_codegen(32_MB);
-static const u8* g_srt_codegen_start = nullptr;
+// Adapted from SotC's growable walker storage. Published executable chunks never move.
+constexpr size_t WalkerChunkSize = 32_MB;
+constexpr size_t MaxWalkerChunks = 16;
+static std::array<std::unique_ptr<Xbyak::CodeGenerator>, MaxWalkerChunks> g_srt_chunks;
+static std::array<std::atomic<size_t>, MaxWalkerChunks> g_srt_chunk_sizes{};
+static std::atomic<size_t> g_srt_num_chunks{0};
+static std::mutex g_srt_codegen_mutex;
+
+namespace {
+static bool SrtWalkerSignalHandler(void* context, void* fault_address);
+}
 
 namespace Shader {
 
+// Caller holds g_srt_codegen_mutex. Do not deduplicate: upstream's fault handler
+// patches executable instructions in-place, so sharing identical walkers can
+// incorrectly share a fault-induced patch between independent shaders.
+static PFN_SrtWalker CommitWalkerCode(const u8* ptr, size_t size) {
+    if (!ptr || size == 0 || size > WalkerChunkSize) {
+        LOG_ERROR(Render_Recompiler, "Invalid SRT walker code size {}", size);
+        return nullptr;
+    }
+
+    size_t count = g_srt_num_chunks.load(std::memory_order_relaxed);
+    try {
+        if (count == 0 || size > WalkerChunkSize - g_srt_chunks[count - 1]->getSize()) {
+            if (count == MaxWalkerChunks) {
+                LOG_ERROR(Render_Recompiler, "SRT walker storage exhausted");
+                return nullptr;
+            }
+            auto chunk = std::make_unique<Xbyak::CodeGenerator>(WalkerChunkSize);
+            if (count == 0) {
+                constexpr u32 priority = 1;
+                Core::Signals::Instance()->RegisterAccessViolationHandler(SrtWalkerSignalHandler,
+                                                                          priority);
+            }
+            g_srt_chunks[count] = std::move(chunk);
+            ++count;
+            g_srt_num_chunks.store(count, std::memory_order_release);
+        }
+
+        auto& chunk = *g_srt_chunks[count - 1];
+        const auto func = chunk.getCurr<PFN_SrtWalker>();
+        const auto start = chunk.getSize();
+        try {
+            chunk.db(ptr, size);
+            chunk.ready();
+        } catch (const Xbyak::Error&) {
+            chunk.setSize(start);
+            throw;
+        }
+        g_srt_chunk_sizes[count - 1].store(chunk.getSize(), std::memory_order_release);
+        return func;
+    } catch (const Xbyak::Error& e) {
+        LOG_ERROR(Render_Recompiler, "SRT walker allocation failed: {}", e.what());
+        return nullptr;
+    } catch (const std::bad_alloc&) {
+        LOG_ERROR(Render_Recompiler, "SRT walker allocation failed: out of host memory");
+        return nullptr;
+    }
+}
+
 PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
-    const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
-    g_srt_codegen.db(ptr, size);
-    g_srt_codegen.ready();
-    return func_addr;
+    std::scoped_lock lock{g_srt_codegen_mutex};
+    return CommitWalkerCode(ptr, size);
 }
 
 } // namespace Shader
@@ -70,10 +129,16 @@ static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t code
 
 static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     // Only handle if the fault address is within the SRT code range
-    const u8* code_start = g_srt_codegen_start;
-    const u8* code_end = code_start + g_srt_codegen.getSize();
     const void* code = Common::GetRip(context);
-    if (code < code_start || code >= code_end) {
+    const auto rip = reinterpret_cast<uintptr_t>(code);
+    const size_t count = g_srt_num_chunks.load(std::memory_order_acquire);
+    bool in_walker = false;
+    for (size_t i = 0; i < count && !in_walker; ++i) {
+        const auto begin = reinterpret_cast<uintptr_t>(g_srt_chunks[i]->getCode());
+        const auto size = g_srt_chunk_sizes[i].load(std::memory_order_acquire);
+        in_walker = rip >= begin && rip - begin < size;
+    }
+    if (!in_walker) {
         return false; // Not in SRT code range
     }
 
@@ -634,22 +699,15 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
 }
 
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
-    Xbyak::CodeGenerator& c = g_srt_codegen;
-
     if (pass_info.srt_roots.empty()) {
         return;
     }
 
-    // Register the signal handler for SRT walker, if not already registered
-    if (g_srt_codegen_start == nullptr) {
-        g_srt_codegen_start = c.getCurr();
-        auto* signals = Core::Signals::Instance();
-        // Call after the memory invalidation handler
-        constexpr u32 priority = 1;
-        signals->RegisterAccessViolationHandler(SrtWalkerSignalHandler, priority);
-    }
-
-    info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
+    std::scoped_lock lock{g_srt_codegen_mutex};
+    // Generate into scratch memory first, before committing complete code.
+    // These walkers use only register-relative memory operands.
+    static Xbyak::CodeGenerator c(32_MB, Xbyak::DontSetProtectRWE);
+    c.reset();
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
 
@@ -658,10 +716,12 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     }
 
     c.ret();
-    c.ready();
-
-    info.srt_info.walker_func_size =
-        c.getCurr() - reinterpret_cast<const u8*>(info.srt_info.walker_func);
+    ASSERT_MSG(!c.hasUndefinedLabel(), "Unresolved SRT walker label");
+    info.srt_info.walker_func = CommitWalkerCode(c.getCode(), c.getSize());
+    // Never continue with a missing live walker and a partially populated flat buffer.
+    ASSERT_MSG(info.srt_info.walker_func, "Failed to allocate SRT walker for shader {:#x}",
+               info.pgm_hash);
+    info.srt_info.walker_func_size = c.getSize();
 
     if (EmulatorSettings.IsDumpShaders()) {
         DumpSrtProgram(info, reinterpret_cast<const u8*>(info.srt_info.walker_func),
