@@ -122,3 +122,18 @@ TEST(GpuWriteRanges, AdjacentPendingBytesKeepPageDirty) {
     });
     EXPECT_EQ(clean_bytes, 8192u);
 }
+
+TEST(GpuWriteRanges, PartialCpuUploadPreservesPendingGpuBytes) {
+    VideoCore::GpuWriteRanges writes;
+    writes.Stamp(0, 4096);
+    writes.Discard(16, 32);
+    writes.Stamp(4096, 8);
+    std::vector<std::pair<VAddr, VAddr>> uploads;
+    writes.ForEachCpuOwnedRange(0, 8192, [&](VAddr start, u64 size) {
+        uploads.emplace_back(start, start + size);
+    });
+    EXPECT_EQ(uploads, (std::vector<std::pair<VAddr, VAddr>>{{16, 48}, {4104, 8192}}));
+    size_t clean_bytes = 0;
+    writes.ForEachCleanPage(0, 8192, 4096, [&](VAddr, u64 size) { clean_bytes += size; });
+    EXPECT_EQ(clean_bytes, 0u);
+}

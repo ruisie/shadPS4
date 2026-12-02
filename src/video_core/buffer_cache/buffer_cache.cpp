@@ -262,9 +262,23 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
 }
 
 void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write) {
+    constexpr u64 AddressLimit = u64{1} << ADDRESS_SPACE_BITS;
+    if (size == 0 || device_addr >= AddressLimit || size > AddressLimit - device_addr) {
+        return;
+    }
     std::scoped_lock lock{gpu_write_mutex};
     gpu_modified_ranges.Discard(device_addr, size);
-    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
+    const auto first = device_addr - device_addr % BYTES_PER_PAGE;
+    const auto last = Common::AlignUp(device_addr + size, u64{BYTES_PER_PAGE});
+    // A partial image update makes its CPU bytes newer, but other bytes in
+    // the same page may still be GPU-owned. Keep their read protection.
+    if (is_write) {
+        memory_tracker->MarkRegionAsCpuModified(first, last - first);
+    }
+    gpu_modified_ranges.ForEachCleanPage(first, last - first, BYTES_PER_PAGE,
+        [&](VAddr start, u64 length) {
+            memory_tracker->UnmarkRegionAsGpuModified(start, length, is_write);
+        });
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
@@ -669,10 +683,15 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                                     bool is_written, bool is_texel_buffer) {
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
-    memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
-        copies.emplace_back(total_size_bytes, addr, size);
-        total_size_bytes += size;
-    });
+    {
+        std::scoped_lock lock{gpu_write_mutex};
+        memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
+            gpu_modified_ranges.ForEachCpuOwnedRange(addr, size, [&](VAddr start, u64 length) {
+                copies.emplace_back(total_size_bytes, start, length);
+                total_size_bytes += length;
+            });
+        });
+    }
     if (!copies.empty()) {
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {

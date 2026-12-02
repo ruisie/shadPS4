@@ -45,6 +45,13 @@ public:
         ranges.Subtract(addr, size);
     }
 
+    // CPU uploads can coexist with GPU-owned bytes within a logical page,
+    // e.g. after a partial image download. Do not overwrite pending GPU data.
+    template <typename Func>
+    void ForEachCpuOwnedRange(VAddr addr, u64 size, Func&& func) const {
+        ranges.ForEachNotInRange(addr, size, std::forward<Func>(func));
+    }
+
     // addr and size are page aligned. Keep an entire page dirty if even one byte
     // still belongs to an outstanding GPU write.
     template <typename Func>
