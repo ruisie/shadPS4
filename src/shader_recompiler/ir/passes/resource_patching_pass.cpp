@@ -692,8 +692,9 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         // The offsets are six-bit signed integers: X=[5:0], Y=[13:8], and Z=[21:16].
         IR::Value arg = get_addr_reg(addr_reg++);
         if (const IR::Inst* offset_inst = arg.TryInst()) {
-            ASSERT(offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32);
-            arg = offset_inst->Arg(0);
+            arg = offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32
+                      ? offset_inst->Arg(0)
+                      : IR::Value{ir.BitCast<IR::U32>(IR::F32{arg})};
         }
 
         const auto read = [&](u32 off) -> IR::U32 {
@@ -854,12 +855,21 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     const auto& image_res = info.images[binding_index];
     auto image = image_res.GetSharp(info);
 
+    // The view type picks which address registers get used below. Keep all of them alive so the
+    // resources the shader needs, like the flatbuf, are the same for every view type.
+    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    const bool is_sample = inst.GetOpcode() == IR::Opcode::ImageSampleRaw;
+    for (u32 arg = is_sample ? 2 : 1; arg <= (is_sample ? 5 : 1); ++arg) {
+        if (inst.Arg(arg).TryInst()) {
+            ir.KeepAlive(inst.Arg(arg));
+        }
+    }
+
     // Sample instructions must be handled separately using address register data.
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (is_sample) {
         return PatchImageSampleArgs(inst, info, image_res, image);
     }
 
-    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     auto inst_info = inst.Flags<IR::TextureInstInfo>();
     const auto view_type = image.GetViewType(image_res.is_array);
 

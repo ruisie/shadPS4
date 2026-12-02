@@ -12,9 +12,9 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 13u;
-static constexpr u32 ShaderMetaVersion = 8u;
-static constexpr u32 PipelineKeyVersion = 5u;
+static constexpr u32 ShaderBinaryVersion = 0x52550001u;
+static constexpr u32 ShaderMetaVersion = 0x52550001u;
+static constexpr u32 PipelineKeyVersion = 0x52550001u;
 } // namespace Serialization
 
 namespace Vulkan {
