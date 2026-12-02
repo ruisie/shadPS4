@@ -379,6 +379,48 @@ Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec) {
 
 Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offset,
                           Id value, Id exec) {
+    if (ctx.profile.subgroup_size < 64) {
+        // One logical guest wave per workgroup. The pass has verified that all
+        // invocations reach this instruction. Elect the lowest EXEC-active
+        // guest lane using two private scratch dwords, never a GPU spin loop.
+        const auto lane = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+        const auto sentinel = ctx.ConstU32(~0u);
+        const auto first_ptr = ctx.EmitSharedMemoryAccess(ctx.ConstU32(0), PointerType::U32, true);
+        const auto result_ptr = ctx.EmitSharedMemoryAccess(ctx.ConstU32(4), PointerType::U32, true);
+        const auto init = ctx.OpLabel();
+        const auto initialized = ctx.OpLabel();
+        ctx.OpSelectionMerge(initialized, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(ctx.OpIEqual(ctx.U1[1], lane, ctx.u32_zero_value), init, initialized);
+        ctx.AddLabel(init);
+        ctx.OpStore(first_ptr, sentinel);
+        ctx.OpStore(result_ptr, ctx.u32_zero_value);
+        ctx.OpBranch(initialized);
+        ctx.AddLabel(initialized);
+        EmitBarrier(ctx);
+        const auto [wg_scope, wg_semantics] = SharedAtomicArgs(ctx);
+        const auto candidate = ctx.OpSelect(ctx.U32[1], exec, lane, sentinel);
+        ctx.OpAtomicUMin(ctx.U32[1], first_ptr, wg_scope, wg_semantics, candidate);
+        EmitBarrier(ctx);
+        const auto first = ctx.OpLoad(ctx.U32[1], first_ptr);
+        const auto elected = ctx.OpIEqual(ctx.U1[1], lane, first);
+        const auto yes = ctx.OpLabel();
+        const auto done = ctx.OpLabel();
+        ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(elected, yes, done);
+        ctx.AddLabel(yes);
+        const auto ptr = ctx.EmitBufferAccess(handle, offset, PointerType::U32);
+        const auto [device_scope, semantics] = BufferAtomicArgs(ctx);
+        const auto result = inst->Flags<u32>() != 0
+            ? ctx.OpAtomicExchange(ctx.U32[1], ptr, device_scope, semantics, value)
+            : ctx.OpAtomicIAdd(ctx.U32[1], ptr, device_scope, semantics, value);
+        ctx.OpStore(result_ptr, result);
+        ctx.OpBranch(done);
+        ctx.AddLabel(done);
+        EmitBarrier(ctx);
+        const auto previous = ctx.OpLoad(ctx.U32[1], result_ptr);
+        EmitBarrier(ctx);
+        return previous;
+    }
     const auto scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup));
     const auto ballot = ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, exec);
     const auto all = ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, ctx.true_value);

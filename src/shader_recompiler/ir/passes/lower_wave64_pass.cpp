@@ -91,7 +91,13 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             }
         };
         for (IR::Inst& inst : block->Instructions()) {
-            if (inst.GetOpcode() == IR::Opcode::ReadLane ||
+            if (inst.GetOpcode() == IR::Opcode::SerialOrderedCount) {
+                // Backend election executes workgroup barriers. Do not emit
+                // them at a site where a guest lane might bypass the operation.
+                ASSERT_MSG(is_uniform && total_size + 8 <= profile.max_shared_memory_size,
+                           "Wave64 ordered count requires uniform control flow and available LDS");
+                program.info.shared_scratch_segment.SetMinSize(std::max(scratch_size, 8u));
+            } else if (inst.GetOpcode() == IR::Opcode::ReadLane ||
                 inst.GetOpcode() == IR::Opcode::Shuffle ||
                 inst.GetOpcode() == IR::Opcode::ShuffleXor ||
                 inst.GetOpcode() == IR::Opcode::Ballot) {
