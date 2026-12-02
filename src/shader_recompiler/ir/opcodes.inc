@@ -37,6 +37,10 @@ OPCODE(WriteSharedU16,                                      Void,           U32,
 OPCODE(WriteSharedU32,                                      Void,           U32,            U32,                                                            )
 OPCODE(WriteSharedU64,                                      Void,           U32,            U64,                                                            )
 
+// Quad-local fragment LDS fallback (private, mirrored per quad invocation).
+OPCODE(FragmentLdsLoad,                                     U32,            U32,                                                                            )
+OPCODE(FragmentLdsStore,                                    Void,           U32,            U32,            U1,                                             )
+
 // Shared atomic operations
 OPCODE(SharedAtomicIAdd32,                                  U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicIAdd64,                                  U64,            U32,            U64,                                                            )

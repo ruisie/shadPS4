@@ -340,6 +340,14 @@ void IREmitter::WriteSharedU32Scratch(const U32& value, const U32& offset) {
     WriteShared(32, value, offset, false, true);
 }
 
+U32 IREmitter::FragmentLdsLoad(const U32& address) {
+    return Inst<U32>(Opcode::FragmentLdsLoad, address);
+}
+
+void IREmitter::FragmentLdsStore(const U32& address, const U32& value, const U1& active) {
+    Inst(Opcode::FragmentLdsStore, address, value, active);
+}
+
 void IREmitter::AtomicOrSharedU32Scratch(const U32& offset, const U32& value) {
     const SharedMemory::Flags flags{false, true};
     Inst<U32>(Opcode::SharedAtomicOr32, Flags{flags}, offset, value);

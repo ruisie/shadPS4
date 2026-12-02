@@ -340,6 +340,10 @@ public:
         }
     };
 
+    // A private mirror of the guest's 64 KiB LDS for quad-local fragment access.
+    static constexpr u32 FragmentLdsBytes = 64 * 1024;
+    Id fragment_lds{};
+    Id fragment_lds_u32_pointer{};
     SharedDefinition shared_guest_def;
     SharedDefinition shared_scratch_def;
 

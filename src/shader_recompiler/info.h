@@ -146,6 +146,7 @@ struct Info : InfoPersistent {
     bool uses_lane_id{};
     bool uses_shader_clock{};
     bool uses_group_quad{};
+    bool uses_fragment_lds{};
     bool uses_group_shuffle{};
     bool uses_group_ballot{};
     bool uses_group_arithmetic{};

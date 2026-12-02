@@ -71,7 +71,10 @@ public:
 
     // Instruction categories
     void EmitPrologue(IR::Block* first_block);
-    void EnableLinearQuadLds() { linear_quad_lds = true; }
+    void EnableLinearQuadLds(bool dynamic = false) {
+        linear_quad_lds = true;
+        dynamic_quad_lds = dynamic;
+    }
     void EmitFetch(const GcnInst& inst);
     void EmitExport(const GcnInst& inst);
     void EmitFlowControl(const GcnInst& inst);
@@ -409,6 +412,7 @@ private:
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
     bool linear_quad_lds{};
+    bool dynamic_quad_lds{};
     std::vector<std::pair<IR::U32, IR::U32>> quad_lds_stores;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     FetchShaderData fetch_data{};

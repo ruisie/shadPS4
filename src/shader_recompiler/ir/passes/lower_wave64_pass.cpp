@@ -242,8 +242,68 @@ static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
     return inst->GetOpcode() == IR::Opcode::Ballot ? inst : nullptr;
 }
 
+// Private mirrored LDS stores must execute in converged quad control flow.
+// Hoist stores from a divergent first body block only if their data, address
+// and EXEC are already available at the header, and no earlier LDS operation
+// in the body would observe a changed order.
+static void LowerFragmentQuadLds(IR::Program& program) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    const auto uniform_blocks = FindUniformBlocks(program);
+    const auto& syntax = program.syntax_list;
+    for (size_t i = 1; i + 1 < syntax.size(); ++i) {
+        const auto& node = syntax[i];
+        if (node.type != Type::If || syntax[i - 1].type != Type::Block ||
+            syntax[i + 1].type != Type::Block) {
+            continue;
+        }
+        auto* header = syntax[i - 1].data.block;
+        auto* body = node.data.if_node.body;
+        if (syntax[i + 1].data.block != body ||
+            !std::ranges::contains(uniform_blocks, header) ||
+            std::ranges::contains(uniform_blocks, body)) {
+            continue;
+        }
+        const auto available = [&](const IR::Value& value) {
+            const auto* def = value.TryInst();
+            return value.IsImmediate() || (def && def->GetParent() == header);
+        };
+        if (!available(node.data.if_node.cond)) {
+            continue;
+        }
+        IR::IREmitter ir{*header};
+        for (auto& inst : body->Instructions()) {
+            const auto op = inst.GetOpcode();
+            if (op == IR::Opcode::FragmentLdsLoad || op == IR::Opcode::Discard ||
+                op == IR::Opcode::DiscardCond) {
+                break;
+            }
+            if (op != IR::Opcode::FragmentLdsStore) {
+                continue;
+            }
+            if (!available(inst.Arg(0)) || !available(inst.Arg(1)) || !available(inst.Arg(2))) {
+                break;
+            }
+            const auto active = ir.LogicalAnd(node.data.if_node.cond, IR::U1{inst.Arg(2)});
+            ir.FragmentLdsStore(IR::U32{inst.Arg(0)}, IR::U32{inst.Arg(1)}, active);
+            inst.Invalidate();
+        }
+    }
+    for (auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::FragmentLdsStore) {
+                ASSERT_MSG(std::ranges::contains(uniform_blocks, block),
+                           "Fragment LDS write requires a converged quad");
+            }
+        }
+    }
+}
+
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
+    if (program.info.hw_stage == HwStage::Fragment) {
+        LowerFragmentQuadLds(program);
+        return;
+    }
     if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 0) {
         return;
     }

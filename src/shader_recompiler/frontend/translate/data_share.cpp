@@ -371,6 +371,10 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
 // unconditional write. Later reads need no subgroup operation, so they can
 // execute in a divergent branch or loop without reading inactive lanes.
 void Translator::WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data) {
+    if (dynamic_quad_lds) {
+        ir.FragmentLdsStore(addr, data, ir.GetExec());
+        return;
+    }
     for (u32 lane = 0; lane < 4; ++lane) {
         const auto index = ir.Imm32(lane);
         quad_lds_stores.emplace_back(ir.QuadBroadcast(addr, index),
@@ -379,6 +383,9 @@ void Translator::WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data) {
 }
 
 IR::U32 Translator::ReadLinearQuadLds(const IR::U32& addr) {
+    if (dynamic_quad_lds) {
+        return ir.FragmentLdsLoad(addr);
+    }
     IR::U32 result = ir.Imm32(0);
     for (const auto& [stored_addr, stored_data] : quad_lds_stores) {
         const auto hit = ir.IEqual(addr, stored_addr);

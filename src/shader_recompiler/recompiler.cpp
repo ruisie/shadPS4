@@ -42,17 +42,18 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         // reachable read, including reads in divergent branches or loops. Gather
         // the four quad lanes at the write site, not in a possibly inactive reader.
         bool new_form = false;
-        bool supported = entry.begin == 0 && entry.num_predecessors == 0;
+        bool supported = true;
+        bool linear = entry.begin == 0 && entry.num_predecessors == 0;
         for (const auto& block : cfg) {
             for (u32 i = block.begin_index; i <= block.end_index; ++i) {
                 const auto& inst = program.ins_list[i];
                 const bool in_entry = &block == &entry;
                 if (in_entry) {
-                    supported &= !inst.IsCmpx() &&
+                    linear &= !inst.IsCmpx() &&
                                  inst.opcode != Gcn::Opcode::S_AND_SAVEEXEC_B64 &&
                                  inst.opcode != Gcn::Opcode::S_ORN2_SAVEEXEC_B64;
-                    for (u32 j = 0; j < inst.dst_count; ++j) {
-                        supported &= inst.dst[j].field != Gcn::OperandField::ExecLo &&
+                    for (u32 j = 0; j < std::min<size_t>(inst.dst_count, inst.dst.size()); ++j) {
+                        linear &= inst.dst[j].field != Gcn::OperandField::ExecLo &&
                                      inst.dst[j].field != Gcn::OperandField::ExecHi;
                     }
                 }
@@ -63,7 +64,8 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
                 case Gcn::Opcode::DS_WRITE2_B64:
                 case Gcn::Opcode::DS_WRITE2ST64_B64:
                     new_form = true;
-                    supported &= in_entry && !inst.control.ds.gds;
+                    linear &= in_entry;
+                    supported &= !inst.control.ds.gds;
                     break;
                 case Gcn::Opcode::DS_READ2_B32:
                 case Gcn::Opcode::DS_READ2ST64_B32:
@@ -75,7 +77,8 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
                     break;
                 case Gcn::Opcode::DS_WRITE_B32:
                     new_form |= ((inst.control.ds.offset1 << 8) | inst.control.ds.offset0) % 256 != 0;
-                    supported &= in_entry && !inst.control.ds.gds;
+                    linear &= in_entry;
+                    supported &= !inst.control.ds.gds;
                     break;
                 case Gcn::Opcode::DS_READ_B32:
                     new_form |= ((inst.control.ds.offset1 << 8) | inst.control.ds.offset0) % 256 != 0;
@@ -90,7 +93,7 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
             }
         }
         if (new_form && supported) {
-            translator.EnableLinearQuadLds();
+            translator.EnableLinearQuadLds(!linear);
         }
     }
     for (auto& block : cfg) {

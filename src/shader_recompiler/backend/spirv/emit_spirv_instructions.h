@@ -139,6 +139,8 @@ Id EmitUndefU32x4(EmitContext& ctx);
 Id EmitUndefF32(EmitContext& ctx);
 Id EmitUndefF32x2(EmitContext& ctx);
 Id EmitUndefU64(EmitContext& ctx);
+Id EmitFragmentLdsLoad(EmitContext& ctx, Id address);
+void EmitFragmentLdsStore(EmitContext& ctx, Id address, Id value, Id active);
 Id EmitLoadSharedU16(EmitContext& ctx, IR::Inst* inst, Id offset);
 Id EmitLoadSharedU32(EmitContext& ctx, IR::Inst* inst, Id offset);
 Id EmitLoadSharedU64(EmitContext& ctx, IR::Inst* inst, Id offset);

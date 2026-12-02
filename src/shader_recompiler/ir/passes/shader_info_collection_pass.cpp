@@ -159,6 +159,12 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::ImageWrite:
         info.has_storage_images = true;
         break;
+    case IR::Opcode::FragmentLdsStore:
+        info.uses_group_quad = true;
+        [[fallthrough]];
+    case IR::Opcode::FragmentLdsLoad:
+        info.uses_fragment_lds = true;
+        break;
     case IR::Opcode::QuadBroadcast:
         info.uses_group_quad = true;
         break;

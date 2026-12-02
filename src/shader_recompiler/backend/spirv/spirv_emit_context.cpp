@@ -1054,6 +1054,14 @@ void EmitContext::DefineImagesAndSamplers() {
 }
 
 void EmitContext::DefineSharedMemory() {
+    if (info.uses_fragment_lds) {
+        ASSERT(info.hw_stage == HwStage::Fragment);
+        const Id array = TypeArray(U32[1], ConstU32(FragmentLdsBytes / sizeof(u32)));
+        fragment_lds = DefineVariable(array, std::nullopt, spv::StorageClass::Private,
+                                      ConstantNull(array));
+        fragment_lds_u32_pointer = TypePointer(spv::StorageClass::Private, U32[1]);
+        Name(fragment_lds, "quad_lds");
+    }
     if (info.hw_stage != HwStage::Compute) {
         return;
     }
