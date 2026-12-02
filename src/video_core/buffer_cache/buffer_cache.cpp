@@ -246,6 +246,16 @@ void BufferCache::ReleaseUnmappedMemory() {
 }
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
+    constexpr u64 AddressLimit = u64{1} << ADDRESS_SPACE_BITS;
+    if (size == 0 || device_addr >= AddressLimit || size > AddressLimit - device_addr) {
+        return;
+    }
+    if (!memory_tracker->ReadbacksEnabled()) {
+        const auto start = device_addr - device_addr % BYTES_PER_PAGE;
+        const auto end = Common::AlignUp(device_addr + size, u64{BYTES_PER_PAGE});
+        UnmarkRegionAsGpuModified(start, end - start, true);
+        return;
+    }
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         ReadMemory(device_addr, size, true, false, assume_locks);
     });
@@ -263,6 +273,43 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     if (size == 0 || device_addr >= AddressLimit || size > AddressLimit - device_addr) {
         return;
     }
+    // CPU faults need only their own pages. Let the faulting thread wait for the
+    // submitted timeline value instead of stalling the command processor. Publish
+    // deferred copies on the GPU thread, in the normal callback order.
+    if (!assume_locks && !is_write && !async &&
+        size <= BYTES_PER_PAGE - device_addr % BYTES_PER_PAGE) {
+        u64 tick = 0;
+        liverpool->SendCommand<true>([&] {
+            if (!memory_tracker->IsRegionGpuModified(device_addr, size)) {
+                return;
+            }
+            const auto block = device_addr >> block_shift;
+            const auto* arena = GetArena(block, block);
+            const auto range = GetReadbackRange(device_addr, size, arena->cpu_addr,
+                                               arena->cpu_addr + arena->size_bytes, true);
+            if (range.end > range.start &&
+                DownloadMemory(arena, range.start, range.end - range.start, true)) {
+                tick = scheduler.CurrentTick();
+                scheduler.Flush();
+            }
+        });
+        if (tick != 0) {
+            // Flush above has already submitted this tick. Waiting directly on the
+            // timeline cannot record or submit commands from the CPU fault thread.
+            scheduler.GetWorkSemaphore()->Wait(tick);
+        }
+        bool still_dirty = false;
+        liverpool->SendCommand<true>([&] {
+            scheduler.PopPendingOperations();
+            still_dirty = memory_tracker->IsRegionGpuModified(device_addr, size);
+        });
+        if (!still_dirty) {
+            return;
+        }
+        // A later GPU write can supersede the snapshot while the CPU waits. Fall
+        // back to a synchronous readback rather than exposing stale backing data.
+    }
+
     const auto flush_request = [this, device_addr, size, is_write, async] {
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
@@ -286,7 +333,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     }
 }
 
-void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async) {
+bool BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async) {
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
@@ -310,7 +357,12 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         gpu_modified_ranges.ForEachInRange(device_addr, size, add_download);
     }
     if (total_size_bytes == 0) {
-        return;
+        std::scoped_lock lock{gpu_write_mutex};
+        gpu_modified_ranges.ForEachCleanPage(device_addr, size, BYTES_PER_PAGE,
+            [&](VAddr start, u64 length) {
+                memory_tracker->UnmarkRegionAsGpuModified(start, length, false);
+            });
+        return false;
     }
     const auto download =
         staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 16, async);
@@ -360,6 +412,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         scheduler.PopPendingOperations();
         write_data();
     }
+    return true;
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
