@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#pragma once
+
 #include <cstddef>
 #include "common/bit_field.h"
 #include "common/types.h"
@@ -8,7 +10,7 @@
 namespace Shader::SharedMemory {
 
 union Flags {
-    Flags(bool _is_gds, bool _is_scratch) {
+    Flags(bool _is_gds, bool _is_scratch) : raw{0} {
         is_gds.Assign(_is_gds), is_scratch.Assign(_is_scratch);
     }
     Flags() : Flags(false, false) {}

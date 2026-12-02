@@ -10,30 +10,94 @@
 
 namespace Shader::Optimization {
 
-// Workgroup barriers must be reached by every invocation. Restrict shared-memory
-// lowering to unconditional blocks before any possible early return.
+// Prove uniformity from a deliberately narrow whitelist of pure operations.
+// A wave-uniform SGPR or a subgroup result is not necessarily workgroup-uniform.
+// Reject phis (including loop-carried cycles), memory reads and unknown operations.
+static bool IsWorkgroupUniform(const IR::Value& value, u32 depth = 0) {
+    if (value.IsImmediate()) {
+        return true;
+    }
+    if (depth >= 32) {
+        return false;
+    }
+    const auto* inst = value.TryInst();
+    if (!inst) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+        return true;
+    case IR::Opcode::GetAttributeU32:
+        return inst->Arg(0).Attribute() == IR::Attribute::WorkgroupId ||
+               inst->Arg(0).Attribute() == IR::Attribute::WorkgroupIndex;
+    case IR::Opcode::ConditionRef:
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+    case IR::Opcode::LogicalXor:
+    case IR::Opcode::LogicalNot:
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::IEqual64:
+    case IR::Opcode::INotEqual32:
+    case IR::Opcode::INotEqual64:
+    case IR::Opcode::ULessThan32:
+    case IR::Opcode::SLessThan32:
+    case IR::Opcode::ULessThanEqual32:
+    case IR::Opcode::SLessThanEqual32:
+    case IR::Opcode::UGreaterThan32:
+    case IR::Opcode::SGreaterThan32:
+    case IR::Opcode::UGreaterThanEqual32:
+    case IR::Opcode::SGreaterThanEqual32:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitwiseNot32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::ShiftRightArithmetic32:
+    case IR::Opcode::SelectU1:
+    case IR::Opcode::SelectU32:
+    case IR::Opcode::SelectU64:
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            if (!IsWorkgroupUniform(inst->Arg(i), depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Workgroup barriers are valid in conditional regions only when every invocation
+// takes the same path. Loops remain conservative until their exit conditions and
+// loop-carried phis can be proven uniform as well.
 static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
     using Type = IR::AbstractSyntaxNode::Type;
     std::vector<IR::Block*> blocks;
-    u32 depth = 0;
+    std::vector<bool> uniform{true};
     for (const auto& node : program.syntax_list) {
         switch (node.type) {
         case Type::If:
+            uniform.push_back(uniform.back() && IsWorkgroupUniform(node.data.if_node.cond));
+            break;
         case Type::Loop:
-            ++depth;
+            uniform.push_back(false);
             break;
         case Type::EndIf:
         case Type::Repeat:
-            if (depth == 0) {
+            if (uniform.size() == 1) {
                 return {};
             }
-            --depth;
+            uniform.pop_back();
             break;
         case Type::Return:
         case Type::Unreachable:
             return blocks;
         case Type::Block:
-            if (depth == 0) {
+            if (uniform.back()) {
                 blocks.push_back(node.data.block);
             }
             break;
