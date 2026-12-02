@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -299,16 +300,30 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
         Common::SetCurrentThreadName(thread_name.c_str());
     }
 
-    Common::AccurateTimer timer(
-        std::chrono::nanoseconds(1000000000ULL * port->buffer_frames / port->sample_rate));
+    const auto interval =
+        std::chrono::nanoseconds(1000000000ULL * port->buffer_frames / port->sample_rate);
+    Common::AccurateTimer timer(interval);
+    bool has_output = false;
 
     while (true) {
         timer.Start();
 
         {
             std::unique_lock lock{port->mutex};
-            if (!port->impl || stop.stop_requested()) {
+            const auto wait_start = std::chrono::steady_clock::now();
+            // A newly supplied packet should wake the worker immediately, rather
+            // than lose an entire polling period. Keep the existing sample clock.
+            port->input_cv.wait(lock, stop, [&] {
+                return port->output_ready || port->closing || !port->impl;
+            });
+            if (!port->impl || port->closing || stop.stop_requested()) {
                 break;
+            }
+            if (!has_output ||
+                std::chrono::steady_clock::now() - wait_start > std::chrono::milliseconds(100) ||
+                timer.GetTotalWait() < -std::chrono::milliseconds(100)) {
+                timer = Common::AccurateTimer(interval);
+                timer.Start();
             }
 
             if (port->output_ready) {
@@ -325,6 +340,7 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                 }
                 port->impl->Output(port->output_buffer);
                 port->output_ready = false;
+                has_output = true;
                 port->last_output_time =
                     Kernel::sceKernelGetProcessTime(); // moved from sceAudioOutOutput TOOD recheck
             }
@@ -588,7 +604,8 @@ static s32 ClosePort(s32 handle, bool force) {
         port_table[port_id].reset();
     }
 
-    // Stop the output thread.
+    // Stop the output thread, including a worker waiting for input.
+    port->input_cv.notify_all();
     port->output_thread.Stop();
 
     {
@@ -806,6 +823,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
         if (ptr != nullptr) {
             std::memcpy(port->output_buffer, ptr, port->BufferSize());
             port->output_ready = true;
+            port->input_cv.notify_one();
             samples_sent = port->buffer_frames;
         }
     }
@@ -914,6 +932,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
         if (param[i].ptr != nullptr) {
             std::memcpy(ports[i]->output_buffer, param[i].ptr, ports[i]->BufferSize());
             ports[i]->output_ready = true;
+            ports[i]->input_cv.notify_one();
         }
     }
 

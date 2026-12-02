@@ -255,7 +255,11 @@ private:
     void ManageAudioQueue() {
         const auto queued = SDL_GetAudioStreamQueued(stream);
 
-        if (queued >= queue_threshold) [[unlikely]] {
+        if (queued < 0) [[unlikely]] {
+            LOG_ERROR(Lib_AudioOut, "Failed to query SDL audio queue: {}", SDL_GetError());
+            return;
+        }
+        if (static_cast<u32>(queued) >= queue_threshold) [[unlikely]] {
             LOG_DEBUG(Lib_AudioOut, "Clearing backed up audio queue ({} >= {})", queued,
                       queue_threshold);
             SDL_ClearAudioStream(stream);
@@ -562,8 +566,12 @@ private:
             LOG_WARNING(Lib_AudioOut, "Failed to get SDL buffer size: {}", SDL_GetError());
         }
 
-        const u32 sdl_buffer_size = sdl_buffer_frames * sizeof(float) * num_channels;
-        queue_threshold = std::max(guest_buffer_size, sdl_buffer_size) * QUEUE_MULTIPLIER;
+        // SDL measures queued input bytes, not the guest format. The converter
+        // produces float samples and can fold channels to stereo or 5.1.
+        const u32 stream_channels = fold_channels != 0 ? fold_channels : num_channels;
+        const u32 sdl_buffer_size =
+            std::max(sdl_buffer_frames, 0) * sizeof(float) * stream_channels;
+        queue_threshold = std::max(internal_buffer_size, sdl_buffer_size) * QUEUE_MULTIPLIER;
 
         LOG_DEBUG(Lib_AudioOut, "Audio queue threshold: {} bytes (SDL buffer: {} frames)",
                   queue_threshold, sdl_buffer_frames);

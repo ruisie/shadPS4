@@ -325,6 +325,7 @@ struct PortOut {
 
     void* output_buffer = nullptr;
     std::condition_variable_any output_cv;
+    std::condition_variable_any input_cv;
     bool output_ready = false;
     bool closing = false;
     u32 output_waiters = 0;
