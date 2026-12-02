@@ -14,7 +14,12 @@ namespace AmdGpu {
 constexpr std::size_t Pm4PacketDwords(std::uint32_t header) {
     switch (header >> 30) {
     case 0:
+        return ((header >> 16) & 0x3fffu) + 2;
     case 3:
+        // The special count=-1 NOP is a single DWORD of padding.
+        if ((header & 0xffffff00u) == 0xffff1000u) {
+            return 1;
+        }
         return ((header >> 16) & 0x3fffu) + 2;
     case 2:
         return 1;

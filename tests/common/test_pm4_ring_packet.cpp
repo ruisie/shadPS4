@@ -63,3 +63,17 @@ TEST(Pm4RingPacket, ReservedTypeDoesNotPoisonNextSubmission) {
     EXPECT_FALSE(r.invalid);
     EXPECT_TRUE(std::ranges::equal(r.words, padding));
 }
+
+TEST(Pm4RingPacket, SingleDwordType3NopAndMaximumLength) {
+    EXPECT_EQ(Pm4PacketDwords(0xffff1000u), 1u);
+    EXPECT_EQ(Pm4PacketDwords(0xffff1500u), 16385u);
+    EXPECT_EQ(Pm4PacketDwords(0x3fff1000u), 16385u);
+    Pm4RingAssembler assembler;
+    const std::array<std::uint32_t, 3> stream{0xffff1000u, 0xc0001000u, 0u};
+    auto packet = assembler.Read(stream);
+    EXPECT_EQ(packet.consumed, 1u);
+    EXPECT_EQ(packet.words.size(), 1u);
+    packet = assembler.Read(std::span<const std::uint32_t>{stream}.subspan(1));
+    EXPECT_EQ(packet.consumed, 2u);
+    EXPECT_EQ(packet.words.size(), 2u);
+}

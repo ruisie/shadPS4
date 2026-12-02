@@ -12,6 +12,7 @@
 #include "core/libraries/gnmdriver/gnmdriver.h"
 #include "core/libraries/kernel/time.h"
 #include "video_core/amdgpu/pm4_opcodes.h"
+#include "video_core/amdgpu/pm4_ring_packet.h"
 
 namespace AmdGpu {
 
@@ -51,7 +52,7 @@ union PM4Type3Header {
     }
 
     u32 NumWords() const {
-        return (count + 1) & 0x3fff;
+        return static_cast<u32>(Pm4PacketDwords(raw) - 1);
     }
 
     u32 raw;

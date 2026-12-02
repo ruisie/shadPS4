@@ -56,6 +56,8 @@ std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
 // Minimum packet sizes for the fields actually read by the command processor.
 static size_t MinPm4Dwords(PM4ItOpcode opcode, bool mec) {
     switch (opcode) {
+    case PM4ItOpcode::Nop:
+        return 1;
     case PM4ItOpcode::IndirectBuffer:
         return sizeof(PM4CmdIndirectBuffer) / sizeof(u32);
     case PM4ItOpcode::IndirectBufferConst:
@@ -449,7 +451,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
-                if (nop->header.count.Value() == 0) {
+                if (count <= 1) {
                     break;
                 }
 
@@ -548,7 +550,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
 
                     const auto nop_offset = header->type3.count;
                     if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
-                        last_cb_extent[col_buf_id].raw = ReadExtentHint(dcb, size_t(nop_offset) + 2);
+                        last_cb_extent[col_buf_id].raw = ReadExtentHint(dcb, size_t(nop_offset.Value()) + 2);
                     } else {
                         last_cb_extent[col_buf_id].raw = 0;
                     }
@@ -569,7 +571,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
 
                     const auto nop_offset = header->type3.count;
                     if (nop_offset == 0x04) {
-                        last_cb_extent[col_buf_id].raw = ReadExtentHint(dcb, size_t(nop_offset) + 2);
+                        last_cb_extent[col_buf_id].raw = ReadExtentHint(dcb, size_t(nop_offset.Value()) + 2);
                     }
                     break;
                 }
