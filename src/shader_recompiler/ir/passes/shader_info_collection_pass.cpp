@@ -222,15 +222,10 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
         info.uses_buffer_int64_atomics = true;
         break;
     case IR::Opcode::SerialOrderedCount:
-        if (profile.subgroup_size < 64) {
-            info.loads.Set(IR::Attribute::LocalInvocationIndex);
-            info.shared_scratch_segment.UseType(IR::Type::U32);
-            info.shared_scratch_segment.SetMinAlignment(4);
-            info.shared_scratch_segment.SetMinSize(8);
-        } else {
-            info.uses_group_ballot = true;
-            info.uses_lane_id = true;
-        }
+        // The lowering pass registers scratch and LocalInvocationIndex for
+        // the workgroup path. Native single-wave emission uses ballot.
+        info.uses_group_ballot = true;
+        info.uses_lane_id = true;
         break;
     case IR::Opcode::DataAppend:
     case IR::Opcode::DataConsume:

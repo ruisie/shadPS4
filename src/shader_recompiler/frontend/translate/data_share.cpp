@@ -441,10 +441,10 @@ void Translator::DS_ORDERED_COUNT(const GcnInst& inst) {
     const u32 op = (flags >> 12) & 3;
     ASSERT_MSG(info.hw_stage == HwStage::Compute, "Ordered count requires compute");
     const auto [x, y, z] = runtime_info.hw.cs.workgroup_size;
-    // One guest wave per workgroup. A smaller native subgroup is handled by
-    // workgroup-wide election in the backend, when uniform execution is proven.
+    // Multiple guest waves are handled by ordered workgroup-wide election
+    // when the structured IR proves that all invocations reach the site.
     ASSERT_MSG(profile.subgroup_size > 0 && profile.subgroup_size <= 64 &&
-                   u64{x} * y * z > 0 && u64{x} * y * z <= 64 &&
+                   u64{x} * y * z > 0 && u64{x} * y * z <= 1024 &&
                    (flags & 0x100) && ((flags >> 10) & 3) == 0 && op <= 1,
                "Unsupported ordered-count mode: {:#x}", flags);
     info.serial_ordered_count = true;

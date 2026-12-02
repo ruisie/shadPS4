@@ -379,14 +379,20 @@ Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec) {
 
 Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offset,
                           Id value, Id exec) {
-    if (ctx.profile.subgroup_size < 64) {
-        // One logical guest wave per workgroup. The pass has verified that all
-        // invocations reach this instruction. Elect the lowest EXEC-active
-        // guest lane using two private scratch dwords, never a GPU spin loop.
-        const auto lane = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+    const auto [x, y, z] = ctx.runtime_info.hw.cs.workgroup_size;
+    const u32 waves = (x * y * z + 63) / 64;
+    if (ctx.profile.subgroup_size < 64 || waves > 1) {
+        // Each logical wave owns two scratch dwords. Elect its first active
+        // lane, then execute exactly one atomic per nonempty wave in guest
+        // wave order. All invocations encounter every barrier.
+        const auto index = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+        const auto wave = ctx.OpShiftRightLogical(ctx.U32[1], index, ctx.ConstU32(6));
+        const auto lane = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63));
+        const auto base = ctx.OpShiftLeftLogical(ctx.U32[1], wave, ctx.ConstU32(3));
         const auto sentinel = ctx.ConstU32(~0u);
-        const auto first_ptr = ctx.EmitSharedMemoryAccess(ctx.ConstU32(0), PointerType::U32, true);
-        const auto result_ptr = ctx.EmitSharedMemoryAccess(ctx.ConstU32(4), PointerType::U32, true);
+        const auto first_ptr = ctx.EmitSharedMemoryAccess(base, PointerType::U32, true);
+        const auto result_ptr = ctx.EmitSharedMemoryAccess(
+            ctx.OpIAdd(ctx.U32[1], base, ctx.ConstU32(4)), PointerType::U32, true);
         const auto init = ctx.OpLabel();
         const auto initialized = ctx.OpLabel();
         ctx.OpSelectionMerge(initialized, spv::SelectionControlMask::MaskNone);
@@ -403,20 +409,27 @@ Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offse
         EmitBarrier(ctx);
         const auto first = ctx.OpLoad(ctx.U32[1], first_ptr);
         const auto elected = ctx.OpIEqual(ctx.U1[1], lane, first);
-        const auto yes = ctx.OpLabel();
-        const auto done = ctx.OpLabel();
-        ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
-        ctx.OpBranchConditional(elected, yes, done);
-        ctx.AddLabel(yes);
-        const auto ptr = ctx.EmitBufferAccess(handle, offset, PointerType::U32);
-        const auto [device_scope, semantics] = BufferAtomicArgs(ctx);
-        const auto result = inst->Flags<u32>() != 0
-            ? ctx.OpAtomicExchange(ctx.U32[1], ptr, device_scope, semantics, value)
-            : ctx.OpAtomicIAdd(ctx.U32[1], ptr, device_scope, semantics, value);
-        ctx.OpStore(result_ptr, result);
-        ctx.OpBranch(done);
-        ctx.AddLabel(done);
-        EmitBarrier(ctx);
+        const auto ordered_semantics = ctx.ConstU32(static_cast<u32>(
+            spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory |
+            spv::MemorySemanticsMask::UniformMemory));
+        for (u32 w = 0; w < waves; ++w) {
+            const auto yes = ctx.OpLabel();
+            const auto done = ctx.OpLabel();
+            const auto execute = ctx.OpLogicalAnd(ctx.U1[1], elected,
+                ctx.OpIEqual(ctx.U1[1], wave, ctx.ConstU32(w)));
+            ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
+            ctx.OpBranchConditional(execute, yes, done);
+            ctx.AddLabel(yes);
+            const auto ptr = ctx.EmitBufferAccess(handle, offset, PointerType::U32);
+            const auto [device_scope, semantics] = BufferAtomicArgs(ctx);
+            const auto result = inst->Flags<u32>() != 0
+                ? ctx.OpAtomicExchange(ctx.U32[1], ptr, device_scope, semantics, value)
+                : ctx.OpAtomicIAdd(ctx.U32[1], ptr, device_scope, semantics, value);
+            ctx.OpStore(result_ptr, result);
+            ctx.OpBranch(done);
+            ctx.AddLabel(done);
+            ctx.OpControlBarrier(wg_scope, wg_scope, ordered_semantics);
+        }
         const auto previous = ctx.OpLoad(ctx.U32[1], result_ptr);
         EmitBarrier(ctx);
         return previous;

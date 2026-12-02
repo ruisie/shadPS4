@@ -127,8 +127,7 @@ static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
 
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 0 ||
-        profile.subgroup_size >= 64) {
+    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 0) {
         return;
     }
 
@@ -138,6 +137,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         return;
     }
 
+    const bool emulate_wave = profile.subgroup_size < 64;
+    const u32 ordered_scratch = ((num_threads + 63) / 64) * 2 * sizeof(u32);
     const u32 scratch_size = num_threads * sizeof(u32);
     const u32 guest_size = runtime_info.hw.cs.shared_memory_size;
     const u64 total_size = u64{Common::AlignUp(guest_size, 4)} + scratch_size;
@@ -156,11 +157,20 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         };
         for (IR::Inst& inst : block->Instructions()) {
             if (inst.GetOpcode() == IR::Opcode::SerialOrderedCount) {
-                // Backend election executes workgroup barriers. Do not emit
-                // them at a site where a guest lane might bypass the operation.
-                ASSERT_MSG(is_uniform && total_size + 8 <= profile.max_shared_memory_size,
-                           "Wave64 ordered count requires uniform control flow and available LDS");
-                program.info.shared_scratch_segment.SetMinSize(std::max(scratch_size, 8u));
+                if (emulate_wave || num_threads > 64) {
+                    const u32 needed = emulate_wave ? std::max(scratch_size, ordered_scratch)
+                                                     : ordered_scratch;
+                    ASSERT_MSG(is_uniform &&
+                                   u64{Common::AlignUp(guest_size, 4)} + needed <=
+                                       profile.max_shared_memory_size,
+                               "Ordered count requires uniform control flow and available LDS");
+                    program.info.shared_scratch_segment.SetMinSize(ordered_scratch);
+                    program.info.shared_scratch_segment.SetMinAlignment(4);
+                    program.info.shared_scratch_segment.UseType(IR::Type::U32);
+                    program.info.loads.Set(IR::Attribute::LocalInvocationIndex);
+                }
+            } else if (!emulate_wave) {
+                continue;
             } else if (inst.GetOpcode() == IR::Opcode::ReadLane ||
                 inst.GetOpcode() == IR::Opcode::Shuffle ||
                 inst.GetOpcode() == IR::Opcode::ShuffleXor ||
