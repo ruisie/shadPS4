@@ -367,21 +367,22 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     }
 }
 
-// For a straight-line quad-local LDS sequence, keep each write separately.
-// Compare effective addresses, not just instruction offsets. A later write to a
-// different address must not hide an earlier one. No register slots are consumed.
+// Snapshot each quad lane's effective address and value at the dominating,
+// unconditional write. Later reads need no subgroup operation, so they can
+// execute in a divergent branch or loop without reading inactive lanes.
 void Translator::WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data) {
-    quad_lds_stores.emplace_back(addr, data);
+    for (u32 lane = 0; lane < 4; ++lane) {
+        const auto index = ir.Imm32(lane);
+        quad_lds_stores.emplace_back(ir.QuadBroadcast(addr, index),
+                                     ir.QuadBroadcast(data, index));
+    }
 }
 
 IR::U32 Translator::ReadLinearQuadLds(const IR::U32& addr) {
     IR::U32 result = ir.Imm32(0);
     for (const auto& [stored_addr, stored_data] : quad_lds_stores) {
-        for (u32 lane = 0; lane < 4; ++lane) {
-            const auto index = ir.Imm32(lane);
-            const auto hit = ir.IEqual(addr, ir.QuadBroadcast(stored_addr, index));
-            result = IR::U32{ir.Select(hit, ir.QuadBroadcast(stored_data, index), result)};
-        }
+        const auto hit = ir.IEqual(addr, stored_addr);
+        result = IR::U32{ir.Select(hit, stored_data, result)};
     }
     return result;
 }
