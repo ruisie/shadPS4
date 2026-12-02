@@ -174,6 +174,7 @@ set(GCN_TEST_SOURCES
 
     # Tests
     common/test_lru_cache.cpp
+    common/test_serdes.cpp
     gcn/test_gcn_instructions.cpp
     gcn/test_image_address_liveness.cpp
 )
