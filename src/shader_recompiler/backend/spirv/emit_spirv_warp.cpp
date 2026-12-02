@@ -44,8 +44,10 @@ Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
     return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
 }
 
-Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane) {
-    return ctx.u32_zero_value;
+Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, Id lane) {
+    const Id index = ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(63));
+    const Id selected = ctx.OpIEqual(ctx.U1[1], EmitLaneId(ctx), index);
+    return ctx.OpSelect(ctx.U32[1], selected, write_value, value);
 }
 
 Id EmitBallot(EmitContext& ctx, Id bit) {
