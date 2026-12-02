@@ -357,6 +357,11 @@ public:
         return vk11_props.subgroupSize;
     }
 
+    bool IsComputeSubgroupArithmeticSupported() const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
+               bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute);
+    }
+
     /// Returns the maximum size of compute shared memory.
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;

@@ -395,13 +395,13 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .support_bda = instance_.IsBufferDeviceAddressSupported(),
         .direct_memory_access_enabled = EmulatorSettings.IsDirectMemoryAccessEnabled(),
         .force_compute_wave64 = instance.IsSubgroupSize64Supported(),
+        .supports_compute_subgroup_arithmetic = instance.IsComputeSubgroupArithmeticSupported(),
     };
-    WarmUp();
-
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    WarmUp();
 }
 
 PipelineCache::~PipelineCache() = default;
