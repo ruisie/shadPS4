@@ -58,6 +58,12 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
             auto* false_block = block.branch_false->ir_block;
             ir_block->AddBranch(false_block);
         }
+        for (const auto& [_, target] : block.jump_table.targets) {
+            if (std::ranges::find(ir_block->imm_successors, target->ir_block) ==
+                ir_block->imm_successors.end()) {
+                ir_block->AddBranch(target->ir_block);
+            }
+        }
     }
     program.post_order_blocks = Shader::IR::PostOrder(program.blocks.front());
 }
@@ -133,13 +139,21 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
         } else {
             new_block->branch_cond = block->branch_cond;
         }
+        for (const auto& cond : block->jump_table_conds) {
+            if (const auto* inst = cond.TryInst()) {
+                new_block->jump_table_conds.emplace_back(IR::Value{inst_map.at(inst)});
+            } else {
+                new_block->jump_table_conds.push_back(cond);
+            }
+        }
     }
 
     return new_program;
 }
 
 IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
-                             RuntimeInfo& runtime_info, const Profile& profile) {
+                             RuntimeInfo& runtime_info, const Profile& profile,
+                             std::span<const u32> binary) {
     // Ensure first instruction is expected.
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] != token_mov_vcchi) {
@@ -161,7 +175,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
 
     // Create control flow graph
     Common::ObjectPool<Gcn::Block> gcn_block_pool{64};
-    Gcn::CFG cfg{gcn_block_pool, program.ins_list};
+    Gcn::CFG cfg{gcn_block_pool, program.ins_list, binary.empty() ? code : binary};
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
 
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate

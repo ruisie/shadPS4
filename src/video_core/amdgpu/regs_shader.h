@@ -250,10 +250,21 @@ static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
 static constexpr Shader::ShaderParams GetParams(const auto& sh) {
     const auto* code = sh.template Address<u32*>();
     const auto& bininfo = SearchBinaryInfo(code);
+    const auto code_words = bininfo.length / sizeof(u32);
+    const auto start = std::bit_cast<VAddr>(code);
+    const auto metadata = std::bit_cast<VAddr>(&bininfo);
+    // The validated OrbShdr header bounds the static data beyond the instruction stream.
+    const auto payload_bytes = metadata >= start ? metadata - start : 0;
+    const auto binary_words = payload_bytes >= bininfo.length &&
+                                      payload_bytes <= 0xFFFFFFu &&
+                                      payload_bytes % sizeof(u32) == 0
+                                  ? payload_bytes / sizeof(u32)
+                                  : code_words;
     return {
         .user_data = sh.user_data,
-        .code = std::span{code, bininfo.length / sizeof(u32)},
+        .code = std::span{code, code_words},
         .hash = bininfo.shader_hash,
+        .binary = std::span{code, binary_words},
     };
 }
 
