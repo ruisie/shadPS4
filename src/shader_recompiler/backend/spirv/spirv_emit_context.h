@@ -398,6 +398,9 @@ public:
     boost::container::small_vector<TextureDefinition, 8> images;
     boost::container::small_vector<Id, 4> samplers;
     std::unordered_map<u32, Id> first_to_last_label_map;
+    // Only populated by the predicated compute backend: SSA values survive
+    // physical reconvergence points, but inactive lanes do not update them.
+    std::unordered_map<const IR::Inst*, std::pair<Id, Id>> masked_values;
 
     size_t flatbuf_index{};
     size_t bda_pagetable_index{};

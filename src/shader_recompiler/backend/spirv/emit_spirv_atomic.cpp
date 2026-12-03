@@ -381,7 +381,7 @@ Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offse
                           Id value, Id exec) {
     const auto [x, y, z] = ctx.runtime_info.hw.cs.workgroup_size;
     const u32 waves = (x * y * z + 63) / 64;
-    if (ctx.profile.subgroup_size < 64 || waves > 1) {
+    if (ctx.profile.subgroup_size != 64 || waves > 1) {
         // Each logical wave owns two scratch dwords. Elect its first active
         // lane, then execute exactly one atomic per nonempty wave in guest
         // wave order. All invocations encounter every barrier.

@@ -133,5 +133,45 @@ TEST(QuadBroadcastHoisting, ComputeWave64UsesLogicalQuadOnWave32) {
     EXPECT_EQ(barriers, 2u);
 }
 
+TEST(QuadBroadcastHoisting, DivergentComputeUsesMaskedWave64Backend) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block header{pool}, body{pool}, merge{pool};
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    info.sw_stage = SwStage::Compute;
+    IR::Program program{info};
+    IR::IREmitter head{header}, branch{body};
+    const auto lane = head.LaneId();
+    const auto cond = head.IEqual(lane, head.Imm32(0));
+    auto* ballot = branch.Ballot(cond).Inst();
+    using Node = IR::AbstractSyntaxNode;
+    const auto block_node = [](IR::Block* block) {
+        Node node{};
+        node.type = Node::Type::Block;
+        node.data.block = block;
+        return node;
+    };
+    Node if_node{};
+    if_node.type = Node::Type::If;
+    if_node.data.if_node = {cond, &body, &merge};
+    Node end_if{};
+    end_if.type = Node::Type::EndIf;
+    end_if.data.end_if.merge = &merge;
+    program.syntax_list = {block_node(&header), if_node, block_node(&body),
+                           end_if, block_node(&merge)};
+    program.blocks = {&header, &body, &merge};
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Compute, SwStage::Compute);
+    runtime.hw.cs.workgroup_size = {96, 1, 1};
+    Profile profile{};
+    profile.subgroup_size = 32;
+    profile.max_shared_memory_size = 32768;
+    Optimization::LowerWave64BallotPass(program, runtime, profile);
+    EXPECT_TRUE(program.masked_wave64);
+    EXPECT_EQ(ballot->GetOpcode(), IR::Opcode::Ballot);
+    EXPECT_GE(info.shared_scratch_segment.size, 96u * sizeof(u32));
+    EXPECT_TRUE(info.loads.Get(IR::Attribute::LocalInvocationIndex));
+}
+
 } // namespace
 } // namespace Shader

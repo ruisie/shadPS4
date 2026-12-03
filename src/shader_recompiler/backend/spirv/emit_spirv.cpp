@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <mutex>
+#include <unordered_map>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -135,6 +137,30 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
     switch (type) {
     case IR::Type::U1:
         return ctx.U1[1];
+    case IR::Type::U8:
+        return ctx.U8;
+    case IR::Type::U16:
+        return ctx.U16;
+    case IR::Type::F16:
+        return ctx.F16[1];
+    case IR::Type::F16x2:
+        return ctx.F16[2];
+    case IR::Type::F16x3:
+        return ctx.F16[3];
+    case IR::Type::F16x4:
+        return ctx.F16[4];
+    case IR::Type::F64:
+        return ctx.F64[1];
+    case IR::Type::F64x2:
+        return ctx.F64[2];
+    case IR::Type::F64x3:
+        return ctx.F64[3];
+    case IR::Type::F64x4:
+        return ctx.F64[4];
+    case IR::Type::F32x3:
+        return ctx.F32[3];
+    case IR::Type::F32x4:
+        return ctx.F32[4];
     case IR::Type::U32:
         return ctx.U32[1];
     case IR::Type::U32x2:
@@ -218,13 +244,344 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
     }
 }
 
+// All physical invocations traverse the same structured schedule. Per-lane
+// masks carry the guest control flow; only active lanes run ordinary guest
+// instructions. Exchanges and loop termination votes run after reconvergence.
+// No host subgroup layout or cross-subgroup spin-wait is used.
+class MaskedWave64Traversal {
+public:
+    MaskedWave64Traversal(EmitContext& ctx_, const IR::Program& program_)
+        : ctx{ctx_}, program{program_} {
+        const auto [x, y, z] = ctx.runtime_info.hw.cs.workgroup_size;
+        num_threads = x * y * z;
+        ASSERT(num_threads != 0);
+        for (u32 i = 0; i < program.blocks.size(); ++i) {
+            auto* block = program.blocks[i];
+            block_ids.emplace(block, i + 1);
+            for (const auto& inst : block->Instructions()) {
+                if (inst.Type() != IR::Type::Void) {
+                    const auto type = TypeId(ctx, inst.Type());
+                    ctx.masked_values.emplace(&inst, std::pair{type, Private(type)});
+                }
+            }
+        }
+        live = Private(ctx.U1[1], ctx.true_value);
+        predecessor = Private(ctx.U32[1]);
+    }
+
+    void Run() {
+        using Type = IR::AbstractSyntaxNode::Type;
+        ctx.AddLabel();
+        // Prologue defines SPIR-V SSA resource offsets used by all blocks.
+        // It must dominate the masked control flow, not run inside a guard.
+        for (auto* block : program.blocks) {
+            for (auto& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::Prologue) {
+                    EmitInst(ctx, &inst);
+                }
+            }
+        }
+        invocation = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+        lane = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(63));
+        wave_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~63u));
+
+        const auto& syntax = program.syntax_list;
+        for (size_t i = 0; i < syntax.size(); ++i) {
+            const auto& node = syntax[i];
+            switch (node.type) {
+            case Type::Block:
+                if (i + 1 < syntax.size() && syntax[i + 1].type == Type::Loop) {
+                    BeginLoop();
+                }
+                EmitBlock(*node.data.block);
+                break;
+            case Type::If:
+                scopes.push_back({false, And(Active(), ctx.Def(node.data.if_node.cond))});
+                break;
+            case Type::EndIf:
+                ASSERT(!scopes.empty() && !scopes.back().loop);
+                scopes.pop_back();
+                break;
+            case Type::Loop:
+                // The preceding guest header belongs to the loop and is
+                // emitted inside the physical loop, including its phis.
+                ASSERT(!scopes.empty() && scopes.back().loop);
+                break;
+            case Type::Break: {
+                const auto exit = And(Active(), ctx.Def(node.data.break_node.cond));
+                const auto it = std::find_if(scopes.rbegin(), scopes.rend(),
+                                             [](const Scope& s) { return s.loop; });
+                ASSERT(it != scopes.rend());
+                ctx.OpStore(it->mask, And(ctx.OpLoad(ctx.U1[1], it->mask), Not(exit)));
+                break;
+            }
+            case Type::Repeat:
+                EndLoop(ctx.Def(node.data.repeat.cond));
+                break;
+            case Type::Return:
+            case Type::Unreachable:
+                // A returned invocation remains physically present for later
+                // exchanges of other waves, but cannot execute guest effects.
+                ctx.OpStore(live, And(ctx.OpLoad(ctx.U1[1], live), Not(Active())));
+                break;
+            }
+        }
+        ASSERT(scopes.empty());
+        ctx.OpReturn();
+    }
+
+private:
+    struct Scope {
+        bool loop;
+        Id mask;
+        Id header{};
+        Id continue_label{};
+        Id merge{};
+    };
+
+    Id Private(Id type, std::optional<Id> init = std::nullopt) {
+        return ctx.DefineVariable(type, std::nullopt, spv::StorageClass::Private,
+                                  init.value_or(ctx.ConstantNull(type)));
+    }
+
+    Id And(Id a, Id b) { return ctx.OpLogicalAnd(ctx.U1[1], a, b); }
+    Id Not(Id a) { return ctx.OpLogicalNot(ctx.U1[1], a); }
+    Id Active() {
+        auto active = ctx.OpLoad(ctx.U1[1], live);
+        for (const auto& scope : scopes) {
+            active = And(active, scope.loop ? ctx.OpLoad(ctx.U1[1], scope.mask) : scope.mask);
+        }
+        return active;
+    }
+
+    template <typename Func>
+    void Guard(Id active, Func&& func) {
+        const auto body = ctx.OpLabel();
+        const auto merge = ctx.OpLabel();
+        ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(active, body, merge);
+        ctx.AddLabel(body);
+        func();
+        ctx.OpBranch(merge);
+        ctx.AddLabel(merge);
+    }
+
+    Id Scratch(Id index) {
+        const auto offset = ctx.OpShiftLeftLogical(ctx.U32[1], index, ctx.ConstU32(2));
+        return ctx.EmitSharedMemoryAccess(offset, PointerType::U32, true);
+    }
+
+    void AtomicOr(Id ptr, Id bits) {
+        const auto scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Workgroup));
+        const auto semantics = ctx.ConstU32(static_cast<u32>(
+            spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory));
+        ctx.OpAtomicOr(ctx.U32[1], ptr, scope, semantics, bits);
+    }
+
+    void ClearScratch() {
+        ctx.OpStore(Scratch(invocation), ctx.u32_zero_value);
+        EmitBarrier(ctx);
+    }
+
+    Id WorkgroupAny(Id predicate) {
+        ClearScratch();
+        const auto ptr = Scratch(ctx.u32_zero_value);
+        AtomicOr(ptr, ctx.OpSelect(ctx.U32[1], predicate, ctx.u32_one_value, ctx.u32_zero_value));
+        EmitBarrier(ctx);
+        const auto any = ctx.OpINotEqual(ctx.U1[1], ctx.OpLoad(ctx.U32[1], ptr), ctx.u32_zero_value);
+        EmitBarrier(ctx);
+        return any;
+    }
+
+    Id LoadLane(Id index) {
+        const auto target = ctx.OpIAdd(ctx.U32[1], wave_base, index);
+        const auto valid = And(ctx.OpULessThan(ctx.U1[1], index, ctx.ConstU32(64)),
+                               ctx.OpULessThan(ctx.U1[1], target, ctx.ConstU32(num_threads)));
+        const auto safe = ctx.OpSelect(ctx.U32[1], valid, target, wave_base);
+        const auto value = ctx.OpLoad(ctx.U32[1], Scratch(safe));
+        return ctx.OpSelect(ctx.U32[1], valid, value, ctx.u32_zero_value);
+    }
+
+    Id Ballot(Id predicate) {
+        ClearScratch();
+        const auto half_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~31u));
+        const auto bit = ctx.OpSelect(ctx.U32[1], predicate, ctx.u32_one_value, ctx.u32_zero_value);
+        const auto shift = ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(31));
+        AtomicOr(Scratch(half_base), ctx.OpShiftLeftLogical(ctx.U32[1], bit, shift));
+        EmitBarrier(ctx);
+        const auto lo = LoadLane(ctx.u32_zero_value);
+        const auto hi = LoadLane(ctx.ConstU32(32));
+        const std::array words{lo, hi};
+        const auto mask = ctx.OpBitcast(ctx.U64, ctx.OpCompositeConstruct(ctx.U32[2], words));
+        EmitBarrier(ctx);
+        return mask;
+    }
+
+    Id Exchange(IR::Inst& inst, Id active) {
+        using Op = IR::Opcode;
+        const auto op = inst.GetOpcode();
+        if (op == Op::Ballot || op == Op::GroupAny) {
+            const auto mask = Ballot(And(active, ctx.Def(inst.Arg(0))));
+            return op == Op::Ballot ? mask : ctx.OpINotEqual(ctx.U1[1], mask, ctx.u64_zero_value);
+        }
+        if (op == Op::SerialOrderedCount) {
+            return EmitSerialOrderedCount(ctx, &inst, inst.Arg(0).U32(), ctx.Def(inst.Arg(1)),
+                                          ctx.Def(inst.Arg(2)), And(active, ctx.Def(inst.Arg(3))));
+        }
+        Id index{};
+        if (op == Op::ReadFirstLane) {
+            index = EmitFindILsb64(ctx, Ballot(active));
+        } else {
+            index = ctx.Def(inst.Arg(1));
+            if (op == Op::ShuffleXor) {
+                index = ctx.OpBitwiseXor(ctx.U32[1], lane, index);
+            } else if (op == Op::QuadBroadcast) {
+                index = ctx.OpBitwiseOr(ctx.U32[1],
+                    ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(~3u)),
+                    ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(3)));
+            }
+            index = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63));
+        }
+        // A source defined before the branch remains available even when its
+        // lane is not executing this path. Branch-local inactive values are
+        // undefined in guest control flow; private slots start at zero.
+        ctx.OpStore(Scratch(invocation), ctx.Def(inst.Arg(0)));
+        EmitBarrier(ctx);
+        const auto value = LoadLane(index);
+        EmitBarrier(ctx);
+        return value;
+    }
+
+    static bool IsExchange(IR::Opcode op) {
+        using Op = IR::Opcode;
+        switch (op) {
+        case Op::Ballot:
+        case Op::GroupAny:
+        case Op::ReadLane:
+        case Op::ReadFirstLane:
+        case Op::Shuffle:
+        case Op::ShuffleXor:
+        case Op::QuadBroadcast:
+        case Op::SerialOrderedCount:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void Save(const IR::Inst& inst, Id value) {
+        if (const auto it = ctx.masked_values.find(&inst); it != ctx.masked_values.end()) {
+            ASSERT(Sirit::ValidId(value));
+            ctx.OpStore(it->second.second, value);
+        }
+    }
+
+    void EmitBlock(IR::Block& block) {
+        using Op = IR::Opcode;
+        const auto active = Active();
+        // Select phi inputs from the last logically executed predecessor.
+        // Compute every phi before storing any of them (parallel edge copies).
+        Guard(active, [&] {
+            const auto prev = ctx.OpLoad(ctx.U32[1], predecessor);
+            std::vector<std::pair<const IR::Inst*, Id>> values;
+            for (const auto& phi : block.Instructions()) {
+                if (phi.GetOpcode() != Op::Phi) {
+                    continue;
+                }
+                const auto type = TypeId(ctx, phi.Type());
+                auto result = ctx.ConstantNull(type);
+                for (size_t i = 0; i < phi.NumArgs(); ++i) {
+                    const auto match = ctx.OpIEqual(ctx.U1[1], prev,
+                        ctx.ConstU32(block_ids.at(phi.PhiBlock(i))));
+                    result = ctx.OpSelect(type, match, ctx.Def(phi.Arg(i)), result);
+                }
+                values.emplace_back(&phi, result);
+            }
+            for (const auto& [phi, value] : values) {
+                Save(*phi, value);
+            }
+        });
+
+        auto it = block.begin();
+        while (it != block.end()) {
+            const auto op = it->GetOpcode();
+            if (IsExchange(op)) {
+                const auto value = Exchange(*it, active);
+                Guard(active, [&] { Save(*it, value); });
+                ++it;
+            } else if (op == Op::Barrier || op == Op::SubgroupBarrier) {
+                // Logical wave memory ordering also spans native subgroups.
+                EmitBarrier(ctx);
+                ++it;
+            } else {
+                const auto first = it;
+                do {
+                    ++it;
+                } while (it != block.end() && !IsExchange(it->GetOpcode()) &&
+                         it->GetOpcode() != Op::Barrier && it->GetOpcode() != Op::SubgroupBarrier);
+                Guard(active, [&] {
+                    for (auto cur = first; cur != it; ++cur) {
+                        if (cur->GetOpcode() == Op::Phi || cur->GetOpcode() == Op::Prologue) {
+                            continue;
+                        }
+                        EmitInst(ctx, &*cur);
+                        if (cur->Type() != IR::Type::Void) {
+                            Save(*cur, cur->Definition<Id>());
+                        }
+                    }
+                });
+            }
+        }
+        Guard(active, [&] { ctx.OpStore(predecessor, ctx.ConstU32(block_ids.at(&block))); });
+    }
+
+    void BeginLoop() {
+        const auto mask = Private(ctx.U1[1]);
+        ctx.OpStore(mask, Active());
+        const auto header = ctx.OpLabel();
+        const auto body = ctx.OpLabel();
+        const auto continue_label = ctx.OpLabel();
+        const auto merge = ctx.OpLabel();
+        ctx.OpBranch(header);
+        ctx.AddLabel(header);
+        ctx.OpLoopMerge(merge, continue_label, spv::LoopControlMask::MaskNone);
+        ctx.OpBranch(body);
+        ctx.AddLabel(body);
+        scopes.push_back({true, mask, header, continue_label, merge});
+    }
+
+    void EndLoop(Id condition) {
+        ASSERT(!scopes.empty() && scopes.back().loop);
+        const auto scope = scopes.back();
+        const auto repeat = And(Active(), condition);
+        ctx.OpStore(scope.mask, repeat);
+        ctx.OpBranch(scope.continue_label);
+        ctx.AddLabel(scope.continue_label);
+        const auto any = WorkgroupAny(repeat);
+        ctx.OpBranchConditional(any, scope.header, scope.merge);
+        ctx.AddLabel(scope.merge);
+        scopes.pop_back();
+    }
+
+    EmitContext& ctx;
+    const IR::Program& program;
+    std::unordered_map<const IR::Block*, u32> block_ids;
+    std::vector<Scope> scopes;
+    u32 num_threads{};
+    Id live{}, predecessor{}, invocation{}, lane{}, wave_base{};
+};
+
 Id DefineMain(EmitContext& ctx, const IR::Program& program) {
     const Id void_function{ctx.TypeFunction(ctx.void_id)};
     const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
-    for (IR::Block* const block : program.blocks) {
-        block->SetDefinition(ctx.OpLabel());
+    if (program.masked_wave64) {
+        MaskedWave64Traversal{ctx, program}.Run();
+    } else {
+        for (IR::Block* const block : program.blocks) {
+            block->SetDefinition(ctx.OpLabel());
+        }
+        Traverse(ctx, program);
     }
-    Traverse(ctx, program);
     ctx.OpFunctionEnd();
     return main;
 }
@@ -680,7 +1037,9 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     DefineEntryPoint(program.info, runtime_info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
     SetupFloatMode(ctx, profile, runtime_info, main);
-    PatchPhiNodes(program, ctx);
+    if (!program.masked_wave64) {
+        PatchPhiNodes(program, ctx);
+    }
     return ctx.Assemble();
 }
 

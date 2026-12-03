@@ -473,16 +473,63 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         return;
     }
 
-    const bool emulate_wave = profile.subgroup_size < 64;
+    const bool emulate_wave = profile.subgroup_size != 64;
     const u32 ordered_scratch = ((num_threads + 63) / 64) * 2 * sizeof(u32);
     const u32 scratch_size = num_threads * sizeof(u32);
     const u32 guest_size = runtime_info.hw.cs.shared_memory_size;
     const u64 total_size = u64{Common::AlignUp(guest_size, 4)} + scratch_size;
     const bool can_use_scratch = total_size <= profile.max_shared_memory_size;
+    const u32 masked_scratch = std::max(scratch_size, ordered_scratch);
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program, num_threads <= 64 && (!emulate_wave || can_use_scratch));
+    // A barrier-based exchange cannot run inside a divergent host branch.
+    // Select the structured, predicated backend before lowering any exchanges,
+    // so it can keep every physical invocation participating in synchronization.
     if (emulate_wave && can_use_scratch) {
-        HoistDivergentExchanges(program, uniform_blocks);
+        bool divergent_exchange = false;
+        bool unsupported_barrier = false;
+        bool ordered_count = false;
+        for (auto* block : program.blocks) {
+            const bool uniform = std::ranges::contains(uniform_blocks, block);
+            for (const auto& inst : block->Instructions()) {
+                switch (inst.GetOpcode()) {
+                case IR::Opcode::ReadLane:
+                case IR::Opcode::ReadFirstLane:
+                case IR::Opcode::Shuffle:
+                case IR::Opcode::ShuffleXor:
+                case IR::Opcode::QuadBroadcast:
+                case IR::Opcode::Ballot:
+                case IR::Opcode::GroupAny:
+                case IR::Opcode::SubgroupBarrier:
+                    divergent_exchange |= !uniform;
+                    break;
+                case IR::Opcode::SerialOrderedCount:
+                    ordered_count = true;
+                    divergent_exchange |= !uniform;
+                    break;
+                case IR::Opcode::Barrier:
+                    // Guest workgroup barriers in nonuniform flow need a
+                    // separate dynamic barrier rendezvous, not unconditional
+                    // execution of distinct static barrier sites.
+                    unsupported_barrier |= !uniform;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        if (divergent_exchange && !unsupported_barrier &&
+            u64{Common::AlignUp(guest_size, 4)} +
+                (ordered_count ? masked_scratch : scratch_size) <= profile.max_shared_memory_size) {
+            program.masked_wave64 = true;
+            auto& scratch = program.info.shared_scratch_segment;
+            scratch.SetMinSize(ordered_count ? masked_scratch : scratch_size);
+            scratch.SetMinAlignment(4);
+            scratch.UseType(IR::Type::U32);
+            program.info.loads.Set(IR::Attribute::LocalInvocationIndex);
+        } else {
+            HoistDivergentExchanges(program, uniform_blocks);
+        }
     }
     for (IR::Block* block : program.blocks) {
         const bool is_uniform = std::ranges::contains(uniform_blocks, block);
@@ -496,7 +543,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         };
         for (IR::Inst& inst : block->Instructions()) {
             if (inst.GetOpcode() == IR::Opcode::SerialOrderedCount) {
-                if (emulate_wave || num_threads > 64) {
+                if (!program.masked_wave64 && (emulate_wave || num_threads > 64)) {
                     const u32 needed = emulate_wave ? std::max(scratch_size, ordered_scratch)
                                                      : ordered_scratch;
                     ASSERT_MSG(is_uniform &&
@@ -510,13 +557,20 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 }
             } else if (!emulate_wave) {
                 continue;
+            } else if (inst.GetOpcode() == IR::Opcode::SubgroupBarrier) {
+                if (!program.masked_wave64 && is_uniform) {
+                    inst.ReplaceOpcode(IR::Opcode::Barrier);
+                }
             } else if (inst.GetOpcode() == IR::Opcode::ReadLane ||
+                inst.GetOpcode() == IR::Opcode::ReadFirstLane ||
                 inst.GetOpcode() == IR::Opcode::Shuffle ||
                 inst.GetOpcode() == IR::Opcode::ShuffleXor ||
                 inst.GetOpcode() == IR::Opcode::QuadBroadcast ||
                 inst.GetOpcode() == IR::Opcode::Ballot ||
                 inst.GetOpcode() == IR::Opcode::GroupAny) {
-                push_worklist(inst);
+                if (!program.masked_wave64) {
+                    push_worklist(inst);
+                }
             } else if (inst.GetOpcode() == IR::Opcode::WaveId ||
                        inst.GetOpcode() == IR::Opcode::LaneId ||
                        inst.GetOpcode() == IR::Opcode::WriteLane ||
@@ -525,7 +579,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 worklist.push_back(&inst);
             } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
                 IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
-                if (ballot == nullptr ||
+                if (program.masked_wave64 || ballot == nullptr ||
                     (can_use_scratch && std::ranges::contains(uniform_blocks, ballot->GetParent()))) {
                     worklist.push_back(&inst);
                 }
@@ -579,10 +633,12 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             }
             shared_scratch_segment.SetMinSize(scratch_size);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane ||
+                   inst->GetOpcode() == IR::Opcode::ReadFirstLane ||
                    inst->GetOpcode() == IR::Opcode::Shuffle ||
                    inst->GetOpcode() == IR::Opcode::ShuffleXor ||
                    inst->GetOpcode() == IR::Opcode::QuadBroadcast) {
-            IR::U32 index{inst->Arg(1)};
+            IR::U32 index = inst->GetOpcode() == IR::Opcode::ReadFirstLane
+                ? ir.Imm32(0) : IR::U32{inst->Arg(1)};
             if (inst->GetOpcode() == IR::Opcode::ShuffleXor) {
                 index = ir.BitwiseXor(lane, index);
             } else if (inst->GetOpcode() == IR::Opcode::QuadBroadcast) {

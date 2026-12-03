@@ -93,7 +93,11 @@ EmitContext::~EmitContext() = default;
 
 Id EmitContext::Def(const IR::Value& value) {
     if (!value.IsImmediate()) {
-        return value.Inst()->Definition<Id>();
+        auto* inst = value.Inst();
+        if (const auto it = masked_values.find(inst); it != masked_values.end()) {
+            return OpLoad(it->second.first, it->second.second);
+        }
+        return inst->Definition<Id>();
     }
     switch (value.Type()) {
     case IR::Type::Void:
