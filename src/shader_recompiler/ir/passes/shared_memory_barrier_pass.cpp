@@ -5,6 +5,7 @@
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
+#include "shader_recompiler/ir/shared_memory.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Optimization {
@@ -35,7 +36,8 @@ static bool IsWriteShared(const IR::Inst& inst, const Info& info) {
         return IsSpilledShared(inst, info);
     }
     if (opcode >= IR::Opcode::SharedAtomicIAdd32 && opcode <= IR::Opcode::SharedAtomicCmpSwap64) {
-        return !inst.Flags<bool>();
+        return !inst.Flags<SharedMemory::Flags>().is_gds.Value() &&
+               !inst.Flags<SharedMemory::Flags>().is_scratch.Value();
     }
     return opcode == IR::Opcode::WriteSharedU16 || opcode == IR::Opcode::WriteSharedU32 ||
            opcode == IR::Opcode::WriteSharedU64;

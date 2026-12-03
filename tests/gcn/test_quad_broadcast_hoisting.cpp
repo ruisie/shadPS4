@@ -371,5 +371,28 @@ TEST(QuadBroadcastHoisting, FragmentLdsLoopLoadDependentStoreEmitsQuadConvergenc
     EXPECT_TRUE(reconvergence);
 }
 
+TEST(QuadBroadcastHoisting, ScratchReservationDoesNotNarrowAtomic64) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    IR::Program program{info};
+    IR::IREmitter ir{block};
+    const auto atomic = ir.SharedAtomicCmpSwap(ir.Imm32(0), ir.Imm64(u64{1}),
+                                               ir.Imm64(u64{2}), false);
+    program.blocks = {&block};
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Compute, SwStage::Compute);
+    runtime.hw.cs.workgroup_size = {64, 1, 1};
+    runtime.hw.cs.shared_memory_size = 32768;
+    Profile profile{};
+    profile.subgroup_size = 32;
+    profile.max_shared_memory_size = 32768;
+    profile.supports_shared_int64_atomics = true;
+    Optimization::SharedMemoryToStoragePass(program, runtime, profile);
+    EXPECT_TRUE(info.buffers.empty());
+    EXPECT_EQ(atomic.Inst()->GetOpcode(), IR::Opcode::SharedAtomicCmpSwap64);
+}
+
 } // namespace
 } // namespace Shader

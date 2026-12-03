@@ -44,7 +44,8 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicCmpSwap64:
     case IR::Opcode::SharedAtomicFMin32:
     case IR::Opcode::SharedAtomicFMax32:
-        return !inst.Flags<SharedMemory::Flags>().is_gds.Value();
+        return !inst.Flags<SharedMemory::Flags>().is_gds.Value() &&
+               !inst.Flags<SharedMemory::Flags>().is_scratch.Value();
     default:
         return false;
     }
