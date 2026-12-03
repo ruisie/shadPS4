@@ -304,7 +304,7 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
             return;
         }
         case IR::Opcode::ImageQueryLod:
-            inst.ReplaceUsesWith(ir.Imm32(1));
+            inst.ReplaceUsesWith(ir.CompositeConstruct(ir.Imm32(1.f), ir.Imm32(1.f)));
             return;
         case IR::Opcode::ImageQueryDimensions: {
             IR::Value dims = ir.CompositeConstruct(ir.Imm32(static_cast<u32>(image.width)),  // x

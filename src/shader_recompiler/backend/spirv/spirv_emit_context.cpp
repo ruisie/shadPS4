@@ -104,6 +104,10 @@ Id EmitContext::Def(const IR::Value& value) {
         return Id{};
     case IR::Type::U1:
         return value.U1() ? true_value : false_value;
+    case IR::Type::U8:
+        return Constant(U8, static_cast<u32>(value.U8()));
+    case IR::Type::U16:
+        return Constant(U16, static_cast<u32>(value.U16()));
     case IR::Type::U32:
         return ConstU32(value.U32());
     case IR::Type::U64:

@@ -8,7 +8,10 @@
 #include "core/libraries/ajm/ajm.h"
 #include "core/libraries/ajm/ajm_batch.h"
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
+#include <span>
 #include <optional>
 #include <tuple>
 
@@ -23,20 +26,23 @@ public:
 
     template <class T>
     size_t Write(std::span<T> pcm) {
-        size_t samples_written = 0;
-        while (!pcm.empty() && !IsEmpty()) {
-            auto size = std::min(pcm.size() * sizeof(T), m_current->size());
-            std::memcpy(m_current->data(), pcm.data(), size);
-            const auto nsamples = size / sizeof(T);
-            samples_written += nsamples;
-            pcm = pcm.subspan(nsamples);
-            *m_current = m_current->subspan(size);
+        // Chunk boundaries are byte boundaries, not necessarily PCM sample
+        // boundaries. Advance in bytes, but only write complete samples.
+        const size_t samples_written = std::min(pcm.size(), Size() / sizeof(T));
+        auto bytes = std::as_bytes(pcm.first(samples_written));
+        while (!bytes.empty() && !IsEmpty()) {
+            const auto size = std::min(bytes.size(), m_current->size());
+            if (size != 0) {
+                std::memcpy(m_current->data(), bytes.data(), size);
+                bytes = bytes.subspan(size);
+                *m_current = m_current->subspan(size);
+            }
             if (m_current->empty()) {
                 ++m_current;
             }
         }
-        if (!pcm.empty()) {
-            LOG_ERROR(Lib_Ajm, "Could not write {} samples", pcm.size());
+        if (samples_written != pcm.size()) {
+            LOG_ERROR(Lib_Ajm, "Could not write {} samples", pcm.size() - samples_written);
         }
         return samples_written;
     }
