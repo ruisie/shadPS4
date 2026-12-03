@@ -176,6 +176,7 @@ set(GCN_TEST_SOURCES
 
     # Tests
     common/test_lru_cache.cpp
+    common/test_stable_stub_registry.cpp
     common/test_serdes.cpp
     common/test_readback_range.cpp
     common/test_shader_profile.cpp
