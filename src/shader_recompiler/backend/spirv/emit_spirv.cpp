@@ -285,7 +285,7 @@ public:
         }
         if (!fragment) {
             invocation = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
-            lane = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(63));
+            lane = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(63u));
             wave_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~63u));
         }
 
@@ -371,7 +371,7 @@ private:
     }
 
     Id Scratch(Id index) {
-        const auto offset = ctx.OpShiftLeftLogical(ctx.U32[1], index, ctx.ConstU32(2));
+        const auto offset = ctx.OpShiftLeftLogical(ctx.U32[1], index, ctx.ConstU32(2u));
         return ctx.EmitSharedMemoryAccess(offset, EmitContext::PointerType::U32, true);
     }
 
@@ -411,7 +411,7 @@ private:
 
     Id LoadLane(Id index) {
         const auto target = ctx.OpIAdd(ctx.U32[1], wave_base, index);
-        const auto valid = And(ctx.OpULessThan(ctx.U1[1], index, ctx.ConstU32(64)),
+        const auto valid = And(ctx.OpULessThan(ctx.U1[1], index, ctx.ConstU32(64u)),
                                ctx.OpULessThan(ctx.U1[1], target, ctx.ConstU32(num_threads)));
         const auto safe = ctx.OpSelect(ctx.U32[1], valid, target, wave_base);
         const auto value = ctx.OpLoad(ctx.U32[1], Scratch(safe));
@@ -422,11 +422,11 @@ private:
         ClearScratch();
         const auto half_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~31u));
         const auto bit = ctx.OpSelect(ctx.U32[1], predicate, ctx.u32_one_value, ctx.u32_zero_value);
-        const auto shift = ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(31));
+        const auto shift = ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(31u));
         AtomicOr(Scratch(half_base), ctx.OpShiftLeftLogical(ctx.U32[1], bit, shift));
         EmitBarrier(ctx);
         const auto lo = LoadLane(ctx.u32_zero_value);
-        const auto hi = LoadLane(ctx.ConstU32(32));
+        const auto hi = LoadLane(ctx.ConstU32(32u));
         const std::array words{lo, hi};
         const auto mask = ctx.OpBitcast(ctx.U64, ctx.OpCompositeConstruct(ctx.U32[2], words));
         EmitBarrier(ctx);
@@ -479,9 +479,9 @@ private:
             } else if (op == Op::QuadBroadcast) {
                 index = ctx.OpBitwiseOr(ctx.U32[1],
                     ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(~3u)),
-                    ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(3)));
+                    ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(3u)));
             }
-            index = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63));
+            index = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63u));
         }
         // A source defined before the branch remains available even when its
         // lane is not executing this path. Branch-local inactive values are

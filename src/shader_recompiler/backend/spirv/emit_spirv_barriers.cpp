@@ -33,7 +33,7 @@ void EmitBarrier(EmitContext& ctx) {
             })) {
             // Guest LDS may reside in a coherent storage buffer after the
             // wave64 scratch reservation. Synchronize that memory as well.
-            memory_semantics |= spv::MemorySemanticsMask::UniformMemory;
+            memory_semantics = memory_semantics | spv::MemorySemanticsMask::UniformMemory;
         }
     }
     ctx.OpControlBarrier(ctx.ConstU32(static_cast<u32>(execution)),

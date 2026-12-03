@@ -100,6 +100,7 @@ public:
     }
 
     template <typename... Args>
+        requires(sizeof...(Args) >= 2)
     [[nodiscard]] Id ConstU32(Args&&... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
         static_assert(size >= 2);
@@ -113,6 +114,7 @@ public:
     }
 
     template <typename... Args>
+        requires(sizeof...(Args) >= 2)
     [[nodiscard]] Id ConstS32(Args&&... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
         static_assert(size >= 2);
@@ -126,6 +128,7 @@ public:
     }
 
     template <typename... Args>
+        requires(sizeof...(Args) >= 2)
     [[nodiscard]] Id ConstF32(Args... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
         static_assert(size >= 2);

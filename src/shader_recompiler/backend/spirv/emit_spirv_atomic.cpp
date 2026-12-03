@@ -4,6 +4,7 @@
 
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/ir/shared_memory.h"
+#include "shader_recompiler/ir/microinstruction.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
 namespace Shader::Backend::SPIRV {
@@ -386,13 +387,13 @@ Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offse
         // lane, then execute exactly one atomic per nonempty wave in guest
         // wave order. All invocations encounter every barrier.
         const auto index = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
-        const auto wave = ctx.OpShiftRightLogical(ctx.U32[1], index, ctx.ConstU32(6));
-        const auto lane = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63));
-        const auto base = ctx.OpShiftLeftLogical(ctx.U32[1], wave, ctx.ConstU32(3));
+        const auto wave = ctx.OpShiftRightLogical(ctx.U32[1], index, ctx.ConstU32(6u));
+        const auto lane = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63u));
+        const auto base = ctx.OpShiftLeftLogical(ctx.U32[1], wave, ctx.ConstU32(3u));
         const auto sentinel = ctx.ConstU32(~0u);
         const auto first_ptr = ctx.EmitSharedMemoryAccess(base, PointerType::U32, true);
         const auto result_ptr = ctx.EmitSharedMemoryAccess(
-            ctx.OpIAdd(ctx.U32[1], base, ctx.ConstU32(4)), PointerType::U32, true);
+            ctx.OpIAdd(ctx.U32[1], base, ctx.ConstU32(4u)), PointerType::U32, true);
         const auto init = ctx.OpLabel();
         const auto initialized = ctx.OpLabel();
         ctx.OpSelectionMerge(initialized, spv::SelectionControlMask::MaskNone);
