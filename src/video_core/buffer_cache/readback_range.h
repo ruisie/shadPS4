@@ -13,6 +13,24 @@ struct ReadbackRange {
     std::uint64_t end;
 };
 
+// Split a valid guest range at arena page boundaries. Never request a new
+// combined arena merely to read back bytes from different existing arenas.
+template <typename Func>
+constexpr void ForEachReadbackChunk(std::uint64_t address, std::uint64_t size,
+                                    std::uint64_t arena_page_size,
+                                    std::uint64_t address_limit, Func&& func) {
+    if (size == 0 || arena_page_size == 0 || address >= address_limit ||
+        size > address_limit - address) {
+        return;
+    }
+    while (size != 0) {
+        const auto chunk = std::min(size, arena_page_size - address % arena_page_size);
+        func(address, chunk);
+        address += chunk;
+        size -= chunk;
+    }
+}
+
 // Only synchronous requests may expand beyond the pages of the original range.
 // The asynchronous caller owns the pages of its request, not an entire window.
 constexpr ReadbackRange GetReadbackRange(std::uint64_t address, std::uint64_t size,

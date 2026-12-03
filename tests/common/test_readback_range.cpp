@@ -3,6 +3,7 @@
 
 #include <limits>
 #include <random>
+#include <vector>
 #include <gtest/gtest.h>
 #include "video_core/buffer_cache/readback_range.h"
 
@@ -60,3 +61,43 @@ TEST(ReadbackRange, RandomizedCoverageAndAlignment) {
     }
 }
 } // namespace
+
+TEST(ReadbackChunk, CrossesMultipleArenasWithoutMerging) {
+    constexpr uint64_t arena = 1ULL << 32;
+    constexpr uint64_t limit = 1ULL << 40;
+    std::vector<std::pair<uint64_t, uint64_t>> chunks;
+    const auto add = [&](uint64_t a, uint64_t s) { chunks.emplace_back(a, s); };
+    VideoCore::ForEachReadbackChunk(arena - 1, 2 * arena + 2, arena, limit, add);
+    EXPECT_EQ(chunks, (std::vector<std::pair<uint64_t, uint64_t>>{
+                         {arena - 1, 1}, {arena, arena}, {2 * arena, arena}, {3 * arena, 1}}));
+    chunks.clear();
+    VideoCore::ForEachReadbackChunk(limit - 1, 1, arena, limit, add);
+    EXPECT_EQ(chunks, (std::vector<std::pair<uint64_t, uint64_t>>{{limit - 1, 1}}));
+    chunks.clear();
+    VideoCore::ForEachReadbackChunk(limit - 1, 2, arena, limit, add);
+    VideoCore::ForEachReadbackChunk(0, 1, 0, limit, add);
+    VideoCore::ForEachReadbackChunk(0, 0, arena, limit, add);
+    VideoCore::ForEachReadbackChunk(limit, 1, arena, limit, add);
+    VideoCore::ForEachReadbackChunk(1, std::numeric_limits<uint64_t>::max(), arena, limit, add);
+    EXPECT_TRUE(chunks.empty());
+}
+
+TEST(ReadbackChunk, RandomizedCoverage) {
+    constexpr uint64_t arena = 1ULL << 32;
+    constexpr uint64_t limit = 1ULL << 40;
+    std::mt19937_64 rng(274);
+    for (int i = 0; i < 100000; ++i) {
+        const auto address = rng() % limit;
+        const auto size = 1 + rng() % (limit - address);
+        auto pos = address;
+        VideoCore::ForEachReadbackChunk(address, size, arena, limit,
+            [&](uint64_t a, uint64_t s) {
+                ASSERT_EQ(a, pos);
+                ASSERT_GT(s, 0u);
+                ASSERT_EQ(a / arena, (a + s - 1) / arena);
+                pos += s;
+                ASSERT_LE(pos, address + size);
+            });
+        ASSERT_EQ(pos, address + size);
+    }
+}

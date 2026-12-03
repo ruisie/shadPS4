@@ -325,17 +325,21 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     }
 
     const auto flush_request = [this, device_addr, size, is_write, async] {
-        const u32 first_block = device_addr >> block_shift;
-        const u32 last_block = (device_addr + size - 1) >> block_shift;
-        const auto* arena = GetArena(first_block, last_block);
-
         // RegionManager tracks dirty state at 4 KiB page granularity.
         static_assert(BYTES_PER_PAGE == 4096);
-        const auto range = GetReadbackRange(device_addr, size, arena->cpu_addr,
-                                            arena->cpu_addr + arena->size_bytes, async);
-        if (range.end > range.start) {
-            DownloadMemory(arena, range.start, range.end - range.start, async);
-        }
+        ForEachReadbackChunk(device_addr, size, ARENA_PAGE_SIZE, u64{1} << ADDRESS_SPACE_BITS,
+            [&](VAddr addr, u64 length) {
+                if (!memory_tracker->IsRegionGpuModified(addr, length)) {
+                    return;
+                }
+                const u64 block = addr >> block_shift;
+                const auto* arena = GetArena(block, block);
+                const auto range = GetReadbackRange(addr, length, arena->cpu_addr,
+                                                    arena->cpu_addr + arena->size_bytes, async);
+                if (range.end > range.start) {
+                    DownloadMemory(arena, range.start, range.end - range.start, async);
+                }
+            });
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
