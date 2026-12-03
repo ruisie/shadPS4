@@ -187,6 +187,7 @@ set(GCN_TEST_SOURCES
     gcn/test_gcn_instructions.cpp
     gcn/test_control_flow_graph.cpp
     gcn/test_image_address_liveness.cpp
+    gcn/test_quad_broadcast_hoisting.cpp
 )
 
 add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})

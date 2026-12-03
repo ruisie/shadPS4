@@ -413,6 +413,22 @@ static void LowerFragmentQuadLds(IR::Program& program) {
                 op == IR::Opcode::DiscardCond) {
                 break;
             }
+            // QuadBroadcast must execute where all participating lanes can
+            // provide their values. Adapt the intent of upstream PR #5804,
+            // but do not move an instruction solely to its operand's defining
+            // block: both convergence and operand availability matter.
+            if (op == IR::Opcode::QuadBroadcast) {
+                const auto index = inst.Arg(1);
+                if (!index.IsImmediate() || index.IsEmpty() || index.U32() >= 4) {
+                    continue;
+                }
+                const auto value = SpeculateValue(inst.Arg(0), *header, *body, clones);
+                if (value) {
+                    inst.ReplaceUsesWithAndRemove(
+                        ir.QuadBroadcast(IR::U32{*value}, IR::U32{index}));
+                }
+                continue;
+            }
             if (op != IR::Opcode::FragmentLdsStore) {
                 continue;
             }
