@@ -413,7 +413,12 @@ private:
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
     bool linear_quad_lds{};
     bool dynamic_quad_lds{};
-    std::vector<std::pair<IR::U32, IR::U32>> quad_lds_stores;
+    struct QuadLdsWrite {
+        IR::U32 address;
+        IR::U32 data;
+        IR::U32 active;
+    };
+    std::vector<QuadLdsWrite> quad_lds_stores;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     FetchShaderData fetch_data{};
     bool opcode_missing = false;

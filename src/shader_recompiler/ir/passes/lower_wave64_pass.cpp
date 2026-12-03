@@ -392,6 +392,26 @@ static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
 static void LowerFragmentQuadLds(IR::Program& program) {
     using Type = IR::AbstractSyntaxNode::Type;
     const auto uniform_blocks = FindUniformBlocks(program);
+    // Preserve the original instruction order, including loads and side
+    // effects that produce a store's address/data. A divergent LDS write
+    // cannot in general be moved to a dominating block. Instead keep the
+    // quad physically converged in the backend and predicate guest effects.
+    bool has_store = false;
+    bool divergent_quad_operation = false;
+    for (auto* block : program.blocks) {
+        const bool uniform = std::ranges::contains(uniform_blocks, block);
+        for (const auto& inst : block->Instructions()) {
+            const auto op = inst.GetOpcode();
+            has_store |= op == IR::Opcode::FragmentLdsStore;
+            divergent_quad_operation |= !uniform &&
+                (op == IR::Opcode::FragmentLdsStore || op == IR::Opcode::QuadBroadcast);
+        }
+    }
+    if (has_store && divergent_quad_operation) {
+        program.masked_fragment_lds = true;
+        program.info.uses_group_quad = true;
+        return;
+    }
     const auto& syntax = program.syntax_list;
     for (size_t i = 1; i + 1 < syntax.size(); ++i) {
         const auto& node = syntax[i];
@@ -448,14 +468,7 @@ static void LowerFragmentQuadLds(IR::Program& program) {
             inst.Invalidate();
         }
     }
-    for (auto* block : program.blocks) {
-        for (const auto& inst : block->Instructions()) {
-            if (inst.GetOpcode() == IR::Opcode::FragmentLdsStore) {
-                ASSERT_MSG(std::ranges::contains(uniform_blocks, block),
-                           "Fragment LDS write requires a converged quad");
-            }
-        }
-    }
+
 }
 
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,

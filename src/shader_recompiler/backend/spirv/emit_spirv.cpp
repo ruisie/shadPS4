@@ -244,17 +244,19 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
     }
 }
 
-// All physical invocations traverse the same structured schedule. Per-lane
-// masks carry the guest control flow; only active lanes run ordinary guest
-// instructions. Exchanges and loop termination votes run after reconvergence.
-// No host subgroup layout or cross-subgroup spin-wait is used.
-class MaskedWave64Traversal {
+// Physical invocations in a compute workgroup or a fragment quad traverse
+// the same structured schedule. Per-lane masks carry guest control flow.
+// Exchanges and loop termination votes run after physical reconvergence.
+// Fragment mode never allocates or accesses Workgroup storage.
+class MaskedTraversal {
 public:
-    MaskedWave64Traversal(EmitContext& ctx_, const IR::Program& program_)
-        : ctx{ctx_}, program{program_} {
-        const auto [x, y, z] = ctx.runtime_info.hw.cs.workgroup_size;
-        num_threads = x * y * z;
-        ASSERT(num_threads != 0);
+    MaskedTraversal(EmitContext& ctx_, const IR::Program& program_)
+        : ctx{ctx_}, program{program_}, fragment{program.masked_fragment_lds} {
+        if (!fragment) {
+            const auto [x, y, z] = ctx.runtime_info.hw.cs.workgroup_size;
+            num_threads = x * y * z;
+            ASSERT(num_threads != 0);
+        }
         for (u32 i = 0; i < program.blocks.size(); ++i) {
             auto* block = program.blocks[i];
             block_ids.emplace(block, i + 1);
@@ -281,9 +283,11 @@ public:
                 }
             }
         }
-        invocation = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
-        lane = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(63));
-        wave_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~63u));
+        if (!fragment) {
+            invocation = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+            lane = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(63));
+            wave_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~63u));
+        }
 
         const auto& syntax = program.syntax_list;
         for (size_t i = 0; i < syntax.size(); ++i) {
@@ -368,7 +372,7 @@ private:
 
     Id Scratch(Id index) {
         const auto offset = ctx.OpShiftLeftLogical(ctx.U32[1], index, ctx.ConstU32(2));
-        return ctx.EmitSharedMemoryAccess(offset, PointerType::U32, true);
+        return ctx.EmitSharedMemoryAccess(offset, EmitContext::PointerType::U32, true);
     }
 
     void AtomicOr(Id ptr, Id bits) {
@@ -381,6 +385,18 @@ private:
     void ClearScratch() {
         ctx.OpStore(Scratch(invocation), ctx.u32_zero_value);
         EmitBarrier(ctx);
+    }
+
+    Id QuadAny(Id predicate) {
+        // Quad operations include helper invocations. All four lanes of a
+        // quad take the same physical loop backedge even if some have
+        // logically broken, returned, or never entered the guest loop.
+        const auto bit = ctx.OpSelect(ctx.U32[1], predicate, ctx.u32_one_value, ctx.u32_zero_value);
+        auto mask = ctx.u32_zero_value;
+        for (u32 i = 0; i < 4; ++i) {
+            mask = ctx.OpBitwiseOr(ctx.U32[1], mask, EmitQuadBroadcast(ctx, bit, ctx.ConstU32(i)));
+        }
+        return ctx.OpINotEqual(ctx.U1[1], mask, ctx.u32_zero_value);
     }
 
     Id WorkgroupAny(Id predicate) {
@@ -420,6 +436,31 @@ private:
     Id Exchange(IR::Inst& inst, Id active) {
         using Op = IR::Opcode;
         const auto op = inst.GetOpcode();
+        if (fragment) {
+            if (op == Op::FragmentLdsStore) {
+                // The write mask combines structured control-flow membership
+                // with guest EXEC. Every physical quad lane mirrors precisely
+                // the participating writes in the same order.
+                EmitFragmentLdsStore(ctx, ctx.Def(inst.Arg(0)), ctx.Def(inst.Arg(1)),
+                                     And(active, ctx.Def(inst.Arg(2))));
+                return {};
+            }
+            ASSERT(op == Op::QuadBroadcast);
+            const auto value = ctx.Def(inst.Arg(0));
+            const auto index = ctx.Def(inst.Arg(1));
+            if (inst.Arg(1).IsImmediate() && inst.Arg(1).U32() < 4) {
+                return EmitQuadBroadcast(ctx, value, index);
+            }
+            // Constant selectors avoid any dependence on a dynamically
+            // uniform broadcast index.
+            auto result = ctx.u32_zero_value;
+            for (u32 i = 0; i < 4; ++i) {
+                result = ctx.OpSelect(ctx.U32[1],
+                    ctx.OpIEqual(ctx.U1[1], index, ctx.ConstU32(i)),
+                    EmitQuadBroadcast(ctx, value, ctx.ConstU32(i)), result);
+            }
+            return result;
+        }
         if (op == Op::Ballot || op == Op::GroupAny) {
             const auto mask = Ballot(And(active, ctx.Def(inst.Arg(0))));
             return op == Op::Ballot ? mask : ctx.OpINotEqual(ctx.U1[1], mask, ctx.u64_zero_value);
@@ -452,8 +493,11 @@ private:
         return value;
     }
 
-    static bool IsExchange(IR::Opcode op) {
+    bool IsExchange(IR::Opcode op) const {
         using Op = IR::Opcode;
+        if (fragment) {
+            return op == Op::FragmentLdsStore || op == Op::QuadBroadcast;
+        }
         switch (op) {
         case Op::Ballot:
         case Op::GroupAny:
@@ -467,6 +511,27 @@ private:
         default:
             return false;
         }
+    }
+
+    bool IsDerivativeRead(IR::Opcode op) const {
+        if (!fragment) {
+            return false;
+        }
+        using Op = IR::Opcode;
+        switch (op) {
+        case Op::ImageSampleImplicitLod:
+        case Op::ImageSampleDrefImplicitLod:
+        case Op::ImageGather:
+        case Op::ImageGatherDref:
+        case Op::ImageQueryLod:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool IsSynchronization(IR::Opcode op) const {
+        return !fragment && (op == IR::Opcode::Barrier || op == IR::Opcode::SubgroupBarrier);
     }
 
     void Save(const IR::Inst& inst, Id value) {
@@ -507,9 +572,18 @@ private:
             const auto op = it->GetOpcode();
             if (IsExchange(op)) {
                 const auto value = Exchange(*it, active);
-                Guard(active, [&] { Save(*it, value); });
+                if (it->Type() != IR::Type::Void) {
+                    Guard(active, [&] { Save(*it, value); });
+                }
                 ++it;
-            } else if (op == Op::Barrier || op == Op::SubgroupBarrier) {
+            } else if (IsDerivativeRead(op)) {
+                // Sampling is read-only; execute outside the per-lane guard
+                // so a uniform guest sample does not acquire new divergence.
+                // Only logically active lanes receive the result.
+                EmitInst(ctx, &*it);
+                Guard(active, [&] { Save(*it, it->Definition<Id>()); });
+                ++it;
+            } else if (IsSynchronization(op)) {
                 // Logical wave memory ordering also spans native subgroups.
                 EmitBarrier(ctx);
                 ++it;
@@ -518,7 +592,7 @@ private:
                 do {
                     ++it;
                 } while (it != block.end() && !IsExchange(it->GetOpcode()) &&
-                         it->GetOpcode() != Op::Barrier && it->GetOpcode() != Op::SubgroupBarrier);
+                         !IsDerivativeRead(it->GetOpcode()) && !IsSynchronization(it->GetOpcode()));
                 Guard(active, [&] {
                     for (auto cur = first; cur != it; ++cur) {
                         if (cur->GetOpcode() == Op::Phi || cur->GetOpcode() == Op::Prologue) {
@@ -557,7 +631,7 @@ private:
         ctx.OpStore(scope.mask, repeat);
         ctx.OpBranch(scope.continue_label);
         ctx.AddLabel(scope.continue_label);
-        const auto any = WorkgroupAny(repeat);
+        const auto any = fragment ? QuadAny(repeat) : WorkgroupAny(repeat);
         ctx.OpBranchConditional(any, scope.header, scope.merge);
         ctx.AddLabel(scope.merge);
         scopes.pop_back();
@@ -565,6 +639,7 @@ private:
 
     EmitContext& ctx;
     const IR::Program& program;
+    const bool fragment;
     std::unordered_map<const IR::Block*, u32> block_ids;
     std::vector<Scope> scopes;
     u32 num_threads{};
@@ -574,8 +649,8 @@ private:
 Id DefineMain(EmitContext& ctx, const IR::Program& program) {
     const Id void_function{ctx.TypeFunction(ctx.void_id)};
     const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
-    if (program.masked_wave64) {
-        MaskedWave64Traversal{ctx, program}.Run();
+    if (program.masked_wave64 || program.masked_fragment_lds) {
+        MaskedTraversal{ctx, program}.Run();
     } else {
         for (IR::Block* const block : program.blocks) {
             block->SetDefinition(ctx.OpLabel());
@@ -1037,7 +1112,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     DefineEntryPoint(program.info, runtime_info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
     SetupFloatMode(ctx, profile, runtime_info, main);
-    if (!program.masked_wave64) {
+    if (!program.masked_wave64 && !program.masked_fragment_lds) {
         PatchPhiNodes(program, ctx);
     }
     return ctx.Assemble();

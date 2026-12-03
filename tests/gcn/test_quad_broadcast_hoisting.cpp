@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include "gcn_test_runner.hpp"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "common/object_pool.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
@@ -65,7 +66,7 @@ TEST(QuadBroadcastHoisting, OnlySpeculatableConstantLaneBeforeDiscard) {
     EXPECT_EQ(count, 1u);
 }
 
-TEST(QuadBroadcastHoisting, FragmentStoreCanUseDominatingDefinition) {
+TEST(QuadBroadcastHoisting, DivergentFragmentStoreRetainsOriginalLocation) {
     Common::ObjectPool<IR::Inst> pool;
     IR::Block entry{pool}, header{pool}, body{pool}, merge{pool};
     entry.immediate_dominator = &entry;
@@ -99,10 +100,11 @@ TEST(QuadBroadcastHoisting, FragmentStoreCanUseDominatingDefinition) {
     RuntimeInfo runtime{};
     Profile profile{};
     Optimization::LowerWave64BallotPass(program, runtime, profile);
-    EXPECT_EQ(store->GetOpcode(), IR::Opcode::Void);
-    ASSERT_EQ(header.back().GetOpcode(), IR::Opcode::FragmentLdsStore);
-    EXPECT_EQ(header.back().Arg(0), IR::Value{lane});
-    EXPECT_EQ(header.back().Arg(1), IR::Value{lane});
+    EXPECT_TRUE(program.masked_fragment_lds);
+    EXPECT_EQ(store->GetOpcode(), IR::Opcode::FragmentLdsStore);
+    EXPECT_EQ(store->GetParent(), &body);
+    EXPECT_EQ(store->Arg(0), IR::Value{lane});
+    EXPECT_EQ(store->Arg(1), IR::Value{lane});
 }
 
 TEST(QuadBroadcastHoisting, ComputeWave64UsesLogicalQuadOnWave32) {
@@ -273,6 +275,80 @@ TEST(QuadBroadcastHoisting, MaskedWave64NestedBranchAndUnevenLoop) {
         EXPECT_EQ((*result)[5 * i + 3], expected_mask);
         EXPECT_EQ((*result)[5 * i + 4], local % 4 + 1);
     }
+}
+
+TEST(QuadBroadcastHoisting, FragmentLdsLoopLoadDependentStoreEmitsQuadConvergence) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block entry{pool}, header{pool}, body{pool}, inner{pool}, merge{pool},
+              cont{pool}, exit{pool};
+    Info info{};
+    info.hw_stage = HwStage::Fragment;
+    info.sw_stage = SwStage::Fragment;
+    IR::Program program{info};
+    IR::IREmitter a{entry}, h{header}, b{body}, i{inner}, m{merge}, t{cont}, e{exit};
+    const auto lane = a.BitwiseAnd(a.LaneId(), a.Imm32(3));
+    const auto addr = a.ShiftLeftLogical(lane, a.Imm32(2));
+    a.FragmentLdsStore(addr, a.IAdd(lane, a.Imm32(10)), a.Imm1(true));
+    auto& phi = *header.PrependNewInst(header.begin(), IR::Opcode::Phi, {}, u32(IR::Type::U32));
+    const IR::U32 iteration{&phi};
+    const auto cond = b.IEqual(b.BitwiseAnd(lane, b.Imm32(1)), b.Imm32(0));
+    const auto previous = i.FragmentLdsLoad(addr);
+    i.FragmentLdsStore(addr, i.IAdd(previous, iteration), i.Imm1(true));
+    auto* store = &inner.back();
+    const auto next = t.IAdd(iteration, t.Imm32(1));
+    phi.AddPhiOperand(&entry, a.Imm32(0));
+    phi.AddPhiOperand(&cont, next);
+    const auto repeat = t.ILessThan(next, a.IAdd(lane, a.Imm32(1)), false);
+    e.KeepAlive(e.FragmentLdsLoad(addr));
+
+    using Node = IR::AbstractSyntaxNode;
+    const auto block_node = [](IR::Block* block) {
+        Node node{};
+        node.type = Node::Type::Block;
+        node.data.block = block;
+        return node;
+    };
+    Node loop{}, if_node{}, end_if{}, repeat_node{}, ret{};
+    loop.type = Node::Type::Loop;
+    loop.data.loop = {&body, &cont, &exit};
+    if_node.type = Node::Type::If;
+    if_node.data.if_node = {cond, &inner, &merge};
+    end_if.type = Node::Type::EndIf;
+    end_if.data.end_if.merge = &merge;
+    repeat_node.type = Node::Type::Repeat;
+    repeat_node.data.repeat = {repeat, &header, &exit};
+    ret.type = Node::Type::Return;
+    program.syntax_list = {block_node(&entry), block_node(&header), loop, block_node(&body),
+                           if_node, block_node(&inner), end_if, block_node(&merge),
+                           block_node(&cont), repeat_node, block_node(&exit), ret};
+    program.blocks = {&entry, &header, &body, &inner, &merge, &cont, &exit};
+    program.post_order_blocks = {&exit, &cont, &merge, &inner, &body, &header, &entry};
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Fragment, SwStage::Fragment);
+    Profile profile{};
+    profile.supported_spirv = 0x00010600;
+    profile.subgroup_size = 32;
+    Optimization::LowerWave64BallotPass(program, runtime, profile);
+    ASSERT_TRUE(program.masked_fragment_lds);
+    ASSERT_EQ(store->GetOpcode(), IR::Opcode::FragmentLdsStore);
+    Optimization::CollectShaderInfoPass(program, profile);
+    Backend::Bindings bindings{};
+    const auto binary = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+    ASSERT_GT(binary.size(), 5u);
+    unsigned broadcasts = 0, barriers = 0, loops = 0;
+    for (size_t p = 5; p < binary.size();) {
+        const auto words = binary[p] >> 16;
+        ASSERT_GT(words, 0u);
+        ASSERT_LE(words, binary.size() - p);
+        const auto op = static_cast<spv::Op>(binary[p] & 0xffff);
+        broadcasts += op == spv::Op::OpGroupNonUniformQuadBroadcast;
+        barriers += op == spv::Op::OpControlBarrier;
+        loops += op == spv::Op::OpLoopMerge;
+        p += words;
+    }
+    EXPECT_GE(broadcasts, 28u); // 2 stores x 4 lanes x 3 operands, plus loop vote
+    EXPECT_EQ(barriers, 0u);
+    EXPECT_EQ(loops, 1u);
 }
 
 } // namespace

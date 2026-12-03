@@ -375,10 +375,13 @@ void Translator::WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data) {
         ir.FragmentLdsStore(addr, data, ir.GetExec());
         return;
     }
+    const IR::U32 active{ir.Select(ir.GetExec(), ir.Imm32(1), ir.Imm32(0))};
+    const auto aligned = ir.BitwiseAnd(addr, ir.Imm32(~3u));
     for (u32 lane = 0; lane < 4; ++lane) {
         const auto index = ir.Imm32(lane);
-        quad_lds_stores.emplace_back(ir.QuadBroadcast(addr, index),
-                                     ir.QuadBroadcast(data, index));
+        quad_lds_stores.push_back({ir.QuadBroadcast(aligned, index),
+                                   ir.QuadBroadcast(data, index),
+                                   ir.QuadBroadcast(active, index)});
     }
 }
 
@@ -387,11 +390,14 @@ IR::U32 Translator::ReadLinearQuadLds(const IR::U32& addr) {
         return ir.FragmentLdsLoad(addr);
     }
     IR::U32 result = ir.Imm32(0);
-    for (const auto& [stored_addr, stored_data] : quad_lds_stores) {
-        const auto hit = ir.IEqual(addr, stored_addr);
+    const auto aligned = ir.BitwiseAnd(addr, ir.Imm32(~3u));
+    const auto valid = ir.ILessThan(addr, ir.Imm32(64u * 1024u), false);
+    for (const auto& [stored_addr, stored_data, stored_active] : quad_lds_stores) {
+        const auto hit = ir.LogicalAnd(ir.IEqual(aligned, stored_addr),
+                                      ir.INotEqual(stored_active, ir.Imm32(0)));
         result = IR::U32{ir.Select(hit, stored_data, result)};
     }
-    return result;
+    return IR::U32{ir.Select(valid, result, ir.Imm32(0))};
 }
 
 void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
