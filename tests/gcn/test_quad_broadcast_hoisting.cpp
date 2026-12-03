@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstring>
 #include <gtest/gtest.h>
+#include "gcn_test_runner.hpp"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "common/object_pool.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
@@ -171,6 +175,104 @@ TEST(QuadBroadcastHoisting, DivergentComputeUsesMaskedWave64Backend) {
     EXPECT_EQ(ballot->GetOpcode(), IR::Opcode::Ballot);
     EXPECT_GE(info.shared_scratch_segment.size, 96u * sizeof(u32));
     EXPECT_TRUE(info.loads.Get(IR::Attribute::LocalInvocationIndex));
+}
+
+TEST(QuadBroadcastHoisting, MaskedWave64NestedBranchAndUnevenLoop) {
+    const auto runner = gcn_test::Runner::instance();
+    if (!runner) {
+        GTEST_SKIP() << runner.error().message;
+    }
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block entry{pool}, branch{pool}, join{pool}, header{pool}, body{pool},
+              cont{pool}, exit{pool};
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    info.sw_stage = SwStage::Compute;
+    info.flattened_ud_buf.resize(4);
+    const auto buffer = AmdGpu::Buffer::Null();
+    std::memcpy(info.flattened_ud_buf.data(), &buffer, sizeof(buffer));
+    info.buffers.push_back(BufferResource{.used_types = IR::Type::U32,
+                                          .buffer_type = BufferType::Guest,
+                                          .is_written = true});
+    IR::Program program{info};
+    IR::IREmitter a{entry}, b{branch}, j{join}, h{header}, c{body}, t{cont}, e{exit};
+    a.Prologue();
+    const auto index = a.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+    const auto lane = a.LaneId();
+    const auto base = a.IMul(index, a.Imm32(5));
+    const auto even = a.IEqual(a.BitwiseAnd(lane, a.Imm32(1)), a.Imm32(0));
+    const auto source = a.IAdd(index, a.Imm32(100));
+    const auto ballot = b.UnpackUint2x32(b.Ballot(b.Imm1(true)));
+    b.StoreBufferU32(1, b.Imm32(0), base, b.CompositeExtract(ballot, 0), {});
+    b.StoreBufferU32(1, b.Imm32(0), b.IAdd(base, b.Imm32(1)),
+                     b.CompositeExtract(ballot, 1), {});
+    b.StoreBufferU32(1, b.Imm32(0), b.IAdd(base, b.Imm32(2)),
+                     b.ReadLane(source, b.Imm32(32)), {});
+
+    auto& phi = *header.PrependNewInst(header.begin(), IR::Opcode::Phi, {}, u32(IR::Type::U32));
+    const IR::U32 iteration{&phi};
+    const auto limit = a.IAdd(a.BitwiseAnd(lane, a.Imm32(3)), a.Imm32(1));
+    const auto loop_ballot = c.UnpackUint2x32(c.Ballot(c.Imm1(true)));
+    c.StoreBufferU32(1, c.Imm32(0), c.IAdd(base, c.Imm32(3)),
+                     c.CompositeExtract(loop_ballot, 0), {});
+    const auto next = t.IAdd(iteration, t.Imm32(1));
+    phi.AddPhiOperand(&join, j.Imm32(0));
+    phi.AddPhiOperand(&cont, next);
+    const auto repeat = t.ILessThan(next, limit, false);
+    e.StoreBufferU32(1, e.Imm32(0), e.IAdd(base, e.Imm32(4)), next, {});
+    e.Epilogue();
+
+    using Node = IR::AbstractSyntaxNode;
+    const auto block_node = [](IR::Block* block) {
+        Node node{};
+        node.type = Node::Type::Block;
+        node.data.block = block;
+        return node;
+    };
+    Node if_node{}, end_if{}, loop{}, repeat_node{}, ret{};
+    if_node.type = Node::Type::If;
+    if_node.data.if_node = {even, &branch, &join};
+    end_if.type = Node::Type::EndIf;
+    end_if.data.end_if.merge = &join;
+    loop.type = Node::Type::Loop;
+    loop.data.loop = {&body, &cont, &exit};
+    repeat_node.type = Node::Type::Repeat;
+    repeat_node.data.repeat = {repeat, &header, &exit};
+    ret.type = Node::Type::Return;
+    program.syntax_list = {block_node(&entry), if_node, block_node(&branch), end_if,
+                           block_node(&join), block_node(&header), loop, block_node(&body),
+                           block_node(&cont), repeat_node, block_node(&exit), ret};
+    program.blocks = {&entry, &branch, &join, &header, &body, &cont, &exit};
+    program.post_order_blocks = {&exit, &cont, &body, &header, &join, &branch, &entry};
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Compute, SwStage::Compute);
+    runtime.hw.cs.workgroup_size = {96, 1, 1};
+    Profile profile{};
+    profile.supported_spirv = 0x00010600;
+    profile.subgroup_size = 32;
+    profile.max_shared_memory_size = 32768;
+    Optimization::LowerWave64BallotPass(program, runtime, profile);
+    ASSERT_TRUE(program.masked_wave64);
+    Optimization::CollectShaderInfoPass(program, profile);
+    Backend::Bindings bindings{};
+    const auto spirv = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+    const auto result = (*runner)->run<std::array<u32, 96 * 5>>(spirv);
+    ASSERT_TRUE(result.has_value());
+    for (u32 i = 0; i < 96; ++i) {
+        const u32 local = i % 64;
+        const bool selected = local % 2 == 0;
+        EXPECT_EQ((*result)[5 * i], selected ? 0x55555555u : 0u);
+        EXPECT_EQ((*result)[5 * i + 1], selected && i < 64 ? 0x55555555u : 0u);
+        EXPECT_EQ((*result)[5 * i + 2], selected && i < 64 ? 132u : 0u);
+        u32 expected_mask = 0;
+        for (u32 bit = 0; bit < 32; ++bit) {
+            if (bit % 4 >= local % 4) {
+                expected_mask |= 1u << bit;
+            }
+        }
+        EXPECT_EQ((*result)[5 * i + 3], expected_mask);
+        EXPECT_EQ((*result)[5 * i + 4], local % 4 + 1);
+    }
 }
 
 } // namespace

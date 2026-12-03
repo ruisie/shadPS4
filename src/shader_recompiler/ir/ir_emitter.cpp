@@ -106,8 +106,8 @@ void IREmitter::Discard(const U1& cond) {
     Inst(Opcode::DiscardCond, cond);
 }
 
-void IREmitter::Barrier() {
-    Inst(Opcode::Barrier);
+void IREmitter::Barrier(bool compiler_inserted) {
+    Inst(Opcode::Barrier, Flags{compiler_inserted});
 }
 
 void IREmitter::SubgroupBarrier() {

@@ -30,7 +30,7 @@ static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false) {
         if (subgroup) {
             ir.SubgroupBarrier();
         } else {
-            ir.Barrier();
+            ir.Barrier(true);
         }
     };
     enum class BarrierAction : u32 {
@@ -67,7 +67,7 @@ using NodeSet = std::unordered_set<const IR::Block*>;
 static void EmitBarrierAtBlockStart(IR::Block* block) {
     auto insert_point = std::ranges::find_if_not(block->Instructions(), IR::IsPhi);
     IR::IREmitter ir{*block, insert_point};
-    ir.Barrier();
+    ir.Barrier(true);
 }
 
 static bool IsDivergent(const IR::U1& cond, const RuntimeInfo& runtime_info) {

@@ -11,6 +11,7 @@
 #include "shader_recompiler/ir/dominance.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
+#include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Optimization {
@@ -476,7 +477,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     const bool emulate_wave = profile.subgroup_size != 64;
     const u32 ordered_scratch = ((num_threads + 63) / 64) * 2 * sizeof(u32);
     const u32 scratch_size = num_threads * sizeof(u32);
-    const u32 guest_size = runtime_info.hw.cs.shared_memory_size;
+    const u32 guest_size = CalculateSharedMemoryTypes(program) == IR::Type::Void
+        ? 0 : runtime_info.hw.cs.shared_memory_size;
     const u64 total_size = u64{Common::AlignUp(guest_size, 4)} + scratch_size;
     const bool can_use_scratch = total_size <= profile.max_shared_memory_size;
     const u32 masked_scratch = std::max(scratch_size, ordered_scratch);
@@ -511,7 +513,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                     // Guest workgroup barriers in nonuniform flow need a
                     // separate dynamic barrier rendezvous, not unconditional
                     // execution of distinct static barrier sites.
-                    unsupported_barrier |= !uniform;
+                    unsupported_barrier |= !uniform && !inst.Flags<bool>();
+                    divergent_exchange |= !uniform && inst.Flags<bool>();
                     break;
                 default:
                     break;
