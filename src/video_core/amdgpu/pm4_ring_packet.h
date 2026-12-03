@@ -52,6 +52,14 @@ inline const std::uint32_t* Pm4DispatchPatchTarget(std::span<const std::uint32_t
         count > future.size() - index) {
         return nullptr;
     }
+    // The same opcode bits can occur inside another packet's payload.
+    for (std::size_t cursor = 0; cursor < index;) {
+        const auto packet_words = Pm4PacketDwords(future[cursor]);
+        if (packet_words == 0 || packet_words > index - cursor) {
+            return nullptr;
+        }
+        cursor += packet_words;
+    }
     return future.data() + index;
 }
 

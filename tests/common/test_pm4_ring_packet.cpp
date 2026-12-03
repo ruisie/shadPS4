@@ -96,3 +96,13 @@ TEST(Pm4RingPacket, DmaDispatchPatchRequiresCompleteFuturePacket) {
         EXPECT_EQ(Pm4DispatchPatchTarget(stream, base + 8, 12), nullptr);
     }
 }
+
+TEST(Pm4RingPacket, DmaDispatchPatchRejectsOpcodeInsidePayload) {
+    std::array<std::uint32_t, 6> words{0xc0001000, 0xc0031500, 1, 2, 3, 1};
+    const auto base = reinterpret_cast<std::uintptr_t>(words.data());
+    EXPECT_EQ(Pm4DispatchPatchTarget(words, base + 8, 12), nullptr);
+    words[0] = 0x40000000;
+    EXPECT_EQ(Pm4DispatchPatchTarget(words, base + 8, 12), nullptr);
+    words[0] = 0x80000000;
+    EXPECT_EQ(Pm4DispatchPatchTarget(words, base + 8, 12), words.data() + 1);
+}
