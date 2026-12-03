@@ -77,3 +77,22 @@ TEST(Pm4RingPacket, SingleDwordType3NopAndMaximumLength) {
     EXPECT_EQ(packet.consumed, 2u);
     EXPECT_EQ(packet.words.size(), 2u);
 }
+
+TEST(Pm4RingPacket, DmaDispatchPatchRequiresCompleteFuturePacket) {
+    std::array<std::uint32_t, 9> words{0x80000000, 0xc0031500, 1, 2, 3, 1,
+                                       0x80000000, 0x80000000, 0x80000000};
+    const auto base = reinterpret_cast<std::uintptr_t>(words.data());
+    const std::span<const std::uint32_t> stream{words};
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream, base + 8, 12), words.data() + 1);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream, base + 8, 8), nullptr);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream, base + 9, 12), nullptr);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream, base, 12), nullptr);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream, base - 4, 12), nullptr);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream, base + 100, 12), nullptr);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream.first(5), base + 8, 12), nullptr);
+    EXPECT_EQ(Pm4DispatchPatchTarget(stream.subspan(2), base + 8, 12), nullptr);
+    for (auto invalid : {0xc0021500u, 0xc0081500u, 0xc0031600u}) {
+        words[1] = invalid;
+        EXPECT_EQ(Pm4DispatchPatchTarget(stream, base + 8, 12), nullptr);
+    }
+}

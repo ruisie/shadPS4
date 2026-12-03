@@ -28,6 +28,33 @@ constexpr std::size_t Pm4PacketDwords(std::uint32_t header) {
     }
 }
 
+// Match only a complete future DISPATCH_DIRECT packet in this submission.
+inline const std::uint32_t* Pm4DispatchPatchTarget(std::span<const std::uint32_t> future,
+                                                   std::uintptr_t destination,
+                                                   std::size_t bytes) {
+    constexpr std::size_t word = sizeof(std::uint32_t);
+    constexpr std::size_t dispatch_words = 5;
+    if (bytes != 3 * word || future.size() < dispatch_words) {
+        return nullptr;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(future.data());
+    if (destination < base || destination - base < word ||
+        (destination - base) % word != 0) {
+        return nullptr;
+    }
+    const auto index = (destination - base) / word - 1;
+    if (index > future.size() - dispatch_words) {
+        return nullptr;
+    }
+    const auto header = future[index];
+    const auto count = Pm4PacketDwords(header);
+    if ((header & 0xc000ff00u) != 0xc0001500u || count < dispatch_words ||
+        count > future.size() - index) {
+        return nullptr;
+    }
+    return future.data() + index;
+}
+
 struct Pm4RingPacket {
     std::span<const std::uint32_t> words;
     std::size_t consumed{};

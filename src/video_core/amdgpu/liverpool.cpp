@@ -1150,7 +1150,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     boost::container::small_vector<IndirectPatch, 4> indirect_patches;
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
-    size_t acb_size = acb.size_bytes();
     while (!acb.empty()) {
         ProcessCommands();
 
@@ -1225,7 +1224,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     // As for graphics, a chained buffer replaces the current one.
                     acb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
                     base_addr = reinterpret_cast<VAddr>(acb.data());
-                    acb_size = acb.size_bytes();
+                    indirect_patches.clear();
                     continue;
                 }
             }
@@ -1273,14 +1272,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 const u32 num_bytes = dma_data->NumBytes();
                 const VAddr src_addr = dma_data->SrcAddress<VAddr>();
                 const VAddr dst_addr = dma_data->DstAddress<VAddr>();
-                const PM4Header* header =
-                    reinterpret_cast<const PM4Header*>(dst_addr - sizeof(PM4Header));
-                if (dst_addr >= base_addr && dst_addr - base_addr >= sizeof(PM4Header) &&
-                    dst_addr - base_addr < acb_size &&
-                    num_bytes <= acb_size - (dst_addr - base_addr) &&
-                    num_bytes == sizeof(PM4CmdDispatchIndirect::GroupDimensions) &&
-                    header->type == 3 && header->type3.opcode == PM4ItOpcode::DispatchDirect) {
-                    indirect_patches.emplace_back(header, src_addr);
+                if (const auto* target =
+                        Pm4DispatchPatchTarget(acb.subspan(next_dw_off), dst_addr, num_bytes)) {
+                    const auto* target_header = reinterpret_cast<const PM4Header*>(target);
+                    if (auto it = std::ranges::find(indirect_patches, target_header,
+                                                    &IndirectPatch::header);
+                        it != indirect_patches.end()) {
+                        it->indirect_addr = src_addr;
+                    } else {
+                        indirect_patches.emplace_back(target_header, src_addr);
+                    }
                 } else {
                     rasterizer->CopyBuffer(dst_addr, src_addr, num_bytes, false, false);
                 }
@@ -1334,17 +1335,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::DispatchDirect: {
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
+            auto& cs_program = GetCsRegs();
+            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
-                const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
+                const auto indirect_addr = it->indirect_addr;
+                indirect_patches.erase(it);
+                if (rasterizer && (cs_program.dispatch_initiator & 1) != 0) {
+                    const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
+                    rasterizer->DispatchIndirect(indirect_addr, 0, size);
+                }
                 break;
             }
-            auto& cs_program = GetCsRegs();
             cs_program.dim_x = dispatch_direct->dim_x;
             cs_program.dim_y = dispatch_direct->dim_y;
             cs_program.dim_z = dispatch_direct->dim_z;
-            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
             if (DebugState.DumpingCurrentReg()) {
                 DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
                                                cs_program);
