@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 Integration build requested for 6865b5cee4e543658f4518e8828d3c44ed11d234
-Use the existing Build and Release workflow to compile the integration branch.
+Retry the existing Build and Release workflow after enabling Actions.
