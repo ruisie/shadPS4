@@ -61,5 +61,77 @@ TEST(QuadBroadcastHoisting, OnlySpeculatableConstantLaneBeforeDiscard) {
     EXPECT_EQ(count, 1u);
 }
 
+TEST(QuadBroadcastHoisting, FragmentStoreCanUseDominatingDefinition) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block entry{pool}, header{pool}, body{pool}, merge{pool};
+    entry.immediate_dominator = &entry;
+    header.immediate_dominator = &entry;
+    body.immediate_dominator = &header;
+    merge.immediate_dominator = &header;
+    Info info{};
+    info.hw_stage = HwStage::Fragment;
+    IR::Program program{info};
+    IR::IREmitter start{entry}, head{header}, branch{body};
+    const auto lane = start.LaneId();
+    const auto condition = head.IEqual(lane, head.Imm32(0));
+    branch.FragmentLdsStore(lane, lane, branch.Imm1(true));
+    auto* store = &body.back();
+    using Node = IR::AbstractSyntaxNode;
+    const auto block_node = [](IR::Block* block) {
+        Node node{};
+        node.type = Node::Type::Block;
+        node.data.block = block;
+        return node;
+    };
+    Node if_node{};
+    if_node.type = Node::Type::If;
+    if_node.data.if_node = {condition, &body, &merge};
+    Node end_if{};
+    end_if.type = Node::Type::EndIf;
+    end_if.data.end_if.merge = &merge;
+    program.syntax_list = {block_node(&entry), block_node(&header), if_node,
+                           block_node(&body), end_if, block_node(&merge)};
+    program.blocks = {&entry, &header, &body, &merge};
+    RuntimeInfo runtime{};
+    Profile profile{};
+    Optimization::LowerWave64BallotPass(program, runtime, profile);
+    EXPECT_EQ(store->GetOpcode(), IR::Opcode::Void);
+    ASSERT_EQ(header.back().GetOpcode(), IR::Opcode::FragmentLdsStore);
+    EXPECT_EQ(header.back().Arg(0), IR::Value{lane});
+    EXPECT_EQ(header.back().Arg(1), IR::Value{lane});
+}
+
+TEST(QuadBroadcastHoisting, ComputeWave64UsesLogicalQuadOnWave32) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    IR::Program program{info};
+    IR::IREmitter ir{block};
+    auto* quad = ir.QuadBroadcast(ir.LaneId(), ir.Imm32(2)).Inst();
+    IR::AbstractSyntaxNode node{};
+    node.type = IR::AbstractSyntaxNode::Type::Block;
+    node.data.block = &block;
+    program.syntax_list = {node};
+    program.blocks = {&block};
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Compute, SwStage::Compute);
+    runtime.hw.cs.workgroup_size = {64, 1, 1};
+    Profile profile{};
+    profile.subgroup_size = 32;
+    profile.max_shared_memory_size = 32768;
+    Optimization::LowerWave64BallotPass(program, runtime, profile);
+    EXPECT_EQ(quad->GetOpcode(), IR::Opcode::Void);
+    unsigned writes = 0, loads = 0, barriers = 0;
+    for (const auto& inst : block.Instructions()) {
+        writes += inst.GetOpcode() == IR::Opcode::WriteSharedU32;
+        loads += inst.GetOpcode() == IR::Opcode::LoadSharedU32;
+        barriers += inst.GetOpcode() == IR::Opcode::Barrier;
+    }
+    EXPECT_EQ(writes, 1u);
+    EXPECT_EQ(loads, 1u);
+    EXPECT_EQ(barriers, 2u);
+}
+
 } // namespace
 } // namespace Shader

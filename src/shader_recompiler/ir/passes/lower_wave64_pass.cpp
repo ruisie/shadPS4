@@ -8,6 +8,7 @@
 #include "common/logging/classes.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
+#include "shader_recompiler/ir/dominance.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
@@ -164,8 +165,8 @@ static bool IsEntireProgramUniform(const IR::Program& program, bool single_guest
     return true;
 }
 
-// The clone map is local to a header/body pair. Only definitions in that
-// header or speculatable definitions in the immediate body are accepted.
+// The clone map is local to a header/body pair. Definitions dominating
+// the header are already available there; clone only pure immediate-body arithmetic.
 static std::optional<IR::Value> SpeculateValue(
     const IR::Value& value, IR::Block& header, const IR::Block& body,
     std::unordered_map<IR::Inst*, IR::Value>& clones, u32 depth = 0) {
@@ -179,7 +180,7 @@ static std::optional<IR::Value> SpeculateValue(
     if (!inst || depth >= 32) {
         return std::nullopt;
     }
-    if (inst->GetParent() == &header) {
+    if (inst->GetParent() && IR::Dominates(inst->GetParent(), &header)) {
         return value;
     }
     if (inst->GetParent() != &body || !IsPureArithmetic(inst->GetOpcode())) {
@@ -325,7 +326,7 @@ static void HoistDivergentExchanges(IR::Program& program,
             }
             if (op != IR::Opcode::Ballot && op != IR::Opcode::GroupAny &&
                 op != IR::Opcode::ReadLane && op != IR::Opcode::Shuffle &&
-                op != IR::Opcode::ShuffleXor) {
+                op != IR::Opcode::ShuffleXor && op != IR::Opcode::QuadBroadcast) {
                 continue;
             }
             const auto value_arg = SpeculateValue(inst.Arg(0), *header, *body, clones);
@@ -353,6 +354,9 @@ static void HoistDivergentExchanges(IR::Program& program,
                     break;
                 case IR::Opcode::ShuffleXor:
                     replacement = ir.ShuffleXor(value, index);
+                    break;
+                case IR::Opcode::QuadBroadcast:
+                    replacement = ir.QuadBroadcast(value, index);
                     break;
                 default:
                     UNREACHABLE();
@@ -509,6 +513,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             } else if (inst.GetOpcode() == IR::Opcode::ReadLane ||
                 inst.GetOpcode() == IR::Opcode::Shuffle ||
                 inst.GetOpcode() == IR::Opcode::ShuffleXor ||
+                inst.GetOpcode() == IR::Opcode::QuadBroadcast ||
                 inst.GetOpcode() == IR::Opcode::Ballot ||
                 inst.GetOpcode() == IR::Opcode::GroupAny) {
                 push_worklist(inst);
@@ -575,10 +580,17 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             shared_scratch_segment.SetMinSize(scratch_size);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane ||
                    inst->GetOpcode() == IR::Opcode::Shuffle ||
-                   inst->GetOpcode() == IR::Opcode::ShuffleXor) {
-            const IR::U32 index = inst->GetOpcode() == IR::Opcode::ShuffleXor
-                ? ir.BitwiseXor(lane, IR::U32{inst->Arg(1)})
-                : IR::U32{inst->Arg(1)};
+                   inst->GetOpcode() == IR::Opcode::ShuffleXor ||
+                   inst->GetOpcode() == IR::Opcode::QuadBroadcast) {
+            IR::U32 index{inst->Arg(1)};
+            if (inst->GetOpcode() == IR::Opcode::ShuffleXor) {
+                index = ir.BitwiseXor(lane, index);
+            } else if (inst->GetOpcode() == IR::Opcode::QuadBroadcast) {
+                // Select the guest's four-lane quad, not the host's subgroup
+                // lane layout, which need not follow local invocation indices.
+                index = ir.BitwiseOr(ir.BitwiseAnd(lane, ir.Imm32(~3u)),
+                                    ir.BitwiseAnd(index, ir.Imm32(3)));
+            }
             const IR::U32 target_lane = ir.BitwiseAnd(index, ir.Imm32(63));
             ir.WriteSharedU32Scratch(IR::U32{inst->Arg(0)}, byte_offset(invocation_index));
             ir.Barrier();
