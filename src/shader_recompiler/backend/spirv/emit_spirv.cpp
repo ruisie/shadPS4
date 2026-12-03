@@ -1111,6 +1111,21 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program.info, runtime_info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
+    if (program.masked_fragment_lds && profile.supports_fragment_quad_control &&
+        profile.supported_spirv >= 0x00010300) {
+        // Registry enumerants are stable; keep building with older bundled
+        // SPIR-V headers that may not yet define the KHR enum names.
+        constexpr auto quad_control = static_cast<spv::Capability>(5087);
+        constexpr auto quad_derivatives = static_cast<spv::ExecutionMode>(5088);
+        constexpr auto full_quads = static_cast<spv::ExecutionMode>(5089);
+        constexpr auto maximal_reconvergence = static_cast<spv::ExecutionMode>(6023);
+        ctx.AddExtension("SPV_KHR_maximal_reconvergence");
+        ctx.AddExtension("SPV_KHR_quad_control");
+        ctx.AddCapability(quad_control);
+        ctx.AddExecutionMode(main, maximal_reconvergence);
+        ctx.AddExecutionMode(main, quad_derivatives);
+        ctx.AddExecutionMode(main, full_quads);
+    }
     SetupFloatMode(ctx, profile, runtime_info, main);
     if (!program.masked_wave64 && !program.masked_fragment_lds) {
         PatchPhiNodes(program, ctx);

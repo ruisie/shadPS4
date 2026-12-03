@@ -412,8 +412,21 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
             const IR::U32 id_in_quad = ir.BitwiseAnd(lane_id, ir.Imm32(3));
             const IR::U32 base = ir.ShiftLeftLogical(id_in_quad, ir.Imm32(1));
             const IR::U32 sel = ir.BitFieldExtract(ir.Imm32(offset0), base, ir.Imm32(2));
-            const IR::U32 quad_base = ir.BitwiseAnd(lane_id, ir.Imm32(~3u));
-            SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, sel)));
+            if (info.hw_stage == HwStage::Fragment) {
+                // Quad swizzles are quad communication, not generic subgroup
+                // shuffles. Use constant broadcast indices even when each lane
+                // selects a different source, so helper lanes participate.
+                IR::U32 result = ir.Imm32(0);
+                for (u32 i = 0; i < 4; ++i) {
+                    const auto index = ir.Imm32(i);
+                    result = IR::U32{ir.Select(ir.IEqual(sel, index),
+                                               ir.QuadBroadcast(src, index), result)};
+                }
+                SetDst(inst.dst[0], result);
+            } else {
+                const IR::U32 quad_base = ir.BitwiseAnd(lane_id, ir.Imm32(~3u));
+                SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, sel)));
+            }
         }
     } else {
         const u8 and_mask = (offset0 & 0x1f) | (~u8{0} << 5);

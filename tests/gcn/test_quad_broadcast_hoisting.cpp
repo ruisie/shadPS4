@@ -349,6 +349,26 @@ TEST(QuadBroadcastHoisting, FragmentLdsLoopLoadDependentStoreEmitsQuadConvergenc
     EXPECT_GE(broadcasts, 28u); // 2 stores x 4 lanes x 3 operands, plus loop vote
     EXPECT_EQ(barriers, 0u);
     EXPECT_EQ(loops, 1u);
+
+    profile.supports_fragment_quad_control = true;
+    Backend::Bindings extended_bindings{};
+    const auto extended = Backend::SPIRV::EmitSPIRV(profile, runtime, program, extended_bindings);
+    bool derivatives = false, full_quads = false, reconvergence = false;
+    for (size_t p = 5; p < extended.size();) {
+        const auto words = extended[p] >> 16;
+        ASSERT_GT(words, 0u);
+        ASSERT_LE(words, extended.size() - p);
+        if (static_cast<spv::Op>(extended[p] & 0xffff) == spv::Op::OpExecutionMode) {
+            ASSERT_GE(words, 3u);
+            derivatives |= extended[p + 2] == 5088;
+            full_quads |= extended[p + 2] == 5089;
+            reconvergence |= extended[p + 2] == 6023;
+        }
+        p += words;
+    }
+    EXPECT_TRUE(derivatives);
+    EXPECT_TRUE(full_quads);
+    EXPECT_TRUE(reconvergence);
 }
 
 } // namespace

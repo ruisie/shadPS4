@@ -178,6 +178,11 @@ public:
         return fragment_shader_barycentric;
     }
 
+    /// Returns true when quad control and its reconvergence dependency are enabled.
+    bool IsFragmentQuadControlSupported() const {
+        return fragment_quad_control;
+    }
+
     /// Returns true when VK_AMD_shader_explicit_vertex_parameter is supported.
     bool IsAmdShaderExplicitVertexParameterSupported() const {
         return amd_shader_explicit_vertex_parameter;
@@ -541,6 +546,7 @@ private:
     u32 queue_family_index{0};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
+    bool fragment_quad_control{};
     bool amd_shader_explicit_vertex_parameter{};
     bool depth_clip_control{};
     bool depth_clip_enable{};
