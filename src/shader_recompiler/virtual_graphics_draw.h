@@ -521,4 +521,99 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
     return result;
 }
 
+// Execute a prepared tessellation invocation plan with explicit guest TES
+// inputs, then use the same clipping, interpolation and transactional output
+// merger as ordinary triangle draws. No guest LS/HS or memory effects are
+// inferred by this candidate path.
+struct TessellationStage {
+    std::span<const Virtual::Instruction> code;
+    std::span<const Word> parameters;
+    std::span<const TesContext> wave_contexts;
+};
+
+template <typename Backend>
+DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
+                                         const TessellationStage& tes, const FragmentStage& fs,
+                                         const DrawRasterState& raster,
+                                         const Fragment::MergerState& merger,
+                                         std::span<Fragment::SampleState> framebuffer,
+                                         Backend& backend, bool strict, DrawLimits limits = {}) {
+    // Fragment wave packing is still a candidate profile, even when the
+    // tessellation plan has separately been certified.
+    if (strict)
+        return {DrawStatus::UnverifiedTopology};
+    if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
+        return {DrawStatus::InvalidInput};
+    if (!ReplayShaderAdmissible(tes.code, false) || !ReplayShaderAdmissible(fs.code, true) ||
+        tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
+        return {DrawStatus::UnsupportedStage};
+    if (plan.invocations.size() > limits.vertices || plan.waves.size() > limits.vertices ||
+        plan.primitives.size() > limits.primitives)
+        return {DrawStatus::CapacityExceeded};
+
+    Word seen = 0;
+    for (Word target : tes.parameters) {
+        if (target < 32 || target >= 64 || (seen & (1u << (target - 32))))
+            return {DrawStatus::InvalidInput};
+        seen |= 1u << (target - 32);
+    }
+    std::size_t cursor = 0;
+    for (Word w = 0; w < plan.waves.size(); ++w) {
+        const auto& wave = plan.waves[w];
+        const auto& context = tes.wave_contexts[w];
+        if (wave.first_output != cursor || wave.count == 0 || wave.count > Virtual::Width ||
+            wave.count > plan.invocations.size() - cursor || context.patch != wave.patch ||
+            context.user_data.size() > Virtual::ScalarRegisters ||
+            wave.valid != Virtual::ValidMask(wave.count) || (wave.initial_exec & ~wave.valid))
+            return {DrawStatus::InvalidInput};
+        for (Word lane = 0; lane < wave.count; ++lane) {
+            const auto& invocation = plan.invocations[cursor + lane];
+            if (invocation.patch != wave.patch || invocation.wave != w || invocation.lane != lane)
+                return {DrawStatus::InvalidInput};
+        }
+        cursor += wave.count;
+    }
+    if (cursor != plan.invocations.size())
+        return {DrawStatus::InvalidInput};
+    for (const auto& primitive : plan.primitives) {
+        if (primitive.corners != 3 || primitive.provoking_slot >= 3)
+            return {DrawStatus::UnsupportedStage};
+        for (Word slot : primitive.output_slots) {
+            if (slot >= plan.invocations.size() || plan.invocations[slot].patch != primitive.patch)
+                return {DrawStatus::InvalidInput};
+        }
+    }
+
+    // Consume one packed wave at a time; keep only the exported vertices,
+    // not all VGPR/SGPR snapshots of the entire draw.
+    std::vector<VertexOutput> outputs;
+    outputs.reserve(plan.invocations.size());
+    for (Word w = 0; w < plan.waves.size(); ++w) {
+        const auto& wave = plan.waves[w];
+        auto group = PrepareTesWave(plan, w, tes.wave_contexts[w], false);
+        if (!group)
+            return {DrawStatus::InvalidInput};
+        const auto packed = backend.Execute(*group, tes.code, limits.instructions);
+        if (!packed)
+            return {DrawStatus::ShaderFailed};
+        for (Word lane = 0; lane < wave.count; ++lane) {
+            const auto pos = ReadTarget(*packed, wave.count, lane, 12);
+            if (!pos || pos->written != 15)
+                return {DrawStatus::ShaderFailed};
+            VertexOutput out{wave.patch, pos->values, {}};
+            for (Word target : tes.parameters) {
+                const auto p = ReadTarget(*packed, wave.count, lane, target);
+                if (!p)
+                    return {DrawStatus::ShaderFailed};
+                out.parameters.push_back(*p);
+            }
+            outputs.push_back(std::move(out));
+        }
+    }
+    auto result = ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
+                                           framebuffer, backend, limits);
+    result.vertex_waves = static_cast<Word>(plan.waves.size());
+    return result;
+}
+
 } // namespace Shader::Replay

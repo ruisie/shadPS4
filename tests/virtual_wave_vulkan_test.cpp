@@ -560,6 +560,33 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for(Word i=0;i<replay_fb.size();++i) {
         assert(replay_fb[i].colors==framebuffer[i].colors&&replay_fb[i].depth==framebuffer[i].depth);
     }
+    // Exercise the shared prepared-TES draw orchestration rather than
+    // manually assembling its intermediate state in the test.
+    std::vector<R::TesContext> contexts(plan.waves.size(), {input.patch, 19, {}});
+    const R::TessellationStage stage{tes, parameters, contexts};
+    std::vector<F::SampleState> integrated_fb(size * size);
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    const auto initial_fb = integrated_fb;
+    assert(R::ExecuteTessellatedTriangleDraw(plan, stage, fragment, draw_raster, merger,
+                                            integrated_fb, backend, true).status ==
+           R::DrawStatus::UnverifiedTopology);
+    auto bad_contexts = contexts;
+    ++bad_contexts[0].patch.patch;
+    const R::TessellationStage bad_stage{tes, parameters, bad_contexts};
+    assert(R::ExecuteTessellatedTriangleDraw(plan, bad_stage, fragment, draw_raster, merger,
+                                            integrated_fb, backend, false).status ==
+           R::DrawStatus::InvalidInput);
+    for (Word i = 0; i < integrated_fb.size(); ++i)
+        assert(integrated_fb[i].colors == initial_fb[i].colors &&
+               integrated_fb[i].depth == initial_fb[i].depth);
+    const auto integrated = R::ExecuteTessellatedTriangleDraw(
+        plan, stage, fragment, draw_raster, merger, integrated_fb, backend, false);
+    assert(integrated.status == R::DrawStatus::Success && integrated.passed == size * size &&
+           integrated.vertex_waves == plan.waves.size());
+    for (Word i = 0; i < integrated_fb.size(); ++i)
+        assert(integrated_fb[i].colors == framebuffer[i].colors &&
+               integrated_fb[i].depth == framebuffer[i].depth);
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;
