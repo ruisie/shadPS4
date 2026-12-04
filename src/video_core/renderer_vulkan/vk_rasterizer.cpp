@@ -1189,29 +1189,47 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             std::array<u32, 8> descriptor{};
             std::copy_n(user_data.begin() + sgpr, 8, descriptor.begin());
             const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
-            // Canonical nonarray 2D mip chain, starting at level zero.
+            // Full 2D/array/volume views. Partial views require explicit base offsets.
+            const auto type = sharp.GetType();
+            const bool array = type == AmdGpu::ImageType::Color2DArray;
+            const bool volume = type == AmdGpu::ImageType::Color3D;
+            const bool extended = array || volume;
+            const u32 slices = array ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
             if (!sharp.Valid() || !sharp.Address() ||
-                sharp.GetType() != AmdGpu::ImageType::Color2D || sharp.NumLayers() != 1 ||
-                sharp.base_level || sharp.base_array || sharp.last_array ||
+                (type != AmdGpu::ImageType::Color2D && !extended) ||
+                !slices || slices > 16384 || sharp.base_level || sharp.base_array ||
+                (array ? sharp.last_array + 1 != slices
+                       : sharp.last_array || sharp.NumLayers() != 1) ||
                 sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
                 sharp.interlaced || sharp.color_transform ||
                 sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
                 sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
                 return false;
-            ImageDesc desc(sharp, Shader::ImageResource{});
+            for (const auto& inst : program.code) {
+                if (inst.op == V::Op::ImageLoad2D && inst.b == sgpr &&
+                    bool(inst.imm & 262144u) != array)
+                    return false;
+            }
+            ImageDesc desc(sharp, Shader::ImageResource{.is_array = array});
             const auto expected = desc.info;
             const u32 width = sharp.width + 1, height = sharp.height + 1;
             const u32 levels = sharp.NumLevels();
             if (!levels || levels > 15)
                 return false;
+            const auto depth_at = [&](u32 mip) {
+                return volume ? std::max(1u, slices >> mip) : slices;
+            };
             u64 count = 0;
             for (u32 mip = 0; mip < levels; ++mip)
-                count += u64{std::max(1u, width >> mip)} * std::max(1u, height >> mip);
-            const u64 needed = 2 + count * 4;
+                count += u64{std::max(1u, width >> mip)} * std::max(1u, height >> mip) *
+                         depth_at(mip);
+            const u64 needed = (extended ? 4 : 2) + count * 4;
             const u64 remaining = max_bytes / 4 - result.storage.size();
             if (needed > remaining || !expected.guest_size ||
                 !IsMapped(expected.guest_address, expected.guest_size) || expected.props.is_depth ||
-                expected.size.width != width || expected.size.height != height)
+                expected.size.width != width || expected.size.height != height ||
+                expected.size.depth != (volume ? slices : 1u) ||
+                expected.resources.layers != (array ? slices : 1u))
                 return false;
             namespace Tex = V::Texture;
             std::optional<Tex::BlockFormat> compressed;
@@ -1267,7 +1285,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             auto& image = texture_cache.GetImage(id);
             if (!image.backing || image.info.guest_address != expected.guest_address ||
                 image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
-                image.info.resources.layers != 1 || image.info.resources.levels != levels ||
+                image.info.resources.layers != (array ? slices : 1u) ||
+                image.info.resources.levels != levels ||
                 image.info.num_samples != 1 || image.backing->num_samples != 1 ||
                 image.backing->image.image_ci.format != expected.pixel_format ||
                 image.info.pixel_format != expected.pixel_format)
@@ -1278,9 +1297,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 staging_bytes = (staging_bytes + 15) & ~u64{15};
                 const u32 w = std::max(1u, width >> mip), h = std::max(1u, height >> mip);
                 copies.push_back({.bufferOffset = staging_bytes,
-                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
-                                  .imageExtent = {w, h, 1}});
-                staging_bytes += transfer_size(w, h);
+                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0,
+                                                       array ? slices : 1u},
+                                  .imageExtent = {w, h, volume ? depth_at(mip) : 1u}});
+                staging_bytes += transfer_size(w, h) * depth_at(mip);
             }
             GraphicsStaging read{
                 pool, pool.Request(staging_bytes, VideoCore::MemoryType::HostCached, 16, true)};
@@ -1292,29 +1312,37 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             host_read();
             read.ref.Invalidate();
             const u32 first = static_cast<u32>(result.storage.size());
-            result.storage.push_back(width);
+            result.storage.push_back(width | (extended ? 0x80000000u : 0u));
             result.storage.push_back(height);
+            if (extended) {
+                result.storage.push_back(slices);
+                result.storage.push_back(array ? 1u : 2u);
+            }
             result.storage.resize(first + needed);
-            u64 dest = first + 2;
+            u64 dest = first + (extended ? 4 : 2);
             for (const auto& copy : copies) {
                 const auto* src = read.ref.mapped + copy.bufferOffset - read.ref.offset;
                 const u64 texel_count = u64{copy.imageExtent.width} * copy.imageExtent.height;
-                if (compressed) {
-                    if (!Tex::DecodeImage(
-                            *compressed, copy.imageExtent.width, copy.imageExtent.height,
-                            std::span<const u8>{
-                                src, static_cast<size_t>(transfer_size(copy.imageExtent.width,
-                                                                       copy.imageExtent.height))},
-                            std::span{result.storage}.subspan(dest, texel_count * 4)))
-                        return false;
-                } else if (bpp == 16) {
-                    std::memcpy(result.storage.data() + dest, src, texel_count * bpp);
-                } else {
-                    for (u64 i = 0; i < texel_count * 4; ++i)
-                        result.storage[dest + i] =
-                            std::bit_cast<u32>(static_cast<float>(src[i]) / 255.f);
+                const u32 layers = copy.imageSubresource.layerCount * copy.imageExtent.depth;
+                const u64 layer_bytes = transfer_size(copy.imageExtent.width, copy.imageExtent.height);
+                for (u32 layer = 0; layer < layers; ++layer) {
+                    const auto* layer_src = src + layer_bytes * layer;
+                    if (compressed) {
+                        if (!Tex::DecodeImage(*compressed, copy.imageExtent.width,
+                                              copy.imageExtent.height,
+                                              std::span<const u8>{layer_src,
+                                                                  static_cast<size_t>(layer_bytes)},
+                                              std::span{result.storage}.subspan(dest, texel_count * 4)))
+                            return false;
+                    } else if (bpp == 16) {
+                        std::memcpy(result.storage.data() + dest, layer_src, texel_count * bpp);
+                    } else {
+                        for (u64 i = 0; i < texel_count * 4; ++i)
+                            result.storage[dest + i] =
+                                std::bit_cast<u32>(static_cast<float>(layer_src[i]) / 255.f);
+                    }
+                    dest += texel_count * 4;
                 }
-                dest += texel_count * 4;
             }
             std::array<u32, 4> low{}, high{};
             std::copy_n(descriptor.begin(), 4, low.begin());
