@@ -91,6 +91,29 @@ int main() {
     const R::FragmentStage invalid_mrtz{fs_mrtz, {}, {}, {}, {}, 0, {true, false, 0}};
     assert(R::ExecuteTriangleDraw(plan, vertex, invalid_mrtz, raster, merger, masked, backend)
                .status == R::DrawStatus::UnsupportedStage);
+    // Read-only scalar buffer exports are accepted, stores are not.
+    const std::array<Word,4> descriptor{0,0,16,0};
+    const Word colors[] = {bits(0.25f),bits(0.75f),bits(0.5f),bits(1.f)};
+    const Gpu::RawBinding binding{descriptor,0,4,0};
+    const Instruction read_fs[] = {
+        {Op::ScalarBufferRead,4,0,0,4},
+        {Op::VMove,0,4,1},{Op::VMove,1,5,1},{Op::VMove,2,6,1},{Op::VMove,3,7,1},
+        {Op::Export,0,15,1,0x03020100u},{Op::Halt}};
+    const R::FragmentStage read_stage{read_fs,descriptor,{},{},{},0,{},
+                                      {std::span{&binding,1},colors}};
+    auto read_frame = framebuffer;
+    for (auto& sample : read_frame)
+        sample.depth = bits(1.f);
+    assert(R::ExecuteTriangleDraw(plan,vertex,read_stage,raster,merger,read_frame,backend)
+               .status == R::DrawStatus::Success);
+    for (const auto& sample : read_frame)
+        assert(sample.colors[0] == expected);
+    auto missing = read_stage;
+    missing.resources = {};
+    assert(R::ExecuteTriangleDraw(plan,vertex,missing,raster,merger,read_frame,backend)
+               .status == R::DrawStatus::UnsupportedStage);
+    const Instruction store[] = {{Op::BufferTransfer,0,0,0,32768u},{Op::Halt}};
+    assert(!R::ReplayShaderAdmissible(store,true,{},true));
     auto original=framebuffer;
     R::DrawLimits limits;limits.events=3;
     assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==

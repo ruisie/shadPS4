@@ -120,12 +120,40 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     return result;
 }
 
+// Each stage owns a bounded, immutable GPU-visible resource snapshot.
+struct ReadOnlyBufferSet {
+    std::span<const Gpu::RawBinding> bindings;
+    std::span<const Word> storage;
+
+    bool Valid() const {
+        if (bindings.empty())
+            return storage.empty();
+        if (storage.empty() || bindings.size() > Gpu::MaxRawBuffers ||
+            storage.size() > 1024 * 1024)
+            return false;
+        Word seen = 0;
+        for (const auto& b : bindings) {
+            if (b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
+                (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
+                b.count > storage.size() - b.first)
+                return false;
+            seen |= 1u << (b.sgpr / 4);
+        }
+        return true;
+    }
+
+    bool Contains(Word sgpr) const {
+        return std::ranges::any_of(bindings, [sgpr](const auto& b) { return b.sgpr == sgpr; });
+    }
+};
+
 struct VertexStage {
     std::span<const Virtual::Instruction> code;
     std::span<const Word> user_data;
     std::span<const Word> parameters;
     Word input_vgprs{};
     Word step_rate0{}, step_rate1{};
+    ReadOnlyBufferSet resources{};
 };
 enum class FragmentBuiltin {
     Zero,
@@ -149,6 +177,7 @@ struct FragmentStage {
     std::span<const BuiltinInput> builtins;
     Word m0{};
     FragmentExportLayout exports{};
+    ReadOnlyBufferSet resources{};
 };
 struct DrawRasterState {
     Viewport viewport;
@@ -165,17 +194,20 @@ struct DrawResult {
 };
 
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
-                                   FragmentExportLayout exports = {}) {
+                                   FragmentExportLayout exports = {}, bool allow_reads = false) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
         switch (inst.op) {
         case Op::BufferRead32:
+        case Op::ScalarBufferRead:
+        case Op::BufferTransfer:
+            if (!allow_reads || (inst.op == Op::BufferTransfer && (inst.imm & 32768u)))
+                return false;
+            break;
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
-        case Op::BufferTransfer:
-        case Op::ScalarBufferRead:
         case Op::LdsRead32:
         case Op::LdsWrite32:
         case Op::LdsAtomicAdd32:
@@ -199,6 +231,19 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         default:
             break;
         }
+    }
+    return true;
+}
+
+inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code,
+                                      const ReadOnlyBufferSet& resources) {
+    if (!resources.Valid())
+        return false;
+    for (const auto& inst : code) {
+        using Virtual::Op;
+        if ((inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
+             inst.op == Op::BufferTransfer) && !resources.Contains(inst.b))
+            return false;
     }
     return true;
 }
@@ -305,8 +350,16 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
 struct CpuDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& state,
                                              std::span<const Virtual::Instruction> code,
-                                             Word budget) {
-        const auto status = state.Run(code, budget);
+                                             Word budget, ReadOnlyBufferSet resources = {}) {
+        if (!resources.Valid())
+            return std::nullopt;
+        std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
+        std::vector<Virtual::RawBufferView> views;
+        for (const auto& b : resources.bindings)
+            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr});
+        const auto status = state.Run(code, budget, std::span{views});
+        if (!std::equal(storage.begin(), storage.end(), resources.storage.begin()))
+            return std::nullopt;
         if (status != Virtual::Status::Halted)
             return std::nullopt;
         const Word n = static_cast<Word>(std::popcount(state.Waves()[0].valid));
@@ -326,7 +379,8 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                                     const Fragment::MergerState& merger,
                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                     DrawLimits limits = {}) {
-    if (!ReplayShaderAdmissible(fs.code, true, fs.exports) || fs.code.size() > limits.instructions ||
+    if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
+        !ReadOnlyBuffersAdmissible(fs.code, fs.resources) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
     const auto samples = raster.samples.size();
@@ -414,7 +468,7 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                 auto state = PrepareDrawFragment(quads, wave, original, triangle, fs, raster);
                 if (!state)
                     return {DrawStatus::ShaderFailed};
-                const auto packed = backend.Execute(*state, fs.code, limits.instructions);
+                const auto packed = backend.Execute(*state, fs.code, limits.instructions, fs.resources);
                 if (!packed)
                     return {DrawStatus::ShaderFailed};
                 ++result.fragment_waves;
@@ -480,7 +534,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
                                DrawLimits limits = {}) {
     if (plan.status != DrawStatus::Success)
         return {plan.status};
-    if (!ReplayShaderAdmissible(vs.code, false) || vs.code.size() > limits.instructions ||
+    if (!ReplayShaderAdmissible(vs.code, false, {}, true) ||
+        !ReadOnlyBuffersAdmissible(vs.code, vs.resources) || vs.code.size() > limits.instructions ||
         vs.parameters.size() > 32)
         return {DrawStatus::UnsupportedStage};
     if (plan.vertices.size() > limits.vertices || plan.primitives.size() > limits.primitives)
@@ -504,7 +559,7 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         auto group = PrepareVertexWave(invocations, vs);
         if (!group)
             return {DrawStatus::ShaderFailed};
-        const auto packed = backend.Execute(*group, vs.code, limits.instructions);
+        const auto packed = backend.Execute(*group, vs.code, limits.instructions, vs.resources);
         if (!packed)
             return {DrawStatus::ShaderFailed};
         for (Word lane = 0; lane < count; ++lane) {
@@ -536,6 +591,7 @@ struct TessellationStage {
     std::span<const Virtual::Instruction> code;
     std::span<const Word> parameters;
     std::span<const TesContext> wave_contexts;
+    ReadOnlyBufferSet resources{};
 };
 
 template <typename Backend>
@@ -551,8 +607,10 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::UnverifiedTopology};
     if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
-    if (!ReplayShaderAdmissible(tes.code, false) ||
-        !ReplayShaderAdmissible(fs.code, true, fs.exports) ||
+    if (!ReplayShaderAdmissible(tes.code, false, {}, true) ||
+        !ReadOnlyBuffersAdmissible(tes.code, tes.resources) ||
+        !ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
+        !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};
     if (plan.invocations.size() > limits.vertices || plan.waves.size() > limits.vertices ||
@@ -601,7 +659,7 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         auto group = PrepareTesWave(plan, w, tes.wave_contexts[w], false);
         if (!group)
             return {DrawStatus::InvalidInput};
-        const auto packed = backend.Execute(*group, tes.code, limits.instructions);
+        const auto packed = backend.Execute(*group, tes.code, limits.instructions, tes.resources);
         if (!packed)
             return {DrawStatus::ShaderFailed};
         for (Word lane = 0; lane < wave.count; ++lane) {

@@ -284,7 +284,7 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
                                                                Word invocations, Word lane,
                                                                FragmentExportLayout layout = {},
                                                                Word sample = 0) {
-    if (layout.mask_log2_samples > 4 || sample >= 16)
+    if ((layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16)
         return std::nullopt;
     Fragment::ShaderResult result;
     for (Word target = 0; target < Fragment::TargetCount; ++target) {

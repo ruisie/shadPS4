@@ -440,18 +440,30 @@ struct VirtualGraphicsBackend {
 
     std::optional<std::vector<u32>> Execute(Shader::Virtual::WorkgroupState& group,
                                             std::span<const Shader::Virtual::Instruction> code,
-                                            u32 budget) {
+                                            u32 budget, Shader::Replay::ReadOnlyBufferSet resources = {}) {
         namespace V = Shader::Virtual;
         namespace G = V::Gpu;
         const u32 invocations = static_cast<u32>(std::popcount(group.Waves()[0].valid));
         auto state = G::PackWorkgroup(invocations, group, V::Status::Advanced);
         const auto program = G::PackProgram(code);
+        const auto group_words = state.size();
+        if (!resources.Valid() ||
+            (!resources.bindings.empty() &&
+             !G::AppendRawBuffers(state, resources.bindings, resources.storage))) {
+            return std::nullopt;
+        }
         const G::Dispatch dispatch{G::AbiVersion, 1, invocations, 0, static_cast<u32>(code.size()),
-                                   budget,        0, 0,           0};
+                                   budget, static_cast<u32>(resources.storage.size()), 0,
+                                   static_cast<u32>(resources.bindings.size())};
         if (!Run(wave, dispatch, program, state) ||
             state[0] != static_cast<u32>(V::Status::Halted)) {
             return std::nullopt;
         }
+        if (!std::equal(resources.storage.begin(), resources.storage.end(),
+                        state.end() - resources.storage.size())) {
+            return std::nullopt;
+        }
+        state.resize(group_words);
         return state;
     }
 
@@ -607,8 +619,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return false;
     }
     const auto vs = compile(regs.vs_program, false), fs = compile(regs.ps_program, true);
-    if (!vs || !fs || !R::ReplayShaderAdmissible(vs.code, false) ||
-        !R::ReplayShaderAdmissible(fs.code, true, exports)) {
+    if (!vs || !fs || vs.writes_buffer || fs.writes_buffer ||
+        !R::ReplayShaderAdmissible(vs.code, false, {}, true) ||
+        !R::ReplayShaderAdmissible(fs.code, true, exports, true)) {
         return false;
     }
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
@@ -684,14 +697,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                                      ? R::FragmentBuiltin::FrontFaceInteger
                                      : R::FragmentBuiltin::FrontFaceFloat);
     builtin(addr.sample_coverage_ena, R::FragmentBuiltin::Coverage);
-    const R::VertexStage vertex{
+    R::VertexStage vertex{
         vs.code,
         std::span{regs.vs_program.user_data}.first(regs.vs_program.settings.num_user_regs),
         parameters,
         regs.vs_program.settings.vgpr_comp_cnt,
         regs.vgt_instance_step_rate_0,
         regs.vgt_instance_step_rate_1};
-    const R::FragmentStage fragment{
+    R::FragmentStage fragment{
         fs.code,
         std::span{regs.ps_program.user_data}.first(regs.ps_program.settings.num_user_regs),
         attributes,
@@ -751,6 +764,72 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         !IsMapped(desc.info.guest_address, desc.info.guest_size)) {
         return false;
     }
+    // Capture buffer contents through the cache, after all prior GPU writes.
+    // Read-only aliases within a stage are harmless. Reject image/metadata
+    // aliases and attachment feedback instead of reading a stale linear copy.
+    struct Snapshot {
+        std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
+        std::vector<u32> storage;
+    };
+    Snapshot vertex_buffers, fragment_buffers;
+    const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
+                              Snapshot& result) {
+        constexpr u64 max_bytes = 4 * 1024 * 1024;
+        for (u32 slot = 0; slot < 32; ++slot) {
+            if (!(program.buffer_mask & (1u << slot)))
+                continue;
+            const u32 sgpr = slot * 4;
+            if (sgpr + 4 > user_data.size())
+                return false;
+            std::array<u32, 4> descriptor{};
+            std::copy_n(user_data.begin() + sgpr, 4, descriptor.begin());
+            const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
+            const VAddr address = sharp.base_address;
+            const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
+            if (!sharp.Valid() || !address || (address & 3) || sharp.swizzle_enable ||
+                sharp.cache_swizzle || sharp.add_tid_enable || sharp.stride % 4 || !bytes ||
+                bytes % 4 || bytes > max_bytes - result.storage.size() * 4 ||
+                bytes > std::numeric_limits<VAddr>::max() - address ||
+                !IsMapped(address, bytes) || texture_cache.IsMeta(address)) {
+                return false;
+            }
+            if (address < expected_image.guest_address + expected_image.guest_size &&
+                expected_image.guest_address < address + bytes)
+                return false;
+            bool image_alias = false;
+            texture_cache.ForEachImageInRegion(address, bytes, [&](auto, auto&) {
+                image_alias = true;
+                return true;
+            });
+            if (image_alias)
+                return false;
+            GraphicsStaging read{
+                pool, pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
+            if (!read.ref.mapped)
+                return false;
+            const auto [source, source_offset] = buffer_cache.ObtainBuffer(
+                address, static_cast<u32>(bytes),
+                VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+            const vk::BufferCopy copy{
+                .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = bytes};
+            scheduler.EndRendering();
+            runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
+            host_read();
+            read.ref.Invalidate();
+            const auto first = static_cast<u32>(result.storage.size());
+            result.storage.resize(first + bytes / 4);
+            std::memcpy(result.storage.data() + first, read.ref.mapped, bytes);
+            result.bindings.push_back({descriptor, first, static_cast<u32>(bytes / 4), sgpr});
+        }
+        return true;
+    };
+    if (!snapshot(vs, vertex.user_data, vertex_buffers) ||
+        !snapshot(fs, fragment.user_data, fragment_buffers)) {
+        return false;
+    }
+    vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
+    fragment.resources = {fragment_buffers.bindings, fragment_buffers.storage};
+
     const auto image_id = texture_cache.FindImage(desc, true);
     if (!image_id) {
         return false;

@@ -392,11 +392,30 @@ struct VulkanDrawBackend {
     Vulkan::VirtualFragmentMerger& merger;
     unsigned checks{};
     std::optional<std::vector<Word>> Execute(WorkgroupState& group,
-                                             std::span<const Instruction> code, Word budget) {
+                                             std::span<const Instruction> code, Word budget,
+                                             Shader::Replay::ReadOnlyBufferSet resources = {}) {
         const Word n=static_cast<Word>(std::popcount(group.Waves()[0].valid));
-        std::vector<Word> state;
-        checks+=Compare(device,vm,n,code,group,std::span{&budget,1},Status::Halted,&state);
-        return state;
+        if (resources.bindings.empty()) {
+            std::vector<Word> state;
+            checks+=Compare(device,vm,n,code,group,std::span{&budget,1},Status::Halted,&state);
+            return state;
+        }
+        auto initial = Gpu::PackWorkgroup(n, group, Status::Advanced);
+        const auto group_words = initial.size();
+        assert(Gpu::AppendRawBuffers(initial, resources.bindings, resources.storage));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        Shader::Replay::CpuDrawBackend cpu;
+        auto expected = cpu.Execute(group, code, budget, resources);
+        assert(expected);
+        device.Execute(vm, {Gpu::AbiVersion, 1, n, 0, static_cast<Word>(code.size()), budget,
+                            static_cast<Word>(resources.storage.size()), 0,
+                            static_cast<Word>(resources.bindings.size())});
+        assert(std::equal(expected->begin(), expected->end(), state.mapped));
+        assert(std::equal(initial.begin() + group_words, initial.end(),
+                          state.mapped + group_words));
+        ++checks;
+        return expected;
     }
     Shader::Fragment::BatchResult Merge(const Shader::Fragment::MergerState& state,
         std::span<Shader::Fragment::SampleState> framebuffer,
@@ -602,6 +621,23 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(pixel.depth == std::bit_cast<Word>(0.25f));
         assert(pixel.colors[0] == (F::RawColor{255, 255, 255, 255}));
     }
+    const std::array<Word,4> descriptor{0,0,16,0};
+    const std::array<Word,4> data{std::bit_cast<Word>(0.25f),std::bit_cast<Word>(0.5f),
+                                  std::bit_cast<Word>(0.75f),std::bit_cast<Word>(1.f)};
+    const Gpu::RawBinding binding{descriptor,0,4,0};
+    const Instruction read_fs[] = {
+        {Op::ScalarBufferRead,4,0,0,4},
+        {Op::VMove,0,4,1},{Op::VMove,1,5,1},{Op::VMove,2,6,1},{Op::VMove,3,7,1},
+        {Op::Export,0,15,1,0x03020100u},{Op::Halt}};
+    const R::FragmentStage read_fragment{read_fs,descriptor,{},{},{},0,{},
+                                         {std::span{&binding,1},data}};
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    const auto buffered = R::ExecuteTessellatedTriangleDraw(
+        plan,stage,read_fragment,draw_raster,merger,integrated_fb,backend,false);
+    assert(buffered.status == R::DrawStatus::Success && buffered.passed == size * size);
+    for (const auto& pixel : integrated_fb)
+        assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;
