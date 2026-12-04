@@ -670,6 +670,30 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for (const auto& pixel : integrated_fb)
         assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
+    // A shared sampler descriptor drives point and bilinear normalized reads.
+    std::array<Word,12> sampled_user{1,2,3,4,5,6,7,8,18,0,0,0};
+    const Instruction sampled_fs[] = {
+        {Op::VImm,0,0,0,std::bit_cast<Word>(0.5f)},
+        {Op::VImm,1,0,0,std::bit_cast<Word>(0.5f)},
+        {Op::ImageLoad2D,0,0,0,15u|16u|(8u<<8)},
+        {Op::Export,0,15,1,0x03020100u},{Op::Halt}};
+    const R::FragmentStage sampled_stage{sampled_fs,sampled_user,{},{},{},0,{},
+                                         {image_bindings,texels}};
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,sampled_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status ==
+           R::DrawStatus::Success);
+    for (const auto& pixel : integrated_fb)
+        assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
+    sampled_user[10] = (1u<<20)|(1u<<22);
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,sampled_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status ==
+           R::DrawStatus::Success);
+    for (const auto& pixel : integrated_fb)
+        assert(pixel.colors[0] == (F::RawColor{32,64,96,128}));
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;

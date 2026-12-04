@@ -308,11 +308,64 @@ private:
     // Descriptor-backed scalar and contiguous vector transfers. Scalar
     // loads execute once per wave regardless of EXEC. Resource admission
     // is limited to linear, checked ranges (no formatted or swizzled loads).
+    // Candidate texture coordinate profile: exact floor to signed Q8,
+    // independent of the host's FP contraction and denormal behavior.
+    static std::optional<std::int32_t> TextureCoordinate(Word bits, Word scale) {
+        const Word exponent = (bits >> 23) & 255u;
+        if (exponent == 255 || exponent > 142 || !scale)
+            return std::nullopt;
+        const Word sig = (bits & 0x7fffffu) | (exponent ? 0x800000u : 0u);
+        const Mask product = Mask{sig} * scale;
+        const Word shift = 142 - std::max(exponent, 1u);
+        const Mask magnitude = shift >= 64 ? 0 : product >> shift;
+        const bool lost = shift >= 64 ? product != 0
+                                      : shift != 0 && (product & ((Mask{1} << shift) - 1));
+        if (magnitude > 0x3ffffffeu)
+            return std::nullopt;
+        const auto v = static_cast<std::int32_t>(magnitude);
+        return bits >> 31 ? -v - static_cast<std::int32_t>(lost) : v;
+    }
+
+    static std::int32_t FloorQ8(std::int32_t q) {
+        return q >= 0 ? q / 256 : -((-q + 255) / 256);
+    }
+
+    static Word AddressTexel(std::int32_t x, Word width, Word clamp) {
+        const auto n = static_cast<std::int32_t>(width);
+        if (clamp == 2)
+            return static_cast<Word>(std::clamp(x, 0, n - 1));
+        const auto period = clamp == 1 ? n * 2 : n;
+        auto m = x % period;
+        if (m < 0)
+            m += period;
+        return static_cast<Word>(clamp == 1 && m >= n ? period - 1 - m : m);
+    }
+
+    static std::optional<Word> TextureLerp(Word a, Word b, Word fraction) {
+        if (!Float32::Finite(a) || !Float32::Finite(b))
+            return std::nullopt;
+        if (fraction == 0)
+            return a;
+        const Word t = std::bit_cast<Word>(static_cast<float>(fraction) / 256.f);
+        const Word r = std::bit_cast<Word>(static_cast<float>(256 - fraction) / 256.f);
+        const Word left = Float32::Evaluate(Float32::Function::Mul, a, r, 12);
+        const Word result = Float32::Fma(b, t, left, 12);
+        if (!Float32::Finite(result))
+            return std::nullopt;
+        return result;
+    }
+
     static Status StepImageLoad(WaveState& wave, const Instruction& inst,
                                 std::span<RawBufferView> resources) {
-        if (!inst.imm || inst.imm > 15 || inst.a >= VectorRegisters - 1 ||
-            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            inst.dst > VectorRegisters - std::popcount(static_cast<Word>(inst.imm)))
+        const Word dmask = inst.imm & 15u;
+        const bool sampled = (inst.imm & 16u) != 0;
+        const bool unnormalized = (inst.imm & 32u) != 0;
+        const Word sampler = (inst.imm >> 8) & 127u;
+        if (!dmask || inst.imm >= 32768 || (inst.imm & 192u) ||
+            (!sampled && inst.imm != dmask) ||
+            (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
+            inst.a >= VectorRegisters - 1 || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
+            inst.dst > VectorRegisters - std::popcount(dmask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
@@ -343,28 +396,81 @@ private:
             return Status::MemoryFault;
         const auto data = lo->data;
         const Word width = data[0], height = data[1];
-        if (!width || !height || Mask{width} * height > (data.size() - 2) / 4 ||
+        if (!width || !height || width > 16384 || height > 16384 ||
+            Mask{width} * height > (data.size() - 2) / 4 ||
             2 + Mask{width} * height * 4 != data.size())
             return Status::MemoryFault;
+        Word clamp_x = 0, clamp_y = 0;
+        bool linear = false;
+        if (sampled) {
+            for (Word k = 0; k < 4; ++k)
+                if (!wave.scalar_defined[sampler + k])
+                    return Status::UndefinedInput;
+            const Word s0 = wave.sgpr[sampler], s1 = wave.sgpr[sampler + 1];
+            const Word s2 = wave.sgpr[sampler + 2];
+            clamp_x = s0 & 7u;
+            clamp_y = (s0 >> 3) & 7u;
+            const Word mag = (s2 >> 20) & 3u, min = (s2 >> 22) & 3u;
+            // Same min/mag filter and one mip: no implicit derivative is
+            // needed. Unsupported sampler modes cannot alter the result.
+            if (clamp_x > 2 || clamp_y > 2 || (s0 & 0x6ff80e00u) ||
+                ((s0 >> 15) & 1u) != Word(unnormalized) || (s1 & 4095u) ||
+                (s2 & 0x300fffffu) || mag != min || mag > 1 ||
+                ((s2 >> 26) & 3u) > 2)
+                return Status::InvalidProgram;
+            linear = mag == 1;
+        }
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
             const Word x = wave.vgpr[inst.a][lane], y = wave.vgpr[inst.a + 1][lane];
-            // The first admitted profile only accepts in-range coordinates.
-            // Do not approximate guest OOB/TFE behavior.
-            if (x >= width || y >= height)
-                return Status::MemoryFault;
-            const auto at = 2 + (Mask{y} * width + x) * 4;
-            for (Word component = 0; component < 4; ++component)
-                values[lane][component] = data[at + component];
+            if (!sampled) {
+                if (x >= width || y >= height)
+                    return Status::MemoryFault;
+                const auto at = 2 + (Mask{y} * width + x) * 4;
+                for (Word component = 0; component < 4; ++component)
+                    values[lane][component] = data[at + component];
+                continue;
+            }
+            const auto qx = TextureCoordinate(x, unnormalized ? 1 : width);
+            const auto qy = TextureCoordinate(y, unnormalized ? 1 : height);
+            if (!qx || !qy)
+                return Status::UndefinedInput;
+            const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
+            const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
+            const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
+            const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
+            const auto fetch = [&](std::int32_t tx, std::int32_t ty, Word component) {
+                const Word sx = AddressTexel(tx, width, clamp_x);
+                const Word sy = AddressTexel(ty, height, clamp_y);
+                return data[2 + (Mask{sy} * width + sx) * 4 + component];
+            };
+            for (Word component = 0; component < 4; ++component) {
+                if (!(dmask & (1u << component)))
+                    continue;
+                const Word p00 = fetch(ix, iy, component);
+                if (!linear) {
+                    values[lane][component] = p00;
+                    continue;
+                }
+                const auto top = TextureLerp(p00, fetch(ix + 1, iy, component), fx);
+                const auto bottom = TextureLerp(fetch(ix, iy + 1, component),
+                                                fetch(ix + 1, iy + 1, component), fx);
+                if (!top || !bottom)
+                    return Status::UndefinedInput;
+                const auto result = TextureLerp(*top, *bottom, fy);
+                if (!result)
+                    return Status::UndefinedInput;
+                values[lane][component] = *result;
+            }
         }
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
             Word dest = inst.dst;
             for (Word component = 0; component < 4; ++component) {
-                if (inst.imm & (1u << component))
+                if (dmask & (1u << component))
                     wave.SetVector(dest++, lane, values[lane][component]);
             }
         }

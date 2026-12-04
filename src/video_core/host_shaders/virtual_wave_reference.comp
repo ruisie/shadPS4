@@ -664,6 +664,50 @@ uint fp_eval(uint f,uint a,uint b,uint mode) {
     a=fp_flush(a,mode);b=fp_flush(b,mode);
     return f==2u?fp_mul(a,b,mode):fp_add(a,f==1u?b^0x80000000u:b,mode);
 }
+bool texture_coordinate(uint bits,uint scale,out int value) {
+    uint exponent=(bits>>23u)&255u;
+    if(exponent==255u||exponent>142u||scale==0u)return false;
+    uint sig=(bits&0x7fffffu)|(exponent!=0u?0x800000u:0u);
+    uint hi,lo;umulExtended(sig,scale,hi,lo);
+    uint shift=142u-max(exponent,1u),magnitude=0u;
+    bool lost=false;
+    if(shift>=64u)lost=hi!=0u||lo!=0u;
+    else if(shift>=32u) {
+        uint k=shift-32u;
+        magnitude=hi>>k;
+        lost=lo!=0u||(k!=0u&&(hi<<(32u-k))!=0u);
+    } else if(shift!=0u) {
+        if((hi>>shift)!=0u)return false;
+        magnitude=(lo>>shift)|(hi<<(32u-shift));
+        lost=(lo<<(32u-shift))!=0u;
+    } else {
+        if(hi!=0u)return false;
+        magnitude=lo;
+    }
+    if(magnitude>0x3ffffffeu)return false;
+    value=(bits>>31u)!=0u?-int(magnitude)-int(lost):int(magnitude);
+    return true;
+}
+int floor_q8(int q) { return q>=0?q/256:-((-q+255)/256); }
+uint address_texel(int x,uint width,uint mode) {
+    int n=int(width);
+    if(mode==2u)return uint(clamp(x,0,n-1));
+    int period=mode==1u?n*2:n;
+    int m=x%period;
+    if(m<0)m+=period;
+    return uint(mode==1u&&m>=n?period-1-m:m);
+}
+bool texture_lerp(uint a,uint b,uint fraction,out uint result) {
+    if(!fp_finite(a)||!fp_finite(b))return false;
+    if(fraction==0u){result=a;return true;}
+    uint t=floatBitsToUint(float(fraction)/256.0);
+    uint r=floatBitsToUint(float(256u-fraction)/256.0);
+    result=fp_fma(b,t,fp_eval(2u,a,r,12u),12u);
+    return fp_finite(result);
+}
+uint fetch_texel(uint start,uint w,uint h,int x,int y,uint cx,uint cy,uint component) {
+    return words[start+2u+(address_texel(y,h,cy)*w+address_texel(x,w,cx))*4u+component];
+}
 uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool fp_compare=op==FLOAT_COMPARE;
     bool floating = op == FLOAT_ALU || fp_compare;
@@ -1184,9 +1228,11 @@ uint step_wave(uint w) {
         words[base + EXPORT_DONE] |= b;
         break;
     case IMAGE_LOAD_2D: {
-        uint dmask=imm.x;
-        if(imm.y!=0u||dmask==0u||dmask>15u||a>=255u||b>120u||(b&3u)!=0u||
-           dst>256u-uint(bitCount(dmask)))return INVALID;
+        uint dmask=imm.x&15u,sampler=(imm.x>>8u)&127u;
+        bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
+        if(imm.y!=0u||dmask==0u||imm.x>=32768u||(imm.x&192u)!=0u||
+           (!sampled&&imm.x!=dmask)||(sampled&&(sampler>124u||(sampler&3u)!=0u))||
+           a>=255u||b>120u||(b&3u)!=0u||dst>256u-uint(bitCount(dmask)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask))
             return UNDEFINED_INPUT;
@@ -1208,19 +1254,53 @@ uint step_wave(uint w) {
         if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
            first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
         uint start=buffer_data+first,w=words[start],h=words[start+1u];
-        if(w==0u||h==0u||w>(count-2u)/4u/h||w*h*4u!=count-2u)
+        if(w==0u||h==0u||w>16384u||h>16384u||w>(count-2u)/4u/h||w*h*4u!=count-2u)
             return MEMORY_FAULT;
-        uint offsets[64];
+        uint cx=0u,cy=0u;bool linear=false;
+        if(sampled) {
+            for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler+k))return UNDEFINED_INPUT;
+            uint s0=words[base+SGPR+sampler],s1=words[base+SGPR+sampler+1u];
+            uint s2=words[base+SGPR+sampler+2u];
+            cx=s0&7u;cy=(s0>>3u)&7u;
+            uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
+            if(cx>2u||cy>2u||(s0&0x6ff80e00u)!=0u||
+               ((s0>>15u)&1u)!=uint(unnormalized)||(s1&4095u)!=0u||
+               (s2&0x300fffffu)!=0u||mag!=min_filter||mag>1u||((s2>>26u)&3u)>2u)
+                return INVALID;
+            linear=mag==1u;
+        }
+        uvec4 values[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
             uint x=read_v(base,a,lane),y=read_v(base,a+1u,lane);
-            if(x>=w||y>=h)return MEMORY_FAULT;
-            offsets[lane]=start+2u+(y*w+x)*4u;
+            if(!sampled) {
+                if(x>=w||y>=h)return MEMORY_FAULT;
+                uint offset=start+2u+(y*w+x)*4u;
+                for(uint component=0u;component<4u;++component)
+                    values[lane][component]=words[offset+component];
+                continue;
+            }
+            int qx,qy;
+            if(!texture_coordinate(x,unnormalized?1u:w,qx)||
+               !texture_coordinate(y,unnormalized?1u:h,qy))return UNDEFINED_INPUT;
+            int ix=floor_q8(qx-(linear?128:0)),iy=floor_q8(qy-(linear?128:0));
+            uint fx=uint(qx-128-ix*256),fy=uint(qy-128-iy*256);
+            for(uint component=0u;component<4u;++component) {
+                if((dmask&(1u<<component))==0u)continue;
+                uint p00=fetch_texel(start,w,h,ix,iy,cx,cy,component);
+                if(!linear){values[lane][component]=p00;continue;}
+                uint top,bottom,result;
+                if(!texture_lerp(p00,fetch_texel(start,w,h,ix+1,iy,cx,cy,component),fx,top)||
+                   !texture_lerp(fetch_texel(start,w,h,ix,iy+1,cx,cy,component),
+                                 fetch_texel(start,w,h,ix+1,iy+1,cx,cy,component),fx,bottom)||
+                   !texture_lerp(top,bottom,fy,result))return UNDEFINED_INPUT;
+                values[lane][component]=result;
+            }
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
             uint dest=dst;
             for(uint component=0u;component<4u;++component)
                 if((dmask&(1u<<component))!=0u)
-                    write_v(base,dest++,lane,words[offsets[lane]+component]);
+                    write_v(base,dest++,lane,values[lane][component]);
         }
         break;
     }
@@ -1545,7 +1625,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 17u || buffer_count > 32u ||
+    if (params.version != 18u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

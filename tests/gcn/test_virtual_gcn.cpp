@@ -176,6 +176,20 @@ TEST(VirtualGcn, DecodesImageLoadAndCompactsDmask) {
     EXPECT_EQ(wave.vgpr[3][0],30u);
 }
 
+TEST(VirtualGcn, DecodesExplicitLevelZeroTextureSample) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xF09C0F00u,0x00400200u,0xBF810000u};
+    GcnCodeSlice slice(raw,raw+std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].op,Op::ImageLoad2D);
+    EXPECT_EQ(program.code[0].imm,15u|16u|(8u<<8));
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.
