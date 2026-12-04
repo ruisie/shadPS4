@@ -10,7 +10,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 1;
+constexpr Word AbiVersion = 2;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
@@ -30,6 +30,7 @@ static_assert(WaveWords == 17162);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
+static_assert(static_cast<Word>(Op::BranchVccNonzero) == 31);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -60,8 +61,8 @@ constexpr Word GroupWords(Word invocations, Word lds_words) {
 }
 
 inline std::array<Word, InstructionWords> PackInstruction(const Instruction& inst) {
-    return {static_cast<Word>(inst.op), inst.dst, inst.a, inst.b,
-            static_cast<Word>(inst.imm), static_cast<Word>(inst.imm >> 32)};
+    return {static_cast<Word>(inst.op),       inst.dst, inst.a, inst.b, static_cast<Word>(inst.imm),
+            static_cast<Word>(inst.imm >> 32)};
 }
 
 inline void PutMask(std::span<Word> state, Word offset, Mask value) {

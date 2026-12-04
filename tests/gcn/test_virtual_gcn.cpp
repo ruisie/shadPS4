@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <gtest/gtest.h>
+#include "shader_recompiler/frontend/decode.h"
+#include "shader_recompiler/virtual_gcn_compiler.h"
+#include "shader_recompiler/virtual_wave_gpu_abi.h"
+
+using namespace Shader::Virtual;
+
+TEST(VirtualGcn, DecodesScalarBranchAndVectorMove) {
+    const u32 raw[] = {
+        0xBE8003FFu, 0xffffffffu, // s_mov_b32 s0, 0xffffffff
+        0xBE810381u,              // s_mov_b32 s1, 1
+        0x80020100u,              // s_add_u32 s2, s0, s1
+        0xBF850001u,              // s_cbranch_scc1 +1
+        0xBE820389u,              // s_mov_b32 s2, 9 (skipped)
+        0x7E000202u,              // v_mov_b32 v0, s2
+        0xBF810000u,              // s_endpgm
+    };
+    Shader::Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+    Shader::Gcn::GcnDecodeContext decoder;
+    std::vector<Shader::Gcn::GcnInst> decoded;
+    while (!slice.atEnd()) {
+        decoded.push_back(decoder.decodeInstruction(slice));
+    }
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program) << static_cast<int>(program.status) << " at " << program.byte_pc;
+    ASSERT_EQ(program.code.size(), 7u);
+    EXPECT_EQ(program.code[3].imm, 5u);
+    WaveState wave(64);
+    ASSERT_EQ(Run(wave, program.code, 10), Status::Halted);
+    EXPECT_TRUE(wave.scc);
+    EXPECT_EQ(wave.sgpr[2], 0u);
+    EXPECT_EQ(wave.vector_defined[0], ValidMask(64));
+    for (unsigned lane = 0; lane < Width; ++lane) {
+        EXPECT_EQ(wave.vgpr[0][lane], 0u);
+    }
+}
+
+TEST(VirtualGcn, RejectsUnsupportedAndMidInstructionBranches) {
+    using namespace Shader::Gcn;
+    GcnInst unsupported{};
+    unsupported.opcode = Opcode::S_TRAP;
+    unsupported.length = 4;
+    const auto result = CompileVirtualProgram(std::span{&unsupported, 1});
+    EXPECT_EQ(result.status, CompileStatus::UnsupportedOpcode);
+    EXPECT_TRUE(result.code.empty());
+
+    GcnInst branch{};
+    branch.opcode = Opcode::S_BRANCH;
+    branch.length = 4;
+    branch.control.sopp.simm = 1;
+    GcnInst literal{};
+    literal.opcode = Opcode::S_MOV_B32;
+    literal.length = 8;
+    const GcnInst program[] = {branch, literal};
+    const auto invalid = CompileVirtualProgram(program);
+    EXPECT_EQ(invalid.status, CompileStatus::InvalidBranch);
+    EXPECT_TRUE(invalid.code.empty());
+}
+
+TEST(VirtualGcn, SaveExecHandlesAliasingAndScalarScc) {
+    WaveState wave(64);
+    wave.exec = LaneBit(40) | LaneBit(2);
+    wave.SetScalar(4, 0);
+    wave.SetScalar(5, 1u << 8);
+    const Instruction code[] = {
+        {Op::SaveExecAnd, 4, 4},
+        {Op::BranchSccZero, 0, 0, 0, 3},
+        {Op::RestoreExec, 0, 4},
+        {Op::Halt},
+    };
+    ASSERT_EQ(Step(wave, code), Status::Advanced);
+    EXPECT_EQ(wave.exec, LaneBit(40));
+    EXPECT_EQ(wave.sgpr[4], 4u);
+    EXPECT_EQ(wave.sgpr[5], 1u << 8);
+    EXPECT_TRUE(wave.scc);
+    EXPECT_EQ(Run(wave, code, 3), Status::Halted);
+    EXPECT_EQ(wave.exec, LaneBit(40) | LaneBit(2));
+
+    WaveState masks(64);
+    const Instruction vcc[] = {
+        {Op::MoveMaskWord, 1, 0, 1, 1},
+        {Op::BranchVccNonzero, 0, 0, 0, 3},
+        {Op::MoveMaskWord, 0, 0, 1, 0},
+        {Op::Halt},
+    };
+    ASSERT_EQ(Step(masks, vcc), Status::Advanced);
+    EXPECT_EQ(Step(masks, vcc), Status::UndefinedInput);
+    masks.pc = 2;
+    ASSERT_EQ(Step(masks, vcc), Status::Advanced);
+    masks.pc = 1;
+    EXPECT_EQ(Step(masks, vcc), Status::Advanced);
+    EXPECT_EQ(masks.pc, 3u);
+}

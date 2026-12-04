@@ -29,7 +29,8 @@ struct WaveState {
     const Mask valid;
     Mask exec;
     Mask vcc{};
-    bool vcc_defined{};
+    // Bit 0 and bit 1 describe the low and high dwords separately.
+    std::uint8_t vcc_defined{};
     bool scc{};
     bool scc_defined{};
     Word m0{};
@@ -75,6 +76,17 @@ enum class Op : std::uint8_t {
     LdsAtomicAdd32,
     Barrier,
     Halt,
+    Nop,
+    SMove,
+    SMovePair,
+    VMove,
+    MoveMaskWord,
+    SaveExecAnd,
+    SaveExecOrNot,
+    BranchExecNonzero,
+    BranchSccZero,
+    BranchVccZero,
+    BranchVccNonzero,
 };
 struct Instruction {
     Op op;
@@ -165,14 +177,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             if ((active & LaneBit(l)) && s.vgpr[i.a][l] == s.vgpr[i.b][l])
                 result |= LaneBit(l);
         s.vcc = result;
-        s.vcc_defined = true;
+        s.vcc_defined = 3;
         return next();
     }
     case Op::SetExec:
         s.exec = i.imm & s.valid;
         return next();
     case Op::AndExecVcc:
-        if (!s.vcc_defined)
+        if (s.vcc_defined != 3)
             return Status::UndefinedInput;
         s.exec &= s.vcc;
         return next();
@@ -214,15 +226,87 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.SetVector(i.dst, l, s.sgpr[i.a]);
         return next();
     }
+    case Op::Nop:
+        return next();
+    case Op::SMove:
+        if (!sr(i.dst) || !sr(i.a))
+            return Status::InvalidProgram;
+        if (!sd(i.a))
+            return Status::UndefinedInput;
+        s.SetScalar(i.dst, s.sgpr[i.a]);
+        return next();
+    case Op::SMovePair: {
+        if (!sp(i.dst) || !sp(i.a))
+            return Status::InvalidProgram;
+        if (!sd(i.a) || !sd(i.a + 1))
+            return Status::UndefinedInput;
+        const Word lo = s.sgpr[i.a], hi = s.sgpr[i.a + 1];
+        s.SetScalar(i.dst, lo);
+        s.SetScalar(i.dst + 1, hi);
+        return next();
+    }
+    case Op::VMove: {
+        if (!vr(i.dst) || i.b > 1 || (i.b ? !sr(i.a) : !vr(i.a)))
+            return Status::InvalidProgram;
+        if (i.b ? (active != 0 && !sd(i.a)) : !vd(i.a, active))
+            return Status::UndefinedInput;
+        for (unsigned l = 0; l < Width; ++l) {
+            if (active & LaneBit(l)) {
+                s.SetVector(i.dst, l, i.b ? s.sgpr[i.a] : s.vgpr[i.a][l]);
+            }
+        }
+        return next();
+    }
+    case Op::MoveMaskWord: {
+        // dst 0/1 = VCC low/high; dst 2/3 = EXEC low/high.
+        // b 0 = SGPR source, b 1 = immediate.
+        if (i.dst > 3 || i.b > 1 || (!i.b && !sr(i.a)))
+            return Status::InvalidProgram;
+        if (!i.b && !sd(i.a))
+            return Status::UndefinedInput;
+        const Word word = i.b ? static_cast<Word>(i.imm) : s.sgpr[i.a];
+        const unsigned shift = (i.dst & 1u) * 32u;
+        const Mask keep = ~(Mask{0xffffffffu} << shift);
+        if (i.dst < 2) {
+            s.vcc = (s.vcc & keep) | (Mask{word} << shift);
+            s.vcc_defined |= 1u << i.dst;
+        } else {
+            s.exec = ((s.exec & keep) | (Mask{word} << shift)) & s.valid;
+        }
+        return next();
+    }
+    case Op::SaveExecAnd:
+    case Op::SaveExecOrNot: {
+        if (!sp(i.dst) || !sp(i.a))
+            return Status::InvalidProgram;
+        if (!sd(i.a) || !sd(i.a + 1))
+            return Status::UndefinedInput;
+        const Mask source = Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32);
+        const Mask result = i.op == Op::SaveExecAnd ? source & active : source | ~active;
+        s.SetScalar(i.dst, static_cast<Word>(active));
+        s.SetScalar(i.dst + 1, static_cast<Word>(active >> 32));
+        s.exec = result & s.valid;
+        s.scc = s.exec != 0;
+        s.scc_defined = true;
+        return next();
+    }
     case Op::Branch:
     case Op::BranchExecZero:
+    case Op::BranchExecNonzero:
     case Op::BranchScc:
+    case Op::BranchSccZero:
+    case Op::BranchVccZero:
+    case Op::BranchVccNonzero:
         if (i.imm >= code.size())
             return Status::InvalidProgram;
-        if (i.op == Op::BranchScc && !s.scc_defined)
+        if ((i.op == Op::BranchScc || i.op == Op::BranchSccZero) && !s.scc_defined)
+            return Status::UndefinedInput;
+        if ((i.op == Op::BranchVccZero || i.op == Op::BranchVccNonzero) && s.vcc_defined != 3)
             return Status::UndefinedInput;
         if (i.op == Op::Branch || (i.op == Op::BranchExecZero && !active) ||
-            (i.op == Op::BranchScc && s.scc))
+            (i.op == Op::BranchExecNonzero && active) || (i.op == Op::BranchScc && s.scc) ||
+            (i.op == Op::BranchSccZero && !s.scc) || (i.op == Op::BranchVccZero && !s.vcc) ||
+            (i.op == Op::BranchVccNonzero && s.vcc))
             return target();
         return next();
     case Op::LdsRead32:

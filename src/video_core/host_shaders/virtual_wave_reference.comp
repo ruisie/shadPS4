@@ -24,6 +24,9 @@ const uint V_CMP_EQ = 5u, SET_EXEC = 6u, AND_EXEC_VCC = 7u, SAVE_EXEC = 8u;
 const uint RESTORE_EXEC = 9u, READ_LANE = 10u, READ_FIRST_LANE = 11u, WRITE_LANE = 12u;
 const uint BRANCH = 13u, BRANCH_EXEC_ZERO = 14u, BRANCH_SCC = 15u;
 const uint LDS_READ = 16u, LDS_WRITE = 17u, LDS_ADD = 18u, BARRIER = 19u, HALT = 20u;
+const uint NOP = 21u, S_MOVE = 22u, S_MOVE_PAIR = 23u, V_MOVE = 24u, MOVE_MASK_WORD = 25u;
+const uint SAVE_EXEC_AND = 26u, SAVE_EXEC_OR_NOT = 27u, BRANCH_EXEC_NONZERO = 28u;
+const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u, WAVE_WORDS = 17162u;
@@ -52,8 +55,8 @@ bool empty_mask(uvec2 mask) {
 bool lane_set(uvec2 mask, uint lane) {
     return (mask[lane >> 5u] & (1u << (lane & 31u))) != 0u;
 }
-bool defined_mask(uint base, uint reg, uvec2 active) {
-    return all(equal(get_mask(base + VGPR_DEFINED + reg * 2u) & active, active));
+bool defined_mask(uint base, uint reg, uvec2 exec_mask) {
+    return all(equal(get_mask(base + VGPR_DEFINED + reg * 2u) & exec_mask, exec_mask));
 }
 uint read_v(uint base, uint reg, uint lane) {
     return words[base + VGPR + reg * 64u + lane];
@@ -73,45 +76,45 @@ uint wave_base(uint w) {
     return group_base + 3u + w * WAVE_WORDS;
 }
 
-uint step_lds(uint base, uvec2 active, uint op, uint dst, uint a, uint b, uvec2 imm) {
+uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool read = op == LDS_READ;
-    bool atomic = op == LDS_ADD;
-    if (a >= 256u || (!read && b >= 256u) || ((read || atomic) && dst >= 256u) ||
+    bool is_atomic = op == LDS_ADD;
+    if (a >= 256u || (!read && b >= 256u) || ((read || is_atomic) && dst >= 256u) ||
         imm.y != 0u) {
         return INVALID;
     }
-    if (!defined_mask(base, a, active) || (!read && !defined_mask(base, b, active))) {
+    if (!defined_mask(base, a, exec_mask) || (!read && !defined_mask(base, b, exec_mask))) {
         return UNDEFINED_INPUT;
     }
     uint addresses[64];
     uint values[64];
     for (uint lane = 0u; lane < 64u; ++lane) {
-        if (!lane_set(active, lane)) continue;
+        if (!lane_set(exec_mask, lane)) continue;
         uint addr = read_v(base, a, lane);
         if (addr > 0xffffffffu - imm.x) return MEMORY_FAULT;
         addr += imm.x;
         if ((addr & 3u) != 0u || (addr >> 2u) >= params.lds_words) return MEMORY_FAULT;
         addresses[lane] = addr >> 2u;
-        if ((read || atomic) && words[lds_base + params.lds_words + addresses[lane]] == 0u) {
+        if ((read || is_atomic) && words[lds_base + params.lds_words + addresses[lane]] == 0u) {
             return UNDEFINED_INPUT;
         }
         if (!read) values[lane] = read_v(base, b, lane);
     }
-    if (!read && !atomic) {
+    if (!read && !is_atomic) {
         for (uint lane = 0u; lane < 64u; ++lane) {
-            if (!lane_set(active, lane)) continue;
+            if (!lane_set(exec_mask, lane)) continue;
             for (uint other = 0u; other < lane; ++other) {
-                if (lane_set(active, other) && addresses[other] == addresses[lane] &&
+                if (lane_set(exec_mask, other) && addresses[other] == addresses[lane] &&
                     values[other] != values[lane]) return CONFLICTING_WRITES;
             }
         }
     }
     for (uint lane = 0u; lane < 64u; ++lane) {
-        if (!lane_set(active, lane)) continue;
+        if (!lane_set(exec_mask, lane)) continue;
         uint address = lds_base + addresses[lane];
         if (read) {
             write_v(base, dst, lane, words[address]);
-        } else if (atomic) {
+        } else if (is_atomic) {
             uint previous = words[address];
             words[address] = previous + values[lane];
             write_v(base, dst, lane, previous);
@@ -127,8 +130,8 @@ uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
     uvec2 valid = valid_mask(w);
-    uvec2 active = get_mask(base + EXEC);
-    if (pc >= params.instructions || !empty_mask(active & ~valid)) return INVALID;
+    uvec2 exec_mask = get_mask(base + EXEC);
+    if (pc >= params.instructions || !empty_mask(exec_mask & ~valid)) return INVALID;
     uint offset = pc * 6u;
     uint op = code[offset], dst = code[offset + 1u], a = code[offset + 2u], b = code[offset + 3u];
     uvec2 imm = uvec2(code[offset + 4u], code[offset + 5u]);
@@ -141,7 +144,7 @@ uint step_wave(uint w) {
     case LANE_ID:
         if (dst >= 256u) return INVALID;
         for (uint lane = 0u; lane < 64u; ++lane) {
-            if (lane_set(active, lane)) write_v(base, dst, lane, op == LANE_ID ? lane : imm.x);
+            if (lane_set(exec_mask, lane)) write_v(base, dst, lane, op == LANE_ID ? lane : imm.x);
         }
         break;
     case S_ADD: {
@@ -157,10 +160,10 @@ uint step_wave(uint w) {
     case V_ADD:
     case V_CMP_EQ: {
         if (a >= 256u || b >= 256u || (op == V_ADD && dst >= 256u)) return INVALID;
-        if (!defined_mask(base, a, active) || !defined_mask(base, b, active)) return UNDEFINED_INPUT;
+        if (!defined_mask(base, a, exec_mask) || !defined_mask(base, b, exec_mask)) return UNDEFINED_INPUT;
         uvec2 predicate = uvec2(0u);
         for (uint lane = 0u; lane < 64u; ++lane) {
-            if (!lane_set(active, lane)) continue;
+            if (!lane_set(exec_mask, lane)) continue;
             uint lhs = read_v(base, a, lane), rhs = read_v(base, b, lane);
             if (op == V_ADD) {
                 write_v(base, dst, lane, lhs + rhs);
@@ -170,7 +173,7 @@ uint step_wave(uint w) {
         }
         if (op == V_CMP_EQ) {
             put_mask(base + VCC, predicate);
-            words[base + VCC_DEFINED] = 1u;
+            words[base + VCC_DEFINED] = 3u;
         }
         break;
     }
@@ -178,13 +181,13 @@ uint step_wave(uint w) {
         put_mask(base + EXEC, imm & valid);
         break;
     case AND_EXEC_VCC:
-        if (words[base + VCC_DEFINED] == 0u) return UNDEFINED_INPUT;
-        put_mask(base + EXEC, active & get_mask(base + VCC));
+        if (words[base + VCC_DEFINED] != 3u) return UNDEFINED_INPUT;
+        put_mask(base + EXEC, exec_mask & get_mask(base + VCC));
         break;
     case SAVE_EXEC:
         if (dst >= 127u) return INVALID;
-        write_s(base, dst, active.x);
-        write_s(base, dst + 1u, active.y);
+        write_s(base, dst, exec_mask.x);
+        write_s(base, dst + 1u, exec_mask.y);
         break;
     case RESTORE_EXEC:
         if (a >= 127u) return INVALID;
@@ -198,10 +201,10 @@ uint step_wave(uint w) {
         uint lane = 0u;
         if (op == READ_LANE) {
             lane = words[base + SGPR + b] & 63u;
-        } else if (active.x != 0u) {
-            lane = uint(findLSB(active.x));
-        } else if (active.y != 0u) {
-            lane = 32u + uint(findLSB(active.y));
+        } else if (exec_mask.x != 0u) {
+            lane = uint(findLSB(exec_mask.x));
+        } else if (exec_mask.y != 0u) {
+            lane = 32u + uint(findLSB(exec_mask.y));
         }
         if (!lane_set(valid, lane) || !lane_set(get_mask(base + VGPR_DEFINED + a * 2u), lane)) {
             return UNDEFINED_INPUT;
@@ -217,13 +220,77 @@ uint step_wave(uint w) {
         write_v(base, dst, lane, words[base + SGPR + a]);
         break;
     }
+    case NOP:
+        break;
+    case S_MOVE:
+        if (dst >= 128u || a >= 128u) return INVALID;
+        if (!s_defined(base, a)) return UNDEFINED_INPUT;
+        write_s(base, dst, words[base + SGPR + a]);
+        break;
+    case S_MOVE_PAIR: {
+        if (dst >= 127u || a >= 127u) return INVALID;
+        if (!s_defined(base, a) || !s_defined(base, a + 1u)) return UNDEFINED_INPUT;
+        uvec2 pair = get_mask(base + SGPR + a);
+        write_s(base, dst, pair.x);
+        write_s(base, dst + 1u, pair.y);
+        break;
+    }
+    case V_MOVE:
+        if (dst >= 256u || b > 1u || (b != 0u ? a >= 128u : a >= 256u)) return INVALID;
+        if (b != 0u ? (!empty_mask(exec_mask) && !s_defined(base, a)) :
+                      !defined_mask(base, a, exec_mask)) return UNDEFINED_INPUT;
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (lane_set(exec_mask, lane)) {
+                uint value = b != 0u ? words[base + SGPR + a] : read_v(base, a, lane);
+                write_v(base, dst, lane, value);
+            }
+        }
+        break;
+    case MOVE_MASK_WORD: {
+        if (dst > 3u || b > 1u || (b == 0u && a >= 128u)) return INVALID;
+        if (b == 0u && !s_defined(base, a)) return UNDEFINED_INPUT;
+        uint value = b != 0u ? imm.x : words[base + SGPR + a];
+        if (dst < 2u) {
+            words[base + VCC + dst] = value;
+            words[base + VCC_DEFINED] |= 1u << dst;
+        } else {
+            uvec2 mask = exec_mask;
+            mask[dst - 2u] = value;
+            put_mask(base + EXEC, mask & valid);
+        }
+        break;
+    }
+    case SAVE_EXEC_AND:
+    case SAVE_EXEC_OR_NOT: {
+        if (dst >= 127u || a >= 127u) return INVALID;
+        if (!s_defined(base, a) || !s_defined(base, a + 1u)) return UNDEFINED_INPUT;
+        uvec2 source = get_mask(base + SGPR + a);
+        uvec2 result = (op == SAVE_EXEC_AND ? source & exec_mask : source | ~exec_mask) & valid;
+        write_s(base, dst, exec_mask.x);
+        write_s(base, dst + 1u, exec_mask.y);
+        put_mask(base + EXEC, result);
+        words[base + SCC] = uint(!empty_mask(result));
+        words[base + SCC_DEFINED] = 1u;
+        break;
+    }
     case BRANCH:
     case BRANCH_EXEC_ZERO:
+    case BRANCH_EXEC_NONZERO:
     case BRANCH_SCC:
+    case BRANCH_SCC_ZERO:
+    case BRANCH_VCC_ZERO:
+    case BRANCH_VCC_NONZERO:
         if (imm.y != 0u || imm.x >= params.instructions) return INVALID;
-        if (op == BRANCH_SCC && words[base + SCC_DEFINED] == 0u) return UNDEFINED_INPUT;
-        if (op == BRANCH || (op == BRANCH_EXEC_ZERO && empty_mask(active)) ||
-            (op == BRANCH_SCC && words[base + SCC] != 0u)) {
+        if ((op == BRANCH_SCC || op == BRANCH_SCC_ZERO) &&
+            words[base + SCC_DEFINED] == 0u) return UNDEFINED_INPUT;
+        if ((op == BRANCH_VCC_ZERO || op == BRANCH_VCC_NONZERO) &&
+            words[base + VCC_DEFINED] != 3u) return UNDEFINED_INPUT;
+        if (op == BRANCH || (op == BRANCH_EXEC_ZERO && empty_mask(exec_mask)) ||
+            (op == BRANCH_EXEC_NONZERO && !empty_mask(exec_mask)) ||
+            (op == BRANCH_SCC && words[base + SCC] != 0u) ||
+            (op == BRANCH_SCC_ZERO && words[base + SCC] == 0u) ||
+            (op == BRANCH_VCC_ZERO && empty_mask(get_mask(base + VCC))) ||
+            (op == BRANCH_VCC_NONZERO && !empty_mask(get_mask(base + VCC)))) {
             words[base + PC] = imm.x;
             return ADVANCED;
         }
@@ -231,7 +298,7 @@ uint step_wave(uint w) {
     case LDS_READ:
     case LDS_WRITE:
     case LDS_ADD: {
-        uint result = step_lds(base, active, op, dst, a, b, imm);
+        uint result = step_lds(base, exec_mask, op, dst, a, b, imm);
         if (result != ADVANCED) return result;
         break;
     }
@@ -283,7 +350,7 @@ void main() {
     if (group >= uint(words.length()) / stride) return;
     group_base = group * stride;
     lds_base = group_base + 3u + wave_count * WAVE_WORDS;
-    if (params.version != 1u || params.instructions > uint(code.length()) / 6u ||
+    if (params.version != 2u || params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         words[group_base] = INVALID;
         return;
