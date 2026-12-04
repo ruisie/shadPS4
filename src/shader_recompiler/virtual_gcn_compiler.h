@@ -165,8 +165,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
                 op = {Op::SaveExec, dst.code};
             } else if (Plain(dst) && dst.field == F::ExecLo && Pair(a)) {
                 op = {Op::RestoreExec, 0, a.code};
-            } else if (Plain(dst) && dst.field == F::ExecLo &&
-                       a.field != F::LiteralConst && Immediate(a)) {
+            } else if (Plain(dst) && dst.field == F::ExecLo && a.field != F::LiteralConst &&
+                       Immediate(a)) {
                 const auto imm = *Immediate(a);
                 const Mask high = a.field == F::SignedConstIntNeg ? Mask{0xffffffffu} << 32 : 0;
                 op = {Op::SetExec, 0, 0, 0, high | imm};
@@ -232,7 +232,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
                 return bad();
             }
             const auto offset = (Word{inst.control.ds.offset1} << 8) | inst.control.ds.offset0;
-            op = {read ? Op::LdsRead32 : write ? Op::LdsWrite32 : Op::LdsAtomicAdd32,
+            op = {read    ? Op::LdsRead32
+                  : write ? Op::LdsWrite32
+                          : Op::LdsAtomicAdd32,
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
             break;
         }
