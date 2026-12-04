@@ -31,6 +31,7 @@ struct CompileResult {
     Word buffer_mask{};
     Word write_buffer_mask{};
     Word image_mask{};
+    Word write_image_mask{};
     std::optional<Word> tess_factor_sgpr{};
     std::optional<Word> geometry_read_sgpr{}, geometry_write_sgpr{};
 
@@ -1776,6 +1777,50 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::BufferTransfer, b.code, a.code, sharp,
                   Word(buf.offset) | (buf.idxen ? 4096u : 0u) | ((count - 1) << 13) |
                       (store ? 32768u : 0u)};
+            break;
+        }
+        case Opcode::IMAGE_STORE:
+        case Opcode::IMAGE_ATOMIC_SWAP:
+        case Opcode::IMAGE_ATOMIC_CMPSWAP:
+        case Opcode::IMAGE_ATOMIC_ADD:
+        case Opcode::IMAGE_ATOMIC_SMIN:
+        case Opcode::IMAGE_ATOMIC_UMIN:
+        case Opcode::IMAGE_ATOMIC_SMAX:
+        case Opcode::IMAGE_ATOMIC_UMAX:
+        case Opcode::IMAGE_ATOMIC_AND:
+        case Opcode::IMAGE_ATOMIC_OR:
+        case Opcode::IMAGE_ATOMIC_XOR: {
+            const bool atomic = inst.opcode != Opcode::IMAGE_STORE;
+            const auto& image = inst.control.mimg;
+            const Word sharp = inst.src[2].code * 4;
+            const Word count = atomic ? (inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ? 2 : 1)
+                                      : std::popcount(Word(image.dmask));
+            if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
+                a.code >= VectorRegisters - 1 || dst.code > VectorRegisters - count ||
+                image.da || image.r128 || image.tfe || image.lwe || image.slc ||
+                (!atomic && image.glc) ||
+                (atomic ? image.dmask != (count == 2 ? 3u : 1u)
+                        : (image.dmask != 1 && image.dmask != 15)))
+                return bad();
+            result.image_mask |= 1u << (sharp / 4);
+            result.write_image_mask |= 1u << (sharp / 4);
+            AtomicFunction fn{};
+            switch (inst.opcode) {
+            case Opcode::IMAGE_STORE: break;
+            case Opcode::IMAGE_ATOMIC_SWAP: fn = AtomicFunction::Swap; break;
+            case Opcode::IMAGE_ATOMIC_CMPSWAP: fn = AtomicFunction::CmpSwap; break;
+            case Opcode::IMAGE_ATOMIC_ADD: fn = AtomicFunction::Add; break;
+            case Opcode::IMAGE_ATOMIC_SMIN: fn = AtomicFunction::MinS; break;
+            case Opcode::IMAGE_ATOMIC_UMIN: fn = AtomicFunction::MinU; break;
+            case Opcode::IMAGE_ATOMIC_SMAX: fn = AtomicFunction::MaxS; break;
+            case Opcode::IMAGE_ATOMIC_UMAX: fn = AtomicFunction::MaxU; break;
+            case Opcode::IMAGE_ATOMIC_AND: fn = AtomicFunction::And; break;
+            case Opcode::IMAGE_ATOMIC_OR: fn = AtomicFunction::Or; break;
+            case Opcode::IMAGE_ATOMIC_XOR: fn = AtomicFunction::Xor; break;
+            default: return bad();
+            }
+            op = {atomic ? Op::ImageAtomic2D : Op::ImageStore2D, dst.code, a.code, sharp,
+                  atomic ? (static_cast<Word>(fn) | (image.glc ? 16u : 0u)) : Word(image.dmask)};
             break;
         }
         case Opcode::IMAGE_LOAD:

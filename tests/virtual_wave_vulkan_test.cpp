@@ -847,6 +847,41 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     return checks+backend.checks;
 }
 
+static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm) {
+    WorkgroupState group(4,0);
+    auto& wave=group.Waves()[0];
+    for(Word k=0;k<8;++k)wave.SetScalar(k,k+1);
+    for(Word lane=0;lane<4;++lane) {
+        wave.SetVector(0,lane,lane%2);
+        wave.SetVector(1,lane,0);
+        wave.SetVector(2,lane,10+lane%2);
+        wave.SetVector(3,lane,1);
+    }
+    const Instruction code[] = {
+        {Op::ImageStore2D,2,0,0,1},
+        {Op::ImageAtomic2D,3,0,0,Word(AtomicFunction::Add)|16u},
+        {Op::ImageLoad2D,4,0,0,1},{Op::Halt}};
+    Word data[]={2,1,0,0,0,1,0,0,0,1};
+    const Gpu::RawBinding bindings[] = {
+        {{1,2,3,4},0,10,0,ResourceKind::ImageWriteLow},
+        {{5,6,7,8},0,10,4,ResourceKind::ImageWriteHigh}};
+    RawBufferView views[] = {
+        {{1,2,3,4},data,0,ResourceKind::ImageWriteLow},
+        {{5,6,7,8},data,4,ResourceKind::ImageWriteHigh}};
+    auto initial=Gpu::PackWorkgroup(4,group,Status::Advanced);
+    assert(Gpu::AppendRawBuffers(initial,bindings,data));
+    Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+    assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+    assert(group.Run(code,8,std::span{views})==Status::Halted);
+    auto expected=Gpu::PackWorkgroup(4,group,Status::Halted);
+    assert(Gpu::AppendRawBuffers(expected,bindings,data));
+    device.Execute(vm,{Gpu::AbiVersion,1,4,0,4,8,10,0,2});
+    assert(std::equal(expected.begin(),expected.end(),state.mapped));
+    assert(data[2]==12&&data[6]==13&&wave.vgpr[3][0]==10&&wave.vgpr[3][2]==11);
+    assert(wave.vgpr[4][0]==12&&wave.vgpr[4][1]==13);
+    return 1;
+}
+
 static std::vector<Word> ReadSpirv(const char* path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     assert(file);
@@ -872,6 +907,7 @@ int main(int argc, char** argv) {
     Vulkan::VirtualFragmentMerger gpu_merger;
     Check(gpu_merger.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, merger_spirv));
     TestMerger(device, gpu_merger);
+    TestImageWrites(device, vm);
     unsigned checks = 0;
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},

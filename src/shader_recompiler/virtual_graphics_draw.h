@@ -298,6 +298,8 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             if (!allow_reads || (inst.op == Op::BufferTransfer && (inst.imm & 32768u)))
                 return false;
             break;
+        case Op::ImageStore2D:
+        case Op::ImageAtomic2D:
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
             return false;

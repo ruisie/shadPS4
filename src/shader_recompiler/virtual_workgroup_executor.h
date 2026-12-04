@@ -98,7 +98,10 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
 
 // Image snapshots use two tagged entries for the exact eight-dword T#.
 // Both reference the same canonical [width,height,RGBA32...] storage.
-enum class ResourceKind : Word { Buffer, ImageLow, ImageHigh, TessFactors, GeometryInput, GeometryStream };
+enum class ResourceKind : Word {
+    Buffer, ImageLow, ImageHigh, TessFactors, GeometryInput, GeometryStream,
+    ImageWriteLow, ImageWriteHigh
+};
 
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
@@ -202,6 +205,13 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::ImageStore2D:
+            case Op::ImageAtomic2D: {
+                const auto status = StepImageWrite(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
             case Op::GeometryRead:
             case Op::GeometryEmit: {
                 if (waves.size() != 1)
@@ -548,6 +558,88 @@ private:
         return result;
     }
 
+    static Status StepImageWrite(WaveState& wave, const Instruction& inst,
+                                 std::span<RawBufferView> resources) {
+        const bool atomic = inst.op == Op::ImageAtomic2D;
+        const auto fn = static_cast<AtomicFunction>(inst.imm & 15u);
+        const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
+        const bool rtn = atomic && (inst.imm & 16u);
+        const Word count = atomic ? (cmp ? 2u : 1u) : (inst.imm == 15 ? 4u : 1u);
+        if (inst.a >= VectorRegisters - 1 || inst.dst > VectorRegisters - count ||
+            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
+            (atomic ? (inst.imm > 31 || static_cast<Word>(fn) > 10 || fn == AtomicFunction::Sub)
+                    : (inst.imm != 1 && inst.imm != 15)))
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        for (Word k = 0; k < 2; ++k)
+            if ((wave.vector_defined[inst.a + k] & active) != active)
+                return Status::UndefinedInput;
+        for (Word k = 0; k < count; ++k)
+            if ((wave.vector_defined[inst.dst + k] & active) != active)
+                return Status::UndefinedInput;
+        std::array<Word, 8> descriptor{};
+        for (Word k = 0; k < 8; ++k) {
+            if (!wave.scalar_defined[inst.b + k])
+                return Status::UndefinedInput;
+            descriptor[k] = wave.sgpr[inst.b + k];
+        }
+        const auto find = [&](Word half, ResourceKind kind) {
+            return std::ranges::find_if(resources, [&](const auto& r) {
+                return r.kind == kind && r.sgpr == inst.b + half * 4 &&
+                       std::equal(r.descriptor.begin(), r.descriptor.end(),
+                                  descriptor.begin() + half * 4);
+            });
+        };
+        const auto lo = find(0, ResourceKind::ImageWriteLow);
+        const auto hi = find(1, ResourceKind::ImageWriteHigh);
+        if (lo == resources.end() || hi == resources.end() ||
+            lo->data.data() != hi->data.data() || lo->data.size() != hi->data.size() ||
+            lo->data.size() < 2)
+            return Status::MemoryFault;
+        auto data = lo->data;
+        const Word w = data[0], h = data[1];
+        if (!w || !h || w > 16384 || h > 16384 || data.size() != 2 + Mask{w} * h * 4)
+            return Status::MemoryFault;
+        std::array<Word, Width> offsets{};
+        std::array<std::array<Word, 4>, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word x = wave.vgpr[inst.a][lane], y = wave.vgpr[inst.a + 1][lane];
+            if (x >= w || y >= h)
+                return Status::MemoryFault;
+            offsets[lane] = 2 + (y * w + x) * 4;
+            for (Word k = 0; k < count; ++k)
+                values[lane][k] = wave.vgpr[inst.dst + k][lane];
+            if (!atomic) {
+                for (Word other = 0; other < lane; ++other)
+                    if ((active & LaneBit(other)) && offsets[other] == offsets[lane] &&
+                        values[other] != values[lane])
+                        return Status::ConflictingWrites;
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word offset = offsets[lane];
+            if (atomic) {
+                const Word old = data[offset];
+                data[offset] = AtomicValue(fn, old, values[lane][0], values[lane][1]);
+                if (rtn)
+                    wave.SetVector(inst.dst, lane, old);
+            } else {
+                for (Word k = 0; k < count; ++k)
+                    data[offset + k] = values[lane][k];
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     static Status StepImageLoad(WaveState& wave, const Instruction& inst,
                                 std::span<RawBufferView> resources) {
         const Word dmask = inst.imm & 15u;
@@ -586,8 +678,12 @@ private:
                                   descriptor.begin() + half * 4);
             });
         };
-        const auto lo = find(0, ResourceKind::ImageLow);
-        const auto hi = find(1, ResourceKind::ImageHigh);
+        auto lo = find(0, ResourceKind::ImageLow);
+        auto hi = find(1, ResourceKind::ImageHigh);
+        if (lo == resources.end() && hi == resources.end()) {
+            lo = find(0, ResourceKind::ImageWriteLow);
+            hi = find(1, ResourceKind::ImageWriteHigh);
+        }
         if (lo == resources.end() || hi == resources.end() || lo->data.data() != hi->data.data() ||
             lo->data.size() != hi->data.size() || lo->data.size() < 2)
             return Status::MemoryFault;
