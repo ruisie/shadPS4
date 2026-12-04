@@ -149,7 +149,8 @@ inline PatchDrawPlan BuildPatchDraw(const TriangleDrawInput& input, Word control
         const Word iid = input.base_instance + instance;
         for (Word first = 0; first < count; first += control_points) {
             PatchInvocation item{{input.draw, 0, iid, first / control_points,
-                                  static_cast<Word>(result.patches.size()), 0}, {}};
+                                  static_cast<Word>(result.patches.size()), 0},
+                                 {}};
             for (Word cp = 0; cp < control_points; ++cp) {
                 const Word raw = input.indices.empty() ? first + cp : input.indices[first + cp];
                 if (input.base_vertex < -std::int64_t{raw} ||
@@ -190,13 +191,12 @@ struct ReadOnlyBufferSet {
     bool AcceptOutput(std::span<const Word> actual, std::span<Word> factors = {}) const {
         if (actual.size() != storage.size())
             return false;
-        const auto factor = std::ranges::find_if(bindings, [](const auto& b) {
-            return b.kind == Virtual::ResourceKind::TessFactors;
-        });
+        const auto factor = std::ranges::find_if(
+            bindings, [](const auto& b) { return b.kind == Virtual::ResourceKind::TessFactors; });
         if (factor == bindings.end())
             return factors.empty() && std::equal(actual.begin(), actual.end(), storage.begin());
-        if (factor->count != factors.size() || factor->count < 2 ||
-            factor->first > actual.size() || factor->count > actual.size() - factor->first)
+        if (factor->count != factors.size() || factor->count < 2 || factor->first > actual.size() ||
+            factor->count > actual.size() - factor->first)
             return false;
         const auto end = factor->first + factor->count;
         for (const auto& binding : bindings) {
@@ -808,8 +808,9 @@ struct PatchStage {
     ReadOnlyBufferSet resources{};
 };
 
-inline std::optional<std::vector<PatchRegister>> BuildLocalInputs(
-    const PatchInvocation& patch, std::span<const Word> user_data, Word input_vgprs) {
+inline std::optional<std::vector<PatchRegister>> BuildLocalInputs(const PatchInvocation& patch,
+                                                                  std::span<const Word> user_data,
+                                                                  Word input_vgprs) {
     if (patch.vertices.empty() || patch.vertices.size() > 32 || input_vgprs > 3 ||
         user_data.size() > Virtual::ScalarRegisters)
         return std::nullopt;
@@ -826,8 +827,9 @@ inline std::optional<std::vector<PatchRegister>> BuildLocalInputs(
     }
     return inputs;
 }
-inline std::optional<std::vector<PatchRegister>> BuildHullInputs(
-    const PatchInvocation& patch, std::span<const Word> user_data, Word threads, Word factor_offset) {
+inline std::optional<std::vector<PatchRegister>> BuildHullInputs(const PatchInvocation& patch,
+                                                                 std::span<const Word> user_data,
+                                                                 Word threads, Word factor_offset) {
     if (!threads || threads > 16 || user_data.size() >= Virtual::ScalarRegisters)
         return std::nullopt;
     std::vector<PatchRegister> inputs;
@@ -861,8 +863,8 @@ struct PatchWork {
     std::optional<FactorSurface> factor_surface{};
 };
 
-inline std::optional<WorkgroupState> PreparePatchGroup(
-    const PatchStage& stage, Word lds_words, std::span<const Gpu::LdsWord> initial) {
+inline std::optional<WorkgroupState> PreparePatchGroup(const PatchStage& stage, Word lds_words,
+                                                       std::span<const Gpu::LdsWord> initial) {
     if (!stage.invocations || stage.invocations > Virtual::WorkgroupState::MaxInvocations ||
         lds_words > Virtual::WorkgroupState::MaxLdsBytes / sizeof(Word) ||
         (!initial.empty() && initial.size() != lds_words))
@@ -893,8 +895,8 @@ inline std::optional<WorkgroupState> PreparePatchGroup(
     return group;
 }
 
-inline std::optional<std::vector<Gpu::LdsWord>> ReadPatchLds(
-    std::span<const Word> packed, Word invocations, Word lds_words) {
+inline std::optional<std::vector<Gpu::LdsWord>> ReadPatchLds(std::span<const Word> packed,
+                                                             Word invocations, Word lds_words) {
     if (packed.empty() || packed.size() != Gpu::GroupWords(invocations, lds_words) ||
         packed[0] != static_cast<Word>(Virtual::Status::Halted))
         return std::nullopt;
@@ -935,9 +937,8 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
                ReplayShaderAdmissible(stage.code, false, {}, true, LocalMemoryAccess::ReadWrite,
                                       factors) &&
                ReadOnlyBuffersAdmissible(stage.code, resources) &&
-               std::ranges::none_of(stage.code, [](const auto& inst) {
-                   return inst.op == Virtual::Op::Export;
-               });
+               std::ranges::none_of(
+                   stage.code, [](const auto& inst) { return inst.op == Virtual::Op::Export; });
     };
     std::vector<Gpu::RawBinding> hull_bindings;
     std::vector<Word> hull_storage, factor_output;
@@ -955,8 +956,8 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         hull_storage.resize(first + count);
         hull_storage[first] = surface.scalar_offset;
         hull_storage[first + 1] = surface.count;
-        hull_bindings.push_back({surface.descriptor, first, count, surface.sgpr,
-                                 Virtual::ResourceKind::TessFactors});
+        hull_bindings.push_back(
+            {surface.descriptor, first, count, surface.sgpr, Virtual::ResourceKind::TessFactors});
         factor_output.resize(count);
         hull_resources = {hull_bindings, hull_storage};
     }
@@ -1025,11 +1026,12 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
 template <typename Backend>
 DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
                                     std::span<const Virtual::Instruction> tes_code,
-                                    std::span<const Word> parameters, ReadOnlyBufferSet tes_resources,
-                                    const FragmentStage& fragment, const DrawRasterState& raster,
+                                    std::span<const Word> parameters,
+                                    ReadOnlyBufferSet tes_resources, const FragmentStage& fragment,
+                                    const DrawRasterState& raster,
                                     const Fragment::MergerState& merger,
-                                    std::span<Fragment::SampleState> framebuffer,
-                                    Backend& backend, bool strict, DrawLimits limits = {}) {
+                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                    bool strict, DrawLimits limits = {}) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives)
@@ -1045,9 +1047,8 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
     Word remaining_points = limits.vertices, remaining_primitives = limits.primitives;
     std::uint64_t retained_lds = 0;
     for (const auto& patch : patches) {
-        if (std::ranges::any_of(evaluations, [&](const auto& p) {
-                return p.factors.patch == patch.mode.patch;
-            }))
+        if (std::ranges::any_of(evaluations,
+                                [&](const auto& p) { return p.factors.patch == patch.mode.patch; }))
             return {DrawStatus::InvalidInput};
         retained_lds += std::uint64_t{patch.lds_words} * sizeof(Gpu::LdsWord);
         if (retained_lds > 64 * 1024 * 1024)
@@ -1063,10 +1064,12 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
         }
         if (factors.status != Tessellation::GeometryStatus::Success)
             return {DrawStatus::ShaderFailed};
-        auto mesh = Tessellation::GenerateGeometry(factors, {remaining_points, remaining_primitives});
+        auto mesh =
+            Tessellation::GenerateGeometry(factors, {remaining_points, remaining_primitives});
         if (mesh.status != Tessellation::GeometryStatus::Success)
             return {mesh.status == Tessellation::GeometryStatus::CapacityExceeded
-                        ? DrawStatus::CapacityExceeded : DrawStatus::ShaderFailed};
+                        ? DrawStatus::CapacityExceeded
+                        : DrawStatus::ShaderFailed};
         if (mesh.points.size() > remaining_points || mesh.primitives.size() > remaining_primitives)
             return {DrawStatus::CapacityExceeded};
         remaining_points -= static_cast<Word>(mesh.points.size());
@@ -1087,18 +1090,17 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
         return {DrawStatus::CapacityExceeded};
     std::vector<TesContext> contexts;
     for (const auto& wave : replay.waves) {
-        const auto found = std::ranges::find_if(patches, [&](const auto& patch) {
-            return patch.mode.patch == wave.patch;
-        });
+        const auto found = std::ranges::find_if(
+            patches, [&](const auto& patch) { return patch.mode.patch == wave.patch; });
         if (found == patches.end())
             return {DrawStatus::InvalidInput};
         const auto index = static_cast<std::size_t>(found - patches.begin());
-        contexts.push_back({wave.patch, found->relative_patch, found->tes_user_data,
-                            evaluations[index].lds});
+        contexts.push_back(
+            {wave.patch, found->relative_patch, found->tes_user_data, evaluations[index].lds});
     }
     const TessellationStage stage{tes_code, parameters, contexts, tes_resources};
-    return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger,
-                                         framebuffer, backend, false, limits);
+    return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
+                                          backend, false, limits);
 }
 
 } // namespace Shader::Replay

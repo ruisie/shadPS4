@@ -512,12 +512,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     // Candidate adapter: bounded single-sample attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
     if ((!tessellated && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
-        regs.vgt_strmout_config.raw ||
-        !regs.num_indices || regs.num_indices > 4096 || regs.num_instances.NumInstances() > 16 ||
+        regs.vgt_strmout_config.raw || !regs.num_indices || regs.num_indices > 4096 ||
+        regs.num_instances.NumInstances() > 16 ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
-        regs.color_control.degamma_enable || db.depth_bounds_enable ||
-        ds.kill_enable || ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
+        regs.color_control.degamma_enable || db.depth_bounds_enable || ds.kill_enable ||
+        ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) || regs.alpha_to_mask.enable ||
         regs.mode_control.msaa_enable || regs.aa_config.NumSamples() != 1 ||
@@ -613,8 +613,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         const auto& render = regs.depth_render_control;
         const auto& view = regs.depth_view;
         const auto& override = regs.depth_render_override;
-        if (!depth.DepthValid() ||
-            (db.stencil_enable && !depth.StencilValid()) ||
+        if (!depth.DepthValid() || (db.stencil_enable && !depth.StencilValid()) ||
             (depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid &&
              !depth.StencilValid()) ||
             depth.NumSamples() != 1 || depth.z_info.tile_surface_enable || view.slice_start ||
@@ -663,29 +662,36 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 return F::StencilFace{static_cast<F::Compare>(compare),
                                       static_cast<F::StencilOp>(fail),
                                       static_cast<F::StencilOp>(zfail),
-                                      static_cast<F::StencilOp>(pass), ref.stencil_test_val,
-                                      ref.stencil_op_val, ref.stencil_mask, ref.stencil_write_mask};
+                                      static_cast<F::StencilOp>(pass),
+                                      ref.stencil_test_val,
+                                      ref.stencil_op_val,
+                                      ref.stencil_mask,
+                                      ref.stencil_write_mask};
             };
             merge.stencil_test = true;
             merge.backface_stencil = db.backface_enable;
-            merge.front = make_face(db.stencil_ref_func, sc.stencil_fail_front,
-                                    sc.stencil_zfail_front, sc.stencil_zpass_front,
-                                    regs.stencil_ref_front);
-            merge.back = make_face(db.stencil_bf_func, sc.stencil_fail_back,
-                                   sc.stencil_zfail_back, sc.stencil_zpass_back,
-                                   regs.stencil_ref_back);
+            merge.front =
+                make_face(db.stencil_ref_func, sc.stencil_fail_front, sc.stencil_zfail_front,
+                          sc.stencil_zpass_front, regs.stencil_ref_front);
+            merge.back = make_face(db.stencil_bf_func, sc.stencil_fail_back, sc.stencil_zfail_back,
+                                   sc.stencil_zpass_back, regs.stencil_ref_back);
             const auto modifies = [](const F::StencilFace& face) {
                 return face.write_mask &&
                        (face.fail != F::StencilOp::Keep || face.depth_fail != F::StencilOp::Keep ||
                         face.pass != F::StencilOp::Keep);
             };
-            const bool write = modifies(merge.front) ||
-                               (merge.backface_stencil && modifies(merge.back));
+            const bool write =
+                modifies(merge.front) || (merge.backface_stencil && modifies(merge.back));
             if (write && (view.stencil_read_only || !depth.StencilWriteValid() ||
                           depth.StencilWriteAddress() != depth.StencilAddress()))
                 return false;
-            planes.push_back({desc, desc.info, {}, F::TargetCount + 1, 1,
-                              vk::ImageAspectFlagBits::eStencil, write});
+            planes.push_back({desc,
+                              desc.info,
+                              {},
+                              F::TargetCount + 1,
+                              1,
+                              vk::ImageAspectFlagBits::eStencil,
+                              write});
         }
     } else if (db.enable_color_writes_on_depth_fail || db.disable_color_writes_on_depth_pass) {
         return false;
@@ -731,9 +737,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     if (is_indexed && (regs.enable_primitive_restart & 1)) {
         draw.restart = regs.primitive_restart_index;
     }
-    const auto compile = [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm, bool fragment,
-                                               std::optional<V::TessFactorTarget> factor = {})
-        -> V::CompileResult {
+    const auto compile =
+        [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm, bool fragment,
+                              std::optional<V::TessFactorTarget> factor = {}) -> V::CompileResult {
         if (!pgm.Address<u32*>() || pgm.settings.scratch_en ||
             pgm.settings.num_user_regs > pgm.user_data.size()) {
             return {};
@@ -753,11 +759,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             // The special offset is virtualized only for the private factor
             // store, never as a general-purpose scalar input.
             for (const auto& inst : decoded) {
-                const bool store =
-                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORD ||
-                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX2 ||
-                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX3 ||
-                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX4;
+                const bool store = inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORD ||
+                                   inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX2 ||
+                                   inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX3 ||
+                                   inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX4;
                 for (u32 i = 0; i < inst.src.size(); ++i) {
                     const auto& operand = inst.src[i];
                     if (operand.field == Shader::Gcn::OperandField::ScalarGPR &&
@@ -785,8 +790,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     if (tessellated) {
         const auto& pgm = regs.hs_program;
         const u32 user_count = pgm.settings.num_user_regs;
-        if (!user_count || user_count > pgm.user_data.size() ||
-            user_count >= V::ScalarRegisters || !regs.vgt_tf_memory_base.MemoryBase())
+        if (!user_count || user_count > pgm.user_data.size() || user_count >= V::ScalarRegisters ||
+            !regs.vgt_tf_memory_base.MemoryBase())
             return false;
         // Only explicitly identified direct-user-data factor descriptors.
         for (u32 sgpr = 0; sgpr + 4 <= user_count; sgpr += 4) {
@@ -795,11 +800,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
             if (!sharp.Valid() || sharp.base_address != regs.vgt_tf_memory_base.MemoryBase())
                 continue;
-            if (factor_surface || sharp.stride || sharp.swizzle_enable ||
-                sharp.cache_swizzle || sharp.add_tid_enable)
+            if (factor_surface || sharp.stride || sharp.swizzle_enable || sharp.cache_swizzle ||
+                sharp.add_tid_enable)
                 return false;
-            factor_surface = R::FactorSurface{
-                descriptor, sgpr, 0, regs.tess_config.type == AmdGpu::TessellationType::Quad ? 6u : 4u};
+            factor_surface =
+                R::FactorSurface{descriptor, sgpr, 0,
+                                 regs.tess_config.type == AmdGpu::TessellationType::Quad ? 6u : 4u};
         }
         if (!factor_surface)
             return false;
@@ -807,7 +813,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         hs = compile(regs.hs_program, false, V::TessFactorTarget{factor_surface->sgpr, user_count});
         if (!ls || !hs || !hs.tess_factor_sgpr || ls.writes_buffer || hs.writes_buffer ||
             !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite) ||
-            !R::ReplayShaderAdmissible(hs.code, false, {}, true, R::LocalMemoryAccess::ReadWrite, true))
+            !R::ReplayShaderAdmissible(hs.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
+                                       true))
             return false;
     }
     if (!vs || !fs || vs.writes_buffer || fs.writes_buffer ||
@@ -991,12 +998,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return a <= b ? b - a < as : a - b < bs;
     };
     const auto plane_address = [](const Plane& p) {
-        return p.target == F::TargetCount + 1 ? p.expected.stencil_addr
-                                             : p.expected.guest_address;
+        return p.target == F::TargetCount + 1 ? p.expected.stencil_addr : p.expected.guest_address;
     };
     const auto plane_size = [](const Plane& p) {
-        return p.target == F::TargetCount + 1 ? p.expected.stencil_size
-                                             : p.expected.guest_size;
+        return p.target == F::TargetCount + 1 ? p.expected.stencil_size : p.expected.guest_size;
     };
     // Include the stencil plane in alias checks even if stencil tests are disabled.
     const auto plane_overlaps = [&](VAddr address, u64 size, const Plane& p) {
@@ -1021,8 +1026,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             return false;
         for (u32 j = 0; j < i; ++j) {
             const auto& other = planes[j];
-            const bool same_depth_stencil = plane.target == F::TargetCount + 1 &&
-                                           other.target == F::TargetCount;
+            const bool same_depth_stencil =
+                plane.target == F::TargetCount + 1 && other.target == F::TargetCount;
             if (!same_depth_stencil &&
                 (plane_overlaps(plane_address(plane), plane_size(plane), other) ||
                  (info.props.has_stencil &&
@@ -1104,8 +1109,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             if (!sharp.Valid() || !sharp.Address() ||
                 sharp.GetType() != AmdGpu::ImageType::Color2D || sharp.NumLayers() != 1 ||
                 sharp.base_level || sharp.base_array || sharp.last_array ||
-                sharp.NumLevels() != sharp.last_level + 1 ||
-                sharp.compression_en || sharp.interlaced || sharp.color_transform ||
+                sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
+                sharp.interlaced || sharp.color_transform ||
                 sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
                 sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
                 return false;
@@ -1158,8 +1163,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 staging_bytes = (staging_bytes + 15) & ~u64{15};
                 const u32 w = std::max(1u, width >> mip), h = std::max(1u, height >> mip);
                 copies.push_back({.bufferOffset = staging_bytes,
-                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor,mip,0,1},
-                                  .imageExtent = {w,h,1}});
+                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
+                                  .imageExtent = {w, h, 1}});
                 staging_bytes += u64{w} * h * bpp;
             }
             GraphicsStaging read{
@@ -1207,19 +1212,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
     if (tessellated) {
-        const auto ls_user = std::span{regs.ls_program.user_data}.first(
-            regs.ls_program.settings.num_user_regs);
-        const auto hs_user = std::span{regs.hs_program.user_data}.first(
-            regs.hs_program.settings.num_user_regs);
+        const auto ls_user =
+            std::span{regs.ls_program.user_data}.first(regs.ls_program.settings.num_user_regs);
+        const auto hs_user =
+            std::span{regs.hs_program.user_data}.first(regs.hs_program.settings.num_user_regs);
         if (!snapshot(ls, ls_user, local_buffers) || !snapshot(hs, hs_user, hull_buffers))
             return false;
         local_inputs.reserve(patch_plan.patches.size());
         hull_inputs.reserve(patch_plan.patches.size());
         patch_work.reserve(patch_plan.patches.size());
         for (const auto& patch : patch_plan.patches) {
-            auto local = R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt);
-            auto hull = R::BuildHullInputs(patch, hs_user,
-                                           regs.ls_hs_config.hs_output_control_points, 0);
+            auto local =
+                R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt);
+            auto hull =
+                R::BuildHullInputs(patch, hs_user, regs.ls_hs_config.hs_output_control_points, 0);
             if (!local || !hull)
                 return false;
             local_inputs.push_back(std::move(*local));
@@ -1231,11 +1237,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 static_cast<Shader::Tessellation::Partition>(regs.tess_config.partitioning);
             work.mode.topology =
                 static_cast<Shader::Tessellation::Topology>(regs.tess_config.topology);
-            work.mode.clamp = Shader::Tessellation::FactorClamp{
-                regs.hs_clamp.hs_min_tess, regs.hs_clamp.hs_max_tess};
-            work.local = {ls.code, static_cast<u32>(patch.vertices.size()), local_inputs.back(),
+            work.mode.clamp = Shader::Tessellation::FactorClamp{regs.hs_clamp.hs_min_tess,
+                                                                regs.hs_clamp.hs_max_tess};
+            work.local = {ls.code,
+                          static_cast<u32>(patch.vertices.size()),
+                          local_inputs.back(),
                           {local_buffers.bindings, local_buffers.storage}};
-            work.hull = {hs.code, regs.ls_hs_config.hs_output_control_points, hull_inputs.back(),
+            work.hull = {hs.code,
+                         regs.ls_hs_config.hs_output_control_points,
+                         hull_inputs.back(),
                          {hull_buffers.bindings, hull_buffers.storage}};
             // Private candidate residency, never certified as exact PS4 LDS allocation.
             work.lds_words = V::WorkgroupState::MaxLdsBytes / sizeof(u32);

@@ -395,8 +395,8 @@ private:
         const Mask product = Mask{sig} * scale;
         const Word shift = 142 - std::max(exponent, 1u);
         const Mask magnitude = shift >= 64 ? 0 : product >> shift;
-        const bool lost = shift >= 64 ? product != 0
-                                      : shift != 0 && (product & ((Mask{1} << shift) - 1));
+        const bool lost =
+            shift >= 64 ? product != 0 : shift != 0 && (product & ((Mask{1} << shift) - 1));
         if (magnitude > 0x3ffffffeu)
             return std::nullopt;
         const auto v = static_cast<std::int32_t>(magnitude);
@@ -444,9 +444,8 @@ private:
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u))) ||
             (level_zero && !sampled) ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
-            inst.a >= VectorRegisters - (explicit_mip ? 2u : 1u) ||
-            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            inst.dst > VectorRegisters - std::popcount(dmask))
+            inst.a >= VectorRegisters - (explicit_mip ? 2u : 1u) || inst.b > ScalarRegisters - 8 ||
+            inst.b % 4 || inst.dst > VectorRegisters - std::popcount(dmask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
@@ -485,8 +484,8 @@ private:
         const Word max_levels = std::bit_width(std::max(base_width, base_height));
         while (cursor < data.size() && levels < max_levels) {
             mip_offsets[levels] = static_cast<Word>(cursor);
-            cursor += Mask{std::max(1u, base_width >> levels)} *
-                      std::max(1u, base_height >> levels) * 4;
+            cursor +=
+                Mask{std::max(1u, base_width >> levels)} * std::max(1u, base_height >> levels) * 4;
             ++levels;
         }
         if (!levels || cursor != data.size() || (sampled && !level_zero && levels != 1))
@@ -505,9 +504,8 @@ private:
             // Same min/mag filter and one mip: no implicit derivative is
             // needed. Unsupported sampler modes cannot alter the result.
             if (clamp_x > 2 || clamp_y > 2 || (s0 & 0x6ff80e00u) ||
-                ((s0 >> 15) & 1u) != Word(unnormalized) || (s1 & 4095u) ||
-                (s2 & 0x300fffffu) || mag != min || mag > 1 ||
-                ((s2 >> 26) & 3u) > 2)
+                ((s0 >> 15) & 1u) != Word(unnormalized) || (s1 & 4095u) || (s2 & 0x300fffffu) ||
+                mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
         }
@@ -552,8 +550,8 @@ private:
                     continue;
                 }
                 const auto top = TextureLerp(p00, fetch(ix + 1, iy, component), fx);
-                const auto bottom = TextureLerp(fetch(ix, iy + 1, component),
-                                                fetch(ix + 1, iy + 1, component), fx);
+                const auto bottom =
+                    TextureLerp(fetch(ix, iy + 1, component), fetch(ix + 1, iy + 1, component), fx);
                 if (!top || !bottom)
                     return Status::UndefinedInput;
                 const auto result = TextureLerp(*top, *bottom, fy);

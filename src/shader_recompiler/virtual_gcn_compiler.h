@@ -1665,10 +1665,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             result.image_mask |= 1u << (sharp / 4);
             op = {Op::ImageLoad2D, dst.code, a.code, sharp,
-                  Mask(image.dmask) | (sampled ? 16u : 0u) |
-                      (sampled && image.unrm ? 32u : 0u) | (explicit_mip ? 64u : 0u) |
-                      (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) |
-                      (Mask{sampler} << 8)};
+                  Mask(image.dmask) | (sampled ? 16u : 0u) | (sampled && image.unrm ? 32u : 0u) |
+                      (explicit_mip ? 64u : 0u) |
+                      (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

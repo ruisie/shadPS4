@@ -171,7 +171,7 @@ TEST(VirtualGcn, DecodesImageLoadAndCompactsDmask) {
     RawBufferView bindings[] = {
         {{1,2,3,4},data,0,ResourceKind::ImageLow},
         {{5,6,7,8},data,4,ResourceKind::ImageHigh}};
-    ASSERT_EQ(group.Run(program.code,4,bindings),Status::Halted);
+    ASSERT_EQ(group.Run(program.code, 4, std::span{bindings}),Status::Halted);
     EXPECT_EQ(wave.vgpr[2][0],10u);
     EXPECT_EQ(wave.vgpr[3][0],30u);
 }
