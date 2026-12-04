@@ -39,13 +39,15 @@ const uint V_SHIFT_LEFT = 35u, V_ADD_CARRY = 36u;
 const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU = 41u;
 const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u, LDS_TRANSFER = 46u;
 const uint SWIZZLE = 47u, SCALAR_BUFFER_READ = 48u, BUFFER_TRANSFER = 49u;
-const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u;
+const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE = 53u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
 const uint EXPORT_DONE = 17162u, EXPORT_DEFINED = 17163u, EXPORT_VALUES = 17675u;
 const uint M0 = 34059u, M0_DEFINED = 34060u;
-const uint WAVE_WORDS = 34061u;
+const uint INTERP_M0 = 34061u, INTERP_CONTEXT_DEFINED = 34062u;
+const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
+const uint WAVE_WORDS = 34575u;
 
 uint group_base;
 uint wave_count;
@@ -583,6 +585,55 @@ uint fp_mul(uint a,uint b,uint mode) {
     uint sig=(lo>>shift)|(hi<<(32u-shift))|uint((lo&((1u<<shift)-1u))!=0u);
     return fp_round(sign,ea+eb-127+int(high),sig,mode);
 }
+uvec2 fp_shl64(uvec2 x,uint n) {
+    if(n==0u)return x;
+    if(n>=64u)return uvec2(0u);
+    if(n>=32u)return uvec2(0u,x.x<<(n-32u));
+    return uvec2(x.x<<n,(x.y<<n)|(x.x>>(32u-n)));
+}
+uvec2 fp_jam64(uvec2 x,uint n) {
+    if(n==0u)return x;
+    if(n>=64u)return uvec2(uint(!empty_mask(x)),0u);
+    if(n>=32u) {
+        uint k=n-32u;
+        uint lost=uint(x.x!=0u||(k!=0u&&(x.y<<(32u-k))!=0u));
+        return uvec2((x.y>>k)|lost,0u);
+    }
+    return uvec2((x.x>>n)|(x.y<<(32u-n))|uint((x.x<<(32u-n))!=0u),x.y>>n);
+}
+void fp_normalize(uint x,out uint sig,out int exp) {
+    exp=int((x>>23u)&255u);sig=(x&0x7fffffu)|(exp!=0?0x800000u:0u);
+    exp=max(exp,1);
+    if(sig!=0u)while(sig<0x800000u){sig<<=1u;--exp;}
+}
+uint fp_fma(uint a,uint b,uint c,uint mode) {
+    a=fp_flush(a,mode);b=fp_flush(b,mode);c=fp_flush(c,mode);
+    uint sa,sb,sc;int ea,eb,ec;
+    fp_normalize(a,sa,ea);fp_normalize(b,sb,eb);fp_normalize(c,sc,ec);
+    uint sign=(a^b)&0x80000000u,cs=c&0x80000000u;
+    if(sa==0u||sb==0u)return fp_add(sign,c,mode);
+    if(sc==0u)return fp_mul(a,b,mode);
+    uint hi,lo;umulExtended(sa,sb,hi,lo);
+    bool high=(hi&0x8000u)!=0u;
+    int ep=ea+eb-127+int(high);
+    uvec2 x=fp_shl64(uvec2(lo,hi),high?15u:16u);
+    uvec2 y=fp_shl64(uvec2(sc,0u),39u);
+    if(ep<ec||(ep==ec&&less_pair(x,y,false))) {
+        uvec2 t=x;x=y;y=t;
+        int e=ep;ep=ec;ec=e;
+        uint st=sign;sign=cs;cs=st;
+    }
+    y=fp_jam64(y,uint(ep-ec));
+    if(sign==cs) {
+        x=add_pair(x,y);
+        if((x.y&0x80000000u)!=0u){x=fp_jam64(x,1u);++ep;}
+    } else {
+        x=sub_pair(x,y);
+        if(empty_mask(x))return (mode&3u)==2u?0x80000000u:0u;
+        while((x.y&0x40000000u)==0u){x=fp_shl64(x,1u);--ep;}
+    }
+    return fp_round(sign,ep,fp_jam64(x,36u).x,mode);
+}
 uint fp_eval(uint f,uint a,uint b,uint mode) {
     a=fp_flush(a,mode);b=fp_flush(b,mode);
     return f==2u?fp_mul(a,b,mode):fp_add(a,f==1u?b^0x80000000u:b,mode);
@@ -811,6 +862,53 @@ uint step_wave(uint w) {
         else if(dst==132u){words[base+M0]=value;words[base+M0_DEFINED]=1u;}
         else if(dst<130u){words[base+VCC+dst-128u]=value;words[base+VCC_DEFINED]|=1u<<(dst-128u);}
         else {uvec2 m=exec_mask;m[dst-130u]=value;put_mask(base+EXEC,m&valid);}
+        break;
+    }
+    case FLOAT_FMA: {
+        uint c=imm.x,control=imm.y,mode=control>>6u;
+        uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
+        if(dst>=256u||mode>15u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+           !valid_operand(kc,c,true))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
+           !defined_operand(base,kc,c,exec_mask))return UNDEFINED_INPUT;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            if(!fp_finite(read_operand(base,ka,a,lane,exec_mask))||
+               !fp_finite(read_operand(base,kb,b,lane,exec_mask))||
+               !fp_finite(read_operand(base,kc,c,lane,exec_mask)))return UNDEFINED_INPUT;
+        }
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane))
+            write_v(base,dst,lane,fp_fma(read_operand(base,ka,a,lane,exec_mask),
+                read_operand(base,kb,b,lane,exec_mask),read_operand(base,kc,c,lane,exec_mask),mode));
+        break;
+    }
+    case INTERPOLATE: {
+        uint component=imm.x&127u,fn=(imm.x>>7u)&3u,mode=(imm.x>>9u)&15u;
+        if(dst>=256u||imm.y!=0u||imm.x>=8192u||fn>2u||(fn==2u?a>2u:a>=256u))
+            return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(words[base+INTERP_CONTEXT_DEFINED]==0u||words[base+M0_DEFINED]==0u||
+           words[base+M0]!=words[base+INTERP_M0]||words[base+INTERP_DEFINED+component]==0u||
+           (fn!=2u&&!defined_mask(base,a,exec_mask))||(fn==1u&&!defined_mask(base,dst,exec_mask)))
+            return UNDEFINED_INPUT;
+        uint at=base+INTERP_VALUES+component*3u,p0=words[at];
+        if(fn==2u&&a==2u) {
+            for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane))write_v(base,dst,lane,p0);
+            break;
+        }
+        uint v=words[at+(fn==2u?a+1u:fn+1u)];
+        if(!fp_finite(v)||!fp_finite(p0))return UNDEFINED_INPUT;
+        uint delta=fp_eval(1u,v,p0,mode);
+        if(!fp_finite(delta))return UNDEFINED_INPUT;
+        if(fn!=2u)for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            if(!fp_finite(read_v(base,a,lane))||(fn==1u&&!fp_finite(read_v(base,dst,lane))))
+                return UNDEFINED_INPUT;
+        }
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uint value=fn==2u?delta:fp_fma(delta,read_v(base,a,lane),
+                fn==0u?p0:read_v(base,dst,lane),mode);
+            write_v(base,dst,lane,value);
+        }
         break;
     }
     case FLOAT_COMPARE:
@@ -1349,7 +1447,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 14u || buffer_count > 32u ||
+    if (params.version != 15u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

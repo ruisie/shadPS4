@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
 #include <bit>
+#include <cmath>
 #include <iostream>
 #include <random>
 #include "shader_recompiler/virtual_float32.h"
@@ -20,6 +21,13 @@ int main() {
         assert(Evaluate(Function::Sub,a,b,12)==std::bit_cast<Word>(static_cast<float>(sub)));
         assert(Evaluate(Function::Mul,a,b,12)==std::bit_cast<Word>(static_cast<float>(mul)));
         checks += 3;
+        const Word c = rng();
+        if (Finite(c)) {
+            const float fused = std::fma(static_cast<float>(x), static_cast<float>(y),
+                                         std::bit_cast<float>(c));
+            assert(Fma(a, b, c, 12) == std::bit_cast<Word>(fused));
+            ++checks;
+        }
     }
     for (Word mode=0;mode<16;++mode) {
         const Word one=0x3f800000u, half_ulp=0x33800000u;

@@ -469,11 +469,18 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(raster_checks == origins.size() * 4);
         const auto wave_plan = F::PackWaves(quads, 16, false);
         assert(wave_plan.status == F::RasterStatus::Success);
-        const Instruction fs[] = {{Op::Export, 0, 15, 1, 0x06050403u}, {Op::Halt}};
-        const R::Interpolant inputs[]={{3,33,0},{4,33,1},{5,33,2},{6,33,3}};
+        std::vector<Instruction> fs{{Op::SpecialMove,132,7,0}};
+        for(Word c=0;c<4;++c) {
+            fs.push_back({Op::Interpolate,3+c,7,0,c|(12u<<9)});
+            fs.push_back({Op::Interpolate,3+c,8,0,c|(1u<<7)|(12u<<9)});
+        }
+        fs.push_back({Op::Export,0,15,1,0x06050403u});
+        fs.push_back({Op::Halt});
+        const R::VintrpAttribute inputs[]={{0,33,false}};
+        const R::BarycentricInput coords[]={{7,8}};
         for (const auto& wave : wave_plan.waves) {
-            auto group = R::PrepareInterpolatedFragmentWave(quads,wave,{0,1,2},{},original,
-                clipped_triangle,inputs,samples,false);
+            auto group = R::PrepareVintrpFragmentWave(quads,wave,{0,1,2},{},original,
+                clipped_triangle,inputs,coords,samples,7,false);
             assert(group);
             std::vector<Word> state;
             checks += Compare(device, vm, wave.quad_count * 4, fs, *group, budget, Status::Halted,
@@ -996,6 +1003,35 @@ int main(int argc, char** argv) {
                                   {Op::Halt}};
         checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
         assert(wave.vcc==expected&&wave.exec==((f&16u)?expected:ValidMask(64)));
+    }
+    // Fused finite arithmetic and primitive-local interpolation instructions.
+    for(Word mode:{0u,1u,2u,3u,12u,13u,14u,15u}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        const Word values[]={0u,1u,0x3f800000u,0xbf800000u,0x7f7fffffu,
+                             0x3f800001u,0x3f7fffffu,0x00800000u,0x40000000u};
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,values[lane%9]);wave.SetVector(1,lane,values[(lane+1)%9]);
+            wave.SetVector(2,lane,values[(lane+4)%9]);
+        }
+        const Instruction code[]={{Op::FloatFma,0,0,1,Mask{2}|(Mask{42u|(mode<<6)}<<32)},
+                                  {Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+    }
+    {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.interp_context_defined=true;wave.interp_m0=7;
+        wave.interp_defined[0]=true;
+        wave.interp_values[0]={0x3f800000u,0x40000000u,0x40800000u};
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,0x3e800000u);wave.SetVector(1,lane,0x3f000000u);
+        }
+        const Instruction code[]={{Op::SpecialMove,132,7,0},
+            {Op::Interpolate,2,0,0,12u<<9},{Op::Interpolate,2,1,0,(12u<<9)|(1u<<7)},
+            {Op::Interpolate,3,2,0,(12u<<9)|(2u<<7)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        assert(wave.vgpr[2][63]==0x40300000u&&wave.vgpr[3][63]==0x3f800000u);
     }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);

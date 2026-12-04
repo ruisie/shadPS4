@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 14;
+constexpr Word AbiVersion = 15;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;
@@ -32,9 +32,13 @@ constexpr Word ExportDefined = ExportDone + 1;
 constexpr Word ExportValues = ExportDefined + ExportComponents * 2;
 constexpr Word M0 = ExportValues + ExportComponents * Width;
 constexpr Word M0Defined = M0 + 1;
-constexpr Word WaveWords = M0Defined + 1;
+constexpr Word InterpM0 = M0Defined + 1;
+constexpr Word InterpContextDefined = InterpM0 + 1;
+constexpr Word InterpDefined = InterpContextDefined + 1;
+constexpr Word InterpValues = InterpDefined + InterpComponents;
+constexpr Word WaveWords = InterpValues + InterpComponents * 3;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34061);
+static_assert(WaveWords == 34575);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -49,6 +53,7 @@ static_assert(static_cast<Word>(Op::LdsWideAccess) == 45);
 static_assert(static_cast<Word>(Op::LdsTransfer) == 46);
 static_assert(static_cast<Word>(Op::BufferTransfer) == 49);
 static_assert(static_cast<Word>(Op::FloatCompare) == 51);
+static_assert(static_cast<Word>(Op::Interpolate) == 53);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -118,6 +123,13 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
         dest[SccDefined] = source.scc_defined;
         dest[M0] = source.m0;
         dest[M0Defined] = source.m0_defined;
+        dest[InterpM0] = source.interp_m0;
+        dest[InterpContextDefined] = source.interp_context_defined;
+        for (Word c = 0; c < InterpComponents; ++c) {
+            dest[InterpDefined + c] = source.interp_defined[c];
+            for (Word v = 0; v < 3; ++v)
+                dest[InterpValues + c * 3 + v] = source.interp_values[c][v];
+        }
         for (Word r = 0; r < ScalarRegisters; ++r) {
             dest[Sgpr + r] = source.sgpr[r];
             dest[SgprDefined + r] = source.scalar_defined[r];

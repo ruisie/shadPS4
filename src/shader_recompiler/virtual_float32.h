@@ -112,6 +112,71 @@ constexpr Word Mul(Word a, Word b, Word mode) {
                      Word{(product & ((std::uint64_t{1} << shift) - 1)) != 0};
     return RoundPack(sign, ea + eb - 127 + int(high), sig, mode);
 }
+// Keep the exact 48-bit product and align the addend at bit 62.
+// A sticky bit represents discarded low bits. Only the final result is
+// rounded, even when the intermediate product would overflow binary32.
+constexpr std::uint64_t ShiftJam64(std::uint64_t x, unsigned n) {
+    if (!n)
+        return x;
+    if (n >= 64)
+        return x != 0;
+    return (x >> n) | std::uint64_t{(x << (64 - n)) != 0};
+}
+struct Normalized {
+    Word sig{};
+    int exp{};
+};
+constexpr Normalized Normalize(Word x) {
+    int exp = static_cast<int>((x >> 23) & 255u);
+    Word sig = (x & Fraction) | (exp ? 0x800000u : 0);
+    exp = exp ? exp : 1;
+    if (sig) {
+        while (sig < 0x800000u) {
+            sig <<= 1;
+            --exp;
+        }
+    }
+    return {sig, exp};
+}
+constexpr Word Fma(Word a, Word b, Word c, Word mode) {
+    a = FlushInput(a, mode);
+    b = FlushInput(b, mode);
+    c = FlushInput(c, mode);
+    const auto na = Normalize(a), nb = Normalize(b), nc = Normalize(c);
+    Word sign = (a ^ b) & Sign, cs = c & Sign;
+    if (!na.sig || !nb.sig)
+        return Add(sign, c, mode);
+    if (!nc.sig)
+        return Mul(a, b, mode);
+    const std::uint64_t product = std::uint64_t{na.sig} * nb.sig;
+    const bool high = (product & (std::uint64_t{1} << 47)) != 0;
+    int ep = na.exp + nb.exp - 127 + int(high), ec = nc.exp;
+    std::uint64_t x = product << (high ? 15 : 16);
+    std::uint64_t y = std::uint64_t{nc.sig} << 39;
+    if (ep < ec || (ep == ec && x < y)) {
+        std::swap(x, y);
+        std::swap(ep, ec);
+        std::swap(sign, cs);
+    }
+    y = ShiftJam64(y, static_cast<unsigned>(ep - ec));
+    if (sign == cs) {
+        x += y;
+        if (x & (std::uint64_t{1} << 63)) {
+            x = ShiftJam64(x, 1);
+            ++ep;
+        }
+    } else {
+        x -= y;
+        if (!x)
+            return (mode & 3u) == 2 ? Sign : 0;
+        while (x < (std::uint64_t{1} << 62)) {
+            x <<= 1;
+            --ep;
+        }
+    }
+    return RoundPack(sign, ep, static_cast<Word>(ShiftJam64(x, 36)), mode);
+}
+
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
     a = FlushInput(a, mode);
     b = FlushInput(b, mode);

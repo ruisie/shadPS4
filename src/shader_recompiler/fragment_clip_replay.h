@@ -316,4 +316,75 @@ inline std::optional<WorkgroupState> PrepareInterpolatedFragmentWave(
     return result;
 }
 
+// Candidate VINTRP provider: guest register identities and M0 context are
+// supplied explicitly, never inferred from the host GPU. Parameters retain
+// the original primitive's vertex order, including after clipping.
+struct VintrpAttribute {
+    Word attribute{};
+    Word target{};
+    bool flat{};
+};
+struct BarycentricInput {
+    Word i{}, j{};
+    Fragment::Interpolation mode = Fragment::Interpolation::Perspective;
+    SampleLocation location = SampleLocation::Center;
+    Word sample{};
+};
+inline std::optional<WorkgroupState> PrepareVintrpFragmentWave(
+    std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
+    const FragmentInputLayout& layout, std::span<const Word> user_data,
+    const std::array<VertexOutput,3>& original, const ClippedTriangle& triangle,
+    std::span<const VintrpAttribute> attributes, std::span<const BarycentricInput> coordinates,
+    std::span<const Fragment::Point> samples, Word m0_context, bool strict) {
+    auto group = PrepareFragmentWave(quads, wave, layout, user_data, strict);
+    if (!group || wave.context.subprimitive != triangle.subprimitive || samples.empty() ||
+        samples.size() > 16 || triangle.provoking >= 3)
+        return std::nullopt;
+    auto& state = group->Waves()[0];
+    state.interp_context_defined = true;
+    state.interp_m0 = m0_context;
+    Word seen = 0;
+    for (const auto& attr : attributes) {
+        if (attr.attribute >= 32 || attr.target < 32 || attr.target >= 64 ||
+            (seen & (1u << attr.attribute)))
+            return std::nullopt;
+        seen |= 1u << attr.attribute;
+        for (Word c=0;c<4;++c) {
+            const Word component=attr.attribute*4+c;
+            bool present=true;
+            for (Word v=0;v<3;++v) {
+                const auto& out=original[attr.flat?triangle.provoking:v];
+                const auto found=std::ranges::find(out.parameters,attr.target,&RawTarget::target);
+                if(found==out.parameters.end()||!(found->written&(1u<<c))) {
+                    present=false;
+                    break;
+                }
+                state.interp_values[component][v]=found->values[c];
+            }
+            state.interp_defined[component]=present;
+        }
+    }
+    std::array<bool,Virtual::VectorRegisters> used{};
+    used[layout.x]=used[layout.y]=used[layout.coverage]=true;
+    for (const auto& input : coordinates) {
+        if (input.i>=Virtual::VectorRegisters||input.j>=Virtual::VectorRegisters||
+            input.i==input.j||used[input.i]||used[input.j]||
+            input.mode==Fragment::Interpolation::Flat)
+            return std::nullopt;
+        used[input.i]=used[input.j]=true;
+        for (Word q=0;q<wave.quad_count;++q)for(Word lane=0;lane<4;++lane) {
+            const auto& record=quads[wave.first_quad+q].lanes[lane];
+            const auto p=InterpolationPoint(record,{0,0,0,input.mode,input.location,input.sample},samples);
+            if(!p)return std::nullopt;
+            const auto weights=OriginalWeights(triangle,*p,input.mode);
+            if(!weights)return std::nullopt;
+            const float i=static_cast<float>((*weights)[1]),j=static_cast<float>((*weights)[2]);
+            if(!std::isfinite(i)||!std::isfinite(j))return std::nullopt;
+            state.SetVector(input.i,q*4+lane,std::bit_cast<Word>(i));
+            state.SetVector(input.j,q*4+lane,std::bit_cast<Word>(j));
+        }
+    }
+    return group;
+}
+
 } // namespace Shader::Replay

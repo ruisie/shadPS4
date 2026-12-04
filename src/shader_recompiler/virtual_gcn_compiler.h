@@ -165,7 +165,8 @@ inline std::optional<Word> MaskSource(const Gcn::InstOperand& op, bool dest = fa
 } // namespace Detail
 
 inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
-                                           std::optional<Word> fp32_mode = std::nullopt) {
+                                           std::optional<Word> fp32_mode = std::nullopt,
+                                           bool allow_interpolation = false) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -1264,6 +1265,31 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                (cmp ? Word{b.code} << 24 : 0u);
             op = {Op::LdsWideAccess, read || rtn ? dst.code : 0u, a.code, read ? 0u : value.code,
                   flags};
+            break;
+        }
+        case Opcode::V_FMA_F32: {
+            const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
+            const auto third = EncodeOperand(inst.src[2], true);
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst) || !lhs || !rhs || !third)
+                return bad();
+            const Word control = static_cast<Word>(lhs->kind) |
+                                 (static_cast<Word>(rhs->kind) << 2) |
+                                 (static_cast<Word>(third->kind) << 4) | (*fp32_mode << 6);
+            op = {Op::FloatFma, dst.code, lhs->value, rhs->value,
+                  Mask{third->value} | (Mask{control} << 32)};
+            break;
+        }
+        case Opcode::V_INTERP_P1_F32:
+        case Opcode::V_INTERP_P2_F32:
+        case Opcode::V_INTERP_MOV_F32: {
+            const Word fn = inst.opcode == Opcode::V_INTERP_P1_F32 ? 0 :
+                            inst.opcode == Opcode::V_INTERP_P2_F32 ? 1 : 2;
+            const Word attr = inst.control.vintrp.attr;
+            if (!allow_interpolation || !fp32_mode || *fp32_mode > 15 || !Vector(dst) ||
+                attr >= 32 || (fn == 2 ? a.code > 2 : !Vector(a)))
+                return bad();
+            op = {Op::Interpolate, dst.code, a.code, 0,
+                  (attr * 4 + inst.control.vintrp.chan) | (fn << 7) | (*fp32_mode << 9)};
             break;
         }
         case Opcode::V_ADD_F32:

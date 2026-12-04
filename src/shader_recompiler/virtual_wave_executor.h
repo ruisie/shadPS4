@@ -20,6 +20,7 @@ constexpr unsigned VectorRegisters = 256;
 constexpr unsigned ScalarRegisters = 128;
 constexpr unsigned ExportTargets = 64;
 constexpr unsigned ExportComponents = ExportTargets * 4;
+constexpr unsigned InterpComponents = 32 * 4;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
 }
@@ -49,6 +50,11 @@ struct WaveState {
     std::array<std::array<Word, Width>, ExportComponents> exports{};
     std::array<Mask, ExportComponents> export_defined{};
     bool export_done{};
+    // Explicit primitive-local parameter provider for diagnostic graphics replay.
+    std::array<std::array<Word, 3>, InterpComponents> interp_values{};
+    std::array<bool, InterpComponents> interp_defined{};
+    Word interp_m0{};
+    bool interp_context_defined{};
 
     void SetScalar(unsigned reg, Word value) {
         sgpr.at(reg) = value;
@@ -115,6 +121,8 @@ enum class Op : std::uint8_t {
     BufferTransfer,
     SpecialMove,
     FloatCompare,
+    FloatFma,
+    Interpolate,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -300,6 +308,39 @@ inline Word ReadSpecial(const WaveState& s, Word operand) {
     }
 }
 
+inline bool OperandValid(OperandKind k, Word operand) {
+    return k == OperandKind::Immediate ||
+           (k == OperandKind::Scalar && operand < ScalarRegisters) ||
+           (k == OperandKind::Vector && operand < VectorRegisters) ||
+           (k == OperandKind::MaskWord && operand < 8);
+}
+inline bool OperandDefined(const WaveState& s, OperandKind k, Word operand, Mask lanes) {
+    switch (k) {
+    case OperandKind::Immediate:
+        return true;
+    case OperandKind::Scalar:
+        return s.scalar_defined[operand];
+    case OperandKind::Vector:
+        return (s.vector_defined[operand] & lanes) == lanes;
+    case OperandKind::MaskWord:
+        return SpecialDefined(s, operand);
+    }
+    return false;
+}
+inline Word ReadOperand(const WaveState& s, OperandKind k, Word operand, Word lane) {
+    switch (k) {
+    case OperandKind::Immediate:
+        return operand;
+    case OperandKind::Scalar:
+        return s.sgpr[operand];
+    case OperandKind::Vector:
+        return s.vgpr[operand][lane];
+    case OperandKind::MaskWord:
+        return ReadSpecial(s, operand);
+    }
+    return 0;
+}
+
 inline bool EvalCompare(unsigned predicate, bool signed_compare, Word a, Word b) {
     const bool less =
         signed_compare ? std::bit_cast<std::int32_t>(a) < std::bit_cast<std::int32_t>(b) : a < b;
@@ -423,6 +464,76 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             } else {
                 s.exec = ((s.exec & keep) | (Mask{value} << shift)) & s.valid;
             }
+        }
+        return next();
+    }
+    case Op::FloatFma: {
+        const Word c = static_cast<Word>(i.imm);
+        const Word control = static_cast<Word>(i.imm >> 32);
+        const auto ka = static_cast<OperandKind>(control & 3);
+        const auto kb = static_cast<OperandKind>((control >> 2) & 3);
+        const auto kc = static_cast<OperandKind>((control >> 4) & 3);
+        const Word mode = control >> 6;
+        if (!vr(i.dst) || mode > 15 || !OperandValid(ka, i.a) ||
+            !OperandValid(kb, i.b) || !OperandValid(kc, c))
+            return Status::InvalidProgram;
+        if (!active)
+            return next();
+        if (!OperandDefined(s, ka, i.a, active) || !OperandDefined(s, kb, i.b, active) ||
+            !OperandDefined(s, kc, c, active))
+            return Status::UndefinedInput;
+        for (Word lane = 0; lane < Width; ++lane) {
+            if ((active & LaneBit(lane)) &&
+                (!Float32::Finite(ReadOperand(s, ka, i.a, lane)) ||
+                 !Float32::Finite(ReadOperand(s, kb, i.b, lane)) ||
+                 !Float32::Finite(ReadOperand(s, kc, c, lane))))
+                return Status::UndefinedInput;
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, Float32::Fma(ReadOperand(s, ka, i.a, lane),
+                    ReadOperand(s, kb, i.b, lane), ReadOperand(s, kc, c, lane), mode));
+        return next();
+    }
+    case Op::Interpolate: {
+        // imm bits 0..6 component, 7..8 P1/P2/MOV, 9..12 FP mode.
+        const Word component = i.imm & 127u, fn = (i.imm >> 7) & 3u;
+        const Word mode = (i.imm >> 9) & 15u;
+        if (!vr(i.dst) || i.imm >= 8192 || fn > 2 ||
+            (fn == 2 ? i.a > 2 : !vr(i.a)))
+            return Status::InvalidProgram;
+        if (!active)
+            return next();
+        if (!s.interp_context_defined || !s.m0_defined || s.m0 != s.interp_m0 ||
+            !s.interp_defined[component] || (fn != 2 && !vd(i.a, active)) ||
+            (fn == 1 && !vd(i.dst, active)))
+            return Status::UndefinedInput;
+        const auto& values = s.interp_values[component];
+        if (fn == 2 && i.a == 2) {
+            for (Word lane = 0; lane < Width; ++lane)
+                if (active & LaneBit(lane))
+                    s.SetVector(i.dst, lane, values[0]);
+            return next();
+        }
+        const Word v = values[fn == 2 ? i.a + 1 : fn + 1], p0 = values[0];
+        if (!Float32::Finite(v) || !Float32::Finite(p0))
+            return Status::UndefinedInput;
+        const Word delta = Float32::Evaluate(Float32::Function::Sub, v, p0, mode);
+        if (!Float32::Finite(delta))
+            return Status::UndefinedInput;
+        if (fn != 2) {
+            for (Word lane = 0; lane < Width; ++lane)
+                if ((active & LaneBit(lane)) &&
+                    (!Float32::Finite(s.vgpr[i.a][lane]) ||
+                     (fn == 1 && !Float32::Finite(s.vgpr[i.dst][lane]))))
+                    return Status::UndefinedInput;
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word value = fn == 2 ? delta :
+                Float32::Fma(delta, s.vgpr[i.a][lane], fn == 0 ? p0 : s.vgpr[i.dst][lane], mode);
+            s.SetVector(i.dst, lane, value);
         }
         return next();
     }
