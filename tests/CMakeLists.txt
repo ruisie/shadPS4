@@ -559,3 +559,16 @@ target_link_libraries(shadps4_net_kernel_test PRIVATE
     tsl::robin_map         # fs.h
     miniupnpc::miniupnpc   # UPnP forwarding of the P2P port
 )
+
+# Standalone semantic reference tests. Keep assertions enabled in Release builds.
+foreach(wave_test logical_wave_layout virtual_wave_executor)
+    add_executable(shadps4_${wave_test}_test ${wave_test}_test.cpp)
+    target_include_directories(shadps4_${wave_test}_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(shadps4_${wave_test}_test PRIVATE cxx_std_20)
+    if (MSVC)
+        target_compile_options(shadps4_${wave_test}_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(shadps4_${wave_test}_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME shadps4_${wave_test}_test COMMAND shadps4_${wave_test}_test)
+endforeach()
