@@ -508,9 +508,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto& db = regs.depth_control;
     const auto& ds = regs.depth_shader_control;
     const auto& vp = regs.viewport_control;
+    const bool tessellated = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     // Candidate adapter: bounded single-sample attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
-    if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs || regs.vgt_strmout_config.raw ||
+    if ((!tessellated && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
+        regs.vgt_strmout_config.raw ||
         !regs.num_indices || regs.num_indices > 4096 || regs.num_instances.NumInstances() > 16 ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
@@ -691,7 +693,23 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     if (planes.empty() || !F::ValidState(merge))
         return false;
     R::TriangleDrawInput draw;
+    if (tessellated &&
+        (regs.primitive_type != AmdGpu::PrimitiveType::PatchPrimitive ||
+         regs.ls_hs_config.num_patches != 1 || !regs.ls_hs_config.hs_input_control_points ||
+         regs.ls_hs_config.hs_input_control_points > 32 ||
+         !regs.ls_hs_config.hs_output_control_points ||
+         regs.ls_hs_config.hs_output_control_points > 16 || regs.hs_program.settings.oc_lds_en ||
+         regs.ls_program.settings.oc_lds_en || regs.vs_program.settings.oc_lds_en ||
+         (regs.tess_config.type != AmdGpu::TessellationType::Triangle &&
+          regs.tess_config.type != AmdGpu::TessellationType::Quad) ||
+         (regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCw &&
+          regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCcw)))
+        return false;
     switch (regs.primitive_type) {
+    case AmdGpu::PrimitiveType::PatchPrimitive:
+        if (!tessellated)
+            return false;
+        break;
     case AmdGpu::PrimitiveType::TriangleList:
         draw.topology = R::Topology::TriangleList;
         break;
@@ -713,8 +731,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     if (is_indexed && (regs.enable_primitive_restart & 1)) {
         draw.restart = regs.primitive_restart_index;
     }
-    const auto compile = [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm,
-                                               bool fragment) -> V::CompileResult {
+    const auto compile = [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm, bool fragment,
+                                               std::optional<V::TessFactorTarget> factor = {})
+        -> V::CompileResult {
         if (!pgm.Address<u32*>() || pgm.settings.scratch_en ||
             pgm.settings.num_user_regs > pgm.user_data.size()) {
             return {};
@@ -730,10 +749,28 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         while (!slice.atEnd()) {
             decoded.push_back(decoder.decodeInstruction(slice));
         }
+        if (factor) {
+            // The special offset is virtualized only for the private factor
+            // store, never as a general-purpose scalar input.
+            for (const auto& inst : decoded) {
+                const bool store =
+                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORD ||
+                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX2 ||
+                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX3 ||
+                    inst.opcode == Shader::Gcn::Opcode::BUFFER_STORE_DWORDX4;
+                for (u32 i = 0; i < inst.src.size(); ++i) {
+                    const auto& operand = inst.src[i];
+                    if (operand.field == Shader::Gcn::OperandField::ScalarGPR &&
+                        operand.code == factor->offset_sgpr &&
+                        !(store && i == 3 && inst.src[2].code * 4 == factor->descriptor_sgpr))
+                        return {V::CompileStatus::UnsupportedOperand, 0, {}};
+                }
+            }
+        }
         return V::CompileVirtualProgram(decoded,
                                         static_cast<u32>(pgm.settings.fp_round_mode32) |
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
-                                        fragment, fragment ? packed_fp16_targets : 0);
+                                        fragment, fragment ? packed_fp16_targets : 0, factor);
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
@@ -743,8 +780,40 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return false;
     }
     const auto vs = compile(regs.vs_program, false), fs = compile(regs.ps_program, true);
+    V::CompileResult ls, hs;
+    std::optional<R::FactorSurface> factor_surface;
+    if (tessellated) {
+        const auto& pgm = regs.hs_program;
+        const u32 user_count = pgm.settings.num_user_regs;
+        if (!user_count || user_count > pgm.user_data.size() ||
+            user_count >= V::ScalarRegisters || !regs.vgt_tf_memory_base.MemoryBase())
+            return false;
+        // Only explicitly identified direct-user-data factor descriptors.
+        for (u32 sgpr = 0; sgpr + 4 <= user_count; sgpr += 4) {
+            std::array<u32, 4> descriptor{};
+            std::copy_n(pgm.user_data.begin() + sgpr, 4, descriptor.begin());
+            const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
+            if (!sharp.Valid() || sharp.base_address != regs.vgt_tf_memory_base.MemoryBase())
+                continue;
+            if (factor_surface || sharp.stride || sharp.swizzle_enable ||
+                sharp.cache_swizzle || sharp.add_tid_enable)
+                return false;
+            factor_surface = R::FactorSurface{
+                descriptor, sgpr, 0, regs.tess_config.type == AmdGpu::TessellationType::Quad ? 6u : 4u};
+        }
+        if (!factor_surface)
+            return false;
+        ls = compile(regs.ls_program, false);
+        hs = compile(regs.hs_program, false, V::TessFactorTarget{factor_surface->sgpr, user_count});
+        if (!ls || !hs || !hs.tess_factor_sgpr || ls.writes_buffer || hs.writes_buffer ||
+            !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite) ||
+            !R::ReplayShaderAdmissible(hs.code, false, {}, true, R::LocalMemoryAccess::ReadWrite, true))
+            return false;
+    }
     if (!vs || !fs || vs.writes_buffer || fs.writes_buffer ||
-        !R::ReplayShaderAdmissible(vs.code, false, {}, true) ||
+        !R::ReplayShaderAdmissible(vs.code, false, {}, true,
+                                   tessellated ? R::LocalMemoryAccess::Read
+                                               : R::LocalMemoryAccess::None) ||
         !R::ReplayShaderAdmissible(fs.code, true, exports, true)) {
         return false;
     }
@@ -902,9 +971,16 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         draw.indices = indices;
     }
     const R::DrawLimits bounds{4096, 4096, 8192, 32768, 262144, 4096};
-    const auto plan = R::BuildTriangleDraw(draw, bounds);
-    if (plan.status != R::DrawStatus::Success) {
-        return false;
+    R::TriangleDrawPlan plan;
+    R::PatchDrawPlan patch_plan;
+    if (tessellated) {
+        patch_plan = R::BuildPatchDraw(draw, regs.ls_hs_config.hs_input_control_points, bounds);
+        if (patch_plan.status != R::DrawStatus::Success || patch_plan.patches.size() > 128)
+            return false;
+    } else {
+        plan = R::BuildTriangleDraw(draw, bounds);
+        if (plan.status != R::DrawStatus::Success)
+            return false;
     }
     const auto width = planes.front().expected.size.width;
     const auto height = planes.front().expected.size.height;
@@ -965,7 +1041,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
         std::vector<u32> storage;
     };
-    Snapshot vertex_buffers, fragment_buffers;
+    Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers;
     const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
                               Snapshot& result) {
         constexpr u64 max_bytes = 4 * 1024 * 1024;
@@ -1108,6 +1184,49 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     }
     vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
     fragment.resources = {fragment_buffers.bindings, fragment_buffers.storage};
+    std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
+    std::vector<R::PatchWork> patch_work;
+    if (tessellated) {
+        const auto ls_user = std::span{regs.ls_program.user_data}.first(
+            regs.ls_program.settings.num_user_regs);
+        const auto hs_user = std::span{regs.hs_program.user_data}.first(
+            regs.hs_program.settings.num_user_regs);
+        if (!snapshot(ls, ls_user, local_buffers) || !snapshot(hs, hs_user, hull_buffers))
+            return false;
+        local_inputs.reserve(patch_plan.patches.size());
+        hull_inputs.reserve(patch_plan.patches.size());
+        patch_work.reserve(patch_plan.patches.size());
+        for (const auto& patch : patch_plan.patches) {
+            auto local = R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt);
+            auto hull = R::BuildHullInputs(patch, hs_user,
+                                           regs.ls_hs_config.hs_output_control_points, 0);
+            if (!local || !hull)
+                return false;
+            local_inputs.push_back(std::move(*local));
+            hull_inputs.push_back(std::move(*hull));
+            R::PatchWork work;
+            work.mode.patch = patch.identity;
+            work.mode.domain = static_cast<Shader::Tessellation::Domain>(regs.tess_config.type);
+            work.mode.partition =
+                static_cast<Shader::Tessellation::Partition>(regs.tess_config.partitioning);
+            work.mode.topology =
+                static_cast<Shader::Tessellation::Topology>(regs.tess_config.topology);
+            work.mode.clamp = Shader::Tessellation::FactorClamp{
+                regs.hs_clamp.hs_min_tess, regs.hs_clamp.hs_max_tess};
+            work.local = {ls.code, static_cast<u32>(patch.vertices.size()), local_inputs.back(),
+                          {local_buffers.bindings, local_buffers.storage}};
+            work.hull = {hs.code, regs.ls_hs_config.hs_output_control_points, hull_inputs.back(),
+                         {hull_buffers.bindings, hull_buffers.storage}};
+            // Private candidate residency, never certified as exact PS4 LDS allocation.
+            work.lds_words = V::WorkgroupState::MaxLdsBytes / sizeof(u32);
+            const bool quad = work.mode.domain == Shader::Tessellation::Domain::Quad;
+            work.outer_address = {0, 4, 8, quad ? 12u : ~u32{0}};
+            work.inner_address = {quad ? 16u : 12u, quad ? 20u : ~u32{0}};
+            work.factor_surface = factor_surface;
+            work.tes_user_data = vertex.user_data;
+            patch_work.push_back(std::move(work));
+        }
+    }
 
     // Resolve every cache entry before taking references, since the slot
     // storage may grow when an additional attachment is created.
@@ -1223,8 +1342,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             }
         }
     }
-    const auto result =
-        R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer, backend, bounds);
+    const auto result = tessellated
+                            ? R::ExecutePatchTriangleDraw(patch_work, vs.code, parameters,
+                                                          vertex.resources, fragment, raster, merge,
+                                                          framebuffer, backend, false, bounds)
+                            : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge,
+                                                     framebuffer, backend, bounds);
     if (result.status != R::DrawStatus::Success) {
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;

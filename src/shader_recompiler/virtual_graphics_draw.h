@@ -121,6 +121,48 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     return result;
 }
 
+struct PatchInvocation {
+    Tessellation::PatchIdentity identity;
+    std::vector<Word> vertices;
+};
+struct PatchDrawPlan {
+    DrawStatus status = DrawStatus::Success;
+    std::vector<PatchInvocation> patches;
+};
+
+// Candidate one-patch-per-residency input profile: retain repeated CPs.
+inline PatchDrawPlan BuildPatchDraw(const TriangleDrawInput& input, Word control_points,
+                                    DrawLimits limits = {}) {
+    if (input.strict)
+        return {DrawStatus::UnverifiedTopology, {}};
+    const auto count = input.indices.empty() ? input.vertex_count : input.indices.size();
+    if (!control_points || control_points > 32 || !count || count % control_points ||
+        count > std::numeric_limits<Word>::max() || !input.instance_count || input.restart ||
+        std::uint64_t{input.base_instance} + input.instance_count - 1 >
+            std::numeric_limits<Word>::max())
+        return {DrawStatus::InvalidInput, {}};
+    if (std::uint64_t{count} * input.instance_count > limits.vertices ||
+        std::uint64_t{count / control_points} * input.instance_count > limits.primitives)
+        return {DrawStatus::CapacityExceeded, {}};
+    PatchDrawPlan result;
+    for (Word instance = 0; instance < input.instance_count; ++instance) {
+        const Word iid = input.base_instance + instance;
+        for (Word first = 0; first < count; first += control_points) {
+            PatchInvocation item{{input.draw, 0, iid, first / control_points,
+                                  static_cast<Word>(result.patches.size()), 0}, {}};
+            for (Word cp = 0; cp < control_points; ++cp) {
+                const Word raw = input.indices.empty() ? first + cp : input.indices[first + cp];
+                if (input.base_vertex < -std::int64_t{raw} ||
+                    input.base_vertex > std::int64_t{std::numeric_limits<Word>::max()} - raw)
+                    return {DrawStatus::InvalidInput, {}};
+                item.vertices.push_back(static_cast<Word>(input.base_vertex + raw));
+            }
+            result.patches.push_back(std::move(item));
+        }
+    }
+    return result;
+}
+
 // Each stage owns a bounded, immutable GPU-visible resource snapshot.
 struct ReadOnlyBufferSet {
     std::span<const Gpu::RawBinding> bindings;
@@ -765,6 +807,39 @@ struct PatchStage {
     std::span<const PatchRegister> inputs;
     ReadOnlyBufferSet resources{};
 };
+
+inline std::optional<std::vector<PatchRegister>> BuildLocalInputs(
+    const PatchInvocation& patch, std::span<const Word> user_data, Word input_vgprs) {
+    if (patch.vertices.empty() || patch.vertices.size() > 32 || input_vgprs > 3 ||
+        user_data.size() > Virtual::ScalarRegisters)
+        return std::nullopt;
+    std::vector<PatchRegister> inputs;
+    for (Word reg = 0; reg < user_data.size(); ++reg)
+        inputs.push_back({0, reg, user_data[reg], true});
+    for (Word cp = 0; cp < patch.vertices.size(); ++cp) {
+        inputs.push_back({cp, 0, patch.vertices[cp], false});
+        if (input_vgprs > 0)
+            inputs.push_back({cp, 1, 0, false});
+        // v2 is not documented by the existing translator.
+        if (input_vgprs > 2)
+            inputs.push_back({cp, 3, patch.identity.instance, false});
+    }
+    return inputs;
+}
+inline std::optional<std::vector<PatchRegister>> BuildHullInputs(
+    const PatchInvocation& patch, std::span<const Word> user_data, Word threads, Word factor_offset) {
+    if (!threads || threads > 16 || user_data.size() >= Virtual::ScalarRegisters)
+        return std::nullopt;
+    std::vector<PatchRegister> inputs;
+    for (Word reg = 0; reg < user_data.size(); ++reg)
+        inputs.push_back({0, reg, user_data[reg], true});
+    inputs.push_back({0, static_cast<Word>(user_data.size()), factor_offset, true});
+    for (Word cp = 0; cp < threads; ++cp) {
+        inputs.push_back({cp, 0, patch.identity.patch, false});
+        inputs.push_back({cp, 1, cp << 8, false});
+    }
+    return inputs;
+}
 
 struct FactorSurface {
     std::array<Word, 4> descriptor;

@@ -176,6 +176,23 @@ int main() {
     for (Word i = 0; i < stencil_frame.size(); ++i) {
         assert(stencil_frame[i].stencil == (i % 2 == 0 ? 12 : 250));
     }
+    const Word patch_indices[] = {5,5,7,8,9,10};
+    R::TriangleDrawInput patch_input;
+    patch_input.strict = false;
+    patch_input.indices = patch_indices;
+    patch_input.base_vertex = -1;
+    patch_input.instance_count = 2;
+    const auto patch_plan = R::BuildPatchDraw(patch_input,3);
+    assert(patch_plan.status == R::DrawStatus::Success && patch_plan.patches.size() == 4);
+    assert(patch_plan.patches[0].vertices == (std::vector<Word>{4,4,6}));
+    assert(patch_plan.patches[3].identity.instance == 1 && patch_plan.patches[3].identity.patch == 1);
+    const auto ls_inputs = R::BuildLocalInputs(patch_plan.patches[3],{},3);
+    const auto hs_inputs = R::BuildHullInputs(patch_plan.patches[3],{},3,128);
+    assert(ls_inputs && hs_inputs && ls_inputs->size() == 9 && hs_inputs->size() == 7);
+    const auto ls_group = R::PreparePatchGroup({{},3,*ls_inputs},0,{});
+    const auto hs_group = R::PreparePatchGroup({{},3,*hs_inputs},0,{});
+    assert(ls_group && hs_group && ls_group->Waves()[0].vgpr[3][0] == 1 &&
+           !ls_group->Waves()[0].vector_defined[2] && hs_group->Waves()[0].vgpr[1][2] == 512);
     auto original=framebuffer;
     R::DrawLimits limits;limits.events=3;
     assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==
