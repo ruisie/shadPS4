@@ -289,11 +289,80 @@ bool TryLowerReduction(IR::Inst& root, const Reduction& reduction,
     return true;
 }
 
+// The two half-wave minima of a fragment worklist are combined by
+// min(readlane(31), readlane(63)). On wave32 the second read is undefined.
+// Recognize the entire five-step xor butterfly, not arbitrary lane reads.
+// Partitioning the worklist per native subgroup is a compatibility path,
+// not general cross-subgroup wave64 communication.
+bool TryLowerFragmentMin(IR::Inst& root) {
+    if (root.GetOpcode() != IR::Opcode::UMin32) {
+        return false;
+    }
+    const auto* left = Producer(root.Arg(0), IR::Opcode::ReadLane);
+    const auto* right = Producer(root.Arg(1), IR::Opcode::ReadLane);
+    if (!left || !right || left->Arg(0) != right->Arg(0) ||
+        !left->Arg(1).IsImmediate() || !right->Arg(1).IsImmediate() ||
+        left->GetParent() != root.GetParent() || right->GetParent() != root.GetParent()) {
+        return false;
+    }
+    const u32 a = left->Arg(1).U32();
+    const u32 b = right->Arg(1).U32();
+    if (!((a == 31 && b == 63) || (a == 63 && b == 31) ||
+          (a == 0 && b == 32) || (a == 32 && b == 0))) {
+        return false;
+    }
+    IR::Value source = left->Arg(0);
+    u32 masks = 0;
+    for (u32 step = 0; step < 5; ++step) {
+        const auto* min = Producer(source, IR::Opcode::UMin32);
+        if (!min || min->GetParent() != root.GetParent()) {
+            return false;
+        }
+        const IR::Inst* shuffle = nullptr;
+        IR::Value previous{};
+        for (u32 arg = 0; arg < 2; ++arg) {
+            const auto* candidate = Producer(min->Arg(arg), IR::Opcode::ShuffleXor);
+            if (candidate && candidate->Arg(0) == min->Arg(1 - arg)) {
+                shuffle = candidate;
+                previous = min->Arg(1 - arg);
+                break;
+            }
+        }
+        if (!shuffle || shuffle->GetParent() != root.GetParent() ||
+            !shuffle->Arg(1).IsImmediate()) {
+            return false;
+        }
+        const u32 mask = shuffle->Arg(1).U32();
+        if (mask == 0 || mask >= 32 || !std::has_single_bit(mask) || (masks & mask)) {
+            return false;
+        }
+        masks |= mask;
+        source = previous;
+    }
+    if (masks != 31) {
+        return false;
+    }
+    auto* block = root.GetParent();
+    const auto point = IR::Block::InstructionList::s_iterator_to(root);
+    const auto result = block->PrependNewInst(point, IR::Opcode::GroupUMin32, {source});
+    root.ReplaceUsesWithAndRemove(IR::Value{&*result});
+    LOG_INFO(Render_Recompiler, "Partitioning complete fragment half-wave minimum on wave32");
+    return true;
+}
+
 } // Anonymous namespace
 
 void WaveReductionPass(IR::Program& program, const Profile& profile) {
-    // Fragment helper lanes can change the set of invocations participating in a
-    // reduction. Keep that path unchanged, and never substitute wave32 arithmetic.
+    if (program.info.hw_stage == HwStage::Fragment && profile.subgroup_size == 32 &&
+        profile.supports_fragment_subgroup_arithmetic) {
+        for (auto* block : program.blocks) {
+            for (auto& inst : block->Instructions()) {
+                TryLowerFragmentMin(inst);
+            }
+        }
+        return;
+    }
+    // Other reductions require the original full wave and its EXEC proof.
     if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size != WaveSize ||
         !profile.supports_compute_subgroup_arithmetic) {
         return;

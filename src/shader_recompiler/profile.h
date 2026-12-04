@@ -60,6 +60,7 @@ struct Profile {
     // The compute pipeline can explicitly require wave64 even on a native wave32 device.
     bool force_compute_wave64{};
     bool supports_compute_subgroup_arithmetic{};
+    bool supports_fragment_subgroup_arithmetic{};
 
     constexpr Profile ForCompute() const {
         Profile result = *this;

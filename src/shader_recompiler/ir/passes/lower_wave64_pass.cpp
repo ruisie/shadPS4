@@ -78,6 +78,11 @@ static bool IsUniformLeaf(const IR::Inst& inst) {
     if (inst.GetOpcode() == IR::Opcode::GetUserData) {
         return true;
     }
+    // A resolved ReadConst loads a fixed slot in the dispatch-wide flat
+    // buffer. Unflattened runtime-addressed reads are not proven uniform.
+    if (inst.GetOpcode() == IR::Opcode::ReadConst && inst.Flags<u32>() != 0) {
+        return true;
+    }
     return inst.GetOpcode() == IR::Opcode::GetAttributeU32 &&
            (inst.Arg(0).Attribute() == IR::Attribute::WorkgroupId ||
             inst.Arg(0).Attribute() == IR::Attribute::WorkgroupIndex);
