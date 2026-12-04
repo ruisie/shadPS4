@@ -690,12 +690,12 @@ bool texture_coordinate(uint bits,uint scale,out int value) {
     value=(bits>>31u)!=0u?-int(magnitude)-int(lost):int(magnitude);
     return true;
 }
-int gradient_lod_q8(uint x,uint y) {
-    uint peak=max(x,y);
+int gradient_lod_q8(uint x,uint y,uint z) {
+    uint peak=max(max(x,y),z);
     if(peak==0u)return -8192;
     uint bits=uint(findMSB(peak))+1u,shift=bits>15u?bits-15u:0u;
-    x>>=shift;y>>=shift;
-    uint squared=x*x+y*y,e=uint(findMSB(squared));
+    x>>=shift;y>>=shift;z>>=shift;
+    uint squared=x*x+y*y+z*z,e=uint(findMSB(squared));
     uint normalized=e>15u?squared>>(e-15u):squared<<(15u-e),fraction=0u;
     for(uint i=0u;i<8u;++i) {
         normalized=(normalized*normalized)>>15u;
@@ -703,19 +703,23 @@ int gradient_lod_q8(uint x,uint y) {
     }
     return int((e*256u+fraction)/2u+shift*256u)-2048;
 }
-bool quad_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uvec2 valid,out int lod) {
+bool quad_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uint depth,uvec2 valid,out int lod) {
     uint first=lane&~3u;
     uvec2 mask=first<32u?uvec2(15u<<first,0u):uvec2(0u,15u<<(first-32u));
     if(!empty_mask(mask&~valid)||!defined_mask(base,reg,mask)||
-       !defined_mask(base,reg+1u,mask))return false;
-    int x[4],y[4];
+       !defined_mask(base,reg+1u,mask)||(depth!=0u&&!defined_mask(base,reg+2u,mask)))return false;
+    int x[4],y[4],z[4];
     for(uint i=0u;i<4u;++i) {
         if(!texture_coordinate(read_v(base,reg,first+i),width,x[i])||
            !texture_coordinate(read_v(base,reg+1u,first+i),height,y[i]))return false;
+        z[i]=0;
+        if(depth!=0u&&!texture_coordinate(read_v(base,reg+2u,first+i),depth,z[i]))return false;
     }
     uint row=lane&2u,col=lane&1u;
-    lod=max(gradient_lod_q8(uint(abs(x[row]-x[row+1u])),uint(abs(y[row]-y[row+1u]))),
-            gradient_lod_q8(uint(abs(x[col]-x[col+2u])),uint(abs(y[col]-y[col+2u]))));
+    lod=max(gradient_lod_q8(uint(abs(x[row]-x[row+1u])),uint(abs(y[row]-y[row+1u])),
+                            uint(abs(z[row]-z[row+1u]))),
+            gradient_lod_q8(uint(abs(x[col]-x[col+2u])),uint(abs(y[col]-y[col+2u])),
+                            uint(abs(z[col]-z[col+2u]))));
     return true;
 }
 int floor_q8(int q) { return q>=0?q/256:-((-q+255)/256); }
@@ -752,6 +756,27 @@ bool sample_level(uint start,uint w,uint h,uint x,uint y,uint cx,uint cy,
            texture_lerp(fetch_texel(start,w,h,ix,iy+1,cx,cy,component),
                         fetch_texel(start,w,h,ix+1,iy+1,cx,cy,component),fx,bottom)&&
            texture_lerp(top,bottom,fy,value);
+}
+bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,uint z,
+                   uint cx,uint cy,uint cz,bool unnormalized,bool linear,uint component,out uint value) {
+    uint layer0=0u,layer1=0u,fz=0u;
+    if(kind==1u) {
+        int qz;
+        if(!texture_coordinate(z,1u,qz))return false;
+        layer0=layer1=uint(clamp(floor_q8(qz+128),0,int(depth)-1));
+    } else if(kind==2u) {
+        int qz;
+        if(!texture_coordinate(z,unnormalized?1u:depth,qz))return false;
+        int iz=floor_q8(qz-(linear?128:0));
+        layer0=address_texel(iz,depth,cz);
+        layer1=linear?address_texel(iz+1,depth,cz):layer0;
+        fz=linear?uint(qz-128-iz*256):0u;
+    }
+    uint v0,v1;
+    if(!sample_level(start+layer0*w*h*4u,w,h,x,y,cx,cy,unnormalized,linear,component,v0))return false;
+    if(fz==0u||layer0==layer1){value=v0;return true;}
+    return sample_level(start+layer1*w*h*4u,w,h,x,y,cx,cy,unnormalized,linear,component,v1)&&
+           texture_lerp(v0,v1,fz,value);
 }
 uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool fp_compare=op==FLOAT_COMPARE;
@@ -1498,17 +1523,15 @@ uint step_wave(uint w) {
         bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
         bool explicit_mip=(imm.x&64u)!=0u,level_zero=(imm.x&128u)!=0u;
         bool explicit_lod=(imm.x&32768u)!=0u,implicit_lod=(imm.x&65536u)!=0u;
-        bool query=(imm.x&131072u)!=0u;
-        if(imm.y!=0u||dmask==0u||imm.x>=262144u||(explicit_mip&&sampled)||
-           (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)))||
+        bool query=(imm.x&131072u)!=0u,array_view=(imm.x&262144u)!=0u;
+        if(imm.y!=0u||dmask==0u||imm.x>=524288u||(explicit_mip&&sampled)||
+           (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
            (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
            ((explicit_lod||implicit_lod)&&(!sampled||level_zero||unnormalized))||
            (explicit_lod&&implicit_lod)||(sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
-           a>=(query?256u:(explicit_mip||explicit_lod)?254u:255u)||b>120u||(b&3u)!=0u||
+           a>=256u||b>120u||(b&3u)!=0u||
            dst>256u-uint(bitCount(dmask)))return INVALID;
         if(empty_mask(exec_mask))break;
-        if(!defined_mask(base,a,exec_mask)||(!query&&!defined_mask(base,a+1u,exec_mask))||
-           ((explicit_mip||explicit_lod)&&!defined_mask(base,a+2u,exec_mask)))return UNDEFINED_INPUT;
         for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
         uint low=0xffffffffu,high=0xffffffffu;
         for(uint r=0u;r<buffer_count;++r) {
@@ -1527,25 +1550,35 @@ uint step_wave(uint w) {
         uint first=words[low+4u],count=words[low+5u];
         if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
            first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
-        uint start=buffer_data+first,bw=words[start],bh=words[start+1u];
-        if(bw==0u||bh==0u||bw>16384u||bh>16384u)return MEMORY_FAULT;
-        uint mip_offsets[15],levels=0u,cursor=2u,max_levels=uint(findMSB(max(bw,bh)))+1u;
+        uint start=buffer_data+first,bw=words[start]&0x7fffffffu,bh=words[start+1u];
+        bool extended=(words[start]&0x80000000u)!=0u;
+        if(extended&&count<4u)return MEMORY_FAULT;
+        uint slices=extended?words[start+2u]:1u,kind=extended?words[start+3u]:0u;
+        bool volume=kind==2u;
+        if(bw==0u||bh==0u||bw>16384u||bh>16384u||slices==0u||slices>16384u||
+           (extended&&kind!=1u&&kind!=2u)||array_view!=(kind==1u))return MEMORY_FAULT;
+        uint coords=query?1u:(extended?3u:2u),operands=coords+uint(explicit_mip||explicit_lod);
+        if(a>256u-operands)return INVALID;
+        for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
+        uint mip_offsets[15],levels=0u,cursor=extended?4u:2u;
+        uint max_levels=uint(findMSB(max(max(bw,bh),volume?slices:1u)))+1u;
         while(cursor<count&&levels<max_levels) {
             mip_offsets[levels]=cursor;
-            uint size=max(1u,bw>>levels)*max(1u,bh>>levels)*4u;
-            if(size>count-cursor)return MEMORY_FAULT;
-            cursor+=size;++levels;
+            uint plane=max(1u,bw>>levels)*max(1u,bh>>levels)*4u;
+            uint d=volume?max(1u,slices>>levels):slices;
+            if(d>(count-cursor)/plane)return MEMORY_FAULT;
+            cursor+=plane*d;++levels;
         }
         if(levels==0u||cursor!=count||(sampled&&!level_zero&&!explicit_lod&&!implicit_lod&&levels!=1u))return MEMORY_FAULT;
-        uint cx=0u,cy=0u,min_lod=0u,max_lod=0u,mip_filter=0u;bool linear=false;
+        uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;bool linear=false;
         if(sampled) {
             for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
             uint s0=words[base+SGPR+sampler_sgpr],s1=words[base+SGPR+sampler_sgpr+1u];
             uint s2=words[base+SGPR+sampler_sgpr+2u];
-            cx=s0&7u;cy=(s0>>3u)&7u;
+            cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
             uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
             min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
-            if(cx>2u||cy>2u||(s0&0x6ff80e00u)!=0u||
+            if(cx>2u||cy>2u||(volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x6ff80e00u)!=0u||
                ((s0>>15u)&1u)!=uint(unnormalized)||(!explicit_lod&&!implicit_lod&&min_lod!=0u)||min_lod>max_lod||
                (s2&0x300fffffu)!=0u||mag!=min_filter||mag>1u||((s2>>26u)&3u)>2u)
                 return INVALID;
@@ -1556,17 +1589,18 @@ uint step_wave(uint w) {
             uint x=read_v(base,a,lane);
             if(query) {
                 if(x>=levels)return MEMORY_FAULT;
-                values[lane]=uvec4(max(1u,bw>>x),max(1u,bh>>x),0u,levels);
+                values[lane]=uvec4(max(1u,bw>>x),max(1u,bh>>x),
+                    extended?(volume?max(1u,slices>>x):slices):0u,levels);
                 continue;
             }
-            uint y=read_v(base,a+1u,lane);
-            uint mip=explicit_mip?read_v(base,a+2u,lane):0u;
+            uint y=read_v(base,a+1u,lane),z=extended?read_v(base,a+2u,lane):0u;
+            uint mip=explicit_mip?read_v(base,a+coords,lane):0u;
             if(mip>=levels)return MEMORY_FAULT;
             uint w=max(1u,bw>>mip),h=max(1u,bh>>mip);
             uint mip_start=start+mip_offsets[mip];
             if(!sampled) {
-                if(x>=w||y>=h)return MEMORY_FAULT;
-                uint offset=mip_start+(y*w+x)*4u;
+                if(x>=w||y>=h||z>=(volume?max(1u,slices>>mip):slices))return MEMORY_FAULT;
+                uint offset=mip_start+((z*h+y)*w+x)*4u;
                 for(uint component=0u;component<4u;++component)
                     values[lane][component]=words[offset+component];
                 continue;
@@ -1575,9 +1609,9 @@ uint step_wave(uint w) {
             if(explicit_lod||implicit_lod) {
                 int lod=0;
                 if(explicit_lod) {
-                    if(!texture_coordinate(read_v(base,a+2u,lane),1u,lod))return UNDEFINED_INPUT;
+                    if(!texture_coordinate(read_v(base,a+coords,lane),1u,lod))return UNDEFINED_INPUT;
                 } else if(levels>1u&&mip_filter!=0u) {
-                    if(!quad_lod_q8(base,a,lane,bw,bh,valid_mask(w),lod))return UNDEFINED_INPUT;
+                    if(!quad_lod_q8(base,a,lane,bw,bh,volume?slices:0u,valid,lod))return UNDEFINED_INPUT;
                 }
                 uint q=min(uint(clamp(lod,int(min_lod),int(max_lod))),(levels-1u)*256u);
                 if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
@@ -1586,12 +1620,14 @@ uint step_wave(uint w) {
             for(uint component=0u;component<4u;++component) {
                 if((dmask&(1u<<component))==0u)continue;
                 uint first_value,second_value,result;
-                if(!sample_level(start+mip_offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
-                                 x,y,cx,cy,unnormalized,linear,component,first_value))
+                if(!sample_volume(start+mip_offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
+                                  volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,
+                                  unnormalized,linear,component,first_value))
                     return UNDEFINED_INPUT;
                 if(blend==0u||lo==hi){values[lane][component]=first_value;continue;}
-                if(!sample_level(start+mip_offsets[hi],max(1u,bw>>hi),max(1u,bh>>hi),
-                                 x,y,cx,cy,unnormalized,linear,component,second_value)||
+                if(!sample_volume(start+mip_offsets[hi],max(1u,bw>>hi),max(1u,bh>>hi),
+                                  volume?max(1u,slices>>hi):slices,kind,x,y,z,cx,cy,cz,
+                                  unnormalized,linear,component,second_value)||
                    !texture_lerp(first_value,second_value,blend,result))return UNDEFINED_INPUT;
                 values[lane][component]=result;
             }
@@ -1925,7 +1961,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 27u || buffer_count > 32u ||
+    if (params.version != 28u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
