@@ -562,7 +562,7 @@ target_link_libraries(shadps4_net_kernel_test PRIVATE
 )
 
 # Standalone semantic reference tests. Keep assertions enabled in Release builds.
-foreach(wave_test logical_wave_layout virtual_wave_executor workgroup_convergence virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger virtual_float32 fragment_clip_replay)
+foreach(wave_test logical_wave_layout virtual_wave_executor workgroup_convergence virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger virtual_float32 fragment_clip_replay virtual_graphics_draw)
     add_executable(shadps4_${wave_test}_test ${wave_test}_test.cpp)
     target_include_directories(shadps4_${wave_test}_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_compile_features(shadps4_${wave_test}_test PRIVATE cxx_std_20)

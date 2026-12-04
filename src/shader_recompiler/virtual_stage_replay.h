@@ -210,16 +210,13 @@ struct FragmentInputLayout {
     Word x, y, coverage;
 };
 
-inline std::optional<WorkgroupState> PrepareFragmentWave(
+inline std::optional<WorkgroupState> PrepareFragmentState(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
-    const FragmentInputLayout& layout, std::span<const Word> user_data, bool strict) {
+    std::span<const Word> user_data, bool strict) {
     if (strict || wave.quad_count == 0 || wave.quad_count > 16 || wave.first_quad > quads.size() ||
         wave.quad_count > quads.size() - wave.first_quad ||
         wave.valid != Virtual::ValidMask(wave.quad_count * 4) || (wave.coverage & wave.helper) ||
-        (wave.coverage | wave.helper) != wave.valid || layout.x >= Virtual::VectorRegisters ||
-        layout.y >= Virtual::VectorRegisters || layout.coverage >= Virtual::VectorRegisters ||
-        layout.x == layout.y || layout.x == layout.coverage || layout.y == layout.coverage ||
-        user_data.size() > Virtual::ScalarRegisters) {
+        (wave.coverage | wave.helper) != wave.valid || user_data.size() > Virtual::ScalarRegisters) {
         return std::nullopt;
     }
     WorkgroupState result(wave.quad_count * 4, 0);
@@ -241,6 +238,26 @@ inline std::optional<WorkgroupState> PrepareFragmentWave(
             if ((input.coverage != 0) != bool(quad.covered & (1u << lane))) {
                 return std::nullopt;
             }
+            // Validity is independent of the selected input-register layout.
+        }
+    }
+    return result;
+}
+
+inline std::optional<WorkgroupState> PrepareFragmentWave(
+    std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
+    const FragmentInputLayout& layout, std::span<const Word> user_data, bool strict) {
+    if (layout.x >= Virtual::VectorRegisters || layout.y >= Virtual::VectorRegisters ||
+        layout.coverage >= Virtual::VectorRegisters || layout.x == layout.y ||
+        layout.x == layout.coverage || layout.y == layout.coverage)
+        return std::nullopt;
+    auto result = PrepareFragmentState(quads, wave, user_data, strict);
+    if (!result)
+        return std::nullopt;
+    auto& state = result->Waves()[0];
+    for (Word q = 0; q < wave.quad_count; ++q) {
+        for (Word lane = 0; lane < 4; ++lane) {
+            const auto& input = quads[wave.first_quad + q].lanes[lane];
             const Word slot = q * 4 + lane;
             state.SetVector(layout.x, slot, std::bit_cast<Word>(input.x));
             state.SetVector(layout.y, slot, std::bit_cast<Word>(input.y));

@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <cassert>
+#include <iostream>
+#include "shader_recompiler/virtual_graphics_draw.h"
+
+namespace R = Shader::Replay;
+namespace F = Shader::Fragment;
+using namespace Shader::Virtual;
+
+int main() {
+    const Word indices[] = {0,1,2,3,0xffffffffu,0,1,2};
+    R::TriangleDrawInput input;
+    input.topology=R::Topology::TriangleStrip;input.indices=indices;
+    input.restart=0xffffffffu;input.instance_count=2;input.base_instance=3;
+    assert(R::BuildTriangleDraw(input).status==R::DrawStatus::UnverifiedTopology);
+    input.strict=false;
+    auto plan=R::BuildTriangleDraw(input);
+    assert(plan.status==R::DrawStatus::Success&&plan.vertices.size()==8&&plan.primitives.size()==6);
+    assert(plan.primitives[1].output_slots==(std::array<Word,3>{2,1,3}));
+    assert(plan.primitives[1].provoking_slot==1);
+    assert(plan.primitives[3].patch.instance==4);
+    const Word fan[]={0,1,2,3};
+    input.indices=fan;input.restart.reset();input.instance_count=1;
+    input.topology=R::Topology::TriangleFan;
+    auto fan_plan=R::BuildTriangleDraw(input);
+    assert(fan_plan.primitives[1].output_slots==(std::array<Word,3>{0,2,3}));
+    input.topology=R::Topology::TriangleStrip;
+    plan=R::BuildTriangleDraw(input);
+    const auto bits=[](float f){return std::bit_cast<Word>(f);};
+    constexpr auto iv=OperandKind::Immediate,vv=OperandKind::Vector;
+    const Instruction vs[]={
+        {Op::VectorAlu,1,0,1,AluControl(AluFunction::And,vv,iv)},
+        {Op::VectorCompare,0,1,0,CompareControl(5,false,false,vv,iv)},
+        {Op::VectorAlu,4,bits(-1.f),bits(1.f),AluControl(AluFunction::Select,iv,iv)},
+        {Op::VectorAlu,1,0,2,AluControl(AluFunction::And,vv,iv)},
+        {Op::VectorCompare,0,1,0,CompareControl(5,false,false,vv,iv)},
+        {Op::VectorAlu,5,bits(-1.f),bits(1.f),AluControl(AluFunction::Select,iv,iv)},
+        {Op::VImm,6,0,0,bits(0.5f)},{Op::VImm,7,0,0,bits(1.f)},
+        {Op::Export,12,15,0,0x07060504},
+        {Op::VImm,8,0,0,bits(0.25f)},{Op::VImm,9,0,0,bits(0.75f)},
+        {Op::Export,32,15,1,0x07060908},{Op::Halt}};
+    const Instruction fs[]={
+        {Op::SpecialMove,132,7,0},
+        {Op::Interpolate,2,0,0,12u<<9},{Op::Interpolate,2,1,0,(12u<<9)|(1u<<7)},
+        {Op::Interpolate,3,0,0,(12u<<9)|1u},{Op::Interpolate,3,1,0,(12u<<9)|(1u<<7)|1u},
+        {Op::Interpolate,4,0,0,(12u<<9)|2u},{Op::Interpolate,4,1,0,(12u<<9)|(1u<<7)|2u},
+        {Op::Interpolate,5,2,0,(12u<<9)|(2u<<7)|3u},
+        {Op::Export,0,15,1,0x05040302},{Op::Halt}};
+    const Word parameters[]={32};
+    const R::VintrpAttribute attributes[]={{0,32,false}};
+    const R::BarycentricInput bary[]={{0,1}};
+    const R::BuiltinInput builtins[]={{6,R::FragmentBuiltin::PositionX},{7,R::FragmentBuiltin::Coverage}};
+    const F::Point samples[]={{64,64},{192,64},{64,192},{192,192}};
+    R::DrawRasterState raster{{4,4,1,4,4,0},{},{0,0,8,8},samples,15,8,8};
+    F::MergerState merger;merger.targets[0].format=F::ColorFormat::Unorm8;
+    merger.depth_format=F::DepthFormat::Float32;merger.depth_test=merger.depth_write=true;
+    merger.depth_compare=F::Compare::Less;
+    std::vector<F::SampleState> framebuffer(8*8*4);
+    for(auto& pixel:framebuffer)pixel.depth=bits(1.f);
+    R::CpuDrawBackend backend;
+    const R::VertexStage vertex{vs,{},parameters,3,1,2};
+    const R::FragmentStage fragment{fs,{},attributes,bary,builtins,7};
+    const auto result=R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend);
+    assert(result.status==R::DrawStatus::Success&&result.vertex_waves==1);
+    assert(result.sample_events==256&&result.passed==256);
+    const F::RawColor expected{64,191,128,255};
+    for(const auto& pixel:framebuffer)assert(pixel.colors[0]==expected&&pixel.depth==bits(0.5f));
+    auto original=framebuffer;
+    R::DrawLimits limits;limits.events=3;
+    assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==
+           R::DrawStatus::CapacityExceeded);
+    for(Word i=0;i<framebuffer.size();++i)
+        assert(framebuffer[i].colors==original[i].colors&&framebuffer[i].depth==original[i].depth);
+    std::cout<<"Virtual indexed/instanced graphics draw: "<<result.sample_events
+             <<" multisample events verified\n";
+}

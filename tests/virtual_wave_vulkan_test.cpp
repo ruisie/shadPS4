@@ -7,7 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
-#include "shader_recompiler/fragment_clip_replay.h"
+#include "shader_recompiler/virtual_graphics_draw.h"
 #include "shader_recompiler/tessellation_geometry.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_stage_replay.h"
@@ -386,6 +386,32 @@ static void TestMerger(Device& device, Vulkan::VirtualFragmentMerger& gpu) {
               << ", ordered sample events: " << events.size() << '\n';
 }
 
+struct VulkanDrawBackend {
+    Device& device;
+    Vulkan::VirtualWaveReference& vm;
+    Vulkan::VirtualFragmentMerger& merger;
+    unsigned checks{};
+    std::optional<std::vector<Word>> Execute(WorkgroupState& group,
+                                             std::span<const Instruction> code, Word budget) {
+        const Word n=static_cast<Word>(std::popcount(group.Waves()[0].valid));
+        std::vector<Word> state;
+        checks+=Compare(device,vm,n,code,group,std::span{&budget,1},Status::Halted,&state);
+        return state;
+    }
+    Shader::Fragment::BatchResult Merge(const Shader::Fragment::MergerState& state,
+        std::span<Shader::Fragment::SampleState> framebuffer,
+        std::span<const Shader::Fragment::OrderedSampleEvent> events) {
+        auto cpu=std::vector<Shader::Fragment::SampleState>(framebuffer.begin(),framebuffer.end());
+        const auto expected=Shader::Fragment::MergeLateBatch(state,cpu,events);
+        const auto result=MergeGpu(device,merger,state,framebuffer,events);
+        assert(expected.status==result.status&&expected.passed==result.passed);
+        for(Word i=0;i<cpu.size();++i)
+            assert(cpu[i].colors==framebuffer[i].colors&&cpu[i].depth==framebuffer[i].depth&&
+                   cpu[i].stencil==framebuffer[i].stencil);
+        return result;
+    }
+};
+
 static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                            Vulkan::VirtualFragmentRaster& raster,
                            Vulkan::VirtualFragmentMerger& gpu_merger) {
@@ -516,9 +542,27 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(framebuffer[i].depth == cpu_framebuffer[i].depth);
         assert(std::bit_cast<float>(framebuffer[i].depth) == 0.5f);
     }
+    const Instruction replay_fs[]={{Op::SpecialMove,132,7,0},
+        {Op::Interpolate,3,2,0,(12u<<9)|(2u<<7)},
+        {Op::Interpolate,4,2,0,(12u<<9)|(2u<<7)|1u},
+        {Op::Interpolate,5,2,0,(12u<<9)|(2u<<7)|2u},
+        {Op::Interpolate,6,2,0,(12u<<9)|(2u<<7)|3u},
+        {Op::Export,0,15,1,0x06050403u},{Op::Halt}};
+    const R::VintrpAttribute replay_attrs[]={{0,33,true}};
+    const R::FragmentStage fragment{replay_fs,{},replay_attrs,{},{},7};
+    const R::DrawRasterState draw_raster{viewport,{},{0,0,size,size},samples,1,size,size};
+    std::vector<F::SampleState> replay_fb(size*size);
+    for(auto& pixel:replay_fb)pixel.depth=std::bit_cast<Word>(1.f);
+    VulkanDrawBackend backend{device,vm,gpu_merger};
+    const auto replay=R::ExecuteTriangleFragments(*vertices,plan.primitives,fragment,
+                                                  draw_raster,merger,replay_fb,backend);
+    assert(replay.status==R::DrawStatus::Success&&replay.passed==size*size);
+    for(Word i=0;i<replay_fb.size();++i) {
+        assert(replay_fb[i].colors==framebuffer[i].colors&&replay_fb[i].depth==framebuffer[i].depth);
+    }
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
-    return checks;
+    return checks+backend.checks;
 }
 
 static std::vector<Word> ReadSpirv(const char* path) {
