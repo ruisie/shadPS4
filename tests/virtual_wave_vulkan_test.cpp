@@ -765,6 +765,33 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for (const auto& pixel : integrated_fb)
         assert(pixel.colors[0] == (F::RawColor{32,64,96,128}));
+    // Complete mip chain, with a differently colored level-one texel.
+    std::vector<Word> mips(std::begin(texels),std::end(texels));
+    mips.insert(mips.end(),{std::bit_cast<Word>(1.f),0,0,std::bit_cast<Word>(1.f)});
+    const Gpu::RawBinding mip_bindings[] = {
+        {{1,2,3,4},0,14,0,ResourceKind::ImageLow},
+        {{5,6,7,8},0,14,4,ResourceKind::ImageHigh}};
+    const Instruction mip_fs[] = {
+        {Op::VImm,0,0,0,0},{Op::VImm,1,0,0,0},{Op::VImm,2,0,0,1},
+        {Op::ImageLoad2D,0,0,0,15u|64u},{Op::Export,0,15,1,0x03020100u},{Op::Halt}};
+    const R::FragmentStage mip_stage{mip_fs,image_desc,{},{},{},0,{},{mip_bindings,mips}};
+    for(auto& pixel:integrated_fb)pixel.depth=std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,mip_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status ==
+           R::DrawStatus::Success);
+    for(const auto& pixel:integrated_fb)
+        assert(pixel.colors[0]==(F::RawColor{255,0,0,255}));
+    auto lz_code=std::vector<Instruction>(std::begin(sampled_fs),std::end(sampled_fs));
+    lz_code[2].imm|=128u;
+    auto lz_stage=sampled_stage;
+    lz_stage.code=lz_code;
+    lz_stage.resources={mip_bindings,mips};
+    for(auto& pixel:integrated_fb)pixel.depth=std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,lz_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status ==
+           R::DrawStatus::Success);
+    for(const auto& pixel:integrated_fb)
+        assert(pixel.colors[0]==(F::RawColor{32,64,96,128}));
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;

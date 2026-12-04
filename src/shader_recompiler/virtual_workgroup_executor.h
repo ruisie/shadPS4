@@ -437,11 +437,15 @@ private:
         const Word dmask = inst.imm & 15u;
         const bool sampled = (inst.imm & 16u) != 0;
         const bool unnormalized = (inst.imm & 32u) != 0;
+        const bool explicit_mip = (inst.imm & 64u) != 0;
+        const bool level_zero = (inst.imm & 128u) != 0;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= 32768 || (inst.imm & 192u) ||
-            (!sampled && inst.imm != dmask) ||
+        if (!dmask || inst.imm >= 32768 || (explicit_mip && sampled) ||
+            (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u))) ||
+            (level_zero && !sampled) ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
-            inst.a >= VectorRegisters - 1 || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
+            inst.a >= VectorRegisters - (explicit_mip ? 2u : 1u) ||
+            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             inst.dst > VectorRegisters - std::popcount(dmask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -450,7 +454,8 @@ private:
             return Status::Advanced;
         }
         if ((wave.vector_defined[inst.a] & active) != active ||
-            (wave.vector_defined[inst.a + 1] & active) != active)
+            (wave.vector_defined[inst.a + 1] & active) != active ||
+            (explicit_mip && (wave.vector_defined[inst.a + 2] & active) != active))
             return Status::UndefinedInput;
         std::array<Word, 8> descriptor{};
         for (Word k = 0; k < 8; ++k) {
@@ -471,10 +476,20 @@ private:
             lo->data.size() != hi->data.size() || lo->data.size() < 2)
             return Status::MemoryFault;
         const auto data = lo->data;
-        const Word width = data[0], height = data[1];
-        if (!width || !height || width > 16384 || height > 16384 ||
-            Mask{width} * height > (data.size() - 2) / 4 ||
-            2 + Mask{width} * height * 4 != data.size())
+        const Word base_width = data[0], base_height = data[1];
+        if (!base_width || !base_height || base_width > 16384 || base_height > 16384)
+            return Status::MemoryFault;
+        std::array<Word, 15> mip_offsets{};
+        Word levels = 0;
+        Mask cursor = 2;
+        const Word max_levels = std::bit_width(std::max(base_width, base_height));
+        while (cursor < data.size() && levels < max_levels) {
+            mip_offsets[levels] = static_cast<Word>(cursor);
+            cursor += Mask{std::max(1u, base_width >> levels)} *
+                      std::max(1u, base_height >> levels) * 4;
+            ++levels;
+        }
+        if (!levels || cursor != data.size() || (sampled && !level_zero && levels != 1))
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0;
         bool linear = false;
@@ -501,10 +516,16 @@ private:
             if (!(active & LaneBit(lane)))
                 continue;
             const Word x = wave.vgpr[inst.a][lane], y = wave.vgpr[inst.a + 1][lane];
+            const Word mip = explicit_mip ? wave.vgpr[inst.a + 2][lane] : 0;
+            if (mip >= levels)
+                return Status::MemoryFault;
+            const Word width = std::max(1u, base_width >> mip);
+            const Word height = std::max(1u, base_height >> mip);
+            const Word start = mip_offsets[mip];
             if (!sampled) {
                 if (x >= width || y >= height)
                     return Status::MemoryFault;
-                const auto at = 2 + (Mask{y} * width + x) * 4;
+                const auto at = start + (Mask{y} * width + x) * 4;
                 for (Word component = 0; component < 4; ++component)
                     values[lane][component] = data[at + component];
                 continue;
@@ -520,7 +541,7 @@ private:
             const auto fetch = [&](std::int32_t tx, std::int32_t ty, Word component) {
                 const Word sx = AddressTexel(tx, width, clamp_x);
                 const Word sy = AddressTexel(ty, height, clamp_y);
-                return data[2 + (Mask{sy} * width + sx) * 4 + component];
+                return data[start + (Mask{sy} * width + sx) * 4 + component];
             };
             for (Word component = 0; component < 4; ++component) {
                 if (!(dmask & (1u << component)))

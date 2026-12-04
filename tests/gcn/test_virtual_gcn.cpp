@@ -187,7 +187,7 @@ TEST(VirtualGcn, DecodesExplicitLevelZeroTextureSample) {
     const auto program = CompileVirtualProgram(decoded);
     ASSERT_TRUE(program);
     EXPECT_EQ(program.code[0].op,Op::ImageLoad2D);
-    EXPECT_EQ(program.code[0].imm,15u|16u|(8u<<8));
+    EXPECT_EQ(program.code[0].imm,15u|16u|128u|(8u<<8));
 }
 
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
