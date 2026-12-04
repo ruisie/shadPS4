@@ -95,10 +95,15 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
     return old;
 }
 
+// Image snapshots use two tagged entries for the exact eight-dword T#.
+// Both reference the same canonical [width,height,RGBA32...] storage.
+enum class ResourceKind : Word { Buffer, ImageLow, ImageHigh };
+
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
     std::span<Word> data;
     Word sgpr{};
+    ResourceKind kind = ResourceKind::Buffer;
 };
 
 class WorkgroupState {
@@ -188,6 +193,12 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::ImageLoad2D: {
+                const auto status = StepImageLoad(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
             case Op::ScalarBufferRead:
             case Op::BufferTransfer: {
                 const auto status = StepBufferTransfer(wave, inst, buffers);
@@ -297,6 +308,70 @@ private:
     // Descriptor-backed scalar and contiguous vector transfers. Scalar
     // loads execute once per wave regardless of EXEC. Resource admission
     // is limited to linear, checked ranges (no formatted or swizzled loads).
+    static Status StepImageLoad(WaveState& wave, const Instruction& inst,
+                                std::span<RawBufferView> resources) {
+        if (!inst.imm || inst.imm > 15 || inst.a >= VectorRegisters - 1 ||
+            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
+            inst.dst > VectorRegisters - std::popcount(static_cast<Word>(inst.imm)))
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if ((wave.vector_defined[inst.a] & active) != active ||
+            (wave.vector_defined[inst.a + 1] & active) != active)
+            return Status::UndefinedInput;
+        std::array<Word, 8> descriptor{};
+        for (Word k = 0; k < 8; ++k) {
+            if (!wave.scalar_defined[inst.b + k])
+                return Status::UndefinedInput;
+            descriptor[k] = wave.sgpr[inst.b + k];
+        }
+        const auto find = [&](Word half, ResourceKind kind) {
+            return std::ranges::find_if(resources, [&](const auto& r) {
+                return r.kind == kind && r.sgpr == inst.b + half * 4 &&
+                       std::equal(r.descriptor.begin(), r.descriptor.end(),
+                                  descriptor.begin() + half * 4);
+            });
+        };
+        const auto lo = find(0, ResourceKind::ImageLow);
+        const auto hi = find(1, ResourceKind::ImageHigh);
+        if (lo == resources.end() || hi == resources.end() ||
+            lo->data.data() != hi->data.data() || lo->data.size() != hi->data.size() ||
+            lo->data.size() < 2)
+            return Status::MemoryFault;
+        const auto data = lo->data;
+        const Word width = data[0], height = data[1];
+        if (!width || !height || Mask{width} * height > (data.size() - 2) / 4 ||
+            2 + Mask{width} * height * 4 != data.size())
+            return Status::MemoryFault;
+        std::array<std::array<Word, 4>, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word x = wave.vgpr[inst.a][lane], y = wave.vgpr[inst.a + 1][lane];
+            // The first admitted profile only accepts in-range coordinates.
+            // Do not approximate guest OOB/TFE behavior.
+            if (x >= width || y >= height)
+                return Status::MemoryFault;
+            const auto at = 2 + (Mask{y} * width + x) * 4;
+            for (Word component = 0; component < 4; ++component)
+                values[lane][component] = data[at + component];
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            Word dest = inst.dst;
+            for (Word component = 0; component < 4; ++component) {
+                if (inst.imm & (1u << component))
+                    wave.SetVector(dest++, lane, values[lane][component]);
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     static Status StepBufferTransfer(WaveState& wave, const Instruction& inst,
                                      std::span<RawBufferView> buffers) {
         const bool scalar = inst.op == Op::ScalarBufferRead;
@@ -323,7 +398,8 @@ private:
             descriptor[k] = wave.sgpr[inst.b + k];
         }
         const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
-            return binding.sgpr == inst.b && binding.descriptor == descriptor;
+            return binding.kind == ResourceKind::Buffer && binding.sgpr == inst.b &&
+                   binding.descriptor == descriptor;
         });
         if (found == buffers.end())
             return Status::MemoryFault;
@@ -423,7 +499,8 @@ private:
             descriptor[k] = wave.sgpr[inst.b + k];
         }
         const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
-            return binding.sgpr == inst.b && binding.descriptor == descriptor;
+            return binding.kind == ResourceKind::Buffer && binding.sgpr == inst.b &&
+                   binding.descriptor == descriptor;
         });
         if (found == buffers.end())
             return Status::MemoryFault;

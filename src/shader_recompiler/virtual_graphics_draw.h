@@ -133,7 +133,8 @@ struct ReadOnlyBufferSet {
             return false;
         Word seen = 0;
         for (const auto& b : bindings) {
-            if (b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
+            if (b.kind > Virtual::ResourceKind::ImageHigh ||
+                b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
                 (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
                 b.count > storage.size() - b.first)
                 return false;
@@ -142,8 +143,10 @@ struct ReadOnlyBufferSet {
         return true;
     }
 
-    bool Contains(Word sgpr) const {
-        return std::ranges::any_of(bindings, [sgpr](const auto& b) { return b.sgpr == sgpr; });
+    bool Contains(Word sgpr, Virtual::ResourceKind kind = Virtual::ResourceKind::Buffer) const {
+        return std::ranges::any_of(bindings, [=](const auto& b) {
+            return b.sgpr == sgpr && b.kind == kind;
+        });
     }
 };
 
@@ -200,6 +203,10 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
     for (const auto& inst : code) {
         using Virtual::Op;
         switch (inst.op) {
+        case Op::ImageLoad2D:
+            if (!allow_reads)
+                return false;
+            break;
         case Op::BufferRead32:
         case Op::ScalarBufferRead:
         case Op::BufferTransfer:
@@ -244,6 +251,10 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
+        if (inst.op == Op::ImageLoad2D &&
+            (!resources.Contains(inst.b, Virtual::ResourceKind::ImageLow) ||
+             !resources.Contains(inst.b + 4, Virtual::ResourceKind::ImageHigh)))
+            return false;
         if ((inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
              inst.op == Op::BufferTransfer) && !resources.Contains(inst.b))
             return false;
@@ -359,7 +370,7 @@ struct CpuDrawBackend {
         std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
         std::vector<Virtual::RawBufferView> views;
         for (const auto& b : resources.bindings)
-            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr});
+            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr, b.kind});
         const auto status = state.Run(code, budget, std::span{views});
         if (!std::equal(storage.begin(), storage.end(), resources.storage.begin()))
             return std::nullopt;

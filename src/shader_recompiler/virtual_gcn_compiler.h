@@ -30,6 +30,7 @@ struct CompileResult {
     bool writes_buffer{};
     Word buffer_mask{};
     Word write_buffer_mask{};
+    Word image_mask{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -1626,6 +1627,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (store ? 32768u : 0u)};
             break;
         }
+        case Opcode::IMAGE_LOAD: {
+            const auto& image = inst.control.mimg;
+            const Word sharp = inst.src[2].code * 4;
+            if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) ||
+                sharp > ScalarRegisters - 8 || a.code >= VectorRegisters - 1 ||
+                !image.dmask || dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
+                image.da || image.r128 || image.tfe || image.lwe || image.glc || image.slc)
+                return bad();
+            result.image_mask |= 1u << (sharp / 4);
+            op = {Op::ImageLoad2D, dst.code, a.code, sharp, Mask(image.dmask)};
+            break;
+        }
         case Opcode::BUFFER_LOAD_DWORD:
         case Opcode::BUFFER_STORE_DWORD:
         case Opcode::BUFFER_ATOMIC_SWAP:
@@ -1802,6 +1815,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         result.code.push_back(op);
     }
+    // Binding slots cannot be reinterpreted across image and buffer kinds.
+    if ((result.image_mask & (result.image_mask << 1)) ||
+        (result.buffer_mask & (result.image_mask | (result.image_mask << 1))))
+        return {CompileStatus::UnsupportedOperand, 0, {}};
     return result;
 }
 

@@ -148,6 +148,34 @@ TEST(VirtualGcn, DecodesExplicitPackedFragmentExport) {
     EXPECT_EQ(wave.exports[2][0], 0x3c003a00u);
 }
 
+TEST(VirtualGcn, DecodesImageLoadAndCompactsDmask) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xF0000500u, 0x00000200u, 0xBF810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.image_mask, 1u);
+    EXPECT_EQ(program.code[0].op, Op::ImageLoad2D);
+    EXPECT_EQ(program.code[0].imm, 5u);
+    WorkgroupState group(1,0);
+    auto& wave = group.Waves()[0];
+    for (Word i = 0; i < 8; ++i)
+        wave.SetScalar(i,i+1);
+    wave.SetVector(0,0,1);
+    wave.SetVector(1,0,0);
+    Word data[] = {2,1,0,0,0,0,10,20,30,40};
+    RawBufferView bindings[] = {
+        {{1,2,3,4},data,0,ResourceKind::ImageLow},
+        {{5,6,7,8},data,4,ResourceKind::ImageHigh}};
+    ASSERT_EQ(group.Run(program.code,4,bindings),Status::Halted);
+    EXPECT_EQ(wave.vgpr[2][0],10u);
+    EXPECT_EQ(wave.vgpr[3][0],30u);
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.

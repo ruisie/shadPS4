@@ -649,6 +649,27 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for (const auto& pixel : integrated_fb)
         assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
+    // Read a specific texel through the complete descriptor and dmask contract.
+    const std::array<Word,8> image_desc{1,2,3,4,5,6,7,8};
+    const Word texels[] = {2,1,0,0,0,0,std::bit_cast<Word>(0.25f),
+                           std::bit_cast<Word>(0.5f),std::bit_cast<Word>(0.75f),
+                           std::bit_cast<Word>(1.f)};
+    const Gpu::RawBinding image_bindings[] = {
+        {{1,2,3,4},0,10,0,ResourceKind::ImageLow},
+        {{5,6,7,8},0,10,4,ResourceKind::ImageHigh}};
+    const Instruction image_fs[] = {
+        {Op::VImm,0,0,0,1},{Op::VImm,1,0,0,0},
+        {Op::ImageLoad2D,0,0,0,15},
+        {Op::Export,0,15,1,0x03020100u},{Op::Halt}};
+    const R::FragmentStage image_stage{image_fs,image_desc,{},{},{},0,{},
+                                       {image_bindings,texels}};
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,image_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status ==
+           R::DrawStatus::Success);
+    for (const auto& pixel : integrated_fb)
+        assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;

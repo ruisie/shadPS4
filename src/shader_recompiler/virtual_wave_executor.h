@@ -124,6 +124,7 @@ enum class Op : std::uint8_t {
     FloatFma,
     Interpolate,
     VectorTernary,
+    ImageLoad2D,
 };
 enum class AluFunction : unsigned {
     AddU,

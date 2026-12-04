@@ -40,7 +40,7 @@ const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU 
 const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u, LDS_TRANSFER = 46u;
 const uint SWIZZLE = 47u, SCALAR_BUFFER_READ = 48u, BUFFER_TRANSFER = 49u;
 const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE = 53u;
-const uint VECTOR_TERNARY = 54u;
+const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -1183,6 +1183,47 @@ uint step_wave(uint w) {
         }
         words[base + EXPORT_DONE] |= b;
         break;
+    case IMAGE_LOAD_2D: {
+        uint dmask=imm.x;
+        if(imm.y!=0u||dmask==0u||dmask>15u||a>=255u||b>120u||(b&3u)!=0u||
+           dst>256u-uint(bitCount(dmask)))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask))
+            return UNDEFINED_INPUT;
+        for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
+        uint low=0xffffffffu,high=0xffffffffu;
+        for(uint r=0u;r<buffer_count;++r) {
+            uint at=buffer_base+r*7u;
+            bool lo=words[at+6u]==(b|256u);
+            bool hi=words[at+6u]==((b+4u)|512u);
+            for(uint k=0u;k<4u;++k) {
+                lo=lo&&words[at+k]==words[base+SGPR+b+k];
+                hi=hi&&words[at+k]==words[base+SGPR+b+4u+k];
+            }
+            if(lo)low=at;
+            if(hi)high=at;
+        }
+        if(low==0xffffffffu||high==0xffffffffu)return MEMORY_FAULT;
+        uint first=words[low+4u],count=words[low+5u];
+        if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
+           first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
+        uint start=buffer_data+first,w=words[start],h=words[start+1u];
+        if(w==0u||h==0u||w>(count-2u)/4u/h||w*h*4u!=count-2u)
+            return MEMORY_FAULT;
+        uint offsets[64];
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uint x=read_v(base,a,lane),y=read_v(base,a+1u,lane);
+            if(x>=w||y>=h)return MEMORY_FAULT;
+            offsets[lane]=start+2u+(y*w+x)*4u;
+        }
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uint dest=dst;
+            for(uint component=0u;component<4u;++component)
+                if((dmask&(1u<<component))!=0u)
+                    write_v(base,dest++,lane,words[offsets[lane]+component]);
+        }
+        break;
+    }
     case SCALAR_BUFFER_READ:
     case BUFFER_TRANSFER: {
         uint status=step_buffer_transfer(base,exec_mask,op,dst,a,b,imm);
@@ -1504,7 +1545,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 16u || buffer_count > 32u ||
+    if (params.version != 17u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

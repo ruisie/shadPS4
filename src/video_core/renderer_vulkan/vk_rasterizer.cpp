@@ -948,6 +948,92 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             std::memcpy(result.storage.data() + first, read.ref.mapped, bytes);
             result.bindings.push_back({descriptor, first, static_cast<u32>(bytes / 4), sgpr});
         }
+        for (u32 slot = 0; slot < 32; ++slot) {
+            if (!(program.image_mask & (1u << slot)))
+                continue;
+            const u32 sgpr = slot * 4;
+            if (sgpr + 8 > user_data.size())
+                return false;
+            std::array<u32, 8> descriptor{};
+            std::copy_n(user_data.begin() + sgpr, 8, descriptor.begin());
+            const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
+            // Start with an uncompressed, single-level, nonarray 2D texture.
+            if (!sharp.Valid() || !sharp.Address() ||
+                sharp.GetType() != AmdGpu::ImageType::Color2D || sharp.NumLayers() != 1 ||
+                sharp.base_level || sharp.last_level || sharp.base_array || sharp.last_array ||
+                sharp.compression_en || sharp.interlaced || sharp.color_transform ||
+                sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
+                sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
+                return false;
+            ImageDesc desc(sharp, Shader::ImageResource{});
+            const auto expected = desc.info;
+            const u64 width = sharp.width + 1, height = sharp.height + 1;
+            const u64 count = width * height;
+            const u64 needed = 2 + count * 4;
+            const u64 remaining = max_bytes / 4 - result.storage.size();
+            if (needed > remaining || !expected.guest_size ||
+                !IsMapped(expected.guest_address, expected.guest_size) ||
+                expected.props.is_depth || expected.props.is_block || expected.size.width != width ||
+                expected.size.height != height)
+                return false;
+            u32 bpp;
+            switch (expected.pixel_format) {
+            case vk::Format::eR8G8B8A8Unorm:
+                bpp = 4;
+                break;
+            case vk::Format::eR32G32B32A32Sfloat:
+                bpp = 16;
+                break;
+            default:
+                return false;
+            }
+            for (const auto& plane : planes) {
+                if (overlaps(expected.guest_address, expected.guest_size,
+                             plane.expected.guest_address, plane.expected.guest_size))
+                    return false;
+            }
+            const auto id = texture_cache.FindImage(desc, true);
+            if (!id)
+                return false;
+            texture_cache.UpdateImage(id);
+            auto& image = texture_cache.GetImage(id);
+            if (!image.backing || image.info.guest_address != expected.guest_address ||
+                image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
+                image.info.resources.layers != 1 || image.info.resources.levels != 1 ||
+                image.info.num_samples != 1 || image.backing->num_samples != 1 ||
+                image.backing->image.image_ci.format != expected.pixel_format ||
+                image.info.pixel_format != expected.pixel_format)
+                return false;
+            GraphicsStaging read{
+                pool, pool.Request(count * bpp, VideoCore::MemoryType::HostCached, 16, true)};
+            if (!read.ref.mapped)
+                return false;
+            const vk::BufferImageCopy copy{
+                .bufferOffset = read.ref.offset,
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .imageExtent = {static_cast<u32>(width), static_cast<u32>(height), 1}};
+            runtime.DownloadImage(&image, read.ref.buffer, std::span{&copy, 1});
+            host_read();
+            read.ref.Invalidate();
+            const u32 first = static_cast<u32>(result.storage.size());
+            result.storage.push_back(static_cast<u32>(width));
+            result.storage.push_back(static_cast<u32>(height));
+            result.storage.resize(first + needed);
+            if (bpp == 16) {
+                std::memcpy(result.storage.data() + first + 2, read.ref.mapped, count * bpp);
+            } else {
+                for (u64 i = 0; i < count * 4; ++i)
+                    result.storage[first + 2 + i] =
+                        std::bit_cast<u32>(static_cast<float>(read.ref.mapped[i]) / 255.f);
+            }
+            std::array<u32, 4> low{}, high{};
+            std::copy_n(descriptor.begin(), 4, low.begin());
+            std::copy_n(descriptor.begin() + 4, 4, high.begin());
+            result.bindings.push_back({low, first, static_cast<u32>(needed), sgpr,
+                                       V::ResourceKind::ImageLow});
+            result.bindings.push_back({high, first, static_cast<u32>(needed), sgpr + 4,
+                                       V::ResourceKind::ImageHigh});
+        }
         return true;
     };
     if (!snapshot(vs, vertex.user_data, vertex_buffers) ||
@@ -1158,7 +1244,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         virtual_compute_code = std::move(cache);
     }
     const auto& compiled = virtual_compute_code->program;
-    if (!compiled || !compiled.raw_buffer_sgpr || !compiled.writes_buffer ||
+    if (!compiled || compiled.image_mask || !compiled.raw_buffer_sgpr || !compiled.writes_buffer ||
         !compiled.buffer_mask || (compiled.buffer_mask & ~15u)) {
         return false;
     }
