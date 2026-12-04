@@ -57,6 +57,8 @@ jobs:
         run: |
           glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_wave_reference.comp -o virtual-wave.spv
           spirv-val --target-env vulkan1.1 virtual-wave.spv
+          glslangValidator -V --target-env vulkan1.1 -DCOOPERATIVE_WAVE=1 src/video_core/host_shaders/virtual_wave_reference.comp -o virtual-cooperative.spv
+          spirv-val --target-env vulkan1.1 virtual-cooperative.spv
           glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_fragment_raster.comp -o virtual-raster.spv
           spirv-val --target-env vulkan1.1 virtual-raster.spv
           glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_fragment_merger.comp -o virtual-merger.spv
@@ -78,3 +80,4 @@ jobs:
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
           ./virtual-wave-test virtual-wave.spv virtual-raster.spv virtual-merger.spv
+          ./virtual-wave-test virtual-cooperative.spv virtual-raster.spv virtual-merger.spv

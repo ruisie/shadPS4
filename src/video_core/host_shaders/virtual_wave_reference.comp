@@ -5,9 +5,13 @@
 // Serial GPU reference backend for the Virtual::Instruction subset.
 // One invocation schedules one complete guest workgroup. Deliberately
 // independent of hardware subgroup topology; not a production fast path.
+#ifdef COOPERATIVE_WAVE
+layout(local_size_x = 64) in;
+#else
 layout(local_size_x = 1) in;
+#endif
 layout(std430, set = 0, binding = 0) readonly buffer Program { uint code[]; };
-layout(std430, set = 0, binding = 1) buffer State { uint words[]; };
+layout(std430, set = 0, binding = 1) coherent buffer State { uint words[]; };
 layout(push_constant) uniform Dispatch {
     uint version;
     uint groups;
@@ -663,8 +667,127 @@ uint resolve_barrier() {
     return ADVANCED;
 }
 
+#ifdef COOPERATIVE_WAVE
+// Workgroup-wide rendezvous, not a hardware subgroup operation. Lane-local
+// writes have disjoint addresses; only the leader publishes definedness,
+// VCC, EXEC and PC after all lane writes are visible.
+shared uint cooperative_status;
+shared uint selected_wave;
+shared uint lane_predicate[64];
+
+void rendezvous() {
+    memoryBarrierBuffer();
+    barrier();
+}
+
+uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    if (op == V_IMM || op == LANE_ID) return dst < 256u ? ADVANCED : INVALID;
+    if (op == V_MOVE) {
+        if (dst >= 256u || b > 1u || (b != 0u ? a >= 128u : a >= 256u)) return INVALID;
+        if (b != 0u ? (!empty_mask(mask) && !s_defined(base, a)) :
+                      !defined_mask(base, a, mask)) return UNDEFINED_INPUT;
+        return ADVANCED;
+    }
+    if (op == V_ADD || op == V_ADD_CARRY || op == V_CMP_EQ) {
+        if (a >= 256u || b >= 256u || (op != V_CMP_EQ && dst >= 256u)) return INVALID;
+        return defined_mask(base,a,mask) && defined_mask(base,b,mask) ? ADVANCED : UNDEFINED_INPUT;
+    }
+    if (op == V_SHIFT_LEFT) {
+        if (dst >= 256u || a >= 256u || b > 2u || imm.y != 0u ||
+            (b == 1u && imm.x >= 128u) || (b == 2u && imm.x >= 256u)) return INVALID;
+        if (!defined_mask(base,a,mask) ||
+            (b == 1u && !empty_mask(mask) && !s_defined(base,imm.x)) ||
+            (b == 2u && !defined_mask(base,imm.x,mask))) return UNDEFINED_INPUT;
+        return ADVANCED;
+    }
+    bool cmp = op == V_COMPARE;
+    uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
+    if (imm.y != 0u || imm.x >= 4096u || (!cmp && f > 26u) ||
+        (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
+        !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
+    bool needs_flag = !cmp && (f == 4u || f == 5u || f == 22u);
+    if (!empty_mask(mask) &&
+        (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
+         (needs_flag && words[base + VCC_DEFINED] != 3u))) return UNDEFINED_INPUT;
+    return ADVANCED;
+}
+
+void cooperative_step(uint w) {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = wave_base(w);
+    uint pc = words[base + PC];
+    uvec2 valid = valid_mask(w), mask = get_mask(base + EXEC);
+    // All lanes read immutable instruction/control data before the leader
+    // can advance PC or mutate the wave in the scalar fallback.
+    bool valid_pc = pc < params.instructions && empty_mask(mask & ~valid);
+    uint op = valid_pc ? code[pc * 6u] : 0xffffffffu;
+    bool parallel_op = op == V_IMM || op == LANE_ID || op == V_MOVE ||
+                       op == V_ADD || op == V_ADD_CARRY || op == V_CMP_EQ ||
+                       op == V_SHIFT_LEFT || op == V_ALU || op == V_COMPARE;
+    rendezvous();
+    if (!parallel_op) {
+        if (lane == 0u) cooperative_status = step_wave(w);
+        rendezvous();
+        return;
+    }
+    uint offset = pc * 6u;
+    uint dst = code[offset+1u], a = code[offset+2u], b = code[offset+3u];
+    uvec2 imm = uvec2(code[offset+4u],code[offset+5u]);
+    if (lane == 0u) cooperative_status = validate_parallel(op,base,mask,dst,a,b,imm);
+    rendezvous();
+    if (cooperative_status != ADVANCED) return;
+
+    uint f = imm.x & 255u;
+    bool compare = op == V_CMP_EQ || op == V_COMPARE;
+    bool write_vcc = compare || op == V_ADD_CARRY ||
+                     (op == V_ALU && (f == 0u || f == 1u || f == 4u || f == 5u));
+    uint value = 0u;
+    bool predicate = false;
+    if (lane_set(mask,lane)) {
+        if (op == V_IMM || op == LANE_ID) value = op == LANE_ID ? lane : imm.x;
+        else if (op == V_MOVE) value = b != 0u ? words[base+SGPR+a] : read_v(base,a,lane);
+        else if (op == V_ADD || op == V_ADD_CARRY || op == V_CMP_EQ) {
+            uint lhs = read_v(base,a,lane), rhs = read_v(base,b,lane);
+            value = lhs + rhs;
+            predicate = compare ? lhs == rhs : value < lhs;
+        } else if (op == V_SHIFT_LEFT) {
+            uint shift = b == 0u ? imm.x : b == 1u ? words[base+SGPR+imm.x] : read_v(base,imm.x,lane);
+            value = read_v(base,a,lane) << (shift & 31u);
+        } else {
+            uint lhs = read_operand(base,(imm.x>>8u)&3u,a,lane,mask);
+            uint rhs = read_operand(base,(imm.x>>10u)&3u,b,lane,mask);
+            if (compare) predicate = eval_compare(f&7u,(f&8u)!=0u,lhs,rhs);
+            else {
+                uvec3 v = eval_alu(f,lhs,rhs,lane_set(get_mask(base+VCC),lane),true);
+                value = v.x;
+                predicate = v.y != 0u;
+            }
+        }
+        if (!compare) words[base + VGPR + dst*64u + lane] = value;
+    }
+    lane_predicate[lane] = uint(predicate);
+    rendezvous();
+    if (lane == 0u) {
+        if (!compare) {
+            uint at = base+VGPR_DEFINED+dst*2u;
+            put_mask(at,get_mask(at)|mask);
+        }
+        if (write_vcc) {
+            uvec2 bits = uvec2(0u);
+            for (uint l=0u;l<64u;++l)
+                if (lane_predicate[l]!=0u) bits[l>>5u] |= 1u<<(l&31u);
+            put_mask(base+VCC,bits);
+            words[base+VCC_DEFINED] = 3u;
+            if (op == V_COMPARE && (f&16u)!=0u) put_mask(base+EXEC,bits);
+        }
+        words[base+PC] = pc+1u;
+    }
+    rendezvous();
+}
+#endif
+
 void main() {
-    uint group = params.buffer_words != 0u ? params.serial_group : gl_GlobalInvocationID.x;
+    uint group = params.buffer_words != 0u ? params.serial_group : gl_WorkGroupID.x;
     if (group >= params.groups || params.invocations == 0u || params.invocations > 1024u ||
         params.lds_words > 16384u) return;
     wave_count = (params.invocations + 63u) / 64u;
@@ -673,7 +796,7 @@ void main() {
     group_base = group * stride;
     lds_base = group_base + 3u + wave_count * WAVE_WORDS;
     if (params.groups > uint(words.length()) / stride) {
-        words[group_base] = INVALID;
+        if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
         return;
     }
     buffer_base = stride * params.groups;
@@ -685,12 +808,37 @@ void main() {
         (params.buffer_words == 0u && (params.serial_group != 0u || params.buffer_count != 0u)) ||
         params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
-        words[group_base] = INVALID;
+        if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
         return;
     }
     buffer_data = buffer_base + 7u * buffer_count;
     uint result = words[group_base];
     if (result != ADVANCED && result != BUDGET) return;
+#ifdef COOPERATIVE_WAVE
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) cooperative_status = resolve_barrier();
+    rendezvous();
+    for (uint i=0u; i<params.budget && cooperative_status==ADVANCED; ++i) {
+        if (lane == 0u) {
+            selected_wave = wave_count;
+            for (uint attempt=0u; attempt<wave_count; ++attempt) {
+                uint w = words[group_base+1u];
+                words[group_base+1u] = (w+1u)%wave_count;
+                uint base = wave_base(w);
+                if (words[base+DONE]!=0u || words[base+WAITING]!=0u) continue;
+                selected_wave = w;
+                break;
+            }
+        }
+        rendezvous();
+        if (selected_wave < wave_count) cooperative_step(selected_wave);
+        // Ensure all workers have consumed the old status before resolving it.
+        rendezvous();
+        if (lane == 0u && cooperative_status == ADVANCED) cooperative_status = resolve_barrier();
+        rendezvous();
+    }
+    if (lane == 0u) words[group_base] = cooperative_status == ADVANCED ? BUDGET : cooperative_status;
+#else
     result = resolve_barrier();
     for (uint i = 0u; i < params.budget && result == ADVANCED; ++i) {
         for (uint attempt = 0u; attempt < wave_count; ++attempt) {
@@ -704,4 +852,5 @@ void main() {
         if (result == ADVANCED) result = resolve_barrier();
     }
     words[group_base] = result == ADVANCED ? BUDGET : result;
+#endif
 }

@@ -12,7 +12,11 @@ public:
     using Dispatch = Shader::Virtual::Gpu::Dispatch;
 
     VkResult Initialize(VkDevice dev, PFN_vkGetDeviceProcAddr get, VkPhysicalDeviceLimits caps,
-                        std::span<const std::uint32_t> spirv) {
+                        std::span<const std::uint32_t> spirv, bool cooperative = false) {
+        if (cooperative && (caps.maxComputeWorkGroupInvocations < 64 ||
+                            caps.maxComputeWorkGroupSize[0] < 64)) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         return kernel.Initialize(dev, get, caps, spirv, sizeof(Dispatch));
     }
 
