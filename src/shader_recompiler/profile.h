@@ -44,6 +44,7 @@ struct Profile {
     bool supports_workgroup_explicit_memory_layout{};
     bool supports_amd_shader_explicit_vertex_parameter{};
     bool supports_fragment_shader_barycentric{};
+    bool supports_fragment_quad_control{};
     bool supports_shader_subgroup_clock{};
     bool has_broken_spirv_clamp{};
     bool lower_left_origin_mode{};
@@ -55,6 +56,31 @@ struct Profile {
     bool supports_shader_stencil_export{};
     bool fast_shader_math{};
     bool support_bda{};
+    bool direct_memory_access_enabled{};
+    // The compute pipeline can explicitly require wave64 even on a native wave32 device.
+    bool force_compute_wave64{};
+    bool supports_compute_subgroup_arithmetic{};
+    bool supports_fragment_subgroup_arithmetic{};
+    bool supports_vertex_subgroup_arithmetic{};
+    bool supports_tess_control_subgroup_arithmetic{};
+    bool supports_tess_eval_subgroup_arithmetic{};
+    bool supports_geometry_subgroup_arithmetic{};
+    bool supports_fragment_stores_and_atomics{};
+    bool supports_vertex_pipeline_stores_and_atomics{};
+
+    constexpr bool CanUseRuntimeAddressing(bool is_fragment, bool is_compute) const {
+        return direct_memory_access_enabled && support_bda && support_int64 &&
+               (is_compute || (is_fragment ? supports_fragment_stores_and_atomics
+                                           : supports_vertex_pipeline_stores_and_atomics));
+    }
+
+    constexpr Profile ForCompute() const {
+        Profile result = *this;
+        if (force_compute_wave64) {
+            result.subgroup_size = 64;
+        }
+        return result;
+    }
 
     bool operator==(const Profile&) const = default;
 };

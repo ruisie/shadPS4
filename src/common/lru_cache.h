@@ -39,7 +39,8 @@ public:
 
     void Touch(ObjectType& obj, TickType tick) {
         Node& node = FromObject(obj);
-        if (node.tick >= tick) {
+        // A freed node must not be reattached by a stale touch.
+        if (!node.linked || node.tick >= tick) {
             return;
         }
         node.tick = tick;

@@ -37,6 +37,7 @@ Inst::~Inst() {
 
 bool Inst::MayHaveSideEffects() const noexcept {
     switch (op) {
+    case Opcode::KeepAlive:
     case Opcode::Barrier:
     case Opcode::WorkgroupMemoryBarrier:
     case Opcode::DeviceMemoryBarrier:
@@ -82,6 +83,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::BufferAtomicSwap32:
     case Opcode::BufferAtomicCmpSwap32:
     case Opcode::BufferAtomicFCmpSwap32:
+    case Opcode::FragmentLdsStore:
     case Opcode::WriteSharedU16:
     case Opcode::WriteSharedU32:
     case Opcode::WriteSharedU64:
@@ -129,6 +131,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::DebugPrint:
     case Opcode::EmitVertex:
     case Opcode::EmitPrimitive:
+    case Opcode::SerialOrderedCount:
         return true;
     default:
         return false;

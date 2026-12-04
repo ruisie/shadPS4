@@ -489,6 +489,31 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
         blit_helper->ReinterpretColorAsMsDepth(
             dst->info.size.width, dst->info.size.height, actual_dst_samples, src->info.pixel_format,
             dst->info.pixel_format, src->GetImage(), dst->GetImage());
+    } else if (src->info.pixel_format == vk::Format::eD32Sfloat &&
+               src->info.num_samples == 4 &&
+               src->backing->image.image_ci.samples == vk::SampleCountFlagBits::e4 &&
+               dst->info.pixel_format == vk::Format::eR32G32B32A32Sfloat &&
+               dst->info.num_samples == 1 &&
+               src->info.size == dst->info.size && src->info.size.depth == 1 &&
+               src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
+               src->info.resources.layers == 1 && dst->info.resources.layers == 1) {
+        // Inverse of the color-channel-to-depth-sample path, with no averaged resolve.
+        scheduler.EndRendering();
+        SetBackingSamples(dst, 1, false);
+        bool needs_flush = Transit(src, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                   vk::PipelineStageFlagBits2::eFragmentShader,
+                                   vk::AccessFlagBits2::eShaderRead);
+        needs_flush |= Transit(dst, vk::ImageLayout::eColorAttachmentOptimal,
+                               vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                               vk::AccessFlagBits2::eColorAttachmentWrite);
+        if (needs_flush) {
+            FlushBarriers();
+        }
+        blit_helper->ReinterpretMsDepthAsColor(dst->info.size.width, dst->info.size.height,
+                                               src->info.pixel_format, dst->info.pixel_format,
+                                               src->GetImage(), dst->GetImage());
+        dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
     } else {
         LOG_WARNING(Render_Vulkan, "Unimplemented depth overlap copy");
     }

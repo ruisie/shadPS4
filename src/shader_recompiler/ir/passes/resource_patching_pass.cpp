@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include "core/emulator_settings.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -299,17 +300,17 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
         case IR::Opcode::ImageSampleRaw: {
             IR::F32 fmaskx = ir.BitCast<IR::F32>(ir.Imm32(0x76543210));
             IR::F32 fmasky = ir.BitCast<IR::F32>(ir.Imm32(0xfedcba98));
-            inst.ReplaceUsesWith(ir.CompositeConstruct(fmaskx, fmasky));
+            inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(fmaskx, fmasky));
             return;
         }
         case IR::Opcode::ImageQueryLod:
-            inst.ReplaceUsesWith(ir.Imm32(1));
+            inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(ir.Imm32(1.f), ir.Imm32(1.f)));
             return;
         case IR::Opcode::ImageQueryDimensions: {
             IR::Value dims = ir.CompositeConstruct(ir.Imm32(static_cast<u32>(image.width)),  // x
                                                    ir.Imm32(static_cast<u32>(image.height)), // y
                                                    ir.Imm32(1), ir.Imm32(1)); // depth, mip
-            inst.ReplaceUsesWith(dims);
+            inst.ReplaceUsesWithAndRemove(dims);
 
             // Track FMask resource to do specialization.
             descriptors.Add(FMaskResource{
@@ -456,6 +457,15 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     });
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+
+    if (inst.GetOpcode() == IR::Opcode::SerialOrderedCount) {
+        inst.SetArg(0, IR::Value{binding});
+        descriptors.Add(BufferResource{
+            .used_types = IR::Type::U32,
+            .buffer_type = BufferType::OrderedCountDispatch,
+        });
+        return;
+    }
 
     if (inst.GetOpcode() == IR::Opcode::DataAppend || inst.GetOpcode() == IR::Opcode::DataConsume) {
         RemoveAppendBufferLaneOffset(inst);
@@ -692,8 +702,9 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         // The offsets are six-bit signed integers: X=[5:0], Y=[13:8], and Z=[21:16].
         IR::Value arg = get_addr_reg(addr_reg++);
         if (const IR::Inst* offset_inst = arg.TryInst()) {
-            ASSERT(offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32);
-            arg = offset_inst->Arg(0);
+            arg = offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32
+                      ? offset_inst->Arg(0)
+                      : IR::Value{ir.BitCast<IR::U32>(IR::F32{arg})};
         }
 
         const auto read = [&](u32 off) -> IR::U32 {
@@ -854,12 +865,21 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     const auto& image_res = info.images[binding_index];
     auto image = image_res.GetSharp(info);
 
+    // The view type picks which address registers get used below. Keep all of them alive so the
+    // resources the shader needs, like the flatbuf, are the same for every view type.
+    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    const bool is_sample = inst.GetOpcode() == IR::Opcode::ImageSampleRaw;
+    for (u32 arg = is_sample ? 2 : 1; arg <= (is_sample ? 5 : 1); ++arg) {
+        if (inst.Arg(arg).TryInst()) {
+            ir.KeepAlive(inst.Arg(arg));
+        }
+    }
+
     // Sample instructions must be handled separately using address register data.
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (is_sample) {
         return PatchImageSampleArgs(inst, info, image_res, image);
     }
 
-    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     auto inst_info = inst.Flags<IR::TextureInstInfo>();
     const auto view_type = image.GetViewType(image_res.is_array);
 
@@ -947,6 +967,18 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     Descriptors descriptors{info};
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
+        // Only lower constant-buffer loads whose descriptor cannot be flattened.
+        // Honor the existing explicit DMA opt-in and BDA capability checks.
+        if (inst.GetOpcode() == IR::Opcode::ReadConstBuffer &&
+            !inst.Flags<IR::BufferInstInfo>().sharp_source &&
+            profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                            info.sw_stage == SwStage::Compute) &&
+            ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
+            inst.ReplaceOpcode(IR::Opcode::ReadConstBufferDma);
+            inst.SetFlags(u64{0});
+            continue;
+        }
         if (IsBufferInstruction(inst)) {
             PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {

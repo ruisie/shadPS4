@@ -4,6 +4,8 @@
 #pragma once
 
 #include <deque>
+#include <mutex>
+#include <unordered_map>
 #include <boost/container/small_vector.hpp>
 
 #include "common/enum.h"
@@ -11,7 +13,7 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
-#include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/gpu_write_ranges.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "video_core/texture_cache/image.h"
 
@@ -90,12 +92,22 @@ public:
     }
 
     void TickFrame();
+    void MapMemory(VAddr addr, u64 size);
+    void UnmapMemory(VAddr addr, u64 size);
+    bool IsFullyUnmapped(VAddr addr, u64 size);
 
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false);
 
     /// Unmark a region as modified from the GPU.
     void UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write = false);
+
+    // Track validity of asynchronous texture readbacks under the same lock
+    // as GPU buffer writes and CPU invalidation.
+    PendingImageReadbacks::Ticket BeginImageReadback(VAddr addr, u64 size);
+    void InvalidateImageReadbacks(VAddr addr, u64 size);
+    void CompleteImageReadback(const PendingImageReadbacks::Ticket& ticket, VAddr addr,
+                               const u8* data, bool discard_buffer_cache);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool async = false,
@@ -120,6 +132,9 @@ public:
     /// Mark region as modified from the GPU
     void MarkRegionAsGpuModified(VAddr addr, size_t size);
 
+    // Re-stamp a writable guest buffer after the command that writes it is recorded.
+    void StampGpuWrite(VAddr addr, u64 size);
+
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
 
@@ -143,8 +158,9 @@ private:
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+    void ReleaseUnmappedMemory();
 
-    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
+    bool DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
@@ -163,7 +179,9 @@ private:
     StreamBuffer stream_buffer;
     Buffer gds_buffer;
     std::unique_ptr<Buffer> null_index_buffer;
-    RangeSet gpu_modified_ranges;
+    std::mutex gpu_write_mutex;
+    GpuWriteRanges gpu_modified_ranges;
+    PendingImageReadbacks pending_image_readbacks;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
@@ -185,6 +203,10 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    std::unordered_map<VkDeviceMemory, u64> backing_blocks;
+    std::mutex unmapped_mutex;
+    RangeSet unmapped_ranges;
+    bool release_pending{};
 
     u32 arena_memory_type_index{};
     u32 block_size{};

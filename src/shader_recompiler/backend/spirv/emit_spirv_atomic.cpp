@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+#include "shader_recompiler/ir/shared_memory.h"
+#include "shader_recompiler/ir/microinstruction.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
 namespace Shader::Backend::SPIRV {
@@ -184,8 +186,11 @@ Id EmitSharedAtomicAnd64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicAnd);
 }
 
-Id EmitSharedAtomicOr32(EmitContext& ctx, Id offset, Id value) {
-    return SharedAtomicB32(ctx, offset, value, &Sirit::Module::OpAtomicOr);
+Id EmitSharedAtomicOr32(EmitContext& ctx, IR::Inst* inst, Id offset, Id value) {
+    const bool scratch = inst->Flags<SharedMemory::Flags>().is_scratch.Value();
+    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32, scratch);
+    const auto [scope, semantics] = SharedAtomicArgs(ctx);
+    return ctx.OpAtomicOr(ctx.U32[1], pointer, scope, semantics, value);
 }
 
 Id EmitSharedAtomicOr64(EmitContext& ctx, Id offset, Id value) {
@@ -371,6 +376,94 @@ Id EmitDataAppend(EmitContext& ctx, Id gds_dw_offset, Id exec) {
 
 Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec) {
     UNREACHABLE_MSG("SPIR-V Instruction");
+}
+
+Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offset,
+                          Id value, Id exec) {
+    const auto [x, y, z] = ctx.runtime_info.hw.cs.workgroup_size;
+    const u32 waves = (x * y * z + 63) / 64;
+    if (ctx.profile.subgroup_size != 64 || waves > 1) {
+        // Each logical wave owns two scratch dwords. Elect its first active
+        // lane, then execute exactly one atomic per nonempty wave in guest
+        // wave order. All invocations encounter every barrier.
+        const auto index = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+        const auto wave = ctx.OpShiftRightLogical(ctx.U32[1], index, ctx.ConstU32(6u));
+        const auto lane = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(63u));
+        const auto base = ctx.OpShiftLeftLogical(ctx.U32[1], wave, ctx.ConstU32(3u));
+        const auto sentinel = ctx.ConstU32(~0u);
+        const auto first_ptr = ctx.EmitSharedMemoryAccess(base, PointerType::U32, true);
+        const auto result_ptr = ctx.EmitSharedMemoryAccess(
+            ctx.OpIAdd(ctx.U32[1], base, ctx.ConstU32(4u)), PointerType::U32, true);
+        const auto init = ctx.OpLabel();
+        const auto initialized = ctx.OpLabel();
+        ctx.OpSelectionMerge(initialized, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(ctx.OpIEqual(ctx.U1[1], lane, ctx.u32_zero_value), init, initialized);
+        ctx.AddLabel(init);
+        ctx.OpStore(first_ptr, sentinel);
+        ctx.OpStore(result_ptr, ctx.u32_zero_value);
+        ctx.OpBranch(initialized);
+        ctx.AddLabel(initialized);
+        EmitBarrier(ctx);
+        const auto [wg_scope, wg_semantics] = SharedAtomicArgs(ctx);
+        const auto candidate = ctx.OpSelect(ctx.U32[1], exec, lane, sentinel);
+        ctx.OpAtomicUMin(ctx.U32[1], first_ptr, wg_scope, wg_semantics, candidate);
+        EmitBarrier(ctx);
+        const auto first = ctx.OpLoad(ctx.U32[1], first_ptr);
+        const auto elected = ctx.OpIEqual(ctx.U1[1], lane, first);
+        const auto ordered_semantics = ctx.ConstU32(static_cast<u32>(
+            spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory |
+            spv::MemorySemanticsMask::UniformMemory));
+        for (u32 w = 0; w < waves; ++w) {
+            const auto yes = ctx.OpLabel();
+            const auto done = ctx.OpLabel();
+            const auto execute = ctx.OpLogicalAnd(ctx.U1[1], elected,
+                ctx.OpIEqual(ctx.U1[1], wave, ctx.ConstU32(w)));
+            ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
+            ctx.OpBranchConditional(execute, yes, done);
+            ctx.AddLabel(yes);
+            const auto ptr = ctx.EmitBufferAccess(handle, offset, PointerType::U32);
+            const auto [device_scope, semantics] = BufferAtomicArgs(ctx);
+            const auto result = inst->Flags<u32>() != 0
+                ? ctx.OpAtomicExchange(ctx.U32[1], ptr, device_scope, semantics, value)
+                : ctx.OpAtomicIAdd(ctx.U32[1], ptr, device_scope, semantics, value);
+            ctx.OpStore(result_ptr, result);
+            ctx.OpBranch(done);
+            ctx.AddLabel(done);
+            ctx.OpControlBarrier(wg_scope, wg_scope, ordered_semantics);
+        }
+        const auto previous = ctx.OpLoad(ctx.U32[1], result_ptr);
+        EmitBarrier(ctx);
+        return previous;
+    }
+    const auto scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup));
+    const auto ballot = ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, exec);
+    const auto all = ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, ctx.true_value);
+    const auto nonempty = ctx.OpGroupNonUniformBallotBitCount(
+        ctx.U32[1], scope, spv::GroupOperation::Reduce, ballot);
+    const auto active = ctx.OpINotEqual(ctx.U1[1], nonempty, ctx.u32_zero_value);
+    // FindLSB is undefined for an empty mask. Use the first participating host lane
+    // as the broadcast source when guest EXEC is empty, but perform no atomic.
+    const auto safe_ballot = ctx.OpSelect(ctx.U32[4], active, ballot, all);
+    const auto first = ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], scope, safe_ballot);
+    const auto elected = ctx.OpLogicalAnd(ctx.U1[1], exec,
+        ctx.OpIEqual(ctx.U1[1], first, EmitLaneId(ctx)));
+    const auto yes = ctx.OpLabel();
+    const auto no = ctx.OpLabel();
+    const auto merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(elected, yes, no);
+    ctx.AddLabel(yes);
+    const auto ptr = ctx.EmitBufferAccess(handle, offset, PointerType::U32);
+    const auto [device_scope, semantics] = BufferAtomicArgs(ctx);
+    const auto result = inst->Flags<u32>() != 0
+        ? ctx.OpAtomicExchange(ctx.U32[1], ptr, device_scope, semantics, value)
+        : ctx.OpAtomicIAdd(ctx.U32[1], ptr, device_scope, semantics, value);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(no);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(merge);
+    const auto previous = ctx.OpPhi(ctx.U32[1], result, yes, ctx.u32_zero_value, no);
+    return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], scope, previous, first);
 }
 
 static Id FMinMaxFallback(EmitContext& ctx, Id ptr, Id value, bool is_min) {

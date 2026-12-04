@@ -109,6 +109,7 @@ struct SwTessControlRuntimeInfo {
     bool offchip_lds_enable;
     u32 ls_stride;
     u32 hs_output_base;
+    bool dynamic_hs;
 
     bool operator==(const SwTessControlRuntimeInfo&) const = default;
 
@@ -133,6 +134,7 @@ struct SwTessEvalRuntimeInfo {
     AmdGpu::TessellationType tess_type;
     AmdGpu::TessellationTopology tess_topology;
     AmdGpu::TessellationPartitioning tess_partitioning;
+    bool offchip_lds_enable;
 
     bool operator==(const SwTessEvalRuntimeInfo&) const noexcept = default;
 };
@@ -250,9 +252,12 @@ struct HwComputeRuntimeInfo {
     u32 shared_memory_size;
     std::array<u32, 3> workgroup_size;
     std::array<bool, 3> tgid_enable;
+    bool tg_size_en;
 
     bool operator==(const HwComputeRuntimeInfo& other) const noexcept {
-        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
+        return shared_memory_size == other.shared_memory_size &&
+               workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable &&
+               tg_size_en == other.tg_size_en;
     }
 };
 

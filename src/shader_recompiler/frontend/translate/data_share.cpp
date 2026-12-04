@@ -3,6 +3,7 @@
 
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/reg.h"
+#include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 
 namespace Shader::Gcn {
@@ -78,6 +79,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(16, false, false, false, inst);
     case Opcode::DS_CONSUME:
         return DS_CONSUME(inst);
+    case Opcode::DS_ORDERED_COUNT:
+        return DS_ORDERED_COUNT(inst);
     case Opcode::DS_APPEND:
         return DS_APPEND(inst);
     case Opcode::DS_WRITE_B16:
@@ -103,6 +106,15 @@ void Translator::EmitDataShare(const GcnInst& inst) {
 
 void Translator::V_READFIRSTLANE_B32(const GcnInst& inst) {
     const IR::U32 value{GetSrc(inst.src[0])};
+    if (info.hw_stage == HwStage::Compute && profile.subgroup_size < 64) {
+        // Keep EXEC explicit so the wave64 lowering can choose the first active
+        // logical guest lane even when it belongs to the second native subgroup.
+        const auto mask = ir.Ballot(ir.GetExec());
+        const auto first = ir.FindILsb(mask);
+        const IR::U32 lane{ir.Select(ir.IEqual(mask, ir.Imm64(u64{0})), ir.Imm32(0), first)};
+        SetDst(inst.dst[0], ir.ReadLane(value, lane));
+        return;
+    }
     SetDst(inst.dst[0], ir.ReadFirstLane(value));
 }
 
@@ -231,6 +243,21 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
+        if (linear_quad_lds && !is_gds && (bit_size == 32 || bit_size == 64)) {
+            const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
+            const auto write = [&](u32 imm, IR::VectorReg reg) {
+                const IR::U32 address = ir.IAdd(addr, ir.Imm32(imm));
+                WriteLinearQuadLds(address, ir.GetVectorReg(reg));
+                if (bit_size == 64) {
+                    WriteLinearQuadLds(ir.IAdd(address, ir.Imm32(4)), ir.GetVectorReg(reg + 1));
+                }
+            };
+            write(is_pair ? inst.control.ds.offset0 * stride : offset, data0);
+            if (is_pair) {
+                write(inst.control.ds.offset1 * stride, data1);
+            }
+            return;
+        }
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(GetScratchVgpr(offset), ir.GetVectorReg(data0));
@@ -281,6 +308,21 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
+        if (linear_quad_lds && !is_gds && (bit_size == 32 || bit_size == 64)) {
+            const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
+            const auto read = [&](u32 imm) {
+                const IR::U32 address = ir.IAdd(addr, ir.Imm32(imm));
+                ir.SetVectorReg(dst_reg++, ReadLinearQuadLds(address));
+                if (bit_size == 64) {
+                    ir.SetVectorReg(dst_reg++, ReadLinearQuadLds(ir.IAdd(address, ir.Imm32(4))));
+                }
+            };
+            read(is_pair ? inst.control.ds.offset0 * stride : offset);
+            if (is_pair) {
+                read(inst.control.ds.offset1 * stride);
+            }
+            return;
+        }
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(dst_reg, ir.GetVectorReg(GetScratchVgpr(offset)));
@@ -326,6 +368,39 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     }
 }
 
+// Snapshot each quad lane's effective address and value at the dominating,
+// unconditional write. Later reads need no subgroup operation, so they can
+// execute in a divergent branch or loop without reading inactive lanes.
+void Translator::WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data) {
+    if (dynamic_quad_lds) {
+        ir.FragmentLdsStore(addr, data, ir.GetExec());
+        return;
+    }
+    const IR::U32 active{ir.Select(ir.GetExec(), ir.Imm32(1), ir.Imm32(0))};
+    const auto aligned = ir.BitwiseAnd(addr, ir.Imm32(~3u));
+    for (u32 lane = 0; lane < 4; ++lane) {
+        const auto index = ir.Imm32(lane);
+        quad_lds_stores.push_back({ir.QuadBroadcast(aligned, index),
+                                   ir.QuadBroadcast(data, index),
+                                   ir.QuadBroadcast(active, index)});
+    }
+}
+
+IR::U32 Translator::ReadLinearQuadLds(const IR::U32& addr) {
+    if (dynamic_quad_lds) {
+        return ir.FragmentLdsLoad(addr);
+    }
+    IR::U32 result = ir.Imm32(0);
+    const auto aligned = ir.BitwiseAnd(addr, ir.Imm32(~3u));
+    const auto valid = ir.ILessThan(addr, ir.Imm32(64u * 1024u), false);
+    for (const auto& [stored_addr, stored_data, stored_active] : quad_lds_stores) {
+        const auto hit = ir.LogicalAnd(ir.IEqual(aligned, stored_addr),
+                                      ir.INotEqual(stored_active, ir.Imm32(0)));
+        result = IR::U32{ir.Select(hit, stored_data, result)};
+    }
+    return IR::U32{ir.Select(valid, result, ir.Imm32(0))};
+}
+
 void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
     const u8 offset0 = inst.control.ds.offset0;
     const u8 offset1 = inst.control.ds.offset1;
@@ -338,8 +413,21 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
             const IR::U32 id_in_quad = ir.BitwiseAnd(lane_id, ir.Imm32(3));
             const IR::U32 base = ir.ShiftLeftLogical(id_in_quad, ir.Imm32(1));
             const IR::U32 sel = ir.BitFieldExtract(ir.Imm32(offset0), base, ir.Imm32(2));
-            const IR::U32 quad_base = ir.BitwiseAnd(lane_id, ir.Imm32(~3u));
-            SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, sel)));
+            if (info.hw_stage == HwStage::Fragment) {
+                // Quad swizzles are quad communication, not generic subgroup
+                // shuffles. Use constant broadcast indices even when each lane
+                // selects a different source, so helper lanes participate.
+                IR::U32 result = ir.Imm32(0);
+                for (u32 i = 0; i < 4; ++i) {
+                    const auto index = ir.Imm32(i);
+                    result = IR::U32{ir.Select(ir.IEqual(sel, index),
+                                               ir.QuadBroadcast(src, index), result)};
+                }
+                SetDst(inst.dst[0], result);
+            } else {
+                const IR::U32 quad_base = ir.BitwiseAnd(lane_id, ir.Imm32(~3u));
+                SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, sel)));
+            }
         }
     } else {
         const u8 and_mask = (offset0 & 0x1f) | (~u8{0} << 5);
@@ -373,6 +461,24 @@ void Translator::DS_CONSUME(const GcnInst& inst) {
     const IR::U32 gds_offset = ir.IAdd(base, ir.Imm32(inst_offset));
     const IR::U32 prev = ir.DataConsume(ir.ShiftRightLogical(gds_offset, ir.Imm32(2u)));
     SetDst(inst.dst[0], prev);
+}
+
+void Translator::DS_ORDERED_COUNT(const GcnInst& inst) {
+    const u32 flags = (u32(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
+    const u32 op = (flags >> 12) & 3;
+    ASSERT_MSG(info.hw_stage == HwStage::Compute, "Ordered count requires compute");
+    const auto [x, y, z] = runtime_info.hw.cs.workgroup_size;
+    // Multiple guest waves are handled by ordered workgroup-wide election
+    // when the structured IR proves that all invocations reach the site.
+    ASSERT_MSG(profile.subgroup_size > 0 && profile.subgroup_size <= 64 &&
+                   u64{x} * y * z > 0 && u64{x} * y * z <= 1024 &&
+                   (flags & 0x100) && ((flags >> 10) & 3) == 0 && op <= 1,
+               "Unsupported ordered-count mode: {:#x}", flags);
+    info.serial_ordered_count = true;
+    const IR::U32 base = ir.BitFieldExtract(ir.GetM0(), ir.Imm32(16), ir.Imm32(16));
+    const IR::U32 offset = ir.IAdd(base, ir.Imm32(u32(inst.control.ds.offset0)));
+    SetDst(inst.dst[0], ir.SerialOrderedCount(ir.ShiftRightLogical(offset, ir.Imm32(2)),
+                                             IR::U32{GetSrc(inst.src[0])}, op == 1));
 }
 
 } // namespace Shader::Gcn

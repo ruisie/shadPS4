@@ -159,6 +159,12 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::ImageWrite:
         info.has_storage_images = true;
         break;
+    case IR::Opcode::FragmentLdsStore:
+        info.uses_group_quad = true;
+        [[fallthrough]];
+    case IR::Opcode::FragmentLdsLoad:
+        info.uses_fragment_lds = true;
+        break;
     case IR::Opcode::QuadBroadcast:
         info.uses_group_quad = true;
         break;
@@ -168,8 +174,23 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
         break;
     case IR::Opcode::ReadLane:
     case IR::Opcode::ReadFirstLane:
-    case IR::Opcode::WriteLane:
         info.uses_group_ballot = true;
+        break;
+    case IR::Opcode::WriteLane:
+        info.uses_lane_id = true;
+        break;
+    case IR::Opcode::GroupAny:
+        info.uses_group_vote = true;
+        break;
+    case IR::Opcode::GroupIAdd32:
+    case IR::Opcode::GroupSMin32:
+    case IR::Opcode::GroupUMin32:
+    case IR::Opcode::GroupSMax32:
+    case IR::Opcode::GroupUMax32:
+    case IR::Opcode::GroupBitwiseAnd32:
+    case IR::Opcode::GroupBitwiseOr32:
+    case IR::Opcode::GroupBitwiseXor32:
+        info.uses_group_arithmetic = true;
         break;
     case IR::Opcode::Discard:
     case IR::Opcode::DiscardCond:
@@ -208,6 +229,12 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::BufferAtomicUMin64:
         info.uses_buffer_int64_atomics = true;
         break;
+    case IR::Opcode::SerialOrderedCount:
+        // The lowering pass registers scratch and LocalInvocationIndex for
+        // the workgroup path. Native single-wave emission uses ballot.
+        info.uses_group_ballot = true;
+        info.uses_lane_id = true;
+        break;
     case IR::Opcode::DataAppend:
     case IR::Opcode::DataConsume:
     case IR::Opcode::Ballot:
@@ -233,6 +260,10 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
             info.uses_dma = true;
         }
         break;
+    case IR::Opcode::ReadConstBufferDma:
+        info.readconst_types |= Info::ReadConstType::DynamicBuffer;
+        info.uses_dma = true;
+        break;
     case IR::Opcode::PackUfloat10_11_11:
         info.uses_pack_10_11_11 = true;
         break;
@@ -252,7 +283,13 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !profile.support_bda) {
+    if (!profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                         info.sw_stage == SwStage::Compute)) {
+        if (info.uses_dma) {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x} requires runtime resource addressing; DMA is disabled or unsupported",
+                        info.pgm_hash);
+        }
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }

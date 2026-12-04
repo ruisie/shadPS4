@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <functional>
+#include <future>
+#include <mutex>
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -32,9 +35,9 @@ public:
              bool is_compute = false);
     virtual ~Pipeline();
 
-    vk::Pipeline Handle() const noexcept {
-        return *pipeline;
-    }
+    // A pipeline must exist before recording a guest draw or dispatch.
+    vk::Pipeline Handle() const noexcept;
+    void WaitForCreation() const noexcept;
 
     vk::PipelineLayout GetLayout() const noexcept {
         return *pipeline_layout;
@@ -62,17 +65,20 @@ public:
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
+    void StartCreation(std::function<vk::UniquePipeline()> create, bool preloading);
 
     const Instance& instance;
     Scheduler& scheduler;
     DescriptorHeap& desc_heap;
     const Shader::Profile& profile;
-    vk::UniquePipeline pipeline;
+    mutable vk::UniquePipeline pipeline;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;
+    mutable std::mutex creation_mutex;
+    mutable std::future<vk::UniquePipeline> pending_creation;
 };
 
 } // namespace Vulkan

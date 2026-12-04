@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
@@ -27,6 +28,13 @@ void EmitBarrier(EmitContext& ctx) {
         memory = spv::Scope::Workgroup;
         memory_semantics =
             spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory;
+        if (std::ranges::any_of(ctx.info.buffers, [](const auto& buffer) {
+                return buffer.buffer_type == BufferType::SharedMemory;
+            })) {
+            // Guest LDS may reside in a coherent storage buffer after the
+            // wave64 scratch reservation. Synchronize that memory as well.
+            memory_semantics = memory_semantics | spv::MemorySemanticsMask::UniformMemory;
+        }
     }
     ctx.OpControlBarrier(ctx.ConstU32(static_cast<u32>(execution)),
                          ctx.ConstU32(static_cast<u32>(memory)),
@@ -34,10 +42,15 @@ void EmitBarrier(EmitContext& ctx) {
 }
 
 void EmitSubgroupBarrier(EmitContext& ctx) {
-    const auto semantics{static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
-                                          spv::MemorySemanticsMask::WorkgroupMemory)};
+    auto semantics = spv::MemorySemanticsMask::AcquireRelease |
+                     spv::MemorySemanticsMask::WorkgroupMemory;
+    if (std::ranges::any_of(ctx.info.buffers, [](const auto& buffer) {
+            return buffer.buffer_type == BufferType::SharedMemory;
+        })) {
+        semantics = semantics | spv::MemorySemanticsMask::UniformMemory;
+    }
     ctx.OpMemoryBarrier(ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup)),
-                        ctx.ConstU32(semantics));
+                        ctx.ConstU32(static_cast<u32>(semantics)));
 }
 
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {

@@ -4,7 +4,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "common/types.h"
@@ -22,6 +26,10 @@ public:
     explicit MemoryTracker(PageManager& tracker_)
         : tracker{&tracker_}, readbacks_mode{EmulatorSettings.GetReadbacksMode()} {}
     ~MemoryTracker() = default;
+
+    bool ReadbacksEnabled() const noexcept {
+        return readbacks_mode != GpuReadbacksMode::Disabled;
+    }
 
     /// Returns true if a region has been modified from the GPU
     bool IsRegionGpuModified(VAddr cpu_addr, u64 size) noexcept {
@@ -71,7 +79,7 @@ public:
         IteratePages(cpu_addr, size, [&should_flush](RegionManager* manager, u64 offset, u64 size) {
             const auto bounds = manager->GetBounds(offset, size);
             manager->Lock(bounds);
-            const bool modified = manager->template IsRegionModified<Type::GPU>(offset, size);
+            const bool modified = manager->template IsRegionModified<Type::GPU, false>(offset, size);
             if (!modified) {
                 manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(offset,
                                                                                         size);
@@ -114,12 +122,16 @@ private:
     bool IteratePages(VAddr cpu_address, u64 size, Func&& func) {
         using FuncReturn = typename std::invoke_result<Func, RegionManager*, u64, size_t>::type;
         static constexpr bool BOOL_BREAK = std::is_same_v<FuncReturn, bool>;
+        constexpr u64 address_limit = u64{1} << MAX_CPU_PAGE_BITS;
+        if (size == 0 || cpu_address >= address_limit || size > address_limit - cpu_address) {
+            return false;
+        }
         u64 remaining_size = size;
         u64 page_index = cpu_address >> HIGHER_PAGE_BITS;
         u64 page_offset = cpu_address & HIGHER_PAGE_MASK;
         while (remaining_size > 0) {
             const u64 copy_amount = std::min(HIGHER_PAGE_SIZE - page_offset, remaining_size);
-            if (auto* region = top_tier[page_index]; region) {
+            if (auto* region = top_tier[page_index].load(std::memory_order_acquire); region) {
                 if constexpr (BOOL_BREAK) {
                     if (func(region, page_offset, copy_amount)) {
                         return true;
@@ -145,11 +157,17 @@ private:
     }
 
     RegionManager* CreateRegion(u64 page_index) {
+        // Only publish fully initialized managers; readers do not lock the pool.
+        std::scoped_lock lock{manager_pool_mutex};
+        if (auto* existing = top_tier[page_index].load(std::memory_order_acquire)) {
+            return existing;
+        }
         const VAddr base_cpu_addr = page_index << HIGHER_PAGE_BITS;
         if (free_managers.empty()) {
             manager_pool.emplace_back();
             auto& last_pool = manager_pool.back();
             for (size_t i = 0; i < MANAGER_POOL_SIZE; i++) {
+                std::destroy_at(&last_pool[i]);
                 std::construct_at(&last_pool[i], tracker, 0);
                 free_managers.push_back(&last_pool[i]);
             }
@@ -157,7 +175,7 @@ private:
         auto* new_manager = free_managers.back();
         new_manager->SetCpuAddress(base_cpu_addr);
         free_managers.pop_back();
-        top_tier[page_index] = new_manager;
+        top_tier[page_index].store(new_manager, std::memory_order_release);
         return new_manager;
     }
 
@@ -165,7 +183,9 @@ private:
     const u32 readbacks_mode;
     std::deque<std::array<RegionManager, MANAGER_POOL_SIZE>> manager_pool;
     std::vector<RegionManager*> free_managers;
-    std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};
+    std::mutex manager_pool_mutex;
+    static_assert(std::atomic<RegionManager*>::is_always_lock_free);
+    std::array<std::atomic<RegionManager*>, NUM_HIGH_PAGES> top_tier{};
 };
 
 } // namespace VideoCore

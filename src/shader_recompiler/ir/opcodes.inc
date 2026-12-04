@@ -5,6 +5,7 @@
 OPCODE(Phi,                                                 Opaque,                                                                                         )
 OPCODE(Void,                                                Void,                                                                                           )
 OPCODE(ConditionRef,                                        U1,             U1,                                                                             )
+OPCODE(KeepAlive,                                           Void,           Opaque,                                                                         )
 
 // Special operations
 OPCODE(Prologue,                                            Void,                                                                                           )
@@ -16,6 +17,7 @@ OPCODE(DebugPrint,                                          Void,           Stri
 // Constant memory operations
 OPCODE(ReadConst,                                           U32,            U32x2,          U32,                                                            )
 OPCODE(ReadConstBuffer,                                     U32,            Opaque,         U32,                                                            )
+OPCODE(ReadConstBufferDma,                                  U32,            U32x4,          U32,                                                            )
 
 // Barriers
 OPCODE(Barrier,                                             Void,                                                                                           )
@@ -34,6 +36,10 @@ OPCODE(LoadSharedU64,                                       U64,            U32,
 OPCODE(WriteSharedU16,                                      Void,           U32,            U16,                                                            )
 OPCODE(WriteSharedU32,                                      Void,           U32,            U32,                                                            )
 OPCODE(WriteSharedU64,                                      Void,           U32,            U64,                                                            )
+
+// Quad-local fragment LDS fallback (private, mirrored per quad invocation).
+OPCODE(FragmentLdsLoad,                                     U32,            U32,                                                                            )
+OPCODE(FragmentLdsStore,                                    Void,           U32,            U32,            U1,                                             )
 
 // Shared atomic operations
 OPCODE(SharedAtomicIAdd32,                                  U32,            U32,            U32,                                                            )
@@ -433,7 +439,7 @@ OPCODE(ImageSampleDrefExplicitLod,                          F32x4,          Opaq
 OPCODE(ImageGather,                                         F32x4,          Opaque,         Opaque,         Opaque,                                         )
 OPCODE(ImageGatherDref,                                     F32x4,          Opaque,         Opaque,         Opaque,         F32,                            )
 OPCODE(ImageQueryDimensions,                                U32x4,          Opaque,         U32,            U1,                                             )
-OPCODE(ImageQueryLod,                                       F32x4,          Opaque,         Opaque,                                                         )
+OPCODE(ImageQueryLod,                                       F32x2,          Opaque,         Opaque,                                                         )
 OPCODE(ImageGradient,                                       F32x4,          Opaque,         Opaque,         Opaque,         Opaque,         Opaque,         F32,          )
 OPCODE(ImageRead,                                           F32x4,          Opaque,         Opaque,         U32,            U32,                            )
 OPCODE(ImageWrite,                                          Void,           Opaque,         Opaque,         U32,            U32,            F32x4,          )
@@ -475,7 +481,16 @@ OPCODE(BallotFindLsb,                                       U32,            U64,
 OPCODE(InverseBallot,                                       U1,             U64,                                                                            )
 OPCODE(DataAppend,                                          U32,            U32,            U1                                                              )
 OPCODE(DataConsume,                                         U32,            U32,            U1                                                              )
+OPCODE(SerialOrderedCount,                                 U32,            U32,            U32,            U32,            U1                              )
 OPCODE(GroupAny,                                            U1,             U1,                                                                             )
+OPCODE(GroupIAdd32,                                         U32,            U32,                                                                            )
+OPCODE(GroupSMin32,                                         U32,            U32,                                                                            )
+OPCODE(GroupUMin32,                                         U32,            U32,                                                                            )
+OPCODE(GroupSMax32,                                         U32,            U32,                                                                            )
+OPCODE(GroupUMax32,                                         U32,            U32,                                                                            )
+OPCODE(GroupBitwiseAnd32,                                   U32,            U32,                                                                            )
+OPCODE(GroupBitwiseOr32,                                    U32,            U32,                                                                            )
+OPCODE(GroupBitwiseXor32,                                   U32,            U32,                                                                            )
 
 // Time operations
 OPCODE(Memtime,                                             U64,                                                                                            )

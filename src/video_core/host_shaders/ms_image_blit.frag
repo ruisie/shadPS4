@@ -15,7 +15,13 @@ layout (location = 0) out vec4 out_color;
 
 void main()
 {
-#if defined(SRC_MSAA)
+#if defined(PACK_DEPTH)
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    out_color = vec4(texelFetch(in_tex, coord, 0).r,
+                     texelFetch(in_tex, coord, 1).r,
+                     texelFetch(in_tex, coord, 2).r,
+                     texelFetch(in_tex, coord, 3).r);
+#elif defined(SRC_MSAA)
     out_color = texelFetch(in_tex, ivec2(gl_FragCoord.xy), gl_SampleID);
 #else
     out_color = texelFetch(in_tex, ivec2(gl_FragCoord.xy), 0);

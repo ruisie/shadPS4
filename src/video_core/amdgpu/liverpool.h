@@ -19,6 +19,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/pm4_ring_packet.h"
 #include "video_core/amdgpu/regs.h"
 
 namespace Vulkan {
@@ -132,13 +133,11 @@ public:
     }
 
     struct AscQueueInfo {
-        static constexpr size_t Pm4BufferSize = 1024;
         VAddr map_addr;
         u32* read_addr;
         u32 ring_size_dw;
         u32 pipe_id;
-        std::array<u32, Pm4BufferSize> tmp_packet;
-        u32 tmp_dwords;
+        Pm4RingAssembler packet_assembler{};
     };
     Common::SlotVector<AscQueueInfo> asc_queues{64};
 
@@ -195,6 +194,7 @@ private:
     void ProcessCommands();
     void ProcessCeQueue();
     void Process(std::stop_token stoken);
+    void WriteFenceLabel(void* address, u64 data, u32 num_bytes);
     void HandleGetLodStats(const PM4CmdGetLodStats* get_lod);
 
     struct GpuQueue {

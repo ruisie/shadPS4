@@ -44,8 +44,10 @@ Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
     return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
 }
 
-Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane) {
-    return ctx.u32_zero_value;
+Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, Id lane) {
+    const Id index = ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(63));
+    const Id selected = ctx.OpIEqual(ctx.U1[1], EmitLaneId(ctx), index);
+    return ctx.OpSelect(ctx.U32[1], selected, write_value, value);
 }
 
 Id EmitBallot(EmitContext& ctx, Id bit) {
@@ -67,6 +69,46 @@ Id EmitInverseBallot(EmitContext& ctx, Id mask) {
 
 Id EmitGroupAny(EmitContext& ctx, Id bit) {
     return ctx.OpGroupNonUniformAny(ctx.U1[1], SubgroupScope(ctx), bit);
+}
+
+Id EmitGroupIAdd32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformIAdd(ctx.U32[1], SubgroupScope(ctx), spv::GroupOperation::Reduce,
+                                     value);
+}
+
+Id EmitGroupSMin32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformSMin(ctx.U32[1], SubgroupScope(ctx), spv::GroupOperation::Reduce,
+                                     value);
+}
+
+Id EmitGroupUMin32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformUMin(ctx.U32[1], SubgroupScope(ctx), spv::GroupOperation::Reduce,
+                                     value);
+}
+
+Id EmitGroupSMax32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformSMax(ctx.U32[1], SubgroupScope(ctx), spv::GroupOperation::Reduce,
+                                     value);
+}
+
+Id EmitGroupUMax32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformUMax(ctx.U32[1], SubgroupScope(ctx), spv::GroupOperation::Reduce,
+                                     value);
+}
+
+Id EmitGroupBitwiseAnd32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformBitwiseAnd(ctx.U32[1], SubgroupScope(ctx),
+                                           spv::GroupOperation::Reduce, value);
+}
+
+Id EmitGroupBitwiseOr32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformBitwiseOr(ctx.U32[1], SubgroupScope(ctx),
+                                          spv::GroupOperation::Reduce, value);
+}
+
+Id EmitGroupBitwiseXor32(EmitContext& ctx, Id value) {
+    return ctx.OpGroupNonUniformBitwiseXor(ctx.U32[1], SubgroupScope(ctx),
+                                           spv::GroupOperation::Reduce, value);
 }
 
 } // namespace Shader::Backend::SPIRV

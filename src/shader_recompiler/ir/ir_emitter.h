@@ -36,6 +36,7 @@ public:
     [[nodiscard]] Dest BitCast(const Source& value);
 
     U1 ConditionRef(const U1& value);
+    void KeepAlive(const Value& value);
 
     void Prologue();
     void Epilogue();
@@ -43,7 +44,7 @@ public:
     void Discard(const U1& cond);
     void DebugPrint(const char* fmt, boost::container::small_vector<Value, 5> args);
 
-    void Barrier();
+    void Barrier(bool compiler_inserted = false);
     void WorkgroupMemoryBarrier();
     void DeviceMemoryBarrier();
     void SubgroupBarrier();
@@ -104,6 +105,9 @@ public:
     [[nodiscard]] U32 LoadSharedU32Scratch(const U32& offset);
     [[nodiscard]] U64 LoadSharedU64Scratch(const U32& offset);
     void WriteSharedU32Scratch(const U32& value, const U32& offset);
+    void AtomicOrSharedU32Scratch(const U32& offset, const U32& value);
+    [[nodiscard]] U32 FragmentLdsLoad(const U32& address);
+    void FragmentLdsStore(const U32& address, const U32& value, const U1& active);
 
     [[nodiscard]] U32U64 SharedAtomicIAdd(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicISub(const U32& address, const U32U64& data, bool is_gds);
@@ -182,6 +186,7 @@ public:
 
     [[nodiscard]] U32 DataAppend(const U32& gds_dw_offset);
     [[nodiscard]] U32 DataConsume(const U32& gds_dw_offset);
+    [[nodiscard]] U32 SerialOrderedCount(const U32& offset, const U32& value, bool swap);
     [[nodiscard]] U32 LaneId();
     [[nodiscard]] U32 WaveId();
     [[nodiscard]] U32 SubgroupId();

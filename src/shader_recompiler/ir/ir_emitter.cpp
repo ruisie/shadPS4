@@ -86,6 +86,10 @@ U1 IREmitter::ConditionRef(const U1& value) {
     return Inst<U1>(Opcode::ConditionRef, value);
 }
 
+void IREmitter::KeepAlive(const Value& value) {
+    Inst(Opcode::KeepAlive, value);
+}
+
 void IREmitter::Prologue() {
     Inst(Opcode::Prologue);
 }
@@ -102,8 +106,8 @@ void IREmitter::Discard(const U1& cond) {
     Inst(Opcode::DiscardCond, cond);
 }
 
-void IREmitter::Barrier() {
-    Inst(Opcode::Barrier);
+void IREmitter::Barrier(bool compiler_inserted) {
+    Inst(Opcode::Barrier, Flags{compiler_inserted});
 }
 
 void IREmitter::SubgroupBarrier() {
@@ -334,6 +338,19 @@ U64 IREmitter::LoadSharedU64Scratch(const U32& offset) {
 
 void IREmitter::WriteSharedU32Scratch(const U32& value, const U32& offset) {
     WriteShared(32, value, offset, false, true);
+}
+
+U32 IREmitter::FragmentLdsLoad(const U32& address) {
+    return Inst<U32>(Opcode::FragmentLdsLoad, address);
+}
+
+void IREmitter::FragmentLdsStore(const U32& address, const U32& value, const U1& active) {
+    Inst(Opcode::FragmentLdsStore, address, value, active);
+}
+
+void IREmitter::AtomicOrSharedU32Scratch(const U32& offset, const U32& value) {
+    const SharedMemory::Flags flags{false, true};
+    Inst<U32>(Opcode::SharedAtomicOr32, Flags{flags}, offset, value);
 }
 
 U32U64 IREmitter::SharedAtomicIAdd(const U32& address, const U32U64& data, bool is_gds) {
@@ -684,6 +701,12 @@ U32 IREmitter::DataAppend(const U32& gds_dw_offset) {
 
 U32 IREmitter::DataConsume(const U32& gds_dw_offset) {
     return Inst<U32>(Opcode::DataConsume, gds_dw_offset, GetExec());
+}
+
+U32 IREmitter::SerialOrderedCount(const U32& offset, const U32& value, bool swap) {
+    // Resource patching replaces the placeholder handle with the GDS descriptor.
+    return Inst<U32>(Opcode::SerialOrderedCount, Flags{u32(swap)}, Imm32(0), offset,
+                     value, GetExec());
 }
 
 U32 IREmitter::LaneId() {

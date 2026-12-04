@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
-#include <mutex>
 #include <string>
-#include <vector>
 
 #include <xbyak/xbyak.h>
 
 #include "common/logging/log.h"
 #include "core/aerolib/aerolib.h"
+#include "core/aerolib/stable_stub_registry.h"
 #include "core/aerolib/stubs.h"
 
 namespace Core::AeroLib {
@@ -17,7 +16,7 @@ namespace Core::AeroLib {
 // Helper to provide stub implementations for missing functions
 //
 // This works by constructing a minimal trampoline for each new stub which then jumps to a common
-// handler with its index provided as a parameter so nid info can be found
+// handler with its immutable entry pointer as a parameter so nid info can be found
 
 struct StubEntry {
     const NidEntry* nid = nullptr;
@@ -25,11 +24,10 @@ struct StubEntry {
     std::unique_ptr<Xbyak::CodeGenerator> code;
 };
 
-static std::vector<StubEntry> g_stub_entries;
-static std::mutex g_stub_mutex;
+static StableStubRegistry<StubEntry> g_stub_entries;
 
-static u64 PS4_SYSV_ABI CommonStub(u64 index) {
-    const auto& e = g_stub_entries[index];
+static u64 PS4_SYSV_ABI CommonStub(const StubEntry* entry) {
+    const auto& e = *entry;
     if (e.nid) {
         LOG_ERROR(Core, "Stub: {} (nid: {}) called, returning zero to {}", e.nid->name, e.nid->nid,
                   __builtin_return_address(0));
@@ -41,34 +39,19 @@ static u64 PS4_SYSV_ABI CommonStub(u64 index) {
 }
 
 u64 GetStub(const char* nid) {
-    std::scoped_lock lock{g_stub_mutex};
-
-    if (g_stub_entries.empty()) {
-        g_stub_entries.reserve(500);
-    }
-
-    const u64 index = g_stub_entries.size();
-
-    StubEntry e;
-    if (const auto* entry = FindByNid(nid)) {
-        if (auto const& it = std::ranges::find_if(
-                g_stub_entries, [entry](StubEntry const& en) { return en.nid && en.nid == entry; });
-            it != g_stub_entries.end()) {
-            return reinterpret_cast<u64>(it->code->getCode());
+    const auto* entry = g_stub_entries.GetOrCreate(nid, [&](StubEntry& e) {
+        e.nid = FindByNid(nid);
+        if (!e.nid) {
+            e.nid_unknown = nid;
         }
-        e.nid = entry;
-    } else {
-        e.nid_unknown = nid;
-    }
 
-    e.code = std::make_unique<Xbyak::CodeGenerator>(32, Xbyak::AutoGrow);
-    e.code->mov(e.code->rdi, index);
-    e.code->mov(e.code->rax, reinterpret_cast<u64>(&CommonStub));
-    e.code->jmp(e.code->rax);
-    e.code->ready();
-
-    g_stub_entries.push_back(std::move(e));
-    return reinterpret_cast<u64>(g_stub_entries.back().code->getCode());
+        e.code = std::make_unique<Xbyak::CodeGenerator>(32, Xbyak::AutoGrow);
+        e.code->mov(e.code->rdi, reinterpret_cast<u64>(&e));
+        e.code->mov(e.code->rax, reinterpret_cast<u64>(&CommonStub));
+        e.code->jmp(e.code->rax);
+        e.code->ready();
+    });
+    return reinterpret_cast<u64>(entry->code->getCode());
 }
 
 } // namespace Core::AeroLib

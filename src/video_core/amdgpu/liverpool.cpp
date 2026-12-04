@@ -16,6 +16,7 @@
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/pm4_type0.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -51,6 +52,104 @@ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 #define RESUME_ASC(task, id) RESUME(task, acb_task_name[id])
 
 std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
+
+// Minimum packet sizes for the fields actually read by the command processor.
+static size_t MinPm4Dwords(PM4ItOpcode opcode, bool mec) {
+    switch (opcode) {
+    case PM4ItOpcode::Nop:
+        return 1;
+    case PM4ItOpcode::IndirectBuffer:
+        return sizeof(PM4CmdIndirectBuffer) / sizeof(u32);
+    case PM4ItOpcode::IndirectBufferConst:
+        return sizeof(PM4CmdIndirectBuffer) / sizeof(u32);
+    case PM4ItOpcode::DmaData:
+        return sizeof(PM4DmaData) / sizeof(u32);
+    case PM4ItOpcode::Rewind:
+        return sizeof(PM4CmdRewind) / sizeof(u32);
+    case PM4ItOpcode::SetShReg:
+        return sizeof(PM4CmdSetData) / sizeof(u32);
+    case PM4ItOpcode::SetConfigReg:
+        return sizeof(PM4CmdSetData) / sizeof(u32);
+    case PM4ItOpcode::SetContextReg:
+        return sizeof(PM4CmdSetData) / sizeof(u32);
+    case PM4ItOpcode::SetUconfigReg:
+        return sizeof(PM4CmdSetData) / sizeof(u32);
+    case PM4ItOpcode::SetQueueReg:
+        return sizeof(PM4CmdSetQueueReg) / sizeof(u32);
+    case PM4ItOpcode::DispatchDirect:
+        return sizeof(PM4CmdDispatchDirect) / sizeof(u32);
+    case PM4ItOpcode::WriteData:
+        return sizeof(PM4CmdWriteData) / sizeof(u32);
+    case PM4ItOpcode::MemSemaphore:
+        return sizeof(PM4CmdMemSemaphore) / sizeof(u32);
+    case PM4ItOpcode::WaitRegMem:
+        return sizeof(PM4CmdWaitRegMem) / sizeof(u32);
+    case PM4ItOpcode::ReleaseMem:
+        return sizeof(PM4CmdReleaseMem) / sizeof(u32);
+    case PM4ItOpcode::GetLodStats:
+        return sizeof(PM4CmdGetLodStats) / sizeof(u32);
+    case PM4ItOpcode::WriteConstRam:
+        return sizeof(PM4WriteConstRam) / sizeof(u32);
+    case PM4ItOpcode::DumpConstRam:
+        return sizeof(PM4DumpConstRam) / sizeof(u32);
+    case PM4ItOpcode::IndexType:
+        return sizeof(PM4CmdDrawIndexType) / sizeof(u32);
+    case PM4ItOpcode::DrawIndex2:
+        return sizeof(PM4CmdDrawIndex2) / sizeof(u32);
+    case PM4ItOpcode::DrawIndexOffset2:
+        return sizeof(PM4CmdDrawIndexOffset2) / sizeof(u32);
+    case PM4ItOpcode::DrawIndexAuto:
+        return sizeof(PM4CmdDrawIndexAuto) / sizeof(u32);
+    case PM4ItOpcode::DrawIndirect:
+        return sizeof(PM4CmdDrawIndirect) / sizeof(u32);
+    case PM4ItOpcode::DrawIndirectCountMulti:
+        return sizeof(PM4CmdDrawIndirectCountMulti) / sizeof(u32);
+    case PM4ItOpcode::DrawIndirectMulti:
+        return sizeof(PM4CmdDrawIndirectMulti) / sizeof(u32);
+    case PM4ItOpcode::DrawIndexIndirect:
+        return sizeof(PM4CmdDrawIndexIndirect) / sizeof(u32);
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+        return sizeof(PM4CmdDrawIndexIndirectMulti) / sizeof(u32);
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+        return sizeof(PM4CmdDrawIndexIndirectCountMulti) / sizeof(u32);
+    case PM4ItOpcode::NumInstances:
+        return sizeof(PM4CmdDrawNumInstances) / sizeof(u32);
+    case PM4ItOpcode::IndexBase:
+        return sizeof(PM4CmdDrawIndexBase) / sizeof(u32);
+    case PM4ItOpcode::IndexBufferSize:
+        return sizeof(PM4CmdDrawIndexBufferSize) / sizeof(u32);
+    case PM4ItOpcode::SetBase:
+        return sizeof(PM4CmdSetBase) / sizeof(u32);
+    case PM4ItOpcode::EventWrite:
+        return sizeof(PM4CmdEventWrite) / sizeof(u32);
+    case PM4ItOpcode::EventWriteEos:
+        return sizeof(PM4CmdEventWriteEos) / sizeof(u32);
+    case PM4ItOpcode::EventWriteEop:
+        return sizeof(PM4CmdEventWriteEop) / sizeof(u32);
+    case PM4ItOpcode::CopyData:
+        return sizeof(PM4CmdCopyData) / sizeof(u32);
+    case PM4ItOpcode::StrmoutBufferUpdate:
+        return sizeof(PM4CmdStrmoutBufferUpdate) / sizeof(u32);
+    case PM4ItOpcode::CondExec:
+        return sizeof(PM4CmdCondExec) / sizeof(u32);
+    case PM4ItOpcode::DispatchIndirect:
+        return mec ? sizeof(PM4CmdDispatchIndirectMec) / sizeof(u32)
+                   : sizeof(PM4CmdDispatchIndirect) / sizeof(u32);
+    default:
+        return 2;
+    }
+}
+
+static bool ValidRegisterRange(size_t start, size_t count, size_t total) {
+    return start <= total && count <= total - start;
+}
+
+static u32 ReadExtentHint(std::span<const u32> words, size_t offset) {
+    if (offset >= words.size() || words.size() - offset < 2 || words[offset] != 0xc0001000) {
+        return 0;
+    }
+    return words[offset + 1];
+}
 
 static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset) {
     if (offset > span.size()) {
@@ -206,6 +305,10 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         // Read the size before running the packet: once it signals the guest, the guest may
         // already reuse the buffer.
         const u32 packet_words = header->type3.NumWords() + 1;
+        if (packet_words > ccb.size() || packet_words < MinPm4Dwords(opcode, false)) {
+            LOG_ERROR(Render, "Malformed constant-engine PM4 packet");
+            break;
+        }
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
         case PM4ItOpcode::Nop: {
@@ -214,12 +317,22 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WriteConstRam: {
             const auto* write_const = reinterpret_cast<const PM4WriteConstRam*>(header);
+            if (!ValidRegisterRange(write_const->Offset(), write_const->Size(),
+                                    cblock.constants_heap.size())) {
+                LOG_ERROR(Render, "Constant RAM write out of bounds");
+                break;
+            }
             memcpy(cblock.constants_heap.data() + write_const->Offset(), &write_const->data,
                    write_const->Size());
             break;
         }
         case PM4ItOpcode::DumpConstRam: {
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            if (!ValidRegisterRange(dump_const->Offset(), dump_const->Size(),
+                                    cblock.constants_heap.size())) {
+                LOG_ERROR(Render, "Constant RAM read out of bounds");
+                break;
+            }
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
             break;
@@ -281,15 +394,48 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
+        const auto packet_words = Pm4PacketDwords(dcb.front());
+        if (!packet_words || packet_words > dcb.size()) {
+            LOG_ERROR(Render, "Malformed graphics PM4 packet");
+            break;
+        }
 
         switch (type) {
         default:
             UNREACHABLE_MSG("Wrong PM4 type {}", type);
             break;
-        case 0:
-            UNREACHABLE_MSG("Unimplemented PM4 type 0, base reg: {}, size: {}",
-                            header->type0.base.Value(), header->type0.NumWords());
-            break;
+        case 0: {
+            constexpr u32 cs_base = Regs::ShRegWordOffset + 0x200;
+            constexpr u32 cs_end = cs_base + sizeof(ComputeProgram) / sizeof(u32);
+            auto* cs = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state);
+            const auto result = ApplyPm4Type0(dcb, regs.reg_array.size(),
+                [&](size_t reg, u32 value) {
+                    if (reg >= cs_base && reg < cs_end) {
+                        cs[reg - cs_base] = value;
+                    } else {
+                        regs.reg_array[reg] = value;
+                    }
+                    // Type-0 has no extent hint contract. Do not reuse a stale
+                    // hint from a preceding SetContextReg after a target change.
+                    for (u32 i = 0; i < NUM_COLOR_BUFFERS; ++i) {
+                        const u32 stride = ContextRegs::CbColor1Base - ContextRegs::CbColor0Base;
+                        const u32 base = ContextRegs::CbColor0Base + i * stride;
+                        if (reg >= base && reg < base + stride) {
+                            last_cb_extent[i].raw = 0;
+                        }
+                    }
+                    if (reg == ContextRegs::DbZInfo) {
+                        last_db_extent.raw = 0;
+                    }
+                });
+            if (result.status != Type0Status::Applied) {
+                LOG_ERROR(Render, "Invalid PM4 type-0 register packet: base={}, count={}, status={}",
+                          header->type0.base.Value(), header->type0.NumWords(),
+                          static_cast<u32>(result.status));
+            }
+            dcb = NextPacket(dcb, result.packet_dwords);
+            continue;
+        }
         case 2:
             // Type-2 packet are used for padding purposes
             dcb = NextPacket(dcb, 1);
@@ -297,10 +443,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
+            if (packet_words < MinPm4Dwords(opcode, false)) {
+                LOG_ERROR(Render, "Short graphics PM4 packet, opcode={:#x}", u32(opcode));
+                dcb = NextPacket(dcb, packet_words);
+                continue;
+            }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
-                if (nop->header.count.Value() == 0) {
+                if (count <= 1) {
                     break;
                 }
 
@@ -325,8 +476,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                         const auto marker_sz = nop->header.count.Value() * 2;
                         const std::string_view label{
                             reinterpret_cast<const char*>(&nop->data_block[1]), marker_sz};
-                        const u32 color = *reinterpret_cast<const u32*>(
-                            reinterpret_cast<const u8*>(&nop->data_block[1]) + marker_sz);
+                        if (marker_sz + sizeof(u32) > size_t(count - 1) * sizeof(u32)) {
+                            LOG_ERROR(Render, "Short PM4 color marker");
+                            break;
+                        }
+                        u32 color;
+                        std::memcpy(&color,
+                                    reinterpret_cast<const u8*>(&nop->data_block[1]) + marker_sz,
+                                    sizeof(color));
                         rasterizer->ScopedMarkerInsertColor(label, color, true);
                     }
                     break;
@@ -352,6 +509,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             case PM4ItOpcode::SetConfigReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
                 const auto reg_addr = Regs::ConfigRegWordOffset + set_data->reg_offset;
+                if (!ValidRegisterRange(reg_addr, count - 1, regs.reg_array.size())) {
+                    LOG_ERROR(Render, "Invalid SetConfigReg range");
+                    break;
+                }
                 const auto* payload = reinterpret_cast<const u32*>(header + 2);
                 std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
                 break;
@@ -359,6 +520,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             case PM4ItOpcode::SetContextReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
                 const auto reg_addr = Regs::ContextRegWordOffset + set_data->reg_offset;
+                if (!ValidRegisterRange(reg_addr, count - 1, regs.reg_array.size())) {
+                    LOG_ERROR(Render, "Invalid SetContextReg range");
+                    break;
+                }
                 const auto* payload = reinterpret_cast<const u32*>(header + 2);
 
                 std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
@@ -385,9 +550,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
 
                     const auto nop_offset = header->type3.count;
                     if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
-                                   "NOP hint is missing in CB setup sequence");
-                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+                        last_cb_extent[col_buf_id].raw = ReadExtentHint(dcb, size_t(nop_offset.Value()) + 2);
                     } else {
                         last_cb_extent[col_buf_id].raw = 0;
                     }
@@ -408,17 +571,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
 
                     const auto nop_offset = header->type3.count;
                     if (nop_offset == 0x04) {
-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
-                                   "NOP hint is missing in CB setup sequence");
-                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+                        last_cb_extent[col_buf_id].raw = ReadExtentHint(dcb, size_t(nop_offset.Value()) + 2);
                     }
                     break;
                 }
                 case ContextRegs::DbZInfo: {
                     if (header->type3.count == 8) {
-                        ASSERT_MSG(payload[20] == 0xc0001000,
-                                   "NOP hint is missing in DB setup sequence");
-                        last_db_extent.raw = payload[21];
+                        last_db_extent.raw = ReadExtentHint(dcb, 22);
                     } else {
                         last_db_extent.raw = 0;
                     }
@@ -431,24 +590,33 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::SetShReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                const auto set_size = (count - 1) * sizeof(u32);
-
-                if (set_data->reg_offset >= 0x200 &&
-                    set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                    ASSERT(set_size <= sizeof(ComputeProgram));
-                    auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
-                                 (set_data->reg_offset - 0x200);
-                    std::memcpy(addr, header + 2, set_size);
-                } else {
-                    std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                                header + 2, set_size);
+                constexpr size_t cs_base = Regs::ShRegWordOffset + 0x200;
+                constexpr size_t cs_end = cs_base + sizeof(ComputeProgram) / sizeof(u32);
+                const size_t first = Regs::ShRegWordOffset + set_data->reg_offset.Value();
+                const auto payload = dcb.first(packet_words).subspan(2);
+                if (!ValidRegisterRange(first, payload.size(), regs.reg_array.size())) {
+                    LOG_ERROR(Render, "Invalid graphics SetShReg range");
+                    break;
+                }
+                auto* cs = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state);
+                for (size_t i = 0; i < payload.size(); ++i) {
+                    const size_t reg = first + i;
+                    if (reg >= cs_base && reg < cs_end) {
+                        cs[reg - cs_base] = payload[i];
+                    } else {
+                        regs.reg_array[reg] = payload[i];
+                    }
                 }
                 break;
             }
             case PM4ItOpcode::SetUconfigReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                std::memcpy(&regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset],
-                            header + 2, (count - 1) * sizeof(u32));
+                const auto first = Regs::UconfigRegWordOffset + set_data->reg_offset.Value();
+                if (!ValidRegisterRange(first, count - 1, regs.reg_array.size())) {
+                    LOG_ERROR(Render, "Invalid SetUconfigReg range");
+                    break;
+                }
+                std::memcpy(&regs.reg_array[first], header + 2, (count - 1) * sizeof(u32));
                 break;
             }
             case PM4ItOpcode::SetPredication: {
@@ -710,6 +878,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     if (event->event_type.Value() == EventType::PixelPipeStatDump) {
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
+                        if (packet_words < 4) {
+                            LOG_ERROR(Render, "Short PM4 pixel-pipe statistics packet");
+                            break;
+                        }
                         u64* results = event->Address<u64*>();
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
@@ -724,16 +896,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
-                event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
-                    auto* memory = Core::Memory::Instance();
-                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                event_eos->SignalFence([this](void* address, u64 data, u32 num_bytes) {
+                    WriteFenceLabel(address, data, num_bytes);
                 });
                 if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                     ASSERT(event_eos->size == 1);
                     if (rasterizer) {
                         rasterizer->Finish();
                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
-                        *event_eos->Address() = value;
+                        WriteFenceLabel(event_eos->Address(), value, sizeof(u32));
                     }
                 }
                 break;
@@ -744,9 +915,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     rasterizer->OnFence();
                 }
                 event_eop->SignalFence(
-                    [](void* address, u64 data, u32 num_bytes) {
-                        auto* memory = Core::Memory::Instance();
-                        ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    [this](void* address, u64 data, u32 num_bytes) {
+                        WriteFenceLabel(address, data, num_bytes);
                     },
                     [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
                 break;
@@ -978,50 +1148,66 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     boost::container::small_vector<IndirectPatch, 4> indirect_patches;
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
-    size_t acb_size = acb.size_bytes();
     while (!acb.empty()) {
         ProcessCommands();
 
-        auto* header = reinterpret_cast<const PM4Header*>(acb.data());
-        u32 next_dw_off = header->type3.NumWords() + 1;
-
-        // If we have a buffered packet, use it.
-        if (queue.tmp_dwords > 0) [[unlikely]] {
-            header = reinterpret_cast<const PM4Header*>(queue.tmp_packet.data());
-            next_dw_off = header->type3.NumWords() + 1 - queue.tmp_dwords;
-            std::memcpy(queue.tmp_packet.data() + queue.tmp_dwords, acb.data(),
-                        next_dw_off * sizeof(u32));
-            queue.tmp_dwords = 0;
+        Pm4RingPacket packet;
+        if constexpr (is_indirect) {
+            // Indirect buffers are bounded, independent streams; a malformed IB
+            // cannot consume or contaminate the parent ring's partial packet.
+            const auto count = Pm4PacketDwords(acb.front());
+            if (!count || count > acb.size()) {
+                LOG_ERROR(Render, "Malformed compute indirect PM4 packet");
+                break;
+            }
+            packet = {acb.first(count), count, false};
+        } else {
+            packet = queue.packet_assembler.Read(acb);
         }
-
-        // If the packet is split across ring boundary, buffer until next submission
-        if (next_dw_off > acb.size()) [[unlikely]] {
-            std::memcpy(queue.tmp_packet.data(), acb.data(), acb.size_bytes());
-            queue.tmp_dwords = acb.size();
+        const auto next_dw_off = static_cast<u32>(packet.consumed);
+        if (packet.invalid || packet.words.empty()) {
+            if (packet.invalid) {
+                LOG_ERROR(Render, "Reserved PM4 packet type in compute ring");
+            }
             if constexpr (!is_indirect) {
-                *queue.read_addr += acb.size();
-                *queue.read_addr %= queue.ring_size_dw;
+                *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
             }
             break;
         }
-
-        if (header->type == 2) {
-            // Type-2 packet are used for padding purposes
-            next_dw_off = 1;
+        const auto* header = reinterpret_cast<const PM4Header*>(packet.words.data());
+        const auto write_register = [&](size_t reg, u32 value) {
+            constexpr u32 cs_base = Regs::ShRegWordOffset + 0x200;
+            constexpr u32 cs_end = cs_base + sizeof(ComputeProgram) / sizeof(u32);
+            if (reg >= cs_base && reg < cs_end) {
+                auto* cs = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state);
+                cs[reg - cs_base] = value;
+            } else {
+                regs.reg_array[reg] = value;
+            }
+        };
+        if (header->type == 0 || header->type == 2) {
+            if (header->type == 0) {
+                const auto result = ApplyPm4Type0(packet.words, regs.reg_array.size(), write_register);
+                if (result.status != Type0Status::Applied) {
+                    LOG_ERROR(Render, "Invalid compute PM4 type-0 register range");
+                }
+            }
             acb = NextPacket(acb, next_dw_off);
             if constexpr (!is_indirect) {
-                *queue.read_addr += next_dw_off;
-                *queue.read_addr %= queue.ring_size_dw;
+                *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
             }
             continue;
         }
 
-        if (header->type != 3) {
-            // No other types of packets were spotted so far
-            UNREACHABLE_MSG("Invalid PM4 type {}", header->type.Value());
-        }
-
         const PM4ItOpcode opcode = header->type3.opcode;
+        if (packet.words.size() < MinPm4Dwords(opcode, true)) {
+            LOG_ERROR(Render, "Short compute PM4 packet, opcode={:#x}", u32(opcode));
+            acb = NextPacket(acb, next_dw_off);
+            if constexpr (!is_indirect) {
+                *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
+            }
+            continue;
+        }
 
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
@@ -1036,7 +1222,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     // As for graphics, a chained buffer replaces the current one.
                     acb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
                     base_addr = reinterpret_cast<VAddr>(acb.data());
-                    acb_size = acb.size_bytes();
+                    indirect_patches.clear();
                     continue;
                 }
             }
@@ -1084,12 +1270,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 const u32 num_bytes = dma_data->NumBytes();
                 const VAddr src_addr = dma_data->SrcAddress<VAddr>();
                 const VAddr dst_addr = dma_data->DstAddress<VAddr>();
-                const PM4Header* header =
-                    reinterpret_cast<const PM4Header*>(dst_addr - sizeof(PM4Header));
-                if (dst_addr >= base_addr && dst_addr < base_addr + acb_size &&
-                    num_bytes == sizeof(PM4CmdDispatchIndirect::GroupDimensions) &&
-                    header->type == 3 && header->type3.opcode == PM4ItOpcode::DispatchDirect) {
-                    indirect_patches.emplace_back(header, src_addr);
+                if (const auto* target =
+                        Pm4DispatchPatchTarget(acb.subspan(next_dw_off), dst_addr, num_bytes)) {
+                    const auto* target_header = reinterpret_cast<const PM4Header*>(target);
+                    if (auto it = std::ranges::find(indirect_patches, target_header,
+                                                    &IndirectPatch::header);
+                        it != indirect_patches.end()) {
+                        it->indirect_addr = src_addr;
+                    } else {
+                        indirect_patches.emplace_back(target_header, src_addr);
+                    }
                 } else {
                     rasterizer->CopyBuffer(dst_addr, src_addr, num_bytes, false, false);
                 }
@@ -1107,24 +1297,31 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 break;
             }
             const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
-            while (!rewind->Valid()) {
+            // A split REWIND packet's copied valid bit may be stale while
+            // the producer updates the original ring word.
+            const u32* live_word = &rewind->raw;
+            if constexpr (!is_indirect) {
+                const u64 buffered = packet.words.size() - packet.consumed;
+                const u64 offset = (u64{*queue.read_addr} + queue.ring_size_dw -
+                                    buffered % queue.ring_size_dw + 1) % queue.ring_size_dw;
+                live_word = reinterpret_cast<const u32*>(queue.map_addr) + offset;
+            }
+            while ((std::atomic_ref<u32>{const_cast<u32&>(*live_word)}.load(
+                        std::memory_order_acquire) >> 31) == 0) {
                 YIELD_ASC(vqid);
             }
             break;
         }
         case PM4ItOpcode::SetShReg: {
             const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-            const auto set_size = (header->type3.NumWords() - 1) * sizeof(u32);
-
-            if (set_data->reg_offset >= 0x200 &&
-                set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                ASSERT(set_size <= sizeof(ComputeProgram));
-                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
-                             (set_data->reg_offset - 0x200);
-                std::memcpy(addr, header + 2, set_size);
-            } else {
-                std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                            header + 2, set_size);
+            const size_t first = Regs::ShRegWordOffset + set_data->reg_offset.Value();
+            const auto values = packet.words.subspan(2);
+            if (first >= regs.reg_array.size() || values.size() > regs.reg_array.size() - first) {
+                LOG_ERROR(Render, "Invalid compute SetShReg register range");
+                break;
+            }
+            for (size_t i = 0; i < values.size(); ++i) {
+                write_register(first + i, values[i]);
             }
             break;
         }
@@ -1136,17 +1333,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::DispatchDirect: {
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
+            auto& cs_program = GetCsRegs();
+            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
-                const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
+                const auto indirect_addr = it->indirect_addr;
+                indirect_patches.erase(it);
+                if (rasterizer && (cs_program.dispatch_initiator & 1) != 0) {
+                    const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
+                    rasterizer->DispatchIndirect(indirect_addr, 0, size);
+                }
                 break;
             }
-            auto& cs_program = GetCsRegs();
             cs_program.dim_x = dispatch_direct->dim_x;
             cs_program.dim_y = dispatch_direct->dim_y;
             cs_program.dim_z = dispatch_direct->dim_z;
-            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
             if (DebugState.DumpingCurrentReg()) {
                 DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
                                                cs_program);
@@ -1164,6 +1365,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* dispatch_indirect =
                 reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
             auto& cs_program = GetCsRegs();
+            cs_program.dispatch_initiator = dispatch_indirect->dispatch_initiator;
             const auto ib_address = dispatch_indirect->Address<VAddr>();
             const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
             if (DebugState.DumpingCurrentReg()) {
@@ -1219,11 +1421,19 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 rasterizer->OnFence();
             }
             release_mem->SignalFence(
+                [this](void* address, u64 data, u32 num_bytes) {
+                    WriteFenceLabel(address, data, num_bytes);
+                },
                 [pipe_id = queue.pipe_id] {
                     Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
                 },
                 [this](VAddr dst, u16 gds_index, u16 num_dwords) {
-                    rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
+                    if (rasterizer && num_dwords != 0) {
+                        const u32 bytes = num_dwords * sizeof(u32);
+                        rasterizer->CopyBuffer(dst, gds_index, bytes, false, true);
+                        rasterizer->Finish();
+                        rasterizer->ReadMemory(dst, bytes);
+                    }
                 });
             break;
         }
@@ -1244,12 +1454,26 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         acb = NextPacket(acb, next_dw_off);
 
         if constexpr (!is_indirect) {
-            *queue.read_addr += next_dw_off;
-            *queue.read_addr %= queue.ring_size_dw;
+            *queue.read_addr = (u64{*queue.read_addr} + next_dw_off) % queue.ring_size_dw;
         }
     }
 
     FIBER_EXIT;
+}
+
+void Liverpool::WriteFenceLabel(void* address, u64 data, u32 num_bytes) {
+    ASSERT(num_bytes == sizeof(u32) || num_bytes == sizeof(u64));
+    const auto addr = reinterpret_cast<VAddr>(address);
+    // Labels are written after OnFence. Retire existing GPU-owned bytes
+    // before invalidating CPU/GPU caches, including the remainder of a
+    // tracked page. A backing write itself bypasses page-fault tracking.
+    if (rasterizer) {
+        rasterizer->ReadMemory(addr, num_bytes);
+        rasterizer->InvalidateMemory(addr, num_bytes);
+    }
+    auto* memory = Core::Memory::Instance();
+    ASSERT_MSG(memory->TryWriteBacking(address, &data, num_bytes),
+               "PM4 fence label write targets unmapped guest memory");
 }
 
 void Liverpool::HandleGetLodStats(const PM4CmdGetLodStats* get_lod) {

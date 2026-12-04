@@ -71,6 +71,10 @@ public:
 
     // Instruction categories
     void EmitPrologue(IR::Block* first_block);
+    void EnableLinearQuadLds(bool dynamic = false) {
+        linear_quad_lds = true;
+        dynamic_quad_lds = dynamic;
+    }
     void EmitFetch(const GcnInst& inst);
     void EmitExport(const GcnInst& inst);
     void EmitFlowControl(const GcnInst& inst);
@@ -344,6 +348,7 @@ public:
     void DS_SWIZZLE_B32(const GcnInst& inst);
     void DS_APPEND(const GcnInst& inst);
     void DS_CONSUME(const GcnInst& inst);
+    void DS_ORDERED_COUNT(const GcnInst& inst);
     void DS_CMPST(int bit_size, bool rtn, const GcnInst& inst);
 
     // Buffer Memory
@@ -396,6 +401,8 @@ private:
     void LogMissingOpcode(const GcnInst& inst);
 
     IR::VectorReg GetScratchVgpr(u32 offset);
+    void WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data);
+    IR::U32 ReadLinearQuadLds(const IR::U32& addr);
 
 private:
     IR::IREmitter ir;
@@ -404,6 +411,14 @@ private:
     const Profile& profile;
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
+    bool linear_quad_lds{};
+    bool dynamic_quad_lds{};
+    struct QuadLdsWrite {
+        IR::U32 address;
+        IR::U32 data;
+        IR::U32 active;
+    };
+    std::vector<QuadLdsWrite> quad_lds_stores;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     FetchShaderData fetch_data{};
     bool opcode_missing = false;
