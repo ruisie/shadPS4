@@ -416,7 +416,7 @@ struct VirtualGraphicsBackend {
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &input_barrier});
-        if (!kernel.Record(cmd, dispatch)) {
+        if (!kernel.Record(static_cast<VkCommandBuffer>(cmd), dispatch)) {
             scheduler.Finish();
             return false;
         }
@@ -502,7 +502,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
         regs.color_control.degamma_enable || regs.blend_control[0].enable ||
-        regs.color_target_mask.raw & ~15u || regs.color_shader_mask.raw & ~15u ||
+        (regs.color_target_mask.raw & ~15u) || (regs.color_shader_mask.raw & ~15u) ||
         !(regs.color_target_mask.raw & regs.color_shader_mask.raw & 15u) ||
         regs.color_export_format.GetFormat(0) != AmdGpu::ShaderExportFormat::ABGR_32 ||
         db.depth_enable || db.depth_write_enable || db.stencil_enable || db.depth_bounds_enable ||
@@ -510,6 +510,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         ds.stencil_op_val_export_enable || ds.coverage_to_mask_enable || ds.mask_export_enable ||
         regs.alpha_to_mask.enable || regs.mode_control.msaa_enable ||
         regs.aa_config.NumSamples() != 1 || regs.mode_control.line_stripple_enable ||
+        std::ranges::any_of(regs.aa_mask.pixel, [](u16 mask) { return !(mask & 1); }) ||
         cc.clip_disable || cc.user_clip_plane_enable || cc.dx_rasterization_kill ||
         cc.zclip_near_disable || cc.zclip_far_disable || cc.dx_linear_attr_clip_enable ||
         pc.PolyMode() != AmdGpu::PolygonMode::Fill || pc.NeedsBias() ||
@@ -658,6 +659,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         const u64 offset = u64{index_offset} * 4;
         const u64 bytes = u64{regs.num_indices} * 4;
         if (regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32 ||
+            regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
             regs.num_indices > regs.max_index_size || !base ||
             offset > std::numeric_limits<VAddr>::max() - base ||
             !IsMapped(base + offset, bytes)) {
@@ -684,6 +686,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return false;
     }
     VideoCore::TextureCache::ImageDesc desc(cb, liverpool->last_cb_extent[0]);
+    const auto expected_image = desc.info;
     if (desc.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
         !IsMapped(desc.info.guest_address, desc.info.guest_size)) {
         return false;
@@ -698,7 +701,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const u64 pixels = u64{width} * height;
     if (!pixels || pixels > bounds.samples || image.info.size.depth != 1 ||
         image.info.resources.layers != 1 || image.info.resources.levels != 1 ||
-        image.info.num_samples != 1 || image.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
+        image.info.guest_address != expected_image.guest_address ||
+        image.info.guest_size != expected_image.guest_size || image.info.size != expected_image.size ||
+        image.info.type != AmdGpu::ImageType::Color2D || !image.backing ||
+        image.backing->image.image_ci.format != vk::Format::eR8G8B8A8Unorm ||
+        image.backing->num_samples != 1 || image.info.num_samples != 1 || image.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
         image.info.meta_info.cmask_addr || image.info.meta_info.fmask_addr) {
         return false;
     }
@@ -773,7 +780,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         }
     }
     attachment.ref.Flush();
-    texture_cache.FindRenderTarget(image_id, desc);
+    (void)texture_cache.FindRenderTarget(image_id, desc);
     const vk::MemoryBarrier2 upload{.srcStageMask = vk::PipelineStageFlagBits2::eHost,
         .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
