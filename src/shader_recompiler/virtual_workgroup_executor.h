@@ -41,6 +41,7 @@ inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
     std::span<Word> data;
+    Word sgpr{};
 };
 
 class WorkgroupState {
@@ -236,12 +237,15 @@ private:
             if (!wave.scalar_defined[inst.b + k]) return Status::UndefinedInput;
             descriptor[k] = wave.sgpr[inst.b + k];
         }
-        const auto found = std::ranges::find(buffers, descriptor, &RawBufferView::descriptor);
+        const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
+            return binding.sgpr == inst.b && binding.descriptor == descriptor;
+        });
         if (found == buffers.end()) return Status::MemoryFault;
         auto& buffer = *found;
         const bool indexed = (inst.imm & 4096u) != 0;
         const Word stride = (descriptor[1] >> 16) & 0x3fffu;
-        if ((indexed && (stride == 0 || stride % 4)) || (!indexed && stride != 0)) {
+        if ((indexed && (stride == 0 || stride % 4 || (inst.imm & 4095u) + 4 > stride)) ||
+            (!indexed && stride != 0)) {
             return Status::InvalidProgram;
         }
         if ((wave.vector_defined[inst.a] & active) != active ||

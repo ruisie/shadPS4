@@ -11,8 +11,8 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 7;
-constexpr Word RawBufferHeader = 6;
+constexpr Word AbiVersion = 8;
+constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
@@ -176,17 +176,43 @@ inline std::optional<Word> ReadExport(std::span<const Word> group, Word invocati
     return wave[ExportValues + c * Width + lane];
 }
 
-inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffer) {
-    if (state.empty() || buffer.data.empty() ||
-        buffer.data.size() > std::numeric_limits<Word>::max() - RawBufferHeader ||
-        state.size() > std::numeric_limits<Word>::max() - RawBufferHeader - buffer.data.size()) {
+struct RawBinding {
+    std::array<Word, 4> descriptor;
+    Word first{};
+    Word count{};
+    Word sgpr{};
+};
+
+inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBinding> bindings,
+                              std::span<const Word> storage) {
+    if (state.empty() || storage.empty() || bindings.empty() || bindings.size() > MaxRawBuffers ||
+        std::uint64_t{state.size()} + bindings.size() * RawBufferHeader + storage.size() >
+            std::numeric_limits<Word>::max()) {
         return false;
     }
-    state.insert(state.end(), buffer.descriptor.begin(), buffer.descriptor.end());
-    state.push_back(0);
-    state.push_back(static_cast<Word>(buffer.data.size()));
-    state.insert(state.end(), buffer.data.begin(), buffer.data.end());
+    Word seen = 0;
+    for (const auto& b : bindings) {
+        if (b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
+            (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() ||
+            !b.count || b.count > storage.size() - b.first) {
+            return false;
+        }
+        seen |= 1u << (b.sgpr / 4);
+    }
+    for (const auto& b : bindings) {
+        state.insert(state.end(), b.descriptor.begin(), b.descriptor.end());
+        state.push_back(b.first);
+        state.push_back(b.count);
+        state.push_back(b.sgpr);
+    }
+    state.insert(state.end(), storage.begin(), storage.end());
     return true;
+}
+
+inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffer) {
+    if (buffer.data.size() > std::numeric_limits<Word>::max()) return false;
+    const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size()), buffer.sgpr};
+    return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }
 
 inline std::vector<Word> PackProgram(std::span<const Instruction> instructions) {

@@ -340,7 +340,7 @@ bool Rasterizer::TryVirtualCompute() {
     const auto& cs = liverpool->GetCsRegs();
     // Keep the native fast path, patched shader behavior, and collection mode.
     // The admitted resource contract is bounded: ordinary workgroups and
-    // one raw buffer, no other observable side effects.
+    // a bounded raw buffer table, no other observable side effects.
     if (instance.SubgroupSize() == V::Width ||
         (instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute) ||
         EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
@@ -384,8 +384,7 @@ bool Rasterizer::TryVirtualCompute() {
     }
     const auto& compiled = virtual_compute_code->program;
     if (!compiled || !compiled.raw_buffer_sgpr || !compiled.writes_buffer ||
-        *compiled.raw_buffer_sgpr + 4 > cs.settings.num_user_regs ||
-        std::popcount(compiled.buffer_mask) != 1) {
+        !compiled.buffer_mask || (compiled.buffer_mask & ~15u)) {
         return false;
     }
     // Do not route ordinary shaders through the slow reference interpreter.
@@ -400,27 +399,74 @@ bool Rasterizer::TryVirtualCompute() {
         })) {
         return false;
     }
-    std::array<u32, 4> descriptor{};
-    std::copy_n(cs.user_data.begin() + *compiled.raw_buffer_sgpr, 4, descriptor.begin());
-    const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
-    if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
-        sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
-        (sharp.stride % 4 != 0) || !sharp.num_records ||
-        texture_cache.IsMeta(sharp.base_address)) {
-        return false;
-    }
-    // Check the size in 64 bits rather than using the wrapping descriptor helper.
-    const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
-    constexpr u64 max_buffer_bytes = 1024 * 1024;
-    if (bytes > max_buffer_bytes || bytes % 4 || !IsMapped(sharp.base_address, bytes)) {
-        return false;
-    }
-    for (const auto& inst : compiled.code) {
-        if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
-             inst.op == V::Op::BufferAtomic32) &&
-            ((inst.imm & 4096u) ? sharp.stride == 0 : sharp.stride != 0)) {
+    struct Resource {
+        G::RawBinding binding;
+        VAddr address;
+        u64 size;
+        bool written;
+    };
+    struct Range {
+        VAddr address;
+        VAddr end;
+        u64 offset;
+        bool written;
+    };
+    std::vector<Resource> resources;
+    std::vector<Range> ranges;
+    constexpr u64 max_buffer_bytes = 4 * 1024 * 1024;
+    for (u32 slot = 0; slot < 4; ++slot) {
+        if (!(compiled.buffer_mask & (1u << slot))) continue;
+        const u32 sgpr = slot * 4;
+        if (sgpr + 4 > cs.settings.num_user_regs) return false;
+        std::array<u32, 4> descriptor{};
+        std::copy_n(cs.user_data.begin() + sgpr, 4, descriptor.begin());
+        const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
+        if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
+            sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
+            sharp.stride % 4 || !sharp.num_records || texture_cache.IsMeta(sharp.base_address)) {
             return false;
         }
+        const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
+        if (bytes > max_buffer_bytes || bytes % 4 || !IsMapped(sharp.base_address, bytes)) {
+            return false;
+        }
+        for (const auto& inst : compiled.code) {
+            if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
+                 inst.op == V::Op::BufferAtomic32) && inst.b == sgpr &&
+                ((inst.imm & 4096u) ? sharp.stride == 0 ||
+                    (inst.imm & 4095u) + 4 > sharp.stride : sharp.stride != 0)) {
+                return false;
+            }
+        }
+        const bool written = (compiled.write_buffer_mask & (1u << slot)) != 0;
+        const VAddr address = sharp.base_address;
+        resources.push_back({{descriptor, 0, static_cast<u32>(bytes / 4), sgpr},
+                             address, bytes, written});
+        ranges.push_back({address, address + bytes, 0, written});
+    }
+    // Preserve aliases by packing each union of overlapping guest ranges once.
+    std::ranges::sort(ranges, {}, &Range::address);
+    std::vector<Range> merged;
+    for (const auto& range : ranges) {
+        if (!merged.empty() && range.address <= merged.back().end) {
+            merged.back().end = std::max(merged.back().end, range.end);
+            merged.back().written |= range.written;
+        } else {
+            merged.push_back(range);
+        }
+    }
+    u64 bytes = 0;
+    for (auto& range : merged) {
+        range.offset = bytes;
+        bytes += range.end - range.address;
+    }
+    if (!bytes || bytes > max_buffer_bytes) return false;
+    for (auto& resource : resources) {
+        const auto range = std::ranges::find_if(merged, [&](const Range& entry) {
+            return entry.address <= resource.address && resource.address + resource.size <= entry.end;
+        });
+        if (range == merged.end()) return false;
+        resource.binding.first = static_cast<u32>((range->offset + resource.address - range->address) / 4);
     }
     const std::array<u32, 3> local{cs.num_thread_x.full, cs.num_thread_y.full,
                                   cs.num_thread_z.full};
@@ -437,7 +483,7 @@ bool Rasterizer::TryVirtualCompute() {
         return false;
     }
     const u64 total_group_words = u64{group_words} * group_count;
-    const u64 resource_offset = (total_group_words + G::RawBufferHeader) * sizeof(u32);
+    const u64 resource_offset = (total_group_words + G::RawBufferHeader * resources.size()) * sizeof(u32);
     const u64 state_bytes = resource_offset + bytes;
     const auto limits = instance.GetPhysicalDevice().getProperties().limits;
     constexpr u64 max_state_bytes = 32 * 1024 * 1024;
@@ -490,9 +536,13 @@ bool Rasterizer::TryVirtualCompute() {
     }
     std::memcpy(program.mapped, code_words.data(), program.size);
     std::memcpy(state.mapped, state_words.data(), state_words.size() * sizeof(u32));
-    const std::array<u32, G::RawBufferHeader> binding{descriptor[0], descriptor[1],
-        descriptor[2], descriptor[3], 0, static_cast<u32>(bytes / 4)};
-    std::memcpy(state.mapped + state_words.size() * sizeof(u32), binding.data(), sizeof(binding));
+    for (u32 index = 0; index < resources.size(); ++index) {
+        const auto& b = resources[index].binding;
+        const std::array<u32, G::RawBufferHeader> binding{b.descriptor[0], b.descriptor[1],
+            b.descriptor[2], b.descriptor[3], b.first, b.count, b.sgpr};
+        std::memcpy(state.mapped + (state_words.size() + index * G::RawBufferHeader) * sizeof(u32),
+                    binding.data(), sizeof(binding));
+    }
     program.Flush();
     state.Flush();
     if (!virtual_compute->BindBuffers(
@@ -503,14 +553,17 @@ bool Rasterizer::TryVirtualCompute() {
     // Snapshot the current GPU-visible buffer into private storage. No guest
     // buffer is marked written or modified until the VM has halted successfully.
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-    if (!IsMapped(sharp.base_address, bytes)) {
-        return false;
+    for (const auto& range : merged) {
+        if (!IsMapped(range.address, range.end - range.address)) return false;
     }
-    const auto [src, src_offset] = buffer_cache.ObtainBuffer(
-        sharp.base_address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-    const vk::BufferCopy upload{.srcOffset = src_offset,
-                                .dstOffset = state.offset + resource_offset, .size = bytes};
-    runtime.CopyBuffer(src, state.buffer, std::span{&upload, 1});
+    for (const auto& range : merged) {
+        const auto size = range.end - range.address;
+        const auto [src, src_offset] = buffer_cache.ObtainBuffer(
+            range.address, static_cast<u32>(size), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+        const vk::BufferCopy upload{.srcOffset = src_offset,
+            .dstOffset = state.offset + resource_offset + range.offset, .size = size};
+        runtime.CopyBuffer(src, state.buffer, std::span{&upload, 1});
+    }
     runtime.FlushBarriers();
     scheduler.EndRendering();
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -525,7 +578,7 @@ bool Rasterizer::TryVirtualCompute() {
     // has no external side effects, so budget exhaustion safely rejects it.
     G::Dispatch dispatch{G::AbiVersion, group_count, invocations, lds_words,
                          static_cast<u32>(compiled.code.size()), 8192,
-                         static_cast<u32>(bytes / 4)};
+                         static_cast<u32>(bytes / 4), 0, static_cast<u32>(resources.size())};
     const vk::MemoryBarrier2 between{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -564,12 +617,16 @@ bool Rasterizer::TryVirtualCompute() {
             return false;
         }
     }
-    const auto [dst, dst_offset] = buffer_cache.ObtainBuffer(
-        sharp.base_address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IsWritten);
-    const vk::BufferCopy download{.srcOffset = state.offset + resource_offset,
-                                  .dstOffset = dst_offset, .size = bytes};
-    runtime.CopyBuffer(state.buffer, dst, std::span{&download, 1});
-    texture_cache.InvalidateMemoryFromGPU(sharp.base_address, bytes);
+    for (const auto& range : merged) {
+        if (!range.written) continue;
+        const auto size = range.end - range.address;
+        const auto [dst, dst_offset] = buffer_cache.ObtainBuffer(
+            range.address, static_cast<u32>(size), VideoCore::ObtainBufferFlags::IsWritten);
+        const vk::BufferCopy download{.srcOffset = state.offset + resource_offset + range.offset,
+            .dstOffset = dst_offset, .size = size};
+        runtime.CopyBuffer(state.buffer, dst, std::span{&download, 1});
+        texture_cache.InvalidateMemoryFromGPU(range.address, size);
+    }
     DebugState.IncDispatch();
     LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", params.hash);
     return true;

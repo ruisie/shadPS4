@@ -680,6 +680,60 @@ int main(int argc, char** argv) {
         assert(wave.vector_defined[2] == 0xf000000000000000ull);
         assert(wave.exec == ~Mask{0});
     }
+    // Two descriptors overlap in guest memory. A write/atomic through one
+    // must be visible to reads through the other descriptor.
+    {
+        constexpr Word n = 64;
+        std::vector<Word> storage(128, 10);
+        const std::array<Word,4> a{0,4u<<16,128,0};
+        const std::array<Word,4> b{4,4u<<16,127,0};
+        const Gpu::RawBinding bindings[] = {{a,0,128,0},{b,1,127,4}};
+        RawBufferView views[] = {{a,storage,0},{b,std::span{storage}.subspan(1),4}};
+        const std::array<Word,8> ud{a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]};
+        auto group=PrepareCompute({{n,1,1},{0,0,0},0,0,ud});
+        assert(group);
+        const Mask atomic_add = 4096u | (static_cast<Mask>(AtomicFunction::Add)<<13) | (1u<<17);
+        const Instruction memory[] = {
+            {Op::VImm,1,0,0,3}, {Op::BufferAtomic32,1,0,4,atomic_add},
+            {Op::BufferRead32,2,0,0,4096}, {Op::Halt},
+        };
+        auto initial=Gpu::PackWorkgroup(n,*group,Status::Advanced);
+        assert(Gpu::AppendRawBuffers(initial,bindings,storage));
+        Buffer program(device,Gpu::PackProgram(memory)), state(device,initial);
+        assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+        assert(group->Run(memory,32,views)==Status::Halted);
+        device.Execute(vm,{Gpu::AbiVersion,1,n,0,std::size(memory),32,128,0,2});
+        auto expected=Gpu::PackWorkgroup(n,*group,Status::Halted);
+        assert(Gpu::AppendRawBuffers(expected,bindings,storage));
+        assert(std::equal(expected.begin(),expected.end(),state.mapped));
+        assert(storage[0]==10 && storage[1]==13 && storage[64]==13 && storage[65]==10);
+        assert(group->Waves()[0].vgpr[2][0]==10 && group->Waves()[0].vgpr[2][63]==13);
+        ++checks;
+    }
+    // Integer atomic semantics, including bounded increment/decrement.
+    for (Word fn=0;fn<=12;++fn) {
+        WorkgroupState group(64,0);
+        std::vector<Word> storage(1,3);
+        RawBufferView view{{0,4u<<16,1,0},storage};
+        auto& wave=group.Waves()[0];
+        for (Word i=0;i<4;++i) wave.SetScalar(i,view.descriptor[i]);
+        wave.exec=LaneBit(0)|LaneBit(63);
+        for (Word lane:{0u,63u}) {
+            wave.SetVector(0,lane,0); wave.SetVector(1,lane,5); wave.SetVector(2,lane,3);
+        }
+        const Instruction code[]={{Op::BufferAtomic32,1,0,0,4096u|(Mask{fn}<<13)|(1u<<17)},
+                                  {Op::Halt}};
+        auto initial=Gpu::PackWorkgroup(64,group,Status::Advanced);
+        assert(Gpu::AppendRawBuffer(initial,view));
+        Buffer program(device,Gpu::PackProgram(code)), state(device,initial);
+        assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+        assert(group.Run(code,10,&view)==Status::Halted);
+        device.Execute(vm,{Gpu::AbiVersion,1,64,0,std::size(code),10,1});
+        auto expected=Gpu::PackWorkgroup(64,group,Status::Halted);
+        assert(Gpu::AppendRawBuffer(expected,view));
+        assert(std::equal(expected.begin(),expected.end(),state.mapped));
+        ++checks;
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

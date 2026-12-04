@@ -167,8 +167,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
     uint selected = 0xffffffffu;
     for (uint r=0u;r<buffer_count;++r) {
-        uint at=buffer_base+r*6u;
-        bool equal_desc=true;
+        uint at=buffer_base+r*7u;
+        bool equal_desc=words[at+6u]==b;
         for(uint i=0u;i<4u;++i) {
             if(words[base+SGPR+b+i]!=words[at+i]) equal_desc=false;
         }
@@ -179,7 +179,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if(first>params.buffer_words || count>params.buffer_words-first) return INVALID;
     bool indexed=(imm.x&4096u)!=0u;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
-    if ((indexed && (stride==0u || (stride&3u)!=0u)) || (!indexed && stride!=0u)) return INVALID;
+    if ((indexed && (stride==0u || (stride&3u)!=0u || (imm.x&4095u)+4u>stride)) ||
+        (!indexed && stride!=0u)) return INVALID;
     if (!defined_mask(base,a,exec_mask) || (!read && !defined_mask(base,dst,exec_mask)) ||
         (cmp && !defined_mask(base,dst+1u,exec_mask))) return UNDEFINED_INPUT;
     uint addresses[64], values[64], comparisons[64];
@@ -677,17 +678,17 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 7u || buffer_count > 32u ||
+    if (params.version != 8u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
-         (uint(words.length()) - buffer_base < 6u * buffer_count ||
-          params.buffer_words > uint(words.length()) - buffer_base - 6u * buffer_count)) ||
+         (uint(words.length()) - buffer_base < 7u * buffer_count ||
+          params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
         (params.buffer_words == 0u && (params.serial_group != 0u || params.buffer_count != 0u)) ||
         params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         words[group_base] = INVALID;
         return;
     }
-    buffer_data = buffer_base + 6u * buffer_count;
+    buffer_data = buffer_base + 7u * buffer_count;
     uint result = words[group_base];
     if (result != ADVANCED && result != BUDGET) return;
     result = resolve_barrier();
