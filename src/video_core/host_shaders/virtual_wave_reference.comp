@@ -1244,7 +1244,16 @@ uint step_wave(uint w) {
         uint start=buffer_data+first,capacity=words[start],targets=words[start+1u];
         uint components=4u*(1u+uint(bitCount(targets))),lanes=params.invocations;
         if(!emit) {
-            if(capacity!=3u||imm.x>=components||size!=2u+lanes*3u*components)return MEMORY_FAULT;
+            uint component=imm.x;
+            if((component&0x10000u)!=0u) {
+                uint reg=component&127u;
+                if(component!=(0x10000u|reg))return INVALID;
+                if(!s_defined(base,reg))return UNDEFINED_INPUT;
+                uint scalar=words[base+SGPR+reg];
+                if(scalar%256u!=0u)return MEMORY_FAULT;
+                component=scalar/256u;
+            }
+            if(capacity!=3u||component>=components||size!=2u+lanes*3u*components)return MEMORY_FAULT;
             if(!defined_mask(base,a,exec_mask))return UNDEFINED_INPUT;
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
                 uint address=read_v(base,a,lane);
@@ -1252,7 +1261,7 @@ uint step_wave(uint w) {
             }
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
                 uint vertex=read_v(base,a,lane)/4u;
-                write_v(base,dst,lane,words[start+2u+(lane*3u+vertex)*components+imm.x]);
+                write_v(base,dst,lane,words[start+2u+(lane*3u+vertex)*components+component]);
             }
         } else {
             bool vertex=(imm.x&2u)!=0u,cut=(imm.x&1u)!=0u;
@@ -1743,7 +1752,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 21u || buffer_count > 32u ||
+    if (params.version != 22u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

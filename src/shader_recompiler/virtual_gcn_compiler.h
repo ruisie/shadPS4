@@ -32,6 +32,7 @@ struct CompileResult {
     Word write_buffer_mask{};
     Word image_mask{};
     std::optional<Word> tess_factor_sgpr{};
+    std::optional<Word> geometry_read_sgpr{}, geometry_write_sgpr{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -166,6 +167,107 @@ inline std::optional<Word> MaskSource(const Gcn::InstOperand& op, bool dest = fa
 }
 } // namespace Detail
 
+struct GeometryCopyAttribute {
+    Word byte_offset{}, target{}, component{};
+};
+struct GeometryRingLayout {
+    bool export_stage{};
+    Word input_components{};
+    Word input_slot{}, stream_slot{};
+    Word output_vertices{}, output_dwords{};
+    std::span<const GeometryCopyAttribute> copy_attributes;
+};
+
+// Checked straight-line subset of the copy shader's ring-to-export mapping.
+// Unrecognized dataflow is not treated as an identity mapping.
+inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCopy(
+    std::span<const Gcn::GcnInst> code) {
+    using Gcn::Opcode;
+    using namespace Detail;
+    std::array<std::optional<Word>, ScalarRegisters> sgpr{};
+    std::array<std::optional<Word>, VectorRegisters> loads{};
+    std::vector<GeometryCopyAttribute> attributes;
+    const auto constant = [&](const Gcn::InstOperand& op) -> std::optional<Word> {
+        if (Scalar(op))
+            return sgpr[op.code];
+        return Immediate(op);
+    };
+    bool halted = false;
+    for (const auto& inst : code) {
+        const auto& d = inst.dst[0];
+        const auto a = constant(inst.src[0]), b = constant(inst.src[1]);
+        if (halted)
+            return std::nullopt;
+        switch (inst.opcode) {
+        case Opcode::S_NOP:
+        case Opcode::S_WAITCNT:
+            break;
+        case Opcode::S_ENDPGM:
+            halted = true;
+            break;
+        case Opcode::S_MOV_B32:
+            if (Scalar(d) && a)
+                sgpr[d.code] = *a;
+            else if (MaskWord(d) != std::optional<unsigned>{1} || !a)
+                return std::nullopt;
+            break;
+        case Opcode::S_MOVK_I32:
+            if (!Scalar(d))
+                return std::nullopt;
+            sgpr[d.code] = static_cast<Word>(static_cast<std::int32_t>(
+                static_cast<std::int16_t>(inst.control.sopk.simm)));
+            break;
+        case Opcode::S_ADDK_I32:
+            if (!Scalar(d) || !sgpr[d.code])
+                return std::nullopt;
+            *sgpr[d.code] += static_cast<Word>(static_cast<std::int32_t>(
+                static_cast<std::int16_t>(inst.control.sopk.simm)));
+            break;
+        case Opcode::S_LSHL_B32:
+        case Opcode::S_BFM_B32:
+            if (!Scalar(d) || !a || !b || *b >= 32)
+                return std::nullopt;
+            sgpr[d.code] = inst.opcode == Opcode::S_LSHL_B32 ? *a << *b :
+                (*a >= 32 ? ~Word{0} : (Word{1} << *a) - 1) << *b;
+            break;
+        case Opcode::BUFFER_LOAD_DWORD: {
+            const auto& buf = inst.control.mubuf;
+            const auto offset = constant(inst.src[3]);
+            if (!Vector(inst.src[1]) || !offset || buf.tfe || buf.lds || buf.addr64 ||
+                *offset > std::numeric_limits<Word>::max() - buf.offset)
+                return std::nullopt;
+            loads[inst.src[1].code] = *offset + buf.offset;
+            break;
+        }
+        case Opcode::EXP: {
+            const auto& exp = inst.control.exp;
+            if (exp.compr || exp.vm || (exp.target != 12 && exp.target < 32))
+                return std::nullopt;
+            for (Word component = 0; component < 4; ++component) {
+                if (!(exp.en & (1u << component)))
+                    continue;
+                const auto& src = inst.src[component];
+                if (!Vector(src) || !loads[src.code])
+                    return std::nullopt;
+                const Word offset = *loads[src.code];
+                if (std::ranges::any_of(attributes, [&](const auto& attr) {
+                        return attr.byte_offset == offset ||
+                               (attr.target == exp.target && attr.component == component);
+                    }))
+                    return std::nullopt;
+                attributes.push_back({offset, exp.target, component});
+            }
+            break;
+        }
+        default:
+            return std::nullopt;
+        }
+    }
+    if (!halted || attributes.empty())
+        return std::nullopt;
+    return attributes;
+}
+
 struct TessFactorTarget {
     Word descriptor_sgpr;
     Word offset_sgpr;
@@ -176,10 +278,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            bool allow_interpolation = false,
                                            Word packed_fp16_targets = 0,
                                            std::optional<TessFactorTarget> factor = {},
-                                           std::optional<Word> geometry_stream = {}) {
+                                           std::optional<Word> geometry_stream = {},
+                                           std::optional<GeometryRingLayout> geometry_ring = {}) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
+    if (geometry_ring) {
+        const auto& ring = *geometry_ring;
+        if (!ring.input_components || ring.input_components > 132 ||
+            ring.input_components % 4 || (!ring.export_stage &&
+            (!ring.output_vertices || ring.output_vertices > 256 || !ring.output_dwords ||
+             ring.output_dwords > 132 || ring.input_slot == ring.stream_slot ||
+             ring.input_slot > ScalarRegisters - 4 || ring.input_slot % 4 ||
+             ring.stream_slot > ScalarRegisters - 4 || ring.stream_slot % 4)))
+            return {CompileStatus::UnsupportedOperand, 0, {}};
+        if (!ring.export_stage)
+            geometry_stream = ring.stream_slot;
+    }
     if (source.empty()) {
         return {CompileStatus::InvalidProgram, 0, {}};
     }
@@ -1708,6 +1823,57 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
             const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
+            // Follow native ring elimination's coherent-transfer convention.
+            // This is an explicit diagnostic stage profile, not a general buffer store.
+            if (geometry_ring && buf.glc && buf.slc && !atomic) {
+                const auto& ring = *geometry_ring;
+                if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds ||
+                    buf.tfe || !Vector(b) || !Scalar(inst.src[2]) ||
+                    sharp > ScalarRegisters - 4 || buf.offset % 4)
+                    return bad();
+                const bool read = inst.opcode == Opcode::BUFFER_LOAD_DWORD;
+                auto& slot = read ? result.geometry_read_sgpr : result.geometry_write_sgpr;
+                if ((slot && *slot != sharp) || (read && ring.export_stage))
+                    return bad();
+                slot = sharp;
+                if (read) {
+                    if (buf.offset || buf.idxen == buf.offen || !Vector(a))
+                        return bad();
+                    Word selector{};
+                    if (soffset && *soffset % 256 == 0 &&
+                        *soffset / 256 < ring.input_components)
+                        selector = *soffset / 256;
+                    else if (Scalar(inst.src[3]))
+                        selector = 0x10000u | inst.src[3].code;
+                    else
+                        return bad();
+                    op = {Op::GeometryRead, b.code, a.code, ring.input_slot, selector};
+                } else {
+                    Word target{}, component{};
+                    if (ring.export_stage) {
+                        if (buf.offset / 4 >= ring.input_components)
+                            return bad();
+                        target = buf.offset < 16 ? 12 : 32 + buf.offset / 16 - 1;
+                        component = (buf.offset / 4) % 4;
+                    } else {
+                        const Word stride = ring.output_vertices * 4;
+                        if (buf.offset >= stride * ring.output_dwords)
+                            return bad();
+                        const Word copy_offset = (buf.offset / stride) * stride * 16;
+                        const auto attr = std::ranges::find_if(ring.copy_attributes,
+                            [&](const auto& entry) { return entry.byte_offset == copy_offset; });
+                        if (attr == ring.copy_attributes.end())
+                            return bad();
+                        target = attr->target;
+                        component = attr->component;
+                    }
+                    if (target >= ExportTargets || component >= 4)
+                        return bad();
+                    op = {Op::Export, target, 1u << component, ring.export_stage ? 1u : 0u,
+                          Mask{b.code} << (component * 8)};
+                }
+                break;
+            }
             if (inst.opcode == Opcode::BUFFER_STORE_DWORD && factor &&
                 sharp == factor->descriptor_sgpr) {
                 if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen || !buf.offen ||
@@ -1876,7 +2042,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     }
     // Binding slots cannot be reinterpreted across image and buffer kinds.
     const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;
-    if ((result.image_mask & (result.image_mask << 1)) ||
+    const Word ring_read = result.geometry_read_sgpr ? 1u << (*result.geometry_read_sgpr / 4) : 0;
+    const Word ring_write = result.geometry_write_sgpr ? 1u << (*result.geometry_write_sgpr / 4) : 0;
+    if ((ring_read & ring_write) ||
+        ((ring_read | ring_write) & (factor_mask | result.buffer_mask | result.image_mask |
+                                    (result.image_mask << 1))) ||
+        (result.image_mask & (result.image_mask << 1)) ||
         (result.buffer_mask & (result.image_mask | (result.image_mask << 1))) ||
         (factor_mask & (result.buffer_mask | result.image_mask | (result.image_mask << 1))))
         return {CompileStatus::UnsupportedOperand, 0, {}};

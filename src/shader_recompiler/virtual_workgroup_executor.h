@@ -354,7 +354,20 @@ private:
         const Mask active = wave.exec;
         const Word lanes = static_cast<Word>(std::popcount(wave.valid));
         if (!emit) {
-            if (capacity != 3 || inst.imm >= components ||
+            Word component = static_cast<Word>(inst.imm);
+            if (inst.imm & 0x10000u) {
+                const Word reg = component & 127u;
+                if (inst.imm != (0x10000u | reg))
+                    return Status::InvalidProgram;
+                if (!wave.scalar_defined[reg])
+                    return Status::UndefinedInput;
+                if (wave.sgpr[reg] % 256)
+                    return Status::MemoryFault;
+                component = wave.sgpr[reg] / 256;
+            } else if (inst.imm > std::numeric_limits<Word>::max()) {
+                return Status::InvalidProgram;
+            }
+            if (capacity != 3 || component >= components ||
                 data.size() != 2 + Mask{lanes} * 3 * components)
                 return Status::MemoryFault;
             if ((wave.vector_defined[inst.a] & active) != active)
@@ -370,7 +383,7 @@ private:
                 if (active & LaneBit(lane)) {
                     const Word vertex = wave.vgpr[inst.a][lane] / 4;
                     wave.SetVector(inst.dst, lane,
-                                   data[2 + (lane * 3 + vertex) * components + inst.imm]);
+                                   data[2 + (lane * 3 + vertex) * components + component]);
                 }
             }
         } else {

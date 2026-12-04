@@ -95,6 +95,26 @@ TEST(VirtualGcn, SaveExecHandlesAliasingAndScalarScc) {
     EXPECT_EQ(masks.pc, 3u);
 }
 
+TEST(VirtualGcn, GeometryMessagesRequireExplicitStage) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xBF900022u, 0xBF900012u, 0xBF900032u, 0xBF900003u, 0xBF810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    EXPECT_FALSE(CompileVirtualProgram(decoded));
+    const auto program = CompileVirtualProgram(decoded, {}, false, 0, {}, 4);
+    ASSERT_TRUE(program);
+    ASSERT_EQ(program.code.size(), 5u);
+    for (Word i = 0; i < 3; ++i)
+        EXPECT_EQ(program.code[i].op, Op::GeometryEmit);
+    EXPECT_EQ(program.code[0].imm, 2u);
+    EXPECT_EQ(program.code[1].imm, 1u);
+    EXPECT_EQ(program.code[2].imm, 3u);
+    EXPECT_EQ(program.code[3].op, Op::Nop);
+}
+
 TEST(VirtualGcn, DecodesRawExportWithComponentMask) {
     // exp pos0, v0, off, v2, off done; s_endpgm.
     const u32 raw[] = {0xF80008C5u, 0x00020000u, 0xBF810000u};
