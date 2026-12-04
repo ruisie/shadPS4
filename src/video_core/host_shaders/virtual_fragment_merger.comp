@@ -1,0 +1,243 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+
+// One invocation owns a sample and processes its stable event sequence.
+// Late, effect-independent shader exports only. Writes target private staging
+// storage; all status words must be checked before attachment commit.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { uint data[]; };
+layout(std430, set = 0, binding = 1) buffer Output { uint output_words[]; };
+layout(push_constant) uniform Dispatch {
+    uint version;
+    uint samples;
+    uint events;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} params;
+
+const uint CONFIG_WORDS = 137u, SAMPLE_WORDS = 36u, EVENT_WORDS = 49u, OUTPUT_WORDS = 36u;
+const uint SUCCESS = 0u, INVALID_STATE = 1u, INVALID_EXPORT = 2u;
+
+bool finite_value(float x) { return !isnan(x) && !isinf(x); }
+bool finite_color(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
+bool flag(uint bits, uint bit) { return (bits & (1u << bit)) != 0u; }
+vec4 read_color(uint at) {
+    return uintBitsToFloat(uvec4(data[at], data[at + 1u], data[at + 2u], data[at + 3u]));
+}
+bool compare_values(uint op, float a, float b) {
+    switch (op) {
+    case 0u: return false;
+    case 1u: return a < b;
+    case 2u: return a == b;
+    case 3u: return a <= b;
+    case 4u: return a > b;
+    case 5u: return a != b;
+    case 6u: return a >= b;
+    case 7u: return true;
+    }
+    return false;
+}
+uint stencil_op(uint op, uint old, uint test_ref, uint op_ref, uint mask) {
+    uint value = old;
+    switch (op) {
+    case 0u: break;
+    case 1u: value = 0u; break;
+    case 2u: value = 255u; break;
+    case 3u: value = test_ref; break;
+    case 4u: value = op_ref; break;
+    case 5u: value = min(old + 1u, 255u); break;
+    case 6u: value = old == 0u ? 0u : old - 1u; break;
+    case 7u: value = ~old; break;
+    case 8u: value = old + 1u; break;
+    case 9u: value = old - 1u; break;
+    case 10u: value = old & op_ref; break;
+    case 11u: value = old | op_ref; break;
+    case 12u: value = old ^ op_ref; break;
+    case 13u: value = ~(old & op_ref); break;
+    case 14u: value = ~(old | op_ref); break;
+    case 15u: value = ~(old ^ op_ref); break;
+    }
+    return ((old & ~mask) | (value & mask)) & 255u;
+}
+uint encode_depth(uint format, float z) {
+    return format == 1u ? uint(floor(clamp(z, 0.0, 1.0) * 65535.0 + 0.5)) : floatBitsToUint(z);
+}
+float decode_depth(uint format, uint z) {
+    return format == 1u ? float(z) / 65535.0 : uintBitsToFloat(z);
+}
+float decode_color(uint format, uint bits, uint c) {
+    if (format == 3u) return uintBitsToFloat(bits);
+    float x = float(bits) / 255.0;
+    if (format != 2u || c == 3u) return x;
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+uint encode_color(uint format, float x, uint c) {
+    if (format == 3u) return floatBitsToUint(x);
+    x = clamp(x, 0.0, 1.0);
+    if (format == 2u && c != 3u) {
+        x = x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+    }
+    return uint(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5));
+}
+uint logic_op(uint rop, uint src, uint dst, uint brush) {
+    uint value = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        if ((rop & (1u << i)) != 0u)
+            value |= ((i & 4u) != 0u ? brush : ~brush) &
+                     ((i & 2u) != 0u ? src : ~src) &
+                     ((i & 1u) != 0u ? dst : ~dst);
+    }
+    return value;
+}
+
+bool blend_factor(uint f, uint c, vec4 src, vec4 dst, vec4 constant_color,
+                  bool has_src1, vec4 src1, out float value) {
+    switch (f) {
+    case 0u: value = 0.0; return true;
+    case 1u: value = 1.0; return true;
+    case 2u: value = src[c]; return true;
+    case 3u: value = 1.0 - src[c]; return true;
+    case 4u: value = src.a; return true;
+    case 5u: value = 1.0 - src.a; return true;
+    case 6u: value = dst.a; return true;
+    case 7u: value = 1.0 - dst.a; return true;
+    case 8u: value = dst[c]; return true;
+    case 9u: value = 1.0 - dst[c]; return true;
+    case 10u: value = c == 3u ? 1.0 : min(src.a, 1.0 - dst.a); return true;
+    case 11u: value = constant_color[c]; return true;
+    case 12u: value = 1.0 - constant_color[c]; return true;
+    case 13u: value = src1[c]; return has_src1;
+    case 14u: value = 1.0 - src1[c]; return has_src1;
+    case 15u: value = src1.a; return has_src1;
+    case 16u: value = 1.0 - src1.a; return has_src1;
+    case 17u: value = constant_color.a; return true;
+    case 18u: value = 1.0 - constant_color.a; return true;
+    }
+    return false;
+}
+bool blend(uint target, uint c, vec4 src, vec4 dst, bool has_src1, vec4 src1, out float value) {
+    uint flags = data[target + 1u];
+    if (!flag(flags, 0u)) {
+        value = src[c];
+        return true;
+    }
+    uint eq = target + (c == 3u && flag(flags, 1u) ? 11u : 8u);
+    uint op = data[eq + 2u];
+    precise float a = src[c], b = dst[c];
+    if (flag(flags, 2u) || (op != 2u && op != 3u)) {
+        float sf, df;
+        vec4 constant_color = read_color(21u);
+        if (!blend_factor(data[eq], c, src, dst, constant_color, has_src1, src1, sf) ||
+            !blend_factor(data[eq + 1u], c, src, dst, constant_color, has_src1, src1, df))
+            return false;
+        a *= sf;
+        b *= df;
+    }
+    switch (op) {
+    case 0u: value = a + b; return true;
+    case 1u: value = a - b; return true;
+    case 2u: value = min(a, b); return true;
+    case 3u: value = max(a, b); return true;
+    case 4u: value = b - a; return true;
+    }
+    return false;
+}
+
+uint apply_event(uint at, inout uint depth, inout uint stencil,
+                 inout uvec4 colors[8], inout uint passed) {
+    float original_depth = uintBitsToFloat(data[at]);
+    if (!finite_value(original_depth)) return INVALID_STATE;
+    uint flags = data[at + 1u];
+    if (!flag(flags, 0u) || flag(flags, 2u) || !flag(flags, 3u)) return SUCCESS;
+    float z = flag(flags, 4u) ? uintBitsToFloat(data[at + 2u]) : original_depth;
+    bool has_src1 = flag(flags, 7u);
+    vec4 src1 = read_color(at + 5u);
+    if (!finite_value(z) || (has_src1 && !finite_color(src1))) return INVALID_EXPORT;
+    uint state_flags = data[1u], format = data[0u];
+    uint face = flag(flags, 1u) || !flag(state_flags, 4u) ? 5u : 13u;
+    uint test_ref = flag(flags, 5u) ? data[at + 3u] : data[face + 4u];
+    uint op_ref = flag(flags, 6u) ? data[at + 4u] : data[face + 5u];
+    uint read_mask = data[face + 6u];
+    bool sp = !flag(state_flags, 3u) ||
+              compare_values(data[face], float(test_ref & read_mask), float(stencil & read_mask));
+    uint raw = encode_depth(format, z);
+    float effective = decode_depth(format, raw);
+    bool bounds = !flag(state_flags, 2u) ||
+                  (effective >= uintBitsToFloat(data[3u]) && effective <= uintBitsToFloat(data[4u]));
+    bool dp = bounds && (!flag(state_flags, 0u) ||
+                        compare_values(data[2u], effective, decode_depth(format, depth)));
+    bool color_allowed = sp && (dp ? !flag(state_flags, 6u) : flag(state_flags, 5u));
+    if (flag(state_flags, 3u)) {
+        uint op = data[face + (!sp ? 1u : !dp ? 2u : 3u)];
+        stencil = stencil_op(op, stencil, test_ref, op_ref, data[face + 7u]);
+    }
+    if (sp && dp) {
+        ++passed;
+        if (flag(state_flags, 1u)) depth = raw;
+    }
+    for (uint t = 0u; t < 8u; ++t) {
+        uint target = 25u + t * 14u;
+        uint export_at = at + 9u + t * 5u;
+        uint written = data[export_at];
+        if ((written & ~15u) != 0u) return INVALID_EXPORT;
+        uint mask = written & data[target + 2u];
+        uint color_format = data[target];
+        if (color_format == 0u || mask == 0u || !color_allowed) continue;
+        vec4 src = read_color(export_at + 1u), dst;
+        for (uint c = 0u; c < 4u; ++c) dst[c] = decode_color(color_format, colors[t][c], c);
+        if (!finite_color(src) || (flag(data[target + 1u], 0u) && !finite_color(dst)))
+            return INVALID_EXPORT;
+        for (uint c = 0u; c < 4u; ++c) {
+            if ((mask & (1u << c)) == 0u) continue;
+            float value;
+            if (!blend(target, c, src, dst, has_src1, src1, value) || !finite_value(value))
+                return INVALID_EXPORT;
+            uint bits = encode_color(color_format, value, c);
+            if (flag(data[target + 1u], 3u)) {
+                bits = logic_op(data[target + 3u], bits, colors[t][c], data[target + 4u + c]);
+                if (color_format != 3u) bits &= 255u;
+            }
+            colors[t][c] = bits;
+        }
+    }
+    return SUCCESS;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.samples || index >= uint(output_words.length()) / OUTPUT_WORDS) return;
+    uint dest = index * OUTPUT_WORDS;
+    output_words[dest] = INVALID_STATE;
+    uint length = uint(data.length());
+    if (params.version != 1u || params.reserved0 != 0u || params.reserved1 != 0u ||
+        params.reserved2 != 0u || length < CONFIG_WORDS ||
+        params.samples > (length - CONFIG_WORDS) / SAMPLE_WORDS) return;
+    uint event_base = CONFIG_WORDS + params.samples * SAMPLE_WORDS;
+    if (params.events > (length - event_base) / EVENT_WORDS) return;
+    uint sample_at = CONFIG_WORDS + index * SAMPLE_WORDS;
+    uint start = data[sample_at + 34u], count = data[sample_at + 35u];
+    if (start > params.events || count > params.events - start) return;
+    uint depth = data[sample_at], stencil = data[sample_at + 1u], passed = 0u;
+    uvec4 colors[8];
+    for (uint t = 0u; t < 8u; ++t) {
+        uint at = sample_at + 2u + t * 4u;
+        colors[t] = uvec4(data[at], data[at + 1u], data[at + 2u], data[at + 3u]);
+    }
+    for (uint i = 0u; i < count; ++i) {
+        uint status = apply_event(event_base + (start + i) * EVENT_WORDS,
+                                  depth, stencil, colors, passed);
+        if (status != SUCCESS) {
+            output_words[dest] = status;
+            return;
+        }
+    }
+    output_words[dest + 1u] = passed;
+    output_words[dest + 2u] = depth;
+    output_words[dest + 3u] = stencil;
+    for (uint t = 0u; t < 8u; ++t) {
+        for (uint c = 0u; c < 4u; ++c) output_words[dest + 4u + t * 4u + c] = colors[t][c];
+    }
+    output_words[dest] = SUCCESS;
+}

@@ -48,6 +48,7 @@ add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
 add_host_shader(post_process.frag post_process_frag)
 add_host_shader(virtual_wave_reference.comp virtual_wave_reference_comp)
 add_host_shader(virtual_fragment_raster.comp virtual_fragment_raster_comp)
+add_host_shader(virtual_fragment_merger.comp virtual_fragment_merger_comp)
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)

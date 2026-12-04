@@ -11,6 +11,7 @@
 #include "shader_recompiler/virtual_stage_replay.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
+#include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
 
 using namespace Shader::Virtual;
 namespace Gpu = Shader::Virtual::Gpu;
@@ -274,8 +275,118 @@ static void TestRaster(Device& device, Vulkan::VirtualFragmentRaster& raster) {
     std::cout << "Vulkan raster sample comparisons: " << checks << '\n';
 }
 
+static Shader::Fragment::BatchResult
+MergeGpu(Device& device, Vulkan::VirtualFragmentMerger& gpu,
+         const Shader::Fragment::MergerState& state,
+         std::span<Shader::Fragment::SampleState> samples,
+         std::span<const Shader::Fragment::OrderedSampleEvent> events) {
+    namespace G = Shader::Fragment::GpuMerge;
+    namespace F = Shader::Fragment;
+    const auto input = G::Pack(state, samples, events, device.props.limits.maxStorageBufferRange / 4);
+    if (input.status != F::MergeStatus::Success) return {input.status};
+    std::vector<Word> output(samples.size() * G::OutputWords, ~Word{0});
+    Buffer in(device, input.words);
+    Buffer out(device, output);
+    assert(gpu.BindBuffers(in.Descriptor(), out.Descriptor()));
+    device.ExecuteKernel([&](VkCommandBuffer cmd) { return gpu.Record(cmd, input.dispatch); });
+    return G::Commit(state, input.dispatch, std::span<const Word>{out.mapped, output.size()},
+                     samples);
+}
+
+static void TestMerger(Device& device, Vulkan::VirtualFragmentMerger& gpu) {
+    namespace F = Shader::Fragment;
+    F::MergerState state;
+    state.depth_format = F::DepthFormat::Unorm16;
+    state.depth_test = state.depth_write = true;
+    state.depth_compare = F::Compare::LessEqual;
+    state.stencil_test = state.backface_stencil = true;
+    state.front.pass = F::StencilOp::AddClamp;
+    state.front.depth_fail = F::StencilOp::ReplaceOp;
+    state.front.op_ref = 77;
+    state.back.pass = F::StencilOp::Xor;
+    state.back.op_ref = 0x55;
+    state.targets[0].format = F::ColorFormat::Unorm8;
+    state.targets[1].format = F::ColorFormat::Srgb8;
+    state.targets[2].format = F::ColorFormat::Float32;
+    state.targets[0].blend = true;
+    state.targets[0].rgb = {F::BlendFactor::SrcAlpha, F::BlendFactor::OneMinusSrcAlpha,
+                            F::BlendOp::Add};
+    state.targets[0].separate_alpha = true;
+    state.targets[2].blend = true;
+    state.targets[2].rgb = {F::BlendFactor::Src1Alpha, F::BlendFactor::One,
+                            F::BlendOp::Add};
+    std::vector<F::SampleState> initial(130);
+    for (Word i = 0; i < initial.size(); ++i) {
+        initial[i].depth = 65535;
+        initial[i].stencil = static_cast<std::uint8_t>(i);
+    }
+    std::vector<F::OrderedSampleEvent> events;
+    for (Word layer = 0; layer < 3; ++layer) {
+        for (Word i = 0; i < initial.size(); ++i) {
+            F::ShaderResult shader;
+            shader.colors[0] = {layer == 0 ? 1.f : 0.f, 0.25f, 0.5f, 0.5f};
+            shader.colors[1] = {0.25f, 0.5f, 0.75f, 1.f};
+            shader.colors[2] = {0.5f, 1.f, -0.5f, 1.f};
+            shader.source1 = F::Color{0, 0, 0, 0.25f};
+            shader.written[0] = 15;
+            shader.written[1] = 13;
+            shader.written[2] = 15;
+            shader.killed = (i + layer) % 13 == 0;
+            shader.sample_enabled = i % 11 != 0;
+            events.push_back({events.size(), i,
+                {layer == 1 ? 0.75f : 0.5f, i % 7 != 0, i % 2 != 0}, shader});
+        }
+    }
+    auto expected = initial, actual = initial;
+    const auto ref = F::MergeLateBatch(state, expected, events);
+    const auto got = MergeGpu(device, gpu, state, actual, events);
+    assert(ref.status == F::MergeStatus::Success && got.status == ref.status &&
+           got.passed == ref.passed);
+    for (Word i = 0; i < actual.size(); ++i) {
+        assert(actual[i].depth == expected[i].depth && actual[i].stencil == expected[i].stencil);
+        assert(actual[i].colors == expected[i].colors);
+    }
+    // Fail after some earlier events were processed: no sample is published.
+    events.back().shader.source1.reset();
+    events.back().shader.killed = false;
+    events.back().shader.sample_enabled = true;
+    events.back().input.covered = true;
+    events.back().input.depth = 0.1f;
+    actual = initial;
+    const auto rejected = MergeGpu(device, gpu, state, actual, events);
+    assert(rejected.status == F::MergeStatus::InvalidExport);
+    for (Word i = 0; i < actual.size(); ++i) {
+        assert(actual[i].depth == initial[i].depth && actual[i].stencil == initial[i].stencil);
+        assert(actual[i].colors == initial[i].colors);
+    }
+    std::uint64_t comparisons = 0;
+    F::MergerState logic;
+    logic.targets[0].format = F::ColorFormat::Unorm8;
+    logic.targets[0].logic = true;
+    logic.targets[0].brush = {0x5au, 0xa5u, 0x0fu, 0xf0u};
+    F::SampleState sample{};
+    sample.colors[0] = {0x33u, 0x55u, 0xaau, 0xccu};
+    F::ShaderResult shader;
+    shader.written[0] = 15;
+    shader.colors[0] = {0.25f, 0.5f, 0.75f, 1.f};
+    const F::OrderedSampleEvent event{0, 0, {0.f, true, true}, shader};
+    for (Word op = 0; op < 256; ++op) {
+        logic.targets[0].rop3 = static_cast<std::uint8_t>(op);
+        auto a = sample, b = sample;
+        assert(F::MergeLateBatch(logic, std::span{&a, 1}, std::span{&event, 1}).status ==
+               F::MergeStatus::Success);
+        assert(MergeGpu(device, gpu, logic, std::span{&b, 1}, std::span{&event, 1}).status ==
+               F::MergeStatus::Success);
+        assert(a.colors == b.colors);
+        comparisons += 4;
+    }
+    std::cout << "Vulkan merger ROP3 component comparisons: " << comparisons
+              << ", ordered sample events: " << events.size() << '\n';
+}
+
 static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
-                           Vulkan::VirtualFragmentRaster& raster) {
+                           Vulkan::VirtualFragmentRaster& raster,
+                           Vulkan::VirtualFragmentMerger& gpu_merger) {
     namespace T = Shader::Tessellation;
     namespace F = Shader::Fragment;
     namespace R = Shader::Replay;
@@ -377,12 +488,17 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         }
     }
     assert(events.size() == size * size);
-    const auto merged = F::MergeLateBatch(merger, framebuffer, events);
+    auto cpu_framebuffer = framebuffer;
+    const auto cpu_merged = F::MergeLateBatch(merger, cpu_framebuffer, events);
+    const auto merged = MergeGpu(device, gpu_merger, merger, framebuffer, events);
     assert(merged.status == F::MergeStatus::Success && merged.passed == size * size);
+    assert(cpu_merged.status == merged.status && cpu_merged.passed == merged.passed);
     for (Word i = 0; i < coverage.size(); ++i) {
         assert(coverage[i] == 1);
         const F::RawColor expected{64, 128, 191, 255};
         assert(framebuffer[i].colors[0] == expected);
+        assert(framebuffer[i].colors == cpu_framebuffer[i].colors);
+        assert(framebuffer[i].depth == cpu_framebuffer[i].depth);
         assert(std::bit_cast<float>(framebuffer[i].depth) == 0.5f);
     }
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
@@ -402,15 +518,19 @@ static std::vector<Word> ReadSpirv(const char* path) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 3);
+    assert(argc == 4);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
+    const auto merger_spirv = ReadSpirv(argv[3]);
     Device device;
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;
     Check(raster.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, raster_spirv));
     TestRaster(device, raster);
+    Vulkan::VirtualFragmentMerger gpu_merger;
+    Check(gpu_merger.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, merger_spirv));
+    TestMerger(device, gpu_merger);
     unsigned checks = 0;
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
@@ -468,6 +588,6 @@ int main(int argc, char** argv) {
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);
-    checks += ReplayDraw(device, vm, raster);
+    checks += ReplayDraw(device, vm, raster, gpu_merger);
     std::cout << "CPU/GPU full-state comparisons: " << checks << '\n';
 }

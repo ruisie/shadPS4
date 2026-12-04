@@ -1075,6 +1075,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/fragment_quad.h
                       src/shader_recompiler/fragment_raster_gpu_abi.h
                       src/shader_recompiler/fragment_merger.h
+                      src/shader_recompiler/fragment_merger_gpu_abi.h
                       src/shader_recompiler/tessellation_geometry.cpp
                       src/shader_recompiler/tessellation_geometry.h
                       src/shader_recompiler/tessellation_replay.h
@@ -1262,6 +1263,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_virtual_wave_reference.h
                src/video_core/renderer_vulkan/vk_storage_compute_kernel.h
                src/video_core/renderer_vulkan/vk_virtual_fragment_raster.h
+               src/video_core/renderer_vulkan/vk_virtual_fragment_merger.h
                src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
                src/video_core/renderer_vulkan/vk_staging_buffer_pool.h
                src/video_core/renderer_vulkan/vk_swapchain.cpp
