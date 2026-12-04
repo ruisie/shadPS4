@@ -12,7 +12,6 @@ using PointerType = EmitContext::PointerType;
 using PointerSize = EmitContext::PointerSize;
 
 using AtomicFunc = Id (Sirit::Module::*)(Id, Id, Id, Id, Id);
-using AtomicIncDecFunc = Id (Sirit::Module::*)(Id, Id, Id, Id);
 using AtomicCmpSwpFunc = Id (Sirit::Module::*)(Id, Id, Id, Id, Id, Id, Id);
 
 static std::pair<Id, Id> SharedAtomicArgs(EmitContext& ctx) {
@@ -27,6 +26,43 @@ static std::pair<Id, Id> BufferAtomicArgs(EmitContext& ctx) {
     return {scope, semantics};
 }
 
+// Evaluate the replacement from an atomically observed old value and retry
+// if another invocation modifies the location. The successful CAS returns the
+// old value, including when the replacement is identical to it.
+template <typename Transform>
+static Id AtomicTransform(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
+                          Transform transform) {
+    const Id loop{ctx.OpLabel()};
+    const Id retry{ctx.OpLabel()};
+    const Id done{ctx.OpLabel()};
+    ctx.OpBranch(loop);
+    ctx.AddLabel(loop);
+    const Id old{ctx.OpAtomicLoad(type, pointer, scope, semantics)};
+    const Id replacement{transform(old)};
+    const Id observed{ctx.OpAtomicCompareExchange(type, pointer, scope, semantics, semantics,
+                                                 replacement, old)};
+    const Id success{ctx.OpIEqual(ctx.U1[1], observed, old)};
+    ctx.OpLoopMerge(done, retry, spv::LoopControlMask::MaskNone);
+    ctx.OpBranchConditional(success, done, retry);
+    ctx.AddLabel(retry);
+    ctx.OpBranch(loop);
+    ctx.AddLabel(done);
+    return old;
+}
+
+static Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
+                        Id limit, Id zero, Id one, bool increment) {
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id old) {
+        if (increment) {
+            const Id wrap{ctx.OpUGreaterThanEqual(ctx.U1[1], old, limit)};
+            return ctx.OpSelect(type, wrap, zero, ctx.OpIAdd(type, old, one));
+        }
+        const Id wrap{ctx.OpLogicalOr(ctx.U1[1], ctx.OpIEqual(ctx.U1[1], old, zero),
+                                     ctx.OpUGreaterThan(ctx.U1[1], old, limit))};
+        return ctx.OpSelect(type, wrap, limit, ctx.OpISub(type, old, one));
+    });
+}
+
 static Id GetImageAtomicPointer(EmitContext& ctx, u32 handle, Id coords, bool is_float) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id spv_pointer_type = is_float ? ctx.image_f32 : ctx.image_u32;
@@ -37,27 +73,15 @@ static Id SharedAtomicB32(EmitContext& ctx, Id offset, Id value, AtomicFunc atom
                           bool is_float = false) {
     const Id type = is_float ? ctx.F32[1] : ctx.U32[1];
     PointerType pointer_type = is_float ? PointerType::F32 : PointerType::U32;
-    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32);
+    const Id pointer = ctx.EmitSharedMemoryAccess(offset, pointer_type);
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
-}
-
-Id SharedAtomicU32IncDec(EmitContext& ctx, Id offset, AtomicIncDecFunc atomic_func) {
-    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32);
-    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics);
+    return (ctx.*atomic_func)(type, pointer, scope, semantics, value);
 }
 
 Id SharedAtomicU64(EmitContext& ctx, Id offset, Id value, AtomicFunc atomic_func) {
     const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U64);
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
     return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics, value);
-}
-
-Id SharedAtomicU64IncDec(EmitContext& ctx, Id offset, AtomicIncDecFunc atomic_func) {
-    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U64);
-    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics);
 }
 
 Id SharedAtomicU32CmpSwap(EmitContext& ctx, Id offset, Id value, Id cmp_value) {
@@ -81,13 +105,6 @@ Id BufferAtomicB32(EmitContext& ctx, u32 handle, Id address, Id value, AtomicFun
     const Id ptr = ctx.EmitBufferAccess(handle, address, pointer_type);
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
     return (ctx.*atomic_func)(type, ptr, scope, semantics, value);
-}
-
-Id BufferAtomicU32IncDec(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address,
-                         AtomicIncDecFunc atomic_func) {
-    const Id ptr = ctx.EmitBufferAccess(handle, address, PointerType::U32);
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], ptr, scope, semantics);
 }
 
 Id BufferAtomicU32CmpSwap(EmitContext& ctx, u32 handle, Id address, Id value, Id cmp_value,
@@ -125,7 +142,7 @@ Id ImageAtomicB32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id va
                   AtomicFunc atomic_func, bool is_float = false) {
     const Id pointer{GetImageAtomicPointer(ctx, handle, coords, is_float)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    return (ctx.*atomic_func)(is_float ? ctx.F32[1] : ctx.U32[1], pointer, scope, semantics, value);
 }
 
 Id ImageAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
@@ -216,20 +233,32 @@ Id EmitSharedAtomicCmpSwap64(EmitContext& ctx, Id offset, Id value, Id cmp_value
     return SharedAtomicU64CmpSwap(ctx, offset, value, cmp_value);
 }
 
-Id EmitSharedAtomicInc32(EmitContext& ctx, Id offset) {
-    return SharedAtomicU32IncDec(ctx, offset, &Sirit::Module::OpAtomicIIncrement);
+Id EmitSharedAtomicInc32(EmitContext& ctx, Id offset, Id limit) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
+                         ctx.u32_zero_value, ctx.ConstU32(1u), true);
 }
 
-Id EmitSharedAtomicInc64(EmitContext& ctx, Id offset) {
-    return SharedAtomicU64IncDec(ctx, offset, &Sirit::Module::OpAtomicIIncrement);
+Id EmitSharedAtomicInc64(EmitContext& ctx, Id offset, Id limit) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit,
+                         ctx.u64_zero_value, ctx.Constant(ctx.U64, u64{1}), true);
 }
 
-Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset) {
-    return SharedAtomicU32IncDec(ctx, offset, &Sirit::Module::OpAtomicIDecrement);
+Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset, Id limit) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
+                         ctx.u32_zero_value, ctx.ConstU32(1u), false);
 }
 
-Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset) {
-    return SharedAtomicU64IncDec(ctx, offset, &Sirit::Module::OpAtomicIDecrement);
+Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset, Id limit) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit,
+                         ctx.u64_zero_value, ctx.Constant(ctx.U64, u64{1}), false);
 }
 
 Id EmitBufferAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
@@ -276,12 +305,18 @@ Id EmitBufferAtomicUMax64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
     return BufferAtomicU64(ctx, handle, address, value, &Sirit::Module::OpAtomicUMax);
 }
 
-Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return BufferAtomicU32IncDec(ctx, inst, handle, address, &Sirit::Module::OpAtomicIIncrement);
+Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
+                         ctx.u32_zero_value, ctx.ConstU32(1u), true);
 }
 
-Id EmitBufferAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return BufferAtomicU32IncDec(ctx, inst, handle, address, &Sirit::Module::OpAtomicIDecrement);
+Id EmitBufferAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
+                         ctx.u32_zero_value, ctx.ConstU32(1u), false);
 }
 
 Id EmitBufferAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
@@ -308,10 +343,14 @@ Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id ad
 
 Id EmitBufferAtomicFCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
                               Id cmp_value) {
-    const auto u32_value = ctx.OpBitcast(ctx.U32[1], value);
-    const auto u32_cmp = ctx.OpBitcast(ctx.U32[1], cmp_value);
-    const auto result = BufferAtomicU32CmpSwap(ctx, handle, address, u32_value, u32_cmp,
-                                               &Sirit::Module::OpAtomicCompareExchange);
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const Id bits{ctx.OpBitcast(ctx.U32[1], value)};
+    const Id result{AtomicTransform(ctx, ctx.U32[1], ptr, scope, semantics, [&](Id old) {
+        const Id old_float{ctx.OpBitcast(ctx.F32[1], old)};
+        const Id equal{ctx.OpFOrdEqual(ctx.U1[1], old_float, cmp_value)};
+        return ctx.OpSelect(ctx.U32[1], equal, bits, old);
+    })};
     return ctx.OpBitcast(ctx.F32[1], result);
 }
 
@@ -335,12 +374,18 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
     return ImageAtomicB32(ctx, inst, handle, coords, value, &Sirit::Module::OpAtomicUMax);
 }
 
-Id EmitImageAtomicInc32(EmitContext&, IR::Inst*, u32, Id, Id) {
-    UNREACHABLE_MSG("SPIR-V Instruction");
+Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id limit) {
+    const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
+                         ctx.u32_zero_value, ctx.ConstU32(1u), true);
 }
 
-Id EmitImageAtomicDec32(EmitContext&, IR::Inst*, u32, Id, Id) {
-    UNREACHABLE_MSG("SPIR-V Instruction");
+Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id limit) {
+    const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
+                         ctx.u32_zero_value, ctx.ConstU32(1u), false);
 }
 
 Id EmitImageAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {

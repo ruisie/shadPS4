@@ -507,10 +507,10 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         break;
     }
     case IR::Opcode::SharedAtomicInc32:
-        inst.ReplaceUsesWith(ir.BufferAtomicInc(handle, address_dwords, {}));
+        inst.ReplaceUsesWith(ir.BufferAtomicInc(handle, address_dwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicDec32:
-        inst.ReplaceUsesWith(ir.BufferAtomicDec(handle, address_dwords, {}));
+        inst.ReplaceUsesWith(ir.BufferAtomicDec(handle, address_dwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicAnd32:
         inst.ReplaceUsesWith(ir.BufferAtomicAnd(handle, address_dwords, inst.Arg(1), {}));

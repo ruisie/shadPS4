@@ -167,10 +167,10 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 continue;
             }
             case IR::Opcode::SharedAtomicInc32:
-                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicInc(handle, address, {}));
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicInc(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicDec32:
-                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicDec(handle, address, {}));
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicDec(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicAnd32:
             case IR::Opcode::SharedAtomicAnd64:

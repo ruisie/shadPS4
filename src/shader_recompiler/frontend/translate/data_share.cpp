@@ -128,9 +128,6 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     const bool is_gds = inst.control.ds.gds;
     const IR::U32 addr{GetSrc(inst.src[0])};
     const T data = [&] {
-        if (op == AtomicOp::Inc || op == AtomicOp::Dec) {
-            return T{};
-        }
         if constexpr (std::is_same_v<T, IR::U32>) {
             return GetSrc(inst.src[1]);
         } else {
@@ -161,9 +158,9 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
         case AtomicOp::Sub:
             return ir.SharedAtomicISub(addr_offset, data, is_gds);
         case AtomicOp::Inc:
-            return ir.SharedAtomicInc<T>(addr_offset, is_gds);
+            return ir.SharedAtomicInc<T>(addr_offset, data, is_gds);
         case AtomicOp::Dec:
-            return ir.SharedAtomicDec<T>(addr_offset, is_gds);
+            return ir.SharedAtomicDec<T>(addr_offset, data, is_gds);
         default:
             UNREACHABLE();
         }
