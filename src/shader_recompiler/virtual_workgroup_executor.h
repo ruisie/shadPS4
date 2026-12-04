@@ -555,12 +555,13 @@ private:
         const bool unnormalized = (inst.imm & 32u) != 0;
         const bool explicit_mip = (inst.imm & 64u) != 0;
         const bool level_zero = (inst.imm & 128u) != 0;
+        const bool explicit_lod = (inst.imm & 32768u) != 0;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= 32768 || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= 65536 || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u))) ||
-            (level_zero && !sampled) ||
+            (level_zero && !sampled) || (explicit_lod && (!sampled || level_zero || unnormalized)) ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
-            inst.a >= VectorRegisters - (explicit_mip ? 2u : 1u) || inst.b > ScalarRegisters - 8 ||
+            inst.a >= VectorRegisters - ((explicit_mip || explicit_lod) ? 2u : 1u) || inst.b > ScalarRegisters - 8 ||
             inst.b % 4 || inst.dst > VectorRegisters - std::popcount(dmask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -570,7 +571,7 @@ private:
         }
         if ((wave.vector_defined[inst.a] & active) != active ||
             (wave.vector_defined[inst.a + 1] & active) != active ||
-            (explicit_mip && (wave.vector_defined[inst.a + 2] & active) != active))
+            ((explicit_mip || explicit_lod) && (wave.vector_defined[inst.a + 2] & active) != active))
             return Status::UndefinedInput;
         std::array<Word, 8> descriptor{};
         for (Word k = 0; k < 8; ++k) {
@@ -604,9 +605,9 @@ private:
                 Mask{std::max(1u, base_width >> levels)} * std::max(1u, base_height >> levels) * 4;
             ++levels;
         }
-        if (!levels || cursor != data.size() || (sampled && !level_zero && levels != 1))
+        if (!levels || cursor != data.size() || (sampled && !level_zero && !explicit_lod && levels != 1))
             return Status::MemoryFault;
-        Word clamp_x = 0, clamp_y = 0;
+        Word clamp_x = 0, clamp_y = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         bool linear = false;
         if (sampled) {
             for (Word k = 0; k < 4; ++k)
@@ -617,10 +618,13 @@ private:
             clamp_x = s0 & 7u;
             clamp_y = (s0 >> 3) & 7u;
             const Word mag = (s2 >> 20) & 3u, min = (s2 >> 22) & 3u;
-            // Same min/mag filter and one mip: no implicit derivative is
-            // needed. Unsupported sampler modes cannot alter the result.
+            min_lod = s1 & 4095u;
+            max_lod = (s1 >> 12) & 4095u;
+            mip_filter = (s2 >> 26) & 3u;
+            // Same min/mag filter: avoid unverified minification boundary rules.
             if (clamp_x > 2 || clamp_y > 2 || (s0 & 0x6ff80e00u) ||
-                ((s0 >> 15) & 1u) != Word(unnormalized) || (s1 & 4095u) || (s2 & 0x300fffffu) ||
+                ((s0 >> 15) & 1u) != Word(unnormalized) || (!explicit_lod && min_lod) ||
+                min_lod > max_lod || (s2 & 0x300fffffu) ||
                 mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
@@ -644,33 +648,61 @@ private:
                     values[lane][component] = data[at + component];
                 continue;
             }
-            const auto qx = TextureCoordinate(x, unnormalized ? 1 : width);
-            const auto qy = TextureCoordinate(y, unnormalized ? 1 : height);
-            if (!qx || !qy)
-                return Status::UndefinedInput;
-            const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
-            const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
-            const Word fx = linear ? static_cast<Word>(*qx - 128 - ix * 256) : 0;
-            const Word fy = linear ? static_cast<Word>(*qy - 128 - iy * 256) : 0;
-            const auto fetch = [&](std::int32_t tx, std::int32_t ty, Word component) {
-                const Word sx = AddressTexel(tx, width, clamp_x);
-                const Word sy = AddressTexel(ty, height, clamp_y);
-                return data[start + (Mask{sy} * width + sx) * 4 + component];
+            Word lo_mip = mip, hi_mip = mip, blend = 0;
+            if (explicit_lod) {
+                const auto lod = TextureCoordinate(wave.vgpr[inst.a + 2][lane], 1);
+                if (!lod)
+                    return Status::UndefinedInput;
+                const Word q = std::min(static_cast<Word>(std::clamp(
+                    *lod, static_cast<std::int32_t>(min_lod), static_cast<std::int32_t>(max_lod))),
+                    (levels - 1) * 256);
+                if (mip_filter == 1)
+                    lo_mip = hi_mip = std::min((q + 128) / 256, levels - 1);
+                else if (mip_filter == 2) {
+                    lo_mip = q / 256;
+                    hi_mip = std::min(lo_mip + 1, levels - 1);
+                    blend = q % 256;
+                }
+            }
+            const auto sample_level = [&](Word level, Word component) -> std::optional<Word> {
+                const Word w = std::max(1u, base_width >> level);
+                const Word h = std::max(1u, base_height >> level);
+                const auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
+                const auto qy = TextureCoordinate(y, unnormalized ? 1 : h);
+                if (!qx || !qy)
+                    return std::nullopt;
+                const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
+                const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
+                const auto fetch = [&](std::int32_t tx, std::int32_t ty) {
+                    const Word sx = AddressTexel(tx, w, clamp_x);
+                    const Word sy = AddressTexel(ty, h, clamp_y);
+                    return data[mip_offsets[level] + (Mask{sy} * w + sx) * 4 + component];
+                };
+                const Word p00 = fetch(ix, iy);
+                if (!linear)
+                    return p00;
+                const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
+                const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
+                const auto top = TextureLerp(p00, fetch(ix + 1, iy), fx);
+                const auto bottom = TextureLerp(fetch(ix, iy + 1), fetch(ix + 1, iy + 1), fx);
+                if (!top || !bottom)
+                    return std::nullopt;
+                return TextureLerp(*top, *bottom, fy);
             };
             for (Word component = 0; component < 4; ++component) {
                 if (!(dmask & (1u << component)))
                     continue;
-                const Word p00 = fetch(ix, iy, component);
-                if (!linear) {
-                    values[lane][component] = p00;
+                const auto first_value = sample_level(lo_mip, component);
+                if (!first_value)
+                    return Status::UndefinedInput;
+                if (!blend || lo_mip == hi_mip) {
+                    values[lane][component] = *first_value;
                     continue;
                 }
-                const auto top = TextureLerp(p00, fetch(ix + 1, iy, component), fx);
-                const auto bottom =
-                    TextureLerp(fetch(ix, iy + 1, component), fetch(ix + 1, iy + 1, component), fx);
-                if (!top || !bottom)
+                const auto second_value = sample_level(hi_mip, component);
+                if (!second_value)
                     return Status::UndefinedInput;
-                const auto result = TextureLerp(*top, *bottom, fy);
+                const auto result = TextureLerp(*first_value, *second_value, blend);
                 if (!result)
                     return Status::UndefinedInput;
                 values[lane][component] = *result;

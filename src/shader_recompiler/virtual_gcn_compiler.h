@@ -1781,13 +1781,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_LOAD:
         case Opcode::IMAGE_LOAD_MIP:
         case Opcode::IMAGE_SAMPLE:
+        case Opcode::IMAGE_SAMPLE_L:
         case Opcode::IMAGE_SAMPLE_LZ: {
             const bool explicit_mip = inst.opcode == Opcode::IMAGE_LOAD_MIP;
+            const bool explicit_lod = inst.opcode == Opcode::IMAGE_SAMPLE_L;
             const bool sampled = inst.opcode != Opcode::IMAGE_LOAD && !explicit_mip;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
-                a.code >= VectorRegisters - (explicit_mip ? 2u : 1u) || !image.dmask ||
+                a.code >= VectorRegisters - ((explicit_mip || explicit_lod) ? 2u : 1u) || !image.dmask ||
                 dst.code > VectorRegisters - std::popcount(Word(image.dmask)) || image.da ||
                 image.r128 || image.tfe || image.lwe || image.glc || image.slc)
                 return bad();
@@ -1798,7 +1800,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::ImageLoad2D, dst.code, a.code, sharp,
                   Mask(image.dmask) | (sampled ? 16u : 0u) | (sampled && image.unrm ? 32u : 0u) |
                       (explicit_mip ? 64u : 0u) |
-                      (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) | (Mask{sampler} << 8)};
+                      (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) |
+                      (explicit_lod ? 32768u : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

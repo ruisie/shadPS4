@@ -818,6 +818,30 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for(const auto& pixel:integrated_fb)
         assert(pixel.colors[0]==(F::RawColor{32,64,96,128}));
+    // Explicit fractional LOD combines the point-filtered level zero
+    // texel with the red level-one texel, independent of host sampler.
+    sampled_user[9]=256u<<12;
+    sampled_user[10]=2u<<26;
+    const Instruction lod_code[] = {
+        {Op::VImm,0,0,0,std::bit_cast<Word>(0.75f)},
+        {Op::VImm,1,0,0,std::bit_cast<Word>(0.5f)},
+        {Op::VImm,2,0,0,std::bit_cast<Word>(0.5f)},
+        {Op::ImageLoad2D,0,0,0,15u|16u|32768u|(8u<<8)},
+        {Op::Export,0,15,1,0x03020100u},{Op::Halt}};
+    const R::FragmentStage lod_stage{lod_code,sampled_user,{},{},{},0,{},{mip_bindings,mips}};
+    for(auto& pixel:integrated_fb)pixel.depth=std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,lod_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status==
+           R::DrawStatus::Success);
+    for(const auto& pixel:integrated_fb)
+        assert(pixel.colors[0]==(F::RawColor{159,64,96,255}));
+    sampled_user[10]=1u<<26;
+    for(auto& pixel:integrated_fb)pixel.depth=std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,lod_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status==
+           R::DrawStatus::Success);
+    for(const auto& pixel:integrated_fb)
+        assert(pixel.colors[0]==(F::RawColor{255,0,0,255}));
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;
