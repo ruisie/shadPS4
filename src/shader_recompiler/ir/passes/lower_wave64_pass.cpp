@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 #include "common/logging/classes.h"
 #include "shader_recompiler/info.h"
@@ -10,22 +11,120 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/logical_wave_layout.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/workgroup_convergence.h"
 
 namespace Shader::Optimization {
 
-// Only the straight-line entry prefix is proven converged here. In particular,
-// a condition that is wave-uniform is NOT necessarily workgroup-uniform.
-// General divergent execution requires the virtual-wave execution path.
-static std::vector<IR::Block*> EntryPrefix(const IR::Program& program) {
+using BlockSet = std::unordered_set<const IR::Block*>;
+
+// Positive proof only. Unknown values, memory reads, Phi cycles and physical
+// subgroup state never become workgroup-uniform by default. The bounded walk
+// also prevents a pathological SSA expression from exhausting the compiler stack.
+static bool IsWorkgroupUniform(const IR::Value& value, unsigned& budget,
+                               const BlockSet& converged, bool single_wave) {
+    if (value.IsImmediate()) {
+        return true;
+    }
+    if (budget == 0) {
+        return false;
+    }
+    --budget;
+    const auto* inst = value.TryInst();
+    if (!inst) {
+        return false;
+    }
+    using O = IR::Opcode;
+    switch (inst->GetOpcode()) {
+    case O::GetAttributeU32:
+        return inst->Arg(0).Attribute() == IR::Attribute::WorkgroupId ||
+               inst->Arg(0).Attribute() == IR::Attribute::WorkgroupIndex;
+    case O::GetUserData:
+        return inst->Arg(0).IsImmediate();
+    case O::Ballot:
+    case O::GroupAny:
+        // A completed, legalized gather has the same result for every lane
+        // of this workgroup only when it contains one logical wave.
+        return single_wave && converged.contains(inst->GetParent());
+    case O::ConditionRef:
+    case O::IAdd32:
+    case O::ISub32:
+    case O::IMul32:
+    case O::BitwiseAnd32:
+    case O::BitwiseOr32:
+    case O::BitwiseXor32:
+    case O::BitwiseNot32:
+    case O::BitwiseAnd64:
+    case O::BitwiseOr64:
+    case O::BitwiseXor64:
+    case O::BitwiseNot64:
+    case O::IEqual32:
+    case O::IEqual64:
+    case O::INotEqual32:
+    case O::INotEqual64:
+    case O::ULessThan32:
+    case O::SLessThan32:
+    case O::UGreaterThan32:
+    case O::SGreaterThan32:
+    case O::ULessThanEqual32:
+    case O::SLessThanEqual32:
+    case O::UGreaterThanEqual32:
+    case O::SGreaterThanEqual32:
+    case O::LogicalAnd:
+    case O::LogicalOr:
+    case O::LogicalXor:
+    case O::LogicalNot:
+    case O::SelectU1:
+    case O::SelectU32:
+    case O::SelectU64:
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            if (!IsWorkgroupUniform(inst->Arg(i), budget, converged, single_wave)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+static BlockSet FindConvergedBlocks(const IR::Program& program, bool single_wave) {
     using Type = IR::AbstractSyntaxNode::Type;
-    std::vector<IR::Block*> blocks;
+    WorkgroupConvergence proof;
+    BlockSet result;
+    std::vector<const IR::Block*> merges;
     for (const auto& node : program.syntax_list) {
-        if (node.type != Type::Block) {
+        switch (node.type) {
+        case Type::Block:
+            if (proof.IsConverged()) {
+                result.insert(node.data.block);
+            }
+            break;
+        case Type::If: {
+            unsigned budget = 256;
+            proof.EnterSelection(
+                IsWorkgroupUniform(node.data.if_node.cond, budget, result, single_wave));
+            merges.push_back(node.data.if_node.merge);
             break;
         }
-        blocks.push_back(node.data.block);
+        case Type::EndIf:
+            if (merges.empty() || merges.back() != node.data.end_if.merge ||
+                !proof.LeaveSelection()) {
+                return {};
+            }
+            merges.pop_back();
+            break;
+        case Type::Loop:
+        case Type::Repeat:
+        case Type::Break:
+        case Type::Return:
+        case Type::Unreachable:
+            // Without a proof of uniform trip counts and no escaping path,
+            // even a later merge is insufficient to establish convergence.
+            proof.LoseProof();
+            break;
+        }
     }
-    return blocks;
+    return proof.IsBalanced() ? result : BlockSet{};
 }
 
 static IR::U32 ScratchOffset(IR::IREmitter& ir, const IR::U32& index) {
@@ -73,10 +172,11 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     }
     const bool scratch_fits =
         layout->FitsScratch(runtime_info.hw.cs.shared_memory_size, profile.max_shared_memory_size);
-    const auto prefix = EntryPrefix(program);
+    const auto converged_blocks =
+        FindConvergedBlocks(program, scratch_fits && layout->invocations <= LogicalWaveLayout::Width);
     std::vector<IR::Inst*> worklist;
     for (IR::Block* block : program.blocks) {
-        const bool converged = std::ranges::find(prefix, block) != prefix.end();
+        const bool converged = converged_blocks.contains(block);
         for (IR::Inst& inst : block->Instructions()) {
             switch (inst.GetOpcode()) {
             case IR::Opcode::LaneId:
