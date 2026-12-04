@@ -505,7 +505,11 @@ void Rasterizer::OnSubmit() {
 }
 
 void Rasterizer::OnFence() {
+    // Conservative correctness path: CPU-visible EOP/EOS/RELEASE_MEM labels
+    // and IRQs must not precede completion of already recorded GPU work.
     texture_cache.ProcessDownloadImages();
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {

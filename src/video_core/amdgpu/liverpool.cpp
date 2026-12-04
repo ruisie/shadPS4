@@ -1423,11 +1423,24 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 rasterizer->OnFence();
             }
             release_mem->SignalFence(
+                [this](void* address, u64 data, u32 num_bytes) {
+                    if (rasterizer) {
+                        rasterizer->InvalidateMemory(reinterpret_cast<VAddr>(address), num_bytes);
+                    }
+                    auto* memory = Core::Memory::Instance();
+                    ASSERT_MSG(memory->TryWriteBacking(address, &data, num_bytes),
+                               "ReleaseMem label write targets unmapped guest memory");
+                },
                 [pipe_id = queue.pipe_id] {
                     Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
                 },
                 [this](VAddr dst, u16 gds_index, u16 num_dwords) {
-                    rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
+                    if (rasterizer && num_dwords != 0) {
+                        const u32 bytes = num_dwords * sizeof(u32);
+                        rasterizer->CopyBuffer(dst, gds_index, bytes, false, true);
+                        rasterizer->Finish();
+                        rasterizer->ReadMemory(dst, bytes);
+                    }
                 });
             break;
         }

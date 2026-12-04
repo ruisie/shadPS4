@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstring>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -195,11 +197,16 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
-        flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+        // A permutation can be reused with fewer valid user-data registers.
+        // Never retain data from a previous draw or read beyond the input span.
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
-        std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
+        ASSERT(srt_info.flattened_bufsize_dw >= NUM_USER_DATA_REGS);
+        std::array<u32, NUM_USER_DATA_REGS> roots{};
+        std::memcpy(roots.data(), user_data.data(), user_data.size_bytes());
+        flattened_ud_buf.assign(srt_info.flattened_bufsize_dw, 0);
+        std::memcpy(flattened_ud_buf.data(), roots.data(), sizeof(roots));
         if (srt_info.walker_func) {
-            srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+            srt_info.walker_func(roots.data(), flattened_ud_buf.data());
         }
     }
 

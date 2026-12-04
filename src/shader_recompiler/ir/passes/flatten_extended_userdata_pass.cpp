@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <functional>
+#include <limits>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -199,10 +201,13 @@ struct PassInfo {
             } else if (!a.IsImmediate() && !b.IsImmediate()) {
                 auto a_inst = a.Inst();
                 auto b_inst = b.Inst();
+                if (a_inst == b_inst) {
+                    return false;
+                }
                 auto a_block = a_inst->GetParent();
                 auto b_block = b_inst->GetParent();
                 if (a_block != b_block) {
-                    return a_block < b_block; // Sort by block address
+                    return std::less<IR::Block*>{}(a_block, b_block);
                 }
 
                 auto it = a_block->Instructions().iterator_to(*a_inst);
@@ -233,7 +238,7 @@ struct PassInfo {
     std::unordered_map<u32, IR::Inst*> vn_to_inst;
 
     // Bumped during codegen to assign offsets to readconsts
-    u16 dst_off_dw;
+    u32 dst_off_dw;
 
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
@@ -794,9 +799,11 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
             c.mov(r10d, r10d);
             c.mov(r10d, dword[rdi + r10]);
         }
+        ASSERT_MSG(pass_info.dst_off_dw <= std::numeric_limits<u16>::max(),
+                   "SRT flat buffer offset exceeds representable range");
         c.mov(ptr[rsi + (pass_info.dst_off_dw << 2)], r10d);
 
-        SetFlatbufOffset(use, pass_info.dst_off_dw);
+        SetFlatbufOffset(use, static_cast<u16>(pass_info.dst_off_dw));
         pass_info.dst_off_dw++;
     }
 

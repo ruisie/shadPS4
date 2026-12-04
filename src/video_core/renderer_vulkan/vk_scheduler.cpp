@@ -254,7 +254,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
     ImGui::Core::TextureManager::Submit();
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    ASSERT_MSG(submit_result == vk::Result::eSuccess,
+               "GPU submission failed: {} (timeline {}, {} command buffers)",
+               vk::to_string(submit_result), signal_value, cmd_buffers.size());
 
     work_semaphore.Refresh();
     BeginSession();

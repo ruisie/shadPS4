@@ -284,6 +284,11 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     }
 
     if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !profile.support_bda) {
+        if (info.uses_dma) {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x} requires runtime resource addressing; DMA is disabled or unsupported",
+                        info.pgm_hash);
+        }
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }

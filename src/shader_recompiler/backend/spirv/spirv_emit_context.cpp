@@ -1253,6 +1253,22 @@ Id EmitContext::DefineGetBdaPointer() {
     Name(func, "get_bda_pointer");
     AddLabel();
 
+    // All scalar DMA consumers share this gate. Never index the page table
+    // or form a physical pointer from an unaligned/out-of-range guest address.
+    const auto low_ok = OpLogicalNot(U1[1], OpULessThan(U1[1], address,
+                                                       Constant(U64, u64{0x400000})));
+    const auto high_ok = OpULessThan(U1[1], address, Constant(U64, (u64{1} << 40) - 3));
+    const auto aligned = OpIEqual(U1[1], OpBitwiseAnd(U64, address, Constant(U64, u64{3})),
+                                  u64_zero_value);
+    const auto valid = OpLogicalAnd(U1[1], aligned, OpLogicalAnd(U1[1], low_ok, high_ok));
+    const auto invalid_label = OpLabel();
+    const auto valid_label = OpLabel();
+    OpSelectionMerge(valid_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(valid, valid_label, invalid_label);
+    AddLabel(invalid_label);
+    OpReturnValue(u64_zero_value);
+    AddLabel(valid_label);
+
     const auto fault_label{OpLabel()};
     const auto available_label{OpLabel()};
     const auto merge_label{OpLabel()};
@@ -1279,9 +1295,10 @@ Id EmitContext::DefineGetBdaPointer() {
     const auto page_mask{OpShiftLeftLogical(U32[1], u32_one_value, page_mod32)};
     const auto fault_ptr{
         OpAccessChain(fault_pointer_type, fault_buffer_id, u32_zero_value, page_div32)};
-    const auto fault_value{OpLoad(U32[1], fault_ptr)};
-    const auto fault_value_masked{OpBitwiseOr(U32[1], fault_value, page_mask)};
-    OpStore(fault_ptr, fault_value_masked);
+    // Different invocations can fault on different pages in the same word.
+    // Atomic OR preserves every reported bit.
+    OpAtomicOr(U32[1], fault_ptr, ConstU32(static_cast<u32>(spv::Scope::Device)),
+               u32_zero_value, page_mask);
 
     // Return null pointer
     const auto fallback_result{u64_zero_value};
@@ -1312,11 +1329,12 @@ Id EmitContext::DefineReadConst(bool dynamic) {
     AddLabel();
 
     const auto base_lo{OpUConvert(U64, OpCompositeExtract(U32[1], base, 0))};
-    const auto base_hi{OpUConvert(U64, OpCompositeExtract(U32[1], base, 1))};
+    const auto base_hi{OpUConvert(U64, OpBitwiseAnd(U32[1],
+        OpCompositeExtract(U32[1], base, 1), ConstU32(0xffffu)))};
     const auto base_shift{OpShiftLeftLogical(U64, base_hi, ConstU32(32U))};
     const auto base_addr{OpBitwiseOr(U64, base_lo, base_shift)};
-    const auto offset_bytes{OpShiftLeftLogical(U32[1], offset, ConstU32(2U))};
-    const auto addr{OpIAdd(U64, base_addr, OpUConvert(U64, offset_bytes))};
+    const auto offset_bytes{OpShiftLeftLogical(U64, OpUConvert(U64, offset), ConstU32(2U))};
+    const auto addr{OpIAdd(U64, base_addr, offset_bytes)};
 
     const auto result = EmitDwordMemoryRead(addr, [&]() {
         if (dynamic) {
