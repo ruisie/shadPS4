@@ -152,6 +152,10 @@ public:
     }
 
     bool LdsDefined(std::size_t index) const {
+        return LdsDefinedBytes(index) == 15;
+    }
+
+    Word LdsDefinedBytes(std::size_t index) const {
         return defined.at(index);
     }
 
@@ -161,7 +165,7 @@ public:
         }
         const auto index = byte_address / sizeof(Word);
         lds[index] = value;
-        defined[index] = true;
+        defined[index] = 15;
         return true;
     }
 
@@ -190,6 +194,12 @@ public:
                 if (buffers.empty())
                     return Status::InvalidProgram;
                 const auto status = StepBuffer(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
+            case Op::LdsTransfer: {
+                const auto status = StepLdsTransfer(wave, inst);
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -367,6 +377,120 @@ private:
     // One address, 32/64-bit value, optional atomic old-value return.
     // The logical scheduler serializes atomic transactions; no host int64
     // atomic capability or physical subgroup size is required.
+    // Low 16 bits: byte offset or two encoded offsets; 16..17: log2(size).
+    // Bits 18/19/20/21: store, signed load, dual, stride64. Second data VGPR
+    // in bits 24..31. A transaction is checked before any register/LDS write.
+    Status StepLdsTransfer(WaveState& wave, const Instruction& inst) {
+        const Word flags = static_cast<Word>(inst.imm);
+        const Word size = 1u << ((flags >> 16) & 3);
+        const bool store = (flags & (1u << 18)) != 0;
+        const bool sign = (flags & (1u << 19)) != 0;
+        const bool dual = (flags & (1u << 20)) != 0;
+        const bool stride64 = (flags & (1u << 21)) != 0;
+        const Word second = flags >> 24;
+        const Word count = dual ? 2 : 1, regs = size == 8 ? 2 : 1;
+        if (inst.imm > std::numeric_limits<Word>::max() || (flags & (3u << 22)) ||
+            (sign && (store || size > 2)) || (dual && size < 4) ||
+            (!dual && stride64) || ((!store || !dual) && second) ||
+            inst.a >= VectorRegisters ||
+            (store ? inst.b > VectorRegisters - regs ||
+                         (dual && second > VectorRegisters - regs)
+                   : inst.dst > VectorRegisters - regs * count)) {
+            return Status::InvalidProgram;
+        }
+        const Mask active = wave.exec;
+        const auto has = [&](Word r) { return (wave.vector_defined[r] & active) == active; };
+        if (!has(inst.a))
+            return Status::UndefinedInput;
+        if (store) {
+            for (Word k = 0; k < regs; ++k) {
+                if (!has(inst.b + k) || (dual && !has(second + k)))
+                    return Status::UndefinedInput;
+            }
+        }
+        struct ByteAccess {
+            Word address{};
+            Word value{};
+        };
+        // Fixed size: at most 16 bytes per active lane. The full source
+        // snapshot also preserves reads when destination overlaps address.
+        std::array<std::array<ByteAccess, 16>, Width> access{};
+        const Word total = size * count;
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            for (Word part = 0; part < count; ++part) {
+                const Word offset = dual ? ((flags >> (part * 8)) & 255u) * size *
+                                               (stride64 ? 64u : 1u)
+                                         : flags & 65535u;
+                const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
+                if (address % size || address + size > lds.size() * sizeof(Word))
+                    return Status::MemoryFault;
+                for (Word k = 0; k < size; ++k) {
+                    const Word at = static_cast<Word>(address) + k;
+                    const Word shift = (at & 3) * 8;
+                    Word value{};
+                    if (store) {
+                        const Word reg = (part ? second : inst.b) + k / 4;
+                        value = (wave.vgpr[reg][lane] >> ((k & 3) * 8)) & 255u;
+                    } else {
+                        if (!(defined[at / 4] & (1u << (at & 3))))
+                            return Status::UndefinedInput;
+                        value = (lds[at / 4] >> shift) & 255u;
+                    }
+                    access[lane][part * size + k] = {at, value};
+                }
+            }
+        }
+        if (store) {
+            for (Word lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                for (Word k = 0; k < total; ++k) {
+                    const auto x = access[lane][k];
+                    for (Word other = 0; other <= lane; ++other) {
+                        if (!(active & LaneBit(other)))
+                            continue;
+                        const Word limit = other == lane ? k : total;
+                        for (Word j = 0; j < limit; ++j) {
+                            const auto y = access[other][j];
+                            if (x.address == y.address && x.value != y.value)
+                                return Status::ConflictingWrites;
+                        }
+                    }
+                }
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            if (store) {
+                for (Word k = 0; k < total; ++k) {
+                    const auto x = access[lane][k];
+                    const Word shift = (x.address & 3) * 8;
+                    auto& word = lds[x.address / 4];
+                    word = (word & ~(255u << shift)) | (x.value << shift);
+                    defined[x.address / 4] |= 1u << (x.address & 3);
+                }
+            } else {
+                for (Word part = 0; part < count; ++part) {
+                    for (Word reg = 0; reg < regs; ++reg) {
+                        Word value{};
+                        for (Word k = 0; k < std::min(size, 4u); ++k)
+                            value |= access[lane][part * size + reg * 4 + k].value << (k * 8);
+                        if (sign) {
+                            const Word bit = 1u << (size * 8 - 1);
+                            value = (value ^ bit) - bit;
+                        }
+                        wave.SetVector(inst.dst + part * regs + reg, lane, value);
+                    }
+                }
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     Status StepLdsWide(WaveState& wave, const Instruction& inst) {
         const Word flags = static_cast<Word>(inst.imm);
         const Word width = (flags & (1u << 16)) ? 2u : 1u;
@@ -405,7 +529,7 @@ private:
                 return Status::MemoryFault;
             addresses[lane] = static_cast<std::size_t>(address / 4u);
             for (Word k = 0; k < width; ++k)
-                if ((read || atom) && !defined[addresses[lane] + k])
+                if ((read || atom) && defined[addresses[lane] + k] != 15)
                     return Status::UndefinedInput;
             if (!read)
                 values[lane] = get(inst.b, lane);
@@ -435,7 +559,7 @@ private:
                          : values[lane];
                 for (Word k = 0; k < width; ++k) {
                     lds[at + k] = static_cast<Word>(value >> (k * 32));
-                    defined[at + k] = true;
+                    defined[at + k] = 15;
                 }
             }
             if (read || rtn)
@@ -474,7 +598,7 @@ private:
                 return Status::MemoryFault;
             }
             addresses[lane] = static_cast<std::size_t>(byte_address / sizeof(Word));
-            if ((read || atomic) && !defined[addresses[lane]]) {
+            if ((read || atomic) && defined[addresses[lane]] != 15) {
                 return Status::UndefinedInput;
             }
             if (!read) {
@@ -507,7 +631,7 @@ private:
                 wave.SetVector(inst.dst, lane, previous);
             } else {
                 lds[address] = data[lane];
-                defined[address] = true;
+                defined[address] = 15;
             }
         }
         ++wave.pc;
@@ -517,7 +641,7 @@ private:
     std::vector<WaveState> waves;
     std::vector<bool> waiting;
     std::vector<Word> lds;
-    std::vector<bool> defined;
+    std::vector<std::uint8_t> defined;
     std::size_t cursor{};
     std::size_t generation{};
 };

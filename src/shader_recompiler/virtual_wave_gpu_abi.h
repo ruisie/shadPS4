@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 11;
+constexpr Word AbiVersion = 12;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;
@@ -44,6 +44,7 @@ static_assert(static_cast<Word>(Op::BufferAtomic32) == 42);
 static_assert(static_cast<Word>(Op::PairAlu) == 43);
 static_assert(static_cast<Word>(Op::FloatAlu) == 44);
 static_assert(static_cast<Word>(Op::LdsWideAccess) == 45);
+static_assert(static_cast<Word>(Op::LdsTransfer) == 46);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -61,7 +62,7 @@ static_assert(sizeof(Dispatch) == 9 * sizeof(Word));
 
 struct LdsWord {
     Word value{};
-    bool defined{};
+    Word defined_bytes{};
 };
 
 constexpr Word WaveCount(Word invocations) {
@@ -135,7 +136,9 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
     const auto base = HeaderWords + WaveCount(invocations) * WaveWords;
     for (Word i = 0; i < lds.size(); ++i) {
         result[base + i] = lds[i].value;
-        result[base + lds.size() + i] = lds[i].defined;
+        if (lds[i].defined_bytes > 15)
+            return {};
+        result[base + lds.size() + i] = lds[i].defined_bytes;
     }
     return result;
 }
@@ -146,7 +149,7 @@ inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& g
                                        Status status) {
     std::vector<LdsWord> lds(group.LdsWords());
     for (std::size_t i = 0; i < lds.size(); ++i) {
-        lds[i] = {group.LdsValue(i), group.LdsDefined(i)};
+        lds[i] = {group.LdsValue(i), group.LdsDefinedBytes(i)};
     }
     auto state = PackInitialGroup(invocations, group.Waves(), lds);
     if (state.empty() || group.BarrierGeneration() > std::numeric_limits<Word>::max()) {

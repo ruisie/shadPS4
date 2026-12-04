@@ -125,6 +125,30 @@ TEST(VirtualGcn, DecodesRawExportWithComponentMask) {
     EXPECT_EQ(CompileVirtualProgram(decoded).status, CompileStatus::UnsupportedOperand);
 }
 
+TEST(VirtualGcn, DecodesSubwordAndDualLds) {
+    using namespace Shader::Gcn;
+    // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.
+    const u32 raw[] = {0xD8780000u, 0x00000100u, 0xD8E40000u, 0x02000000u,
+                       0xD8380100u, 0x00030100u, 0xD8DC0100u, 0x04000000u,
+                       0xBF810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program) << static_cast<int>(program.status) << " at " << program.byte_pc;
+    WorkgroupState group(1, 8);
+    auto& wave = group.Waves()[0];
+    wave.SetVector(0, 0, 0);
+    wave.SetVector(1, 0, 0x80);
+    wave.SetVector(3, 0, 123);
+    ASSERT_EQ(group.Run(program.code, 16), Status::Halted);
+    EXPECT_EQ(wave.vgpr[2][0], 0xffffff80u);
+    EXPECT_EQ(wave.vgpr[4][0], 0x80u);
+    EXPECT_EQ(wave.vgpr[5][0], 123u);
+}
+
 TEST(VirtualGcn, DecodesRawIndexedBufferLoadStore) {
     // buffer_load_dword v1, v0, s[0:3], 0 idxen
     // buffer_store_dword v1, v0, s[0:3], 0 idxen

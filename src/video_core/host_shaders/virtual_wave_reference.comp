@@ -37,7 +37,7 @@ const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31
 const uint EXPORT = 32u, BUFFER_READ = 33u, BUFFER_WRITE = 34u;
 const uint V_SHIFT_LEFT = 35u, V_ADD_CARRY = 36u;
 const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU = 41u;
-const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u;
+const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u, LDS_TRANSFER = 46u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -111,7 +111,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
         addr += imm.x;
         if ((addr & 3u) != 0u || (addr >> 2u) >= params.lds_words) return MEMORY_FAULT;
         addresses[lane] = addr >> 2u;
-        if ((read || is_atomic) && words[lds_base + params.lds_words + addresses[lane]] == 0u) {
+        if ((read || is_atomic) && words[lds_base + params.lds_words + addresses[lane]] != 15u) {
             return UNDEFINED_INPUT;
         }
         if (!read) values[lane] = read_v(base, b, lane);
@@ -136,7 +136,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
             write_v(base, dst, lane, previous);
         } else {
             words[address] = values[lane];
-            words[address + params.lds_words] = 1u;
+            words[address + params.lds_words] = 15u;
         }
     }
     return ADVANCED;
@@ -188,6 +188,76 @@ uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
     }
     return old;
 }
+uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint flags=imm.x,size=1u<<((flags>>16u)&3u);
+    bool store=(flags&(1u<<18u))!=0u,sign=(flags&(1u<<19u))!=0u;
+    bool dual=(flags&(1u<<20u))!=0u,stride64=(flags&(1u<<21u))!=0u;
+    uint second=flags>>24u,count=dual?2u:1u,regs=size==8u?2u:1u;
+    if(imm.y!=0u||(flags&(3u<<22u))!=0u||(sign&&(store||size>2u))||
+       (dual&&size<4u)||(!dual&&stride64)||((!store||!dual)&&second!=0u)||
+       a>=256u||(store?(b>256u-regs||(dual&&second>256u-regs)):dst>256u-regs*count))
+        return INVALID;
+    if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
+    if(store)for(uint k=0u;k<regs;++k) {
+        if(!defined_mask(base,b+k,mask)||(dual&&!defined_mask(base,second+k,mask)))
+            return UNDEFINED_INPUT;
+    }
+    // Per-lane snapshots, including byte addresses, prevent aliasing reads
+    // and partial writes on a failed logical instruction.
+    uint addresses[1024],values[1024];
+    uint total=size*count;
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        for(uint part=0u;part<count;++part) {
+            uint offset=dual?((flags>>(part*8u))&255u)*size*(stride64?64u:1u):flags&65535u;
+            uint addr=read_v(base,a,lane);
+            if(addr>0xffffffffu-offset)return MEMORY_FAULT;
+            addr+=offset;
+            if(addr%size!=0u||addr>params.lds_words*4u||size>params.lds_words*4u-addr)
+                return MEMORY_FAULT;
+            for(uint k=0u;k<size;++k) {
+                uint at=addr+k,index=lane*16u+part*size+k;
+                addresses[index]=at;
+                if(store)values[index]=(read_v(base,(part!=0u?second:b)+k/4u,lane)>>((k&3u)*8u))&255u;
+                else {
+                    if((words[lds_base+params.lds_words+at/4u]&(1u<<(at&3u)))==0u)
+                        return UNDEFINED_INPUT;
+                    values[index]=(words[lds_base+at/4u]>>((at&3u)*8u))&255u;
+                }
+            }
+        }
+    }
+    if(store)for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        for(uint k=0u;k<total;++k) {
+            uint x=lane*16u+k;
+            for(uint other=0u;other<=lane;++other) {
+                if(!lane_set(mask,other))continue;
+                uint limit=other==lane?k:total;
+                for(uint j=0u;j<limit;++j) {
+                    uint y=other*16u+j;
+                    if(addresses[x]==addresses[y]&&values[x]!=values[y])return CONFLICTING_WRITES;
+                }
+            }
+        }
+    }
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        if(store)for(uint k=0u;k<total;++k) {
+            uint x=lane*16u+k,at=addresses[x],shift=(at&3u)*8u,word=lds_base+at/4u;
+            words[word]=(words[word]&~(255u<<shift))|(values[x]<<shift);
+            words[word+params.lds_words]|=1u<<(at&3u);
+        } else for(uint part=0u;part<count;++part)for(uint reg=0u;reg<regs;++reg) {
+            uint value=0u;
+            for(uint k=0u;k<min(size,4u);++k)
+                value|=values[lane*16u+part*size+reg*4u+k]<<(k*8u);
+            if(sign){uint bit=1u<<(size*8u-1u);value=(value^bit)-bit;}
+            write_v(base,dst+part*regs+reg,lane,value);
+        }
+    }
+    return ADVANCED;
+}
+
 uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint flags=imm.x,width=(flags&(1u<<16u))!=0u?2u:1u,kind=(flags>>17u)&3u;
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
@@ -213,7 +283,7 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         addresses[lane]=address/4u;
         values[lane]=uvec2(0u);comparisons[lane]=uvec2(0u);
         for(uint k=0u;k<width;++k) {
-            if((read||atom)&&words[lds_base+params.lds_words+addresses[lane]+k]==0u)
+            if((read||atom)&&words[lds_base+params.lds_words+addresses[lane]+k]!=15u)
                 return UNDEFINED_INPUT;
             if(!read)values[lane][k]=read_v(base,b+k,lane);
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
@@ -232,7 +302,7 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             if(atom)value=width==2u?atomic_pair(fn,old,value,comparisons[lane]):
                                       uvec2(atomic_value(fn,old.x,value.x,comparisons[lane].x),0u);
             for(uint k=0u;k<width;++k) {
-                words[at+k]=value[k];words[at+params.lds_words+k]=1u;
+                words[at+k]=value[k];words[at+params.lds_words+k]=15u;
             }
         }
         if(read||rtn)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
@@ -829,6 +899,11 @@ uint step_wave(uint w) {
         if (status != ADVANCED) return status;
         break;
     }
+    case LDS_TRANSFER: {
+        uint status=step_lds_transfer(base,exec_mask,dst,a,b,imm);
+        if(status!=ADVANCED)return status;
+        break;
+    }
     case LDS_WIDE: {
         uint status=step_lds_wide(base,exec_mask,dst,a,b,imm);
         if(status!=ADVANCED)return status;
@@ -993,7 +1068,7 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
             if((address&3u)!=0u||address/4u>=memory_count)lane_error[lane]=MEMORY_FAULT;
             else {
                 lane_address[lane]=memory_first+address/4u;
-                if(lds&&read&&words[lane_address[lane]+params.lds_words]==0u)
+                if(lds&&read&&words[lane_address[lane]+params.lds_words]!=15u)
                     lane_error[lane]=UNDEFINED_INPUT;
                 else if(!read)lane_value[lane]=read_v(base,data_reg,lane);
             }
@@ -1022,7 +1097,7 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
         if(read)words[base+VGPR+dst*64u+lane]=words[lane_address[lane]];
         else if(lane_writer[lane]!=0u) {
             words[lane_address[lane]]=lane_value[lane];
-            if(lds)words[lane_address[lane]+params.lds_words]=1u;
+            if(lds)words[lane_address[lane]+params.lds_words]=15u;
         }
     }
     rendezvous();
@@ -1132,7 +1207,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 11u || buffer_count > 32u ||
+    if (params.version != 12u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

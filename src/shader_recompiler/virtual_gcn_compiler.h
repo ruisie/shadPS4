@@ -824,6 +824,53 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
             break;
         }
+        case Opcode::DS_READ_I8:
+        case Opcode::DS_READ_U8:
+        case Opcode::DS_READ_I16:
+        case Opcode::DS_READ_U16:
+        case Opcode::DS_WRITE_B8:
+        case Opcode::DS_WRITE_B16:
+        case Opcode::DS_READ2_B32:
+        case Opcode::DS_READ2_B64:
+        case Opcode::DS_READ2ST64_B32:
+        case Opcode::DS_READ2ST64_B64:
+        case Opcode::DS_WRITE2_B32:
+        case Opcode::DS_WRITE2_B64:
+        case Opcode::DS_WRITE2ST64_B32:
+        case Opcode::DS_WRITE2ST64_B64: {
+            Word log_size{};
+            bool store = false, sign = false, dual = false, stride64 = false;
+            switch (inst.opcode) {
+            case Opcode::DS_READ_I8: sign = true; break;
+            case Opcode::DS_READ_U8: break;
+            case Opcode::DS_READ_I16: sign = true; log_size = 1; break;
+            case Opcode::DS_READ_U16: log_size = 1; break;
+            case Opcode::DS_WRITE_B8: store = true; break;
+            case Opcode::DS_WRITE_B16: store = true; log_size = 1; break;
+            case Opcode::DS_READ2_B32: dual = true; log_size = 2; break;
+            case Opcode::DS_READ2_B64: dual = true; log_size = 3; break;
+            case Opcode::DS_READ2ST64_B32: dual = stride64 = true; log_size = 2; break;
+            case Opcode::DS_READ2ST64_B64: dual = stride64 = true; log_size = 3; break;
+            case Opcode::DS_WRITE2_B32: store = dual = true; log_size = 2; break;
+            case Opcode::DS_WRITE2_B64: store = dual = true; log_size = 3; break;
+            case Opcode::DS_WRITE2ST64_B32: store = dual = stride64 = true; log_size = 2; break;
+            case Opcode::DS_WRITE2ST64_B64: store = dual = stride64 = true; log_size = 3; break;
+            default: return bad();
+            }
+            const Word regs = log_size == 3 ? 2 : 1;
+            const auto& second = inst.src[2];
+            if (inst.control.ds.gds || !Vector(a) ||
+                (store ? !Vector(b) || b.code > VectorRegisters - regs ||
+                    (dual && (!Vector(second) || second.code > VectorRegisters - regs))
+                       : !Vector(dst) || dst.code > VectorRegisters - regs * (dual ? 2 : 1)))
+                return bad();
+            const Word flags = Word{inst.control.ds.offset0} |
+                (Word{inst.control.ds.offset1} << 8) | (log_size << 16) |
+                (Word{store} << 18) | (Word{sign} << 19) | (Word{dual} << 20) |
+                (Word{stride64} << 21) | (store && dual ? Word{second.code} << 24 : 0u);
+            op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
+            break;
+        }
         case Opcode::DS_READ_B64:
         case Opcode::DS_WRITE_B64:
         case Opcode::DS_ADD_U32:

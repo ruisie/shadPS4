@@ -392,7 +392,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::LdsAtomicAdd32 ||
                inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32 ||
-               inst.op == V::Op::LdsWideAccess || inst.op == V::Op::BufferAtomic32;
+               inst.op == V::Op::LdsWideAccess || inst.op == V::Op::LdsTransfer ||
+               inst.op == V::Op::BufferAtomic32;
     });
     if (!wave_sensitive || std::ranges::any_of(compiled.code, [](const auto& inst) {
             return inst.op == V::Op::Export;

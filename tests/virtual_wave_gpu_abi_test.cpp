@@ -20,7 +20,7 @@ int main() {
     waves[0].SetVector(255, 63, 99);
     waves[0].exec = LaneBit(63);
     waves[1].SetVector(1, 0, 123);
-    const LdsWord lds[] = {{456, true}};
+    const LdsWord lds[] = {{456, 15}};
     auto state = PackInitialGroup(65, waves, lds);
     assert(state.size() == GroupWords(65, 1));
     assert(state[HeaderWords + Exec] == 0 && state[HeaderWords + Exec + 1] == 0x80000000u);
@@ -30,7 +30,7 @@ int main() {
     assert(state[HeaderWords + VgprDefined + 255 * 2 + 1] == 0x80000000u);
     assert(state[HeaderWords + WaveWords + Exec] == 1);
     assert(state[HeaderWords + WaveWords + Vgpr + Width] == 123);
-    assert(state[state.size() - 2] == 456 && state.back() == 1);
+    assert(state[state.size() - 2] == 456 && state.back() == 15);
     assert(PackInitialGroup(64, waves, lds).empty());
     assert(!ReadExport(state, 65, 1, 0, 12, 0));
     const Instruction export_code[] = {

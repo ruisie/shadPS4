@@ -892,6 +892,36 @@ int main(int argc, char** argv) {
         checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
         assert(wave.vgpr[3][63]==0x12345678u&&wave.vgpr[4][63]==0xabcdef01u);
     }
+    // Byte-defined LDS, signed loads, and dual/stride64 transfers.
+    {
+        WorkgroupState group(64, 1024);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(0)|LaneBit(63);
+        for(Word lane:{0u,63u}) {
+            wave.SetVector(0,lane,lane==0?0:1);
+            wave.SetVector(1,lane,lane==0?0x80:0xff);
+        }
+        const Instruction code[]={{Op::LdsTransfer,0,0,1,1u<<18},
+            {Op::LdsTransfer,2,0,0,1u<<19},{Op::SetExec,0,0,0,1},
+            {Op::LdsTransfer,3,0,0,1u<<16},{Op::LdsRead32,4,0},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::UndefinedInput);
+        assert(group.LdsDefinedBytes(0)==3 && group.LdsValue(0)==0xff80);
+        assert(wave.vgpr[2][0]==0xffffff80u&&wave.vgpr[2][63]==0xffffffffu);
+        assert(wave.vgpr[3][0]==0xff80u&&wave.vector_defined[4]==0);
+    }
+    for(Word wide:{0u,1u})for(Word stride:{0u,1u}) {
+        WorkgroupState group(64,2048);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(63);
+        wave.SetVector(0,63,0);wave.SetVector(1,63,11);wave.SetVector(2,63,12);
+        wave.SetVector(3,63,21);wave.SetVector(4,63,22);
+        const Word flags=1u<<8|((2u+wide)<<16)|(1u<<20)|(stride<<21);
+        const Instruction code[]={{Op::LdsTransfer,0,0,1,flags|(1u<<18)|(3u<<24)},
+            {Op::LdsTransfer,0,0,0,flags},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        assert(wave.vgpr[0][63]==11&&wave.vgpr[1+wide][63]==21);
+        if(wide)assert(wave.vgpr[1][63]==12&&wave.vgpr[3][63]==22);
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

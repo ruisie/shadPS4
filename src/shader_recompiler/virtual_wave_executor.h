@@ -109,6 +109,7 @@ enum class Op : std::uint8_t {
     PairAlu,
     FloatAlu,
     LdsWideAccess,
+    LdsTransfer,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -838,6 +839,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::BufferAtomic32:
     case Op::BufferRead32:
     case Op::BufferWrite32:
+    case Op::LdsTransfer:
     case Op::LdsWideAccess:
     case Op::LdsRead32:
     case Op::LdsWrite32:
