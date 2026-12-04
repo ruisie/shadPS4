@@ -42,7 +42,7 @@ Full draw effects once; no fallback retry after partial updates. Resource bindin
 ## 6. Verification and policy
 Software geometry tests independent CPU reference and actual GPU; edge coverage, clip and perspective interpolation, point/line/triangle, viewport/scissor, MSAA/EQAA, centroid/helper, partial wave, discard before/after writes, depth/stencil exports, all compare/ops/ROP/blend/format combinations, MRT and feedback, resource alias/ordering, query and fast-clear. Compare per-sample trace and architectural state, not only image; actual guest raster/quad/wave/sample order probes Base/Neo. Test negative eligibility and DAG cycle, descriptor bounds, allocation overflow, attachment transfer feature, device loss without retry. GPU validation and timing on real Wave32/Wave64 hardware; not yet done.
 Selected path ordering: native proof -> restricted native capture replay if equivalent -> explicit virtual rasterizer + virtual FS when all required profile/effect/format contracts admitted -> Unsupported with reason. Candidate diagnostic profiles separate from strict rendering; user has not authorized relaxing strict equivalence. No claim every arbitrary FS can run now. Core architecture no unresolved choice of renderer approach; profile and per-feature contracts require verification and individual implementation.
-Design-only executable checks this turn: {"limbs":4096,"coverage":512,"quad":1024,"resolve":1024,"negative":3,"shiftComparisons":786432}. 4096 random limb operand pairs (add/sub and all 64 shifts, 786432 shift comparisons); 512 rectangular coverage configurations split into two triangles and check shared-edge ownership; 1024 quad snapshot cases (derivative algebra, helper effect predicate not a full helper execution test); 1024 ordered simple single-sample resolves comparing early/late with reference (no stencil, MSAA or full blending); 3 counterexamples/capacity checks. These are synthetic models and not GCN/PS4/GPU validation. 
+Design-only executable checks this turn: {"limbs":4096,"coverage":512,"quad":1024,"resolve":1024,"negative":3,"shiftComparisons":786432}. 4096 random limb operand pairs (add/sub and all 64 shifts, 786432 shift comparisons); 512 rectangular coverage configurations split into two triangles and check shared-edge ownership; 1024 quad snapshot cases (derivative algebra only; the original mask assertion was tautological and is removed; no helper effect validation); 1024 ordered simple single-sample resolves comparing early/late with reference (no stencil, MSAA or full blending); 3 counterexamples/capacity checks. These are synthetic models and not GCN/PS4/GPU validation. 
 ```javascript
 // Independent design-only reference checks; no product implementation.
 const assert=(p,msg)=>{if(!p)throw Error(msg);};
@@ -89,7 +89,7 @@ for(let t=0;t<1024;t++){
  const dy=[v[2]-v[0],v[3]-v[1],v[2]-v[0],v[3]-v[1]];
  const wave=new Array(64).fill(null);const base=4*(t%16);for(let j=0;j<4;j++)wave[base+j]=v[j];
  for(let j=0;j<4;j++){const q=base+(j&2),r=base+(j&1);assert(wave[q+1]-wave[q]===dx[j]&&wave[r+2]-wave[r]===dy[j],"derivative");
- assert(!!(covered&(1<<j))===!( !(covered&(1<<j))),"mask");}
+ // Coverage is intentionally not tested here; only derivative snapshots.}
  quad++;
 }
 // Single-sample reference subset, no stencil/MSAA/feedback. Early mode commits
