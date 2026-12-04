@@ -853,6 +853,45 @@ int main(int argc, char** argv) {
         assert(group.LdsDefined(0)==(kind==0));
         if(kind==0)assert(wave.vgpr[2][63]==17);
     }
+    // Wide LDS transactions exercise every integer atomic function and both
+    // return/no-return variants without native GPU int64 atomic features.
+    for (Word width : {1u,2u}) {
+        for (Word fn=0;fn<=12;++fn) {
+            for (Word rtn : {0u,1u}) {
+                WorkgroupState group(64,8);
+                assert(group.InitializeLds(0,0xffffffffu));
+                assert(group.InitializeLds(1,0x80000000u));
+                auto& wave=group.Waves()[0];
+                wave.exec=LaneBit(0)|LaneBit(63);
+                for(Word lane:{0u,63u}) {
+                    wave.SetVector(0,lane,0);
+                    wave.SetVector(1,lane,2);wave.SetVector(2,lane,0);
+                    wave.SetVector(3,lane,0xffffffffu);wave.SetVector(4,lane,0x80000000u);
+                }
+                const Word flags=((width-1)<<16)|(2u<<17)|(rtn<<19)|(fn<<20)|
+                    (fn==static_cast<Word>(AtomicFunction::CmpSwap)?3u<<24:0u);
+                const Instruction code[]={{Op::LdsWideAccess,5,0,1,flags},{Op::Halt}};
+                checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+                if(rtn)assert(wave.vgpr[5][0]==0xffffffffu);
+                if(width==2&&rtn)assert(wave.vgpr[6][0]==0x80000000u);
+                if(fn==static_cast<Word>(AtomicFunction::Add)) {
+                    assert(group.LdsValue(0)==3u);
+                    if(width==2)assert(group.LdsValue(1)==0x80000001u);
+                }
+            }
+        }
+    }
+    {
+        WorkgroupState group(64,8);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(63);
+        wave.SetVector(0,63,0);wave.SetVector(1,63,0x12345678u);
+        wave.SetVector(2,63,0xabcdef01u);
+        const Instruction code[]={{Op::LdsWideAccess,0,0,1,(1u<<16)|(1u<<17)},
+            {Op::LdsWideAccess,3,0,0,1u<<16},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        assert(wave.vgpr[3][63]==0x12345678u&&wave.vgpr[4][63]==0xabcdef01u);
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

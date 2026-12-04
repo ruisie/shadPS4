@@ -63,6 +63,25 @@ inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
     return old;
 }
 
+inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare) {
+    switch(fn) {
+    case AtomicFunction::Swap: return value;
+    case AtomicFunction::CmpSwap: return old==compare?value:old;
+    case AtomicFunction::Add: return old+value;
+    case AtomicFunction::Sub: return old-value;
+    case AtomicFunction::MinS: return std::bit_cast<std::int64_t>(old)<std::bit_cast<std::int64_t>(value)?old:value;
+    case AtomicFunction::MaxS: return std::bit_cast<std::int64_t>(old)>std::bit_cast<std::int64_t>(value)?old:value;
+    case AtomicFunction::MinU: return std::min(old,value);
+    case AtomicFunction::MaxU: return std::max(old,value);
+    case AtomicFunction::And: return old&value;
+    case AtomicFunction::Or: return old|value;
+    case AtomicFunction::Xor: return old^value;
+    case AtomicFunction::Inc: return old>=value?0:old+1;
+    case AtomicFunction::Dec: return old==0||old>value?value:old-1;
+    }
+    return old;
+}
+
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
     std::span<Word> data;
@@ -160,6 +179,11 @@ public:
                 const auto status = StepBuffer(wave, inst, buffers);
                 if (status != Status::Advanced)
                     return status;
+                break;
+            }
+            case Op::LdsWideAccess: {
+                const auto status=StepLdsWide(wave,inst);
+                if(status!=Status::Advanced)return status;
                 break;
             }
             case Op::LdsRead32:
@@ -321,6 +345,74 @@ private:
                     wave.SetVector(inst.dst, lane, old);
             } else
                 word = values[lane];
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
+    // One address, 32/64-bit value, optional atomic old-value return.
+    // The logical scheduler serializes atomic transactions; no host int64
+    // atomic capability or physical subgroup size is required.
+    Status StepLdsWide(WaveState& wave,const Instruction& inst) {
+        const Word flags=static_cast<Word>(inst.imm);
+        const Word width=(flags&(1u<<16))?2u:1u;
+        const Word kind=(flags>>17)&3u;
+        const bool read=kind==0,atom=kind==2;
+        const bool rtn=(flags&(1u<<19))!=0;
+        const auto fn=static_cast<AtomicFunction>((flags>>20)&15u);
+        const bool cmp=atom&&fn==AtomicFunction::CmpSwap;
+        const Word compare_reg=flags>>24;
+        if(inst.imm>std::numeric_limits<Word>::max()||kind>2||
+           (atom?static_cast<Word>(fn)>12:((flags>>19)!=0))||
+           (!cmp&&compare_reg)||inst.a>=VectorRegisters||
+           ((!read)&&inst.b>VectorRegisters-width)||
+           ((read||rtn)&&inst.dst>VectorRegisters-width)||
+           (cmp&&compare_reg>VectorRegisters-width))return Status::InvalidProgram;
+        const Mask active=wave.exec;
+        const auto has=[&](Word r,Word n){
+            for(Word k=0;k<n;++k)if((wave.vector_defined[r+k]&active)!=active)return false;
+            return true;
+        };
+        if(!has(inst.a,1)||(!read&&!has(inst.b,width))||(cmp&&!has(compare_reg,width)))
+            return Status::UndefinedInput;
+        const auto get=[&](Word r,Word lane)->Mask{
+            return Mask{wave.vgpr[r][lane]}|(width==2?Mask{wave.vgpr[r+1][lane]}<<32:0);
+        };
+        std::array<std::size_t,Width> addresses{};
+        std::array<Mask,Width> values{}, comparisons{};
+        for(Word lane=0;lane<Width;++lane) {
+            if(!(active&LaneBit(lane)))continue;
+            const Mask address=Mask{wave.vgpr[inst.a][lane]}+(flags&65535u);
+            if(address>0xffffffffu||address%(width*4u)||address/4u+width>lds.size())
+                return Status::MemoryFault;
+            addresses[lane]=static_cast<std::size_t>(address/4u);
+            for(Word k=0;k<width;++k)
+                if((read||atom)&&!defined[addresses[lane]+k])return Status::UndefinedInput;
+            if(!read)values[lane]=get(inst.b,lane);
+            if(cmp)comparisons[lane]=get(compare_reg,lane);
+        }
+        if(!read&&!atom) {
+            for(Word i=0;i<Width;++i)if(active&LaneBit(i)) {
+                for(Word j=0;j<i;++j)
+                    if((active&LaneBit(j))&&addresses[i]==addresses[j]&&values[i]!=values[j])
+                        return Status::ConflictingWrites;
+            }
+        }
+        for(Word lane=0;lane<Width;++lane) {
+            if(!(active&LaneBit(lane)))continue;
+            const auto at=addresses[lane];
+            const Mask old=Mask{lds[at]}|(width==2?Mask{lds[at+1]}<<32:0);
+            if(!read) {
+                const Mask value=atom?(width==2?AtomicValue64(fn,old,values[lane],comparisons[lane]):
+                    AtomicValue(fn,static_cast<Word>(old),static_cast<Word>(values[lane]),
+                                static_cast<Word>(comparisons[lane]))):values[lane];
+                for(Word k=0;k<width;++k) {
+                    lds[at+k]=static_cast<Word>(value>>(k*32));
+                    defined[at+k]=true;
+                }
+            }
+            if(read||rtn)for(Word k=0;k<width;++k)
+                wave.SetVector(inst.dst+k,lane,static_cast<Word>(old>>(k*32)));
         }
         ++wave.pc;
         return Status::Advanced;

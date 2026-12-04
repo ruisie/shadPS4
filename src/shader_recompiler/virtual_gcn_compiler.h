@@ -808,6 +808,127 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
             break;
         }
+        case Opcode::DS_READ_B64:
+        case Opcode::DS_WRITE_B64:
+        case Opcode::DS_ADD_U32:
+        case Opcode::DS_SUB_U32:
+        case Opcode::DS_SUB_RTN_U32:
+        case Opcode::DS_INC_U32:
+        case Opcode::DS_INC_RTN_U32:
+        case Opcode::DS_DEC_U32:
+        case Opcode::DS_DEC_RTN_U32:
+        case Opcode::DS_MIN_I32:
+        case Opcode::DS_MIN_RTN_I32:
+        case Opcode::DS_MAX_I32:
+        case Opcode::DS_MAX_RTN_I32:
+        case Opcode::DS_MIN_U32:
+        case Opcode::DS_MIN_RTN_U32:
+        case Opcode::DS_MAX_U32:
+        case Opcode::DS_MAX_RTN_U32:
+        case Opcode::DS_AND_B32:
+        case Opcode::DS_AND_RTN_B32:
+        case Opcode::DS_OR_B32:
+        case Opcode::DS_OR_RTN_B32:
+        case Opcode::DS_XOR_B32:
+        case Opcode::DS_XOR_RTN_B32:
+        case Opcode::DS_CMPST_B32:
+        case Opcode::DS_CMPST_RTN_B32:
+        case Opcode::DS_ADD_U64:
+        case Opcode::DS_ADD_RTN_U64:
+        case Opcode::DS_SUB_U64:
+        case Opcode::DS_SUB_RTN_U64:
+        case Opcode::DS_INC_U64:
+        case Opcode::DS_INC_RTN_U64:
+        case Opcode::DS_DEC_U64:
+        case Opcode::DS_DEC_RTN_U64:
+        case Opcode::DS_MIN_I64:
+        case Opcode::DS_MIN_RTN_I64:
+        case Opcode::DS_MAX_I64:
+        case Opcode::DS_MAX_RTN_I64:
+        case Opcode::DS_MIN_U64:
+        case Opcode::DS_MIN_RTN_U64:
+        case Opcode::DS_MAX_U64:
+        case Opcode::DS_MAX_RTN_U64:
+        case Opcode::DS_AND_B64:
+        case Opcode::DS_AND_RTN_B64:
+        case Opcode::DS_OR_B64:
+        case Opcode::DS_OR_RTN_B64:
+        case Opcode::DS_XOR_B64:
+        case Opcode::DS_XOR_RTN_B64:
+        case Opcode::DS_CMPST_B64:
+        case Opcode::DS_CMPST_RTN_B64:
+        case Opcode::DS_WRXCHG_RTN_B32:
+        case Opcode::DS_WRXCHG_RTN_B64: {
+            bool wide=false,rtn=false;
+            Word kind=2;
+            AtomicFunction fn{};
+            switch(inst.opcode) {
+            case Opcode::DS_READ_B64: wide=true;kind=0;break;
+            case Opcode::DS_WRITE_B64: wide=true;kind=1;break;
+            case Opcode::DS_ADD_U32: wide=false; rtn=false; fn=AtomicFunction::Add; break;
+            case Opcode::DS_SUB_U32: wide=false; rtn=false; fn=AtomicFunction::Sub; break;
+            case Opcode::DS_SUB_RTN_U32: wide=false; rtn=true; fn=AtomicFunction::Sub; break;
+            case Opcode::DS_INC_U32: wide=false; rtn=false; fn=AtomicFunction::Inc; break;
+            case Opcode::DS_INC_RTN_U32: wide=false; rtn=true; fn=AtomicFunction::Inc; break;
+            case Opcode::DS_DEC_U32: wide=false; rtn=false; fn=AtomicFunction::Dec; break;
+            case Opcode::DS_DEC_RTN_U32: wide=false; rtn=true; fn=AtomicFunction::Dec; break;
+            case Opcode::DS_MIN_I32: wide=false; rtn=false; fn=AtomicFunction::MinS; break;
+            case Opcode::DS_MIN_RTN_I32: wide=false; rtn=true; fn=AtomicFunction::MinS; break;
+            case Opcode::DS_MAX_I32: wide=false; rtn=false; fn=AtomicFunction::MaxS; break;
+            case Opcode::DS_MAX_RTN_I32: wide=false; rtn=true; fn=AtomicFunction::MaxS; break;
+            case Opcode::DS_MIN_U32: wide=false; rtn=false; fn=AtomicFunction::MinU; break;
+            case Opcode::DS_MIN_RTN_U32: wide=false; rtn=true; fn=AtomicFunction::MinU; break;
+            case Opcode::DS_MAX_U32: wide=false; rtn=false; fn=AtomicFunction::MaxU; break;
+            case Opcode::DS_MAX_RTN_U32: wide=false; rtn=true; fn=AtomicFunction::MaxU; break;
+            case Opcode::DS_AND_B32: wide=false; rtn=false; fn=AtomicFunction::And; break;
+            case Opcode::DS_AND_RTN_B32: wide=false; rtn=true; fn=AtomicFunction::And; break;
+            case Opcode::DS_OR_B32: wide=false; rtn=false; fn=AtomicFunction::Or; break;
+            case Opcode::DS_OR_RTN_B32: wide=false; rtn=true; fn=AtomicFunction::Or; break;
+            case Opcode::DS_XOR_B32: wide=false; rtn=false; fn=AtomicFunction::Xor; break;
+            case Opcode::DS_XOR_RTN_B32: wide=false; rtn=true; fn=AtomicFunction::Xor; break;
+            case Opcode::DS_CMPST_B32: wide=false; rtn=false; fn=AtomicFunction::CmpSwap; break;
+            case Opcode::DS_CMPST_RTN_B32: wide=false; rtn=true; fn=AtomicFunction::CmpSwap; break;
+            case Opcode::DS_ADD_U64: wide=true; rtn=false; fn=AtomicFunction::Add; break;
+            case Opcode::DS_ADD_RTN_U64: wide=true; rtn=true; fn=AtomicFunction::Add; break;
+            case Opcode::DS_SUB_U64: wide=true; rtn=false; fn=AtomicFunction::Sub; break;
+            case Opcode::DS_SUB_RTN_U64: wide=true; rtn=true; fn=AtomicFunction::Sub; break;
+            case Opcode::DS_INC_U64: wide=true; rtn=false; fn=AtomicFunction::Inc; break;
+            case Opcode::DS_INC_RTN_U64: wide=true; rtn=true; fn=AtomicFunction::Inc; break;
+            case Opcode::DS_DEC_U64: wide=true; rtn=false; fn=AtomicFunction::Dec; break;
+            case Opcode::DS_DEC_RTN_U64: wide=true; rtn=true; fn=AtomicFunction::Dec; break;
+            case Opcode::DS_MIN_I64: wide=true; rtn=false; fn=AtomicFunction::MinS; break;
+            case Opcode::DS_MIN_RTN_I64: wide=true; rtn=true; fn=AtomicFunction::MinS; break;
+            case Opcode::DS_MAX_I64: wide=true; rtn=false; fn=AtomicFunction::MaxS; break;
+            case Opcode::DS_MAX_RTN_I64: wide=true; rtn=true; fn=AtomicFunction::MaxS; break;
+            case Opcode::DS_MIN_U64: wide=true; rtn=false; fn=AtomicFunction::MinU; break;
+            case Opcode::DS_MIN_RTN_U64: wide=true; rtn=true; fn=AtomicFunction::MinU; break;
+            case Opcode::DS_MAX_U64: wide=true; rtn=false; fn=AtomicFunction::MaxU; break;
+            case Opcode::DS_MAX_RTN_U64: wide=true; rtn=true; fn=AtomicFunction::MaxU; break;
+            case Opcode::DS_AND_B64: wide=true; rtn=false; fn=AtomicFunction::And; break;
+            case Opcode::DS_AND_RTN_B64: wide=true; rtn=true; fn=AtomicFunction::And; break;
+            case Opcode::DS_OR_B64: wide=true; rtn=false; fn=AtomicFunction::Or; break;
+            case Opcode::DS_OR_RTN_B64: wide=true; rtn=true; fn=AtomicFunction::Or; break;
+            case Opcode::DS_XOR_B64: wide=true; rtn=false; fn=AtomicFunction::Xor; break;
+            case Opcode::DS_XOR_RTN_B64: wide=true; rtn=true; fn=AtomicFunction::Xor; break;
+            case Opcode::DS_CMPST_B64: wide=true; rtn=false; fn=AtomicFunction::CmpSwap; break;
+            case Opcode::DS_CMPST_RTN_B64: wide=true; rtn=true; fn=AtomicFunction::CmpSwap; break;
+            case Opcode::DS_WRXCHG_RTN_B32: wide=false; rtn=true; fn=AtomicFunction::Swap; break;
+            case Opcode::DS_WRXCHG_RTN_B64: wide=true; rtn=true; fn=AtomicFunction::Swap; break;
+            default:return bad();
+            }
+            const bool read=kind==0;
+            const bool cmp=kind==2&&fn==AtomicFunction::CmpSwap;
+            const auto& value=cmp?inst.src[2]:b;
+            const Word width=wide?2u:1u;
+            if(inst.control.ds.gds||!Vector(a)||(!read&&(!Vector(value)||value.code>VectorRegisters-width))||
+               ((read||rtn)&&(!Vector(dst)||dst.code>VectorRegisters-width))||
+               (cmp&&(!Vector(b)||b.code>VectorRegisters-width)))return bad();
+            const Word offset=(Word{inst.control.ds.offset1}<<8)|inst.control.ds.offset0;
+            const Word flags=offset|(Word{wide}<<16)|(kind<<17)|(Word{rtn}<<19)|
+                (kind==2?(static_cast<Word>(fn)<<20):0u)|(cmp?Word{b.code}<<24:0u);
+            op={Op::LdsWideAccess,read||rtn?dst.code:0u,a.code,read?0u:value.code,flags};
+            break;
+        }
         case Opcode::V_ADD_F32:
         case Opcode::V_SUB_F32:
         case Opcode::V_SUBREV_F32:
