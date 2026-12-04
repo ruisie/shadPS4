@@ -268,11 +268,24 @@ inline std::optional<WorkgroupState> PrepareFragmentWave(
     return result;
 }
 
-// Raw, uncompressed float32 MRT exports only. Other formats, dual source,
-// depth/stencil/mask export, kill and alpha-to-coverage are not inferred.
+// Explicit MRTZ contract: uncompressed depth and/or a raw sample mask.
+// Stencil and alpha-to-coverage are not inferred from untyped exports.
+struct FragmentExportLayout {
+    bool depth{};
+    bool sample_mask{};
+    Word mask_log2_samples{};
+    constexpr Word Components() const {
+        return (depth ? 1u : 0u) | (sample_mask ? 4u : 0u);
+    }
+};
+
 // Helper lanes never create output-merger events.
 inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const Word> state,
-                                                               Word invocations, Word lane) {
+                                                               Word invocations, Word lane,
+                                                               FragmentExportLayout layout = {},
+                                                               Word sample = 0) {
+    if (layout.mask_log2_samples > 4 || sample >= 16)
+        return std::nullopt;
     Fragment::ShaderResult result;
     for (Word target = 0; target < Fragment::TargetCount; ++target) {
         const auto value = ReadTarget(state, invocations, lane, target);
@@ -287,8 +300,17 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         }
     }
     const auto depth = ReadTarget(state, invocations, lane, 8);
-    if (!depth || depth->written != 0) {
+    if (!depth || depth->written != layout.Components())
         return std::nullopt;
+    if (layout.depth) {
+        const float value = std::bit_cast<float>(depth->values[0]);
+        if (!std::isfinite(value))
+            return std::nullopt;
+        result.depth = value;
+    }
+    if (layout.sample_mask) {
+        const Word mask_index = sample & ((1u << layout.mask_log2_samples) - 1u);
+        result.sample_enabled = (depth->values[2] & (1u << mask_index)) != 0;
     }
     return result;
 }

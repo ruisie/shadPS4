@@ -509,7 +509,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         regs.color_export_format.GetFormat(0) != AmdGpu::ShaderExportFormat::ABGR_32 ||
         db.depth_enable || db.depth_write_enable || db.stencil_enable || db.depth_bounds_enable ||
         ds.kill_enable || ds.z_export_enable || ds.stencil_test_val_export_enable ||
-        ds.stencil_op_val_export_enable || ds.coverage_to_mask_enable || ds.mask_export_enable ||
+        ds.stencil_op_val_export_enable || ds.coverage_to_mask_enable ||
         regs.alpha_to_mask.enable || regs.mode_control.msaa_enable ||
         regs.aa_config.NumSamples() != 1 || regs.mode_control.line_stripple_enable ||
         std::ranges::any_of(regs.aa_mask.pixel, [](u16 mask) { return !(mask & 1); }) ||
@@ -599,13 +599,22 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
                                         fragment);
     };
-    const auto vs = compile(regs.vs_program, false), fs = compile(regs.ps_program, true);
-    if (!vs || !fs || !R::ReplayShaderAdmissible(vs.code, false) ||
-        !R::ReplayShaderAdmissible(fs.code, true)) {
+    const R::FragmentExportLayout exports{false, bool(ds.mask_export_enable),
+                                           regs.depth_eqaa.mask_export_num_samples};
+    if (exports.sample_mask &&
+        (exports.mask_log2_samples != 0 ||
+         regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;
     }
-    if (std::ranges::any_of(fs.code,
-                            [](const auto& i) { return i.op == V::Op::Export && i.dst != 0; })) {
+    const auto vs = compile(regs.vs_program, false), fs = compile(regs.ps_program, true);
+    if (!vs || !fs || !R::ReplayShaderAdmissible(vs.code, false) ||
+        !R::ReplayShaderAdmissible(fs.code, true, exports)) {
+        return false;
+    }
+    if (std::ranges::any_of(fs.code, [&](const auto& i) {
+            return i.op == V::Op::Export && i.dst != 0 &&
+                   !(i.dst == 8 && exports.sample_mask && (i.a & ~exports.Components()) == 0);
+        })) {
         return false;
     }
 
@@ -688,7 +697,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         attributes,
         barycentrics,
         builtins,
-        m0.value_or(0)};
+        m0.value_or(0),
+        exports};
 
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     auto& pool = runtime.GetStagingPool();

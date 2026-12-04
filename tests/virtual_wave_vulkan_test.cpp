@@ -587,6 +587,21 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for (Word i = 0; i < integrated_fb.size(); ++i)
         assert(integrated_fb[i].colors == framebuffer[i].colors &&
                integrated_fb[i].depth == framebuffer[i].depth);
+    const Instruction mrtz_fs[] = {
+        {Op::VImm, 0, 0, 0, std::bit_cast<Word>(0.25f)},
+        {Op::VImm, 1, 0, 0, 1},
+        {Op::Export, 8, 5, 0, 0x00010000u},
+        {Op::VImm, 2, 0, 0, std::bit_cast<Word>(1.f)},
+        {Op::Export, 0, 15, 1, 0x02020202u}, {Op::Halt},
+    };
+    const R::FragmentStage mrtz{mrtz_fs, {}, {}, {}, {}, 0, {true, true, 0}};
+    const auto mrtz_result = R::ExecuteTessellatedTriangleDraw(
+        plan, stage, mrtz, draw_raster, merger, integrated_fb, backend, false);
+    assert(mrtz_result.status == R::DrawStatus::Success && mrtz_result.passed == size * size);
+    for (const auto& pixel : integrated_fb) {
+        assert(pixel.depth == std::bit_cast<Word>(0.25f));
+        assert(pixel.colors[0] == (F::RawColor{255, 255, 255, 255}));
+    }
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;

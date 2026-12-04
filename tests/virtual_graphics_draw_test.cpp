@@ -66,6 +66,31 @@ int main() {
     assert(result.sample_events==256&&result.passed==256);
     const F::RawColor expected{64,191,128,255};
     for(const auto& pixel:framebuffer)assert(pixel.colors[0]==expected&&pixel.depth==bits(0.5f));
+    // Explicit MRTZ depth and sample mask: only samples 0 and 2 may write.
+    const Instruction fs_mrtz[] = {
+        {Op::VImm, 0, 0, 0, bits(0.125f)},
+        {Op::VImm, 1, 0, 0, 5},
+        {Op::Export, 8, 5, 0, 0x00010000u},
+        {Op::VImm, 2, 0, 0, bits(1.f)},
+        {Op::Export, 0, 15, 1, 0x02020202u},
+        {Op::Halt},
+    };
+    const R::FragmentStage mrtz{fs_mrtz, {}, {}, {}, {}, 0, {true, true, 2}};
+    auto masked = framebuffer;
+    const auto masked_draw = R::ExecuteTriangleDraw(plan, vertex, mrtz, raster, merger, masked,
+                                                    backend);
+    assert(masked_draw.status == R::DrawStatus::Success && masked_draw.passed == 128);
+    for (Word i = 0; i < masked.size(); ++i) {
+        if ((i % 4) == 0 || (i % 4) == 2) {
+            assert(masked[i].depth == bits(0.125f));
+            assert(masked[i].colors[0] == (F::RawColor{255, 255, 255, 255}));
+        } else {
+            assert(masked[i].depth == bits(0.5f) && masked[i].colors[0] == expected);
+        }
+    }
+    const R::FragmentStage invalid_mrtz{fs_mrtz, {}, {}, {}, {}, 0, {true, false, 0}};
+    assert(R::ExecuteTriangleDraw(plan, vertex, invalid_mrtz, raster, merger, masked, backend)
+               .status == R::DrawStatus::UnsupportedStage);
     auto original=framebuffer;
     R::DrawLimits limits;limits.events=3;
     assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==

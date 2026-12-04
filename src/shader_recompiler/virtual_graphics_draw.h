@@ -148,6 +148,7 @@ struct FragmentStage {
     std::span<const BarycentricInput> barycentrics;
     std::span<const BuiltinInput> builtins;
     Word m0{};
+    FragmentExportLayout exports{};
 };
 struct DrawRasterState {
     Viewport viewport;
@@ -163,7 +164,8 @@ struct DrawResult {
     std::uint64_t sample_events{}, passed{};
 };
 
-inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment) {
+inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
+                                   FragmentExportLayout exports = {}) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
@@ -186,9 +188,13 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 return false;
             break;
         case Op::Export:
-            if (fragment ? inst.dst >= Fragment::TargetCount
-                         : (inst.dst != 12 && (inst.dst < 32 || inst.dst >= 64)))
+            if (fragment) {
+                if (inst.dst >= Fragment::TargetCount &&
+                    (inst.dst != 8 || (inst.a & ~exports.Components())))
+                    return false;
+            } else if (inst.dst != 12 && (inst.dst < 32 || inst.dst >= 64)) {
                 return false;
+            }
             break;
         default:
             break;
@@ -320,7 +326,7 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                                     const Fragment::MergerState& merger,
                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                     DrawLimits limits = {}) {
-    if (!ReplayShaderAdmissible(fs.code, true) || fs.code.size() > limits.instructions ||
+    if (!ReplayShaderAdmissible(fs.code, true, fs.exports) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
     const auto samples = raster.samples.size();
@@ -415,15 +421,16 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                 for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
                     if (!(wave.coverage & Virtual::LaneBit(lane)))
                         continue;
-                    const auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane);
-                    if (!shader)
-                        return {DrawStatus::ShaderFailed};
                     const auto& pixel = quads[wave.first_quad + lane / 4].lanes[lane % 4];
                     if (!scissor.Contains(pixel.x, pixel.y))
                         return {DrawStatus::RasterFailed};
                     for (Word sample = 0; sample < samples; ++sample) {
                         if (!(pixel.coverage & (1u << sample)))
                             continue;
+                        const auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
+                                                              fs.exports, sample);
+                        if (!shader)
+                            return {DrawStatus::ShaderFailed};
                         if (events.size() >= limits.events)
                             return {DrawStatus::CapacityExceeded};
                         const Fragment::Point p{
@@ -544,7 +551,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::UnverifiedTopology};
     if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
-    if (!ReplayShaderAdmissible(tes.code, false) || !ReplayShaderAdmissible(fs.code, true) ||
+    if (!ReplayShaderAdmissible(tes.code, false) ||
+        !ReplayShaderAdmissible(fs.code, true, fs.exports) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};
     if (plan.invocations.size() > limits.vertices || plan.waves.size() > limits.vertices ||
