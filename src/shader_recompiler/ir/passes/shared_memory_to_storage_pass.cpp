@@ -7,6 +7,8 @@
 
 namespace Shader::Optimization {
 
+IR::Type CalculateSpecialSharedAtomicTypes(IR::Program& program);
+
 static bool IsSharedAccess(const IR::Inst& inst) {
     const auto opcode = inst.GetOpcode();
     switch (opcode) {
@@ -22,6 +24,8 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicUMin32:
     case IR::Opcode::SharedAtomicSMax32:
     case IR::Opcode::SharedAtomicUMax32:
+    case IR::Opcode::SharedAtomicFMin32:
+    case IR::Opcode::SharedAtomicFMax32:
     case IR::Opcode::SharedAtomicInc32:
     case IR::Opcode::SharedAtomicDec32:
     case IR::Opcode::SharedAtomicAnd32:
@@ -74,6 +78,10 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program) {
             case IR::Opcode::SharedAtomicCmpSwap32:
                 used_types |= IR::Type::U32;
                 break;
+            case IR::Opcode::SharedAtomicFMin32:
+            case IR::Opcode::SharedAtomicFMax32:
+                used_types |= IR::Type::F32;
+                break;
             case IR::Opcode::LoadSharedU64:
             case IR::Opcode::WriteSharedU64:
             case IR::Opcode::SharedAtomicIAdd64:
@@ -110,12 +118,26 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
     //   * Requested shared memory size is too large for the host shared memory.
     //   * Workgroup explicit memory is not supported and multiple shared memory types are used.
     const u32 shared_memory_size = runtime_info.hw.cs.shared_memory_size;
-    const auto used_types = CalculateSharedMemoryTypes(program);
-    if (used_types == IR::Type::Void || (shared_memory_size <= profile.max_shared_memory_size &&
+    auto used_types = CalculateSharedMemoryTypes(program);
+    const bool has_float = True(used_types & IR::Type::F32);
+    if (has_float && !profile.supports_shared_fp32_atomic_min_max) {
+        used_types = (used_types & ~IR::Type::F32) | IR::Type::U32;
+    }
+    const bool needs_int64_spill =
+        True(CalculateSpecialSharedAtomicTypes(program) & IR::Type::U64) &&
+        !profile.supports_shared_int64_atomics && profile.supports_buffer_int64_atomics;
+    if (used_types == IR::Type::Void || (!needs_int64_spill && shared_memory_size <= profile.max_shared_memory_size &&
                                          (profile.supports_workgroup_explicit_memory_layout ||
                                           std::popcount(static_cast<u32>(used_types)) == 1))) {
         return;
     }
+
+    if (has_float) {
+        // Keep any integer aliases and add the actual storage atomic alias.
+        used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
+    }
+    ASSERT_MSG(!True(used_types & IR::Type::U64) || shared_memory_size % 8 == 0,
+               "64-bit LDS spill requires an aligned workgroup stride");
 
     // Add a buffer binding for shared memory storage buffer.
     const u32 binding = static_cast<u32>(program.info.buffers.size());
@@ -134,7 +156,14 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             const IR::U32 handle = ir.Imm32(binding);
             const IR::U32 offset = ir.IMul(ir.GetAttributeU32(IR::Attribute::WorkgroupIndex),
                                            ir.Imm32(shared_memory_size));
-            const IR::U32 address = ir.IAdd(IR::U32{inst.Arg(0)}, offset);
+            const IR::U32 byte_address = ir.IAdd(IR::U32{inst.Arg(0)}, offset);
+            // Buffer operations consume element indices; LDS consumes bytes.
+            const IR::U32 address16 = ir.ShiftRightLogical(byte_address, ir.Imm32(1u));
+            const IR::U32 address32 = ir.ShiftRightLogical(byte_address, ir.Imm32(2u));
+            const IR::U32 address64 = ir.ShiftRightLogical(byte_address, ir.Imm32(3u));
+            const bool wide = inst.GetOpcode() == IR::Opcode::LoadSharedU64 ||
+                              (inst.NumArgs() > 1 && inst.Arg(1).Type() == IR::Type::U64);
+            const IR::U32 address = wide ? address64 : address32;
             switch (inst.GetOpcode()) {
             case IR::Opcode::SharedAtomicIAdd32:
             case IR::Opcode::SharedAtomicIAdd64:
@@ -166,10 +195,18 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                     ir.BufferAtomicIMax(handle, address, inst.Arg(1), is_signed, {}));
                 continue;
             }
+            case IR::Opcode::SharedAtomicFMin32:
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMin(handle, address32, inst.Arg(1), {}));
+                continue;
+            case IR::Opcode::SharedAtomicFMax32:
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMax(handle, address32, inst.Arg(1), {}));
+                continue;
             case IR::Opcode::SharedAtomicInc32:
+            case IR::Opcode::SharedAtomicInc64:
                 inst.ReplaceUsesWithAndRemove(ir.BufferAtomicInc(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicDec32:
+            case IR::Opcode::SharedAtomicDec64:
                 inst.ReplaceUsesWithAndRemove(ir.BufferAtomicDec(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicAnd32:
@@ -190,7 +227,7 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                     ir.BufferAtomicCmpSwap(handle, address, inst.Arg(1), inst.Arg(2), {}));
                 continue;
             case IR::Opcode::LoadSharedU16:
-                inst.ReplaceUsesWithAndRemove(ir.LoadBufferU16(handle, address, {}));
+                inst.ReplaceUsesWithAndRemove(ir.LoadBufferU16(handle, address16, {}));
                 break;
             case IR::Opcode::LoadSharedU32:
                 inst.ReplaceUsesWithAndRemove(ir.LoadBufferU32(1, handle, address, {}));
@@ -199,7 +236,7 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 inst.ReplaceUsesWithAndRemove(ir.LoadBufferU64(handle, address, {}));
                 break;
             case IR::Opcode::WriteSharedU16:
-                ir.StoreBufferU16(handle, address, IR::U16{inst.Arg(1)}, {});
+                ir.StoreBufferU16(handle, address16, IR::U16{inst.Arg(1)}, {});
                 inst.Invalidate();
                 break;
             case IR::Opcode::WriteSharedU32:
