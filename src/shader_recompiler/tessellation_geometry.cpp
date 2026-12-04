@@ -41,10 +41,10 @@ FactorPlan PrepareFactors(const TessInput& input) {
         plan.corners = input.domain == Domain::Isoline ? 0 : 3;
         break;
     }
-    if (!plan.corners || (input.partition != Partition::Integer &&
-                          input.partition != Partition::Pow2 &&
-                          input.partition != Partition::FractionalOdd &&
-                          input.partition != Partition::FractionalEven)) {
+    if (!plan.corners ||
+        (input.partition != Partition::Integer && input.partition != Partition::Pow2 &&
+         input.partition != Partition::FractionalOdd &&
+         input.partition != Partition::FractionalEven)) {
         plan.status = GeometryStatus::InvalidMode;
         return plan;
     }
@@ -86,8 +86,7 @@ FactorPlan PrepareFactors(const TessInput& input) {
             // separately versioned candidate Pow2 policy before calling it.
             factor = std::isnan(factor) ? 1.f : std::clamp(factor, 1.f, 64.f);
             factor = static_cast<float>(std::bit_ceil(static_cast<Word>(std::ceil(factor))));
-            if (input.clamp &&
-                (factor < input.clamp->minimum || factor > input.clamp->maximum)) {
+            if (input.clamp && (factor < input.clamp->minimum || factor > input.clamp->maximum)) {
                 return false;
             }
         }

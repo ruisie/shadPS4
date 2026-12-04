@@ -139,17 +139,16 @@ inline std::optional<double> Interpolate(const Triangle& triangle, Point p,
     double numerator = 0.0, denominator = 0.0;
     for (Word i = 0; i < 3; ++i) {
         const Word original = triangle.source_indices[i];
-        const double weight = (*weights)[original] *
-                              (mode == Interpolation::Perspective ? triangle.vertices[i].reciprocal_w
-                                                                   : 1.0);
+        const double weight =
+            (*weights)[original] *
+            (mode == Interpolation::Perspective ? triangle.vertices[i].reciprocal_w : 1.0);
         numerator += weight * attributes[original];
         denominator += weight;
     }
     if (mode == Interpolation::Linear) {
         return numerator;
     }
-    if (mode != Interpolation::Perspective || denominator == 0.0 ||
-        !std::isfinite(denominator)) {
+    if (mode != Interpolation::Perspective || denominator == 0.0 || !std::isfinite(denominator)) {
         return std::nullopt;
     }
     return numerator / denominator;
@@ -197,8 +196,8 @@ struct QuadResult {
 // outside the scissor. Coverage and helper availability do not imply EXEC
 // or side-effect eligibility after depth tests or guest WQM transitions.
 inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, std::int32_t x,
-                               std::int32_t y, Scissor scissor, std::span<const Point> samples,
-                               Word sample_mask) {
+                                std::int32_t y, Scissor scissor, std::span<const Point> samples,
+                                Word sample_mask) {
     QuadResult result;
     result.quad.context = context;
     if ((x % 2) != 0 || (y % 2) != 0 || samples.empty() || samples.size() > 16 ||

@@ -100,8 +100,13 @@ public:
             return result;
         }
         const VkPipelineShaderStageCreateInfo stage{
-            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-            VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            nullptr,
+            0,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            module,
+            "main",
+            nullptr};
         const VkComputePipelineCreateInfo pipeline_ci{
             VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, stage, layout, {}, -1};
         result = create_pipeline(device, {}, 1, &pipeline_ci, nullptr, &pipeline);
@@ -116,8 +121,8 @@ public:
         if (result != VK_SUCCESS) {
             return result;
         }
-        const VkDescriptorSetAllocateInfo alloc_ci{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &set_layout};
+        const VkDescriptorSetAllocateInfo alloc_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                   nullptr, pool, 1, &set_layout};
         return allocate_sets(device, &alloc_ci, &set);
     }
 
@@ -147,8 +152,10 @@ public:
         if (!cmd || !set || params.version != AbiVersion || !group_words || !params.groups ||
             params.groups > limits.maxComputeWorkGroupCount[0] || !params.instructions ||
             !params.budget ||
-            params.instructions > program_bytes / (InstructionWords * sizeof(Shader::Virtual::Word)) ||
-            params.groups > state_bytes / (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
+            params.instructions >
+                program_bytes / (InstructionWords * sizeof(Shader::Virtual::Word)) ||
+            params.groups >
+                state_bytes / (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
             return false;
         }
         bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -160,8 +167,7 @@ public:
 
 private:
     bool ValidRange(const VkDescriptorBufferInfo& info) const {
-        return info.range >= sizeof(std::uint32_t) &&
-               info.range % sizeof(std::uint32_t) == 0 &&
+        return info.range >= sizeof(std::uint32_t) && info.range % sizeof(std::uint32_t) == 0 &&
                info.range <= limits.maxStorageBufferRange &&
                info.offset % limits.minStorageBufferOffsetAlignment == 0;
     }

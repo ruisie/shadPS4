@@ -227,8 +227,8 @@ inline ReplayPlan BuildReplay(std::span<const PatchMesh> patches, ReplayProfile 
                     }
                 }
                 primitive.output_slots[corner] = output;
-                result.trace.push_back({patch.identity, event.ordinal, corner, point, output,
-                                        evicted, hit});
+                result.trace.push_back(
+                    {patch.identity, event.ordinal, corner, point, output, evicted, hit});
             }
             result.primitives.push_back(primitive);
         }
