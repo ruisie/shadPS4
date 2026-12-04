@@ -1845,6 +1845,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   atomic ? (static_cast<Word>(fn) | (image.glc ? 16u : 0u)) : Word(image.dmask)};
             break;
         }
+        case Opcode::IMAGE_GET_RESINFO: {
+            const auto& image = inst.control.mimg;
+            const Word sharp = inst.src[2].code * 4;
+            if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
+                !image.dmask || dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
+                image.da || image.r128 || image.tfe || image.lwe || image.glc || image.slc)
+                return bad();
+            result.image_mask |= 1u << (sharp / 4);
+            op = {Op::ImageLoad2D, dst.code, a.code, sharp, 131072u | Word(image.dmask)};
+            break;
+        }
         case Opcode::IMAGE_LOAD:
         case Opcode::IMAGE_LOAD_MIP:
         case Opcode::IMAGE_SAMPLE:
@@ -1868,7 +1879,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   Mask(image.dmask) | (sampled ? 16u : 0u) | (sampled && image.unrm ? 32u : 0u) |
                       (explicit_mip ? 64u : 0u) |
                       (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) |
-                      (explicit_lod ? 32768u : 0u) | (Mask{sampler} << 8)};
+                      (explicit_lod ? 32768u : 0u) |
+                      (allow_interpolation && inst.opcode == Opcode::IMAGE_SAMPLE && !image.unrm
+                           ? 65536u : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

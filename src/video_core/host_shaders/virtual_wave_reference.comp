@@ -690,6 +690,34 @@ bool texture_coordinate(uint bits,uint scale,out int value) {
     value=(bits>>31u)!=0u?-int(magnitude)-int(lost):int(magnitude);
     return true;
 }
+int gradient_lod_q8(uint x,uint y) {
+    uint peak=max(x,y);
+    if(peak==0u)return -8192;
+    uint bits=uint(findMSB(peak))+1u,shift=bits>15u?bits-15u:0u;
+    x>>=shift;y>>=shift;
+    uint squared=x*x+y*y,e=uint(findMSB(squared));
+    uint normalized=e>15u?squared>>(e-15u):squared<<(15u-e),fraction=0u;
+    for(uint i=0u;i<8u;++i) {
+        normalized=(normalized*normalized)>>15u;
+        if(normalized>=65536u){normalized>>=1u;fraction|=1u<<(7u-i);}
+    }
+    return int((e*256u+fraction)/2u+shift*256u)-2048;
+}
+bool quad_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uvec2 valid,out int lod) {
+    uint first=lane&~3u;
+    uvec2 mask=first<32u?uvec2(15u<<first,0u):uvec2(0u,15u<<(first-32u));
+    if(!empty_mask(mask&~valid)||!defined_mask(base,reg,mask)||
+       !defined_mask(base,reg+1u,mask))return false;
+    int x[4],y[4];
+    for(uint i=0u;i<4u;++i) {
+        if(!texture_coordinate(read_v(base,reg,first+i),width,x[i])||
+           !texture_coordinate(read_v(base,reg+1u,first+i),height,y[i]))return false;
+    }
+    uint row=lane&2u,col=lane&1u;
+    lod=max(gradient_lod_q8(uint(abs(x[row]-x[row+1u])),uint(abs(y[row]-y[row+1u]))),
+            gradient_lod_q8(uint(abs(x[col]-x[col+2u])),uint(abs(y[col]-y[col+2u]))));
+    return true;
+}
 int floor_q8(int q) { return q>=0?q/256:-((-q+255)/256); }
 uint address_texel(int x,uint width,uint mode) {
     int n=int(width);
@@ -1413,14 +1441,17 @@ uint step_wave(uint w) {
         uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
         bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
         bool explicit_mip=(imm.x&64u)!=0u,level_zero=(imm.x&128u)!=0u;
-        bool explicit_lod=(imm.x&32768u)!=0u;
-        if(imm.y!=0u||dmask==0u||imm.x>=65536u||(explicit_mip&&sampled)||
-           (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)))||(level_zero&&!sampled)||(explicit_lod&&(!sampled||level_zero||unnormalized))||
-           (sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
-           a>=((explicit_mip||explicit_lod)?254u:255u)||b>120u||(b&3u)!=0u||
+        bool explicit_lod=(imm.x&32768u)!=0u,implicit_lod=(imm.x&65536u)!=0u;
+        bool query=(imm.x&131072u)!=0u;
+        if(imm.y!=0u||dmask==0u||imm.x>=262144u||(explicit_mip&&sampled)||
+           (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)))||
+           (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
+           ((explicit_lod||implicit_lod)&&(!sampled||level_zero||unnormalized))||
+           (explicit_lod&&implicit_lod)||(sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
+           a>=(query?256u:(explicit_mip||explicit_lod)?254u:255u)||b>120u||(b&3u)!=0u||
            dst>256u-uint(bitCount(dmask)))return INVALID;
         if(empty_mask(exec_mask))break;
-        if(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask)||
+        if(!defined_mask(base,a,exec_mask)||(!query&&!defined_mask(base,a+1u,exec_mask))||
            ((explicit_mip||explicit_lod)&&!defined_mask(base,a+2u,exec_mask)))return UNDEFINED_INPUT;
         for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
         uint low=0xffffffffu,high=0xffffffffu;
@@ -1449,7 +1480,7 @@ uint step_wave(uint w) {
             if(size>count-cursor)return MEMORY_FAULT;
             cursor+=size;++levels;
         }
-        if(levels==0u||cursor!=count||(sampled&&!level_zero&&!explicit_lod&&levels!=1u))return MEMORY_FAULT;
+        if(levels==0u||cursor!=count||(sampled&&!level_zero&&!explicit_lod&&!implicit_lod&&levels!=1u))return MEMORY_FAULT;
         uint cx=0u,cy=0u,min_lod=0u,max_lod=0u,mip_filter=0u;bool linear=false;
         if(sampled) {
             for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
@@ -1459,14 +1490,20 @@ uint step_wave(uint w) {
             uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
             min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
             if(cx>2u||cy>2u||(s0&0x6ff80e00u)!=0u||
-               ((s0>>15u)&1u)!=uint(unnormalized)||(!explicit_lod&&min_lod!=0u)||min_lod>max_lod||
+               ((s0>>15u)&1u)!=uint(unnormalized)||(!explicit_lod&&!implicit_lod&&min_lod!=0u)||min_lod>max_lod||
                (s2&0x300fffffu)!=0u||mag!=min_filter||mag>1u||((s2>>26u)&3u)>2u)
                 return INVALID;
             linear=mag==1u;
         }
         uvec4 values[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
-            uint x=read_v(base,a,lane),y=read_v(base,a+1u,lane);
+            uint x=read_v(base,a,lane);
+            if(query) {
+                if(x>=levels)return MEMORY_FAULT;
+                values[lane]=uvec4(max(1u,bw>>x),max(1u,bh>>x),0u,levels);
+                continue;
+            }
+            uint y=read_v(base,a+1u,lane);
             uint mip=explicit_mip?read_v(base,a+2u,lane):0u;
             if(mip>=levels)return MEMORY_FAULT;
             uint w=max(1u,bw>>mip),h=max(1u,bh>>mip);
@@ -1479,9 +1516,13 @@ uint step_wave(uint w) {
                 continue;
             }
             uint lo=mip,hi=mip,blend=0u;
-            if(explicit_lod) {
-                int lod;
-                if(!texture_coordinate(read_v(base,a+2u,lane),1u,lod))return UNDEFINED_INPUT;
+            if(explicit_lod||implicit_lod) {
+                int lod=0;
+                if(explicit_lod) {
+                    if(!texture_coordinate(read_v(base,a+2u,lane),1u,lod))return UNDEFINED_INPUT;
+                } else if(levels>1u&&mip_filter!=0u) {
+                    if(!quad_lod_q8(base,a,lane,bw,bh,valid_mask(w),lod))return UNDEFINED_INPUT;
+                }
                 uint q=min(uint(clamp(lod,int(min_lod),int(max_lod))),(levels-1u)*256u);
                 if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
                 else if(mip_filter==2u){lo=q/256u;hi=min(lo+1u,levels-1u);blend=q%256u;}
@@ -1828,7 +1869,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 25u || buffer_count > 32u ||
+    if (params.version != 26u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

@@ -897,6 +897,40 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for(const auto& pixel:integrated_fb)
         assert(pixel.colors[0]==(F::RawColor{255,0,0,255}));
+    // Quad-local gradients of two texels/pixel select mip 1 exactly.
+    std::vector<Word> gradient_texels{4,4};
+    for(Word level=0;level<3;++level) {
+        const Word dim=4u>>level;
+        for(Word texel=0;texel<dim*dim;++texel)
+            for(Word component=0;component<4;++component)
+                gradient_texels.push_back(component==level||component==3?one:0u);
+    }
+    const Gpu::RawBinding gradient_bindings[]={
+        {{1,2,3,4},0,86,0,ResourceKind::ImageLow},
+        {{5,6,7,8},0,86,4,ResourceKind::ImageHigh}};
+    WorkgroupState gradient_group(4,0);
+    auto& gw=gradient_group.Waves()[0];
+    sampled_user[9]=512u<<12;sampled_user[10]=1u<<26;
+    for(Word s=0;s<sampled_user.size();++s)gw.SetScalar(s,sampled_user[s]);
+    for(Word lane=0;lane<4;++lane) {
+        gw.SetVector(0,lane,std::bit_cast<Word>((lane&1u)?0.5f:0.f));
+        gw.SetVector(1,lane,std::bit_cast<Word>((lane&2u)?0.5f:0.f));
+    }
+    const Instruction gradient_code[]={
+        {Op::ImageLoad2D,4,0,0,15u|16u|65536u|(8u<<8)},
+        {Op::Export,0,15,0,0x07060504u},
+        {Op::VImm,8,0,0,1},
+        {Op::ImageLoad2D,8,8,0,131072u|15u},
+        {Op::Export,1,15,1,0x0b0a0908u},{Op::Halt}};
+    auto gradient_result=backend.Execute(gradient_group,gradient_code,32,
+                                          {gradient_bindings,gradient_texels});
+    assert(gradient_result);
+    for(Word lane=0;lane<4;++lane) {
+        assert(R::ReadTarget(*gradient_result,4,lane,0)->values==
+               (std::array<Word,4>{0,one,0,one}));
+        assert(R::ReadTarget(*gradient_result,4,lane,1)->values==
+               (std::array<Word,4>{2,2,0,3}));
+    }
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;
