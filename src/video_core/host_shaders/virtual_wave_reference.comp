@@ -16,6 +16,7 @@ layout(push_constant) uniform Dispatch {
     uint instructions;
     uint budget;
     uint buffer_words;
+    uint serial_group;
 } params;
 
 const uint ADVANCED = 0u, HALTED = 1u, INVALID = 2u, UNDEFINED_INPUT = 3u;
@@ -438,7 +439,7 @@ uint resolve_barrier() {
 }
 
 void main() {
-    uint group = gl_GlobalInvocationID.x;
+    uint group = params.buffer_words != 0u ? params.serial_group : gl_GlobalInvocationID.x;
     if (group >= params.groups || params.invocations == 0u || params.invocations > 1024u ||
         params.lds_words > 16384u) return;
     wave_count = (params.invocations + 63u) / 64u;
@@ -446,10 +447,15 @@ void main() {
     if (group >= uint(words.length()) / stride) return;
     group_base = group * stride;
     lds_base = group_base + 3u + wave_count * WAVE_WORDS;
-    buffer_base = stride;
-    if (params.version != 4u || (params.buffer_words != 0u &&
-        (params.groups != 1u || uint(words.length()) - stride < 4u ||
-         params.buffer_words > uint(words.length()) - stride - 4u)) ||
+    if (params.groups > uint(words.length()) / stride) {
+        words[group_base] = INVALID;
+        return;
+    }
+    buffer_base = stride * params.groups;
+    if (params.version != 5u || (params.buffer_words != 0u &&
+        (uint(words.length()) - buffer_base < 4u ||
+         params.buffer_words > uint(words.length()) - buffer_base - 4u)) ||
+        (params.buffer_words == 0u && params.serial_group != 0u) ||
         params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         words[group_base] = INVALID;

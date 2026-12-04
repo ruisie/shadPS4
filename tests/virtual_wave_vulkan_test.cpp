@@ -8,6 +8,7 @@
 #include <iostream>
 #include <vector>
 #include "shader_recompiler/tessellation_geometry.h"
+#include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_stage_replay.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
@@ -612,6 +613,44 @@ int main(int argc, char** argv) {
         assert(Gpu::AppendRawBuffer(expected, resource));
         assert(std::equal(expected.begin(), expected.end(), state.mapped));
         assert(std::ranges::all_of(contents, [](Word v) { return v == 2; }));
+        ++checks;
+    }
+    // Multiple independent group states share one real resource, ordered
+    // across dispatches, with group IDs supplied by the guest prologue.
+    {
+        constexpr Word n = 64, groups = 3;
+        const Instruction memory[] = {
+            {Op::VMove, 3, 4, 1}, {Op::VAddCarry, 0, 0, 3},
+            {Op::BufferRead32, 1, 0, 0, 4096}, {Op::VImm, 2, 0, 0, 1},
+            {Op::VAddCarry, 1, 1, 2}, {Op::BufferWrite32, 1, 0, 0, 4096}, {Op::Halt},
+        };
+        std::vector<Word> data(groups * n + 2, 7);
+        RawBufferView resource{{0, 4u << 16, static_cast<Word>(data.size()), 0}, data};
+        std::vector<WorkgroupState> cpu;
+        std::vector<Word> initial;
+        for (Word g = 0; g < groups; ++g) {
+            auto group = PrepareCompute({{n, 1, 1}, {g, 0, 0}, 1, 0, resource.descriptor});
+            assert(group);
+            assert(group->Waves()[0].sgpr[4] == g);
+            const auto packed = Gpu::PackWorkgroup(n, *group, Status::Advanced);
+            initial.insert(initial.end(), packed.begin(), packed.end());
+            cpu.push_back(std::move(*group));
+        }
+        assert(Gpu::AppendRawBuffer(initial, resource));
+        Buffer program(device, Gpu::PackProgram(memory)), state(device, initial);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        std::vector<Word> expected;
+        for (Word g = 0; g < groups; ++g) {
+            assert(cpu[g].Run(memory, 64, &resource) == Status::Halted);
+            const auto packed = Gpu::PackWorkgroup(n, cpu[g], Status::Halted);
+            expected.insert(expected.end(), packed.begin(), packed.end());
+            device.Execute(vm, {Gpu::AbiVersion, groups, n, 0, std::size(memory), 64,
+                                static_cast<Word>(data.size()), g});
+        }
+        assert(Gpu::AppendRawBuffer(expected, resource));
+        assert(std::equal(expected.begin(), expected.end(), state.mapped));
+        assert(data[0] == 8 && data[1] == 9 && data[2] == 10 && data[63] == 10 &&
+               data[64] == 9 && data[65] == 8 && data[66] == 7);
         ++checks;
     }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};

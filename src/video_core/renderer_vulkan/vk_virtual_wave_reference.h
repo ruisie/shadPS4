@@ -31,12 +31,18 @@ public:
                                 (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
             return false;
         }
-        if (params.buffer_words != 0 &&
-            (params.groups != 1 || (VkDeviceSize{group_words} + RawBufferHeader +
-             params.buffer_words) * sizeof(Shader::Virtual::Word) > kernel.OutputBytes())) {
-            return false;
+        if (params.buffer_words != 0) {
+            if (params.serial_group >= params.groups ||
+                (VkDeviceSize{group_words} * params.groups + RawBufferHeader +
+                 params.buffer_words) * sizeof(Shader::Virtual::Word) > kernel.OutputBytes()) {
+                return false;
+            }
+            // One group at a time when resources are shared. The caller must
+            // order subsequent group dispatches with storage-buffer dependencies.
+            return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
         }
-        return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);
+        return params.serial_group == 0 &&
+               kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);
     }
 
 private:

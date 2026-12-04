@@ -19,13 +19,10 @@ namespace Core {
 class MemoryManager;
 }
 
-namespace Shader::Virtual {
-struct CompileResult;
-}
-
 namespace Vulkan {
 
 class VirtualWaveReference;
+struct VirtualComputeCache;
 class GraphicsPipeline;
 class Runtime;
 
@@ -159,8 +156,7 @@ private:
     Common::SxLock mapped_ranges_mutex;
     PipelineCache pipeline_cache;
     std::unique_ptr<VirtualWaveReference> virtual_compute;
-    std::unique_ptr<std::pair<u64, Shader::Virtual::CompileResult>> virtual_compute_code;
-    std::vector<u32> virtual_compute_words;
+    std::unique_ptr<VirtualComputeCache> virtual_compute_code;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
     const u32 submit_draw_interval;
