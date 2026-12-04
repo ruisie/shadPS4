@@ -509,8 +509,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto& db = regs.depth_control;
     const auto& ds = regs.depth_shader_control;
     const auto& vp = regs.viewport_control;
-    const bool tessellated = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
-    const bool geometry = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
+    const bool tess_geometry = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHsEsGs;
+    const bool tessellated = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
+    const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
     // Candidate adapter: bounded single-sample attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
@@ -707,7 +708,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
          regs.ls_hs_config.hs_input_control_points > 32 ||
          !regs.ls_hs_config.hs_output_control_points ||
          regs.ls_hs_config.hs_output_control_points > 16 || regs.hs_program.settings.oc_lds_en ||
-         regs.ls_program.settings.oc_lds_en || regs.vs_program.settings.oc_lds_en ||
+         regs.ls_program.settings.oc_lds_en ||
+         (geometry ? regs.es_program.settings.oc_lds_en : regs.vs_program.settings.oc_lds_en) ||
          (regs.tess_config.type != AmdGpu::TessellationType::Triangle &&
           regs.tess_config.type != AmdGpu::TessellationType::Quad) ||
          (regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCw &&
@@ -1505,9 +1507,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         }
     }
     const auto result =
-        tessellated ? R::ExecutePatchTriangleDraw(patch_work, vs.code, parameters, vertex.resources,
-                                                  fragment, raster, merge, framebuffer, backend,
-                                                  false, bounds)
+        tessellated ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters,
+                                                  vertex.resources, fragment, raster, merge,
+                                                  framebuffer, backend, false, bounds,
+                                                  geometry ? &geometry_stage : nullptr)
         : geometry  ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                    merge, framebuffer, backend, bounds)
                     : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,

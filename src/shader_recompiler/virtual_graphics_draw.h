@@ -927,7 +927,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                                           const DrawRasterState& raster,
                                           const Fragment::MergerState& merger,
                                           std::span<Fragment::SampleState> framebuffer,
-                                          Backend& backend, bool strict, DrawLimits limits = {}) {
+                                          Backend& backend, bool strict, DrawLimits limits = {},
+                                          const GeometryStage* geometry = nullptr) {
     // Fragment wave packing is still a candidate profile, even when the
     // tessellation plan has separately been certified.
     if (strict)
@@ -1004,8 +1005,12 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
             outputs.push_back(std::move(out));
         }
     }
-    auto result = ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
-                                           framebuffer, backend, limits);
+    auto result = geometry
+                      ? ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs,
+                                                    raster, merger, framebuffer, backend, false,
+                                                    limits)
+                      : ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
+                                                 framebuffer, backend, limits);
     result.vertex_waves = static_cast<Word>(plan.waves.size());
     return result;
 }
@@ -1248,7 +1253,8 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
                                     const DrawRasterState& raster,
                                     const Fragment::MergerState& merger,
                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
-                                    bool strict, DrawLimits limits = {}) {
+                                    bool strict, DrawLimits limits = {},
+                                    const GeometryStage* geometry = nullptr) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives)
@@ -1317,7 +1323,7 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
     }
     const TessellationStage stage{tes_code, parameters, contexts, tes_resources};
     return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
-                                          backend, false, limits);
+                                          backend, false, limits, geometry);
 }
 
 } // namespace Shader::Replay

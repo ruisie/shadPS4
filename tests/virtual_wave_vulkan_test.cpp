@@ -746,6 +746,22 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(geometry_fb[i].colors==framebuffer[i].colors&&geometry_fb[i].depth==framebuffer[i].depth);
     assert(R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,true).status==
            R::DrawStatus::UnverifiedTopology);
+    // LS/HS/TES and GS are part of the same transaction, including a late
+    // GS rejection. No earlier patch or triangle may commit framebuffer effects.
+    auto compound_fb = initial_fb;
+    assert(R::ExecutePatchTriangleDraw(std::span{&exported_patch,1},tes_lds,parameters,{},
+        fragment,draw_raster,merger,compound_fb,backend,false,{},&geometry).status==
+        R::DrawStatus::Success);
+    for(Word i=0;i<compound_fb.size();++i)
+        assert(compound_fb[i].colors==framebuffer[i].colors&&compound_fb[i].depth==framebuffer[i].depth);
+    auto bad_geometry=geometry;
+    bad_geometry.max_vertices=2;
+    compound_fb=initial_fb;
+    assert(R::ExecutePatchTriangleDraw(std::span{&exported_patch,1},tes_lds,parameters,{},
+        fragment,draw_raster,merger,compound_fb,backend,false,{},&bad_geometry).status!=
+        R::DrawStatus::Success);
+    for(Word i=0;i<compound_fb.size();++i)
+        assert(compound_fb[i].colors==initial_fb[i].colors&&compound_fb[i].depth==initial_fb[i].depth);
     // Read a specific texel through the complete descriptor and dmask contract.
     const std::array<Word,8> image_desc{1,2,3,4,5,6,7,8};
     const Word texels[] = {2,1,0,0,0,0,std::bit_cast<Word>(0.25f),
