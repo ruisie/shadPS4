@@ -17,6 +17,8 @@ using Mask = std::uint64_t;
 constexpr unsigned Width = 64;
 constexpr unsigned VectorRegisters = 256;
 constexpr unsigned ScalarRegisters = 128;
+constexpr unsigned ExportTargets = 64;
+constexpr unsigned ExportComponents = ExportTargets * 4;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
 }
@@ -41,6 +43,11 @@ struct WaveState {
     std::array<bool, ScalarRegisters> scalar_defined{};
     std::array<std::array<Word, Width>, VectorRegisters> vgpr{};
     std::array<Mask, VectorRegisters> vector_defined{};
+    // Raw stage-export storage. Stage interpretation (position, parameter,
+    // color, depth), helper effect policy and attachment conversion are external.
+    std::array<std::array<Word, Width>, ExportComponents> exports{};
+    std::array<Mask, ExportComponents> export_defined{};
+    bool export_done{};
 
     void SetScalar(unsigned reg, Word value) {
         sgpr.at(reg) = value;
@@ -87,6 +94,7 @@ enum class Op : std::uint8_t {
     BranchSccZero,
     BranchVccZero,
     BranchVccNonzero,
+    Export,
 };
 struct Instruction {
     Op op;
@@ -309,6 +317,30 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (i.op == Op::BranchVccNonzero && s.vcc))
             return target();
         return next();
+    case Op::Export: {
+        // dst = raw target, a = component enable bits, b = DONE,
+        // low 32 bits of imm = four packed source VGPR numbers.
+        if (i.dst >= ExportTargets || i.a > 15 || i.b > 1 || (i.imm >> 32) != 0)
+            return Status::InvalidProgram;
+        for (unsigned c = 0; c < 4; ++c) {
+            const unsigned reg = static_cast<Word>(i.imm >> (c * 8)) & 255u;
+            if ((i.a & (1u << c)) && !vd(reg, active))
+                return Status::UndefinedInput;
+        }
+        for (unsigned c = 0; c < 4; ++c) {
+            if (!(i.a & (1u << c)))
+                continue;
+            const unsigned reg = static_cast<Word>(i.imm >> (c * 8)) & 255u;
+            const unsigned component = i.dst * 4 + c;
+            for (unsigned lane = 0; lane < Width; ++lane) {
+                if (active & LaneBit(lane))
+                    s.exports[component][lane] = s.vgpr[reg][lane];
+            }
+            s.export_defined[component] |= active;
+        }
+        s.export_done |= i.b != 0;
+        return next();
+    }
     case Op::LdsRead32:
     case Op::LdsWrite32:
     case Op::LdsAtomicAdd32:

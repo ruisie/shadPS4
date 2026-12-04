@@ -94,3 +94,33 @@ TEST(VirtualGcn, SaveExecHandlesAliasingAndScalarScc) {
     EXPECT_EQ(Step(masks, vcc), Status::Advanced);
     EXPECT_EQ(masks.pc, 3u);
 }
+
+TEST(VirtualGcn, DecodesRawExportWithComponentMask) {
+    // exp pos0, v0, off, v2, off done; s_endpgm.
+    const u32 raw[] = {0xF80008C5u, 0x00020000u, 0xBF810000u};
+    Shader::Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+    Shader::Gcn::GcnDecodeContext decoder;
+    std::vector<Shader::Gcn::GcnInst> decoded;
+    while (!slice.atEnd()) {
+        decoded.push_back(decoder.decodeInstruction(slice));
+    }
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program) << static_cast<int>(program.status);
+    ASSERT_EQ(program.code.size(), 2u);
+    EXPECT_EQ(program.code[0].op, Op::Export);
+    EXPECT_EQ(program.code[0].dst, 12u);
+    EXPECT_EQ(program.code[0].a, 5u);
+    WaveState wave(64);
+    wave.exec = LaneBit(63);
+    wave.SetVector(0, 63, 17);
+    wave.SetVector(2, 63, 29);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 4), Status::Halted);
+    EXPECT_EQ(wave.export_defined[48], LaneBit(63));
+    EXPECT_EQ(wave.export_defined[50], LaneBit(63));
+    EXPECT_EQ(wave.export_defined[49], 0u);
+    EXPECT_EQ(wave.exports[48][63], 17u);
+    EXPECT_EQ(wave.exports[50][63], 29u);
+    EXPECT_TRUE(wave.export_done);
+    decoded[0].control.exp.compr = 1;
+    EXPECT_EQ(CompileVirtualProgram(decoded).status, CompileStatus::UnsupportedOperand);
+}

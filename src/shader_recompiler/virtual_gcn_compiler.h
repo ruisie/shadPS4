@@ -238,6 +238,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
             break;
         }
+        case Opcode::EXP: {
+            const auto& exp = inst.control.exp;
+            // Compressed exports and VM require stage-specific interpretation;
+            // don't silently lose that information in this reference adapter.
+            const bool legal_target = exp.target <= 8 || (exp.target == 9 && exp.en == 0) ||
+                                      (exp.target >= 12 && exp.target <= 15) || exp.target >= 32;
+            if (exp.compr || exp.vm || !legal_target) {
+                return bad();
+            }
+            Word registers = 0;
+            for (unsigned c = 0; c < 4; ++c) {
+                if (exp.en & (1u << c)) {
+                    if (!Vector(inst.src[c])) {
+                        return bad();
+                    }
+                    registers |= Word{inst.src[c].code} << (c * 8);
+                }
+            }
+            op = {Op::Export, static_cast<unsigned>(exp.target), static_cast<unsigned>(exp.en),
+                  static_cast<unsigned>(exp.done), registers};
+            break;
+        }
         case Opcode::S_BRANCH:
         case Opcode::S_CBRANCH_EXECZ:
         case Opcode::S_CBRANCH_EXECNZ:

@@ -229,6 +229,31 @@ int main(int argc, char** argv) {
     WorkgroupState early(65, 0);
     early.Waves()[1].pc = 1;
     checks += Compare(device, vm, 65, early_end, early, short_budget, Status::Halted);
+    // Raw vertex/fragment output storage preserves inactive lanes and missing
+    // components over multiple execution slices, including partial waves.
+    const Instruction exports[] = {
+        {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0x3f800000u},
+        {Op::SaveExec, 0}, {Op::SetExec, 0, 0, 0, 0x8000000080000001ull},
+        {Op::Export, 12, 3, 0, 0x00000100u}, {Op::RestoreExec, 0, 0},
+        {Op::Export, 32, 1, 1, 0}, {Op::Halt},
+    };
+    for (Word n : {1u, 32u, 64u, 65u, 128u}) {
+        WorkgroupState stage(n, 0);
+        checks += Compare(device, vm, n, exports, stage, budgets, Status::Halted);
+        const auto packed = Gpu::PackWorkgroup(n, stage, Status::Halted);
+        for (Word invocation = 0; invocation < n; ++invocation) {
+            assert(Gpu::ReadExport(packed, n, 0, invocation, 32, 0) == invocation % 64);
+            assert(!Gpu::ReadExport(packed, n, 0, invocation, 32, 1));
+            const Word lane = invocation % 64;
+            const auto value = Gpu::ReadExport(packed, n, 0, invocation, 12, 1);
+            assert(value.has_value() == (lane == 0 || lane == 31 || lane == 63));
+            if (value) assert(*value == 0x3f800000u);
+        }
+    }
+    const Instruction undefined_export[] = {{Op::Export, 0, 1, 1, 0}, {Op::Halt}};
+    WorkgroupState undefined(64, 0);
+    checks += Compare(device, vm, 64, undefined_export, undefined, short_budget,
+                      Status::UndefinedInput);
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

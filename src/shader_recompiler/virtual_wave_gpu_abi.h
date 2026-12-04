@@ -3,6 +3,7 @@
 #pragma once
 
 #include <limits>
+#include <optional>
 #include <vector>
 #include "shader_recompiler/virtual_workgroup_executor.h"
 
@@ -10,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 2;
+constexpr Word AbiVersion = 3;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
@@ -24,13 +25,17 @@ constexpr Word Sgpr = 10;
 constexpr Word SgprDefined = Sgpr + ScalarRegisters;
 constexpr Word VgprDefined = SgprDefined + ScalarRegisters;
 constexpr Word Vgpr = VgprDefined + VectorRegisters * 2;
-constexpr Word WaveWords = Vgpr + VectorRegisters * Width;
+constexpr Word ExportDone = Vgpr + VectorRegisters * Width;
+constexpr Word ExportDefined = ExportDone + 1;
+constexpr Word ExportValues = ExportDefined + ExportComponents * 2;
+constexpr Word WaveWords = ExportValues + ExportComponents * Width;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 17162);
+static_assert(WaveWords == 34059);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
 static_assert(static_cast<Word>(Op::BranchVccNonzero) == 31);
+static_assert(static_cast<Word>(Op::Export) == 32);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -105,6 +110,16 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
                 dest[Vgpr + r * Width + lane] = source.vgpr[r][lane];
             }
         }
+        dest[ExportDone] = source.export_done;
+        for (Word c = 0; c < ExportComponents; ++c) {
+            if (source.export_defined[c] & ~expected) {
+                return {};
+            }
+            PutMask(dest, ExportDefined + c * 2, source.export_defined[c]);
+            for (Word lane = 0; lane < Width; ++lane) {
+                dest[ExportValues + c * Width + lane] = source.exports[c][lane];
+            }
+        }
     }
     const auto base = HeaderWords + WaveCount(invocations) * WaveWords;
     for (Word i = 0; i < lds.size(); ++i) {
@@ -133,6 +148,24 @@ inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& g
         state[HeaderWords + w * WaveWords + Waiting] = group.IsWaiting(w);
     }
     return state;
+}
+
+// Read only a completed group's defined raw exports. A missing component
+// is not a zero-valued export and must remain missing in the stage ABI.
+inline std::optional<Word> ReadExport(std::span<const Word> group, Word invocations,
+                                      Word lds_words, Word invocation, Word target, Word component) {
+    const auto size = GroupWords(invocations, lds_words);
+    if (size == 0 || group.size() != size || group[0] != static_cast<Word>(Status::Halted) ||
+        invocation >= invocations || target >= ExportTargets || component >= 4) {
+        return std::nullopt;
+    }
+    const auto wave = group.subspan(HeaderWords + (invocation / Width) * WaveWords, WaveWords);
+    const Word lane = invocation % Width;
+    const Word c = target * 4 + component;
+    if (!wave[Halted] || !(wave[ExportDefined + c * 2 + lane / 32] & (1u << (lane % 32)))) {
+        return std::nullopt;
+    }
+    return wave[ExportValues + c * Width + lane];
 }
 
 inline std::vector<Word> PackProgram(std::span<const Instruction> instructions) {

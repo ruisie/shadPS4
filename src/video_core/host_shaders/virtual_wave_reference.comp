@@ -27,9 +27,12 @@ const uint LDS_READ = 16u, LDS_WRITE = 17u, LDS_ADD = 18u, BARRIER = 19u, HALT =
 const uint NOP = 21u, S_MOVE = 22u, S_MOVE_PAIR = 23u, V_MOVE = 24u, MOVE_MASK_WORD = 25u;
 const uint SAVE_EXEC_AND = 26u, SAVE_EXEC_OR_NOT = 27u, BRANCH_EXEC_NONZERO = 28u;
 const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31u;
+const uint EXPORT = 32u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
-const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u, WAVE_WORDS = 17162u;
+const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
+const uint EXPORT_DONE = 17162u, EXPORT_DEFINED = 17163u, EXPORT_VALUES = 17675u;
+const uint WAVE_WORDS = 34059u;
 
 uint group_base;
 uint wave_count;
@@ -295,6 +298,26 @@ uint step_wave(uint w) {
             return ADVANCED;
         }
         break;
+    case EXPORT:
+        if (dst >= 64u || a > 15u || b > 1u || imm.y != 0u) return INVALID;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint reg = (imm.x >> (c * 8u)) & 255u;
+            if ((a & (1u << c)) != 0u && !defined_mask(base, reg, exec_mask))
+                return UNDEFINED_INPUT;
+        }
+        for (uint c = 0u; c < 4u; ++c) {
+            if ((a & (1u << c)) == 0u) continue;
+            uint reg = (imm.x >> (c * 8u)) & 255u;
+            uint component = dst * 4u + c;
+            for (uint lane = 0u; lane < 64u; ++lane) {
+                if (lane_set(exec_mask, lane))
+                    words[base + EXPORT_VALUES + component * 64u + lane] = read_v(base, reg, lane);
+            }
+            uint mask_offset = base + EXPORT_DEFINED + component * 2u;
+            put_mask(mask_offset, get_mask(mask_offset) | exec_mask);
+        }
+        words[base + EXPORT_DONE] |= b;
+        break;
     case LDS_READ:
     case LDS_WRITE:
     case LDS_ADD: {
@@ -351,7 +374,7 @@ void main() {
     if (group >= uint(words.length()) / stride) return;
     group_base = group * stride;
     lds_base = group_base + 3u + wave_count * WAVE_WORDS;
-    if (params.version != 2u || params.instructions > uint(code.length()) / 6u ||
+    if (params.version != 3u || params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         words[group_base] = INVALID;
         return;

@@ -32,5 +32,19 @@ int main() {
     assert(state[HeaderWords + WaveWords + Vgpr + Width] == 123);
     assert(state[state.size() - 2] == 456 && state.back() == 1);
     assert(PackInitialGroup(64, waves, lds).empty());
+    assert(!ReadExport(state, 65, 1, 0, 12, 0));
+    const Instruction export_code[] = {
+        {Op::VImm, 0, 0, 0, 0x12345678u}, {Op::Export, 12, 1, 1, 0}, {Op::Halt},
+    };
+    WorkgroupState stage(65, 0);
+    assert(stage.Run(export_code, 10) == Status::Halted);
+    state = PackWorkgroup(65, stage, Status::Halted);
+    for (Word i = 0; i < 65; ++i) {
+        assert(ReadExport(state, 65, 0, i, 12, 0) == 0x12345678u);
+        assert(!ReadExport(state, 65, 0, i, 12, 1));
+    }
+    assert(!ReadExport(state, 65, 0, 65, 12, 0));
+    assert(state[HeaderWords + ExportDone] == 1);
+    assert(state[HeaderWords + WaveWords + ExportDone] == 1);
     std::cout << "virtual GPU ABI checks passed\n";
 }
