@@ -13,6 +13,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/host_shaders/virtual_wave_cooperative_comp.h"
 #include "video_core/host_shaders/virtual_wave_reference_comp.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -352,14 +353,8 @@ bool Rasterizer::TryVirtualCompute() {
         (cs.num_thread_z.partial && cs.num_thread_z.partial != cs.num_thread_z.full)) {
         return false;
     }
-    // Limit total serialized work and staging allocation. A rejected workload
-    // uses the existing native path without exposing any VM partial writes.
-    constexpr u32 max_groups = 32;
-    if (cs.dim_x > max_groups || cs.dim_y > max_groups || cs.dim_z > max_groups ||
-        u64{cs.dim_x} * cs.dim_y * cs.dim_z > max_groups) {
-        return false;
-    }
-    const u32 group_count = cs.dim_x * cs.dim_y * cs.dim_z;
+    const std::array<u32, 3> dimensions{cs.dim_x, cs.dim_y, cs.dim_z};
+    const auto limits = instance.GetPhysicalDevice().getProperties().limits;
     const auto params = AmdGpu::GetParams(cs);
     if (params.code.empty() || params.code.size() > 4096) {
         return false;
@@ -414,7 +409,7 @@ bool Rasterizer::TryVirtualCompute() {
     };
     std::vector<Resource> resources;
     std::vector<Range> ranges;
-    constexpr u64 max_buffer_bytes = 4 * 1024 * 1024;
+    const u64 max_buffer_bytes = std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange / 2);
     for (u32 slot = 0; slot < 4; ++slot) {
         if (!(compiled.buffer_mask & (1u << slot)))
             continue;
@@ -490,39 +485,81 @@ bool Rasterizer::TryVirtualCompute() {
     if (!group_words || code_words.empty()) {
         return false;
     }
-    const u64 total_group_words = u64{group_words} * group_count;
-    const u64 resource_offset =
-        (total_group_words + G::RawBufferHeader * resources.size()) * sizeof(u32);
-    const u64 state_bytes = resource_offset + bytes;
-    const auto limits = instance.GetPhysicalDevice().getProperties().limits;
-    constexpr u64 max_state_bytes = 32 * 1024 * 1024;
-    if (state_bytes > max_state_bytes || state_bytes > limits.maxStorageBufferRange ||
-        code_words.size() * sizeof(u32) > limits.maxStorageBufferRange) {
+    // The memory ceiling now bounds a batch rather than the guest dispatch.
+    const auto batches = V::PlanComputeBatches(
+        dimensions, group_words, static_cast<u32>(resources.size()), bytes,
+        std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange));
+    if (!batches || code_words.size() * sizeof(u32) > limits.maxStorageBufferRange) {
         return false;
     }
-    std::vector<u32> state_words;
-    state_words.reserve(total_group_words);
-    for (u32 index = 0; index < group_count; ++index) {
-        const u32 xy = index / cs.dim_x;
-        const std::array<u32, 3> group_id{index % cs.dim_x, xy % cs.dim_y, xy / cs.dim_y};
-        auto group =
-            V::PrepareCompute({local, group_id, cs.settings.tgid_enable, cs.SharedMemSize(),
-                               std::span{cs.user_data}.first(cs.settings.num_user_regs)});
-        if (!group) {
-            return false;
+    const u32 group_count = batches->groups;
+    const u32 batch_capacity = batches->capacity;
+    const u64 resource_offset = batches->resource_offset;
+    const u64 state_bytes = batches->state_bytes;
+    const u64 total_group_words = u64{group_words} * batch_capacity;
+
+    // A loop may need multiple bounded GPU dispatches. The same private
+    // state is resumed without repeating any guest memory operation.
+    constexpr u32 slice_steps = 2048;
+    constexpr u32 max_loop_slices = 32;
+    constexpr u64 max_serial_dispatches = 16384;
+    bool has_backedge = false;
+    for (u32 pc = 0; pc < compiled.code.size(); ++pc) {
+        const auto& inst = compiled.code[pc];
+        switch (inst.op) {
+        case V::Op::Branch:
+        case V::Op::BranchExecZero:
+        case V::Op::BranchExecNonzero:
+        case V::Op::BranchScc:
+        case V::Op::BranchSccZero:
+        case V::Op::BranchVccZero:
+        case V::Op::BranchVccNonzero:
+            has_backedge |= inst.imm <= pc;
+            break;
+        default:
+            break;
         }
-        const auto packed = G::PackWorkgroup(invocations, *group, V::Status::Advanced);
-        if (packed.size() != group_words) {
-            return false;
-        }
-        state_words.insert(state_words.end(), packed.begin(), packed.end());
     }
+    const u32 acyclic_steps = static_cast<u32>(compiled.code.size()) * G::WaveCount(invocations);
+    const u32 slices = has_backedge ? max_loop_slices :
+                       std::max(1u, (acyclic_steps + slice_steps - 1) / slice_steps);
+    // Explicit latency policy, not a guest architectural limitation.
+    if (u64{group_count} * slices > max_serial_dispatches) {
+        return false;
+    }
+    const auto fill_batch = [&](u8* mapped, u32 first) {
+        for (u32 index = 0; index < batches->Count(first); ++index) {
+            const u32 absolute = first + index;
+            const u32 xy = absolute / dimensions[0];
+            const std::array<u32, 3> group_id{absolute % dimensions[0], xy % dimensions[1],
+                                              xy / dimensions[1]};
+            auto group = V::PrepareCompute({local, group_id, cs.settings.tgid_enable,
+                cs.SharedMemSize(), std::span{cs.user_data}.first(cs.settings.num_user_regs)});
+            if (!group) {
+                return false;
+            }
+            const auto packed = G::PackWorkgroup(invocations, *group, V::Status::Advanced);
+            if (packed.size() != group_words) {
+                return false;
+            }
+            std::memcpy(mapped + u64{index} * group_words * sizeof(u32), packed.data(),
+                        u64{group_words} * sizeof(u32));
+        }
+        return true;
+    };
     if (!virtual_compute) {
         auto kernel = std::make_unique<VirtualWaveReference>();
-        const auto result = kernel->Initialize(static_cast<VkDevice>(instance.GetDevice()),
-                                               VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
-                                               static_cast<VkPhysicalDeviceLimits>(limits),
-                                               VIRTUAL_WAVE_REFERENCE_COMP);
+        auto result = kernel->Initialize(static_cast<VkDevice>(instance.GetDevice()),
+                                          VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+                                          static_cast<VkPhysicalDeviceLimits>(limits),
+                                          VIRTUAL_WAVE_COOPERATIVE_COMP, true);
+        if (result != VK_SUCCESS) {
+            kernel = std::make_unique<VirtualWaveReference>();
+            result = kernel->Initialize(static_cast<VkDevice>(instance.GetDevice()),
+                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+                                        static_cast<VkPhysicalDeviceLimits>(limits),
+                                        VIRTUAL_WAVE_REFERENCE_COMP);
+        }
         if (result != VK_SUCCESS) {
             LOG_WARNING(Render_Vulkan, "Virtual compute pipeline creation failed: {}", int(result));
             return false;
@@ -545,13 +582,15 @@ bool Rasterizer::TryVirtualCompute() {
         return false;
     }
     std::memcpy(program.mapped, code_words.data(), program.size);
-    std::memcpy(state.mapped, state_words.data(), state_words.size() * sizeof(u32));
+    if (!fill_batch(state.mapped, 0)) {
+        return false;
+    }
     for (u32 index = 0; index < resources.size(); ++index) {
         const auto& b = resources[index].binding;
         const std::array<u32, G::RawBufferHeader> binding{
             b.descriptor[0], b.descriptor[1], b.descriptor[2], b.descriptor[3],
             b.first,         b.count,         b.sgpr};
-        std::memcpy(state.mapped + (state_words.size() + index * G::RawBufferHeader) * sizeof(u32),
+        std::memcpy(state.mapped + (total_group_words + index * G::RawBufferHeader) * sizeof(u32),
                     binding.data(), sizeof(binding));
     }
     program.Flush();
@@ -580,60 +619,69 @@ bool Rasterizer::TryVirtualCompute() {
     }
     runtime.FlushBarriers();
     scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
     const vk::MemoryBarrier2 input{
-        .srcStageMask = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy,
-        .srcAccessMask = vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eTransferWrite,
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy |
+                        vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eTransferWrite |
+                         vk::AccessFlagBits2::eShaderWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
     const vk::DependencyInfo input_dep{.memoryBarrierCount = 1, .pMemoryBarriers = &input};
-    cmdbuf.pipelineBarrier2(input_dep);
-    // Bound each dispatch to avoid a GPU watchdog on guest loops. This path
-    // has no external side effects, so budget exhaustion safely rejects it.
-    G::Dispatch dispatch{G::AbiVersion,
-                         group_count,
-                         invocations,
-                         lds_words,
-                         static_cast<u32>(compiled.code.size()),
-                         8192,
-                         static_cast<u32>(bytes / 4),
-                         0,
-                         static_cast<u32>(resources.size())};
     const vk::MemoryBarrier2 between{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                                      .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
                                      .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                                      .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
                                                       vk::AccessFlagBits2::eShaderWrite};
     const vk::DependencyInfo between_dep{.memoryBarrierCount = 1, .pMemoryBarriers = &between};
-    for (u32 index = 0; index < group_count; ++index) {
-        dispatch.serial_group = index;
-        if (index != 0) {
-            cmdbuf.pipelineBarrier2(between_dep);
-        }
-        if (!virtual_compute->Record(static_cast<VkCommandBuffer>(cmdbuf), dispatch)) {
-            scheduler.Finish();
-            return false;
-        }
-    }
-    runtime.AccessBuffer(state.buffer, state.offset, state.size,
-                         vk::PipelineStageFlagBits2::eComputeShader,
-                         vk::AccessFlagBits2::eShaderWrite);
     const vk::MemoryBarrier2 output{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                                     .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
                                     .dstStageMask = vk::PipelineStageFlagBits2::eHost,
                                     .dstAccessMask = vk::AccessFlagBits2::eHostRead};
     const vk::DependencyInfo output_dep{.memoryBarrierCount = 1, .pMemoryBarriers = &output};
-    cmdbuf.pipelineBarrier2(output_dep);
-    scheduler.Finish();
-    state.Invalidate();
-    for (u32 index = 0; index < group_count; ++index) {
-        u32 status{};
-        std::memcpy(&status, state.mapped + u64{index} * group_words * sizeof(u32), sizeof(status));
-        if (status != static_cast<u32>(V::Status::Halted)) {
-            LOG_WARNING(Render_Vulkan, "Virtual compute rejected shader {:#x}: group {} status {}",
-                        params.hash, index, status);
-            return false;
+    G::Dispatch dispatch{G::AbiVersion, batch_capacity, invocations, lds_words,
+                         static_cast<u32>(compiled.code.size()), slice_steps,
+                         static_cast<u32>(bytes / 4), 0, static_cast<u32>(resources.size())};
+    for (u32 first = 0; first < group_count;) {
+        const u32 count = batches->Count(first);
+        if (first != 0) {
+            // The previous batch completed and was invalidated. Only replace
+            // its group states, leaving the common resource snapshot intact.
+            if (!fill_batch(state.mapped, first)) {
+                return false;
+            }
+            state.buffer->Flush(state.offset, u64{count} * group_words * sizeof(u32));
         }
+        const auto cmdbuf = scheduler.CommandBuffer();
+        cmdbuf.pipelineBarrier2(input_dep);
+        for (u32 index = 0; index < count; ++index) {
+            dispatch.serial_group = index;
+            for (u32 slice = 0; slice < slices; ++slice) {
+                if (index != 0 || slice != 0) {
+                    cmdbuf.pipelineBarrier2(between_dep);
+                }
+                if (!virtual_compute->Record(static_cast<VkCommandBuffer>(cmdbuf), dispatch)) {
+                    scheduler.Finish();
+                    return false;
+                }
+            }
+        }
+        runtime.AccessBuffer(state.buffer, state.offset, state.size,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderWrite);
+        cmdbuf.pipelineBarrier2(output_dep);
+        scheduler.Finish();
+        state.Invalidate();
+        for (u32 index = 0; index < count; ++index) {
+            u32 status{};
+            std::memcpy(&status, state.mapped + u64{index} * group_words * sizeof(u32),
+                        sizeof(status));
+            if (status != static_cast<u32>(V::Status::Halted)) {
+                LOG_WARNING(Render_Vulkan, "Virtual compute rejected shader {:#x}: group {} status {}",
+                            params.hash, first + index, status);
+                return false;
+            }
+        }
+        first += count;
     }
     for (const auto& range : merged) {
         if (!range.written)

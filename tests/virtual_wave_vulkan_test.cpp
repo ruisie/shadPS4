@@ -758,6 +758,47 @@ int main(int argc, char** argv) {
         assert(wave.sgpr[8]==static_cast<Word>(std::popcount(input)));
         assert(wave.sgpr[9]==0 && wave.sgpr[10]==0 && wave.sgpr[11]==0xdeadbeefu);
     }
+    // Batch reuse beyond the old 32-group ceiling. Each group resumes
+    // through several slices; all groups share a private resource snapshot.
+    {
+        constexpr Word n = 1, groups = 37, capacity = 3;
+        constexpr Word gw = Gpu::GroupWords(n, 0);
+        std::vector<Word> storage(groups, 10);
+        const std::array<Word, 4> desc{0, 4u << 16, groups, 0};
+        RawBufferView resource{desc, storage};
+        const auto plan = PlanComputeBatches({groups, 1, 1}, gw, 1, groups * 4,
+                                             (capacity * gw + Gpu::RawBufferHeader + groups) * 4);
+        assert(plan && plan->capacity == capacity && plan->groups == groups);
+        assert(!PlanComputeBatches({0, 1, 1}, gw, 1, 4, plan->state_bytes));
+        assert(!PlanComputeBatches({0xffffffffu, 2, 1}, gw, 1, 4, plan->state_bytes));
+        const Instruction memory[] = {
+            {Op::VMove, 0, 4, 1}, {Op::BufferRead32, 1, 0, 0, 4096},
+            {Op::VImm, 2, 0, 0, 3}, {Op::VAdd, 1, 1, 2},
+            {Op::BufferWrite32, 1, 0, 0, 4096}, {Op::Halt},
+        };
+        std::vector<Word> initial(capacity * gw);
+        assert(Gpu::AppendRawBuffer(initial, resource));
+        Buffer program(device, Gpu::PackProgram(memory)), state(device, initial);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        for (Word first = 0; first < groups; first += plan->Count(first)) {
+            for (Word i = 0; i < plan->Count(first); ++i) {
+                auto group = PrepareCompute({{n, 1, 1}, {first + i, 0, 0}, 1, 0, desc});
+                assert(group);
+                const auto packed = Gpu::PackWorkgroup(n, *group, Status::Advanced);
+                std::copy(packed.begin(), packed.end(), state.mapped + i * gw);
+                assert(group->Run(memory, 32, &resource) == Status::Halted);
+                const auto expected = Gpu::PackWorkgroup(n, *group, Status::Halted);
+                for (Word slice = 0; slice < 3; ++slice)
+                    device.Execute(vm, {Gpu::AbiVersion, capacity, n, 0, std::size(memory),
+                                        2, groups, i, 1});
+                assert(std::equal(expected.begin(), expected.end(), state.mapped + i * gw));
+                ++checks;
+            }
+        }
+        assert(std::equal(storage.begin(), storage.end(),
+                          state.mapped + plan->resource_offset / 4));
+        assert(std::ranges::all_of(storage, [](Word value) { return value == 13; }));
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

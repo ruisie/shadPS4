@@ -7,6 +7,47 @@
 
 namespace Shader::Virtual {
 
+struct ComputeBatchPlan {
+    Word groups{};
+    Word capacity{};
+    Word group_words{};
+    std::uint64_t resource_offset{};
+    std::uint64_t state_bytes{};
+
+    Word Count(Word first) const {
+        return first < groups ? std::min(capacity, groups - first) : 0;
+    }
+};
+
+// Reuse bounded group-state storage across batches while retaining one
+// private resource snapshot for the entire dispatch.
+inline std::optional<ComputeBatchPlan>
+PlanComputeBatches(std::array<Word, 3> dimensions, Word group_words, Word bindings,
+                   std::uint64_t resource_bytes, std::uint64_t max_state_bytes) {
+    if (!group_words || !bindings || bindings > Gpu::MaxRawBuffers ||
+        !resource_bytes || resource_bytes % sizeof(Word)) {
+        return std::nullopt;
+    }
+    std::uint64_t groups = 1;
+    for (Word d : dimensions) {
+        if (!d || groups > std::numeric_limits<Word>::max() / d) {
+            return std::nullopt;
+        }
+        groups *= d;
+    }
+    const std::uint64_t table_bytes = std::uint64_t{bindings} * Gpu::RawBufferHeader * sizeof(Word);
+    const std::uint64_t group_bytes = std::uint64_t{group_words} * sizeof(Word);
+    if (resource_bytes > max_state_bytes || table_bytes > max_state_bytes - resource_bytes ||
+        group_bytes > max_state_bytes - resource_bytes - table_bytes) {
+        return std::nullopt;
+    }
+    const auto capacity = std::min(groups, (max_state_bytes - resource_bytes - table_bytes) /
+                                             group_bytes);
+    const auto resource_offset = capacity * group_bytes + table_bytes;
+    return ComputeBatchPlan{static_cast<Word>(groups), static_cast<Word>(capacity), group_words,
+                            resource_offset, resource_offset + resource_bytes};
+}
+
 struct ComputeInputs {
     std::array<Word, 3> local_size{};
     std::array<Word, 3> group_id{};
