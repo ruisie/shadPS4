@@ -485,11 +485,14 @@ private:
         if (binding == resources.end())
             return Status::MemoryFault;
         auto data = binding->data;
-        if (data.size() < 2 || data[0] != wave.sgpr[soffset] || data[1] > 6 ||
-            data.size() != 2 + 2 * data[1])
+        constexpr Word max_factors = 128 * 6;
+        if (data.size() < 2 || data[0] != wave.sgpr[soffset] || !data[1] ||
+            data[1] > max_factors || data.size() != 2 + 2 * data[1])
             return Status::MemoryFault;
-        std::array<Word, 6> proposed{};
-        Word written = 0;
+        // Validate every active write before publishing any values. A surface
+        // can contain multiple patches, and lane addresses are explicit.
+        std::array<Word, max_factors> proposed{};
+        std::array<bool, max_factors> written{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -499,14 +502,14 @@ private:
             for (Word k = 0; k < count; ++k) {
                 const Word index = static_cast<Word>(address / 4) + k;
                 const Word value = wave.vgpr[inst.dst + k][lane];
-                if ((written & (1u << index)) && proposed[index] != value)
+                if (written[index] && proposed[index] != value)
                     return Status::ConflictingWrites;
                 proposed[index] = value;
-                written |= 1u << index;
+                written[index] = true;
             }
         }
         for (Word i = 0; i < data[1]; ++i) {
-            if (written & (1u << i)) {
+            if (written[i]) {
                 data[2 + 2 * i] = proposed[i];
                 data[3 + 2 * i] = 1;
             }

@@ -1337,9 +1337,10 @@ uint step_wave(uint w) {
         if(first>params.buffer_words||size>params.buffer_words-first||size<2u)
             return MEMORY_FAULT;
         uint start=buffer_data+first,n=words[start+1u];
-        if(n>6u||size!=2u+2u*n||words[start]!=words[base+SGPR+soffset])
+        if(n==0u||n>768u||size!=2u+2u*n||words[start]!=words[base+SGPR+soffset])
             return MEMORY_FAULT;
-        uint proposed[6];uint written=0u;
+        uint proposed[768],written[24];
+        for(uint k=0u;k<24u;++k)written[k]=0u;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
             uint voffset=read_v(base,a,lane);
             if(voffset>0xffffffffu-offset)return MEMORY_FAULT;
@@ -1347,11 +1348,12 @@ uint step_wave(uint w) {
             if((addr&3u)!=0u||index>n||count>n-index)return MEMORY_FAULT;
             for(uint k=0u;k<count;++k) {
                 uint slot=index+k,v=read_v(base,dst+k,lane);
-                if((written&(1u<<slot))!=0u&&proposed[slot]!=v)return CONFLICTING_WRITES;
-                proposed[slot]=v;written|=1u<<slot;
+                uint mask=1u<<(slot%32u);
+                if((written[slot/32u]&mask)!=0u&&proposed[slot]!=v)return CONFLICTING_WRITES;
+                proposed[slot]=v;written[slot/32u]|=mask;
             }
         }
-        for(uint i=0u;i<n;++i)if((written&(1u<<i))!=0u) {
+        for(uint i=0u;i<n;++i)if((written[i/32u]&(1u<<(i%32u)))!=0u) {
             words[start+2u+2u*i]=proposed[i];words[start+3u+2u*i]=1u;
         }
         break;
@@ -1826,7 +1828,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 24u || buffer_count > 32u ||
+    if (params.version != 25u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
