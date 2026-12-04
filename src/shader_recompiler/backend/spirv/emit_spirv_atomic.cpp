@@ -32,6 +32,21 @@ static std::pair<Id, Id> BufferAtomicArgs(EmitContext& ctx) {
 template <typename Transform>
 static Id AtomicTransform(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
                           Transform transform) {
+    // Helper invocations do not perform storage side effects, and the result of
+    // an atomic operation in a helper is undefined. Never retry CAS on them.
+    const bool fragment = ctx.sw_stage == SwStage::Fragment;
+    Id skip{}, merge{};
+    if (fragment) {
+        const Id helper{ctx.OpLoad(ctx.U1[1], ctx.helper_invocation)};
+        const Id demoted{ctx.OpLoad(ctx.U1[1], ctx.demoted_invocation)};
+        const Id inactive{ctx.OpLogicalOr(ctx.U1[1], helper, demoted)};
+        const Id active{ctx.OpLabel()};
+        skip = ctx.OpLabel();
+        merge = ctx.OpLabel();
+        ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(inactive, skip, active);
+        ctx.AddLabel(active);
+    }
     const Id loop{ctx.OpLabel()};
     const Id retry{ctx.OpLabel()};
     const Id done{ctx.OpLabel()};
@@ -47,7 +62,15 @@ static Id AtomicTransform(EmitContext& ctx, Id type, Id pointer, Id scope, Id se
     ctx.AddLabel(retry);
     ctx.OpBranch(loop);
     ctx.AddLabel(done);
-    return old;
+    if (!fragment) {
+        return old;
+    }
+    ctx.OpBranch(merge);
+    ctx.AddLabel(skip);
+    const Id undefined{ctx.OpUndef(type)};
+    ctx.OpBranch(merge);
+    ctx.AddLabel(merge);
+    return ctx.OpPhi(type, old, done, undefined, skip);
 }
 
 static Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,

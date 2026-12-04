@@ -250,6 +250,7 @@ public:
     Id sample_mask{};
     Id sample_mask_in{};
     Id helper_invocation{};
+    Id demoted_invocation{};
     Id sample_index{};
     Id clip_distances{};
     Id cull_distances{};

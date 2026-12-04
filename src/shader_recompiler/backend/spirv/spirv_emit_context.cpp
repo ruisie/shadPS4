@@ -371,10 +371,10 @@ void EmitContext::DefineInputs() {
             sample_index = DefineVariable(U32[1], spv::BuiltIn::SampleId, spv::StorageClass::Input);
             Decorate(sample_index, spv::Decoration::Flat);
         }
-        if (info.loads.Get(IR::Attribute::IsHelperInvocation)) {
-            helper_invocation =
-                DefineVariable(U1[1], spv::BuiltIn::HelperInvocation, spv::StorageClass::Input);
-        }
+        helper_invocation =
+            DefineVariable(U1[1], spv::BuiltIn::HelperInvocation, spv::StorageClass::Input);
+        demoted_invocation =
+            DefineVariable(U1[1], std::nullopt, spv::StorageClass::Private, false_value);
         if (info.loads.Get(IR::Attribute::SampleMask)) {
             sample_mask_in = DefineVariable(TypeArray(U32[1], u32_one_value),
                                             spv::BuiltIn::SampleMask, spv::StorageClass::Input);
