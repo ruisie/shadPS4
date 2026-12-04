@@ -394,5 +394,33 @@ TEST(QuadBroadcastHoisting, ScratchReservationDoesNotNarrowAtomic64) {
     EXPECT_EQ(atomic.Inst()->GetOpcode(), IR::Opcode::SharedAtomicCmpSwap64);
 }
 
+TEST(QuadBroadcastHoisting, SpillAtomic64WhenOnlyBufferAtomic64IsSupported) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    IR::Program program{info};
+    IR::IREmitter ir{block};
+    ir.SharedAtomicIAdd(ir.Imm32(0), ir.Imm64(u64{1}), false);
+    program.blocks = {&block};
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Compute, SwStage::Compute);
+    runtime.hw.cs.workgroup_size = {64, 1, 1};
+    runtime.hw.cs.shared_memory_size = 1024;
+    Profile profile{};
+    profile.subgroup_size = 32;
+    profile.max_shared_memory_size = 32768;
+    profile.supports_shared_int64_atomics = false;
+    profile.supports_buffer_int64_atomics = true;
+    Optimization::SharedMemoryToStoragePass(program, runtime, profile);
+    ASSERT_EQ(info.buffers.size(), 1u);
+    EXPECT_EQ(info.buffers.front().buffer_type, BufferType::SharedMemory);
+    bool found = false;
+    for (const auto& inst : block.Instructions()) {
+        found |= inst.GetOpcode() == IR::Opcode::BufferAtomicIAdd64;
+    }
+    EXPECT_TRUE(found);
+}
+
 } // namespace
 } // namespace Shader

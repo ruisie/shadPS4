@@ -402,6 +402,12 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_compute_subgroup_arithmetic = instance.IsComputeSubgroupArithmeticSupported(),
         .supports_fragment_subgroup_arithmetic = instance.IsFragmentSubgroupArithmeticSupported(),
         .supports_vertex_subgroup_arithmetic = instance.IsVertexSubgroupArithmeticSupported(),
+        .supports_tess_control_subgroup_arithmetic =
+            instance.IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits::eTessellationControl),
+        .supports_tess_eval_subgroup_arithmetic =
+            instance.IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits::eTessellationEvaluation),
+        .supports_geometry_subgroup_arithmetic =
+            instance.IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits::eGeometry),
     };
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",

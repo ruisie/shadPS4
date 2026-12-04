@@ -62,6 +62,9 @@ struct Profile {
     bool supports_compute_subgroup_arithmetic{};
     bool supports_fragment_subgroup_arithmetic{};
     bool supports_vertex_subgroup_arithmetic{};
+    bool supports_tess_control_subgroup_arithmetic{};
+    bool supports_tess_eval_subgroup_arithmetic{};
+    bool supports_geometry_subgroup_arithmetic{};
 
     constexpr Profile ForCompute() const {
         Profile result = *this;

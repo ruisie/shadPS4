@@ -377,6 +377,11 @@ public:
                bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
     }
 
+    bool IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits stage) const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
+               bool(vk11_props.subgroupSupportedStages & stage);
+    }
+
     /// Returns the maximum size of compute shared memory.
     std::array<u32, 3> MaxComputeWorkgroupCounts() const {
         const auto& counts = properties.limits.maxComputeWorkGroupCount;

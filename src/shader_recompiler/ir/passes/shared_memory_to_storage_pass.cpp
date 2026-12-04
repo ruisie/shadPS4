@@ -125,6 +125,7 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
     const auto used_types = CalculateSharedMemoryTypes(program, profile);
     bool spillable = true;
     bool has_float_atomics = false;
+    bool has_int64_atomics = false;
     bool has_ordered_count = false;
     for (auto* block : program.blocks) {
         for (const auto& inst : block->Instructions()) {
@@ -142,6 +143,7 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             case IR::Opcode::SharedAtomicUMin64:
             case IR::Opcode::SharedAtomicSMax64:
             case IR::Opcode::SharedAtomicUMax64:
+                has_int64_atomics = true;
                 spillable &= profile.supports_buffer_int64_atomics;
                 break;
             case IR::Opcode::SharedAtomicISub64:
@@ -151,6 +153,7 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             case IR::Opcode::SharedAtomicOr64:
             case IR::Opcode::SharedAtomicXor64:
             case IR::Opcode::SharedAtomicCmpSwap64:
+                has_int64_atomics = true;
                 spillable = false;
                 break;
             default:
@@ -172,14 +175,16 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
     const u64 required = u64{Common::AlignUp(shared_memory_size, 4)} + scratch;
     const bool native_layout = profile.supports_workgroup_explicit_memory_layout ||
                                std::popcount(static_cast<u32>(used_types)) == 1;
+    const bool native_atomics = !has_int64_atomics || profile.supports_shared_int64_atomics;
     if (used_types == IR::Type::Void ||
-        (required <= profile.max_shared_memory_size && native_layout)) {
+        (required <= profile.max_shared_memory_size && native_layout && native_atomics)) {
         return;
     }
     if (!spillable) {
         // Do not narrow guest 64-bit atomics merely to reserve optional scratch.
         // Preserve native LDS if it fits and let wave lowering check its budget.
-        ASSERT_MSG(shared_memory_size <= profile.max_shared_memory_size && native_layout,
+        ASSERT_MSG(shared_memory_size <= profile.max_shared_memory_size && native_layout &&
+                       native_atomics,
                    "Guest LDS cannot be spilled without equivalent 64-bit atomics");
         return;
     }

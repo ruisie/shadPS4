@@ -299,8 +299,8 @@ bool TryLowerGraphicsWorklistReduction(IR::Inst& root) {
     if (op != IR::Opcode::UMin32 && op != IR::Opcode::BitwiseOr32) {
         return false;
     }
-    const auto* left = Producer(root.Arg(0), IR::Opcode::ReadLane);
-    const auto* right = Producer(root.Arg(1), IR::Opcode::ReadLane);
+    auto* left = Producer(root.Arg(0), IR::Opcode::ReadLane);
+    auto* right = Producer(root.Arg(1), IR::Opcode::ReadLane);
     if (!left || !right || left->Arg(0) != right->Arg(0) ||
         !left->Arg(1).IsImmediate() || !right->Arg(1).IsImmediate() ||
         left->GetParent() != root.GetParent() || right->GetParent() != root.GetParent()) {
@@ -343,12 +343,42 @@ bool TryLowerGraphicsWorklistReduction(IR::Inst& root) {
     if (masks != 31) {
         return false;
     }
+    // The original reads precede restoration of the guest EXEC mask.
+    // Insert the replacement at the first read rather than at the scalar
+    // combine after EXEC restoration. Limit substitution to this recognized
+    // worklist, including the winning-half comparison of a minimum.
     auto* block = root.GetParent();
-    const auto point = IR::Block::InstructionList::s_iterator_to(root);
+    const auto allowed_user = [&](IR::Inst* read, bool low_half) {
+        return std::ranges::all_of(read->Uses(), [&](const auto& use) {
+            const auto* user = use.first;
+            if (user == &root || user->GetOpcode() == IR::Opcode::SetScalarRegister) {
+                return user->GetParent() == block;
+            }
+            return low_half && op == IR::Opcode::UMin32 &&
+                   user->GetParent() == block && user->GetOpcode() == IR::Opcode::IEqual32 &&
+                   ((user->Arg(0) == IR::Value{&root} && user->Arg(1) == IR::Value{read}) ||
+                    (user->Arg(1) == IR::Value{&root} && user->Arg(0) == IR::Value{read}));
+        });
+    };
+    if (!allowed_user(left, a < 32) || !allowed_user(right, b < 32)) {
+        return false;
+    }
+    auto point = block->Instructions().begin();
+    for (; point != block->Instructions().end(); ++point) {
+        if (&*point == left || &*point == right) {
+            break;
+        }
+    }
+    if (point == block->Instructions().end()) {
+        return false;
+    }
     const auto group_op = op == IR::Opcode::UMin32 ? IR::Opcode::GroupUMin32
                                                  : IR::Opcode::GroupBitwiseOr32;
     const auto result = block->PrependNewInst(point, group_op, {source});
-    root.ReplaceUsesWithAndRemove(IR::Value{&*result});
+    const IR::Value local{&*result};
+    left->ReplaceUsesWithAndRemove(local);
+    right->ReplaceUsesWithAndRemove(local);
+    root.ReplaceUsesWithAndRemove(local);
     LOG_INFO(Render_Recompiler, "Partitioning graphics worklist {} on wave32", op);
     return true;
 }
@@ -356,9 +386,18 @@ bool TryLowerGraphicsWorklistReduction(IR::Inst& root) {
 } // Anonymous namespace
 
 void WaveReductionPass(IR::Program& program, const Profile& profile) {
-    const bool graphics_arithmetic =
-        (program.info.hw_stage == HwStage::Fragment && profile.supports_fragment_subgroup_arithmetic) ||
-        (program.info.hw_stage == HwStage::Vertex && profile.supports_vertex_subgroup_arithmetic);
+    // The hardware vertex stage may be emitted as a tessellation evaluation
+    // shader. Query the actual SPIR-V execution stage, not the GCN stage.
+    const bool graphics_arithmetic = [&] {
+        switch (program.info.sw_stage) {
+        case SwStage::Fragment: return profile.supports_fragment_subgroup_arithmetic;
+        case SwStage::Vertex: return profile.supports_vertex_subgroup_arithmetic;
+        case SwStage::TessellationControl: return profile.supports_tess_control_subgroup_arithmetic;
+        case SwStage::TessellationEval: return profile.supports_tess_eval_subgroup_arithmetic;
+        case SwStage::Geometry: return profile.supports_geometry_subgroup_arithmetic;
+        default: return false;
+        }
+    }();
     if (profile.subgroup_size == 32 && graphics_arithmetic) {
         for (auto* block : program.blocks) {
             for (auto& inst : block->Instructions()) {
