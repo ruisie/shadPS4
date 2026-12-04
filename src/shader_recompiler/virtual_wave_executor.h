@@ -125,6 +125,7 @@ enum class Op : std::uint8_t {
     Interpolate,
     VectorTernary,
     ImageLoad2D,
+    TessFactorStore,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1213,6 +1214,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.export_done |= i.b != 0;
         return next();
     }
+    case Op::TessFactorStore:
     case Op::ImageLoad2D:
     case Op::BufferAtomic32:
     case Op::ScalarBufferRead:

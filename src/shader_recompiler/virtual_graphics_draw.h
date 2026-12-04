@@ -133,13 +133,41 @@ struct ReadOnlyBufferSet {
             return false;
         Word seen = 0;
         for (const auto& b : bindings) {
-            if (b.kind > Virtual::ResourceKind::ImageHigh ||
+            if (b.kind > Virtual::ResourceKind::TessFactors ||
                 b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
                 (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
                 b.count > storage.size() - b.first)
                 return false;
             seen |= 1u << (b.sgpr / 4);
         }
+        return true;
+    }
+
+    // Only one explicitly private factor surface may change. Reject all
+    // other memory mutations and any read-only binding that aliases it.
+    bool AcceptOutput(std::span<const Word> actual, std::span<Word> factors = {}) const {
+        if (actual.size() != storage.size())
+            return false;
+        const auto factor = std::ranges::find_if(bindings, [](const auto& b) {
+            return b.kind == Virtual::ResourceKind::TessFactors;
+        });
+        if (factor == bindings.end())
+            return factors.empty() && std::equal(actual.begin(), actual.end(), storage.begin());
+        if (factor->count != factors.size() || factor->count < 2 ||
+            factor->first > actual.size() || factor->count > actual.size() - factor->first)
+            return false;
+        const auto end = factor->first + factor->count;
+        for (const auto& binding : bindings) {
+            if (&binding != &*factor &&
+                (binding.kind == Virtual::ResourceKind::TessFactors ||
+                 (binding.first < end && factor->first < binding.first + binding.count)))
+                return false;
+        }
+        if (!std::equal(actual.begin(), actual.begin() + factor->first + 2, storage.begin()) ||
+            !std::equal(actual.begin() + end, actual.end(), storage.begin() + end))
+            return false;
+        const auto output = actual.subspan(factor->first, factor->count);
+        std::copy(output.begin(), output.end(), factors.begin());
         return true;
     }
 
@@ -199,12 +227,17 @@ enum class LocalMemoryAccess { None, Read, ReadWrite };
 
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
                                    FragmentExportLayout exports = {}, bool allow_reads = false,
-                                   LocalMemoryAccess local = LocalMemoryAccess::None) {
+                                   LocalMemoryAccess local = LocalMemoryAccess::None,
+                                   bool factor_export = false) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
         switch (inst.op) {
+        case Op::TessFactorStore:
+            if (!factor_export)
+                return false;
+            break;
         case Op::ImageLoad2D:
             if (!allow_reads)
                 return false;
@@ -267,6 +300,9 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
+        if (inst.op == Op::TessFactorStore &&
+            !resources.Contains(inst.b, Virtual::ResourceKind::TessFactors))
+            return false;
         if (inst.op == Op::ImageLoad2D &&
             (!resources.Contains(inst.b, Virtual::ResourceKind::ImageLow) ||
              !resources.Contains(inst.b + 4, Virtual::ResourceKind::ImageHigh)))
@@ -381,7 +417,8 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
 struct CpuDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& state,
                                              std::span<const Virtual::Instruction> code,
-                                             Word budget, ReadOnlyBufferSet resources = {}) {
+                                             Word budget, ReadOnlyBufferSet resources = {},
+                                             std::span<Word> factors = {}) {
         if (!resources.Valid())
             return std::nullopt;
         std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
@@ -390,9 +427,7 @@ struct CpuDrawBackend {
             views.push_back(
                 {b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr, b.kind});
         const auto status = state.Run(code, budget, std::span{views});
-        if (!std::equal(storage.begin(), storage.end(), resources.storage.begin()))
-            return std::nullopt;
-        if (status != Virtual::Status::Halted)
+        if (status != Virtual::Status::Halted || !resources.AcceptOutput(storage, factors))
             return std::nullopt;
         const Word n = state.InvocationCount();
         return Gpu::PackWorkgroup(n, state, status);
@@ -731,6 +766,13 @@ struct PatchStage {
     ReadOnlyBufferSet resources{};
 };
 
+struct FactorSurface {
+    std::array<Word, 4> descriptor;
+    Word sgpr{};
+    Word scalar_offset{};
+    Word count{};
+};
+
 struct PatchWork {
     Tessellation::TessInput mode;
     PatchStage local;
@@ -741,6 +783,7 @@ struct PatchWork {
     std::array<Word, 2> inner_address{~Word{0}, ~Word{0}};
     Word relative_patch{};
     std::span<const Word> tes_user_data{};
+    std::optional<FactorSurface> factor_surface{};
 };
 
 inline std::optional<WorkgroupState> PreparePatchGroup(
@@ -811,15 +854,39 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         result.status = status;
         return result;
     };
-    const auto admissible = [&](const PatchStage& stage) {
+    const auto admissible = [&](const PatchStage& stage, ReadOnlyBufferSet resources,
+                                bool factors) {
         return stage.code.size() <= budget &&
-               ReplayShaderAdmissible(stage.code, false, {}, true, LocalMemoryAccess::ReadWrite) &&
-               ReadOnlyBuffersAdmissible(stage.code, stage.resources) &&
+               ReplayShaderAdmissible(stage.code, false, {}, true, LocalMemoryAccess::ReadWrite,
+                                      factors) &&
+               ReadOnlyBuffersAdmissible(stage.code, resources) &&
                std::ranges::none_of(stage.code, [](const auto& inst) {
                    return inst.op == Virtual::Op::Export;
                });
     };
-    if (!admissible(patch.local) || !admissible(patch.hull))
+    std::vector<Gpu::RawBinding> hull_bindings;
+    std::vector<Word> hull_storage, factor_output;
+    auto hull_resources = patch.hull.resources;
+    if (patch.factor_surface) {
+        const auto& surface = *patch.factor_surface;
+        if (!surface.count || surface.count > 6 || surface.sgpr > Virtual::ScalarRegisters - 4 ||
+            surface.sgpr % 4 || !hull_resources.Valid() ||
+            hull_resources.storage.size() > 1024 * 1024 - 14)
+            return fail(DrawStatus::InvalidInput);
+        hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
+        hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
+        const Word first = static_cast<Word>(hull_storage.size());
+        const Word count = 2 + 2 * surface.count;
+        hull_storage.resize(first + count);
+        hull_storage[first] = surface.scalar_offset;
+        hull_storage[first + 1] = surface.count;
+        hull_bindings.push_back({surface.descriptor, first, count, surface.sgpr,
+                                 Virtual::ResourceKind::TessFactors});
+        factor_output.resize(count);
+        hull_resources = {hull_bindings, hull_storage};
+    }
+    if (!admissible(patch.local, patch.local.resources, false) ||
+        !admissible(patch.hull, hull_resources, patch.factor_surface.has_value()))
         return fail(DrawStatus::UnsupportedStage);
     auto local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
     if (!local)
@@ -833,7 +900,7 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
     auto hull = PreparePatchGroup(patch.hull, patch.lds_words, *payload);
     if (!hull)
         return fail(DrawStatus::InvalidInput);
-    const auto hs = backend.Execute(*hull, patch.hull.code, budget, patch.hull.resources);
+    const auto hs = backend.Execute(*hull, patch.hull.code, budget, hull_resources, factor_output);
     if (!hs)
         return fail(DrawStatus::ShaderFailed);
     auto lds = ReadPatchLds(*hs, patch.hull.invocations, patch.lds_words);
@@ -849,12 +916,24 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
             const Word addr = addresses[i];
             if (addr == ~Word{0})
                 continue;
-            if (addr % sizeof(Word) || addr / sizeof(Word) >= lds->size())
+            if (addr % sizeof(Word))
                 return false;
-            const auto& entry = (*lds)[addr / sizeof(Word)];
-            if (entry.defined_bytes == 15) {
-                bits[i] = entry.value;
-                defined |= 1u << i;
+            const Word index = addr / sizeof(Word);
+            if (patch.factor_surface) {
+                if (index >= patch.factor_surface->count || factor_output[3 + index * 2] > 1)
+                    return false;
+                if (factor_output[3 + index * 2]) {
+                    bits[i] = factor_output[2 + index * 2];
+                    defined |= 1u << i;
+                }
+            } else {
+                if (index >= lds->size())
+                    return false;
+                const auto& entry = (*lds)[index];
+                if (entry.defined_bytes == 15) {
+                    bits[i] = entry.value;
+                    defined |= 1u << i;
+                }
             }
         }
         return true;

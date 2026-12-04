@@ -441,7 +441,8 @@ struct VirtualGraphicsBackend {
     std::optional<std::vector<u32>> Execute(Shader::Virtual::WorkgroupState& group,
                                             std::span<const Shader::Virtual::Instruction> code,
                                             u32 budget,
-                                            Shader::Replay::ReadOnlyBufferSet resources = {}) {
+                                            Shader::Replay::ReadOnlyBufferSet resources = {},
+                                            std::span<u32> factors = {}) {
         namespace V = Shader::Virtual;
         namespace G = V::Gpu;
         const u32 invocations = group.InvocationCount();
@@ -466,8 +467,7 @@ struct VirtualGraphicsBackend {
             state[0] != static_cast<u32>(V::Status::Halted)) {
             return std::nullopt;
         }
-        if (!std::equal(resources.storage.begin(), resources.storage.end(),
-                        state.end() - resources.storage.size())) {
+        if (!resources.AcceptOutput(std::span{state}.last(resources.storage.size()), factors)) {
             return std::nullopt;
         }
         state.resize(group_words);

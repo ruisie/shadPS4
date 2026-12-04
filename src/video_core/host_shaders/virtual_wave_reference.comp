@@ -40,7 +40,7 @@ const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU 
 const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u, LDS_TRANSFER = 46u;
 const uint SWIZZLE = 47u, SCALAR_BUFFER_READ = 48u, BUFFER_TRANSFER = 49u;
 const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE = 53u;
-const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u;
+const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -1227,6 +1227,47 @@ uint step_wave(uint w) {
         }
         words[base + EXPORT_DONE] |= b;
         break;
+    case TESS_FACTOR_STORE: {
+        uint count=1u+((imm.x>>12u)&3u),soffset=(imm.x>>14u)&127u;
+        uint offset=imm.x&4095u;
+        if(imm.y!=0u||imm.x>=(1u<<21u)||b>124u||(b&3u)!=0u||
+           dst>256u-count||a>=256u)return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!s_defined(base,soffset)||!defined_mask(base,a,exec_mask))return UNDEFINED_INPUT;
+        for(uint k=0u;k<count;++k)
+            if(!defined_mask(base,dst+k,exec_mask))return UNDEFINED_INPUT;
+        for(uint k=0u;k<4u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
+        uint binding=0xffffffffu;
+        for(uint r=0u;r<buffer_count;++r) {
+            uint at=buffer_base+r*7u;
+            bool matches=words[at+6u]==(b|768u);
+            for(uint k=0u;k<4u;++k)matches=matches&&words[at+k]==words[base+SGPR+b+k];
+            if(matches)binding=at;
+        }
+        if(binding==0xffffffffu)return MEMORY_FAULT;
+        uint first=words[binding+4u],size=words[binding+5u];
+        if(first>params.buffer_words||size>params.buffer_words-first||size<2u)
+            return MEMORY_FAULT;
+        uint start=buffer_data+first,n=words[start+1u];
+        if(n>6u||size!=2u+2u*n||words[start]!=words[base+SGPR+soffset])
+            return MEMORY_FAULT;
+        uint proposed[6];uint written=0u;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uint voffset=read_v(base,a,lane);
+            if(voffset>0xffffffffu-offset)return MEMORY_FAULT;
+            uint addr=voffset+offset,index=addr/4u;
+            if((addr&3u)!=0u||index>n||count>n-index)return MEMORY_FAULT;
+            for(uint k=0u;k<count;++k) {
+                uint slot=index+k,v=read_v(base,dst+k,lane);
+                if((written&(1u<<slot))!=0u&&proposed[slot]!=v)return CONFLICTING_WRITES;
+                proposed[slot]=v;written|=1u<<slot;
+            }
+        }
+        for(uint i=0u;i<n;++i)if((written&(1u<<i))!=0u) {
+            words[start+2u+2u*i]=proposed[i];words[start+3u+2u*i]=1u;
+        }
+        break;
+    }
     case IMAGE_LOAD_2D: {
         uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
         bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
@@ -1625,7 +1666,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 18u || buffer_count > 32u ||
+    if (params.version != 19u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

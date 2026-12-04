@@ -98,7 +98,7 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
 
 // Image snapshots use two tagged entries for the exact eight-dword T#.
 // Both reference the same canonical [width,height,RGBA32...] storage.
-enum class ResourceKind : Word { Buffer, ImageLow, ImageHigh };
+enum class ResourceKind : Word { Buffer, ImageLow, ImageHigh, TessFactors };
 
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
@@ -202,6 +202,12 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::TessFactorStore: {
+                const auto status = StepTessFactorStore(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
             case Op::ImageLoad2D: {
                 const auto status = StepImageLoad(wave, inst, buffers);
                 if (status != Status::Advanced)
@@ -317,6 +323,68 @@ private:
     // Descriptor-backed scalar and contiguous vector transfers. Scalar
     // loads execute once per wave regardless of EXEC. Resource admission
     // is limited to linear, checked ranges (no formatted or swizzled loads).
+    // Separate private factor export surface: [expected scalar offset,
+    // count, value0, defined0, ...]. It cannot alias the guest LDS or raw
+    // buffers. Validate all active lanes before changing any factor.
+    static Status StepTessFactorStore(WaveState& wave, const Instruction& inst,
+                                      std::span<RawBufferView> resources) {
+        const Word count = 1 + ((inst.imm >> 12) & 3u);
+        const Word soffset = (inst.imm >> 14) & 127u;
+        const Word offset = inst.imm & 4095u;
+        if (inst.imm >= (1u << 21) || inst.b > ScalarRegisters - 4 || inst.b % 4 ||
+            inst.dst > VectorRegisters - count || inst.a >= VectorRegisters)
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if (!wave.scalar_defined[soffset] || (wave.vector_defined[inst.a] & active) != active)
+            return Status::UndefinedInput;
+        std::array<Word, 4> descriptor{};
+        for (Word k = 0; k < 4; ++k) {
+            if (!wave.scalar_defined[inst.b + k] ||
+                (wave.vector_defined[inst.dst + std::min(k, count - 1)] & active) != active)
+                return Status::UndefinedInput;
+            descriptor[k] = wave.sgpr[inst.b + k];
+        }
+        const auto binding = std::ranges::find_if(resources, [&](const auto& r) {
+            return r.kind == ResourceKind::TessFactors && r.sgpr == inst.b &&
+                   r.descriptor == descriptor;
+        });
+        if (binding == resources.end())
+            return Status::MemoryFault;
+        auto data = binding->data;
+        if (data.size() < 2 || data[0] != wave.sgpr[soffset] || data[1] > 6 ||
+            data.size() != 2 + 2 * data[1])
+            return Status::MemoryFault;
+        std::array<Word, 6> proposed{};
+        Word written = 0;
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
+            if (address % 4 || address / 4 > data[1] || count > data[1] - address / 4)
+                return Status::MemoryFault;
+            for (Word k = 0; k < count; ++k) {
+                const Word index = static_cast<Word>(address / 4) + k;
+                const Word value = wave.vgpr[inst.dst + k][lane];
+                if ((written & (1u << index)) && proposed[index] != value)
+                    return Status::ConflictingWrites;
+                proposed[index] = value;
+                written |= 1u << index;
+            }
+        }
+        for (Word i = 0; i < data[1]; ++i) {
+            if (written & (1u << i)) {
+                data[2 + 2 * i] = proposed[i];
+                data[3 + 2 * i] = 1;
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     // Candidate texture coordinate profile: exact floor to signed Q8,
     // independent of the host's FP contraction and denormal behavior.
     static std::optional<std::int32_t> TextureCoordinate(Word bits, Word scale) {

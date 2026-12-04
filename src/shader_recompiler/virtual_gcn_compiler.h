@@ -31,6 +31,7 @@ struct CompileResult {
     Word buffer_mask{};
     Word write_buffer_mask{};
     Word image_mask{};
+    std::optional<Word> tess_factor_sgpr{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -165,10 +166,16 @@ inline std::optional<Word> MaskSource(const Gcn::InstOperand& op, bool dest = fa
 }
 } // namespace Detail
 
+struct TessFactorTarget {
+    Word descriptor_sgpr;
+    Word offset_sgpr;
+};
+
 inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<Word> fp32_mode = std::nullopt,
                                            bool allow_interpolation = false,
-                                           Word packed_fp16_targets = 0) {
+                                           Word packed_fp16_targets = 0,
+                                           std::optional<TessFactorTarget> factor = {}) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -1611,6 +1618,19 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORDX2 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
+            if (store && factor && sharp == factor->descriptor_sgpr) {
+                if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen || !buf.offen ||
+                    buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
+                    !Vector(b) || !Scalar(inst.src[2]) || !Scalar(inst.src[3]) ||
+                    sharp > ScalarRegisters - 4 || inst.src[3].code != factor->offset_sgpr ||
+                    count < 2 || count > 4 || b.code + count > VectorRegisters)
+                    return bad();
+                result.tess_factor_sgpr = sharp;
+                op = {Op::TessFactorStore, b.code, a.code, sharp,
+                      Mask{buf.offset} | (Mask{count - 1} << 12) |
+                          (Mask{factor->offset_sgpr} << 14)};
+                break;
+            }
             if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen || buf.addr64 ||
                 buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) || !Vector(b) ||
                 !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 || !soffset || *soffset ||
@@ -1669,6 +1689,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
             const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
+            if (inst.opcode == Opcode::BUFFER_STORE_DWORD && factor &&
+                sharp == factor->descriptor_sgpr) {
+                if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen || !buf.offen ||
+                    buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
+                    !Vector(b) || !Scalar(inst.src[2]) || !Scalar(inst.src[3]) ||
+                    sharp > ScalarRegisters - 4 || inst.src[3].code != factor->offset_sgpr)
+                    return bad();
+                result.tess_factor_sgpr = sharp;
+                op = {Op::TessFactorStore, b.code, a.code, sharp,
+                      Mask{buf.offset} | (Mask{factor->offset_sgpr} << 14)};
+                break;
+            }
             if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen || buf.addr64 ||
                 buf.lds || buf.tfe || (!atomic && buf.glc) || buf.slc || !Vector(a) || !Vector(b) ||
                 !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 || !soffset || *soffset != 0)
@@ -1824,8 +1856,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         result.code.push_back(op);
     }
     // Binding slots cannot be reinterpreted across image and buffer kinds.
+    const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;
     if ((result.image_mask & (result.image_mask << 1)) ||
-        (result.buffer_mask & (result.image_mask | (result.image_mask << 1))))
+        (result.buffer_mask & (result.image_mask | (result.image_mask << 1))) ||
+        (factor_mask & (result.buffer_mask | result.image_mask | (result.image_mask << 1))))
         return {CompileStatus::UnsupportedOperand, 0, {}};
     return result;
 }

@@ -393,7 +393,8 @@ struct VulkanDrawBackend {
     unsigned checks{};
     std::optional<std::vector<Word>> Execute(WorkgroupState& group,
                                              std::span<const Instruction> code, Word budget,
-                                             Shader::Replay::ReadOnlyBufferSet resources = {}) {
+                                             Shader::Replay::ReadOnlyBufferSet resources = {},
+                                             std::span<Word> factors = {}) {
         const Word n=group.InvocationCount();
         if (resources.bindings.empty()) {
             std::vector<Word> state;
@@ -401,20 +402,21 @@ struct VulkanDrawBackend {
             return state;
         }
         auto initial = Gpu::PackWorkgroup(n, group, Status::Advanced);
-        const auto group_words = initial.size();
         assert(Gpu::AppendRawBuffers(initial, resources.bindings, resources.storage));
         Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
         assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
         Shader::Replay::CpuDrawBackend cpu;
-        auto expected = cpu.Execute(group, code, budget, resources);
+        std::vector<Word> expected_factors(factors.size());
+        auto expected = cpu.Execute(group, code, budget, resources, expected_factors);
         assert(expected);
         device.Execute(vm, {Gpu::AbiVersion, 1, n, static_cast<Word>(group.LdsWords()),
                             static_cast<Word>(code.size()), budget,
                             static_cast<Word>(resources.storage.size()), 0,
                             static_cast<Word>(resources.bindings.size())});
         assert(std::equal(expected->begin(), expected->end(), state.mapped));
-        assert(std::equal(initial.begin() + group_words, initial.end(),
-                          state.mapped + group_words));
+        assert(resources.AcceptOutput(std::span{state.mapped,initial.size()}.last(
+                   resources.storage.size()),factors));
+        assert(std::equal(factors.begin(),factors.end(),expected_factors.begin()));
         ++checks;
         return expected;
     }
@@ -621,6 +623,30 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for(Word i=0;i<patch_fb.size();++i) {
         assert(patch_fb[i].colors==framebuffer[i].colors&&patch_fb[i].depth==framebuffer[i].depth);
     }
+    // The real hull export path writes a dedicated factor V# instead of
+    // redundantly storing factors in LDS. Keep the two resources separate.
+    const Word one=std::bit_cast<Word>(1.f);
+    const Instruction hs_factors[] = {
+        {Op::VImm,0,0,0,0},
+        {Op::VImm,1,0,0,one},{Op::VImm,2,0,0,one},
+        {Op::VImm,3,0,0,one},{Op::VImm,4,0,0,one},
+        {Op::TessFactorStore,1,0,0,(3u<<12)|(4u<<14)},
+        {Op::TessFactorStore,1,0,0,16u|(1u<<12)|(4u<<14)},
+        {Op::VImm,1,0,0,std::bit_cast<Word>(0.5f)},
+        {Op::LdsWrite32,0,0,1,260},{Op::Halt}};
+    const R::PatchRegister hs_inputs[] = {
+        {0,0,1,true},{0,1,2,true},{0,2,3,true},{0,3,4,true},{0,4,128,true}};
+    auto exported_patch=patch;
+    exported_patch.hull={hs_factors,1,hs_inputs};
+    exported_patch.factor_surface=R::FactorSurface{{1,2,3,4},0,128,6};
+    auto exported=R::EvaluatePatch(exported_patch,backend,64);
+    assert(exported.status==R::DrawStatus::Success&&exported.factors.outer_written==15&&
+           exported.factors.inner_written==3&&exported.factors.outer_bits[3]==one);
+    for(auto& pixel:patch_fb)pixel.depth=one;
+    assert(R::ExecutePatchTriangleDraw(std::span{&exported_patch,1},tes_lds,parameters,{},
+        fragment,draw_raster,merger,patch_fb,backend,false).status==R::DrawStatus::Success);
+    for(Word i=0;i<patch_fb.size();++i)
+        assert(patch_fb[i].colors==framebuffer[i].colors&&patch_fb[i].depth==framebuffer[i].depth);
     auto invalid_patch=patch;
     invalid_patch.outer_address[0]=264;
     const auto old_patch_fb=patch_fb;

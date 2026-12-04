@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 18;
+constexpr Word AbiVersion = 19;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;
@@ -56,6 +56,7 @@ static_assert(static_cast<Word>(Op::FloatCompare) == 51);
 static_assert(static_cast<Word>(Op::Interpolate) == 53);
 static_assert(static_cast<Word>(Op::VectorTernary) == 54);
 static_assert(static_cast<Word>(Op::ImageLoad2D) == 55);
+static_assert(static_cast<Word>(Op::TessFactorStore) == 56);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -219,7 +220,7 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
     }
     Word seen = 0;
     for (const auto& b : bindings) {
-        if (b.kind > ResourceKind::ImageHigh || b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
+        if (b.kind > ResourceKind::TessFactors || b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
             (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
             b.count > storage.size() - b.first) {
             return false;
