@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <limits>
+#include <vector>
+#include "shader_recompiler/virtual_workgroup_executor.h"
+
+namespace Shader::Virtual::Gpu {
+
+// Explicit word ABI for the serial GPU differential reference. No dependence
+// on host C++ struct padding or native 64-bit shader arithmetic.
+constexpr Word AbiVersion = 1;
+constexpr Word HeaderWords = 3;
+constexpr Word Pc = 0;
+constexpr Word Halted = 1;
+constexpr Word Waiting = 2;
+constexpr Word Exec = 3;
+constexpr Word Vcc = 5;
+constexpr Word VccDefined = 7;
+constexpr Word Scc = 8;
+constexpr Word SccDefined = 9;
+constexpr Word Sgpr = 10;
+constexpr Word SgprDefined = Sgpr + ScalarRegisters;
+constexpr Word VgprDefined = SgprDefined + ScalarRegisters;
+constexpr Word Vgpr = VgprDefined + VectorRegisters * 2;
+constexpr Word WaveWords = Vgpr + VectorRegisters * Width;
+constexpr Word InstructionWords = 6;
+static_assert(WaveWords == 17162);
+static_assert(static_cast<Word>(Op::SImm) == 0);
+static_assert(static_cast<Word>(Op::Barrier) == 19);
+static_assert(static_cast<Word>(Op::Halt) == 20);
+static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
+
+struct Dispatch {
+    Word version = AbiVersion;
+    Word groups{};
+    Word invocations{};
+    Word lds_words{};
+    Word instructions{};
+    Word budget{};
+};
+static_assert(sizeof(Dispatch) == 6 * sizeof(Word));
+
+struct LdsWord {
+    Word value{};
+    bool defined{};
+};
+
+constexpr Word WaveCount(Word invocations) {
+    return (invocations + Width - 1) / Width;
+}
+
+constexpr Word GroupWords(Word invocations, Word lds_words) {
+    if (invocations == 0 || invocations > WorkgroupState::MaxInvocations ||
+        lds_words > WorkgroupState::MaxLdsBytes / sizeof(Word)) {
+        return 0;
+    }
+    return HeaderWords + WaveCount(invocations) * WaveWords + lds_words * 2;
+}
+
+inline std::array<Word, InstructionWords> PackInstruction(const Instruction& inst) {
+    return {static_cast<Word>(inst.op), inst.dst, inst.a, inst.b,
+            static_cast<Word>(inst.imm), static_cast<Word>(inst.imm >> 32)};
+}
+
+inline void PutMask(std::span<Word> state, Word offset, Mask value) {
+    state[offset] = static_cast<Word>(value);
+    state[offset + 1] = static_cast<Word>(value >> 32);
+}
+
+inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const WaveState> waves,
+                                          std::span<const LdsWord> lds) {
+    if (lds.size() > WorkgroupState::MaxLdsBytes / sizeof(Word)) {
+        return {};
+    }
+    const auto size = GroupWords(invocations, static_cast<Word>(lds.size()));
+    if (size == 0 || waves.size() != WaveCount(invocations)) {
+        return {};
+    }
+    std::vector<Word> result(size);
+    for (Word w = 0; w < waves.size(); ++w) {
+        const auto& source = waves[w];
+        const auto expected = ValidMask(std::min(Width, invocations - w * Width));
+        if (source.valid != expected || (source.exec & ~expected) ||
+            source.pc > std::numeric_limits<Word>::max()) {
+            return {};
+        }
+        auto dest = std::span{result}.subspan(HeaderWords + w * WaveWords, WaveWords);
+        dest[Pc] = static_cast<Word>(source.pc);
+        dest[Halted] = source.halted;
+        PutMask(dest, Exec, source.exec);
+        PutMask(dest, Vcc, source.vcc);
+        dest[VccDefined] = source.vcc_defined;
+        dest[Scc] = source.scc;
+        dest[SccDefined] = source.scc_defined;
+        for (Word r = 0; r < ScalarRegisters; ++r) {
+            dest[Sgpr + r] = source.sgpr[r];
+            dest[SgprDefined + r] = source.scalar_defined[r];
+        }
+        for (Word r = 0; r < VectorRegisters; ++r) {
+            PutMask(dest, VgprDefined + r * 2, source.vector_defined[r]);
+            for (Word lane = 0; lane < Width; ++lane) {
+                dest[Vgpr + r * Width + lane] = source.vgpr[r][lane];
+            }
+        }
+    }
+    const auto base = HeaderWords + WaveCount(invocations) * WaveWords;
+    for (Word i = 0; i < lds.size(); ++i) {
+        result[base + i] = lds[i].value;
+        result[base + lds.size() + i] = lds[i].defined;
+    }
+    return result;
+}
+
+} // namespace Shader::Virtual::Gpu

@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+
+// Serial GPU reference backend for the Virtual::Instruction subset.
+// One invocation schedules one complete guest workgroup. Deliberately
+// independent of hardware subgroup topology; not a production fast path.
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) readonly buffer Program { uint code[]; };
+layout(std430, set = 0, binding = 1) buffer State { uint words[]; };
+layout(push_constant) uniform Dispatch {
+    uint version;
+    uint groups;
+    uint invocations;
+    uint lds_words;
+    uint instructions;
+    uint budget;
+} params;
+
+const uint ADVANCED = 0u, HALTED = 1u, INVALID = 2u, UNDEFINED_INPUT = 3u;
+const uint BUDGET = 4u, MEMORY_FAULT = 5u, CONFLICTING_WRITES = 6u, BARRIER_MISMATCH = 7u;
+const uint S_IMM = 0u, V_IMM = 1u, LANE_ID = 2u, S_ADD = 3u, V_ADD = 4u;
+const uint V_CMP_EQ = 5u, SET_EXEC = 6u, AND_EXEC_VCC = 7u, SAVE_EXEC = 8u;
+const uint RESTORE_EXEC = 9u, READ_LANE = 10u, READ_FIRST_LANE = 11u, WRITE_LANE = 12u;
+const uint BRANCH = 13u, BRANCH_EXEC_ZERO = 14u, BRANCH_SCC = 15u;
+const uint LDS_READ = 16u, LDS_WRITE = 17u, LDS_ADD = 18u, BARRIER = 19u, HALT = 20u;
+const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
+const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
+const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u, WAVE_WORDS = 17162u;
+
+uint group_base;
+uint wave_count;
+uint lds_base;
+
+uvec2 get_mask(uint offset) {
+    return uvec2(words[offset], words[offset + 1u]);
+}
+void put_mask(uint offset, uvec2 mask) {
+    words[offset] = mask.x;
+    words[offset + 1u] = mask.y;
+}
+uint low_mask(uint n) {
+    return n >= 32u ? 0xffffffffu : (1u << n) - 1u;
+}
+uvec2 valid_mask(uint w) {
+    uint count = min(64u, params.invocations - w * 64u);
+    return uvec2(low_mask(count), low_mask(count > 32u ? count - 32u : 0u));
+}
+bool empty_mask(uvec2 mask) {
+    return (mask.x | mask.y) == 0u;
+}
+bool lane_set(uvec2 mask, uint lane) {
+    return (mask[lane >> 5u] & (1u << (lane & 31u))) != 0u;
+}
+bool defined_mask(uint base, uint reg, uvec2 active) {
+    return all(equal(get_mask(base + VGPR_DEFINED + reg * 2u) & active, active));
+}
+uint read_v(uint base, uint reg, uint lane) {
+    return words[base + VGPR + reg * 64u + lane];
+}
+void write_v(uint base, uint reg, uint lane, uint value) {
+    words[base + VGPR + reg * 64u + lane] = value;
+    words[base + VGPR_DEFINED + reg * 2u + (lane >> 5u)] |= 1u << (lane & 31u);
+}
+void write_s(uint base, uint reg, uint value) {
+    words[base + SGPR + reg] = value;
+    words[base + SGPR_DEFINED + reg] = 1u;
+}
+bool s_defined(uint base, uint reg) {
+    return words[base + SGPR_DEFINED + reg] != 0u;
+}
+uint wave_base(uint w) {
+    return group_base + 3u + w * WAVE_WORDS;
+}
+
+uint step_lds(uint base, uvec2 active, uint op, uint dst, uint a, uint b, uvec2 imm) {
+    bool read = op == LDS_READ;
+    bool atomic = op == LDS_ADD;
+    if (a >= 256u || (!read && b >= 256u) || ((read || atomic) && dst >= 256u) ||
+        imm.y != 0u) {
+        return INVALID;
+    }
+    if (!defined_mask(base, a, active) || (!read && !defined_mask(base, b, active))) {
+        return UNDEFINED_INPUT;
+    }
+    uint addresses[64];
+    uint values[64];
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(active, lane)) continue;
+        uint addr = read_v(base, a, lane);
+        if (addr > 0xffffffffu - imm.x) return MEMORY_FAULT;
+        addr += imm.x;
+        if ((addr & 3u) != 0u || (addr >> 2u) >= params.lds_words) return MEMORY_FAULT;
+        addresses[lane] = addr >> 2u;
+        if ((read || atomic) && words[lds_base + params.lds_words + addresses[lane]] == 0u) {
+            return UNDEFINED_INPUT;
+        }
+        if (!read) values[lane] = read_v(base, b, lane);
+    }
+    if (!read && !atomic) {
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(active, lane)) continue;
+            for (uint other = 0u; other < lane; ++other) {
+                if (lane_set(active, other) && addresses[other] == addresses[lane] &&
+                    values[other] != values[lane]) return CONFLICTING_WRITES;
+            }
+        }
+    }
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(active, lane)) continue;
+        uint address = lds_base + addresses[lane];
+        if (read) {
+            write_v(base, dst, lane, words[address]);
+        } else if (atomic) {
+            uint previous = words[address];
+            words[address] = previous + values[lane];
+            write_v(base, dst, lane, previous);
+        } else {
+            words[address] = values[lane];
+            words[address + params.lds_words] = 1u;
+        }
+    }
+    return ADVANCED;
+}
+
+uint step_wave(uint w) {
+    uint base = wave_base(w);
+    uint pc = words[base + PC];
+    uvec2 valid = valid_mask(w);
+    uvec2 active = get_mask(base + EXEC);
+    if (pc >= params.instructions || !empty_mask(active & ~valid)) return INVALID;
+    uint offset = pc * 6u;
+    uint op = code[offset], dst = code[offset + 1u], a = code[offset + 2u], b = code[offset + 3u];
+    uvec2 imm = uvec2(code[offset + 4u], code[offset + 5u]);
+    switch (op) {
+    case S_IMM:
+        if (dst >= 128u) return INVALID;
+        write_s(base, dst, imm.x);
+        break;
+    case V_IMM:
+    case LANE_ID:
+        if (dst >= 256u) return INVALID;
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (lane_set(active, lane)) write_v(base, dst, lane, op == LANE_ID ? lane : imm.x);
+        }
+        break;
+    case S_ADD: {
+        if (dst >= 128u || a >= 128u || b >= 128u) return INVALID;
+        if (!s_defined(base, a) || !s_defined(base, b)) return UNDEFINED_INPUT;
+        uint lhs = words[base + SGPR + a], rhs = words[base + SGPR + b];
+        uint sum = lhs + rhs;
+        write_s(base, dst, sum);
+        words[base + SCC] = uint(sum < lhs);
+        words[base + SCC_DEFINED] = 1u;
+        break;
+    }
+    case V_ADD:
+    case V_CMP_EQ: {
+        if (a >= 256u || b >= 256u || (op == V_ADD && dst >= 256u)) return INVALID;
+        if (!defined_mask(base, a, active) || !defined_mask(base, b, active)) return UNDEFINED_INPUT;
+        uvec2 predicate = uvec2(0u);
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(active, lane)) continue;
+            uint lhs = read_v(base, a, lane), rhs = read_v(base, b, lane);
+            if (op == V_ADD) {
+                write_v(base, dst, lane, lhs + rhs);
+            } else if (lhs == rhs) {
+                predicate[lane >> 5u] |= 1u << (lane & 31u);
+            }
+        }
+        if (op == V_CMP_EQ) {
+            put_mask(base + VCC, predicate);
+            words[base + VCC_DEFINED] = 1u;
+        }
+        break;
+    }
+    case SET_EXEC:
+        put_mask(base + EXEC, imm & valid);
+        break;
+    case AND_EXEC_VCC:
+        if (words[base + VCC_DEFINED] == 0u) return UNDEFINED_INPUT;
+        put_mask(base + EXEC, active & get_mask(base + VCC));
+        break;
+    case SAVE_EXEC:
+        if (dst >= 127u) return INVALID;
+        write_s(base, dst, active.x);
+        write_s(base, dst + 1u, active.y);
+        break;
+    case RESTORE_EXEC:
+        if (a >= 127u) return INVALID;
+        if (!s_defined(base, a) || !s_defined(base, a + 1u)) return UNDEFINED_INPUT;
+        put_mask(base + EXEC, get_mask(base + SGPR + a) & valid);
+        break;
+    case READ_LANE:
+    case READ_FIRST_LANE: {
+        if (dst >= 128u || a >= 256u || (op == READ_LANE && b >= 128u)) return INVALID;
+        if (op == READ_LANE && !s_defined(base, b)) return UNDEFINED_INPUT;
+        uint lane = 0u;
+        if (op == READ_LANE) {
+            lane = words[base + SGPR + b] & 63u;
+        } else if (active.x != 0u) {
+            lane = uint(findLSB(active.x));
+        } else if (active.y != 0u) {
+            lane = 32u + uint(findLSB(active.y));
+        }
+        if (!lane_set(valid, lane) || !lane_set(get_mask(base + VGPR_DEFINED + a * 2u), lane)) {
+            return UNDEFINED_INPUT;
+        }
+        write_s(base, dst, read_v(base, a, lane));
+        break;
+    }
+    case WRITE_LANE: {
+        if (dst >= 256u || a >= 128u || b >= 128u) return INVALID;
+        if (!s_defined(base, a) || !s_defined(base, b)) return UNDEFINED_INPUT;
+        uint lane = words[base + SGPR + b] & 63u;
+        if (!lane_set(valid, lane)) return UNDEFINED_INPUT;
+        write_v(base, dst, lane, words[base + SGPR + a]);
+        break;
+    }
+    case BRANCH:
+    case BRANCH_EXEC_ZERO:
+    case BRANCH_SCC:
+        if (imm.y != 0u || imm.x >= params.instructions) return INVALID;
+        if (op == BRANCH_SCC && words[base + SCC_DEFINED] == 0u) return UNDEFINED_INPUT;
+        if (op == BRANCH || (op == BRANCH_EXEC_ZERO && empty_mask(active)) ||
+            (op == BRANCH_SCC && words[base + SCC] != 0u)) {
+            words[base + PC] = imm.x;
+            return ADVANCED;
+        }
+        break;
+    case LDS_READ:
+    case LDS_WRITE:
+    case LDS_ADD: {
+        uint result = step_lds(base, active, op, dst, a, b, imm);
+        if (result != ADVANCED) return result;
+        break;
+    }
+    case BARRIER:
+        words[base + WAITING] = 1u;
+        return ADVANCED;
+    case HALT:
+        words[base + DONE] = 1u;
+        return ADVANCED;
+    default:
+        return INVALID;
+    }
+    words[base + PC] = pc + 1u;
+    return ADVANCED;
+}
+
+uint resolve_barrier() {
+    uint arrivals = 0u, done = 0u, barrier_pc = 0u;
+    for (uint w = 0u; w < wave_count; ++w) {
+        uint base = wave_base(w);
+        if (words[base + DONE] != 0u) {
+            ++done;
+        } else if (words[base + WAITING] != 0u) {
+            uint pc = words[base + PC];
+            if (arrivals != 0u && pc != barrier_pc) return BARRIER_MISMATCH;
+            barrier_pc = pc;
+            ++arrivals;
+        }
+    }
+    if (done == wave_count) return HALTED;
+    if (done != 0u && arrivals != 0u) return BARRIER_MISMATCH;
+    if (arrivals == wave_count) {
+        for (uint w = 0u; w < wave_count; ++w) {
+            uint base = wave_base(w);
+            ++words[base + PC];
+            words[base + WAITING] = 0u;
+        }
+        ++words[group_base + 2u];
+    }
+    return ADVANCED;
+}
+
+void main() {
+    uint group = gl_GlobalInvocationID.x;
+    if (group >= params.groups || params.invocations == 0u || params.invocations > 1024u ||
+        params.lds_words > 16384u) return;
+    wave_count = (params.invocations + 63u) / 64u;
+    uint stride = 3u + wave_count * WAVE_WORDS + params.lds_words * 2u;
+    if (group >= uint(words.length()) / stride) return;
+    group_base = group * stride;
+    lds_base = group_base + 3u + wave_count * WAVE_WORDS;
+    if (params.version != 1u || params.instructions > uint(code.length()) / 6u ||
+        words[group_base + 1u] >= wave_count) {
+        words[group_base] = INVALID;
+        return;
+    }
+    uint result = words[group_base];
+    if (result != ADVANCED && result != BUDGET) return;
+    result = resolve_barrier();
+    for (uint i = 0u; i < params.budget && result == ADVANCED; ++i) {
+        for (uint attempt = 0u; attempt < wave_count; ++attempt) {
+            uint w = words[group_base + 1u];
+            words[group_base + 1u] = (w + 1u) % wave_count;
+            uint base = wave_base(w);
+            if (words[base + DONE] != 0u || words[base + WAITING] != 0u) continue;
+            result = step_wave(w);
+            break;
+        }
+        if (result == ADVANCED) result = resolve_barrier();
+    }
+    words[group_base] = result == ADVANCED ? BUDGET : result;
+}
