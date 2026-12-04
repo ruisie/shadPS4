@@ -130,6 +130,7 @@ enum class Op : std::uint8_t {
     GeometryEmit,
     ImageStore2D,
     ImageAtomic2D,
+    PatchMemoryTransfer,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1218,6 +1219,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.export_done |= i.b != 0;
         return next();
     }
+    case Op::PatchMemoryTransfer:
     case Op::ImageStore2D:
     case Op::ImageAtomic2D:
     case Op::GeometryRead:

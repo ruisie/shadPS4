@@ -33,6 +33,7 @@ struct CompileResult {
     Word image_mask{};
     Word write_image_mask{};
     std::optional<Word> tess_factor_sgpr{};
+    std::optional<Word> offchip_sgpr{};
     std::optional<Word> geometry_read_sgpr{}, geometry_write_sgpr{};
 
     explicit operator bool() const {
@@ -275,16 +276,28 @@ struct TessFactorTarget {
     Word offset_sgpr;
 };
 
+struct OffchipPatchTarget {
+    Word descriptor_sgpr;
+    std::optional<Word> offset_sgpr;
+    bool writable{};
+};
+
 inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<Word> fp32_mode = std::nullopt,
                                            bool allow_interpolation = false,
                                            Word packed_fp16_targets = 0,
                                            std::optional<TessFactorTarget> factor = {},
                                            std::optional<Word> geometry_stream = {},
-                                           std::optional<GeometryRingLayout> geometry_ring = {}) {
+                                           std::optional<GeometryRingLayout> geometry_ring = {},
+                                           std::optional<OffchipPatchTarget> offchip = {}) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
+    if (offchip && (offchip->descriptor_sgpr > ScalarRegisters - 4 ||
+                    offchip->descriptor_sgpr % 4 ||
+                    (offchip->offset_sgpr && *offchip->offset_sgpr >= ScalarRegisters) ||
+                    (factor && factor->descriptor_sgpr == offchip->descriptor_sgpr)))
+        return {CompileStatus::UnsupportedOperand, 0, {}};
     if (geometry_ring) {
         const auto& ring = *geometry_ring;
         if (!ring.input_components || ring.input_components > 132 || ring.input_components % 4 ||
@@ -1751,6 +1764,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORDX2 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
+            if (offchip && sharp == offchip->descriptor_sgpr) {
+                const bool scalar_ok = offchip->offset_sgpr
+                    ? Scalar(inst.src[3]) && inst.src[3].code == *offchip->offset_sgpr
+                    : soffset && *soffset == 0;
+                if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen || !buf.offen ||
+                    buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
+                    !Vector(b) || !Scalar(inst.src[2]) || !scalar_ok ||
+                    (store && !offchip->writable) || count < 2 || count > 4 ||
+                    b.code + count > VectorRegisters)
+                    return bad();
+                result.offchip_sgpr = sharp;
+                op = {Op::PatchMemoryTransfer, b.code, a.code, sharp,
+                      Mask{buf.offset} | (Mask{count - 1} << 12) | (store ? 16384u : 0u) |
+                          (Mask{offchip->offset_sgpr.value_or(ScalarRegisters)} << 15)};
+                break;
+            }
             if (store && factor && sharp == factor->descriptor_sgpr) {
                 if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen || !buf.offen ||
                     buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
@@ -1906,6 +1935,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
             const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
+            if (offchip && sharp == offchip->descriptor_sgpr) {
+                const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORD;
+                const bool scalar_ok = offchip->offset_sgpr
+                    ? Scalar(inst.src[3]) && inst.src[3].code == *offchip->offset_sgpr
+                    : soffset && *soffset == 0;
+                if (atomic || inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen ||
+                    !buf.offen || buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc ||
+                    !Vector(a) || !Vector(b) || !Scalar(inst.src[2]) || !scalar_ok ||
+                    (store && !offchip->writable))
+                    return bad();
+                result.offchip_sgpr = sharp;
+                op = {Op::PatchMemoryTransfer, b.code, a.code, sharp,
+                      Mask{buf.offset} | (store ? 16384u : 0u) |
+                          (Mask{offchip->offset_sgpr.value_or(ScalarRegisters)} << 15)};
+                break;
+            }
             // Follow native ring elimination's coherent-transfer convention.
             // This is an explicit diagnostic stage profile, not a general buffer store.
             if (geometry_ring && buf.glc && buf.slc && !atomic) {
@@ -2126,6 +2171,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     }
     // Binding slots cannot be reinterpreted across image and buffer kinds.
     const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;
+    const Word offchip_mask = result.offchip_sgpr ? 1u << (*result.offchip_sgpr / 4) : 0;
+    if (offchip_mask & (factor_mask | result.buffer_mask | result.image_mask |
+                        (result.image_mask << 1)))
+        return {CompileStatus::UnsupportedOperand, 0, {}};
     const Word ring_read = result.geometry_read_sgpr ? 1u << (*result.geometry_read_sgpr / 4) : 0;
     const Word ring_write =
         result.geometry_write_sgpr ? 1u << (*result.geometry_write_sgpr / 4) : 0;

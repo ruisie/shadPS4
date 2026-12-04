@@ -106,8 +106,7 @@ enum class ResourceKind : Word {
     GeometryInput,
     GeometryStream,
     ImageWriteLow,
-    ImageWriteHigh
-};
+    ImageWriteHigh, PatchMemory, PatchMemoryRead};
 
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
@@ -211,6 +210,12 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::PatchMemoryTransfer: {
+                const auto status = StepPatchMemory(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
             case Op::ImageStore2D:
             case Op::ImageAtomic2D: {
                 const auto status = StepImageWrite(wave, inst, buffers);
@@ -456,6 +461,92 @@ private:
     // Separate private factor export surface: [expected scalar offset,
     // count, value0, defined0, ...]. It cannot alias the guest LDS or raw
     // buffers. Validate all active lanes before changing any factor.
+    // Off-chip patch storage is an explicit, separate address space.
+    // Payload dwords carry independent definedness; no guest buffer is
+    // overwritten during speculative graphics execution.
+    static Status StepPatchMemory(WaveState& wave, const Instruction& inst,
+                                  std::span<RawBufferView> resources) {
+        const Word offset = inst.imm & 4095u;
+        const Word count = 1 + ((inst.imm >> 12) & 3u);
+        const bool store = (inst.imm & 16384u) != 0;
+        const Word soffset = (inst.imm >> 15) & 255u;
+        if (inst.imm >= (1u << 23) || soffset > ScalarRegisters ||
+            inst.b > ScalarRegisters - 4 || inst.b % 4 || inst.a >= VectorRegisters ||
+            inst.dst > VectorRegisters - count)
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if ((wave.vector_defined[inst.a] & active) != active ||
+            (soffset < ScalarRegisters && !wave.scalar_defined[soffset]))
+            return Status::UndefinedInput;
+        std::array<Word, 4> descriptor{};
+        for (Word k = 0; k < 4; ++k) {
+            if (!wave.scalar_defined[inst.b + k])
+                return Status::UndefinedInput;
+            descriptor[k] = wave.sgpr[inst.b + k];
+        }
+        if (store) {
+            for (Word k = 0; k < count; ++k)
+                if ((wave.vector_defined[inst.dst + k] & active) != active)
+                    return Status::UndefinedInput;
+        }
+        const auto binding = std::ranges::find_if(resources, [&](const auto& r) {
+            return r.sgpr == inst.b && r.descriptor == descriptor &&
+                   (r.kind == ResourceKind::PatchMemory ||
+                    (!store && r.kind == ResourceKind::PatchMemoryRead));
+        });
+        if (binding == resources.end())
+            return Status::MemoryFault;
+        auto data = binding->data;
+        const Word base = soffset == ScalarRegisters ? 0 : wave.sgpr[soffset];
+        if (data.size() < 2 || data[0] != base || !data[1] || data[1] > 262144u ||
+            data.size() != 2 + 2 * Mask{data[1]})
+            return Status::MemoryFault;
+        std::array<Word, Width> addresses{};
+        std::array<std::array<Word, 4>, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask addr = Mask{wave.vgpr[inst.a][lane]} + offset;
+            if (addr % 4 || addr / 4 > data[1] || count > data[1] - addr / 4)
+                return Status::MemoryFault;
+            addresses[lane] = static_cast<Word>(addr / 4);
+            for (Word k = 0; k < count; ++k) {
+                const Word slot = addresses[lane] + k;
+                if (!store && data[3 + slot * 2] != 1)
+                    return Status::UndefinedInput;
+                values[lane][k] = store ? wave.vgpr[inst.dst + k][lane] : data[2 + slot * 2];
+                if (store) {
+                    for (Word prior = 0; prior < lane; ++prior) {
+                        if (!(active & LaneBit(prior)) || slot < addresses[prior] ||
+                            slot - addresses[prior] >= count)
+                            continue;
+                        if (values[prior][slot - addresses[prior]] != values[lane][k])
+                            return Status::ConflictingWrites;
+                    }
+                }
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            for (Word k = 0; k < count; ++k) {
+                if (store) {
+                    const Word slot = addresses[lane] + k;
+                    data[2 + slot * 2] = values[lane][k];
+                    data[3 + slot * 2] = 1;
+                } else {
+                    wave.SetVector(inst.dst + k, lane, values[lane][k]);
+                }
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     static Status StepTessFactorStore(WaveState& wave, const Instruction& inst,
                                       std::span<RawBufferView> resources) {
         const Word count = 1 + ((inst.imm >> 12) & 3u);
