@@ -1228,10 +1228,10 @@ uint step_wave(uint w) {
         words[base + EXPORT_DONE] |= b;
         break;
     case IMAGE_LOAD_2D: {
-        uint dmask=imm.x&15u,sampler=(imm.x>>8u)&127u;
+        uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
         bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
         if(imm.y!=0u||dmask==0u||imm.x>=32768u||(imm.x&192u)!=0u||
-           (!sampled&&imm.x!=dmask)||(sampled&&(sampler>124u||(sampler&3u)!=0u))||
+           (!sampled&&imm.x!=dmask)||(sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
            a>=255u||b>120u||(b&3u)!=0u||dst>256u-uint(bitCount(dmask)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask))
@@ -1258,9 +1258,9 @@ uint step_wave(uint w) {
             return MEMORY_FAULT;
         uint cx=0u,cy=0u;bool linear=false;
         if(sampled) {
-            for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler+k))return UNDEFINED_INPUT;
-            uint s0=words[base+SGPR+sampler],s1=words[base+SGPR+sampler+1u];
-            uint s2=words[base+SGPR+sampler+2u];
+            for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
+            uint s0=words[base+SGPR+sampler_sgpr],s1=words[base+SGPR+sampler_sgpr+1u];
+            uint s2=words[base+SGPR+sampler_sgpr+2u];
             cx=s0&7u;cy=(s0>>3u)&7u;
             uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
             if(cx>2u||cy>2u||(s0&0x6ff80e00u)!=0u||
