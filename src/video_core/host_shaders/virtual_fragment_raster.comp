@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+
+// One worker per quad. Exact signed 64-bit edge predicates are implemented
+// with 32-bit limbs; no optional ShaderInt64 or subgroup operations.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { uint data[]; };
+layout(std430, set = 0, binding = 1) buffer Output { uint result[]; };
+layout(push_constant) uniform Dispatch {
+    uint version;
+    uint quads;
+    uint samples;
+    uint sample_mask;
+    uint reserved0;
+    uint reserved1;
+} params;
+
+const int coord_limit = 134217728;
+const int pixel_limit = 524288;
+
+bool valid_point(ivec2 p) {
+    return all(greaterThanEqual(p, ivec2(-coord_limit))) &&
+           all(lessThanEqual(p, ivec2(coord_limit)));
+}
+
+uvec2 edge(ivec2 a, ivec2 b, ivec2 p) {
+    ivec2 d = b - a, q = p - a;
+    int lhs_hi, lhs_lo, rhs_hi, rhs_lo;
+    imulExtended(d.x, q.y, lhs_hi, lhs_lo);
+    imulExtended(d.y, q.x, rhs_hi, rhs_lo);
+    uint l = uint(lhs_lo), r = uint(rhs_lo);
+    return uvec2(l - r, uint(lhs_hi) - uint(rhs_hi) - uint(l < r));
+}
+
+bool negative(uvec2 v) { return (v.y & 0x80000000u) != 0u; }
+bool zero(uvec2 v) { return (v.x | v.y) == 0u; }
+
+bool accepts(ivec2 a, ivec2 b, ivec2 p) {
+    uvec2 e = edge(a, b, p);
+    bool inclusive = b.y < a.y || (b.y == a.y && b.x > a.x);
+    return !negative(e) && (!zero(e) || inclusive);
+}
+
+ivec2 point_at(uint offset) {
+    return ivec2(int(data[offset]), int(data[offset + 1u]));
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.quads || index >= uint(result.length()) / 6u) return;
+    uint dst = index * 6u;
+    result[dst] = 2u;
+    for (uint i = 1u; i < 6u; ++i) result[dst + i] = 0u;
+    if (params.version != 1u || params.samples == 0u || params.samples > 16u ||
+        params.reserved0 != 0u || params.reserved1 != 0u) return;
+    uint header = 10u + params.samples * 2u;
+    if (uint(data.length()) < header || index >= (uint(data.length()) - header) / 2u) return;
+    ivec2 a = point_at(0u), b = point_at(2u), c = point_at(4u);
+    if (!valid_point(a) || !valid_point(b) || !valid_point(c)) return;
+    uvec2 area = edge(a, b, c);
+    if (negative(area) || zero(area)) return;
+    ivec2 clip_min = point_at(6u), clip_max = point_at(8u);
+    if (any(greaterThan(clip_min, clip_max))) return;
+    ivec2 quad = point_at(header + index * 2u);
+    if (any(notEqual(quad & ivec2(1), ivec2(0))) ||
+        any(lessThan(quad, ivec2(-pixel_limit))) ||
+        any(greaterThan(quad, ivec2(pixel_limit - 2)))) return;
+    for (uint s = 0u; s < params.samples; ++s) {
+        ivec2 sample_pos = point_at(10u + s * 2u);
+        if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, ivec2(256))))
+            return;
+    }
+    uint covered = 0u;
+    for (uint lane = 0u; lane < 4u; ++lane) {
+        ivec2 pixel = quad + ivec2(int(lane & 1u), int(lane >> 1u));
+        uint mask = 0u;
+        if (all(greaterThanEqual(pixel, clip_min)) && all(lessThan(pixel, clip_max))) {
+            ivec2 origin = pixel * 256;
+            for (uint s = 0u; s < params.samples; ++s) {
+                if ((params.sample_mask & (1u << s)) == 0u) continue;
+                ivec2 p = origin + point_at(10u + s * 2u);
+                if (accepts(a, b, p) && accepts(b, c, p) && accepts(c, a, p))
+                    mask |= 1u << s;
+            }
+        }
+        result[dst + 2u + lane] = mask;
+        if (mask != 0u) covered |= 1u << lane;
+    }
+    result[dst + 1u] = covered;
+    result[dst] = covered != 0u ? 0u : 1u;
+}

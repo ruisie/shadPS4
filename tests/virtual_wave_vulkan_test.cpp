@@ -10,6 +10,7 @@
 #include "shader_recompiler/tessellation_geometry.h"
 #include "shader_recompiler/virtual_stage_replay.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
+#include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
 
 using namespace Shader::Virtual;
 namespace Gpu = Shader::Virtual::Gpu;
@@ -88,7 +89,8 @@ struct Device {
         vkDestroyInstance(instance, nullptr);
     }
 
-    void Execute(Vulkan::VirtualWaveReference& vm, const Gpu::Dispatch& dispatch) {
+    template <typename Record>
+    void ExecuteKernel(Record record) {
         Check(vkResetFences(device, 1, &fence));
         Check(vkResetCommandBuffer(cmd, 0));
         const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -100,7 +102,7 @@ struct Device {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &input, 0, nullptr, 0,
                              nullptr);
-        assert(vm.Record(cmd, dispatch));
+        assert(record(cmd));
         const VkMemoryBarrier output{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                      VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -110,6 +112,10 @@ struct Device {
                                   1, &cmd, 0, nullptr};
         Check(vkQueueSubmit(queue, 1, &submit, fence));
         Check(vkWaitForFences(device, 1, &fence, VK_TRUE, 30000000000ull));
+    }
+
+    void Execute(Vulkan::VirtualWaveReference& vm, const Gpu::Dispatch& dispatch) {
+        ExecuteKernel([&](VkCommandBuffer cmd) { return vm.Record(cmd, dispatch); });
     }
 };
 
@@ -193,7 +199,83 @@ static unsigned Compare(Device& device, Vulkan::VirtualWaveReference& vm, Word i
     return checks;
 }
 
-static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm) {
+static std::vector<Shader::Fragment::QuadRecord>
+Raster(Device& device, Vulkan::VirtualFragmentRaster& raster,
+       const Shader::Fragment::Triangle& triangle, Shader::Fragment::QuadContext context,
+       Shader::Fragment::Scissor clip, std::span<const Shader::Fragment::Point> samples,
+       Word sample_mask, std::span<const Shader::Fragment::Gpu::QuadOrigin> origins,
+       std::uint64_t& checks) {
+    namespace F = Shader::Fragment;
+    namespace G = Shader::Fragment::Gpu;
+    const auto input = G::PackInput(triangle, clip, samples, origins);
+    assert(!input.empty());
+    std::vector<Word> output(origins.size() * G::QuadWords, ~Word{0});
+    Buffer in(device, input);
+    Buffer out(device, output);
+    assert(raster.BindBuffers(in.Descriptor(), out.Descriptor()));
+    const G::Dispatch dispatch{G::AbiVersion, static_cast<Word>(origins.size()),
+                               static_cast<Word>(samples.size()), sample_mask};
+    device.ExecuteKernel([&](VkCommandBuffer cmd) { return raster.Record(cmd, dispatch); });
+    const auto words = std::span<const Word>{out.mapped, output.size()};
+    std::vector<F::QuadRecord> quads;
+    for (Word q = 0; q < origins.size(); ++q) {
+        const auto ref = F::RasterizeQuad(triangle, context, origins[q].x, origins[q].y, clip,
+                                          samples, sample_mask);
+        const auto got = G::ReadQuad(words, q, dispatch, triangle, context, origins[q]);
+        assert(ref.status == got.status && got.status != F::RasterStatus::InvalidInput);
+        assert(ref.quad.covered == got.quad.covered && ref.quad.helpers == got.quad.helpers);
+        for (Word lane = 0; lane < 4; ++lane) {
+            assert(ref.quad.lanes[lane].coverage == got.quad.lanes[lane].coverage);
+            assert(ref.quad.lanes[lane].center_weights == got.quad.lanes[lane].center_weights);
+            checks += samples.size();
+        }
+        if (got.status == F::RasterStatus::Success) {
+            quads.push_back(got.quad);
+        }
+    }
+    return quads;
+}
+
+static void TestRaster(Device& device, Vulkan::VirtualFragmentRaster& raster) {
+    namespace F = Shader::Fragment;
+    namespace G = Shader::Fragment::Gpu;
+    const F::Point samples[] = {{128, 128}, {0, 0}, {64, 192}, {255, 255}, {192, 64}};
+    std::uint64_t checks = 0;
+    const auto v = [](std::int64_t x, std::int64_t y) {
+        return F::Vertex{{x, y}, 1.0, 0.5};
+    };
+    for (int offset : {-8, 0, 8}) {
+        const auto a = F::SetupTriangle({v(offset * 256, offset * 256),
+            v((offset + 16) * 256, offset * 256),
+            v((offset + 16) * 256, (offset + 16) * 256)}, 0);
+        const auto b = F::SetupTriangle({v(offset * 256, offset * 256),
+            v((offset + 16) * 256, (offset + 16) * 256),
+            v(offset * 256, (offset + 16) * 256)}, 0);
+        assert(a && b);
+        std::vector<G::QuadOrigin> origins;
+        for (int y = offset - 2; y < offset + 18; y += 2) {
+            for (int x = offset - 2; x < offset + 18; x += 2) origins.push_back({x, y});
+        }
+        const F::Scissor clip{offset, offset, offset + 16, offset + 16};
+        for (Word mask : {1u, 7u, 31u}) {
+            Raster(device, raster, *a, {}, clip, samples, mask, origins, checks);
+            Raster(device, raster, *b, {}, clip, samples, mask, origins, checks);
+        }
+    }
+    // Edge products exceed 32 bits by many orders of magnitude, and both
+    // signs are exercised; no shaderInt64 feature is enabled in this test.
+    const auto huge = F::SetupTriangle({v(-F::CoordLimit, -F::CoordLimit),
+        v(F::CoordLimit, -F::CoordLimit), v(0, F::CoordLimit)}, 0);
+    assert(huge);
+    const G::QuadOrigin extreme[] = {{-524288, -524288}, {524286, -524288}, {0, 0},
+                                     {-2, 524286}, {0, 524286}, {524286, 524286}};
+    Raster(device, raster, *huge, {}, {-524288, -524288, 524288, 524288},
+           samples, 31, extreme, checks);
+    std::cout << "Vulkan raster sample comparisons: " << checks << '\n';
+}
+
+static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
+                           Vulkan::VirtualFragmentRaster& raster) {
     namespace T = Shader::Tessellation;
     namespace F = Shader::Fragment;
     namespace R = Shader::Replay;
@@ -251,16 +333,17 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm) {
     for (const auto& primitive : plan.primitives) {
         auto triangle = R::SetupReplayTriangle(primitive, *vertices, viewport);
         assert(triangle);
-        std::vector<F::QuadRecord> quads;
+        std::vector<F::Gpu::QuadOrigin> origins;
         for (int y = 0; y < size; y += 2) {
             for (int x = 0; x < size; x += 2) {
-                const F::QuadContext context{input.patch.draw, 0, primitive.ordinal, 0, 0, 0, 0};
-                const auto quad = F::RasterizeQuad(*triangle, context, x, y,
-                                                   {0, 0, size, size}, samples, 1);
-                assert(quad.status != F::RasterStatus::InvalidInput);
-                if (quad.status == F::RasterStatus::Success) quads.push_back(quad.quad);
+                origins.push_back({x, y});
             }
         }
+        const F::QuadContext context{input.patch.draw, 0, primitive.ordinal, 0, 0, 0, 0};
+        std::uint64_t raster_checks = 0;
+        const auto quads = Raster(device, raster, *triangle, context, {0, 0, size, size},
+                                  samples, 1, origins, raster_checks);
+        assert(raster_checks == origins.size() * 4);
         const auto wave_plan = F::PackWaves(quads, 16, false);
         assert(wave_plan.status == F::RasterStatus::Success);
         const Instruction fs[] = {
@@ -307,19 +390,27 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm) {
     return checks;
 }
 
-int main(int argc, char** argv) {
-    assert(argc == 2);
-    std::ifstream file(argv[1], std::ios::binary | std::ios::ate);
+static std::vector<Word> ReadSpirv(const char* path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     assert(file);
     const auto bytes = static_cast<std::streamoff>(file.tellg());
     assert(bytes > 0 && bytes % 4 == 0);
     std::vector<Word> spirv(static_cast<std::size_t>(bytes) / 4);
     file.seekg(0);
     assert(file.read(reinterpret_cast<char*>(spirv.data()), bytes));
+    return spirv;
+}
 
+int main(int argc, char** argv) {
+    assert(argc == 3);
+    const auto spirv = ReadSpirv(argv[1]);
+    const auto raster_spirv = ReadSpirv(argv[2]);
     Device device;
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
+    Vulkan::VirtualFragmentRaster raster;
+    Check(raster.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, raster_spirv));
+    TestRaster(device, raster);
     unsigned checks = 0;
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
@@ -377,6 +468,6 @@ int main(int argc, char** argv) {
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);
-    checks += ReplayDraw(device, vm);
+    checks += ReplayDraw(device, vm, raster);
     std::cout << "CPU/GPU full-state comparisons: " << checks << '\n';
 }

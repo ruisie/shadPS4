@@ -14,8 +14,9 @@ on:
       - 'src/shader_recompiler/fragment_*.h'
       - 'src/shader_recompiler/tessellation_*.cpp'
       - 'externals/mesa_tessellator_reference/**'
-      - 'src/video_core/host_shaders/virtual_wave_reference.comp'
-      - 'src/video_core/renderer_vulkan/vk_virtual_wave_reference.h'
+      - 'src/video_core/host_shaders/virtual_*.comp'
+      - 'src/video_core/renderer_vulkan/vk_virtual_*.h'
+      - 'src/video_core/renderer_vulkan/vk_storage_compute_kernel.h'
       - 'tests/virtual_*_test.cpp'
       - 'tests/workgroup_convergence_test.cpp'
       - 'tests/tessellation_*_test.cpp'
@@ -32,8 +33,9 @@ on:
       - 'src/shader_recompiler/fragment_*.h'
       - 'src/shader_recompiler/tessellation_*.cpp'
       - 'externals/mesa_tessellator_reference/**'
-      - 'src/video_core/host_shaders/virtual_wave_reference.comp'
-      - 'src/video_core/renderer_vulkan/vk_virtual_wave_reference.h'
+      - 'src/video_core/host_shaders/virtual_*.comp'
+      - 'src/video_core/renderer_vulkan/vk_virtual_*.h'
+      - 'src/video_core/renderer_vulkan/vk_storage_compute_kernel.h'
       - 'tests/virtual_*_test.cpp'
       - 'tests/workgroup_convergence_test.cpp'
       - 'tests/tessellation_*_test.cpp'
@@ -55,6 +57,8 @@ jobs:
         run: |
           glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_wave_reference.comp -o virtual-wave.spv
           spirv-val --target-env vulkan1.1 virtual-wave.spv
+          glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_fragment_raster.comp -o virtual-raster.spv
+          spirv-val --target-env vulkan1.1 virtual-raster.spv
       - name: CPU reference tests
         run: |
           for test in workgroup_convergence virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger; do
@@ -71,4 +75,4 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc -Iexternals/mesa_tessellator_reference tests/virtual_wave_vulkan_test.cpp src/shader_recompiler/tessellation_geometry.cpp tessellator.o -lvulkan -o virtual-wave-test
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
-          ./virtual-wave-test virtual-wave.spv
+          ./virtual-wave-test virtual-wave.spv virtual-raster.spv
