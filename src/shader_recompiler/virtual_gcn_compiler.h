@@ -885,7 +885,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 (!write && !Vector(dst))) {
                 return bad();
             }
-            const auto offset = (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
+            const auto offset =
+                (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             op = {read    ? Op::LdsRead32
                   : write ? Op::LdsWrite32
                           : Op::LdsAtomicAdd32,
@@ -1297,7 +1298,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 ((read || rtn) && (!Vector(dst) || dst.code > VectorRegisters - width)) ||
                 (cmp && (!Vector(b) || b.code > VectorRegisters - width)))
                 return bad();
-            const Word offset = (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
+            const Word offset =
+                (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             const Word flags = offset | (Word{wide} << 16) | (kind << 17) | (Word{rtn} << 19) |
                                (kind == 2 ? (static_cast<Word>(fn) << 20) : 0u) |
                                (cmp ? Word{b.code} << 24 : 0u);

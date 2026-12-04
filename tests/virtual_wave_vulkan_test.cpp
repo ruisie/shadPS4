@@ -743,7 +743,7 @@ int main(int argc, char** argv) {
         using K = OperandKind;
         using A = AluFunction;
         const Instruction bits[] = {
-            {Op::SetExec, 0, 0, 0, 0x8000000100000001ull},
+            {Op::SetExec, 0, 0, 0, 0x8000000100000005ull},
             {Op::VectorAlu, 1, 0, 0, AluControl(A::ReverseBits, K::Vector, K::Immediate)},
             {Op::VectorAlu, 2, 0, 0, AluControl(A::Flbit, K::Vector, K::Immediate)},
             {Op::VectorAlu, 3, 0, 0, AluControl(A::SignedFlbit, K::Vector, K::Immediate)},
@@ -753,6 +753,7 @@ int main(int argc, char** argv) {
         WorkgroupState group(64, 0);
         auto& wave = group.Waves()[0];
         wave.SetVector(0, 0, 0u);
+        wave.SetVector(0, 2, 0x12345678u);
         wave.SetVector(0, 32, 0xffffffffu);
         wave.SetVector(0, 63, 0x80000001u);
         wave.SetVector(1, 1, 123u);
@@ -765,7 +766,9 @@ int main(int argc, char** argv) {
                wave.vgpr[3][63] == 1);
         assert(wave.vgpr[4][0] == 0xffffffffu && wave.vgpr[4][32] == 31 &&
                wave.vgpr[4][63] == 1);
-        assert(wave.vector_defined[4] == 0x8000000100000001ull);
+        assert(wave.vgpr[1][2] == 0x1e6a2c48u && wave.vgpr[2][2] == 3 &&
+               wave.vgpr[3][2] == 3 && wave.vgpr[4][2] == 12);
+        assert(wave.vector_defined[4] == 0x8000000100000005ull);
     }
     // Two descriptors overlap in guest memory. A write/atomic through one
     // must be visible to reads through the other descriptor.
