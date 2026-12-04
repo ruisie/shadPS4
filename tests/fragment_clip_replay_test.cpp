@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <cassert>
+#include <iostream>
+#include "shader_recompiler/fragment_clip_replay.h"
+
+namespace R=Shader::Replay;
+namespace F=Shader::Fragment;
+using R::Word;
+static R::VertexOutput V(float x,float y,float z,float w,Word tag) {
+    R::VertexOutput v;
+    v.position={std::bit_cast<Word>(x),std::bit_cast<Word>(y),
+                std::bit_cast<Word>(z),std::bit_cast<Word>(w)};
+    v.parameters.push_back({32,3,{std::bit_cast<Word>(x/w),tag,0,0}});
+    return v;
+}
+
+int main() {
+    const R::Viewport vp{4,4,1,4,4,0};
+    const auto a=V(-1,-1,0.5f,1,17),b=V(2,-1,0.5f,1,29);
+    const auto c=V(2,1,0.5f,1,43),d=V(-1,1,0.5f,1,59);
+    const std::array<R::VertexOutput,3> originals[]={{a,b,c},{a,c,d}};
+    const F::Point samples[]={{128,128},{64,64},{192,192}};
+    std::array<Word,64*3> coverage{};
+    std::size_t checks=0;
+    for(const auto& orig:originals) {
+        auto clipped=R::ClipPrimitive(orig,1,vp);
+        assert(clipped.status==F::RasterStatus::Success);
+        for(const auto& tri:clipped.triangles) {
+            for(int y=0;y<8;y+=2)for(int x=0;x<8;x+=2) {
+                auto q=F::RasterizeQuad(tri.raster,{1,0,0,tri.subprimitive},x,y,{0,0,8,8},samples,7);
+                assert(q.status!=F::RasterStatus::InvalidInput);
+                for(const auto& lane:q.quad.lanes) {
+                    for(Word s=0;s<3;++s) {
+                        if(!(lane.coverage&(1u<<s)))continue;
+                        ++coverage[(lane.y*8+lane.x)*3+s];
+                        const F::Point p{lane.x*256+samples[s].x,lane.y*256+samples[s].y};
+                        const R::Interpolant varying{3,32,0,F::Interpolation::Linear};
+                        const auto value=R::ReadInterpolant(orig,tri,varying,p);
+                        const float expected=static_cast<float>((p.x/256.0-4)/4);
+                        assert(value&&std::abs(std::bit_cast<float>(*value)-expected)<1e-6f);
+                        const auto flat=R::ReadInterpolant(orig,tri,{4,32,1,F::Interpolation::Flat},p);
+                        assert(flat==orig[1].parameters[0].values[1]);
+                        ++checks;
+                    }
+                }
+            }
+        }
+    }
+    for(Word n:coverage)assert(n==1);
+    // Nonuniform W: the same clipped point has distinct linear/perspective
+    // coefficients. Flat data preserves the original provoking vertex even
+    // when that vertex itself is clipped away.
+    const std::array<R::VertexOutput,3> orig{V(0,0,0.5f,1,1),V(4,0,1,2,2),V(0,2,0.5f,1,3)};
+    const auto clipped=R::ClipPrimitive(orig,1,vp);
+    assert(clipped.status==F::RasterStatus::Success);
+    bool different=false;
+    for(const auto& tri:clipped.triangles) {
+        const F::Point p{5*256,5*256};
+        auto linear=R::OriginalWeights(tri,p,F::Interpolation::Linear);
+        auto perspective=R::OriginalWeights(tri,p,F::Interpolation::Perspective);
+        assert(linear&&perspective);
+        double l=0,per=0;
+        for(Word k=0;k<3;++k){l+=(*linear)[k];per+=(*perspective)[k];}
+        assert(std::abs(l-1)<1e-12&&std::abs(per-1)<1e-12);
+        different|=std::abs((*linear)[1]-(*perspective)[1])>1e-4;
+        assert(R::ReadInterpolant(orig,tri,{3,32,1,F::Interpolation::Flat},p)==2);
+    }
+    assert(different);
+    auto out=orig;
+    for(auto& v:out)v.position[2]=std::bit_cast<Word>(-2.f);
+    assert(R::ClipPrimitive(out,0,vp).status==F::RasterStatus::Empty);
+    for(auto& v:out)v.position[2]=std::bit_cast<Word>(-0.25f);
+    assert(R::ClipPrimitive(out,0,vp).status==F::RasterStatus::Empty);
+    assert(R::ClipPrimitive(out,0,vp,{R::ClipDepth::NegativeOneToOne}).status==
+           F::RasterStatus::Success);
+    std::cout<<"Clipped primitive coverage/interpolation checks: "<<checks<<'\n';
+}

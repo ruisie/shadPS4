@@ -1075,6 +1075,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/virtual_compute_inputs.h
                       src/shader_recompiler/virtual_float32.h
                       src/shader_recompiler/fragment_quad.h
+                      src/shader_recompiler/fragment_clip_replay.h
                       src/shader_recompiler/fragment_raster_gpu_abi.h
                       src/shader_recompiler/fragment_merger.h
                       src/shader_recompiler/fragment_merger_gpu_abi.h

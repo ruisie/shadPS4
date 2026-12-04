@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
+#include "shader_recompiler/fragment_clip_replay.h"
 #include "shader_recompiler/tessellation_geometry.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_stage_replay.h"
@@ -407,7 +408,12 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         {Op::VImm, 4, 0, 0, std::bit_cast<Word>(0.5f)},
         {Op::VImm, 5, 0, 0, std::bit_cast<Word>(1.f)},
         {Op::Export, 12, 15, 0, 0x05040100u},
-        {Op::Export, 32, 3, 1, 0x00000302u},
+        {Op::Export, 32, 3, 0, 0x00000302u},
+        {Op::VImm, 6, 0, 0, std::bit_cast<Word>(0.25f)},
+        {Op::VImm, 7, 0, 0, std::bit_cast<Word>(0.5f)},
+        {Op::VImm, 8, 0, 0, std::bit_cast<Word>(0.75f)},
+        {Op::VImm, 9, 0, 0, std::bit_cast<Word>(1.f)},
+        {Op::Export, 33, 15, 1, 0x09080706u},
         {Op::Halt},
     };
     const Word budget[] = {1, 1, 16};
@@ -420,7 +426,7 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         checks += Compare(device, vm, plan.waves[w].count, tes, *group, budget, Status::Halted,
                           &states[w]);
     }
-    const Word parameters[] = {32};
+    const Word parameters[] = {32,33};
     auto vertices = R::GatherTesOutputs(plan, states, parameters);
     assert(vertices && vertices->size() == plan.invocations.size());
     for (const auto& vertex : *vertices) {
@@ -443,8 +449,13 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     std::array<unsigned, size * size> coverage{};
     std::uint64_t ordinal = 0;
     for (const auto& primitive : plan.primitives) {
-        auto triangle = R::SetupReplayTriangle(primitive, *vertices, viewport);
-        assert(triangle);
+        std::array<R::VertexOutput,3> original{
+            (*vertices)[primitive.output_slots[0]],(*vertices)[primitive.output_slots[1]],
+            (*vertices)[primitive.output_slots[2]]};
+        const auto clipped=R::ClipPrimitive(original,primitive.provoking_slot,viewport);
+        assert(clipped.status==F::RasterStatus::Success&&clipped.triangles.size()==1);
+        const auto& clipped_triangle=clipped.triangles[0];
+        const auto* triangle=&clipped_triangle.raster;
         std::vector<F::Gpu::QuadOrigin> origins;
         for (int y = 0; y < size; y += 2) {
             for (int x = 0; x < size; x += 2) {
@@ -458,15 +469,11 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(raster_checks == origins.size() * 4);
         const auto wave_plan = F::PackWaves(quads, 16, false);
         assert(wave_plan.status == F::RasterStatus::Success);
-        const Instruction fs[] = {
-            {Op::VImm, 3, 0, 0, std::bit_cast<Word>(0.25f)},
-            {Op::VImm, 4, 0, 0, std::bit_cast<Word>(0.5f)},
-            {Op::VImm, 5, 0, 0, std::bit_cast<Word>(0.75f)},
-            {Op::VImm, 6, 0, 0, std::bit_cast<Word>(1.f)},
-            {Op::Export, 0, 15, 1, 0x06050403u}, {Op::Halt},
-        };
+        const Instruction fs[] = {{Op::Export, 0, 15, 1, 0x06050403u}, {Op::Halt}};
+        const R::Interpolant inputs[]={{3,33,0},{4,33,1},{5,33,2},{6,33,3}};
         for (const auto& wave : wave_plan.waves) {
-            auto group = R::PrepareFragmentWave(quads, wave, {0, 1, 2}, {}, false);
+            auto group = R::PrepareInterpolatedFragmentWave(quads,wave,{0,1,2},{},original,
+                clipped_triangle,inputs,samples,false);
             assert(group);
             std::vector<Word> state;
             checks += Compare(device, vm, wave.quad_count * 4, fs, *group, budget, Status::Halted,
