@@ -8,6 +8,23 @@ using namespace Shader::Fragment;
 
 int main() {
     std::uint64_t checks = 0;
+    // Check sparse guest factor mapping without relying on enum ordinal equality.
+    for (Raw code = 0; code < 32; ++code) {
+        const auto factor = DecodeSingleSourceBlendFactor(code);
+        assert(factor.has_value() ==
+               (code <= 10 || code == 13 || code == 14 || code == 19 || code == 20));
+        ++checks;
+    }
+    assert(DecodeSingleSourceBlendFactor(13) == BlendFactor::ConstantColor);
+    assert(DecodeSingleSourceBlendFactor(14) == BlendFactor::OneMinusConstantColor);
+    assert(DecodeSingleSourceBlendFactor(19) == BlendFactor::ConstantAlpha);
+    assert(DecodeSingleSourceBlendFactor(20) == BlendFactor::OneMinusConstantAlpha);
+    const auto rgb = DecodeSingleSourceBlendEquation(4, 5, 0);
+    const auto alpha = DecodeSingleSourceBlendEquation(1, 0, 4);
+    assert(rgb && rgb->src == BlendFactor::SrcAlpha && rgb->dst == BlendFactor::OneMinusSrcAlpha);
+    assert(alpha && alpha->op == BlendOp::ReverseSubtract);
+    assert(!DecodeSingleSourceBlendEquation(15, 1, 0));
+    assert(!DecodeSingleSourceBlendEquation(1, 0, 5));
     // Exhaust every ROP3 truth table over all binary input combinations.
     for (Raw op = 0; op < 256; ++op) {
         for (Raw b = 0; b < 2; ++b) {

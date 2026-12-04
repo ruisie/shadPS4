@@ -492,6 +492,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto& vp = regs.viewport_control;
     // Initial production adapter: one uncompressed RGBA8 attachment, no
     // depth/stencil, no memory side effects, no other graphics stages.
+    // Single-source blending uses the ordered candidate merger.
     if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs || regs.vgt_strmout_config.raw ||
         !regs.num_indices || regs.num_indices > 4096 || regs.num_instances.NumInstances() > 16 ||
         !cb || cb.NumSamples() != 1 || cb.BaseSlice() || cb.NumSlices() != 1 ||
@@ -502,7 +503,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         cb.info.round_mode != AmdGpu::ColorBuffer::RoundMode::ByHalf ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
-        regs.color_control.degamma_enable || regs.blend_control[0].enable ||
+        regs.color_control.degamma_enable ||
         (regs.color_target_mask.raw & ~15u) || (regs.color_shader_mask.raw & ~15u) ||
         !(regs.color_target_mask.raw & regs.color_shader_mask.raw & 15u) ||
         regs.color_export_format.GetFormat(0) != AmdGpu::ShaderExportFormat::ABGR_32 ||
@@ -522,6 +523,37 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         out.use_vtx_gs_cut_flag || vp.xy_transformed || vp.z_transformed || vp.w_transformed ||
         regs.viewports[0].xscale == 0 || regs.ps_input_ena != regs.ps_input_addr) {
         return false;
+    }
+    // Translate the guest's sparse blend encodings before any attachment work.
+    // Dual-source exports and separately scaled alpha MIN/MAX remain unsupported.
+    F::MergerState merge;
+    auto& target = merge.targets[0];
+    target.format = F::ColorFormat::Unorm8;
+    target.write_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw & 15u;
+    const auto& blend = regs.blend_control[0];
+    if (blend.enable) {
+        const auto decode = [](auto src, auto dst, auto op) {
+            return F::DecodeSingleSourceBlendEquation(static_cast<u32>(src),
+                                                      static_cast<u32>(dst),
+                                                      static_cast<u32>(op));
+        };
+        const auto rgb = decode(blend.color_src_factor, blend.color_dst_factor, blend.color_func);
+        const auto alpha = blend.separate_alpha_blend
+                               ? decode(blend.alpha_src_factor, blend.alpha_dst_factor,
+                                        blend.alpha_func)
+                               : rgb;
+        if (!rgb || !alpha || (blend.NeedsSelfScale() && blend.separate_alpha_blend)) {
+            return false;
+        }
+        target.blend = true;
+        target.separate_alpha = blend.separate_alpha_blend;
+        target.scaled_minmax = blend.NeedsSelfScale();
+        target.rgb = *rgb;
+        target.alpha = *alpha;
+        merge.blend_constant = regs.blend_constants;
+        if (!F::ValidState(merge)) {
+            return false;
+        }
     }
     R::TriangleDrawInput draw;
     switch (regs.primitive_type) {
@@ -750,9 +782,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         viewport, clip, {sc.top_left_x, sc.top_left_y, sc.bottom_right_x, sc.bottom_right_y},
         samples,  1,    width,
         height};
-    F::MergerState merge;
-    merge.targets[0].format = F::ColorFormat::Unorm8;
-    merge.targets[0].write_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw & 15u;
 
     const auto limits =
         static_cast<VkPhysicalDeviceLimits>(instance.GetPhysicalDevice().getProperties().limits);

@@ -182,6 +182,34 @@ struct ColorTarget {
     RawColor brush{};
 };
 
+// Liverpool CB_BLEND_CONTROL factors are sparse, unlike the portable enum.
+// The single-export replay path must reject dual-source factors rather than
+// treating the unavailable second export as zero.
+constexpr std::optional<BlendFactor> DecodeSingleSourceBlendFactor(Raw value) {
+    if (value <= 10)
+        return static_cast<BlendFactor>(value);
+    switch (value) {
+    case 13:
+        return BlendFactor::ConstantColor;
+    case 14:
+        return BlendFactor::OneMinusConstantColor;
+    case 19:
+        return BlendFactor::ConstantAlpha;
+    case 20:
+        return BlendFactor::OneMinusConstantAlpha;
+    default:
+        return std::nullopt;
+    }
+}
+
+constexpr std::optional<BlendEquation> DecodeSingleSourceBlendEquation(Raw src, Raw dst, Raw op) {
+    const auto s = DecodeSingleSourceBlendFactor(src);
+    const auto d = DecodeSingleSourceBlendFactor(dst);
+    if (!s || !d || op > static_cast<Raw>(BlendOp::ReverseSubtract))
+        return std::nullopt;
+    return BlendEquation{*s, *d, static_cast<BlendOp>(op)};
+}
+
 constexpr unsigned TargetCount = 8;
 
 enum class Schedule : std::uint8_t {
