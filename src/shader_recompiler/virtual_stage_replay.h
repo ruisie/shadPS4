@@ -16,11 +16,22 @@ namespace Gpu = Virtual::Gpu;
 
 // Stage input values whose guest identity is not inferable from geometry
 // are explicit inputs. In particular relative_patch is not silently zeroed.
+struct OffchipBinding {
+    std::array<Word, 4> descriptor{};
+    Word sgpr{}, scalar_base{};
+    bool operator==(const OffchipBinding&) const = default;
+};
+struct OffchipContext {
+    OffchipBinding binding;
+    std::span<const Word> words;
+};
+
 struct TesContext {
     Tessellation::PatchIdentity patch;
     Word relative_patch{};
     std::span<const Word> user_data;
     std::span<const Gpu::LdsWord> lds{};
+    std::optional<OffchipContext> offchip{};
 };
 
 inline std::optional<WorkgroupState> PrepareTesWave(const Tessellation::ReplayPlan& plan,

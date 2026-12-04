@@ -785,6 +785,55 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     auto grouped_fb=initial_fb;
     assert(R::ExecutePatchTriangleDraw(grouped,tes,parameters,{},fragment,draw_raster,merger,
         grouped_fb,backend,false,{},&geometry,2).status==R::DrawStatus::Success);
+    // Off-chip memory is not an LDS address alias: write a dword above
+    // the on-chip 64 KiB limit, preserve it through HS, and consume it in TES.
+    constexpr Word off_addr=65536,off_index=off_addr/4;
+    constexpr Word immediate_base=128u<<15;
+    const Word half=std::bit_cast<Word>(0.5f);
+    const Instruction off_ls[]={
+        {Op::VImm,0,0,0,off_addr},{Op::VImm,1,0,0,half},
+        {Op::PatchMemoryTransfer,1,0,0,immediate_base|16384u},{Op::Halt}};
+    const Instruction off_hs[]={
+        {Op::VImm,0,0,0,off_addr},
+        {Op::PatchMemoryTransfer,5,0,8,immediate_base},
+        {Op::PatchMemoryTransfer,5,0,8,immediate_base|16384u},
+        {Op::VImm,0,0,0,0},{Op::VImm,1,0,0,one},{Op::VImm,2,0,0,one},
+        {Op::VImm,3,0,0,one},{Op::VImm,4,0,0,one},
+        {Op::TessFactorStore,1,0,0,(3u<<12)|(4u<<14)},
+        {Op::TessFactorStore,1,0,0,16u|(1u<<12)|(4u<<14)},{Op::Halt}};
+    const R::PatchRegister off_ls_inputs[]={{0,0,5,true},{0,1,6,true},{0,2,7,true},{0,3,8,true}};
+    const R::PatchRegister off_hs_inputs[]={
+        {0,0,1,true},{0,1,2,true},{0,2,3,true},{0,3,4,true},{0,4,128,true},
+        {0,8,5,true},{0,9,6,true},{0,10,7,true},{0,11,8,true}};
+    const Word off_tes_user[]={5,6,7,8};
+    auto off_patch=exported_patch;
+    off_patch.local={off_ls,1,off_ls_inputs};
+    off_patch.hull={off_hs,1,off_hs_inputs};
+    off_patch.lds_words=1;
+    off_patch.tes_user_data=off_tes_user;
+    off_patch.offchip=R::OffchipSurface{off_index+1,
+        R::OffchipBinding{{5,6,7,8},0,0},R::OffchipBinding{{5,6,7,8},8,0},
+        R::OffchipBinding{{5,6,7,8},0,0}};
+    const auto off_evaluated=R::EvaluatePatch(off_patch,backend,64);
+    assert(off_evaluated.status==R::DrawStatus::Success&&
+           off_evaluated.offchip_words[2+2*off_index]==half&&
+           off_evaluated.offchip_words[3+2*off_index]==1);
+    auto off_tes=std::vector<Instruction>(std::begin(tes),std::end(tes));
+    off_tes[0]={Op::VImm,4,0,0,off_addr};
+    off_tes.insert(off_tes.begin()+1,{Op::PatchMemoryTransfer,4,4,0,immediate_base});
+    auto off_fb=initial_fb;
+    assert(R::ExecutePatchTriangleDraw(std::span{&off_patch,1},off_tes,parameters,{},
+        fragment,draw_raster,merger,off_fb,backend,false,{},&geometry).status==
+        R::DrawStatus::Success);
+    for(Word i=0;i<off_fb.size();++i)
+        assert(off_fb[i].colors==framebuffer[i].colors&&off_fb[i].depth==framebuffer[i].depth);
+    off_tes[0].imm=off_addr-4;
+    off_fb=initial_fb;
+    assert(R::ExecutePatchTriangleDraw(std::span{&off_patch,1},off_tes,parameters,{},
+        fragment,draw_raster,merger,off_fb,backend,false,{},&geometry).status!=
+        R::DrawStatus::Success);
+    for(Word i=0;i<off_fb.size();++i)
+        assert(off_fb[i].colors==initial_fb[i].colors&&off_fb[i].depth==initial_fb[i].depth);
     // LS/HS/TES and GS are part of the same transaction, including a late
     // GS rejection. No earlier patch or triangle may commit framebuffer effects.
     auto compound_fb = initial_fb;

@@ -176,7 +176,9 @@ struct ReadOnlyBufferSet {
             return false;
         Word seen = 0;
         for (const auto& b : bindings) {
-            if (b.kind > Virtual::ResourceKind::GeometryStream ||
+            if (b.kind > Virtual::ResourceKind::PatchMemoryRead ||
+                b.kind == Virtual::ResourceKind::ImageWriteLow ||
+                b.kind == Virtual::ResourceKind::ImageWriteHigh ||
                 b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
                 (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
                 b.count > storage.size() - b.first)
@@ -186,33 +188,52 @@ struct ReadOnlyBufferSet {
         return true;
     }
 
-    // Only one explicitly private output surface may change. Reject all
-    // other memory mutations and any read-only binding that aliases it.
-    bool AcceptOutput(std::span<const Word> actual, std::span<Word> factors = {}) const {
-        if (actual.size() != storage.size())
+    // Only explicitly private output surfaces may change. Validate every
+    // interval and all immutable headers before publishing any output.
+    // Output order is binding order, not storage-address order.
+    bool AcceptOutput(std::span<const Word> actual, std::span<Word> output = {}) const {
+        if (!Valid() || actual.size() != storage.size())
             return false;
         const auto writable = [](const auto& b) {
             return b.kind == Virtual::ResourceKind::TessFactors ||
-                   b.kind == Virtual::ResourceKind::GeometryStream;
+                   b.kind == Virtual::ResourceKind::GeometryStream ||
+                   b.kind == Virtual::ResourceKind::PatchMemory;
         };
-        const auto factor = std::ranges::find_if(bindings, writable);
-        if (factor == bindings.end())
-            return factors.empty() && std::equal(actual.begin(), actual.end(), storage.begin());
-        if (factor->count != factors.size() || factor->count < 2 || factor->first > actual.size() ||
-            factor->count > actual.size() - factor->first)
-            return false;
-        const auto end = factor->first + factor->count;
+        std::vector<const Gpu::RawBinding*> surfaces;
+        std::size_t count = 0;
         for (const auto& binding : bindings) {
-            if (&binding != &*factor &&
-                (writable(binding) ||
-                 (binding.first < end && factor->first < binding.first + binding.count)))
+            if (!writable(binding))
+                continue;
+            if (binding.count < 2 || binding.count > output.size() - count)
                 return false;
+            for (const auto& other : bindings)
+                if (&binding != &other && other.first < binding.first + binding.count &&
+                    binding.first < other.first + other.count)
+                    return false;
+            surfaces.push_back(&binding);
+            count += binding.count;
         }
-        if (!std::equal(actual.begin(), actual.begin() + factor->first + 2, storage.begin()) ||
-            !std::equal(actual.begin() + end, actual.end(), storage.begin() + end))
+        if (count != output.size())
             return false;
-        const auto output = actual.subspan(factor->first, factor->count);
-        std::copy(output.begin(), output.end(), factors.begin());
+        std::ranges::sort(surfaces, {}, [](const auto* b) { return b->first; });
+        std::size_t cursor = 0;
+        for (const auto* surface : surfaces) {
+            const auto start = surface->first;
+            if (!std::equal(actual.begin() + cursor, actual.begin() + start + 2,
+                            storage.begin() + cursor))
+                return false;
+            cursor = start + surface->count;
+        }
+        if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
+            return false;
+        cursor = 0;
+        for (const auto& binding : bindings) {
+            if (!writable(binding))
+                continue;
+            const auto words = actual.subspan(binding.first, binding.count);
+            std::copy(words.begin(), words.end(), output.begin() + cursor);
+            cursor += binding.count;
+        }
         return true;
     }
 
@@ -221,6 +242,23 @@ struct ReadOnlyBufferSet {
                                    [=](const auto& b) { return b.sgpr == sgpr && b.kind == kind; });
     }
 };
+
+inline bool AppendOffchip(std::vector<Gpu::RawBinding>& bindings, std::vector<Word>& storage,
+                          const OffchipBinding& binding, std::span<const Word> words,
+                          bool writable) {
+    if (words.size() < 2 || !words[1] || words[1] > 262144 ||
+        words.size() != 2 + 2 * std::uint64_t{words[1]} ||
+        storage.size() > 1024 * 1024 - words.size() ||
+        binding.sgpr > Virtual::ScalarRegisters - 4 || binding.sgpr % 4)
+        return false;
+    const Word first = static_cast<Word>(storage.size());
+    storage.insert(storage.end(), words.begin(), words.end());
+    storage[first] = binding.scalar_base;
+    bindings.push_back({binding.descriptor, first, static_cast<Word>(words.size()), binding.sgpr,
+                        writable ? Virtual::ResourceKind::PatchMemory
+                                 : Virtual::ResourceKind::PatchMemoryRead});
+    return ReadOnlyBufferSet{bindings, storage}.Valid();
+}
 
 struct VertexStage {
     std::span<const Virtual::Instruction> code;
@@ -282,6 +320,11 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::GeometryRead:
         case Op::GeometryEmit:
             if (!geometry || fragment)
+                return false;
+            break;
+        case Op::PatchMemoryTransfer:
+            if (fragment || local == LocalMemoryAccess::None ||
+                (local == LocalMemoryAccess::Read && (inst.imm & 16384u)))
                 return false;
             break;
         case Op::TessFactorStore:
@@ -347,7 +390,8 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
 }
 
 inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code,
-                                      const ReadOnlyBufferSet& resources) {
+                                      const ReadOnlyBufferSet& resources,
+                                      bool deferred_offchip = false) {
     if (!resources.Valid())
         return false;
     for (const auto& inst : code) {
@@ -357,6 +401,12 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
             return false;
         if (inst.op == Op::GeometryEmit &&
             !resources.Contains(inst.b, Virtual::ResourceKind::GeometryStream))
+            return false;
+        if (inst.op == Op::PatchMemoryTransfer &&
+            !resources.Contains(inst.b, Virtual::ResourceKind::PatchMemory) &&
+            ((inst.imm & 16384u) ||
+             (!deferred_offchip &&
+              !resources.Contains(inst.b, Virtual::ResourceKind::PatchMemoryRead))))
             return false;
         if (inst.op == Op::TessFactorStore &&
             !resources.Contains(inst.b, Virtual::ResourceKind::TessFactors))
@@ -936,7 +986,7 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read) ||
-        !ReadOnlyBuffersAdmissible(tes.code, tes.resources) ||
+        !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true) ||
         !ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
@@ -987,7 +1037,19 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         auto group = PrepareTesWave(plan, w, tes.wave_contexts[w], false);
         if (!group)
             return {DrawStatus::InvalidInput};
-        const auto packed = backend.Execute(*group, tes.code, limits.instructions, tes.resources);
+        auto resources = tes.resources;
+        std::vector<Gpu::RawBinding> bindings;
+        std::vector<Word> storage;
+        if (const auto& offchip = tes.wave_contexts[w].offchip) {
+            bindings.assign(resources.bindings.begin(), resources.bindings.end());
+            storage.assign(resources.storage.begin(), resources.storage.end());
+            if (!AppendOffchip(bindings, storage, offchip->binding, offchip->words, false))
+                return {DrawStatus::InvalidInput};
+            resources = {bindings, storage};
+        }
+        if (!ReadOnlyBuffersAdmissible(tes.code, resources))
+            return {DrawStatus::UnsupportedStage};
+        const auto packed = backend.Execute(*group, tes.code, limits.instructions, resources);
         if (!packed)
             return {DrawStatus::ShaderFailed};
         for (Word lane = 0; lane < wave.count; ++lane) {
@@ -1074,6 +1136,12 @@ struct FactorSurface {
     Word count{};
 };
 
+struct OffchipSurface {
+    Word words{};
+    std::optional<OffchipBinding> local, hull, tes;
+    bool operator==(const OffchipSurface&) const = default;
+};
+
 struct PatchWork {
     Tessellation::TessInput mode;
     PatchStage local;
@@ -1085,6 +1153,7 @@ struct PatchWork {
     Word relative_patch{};
     std::span<const Word> tes_user_data{};
     std::optional<FactorSurface> factor_surface{};
+    std::optional<OffchipSurface> offchip{};
 };
 
 inline std::optional<WorkgroupState> PreparePatchGroup(const PatchStage& stage, Word lds_words,
@@ -1144,6 +1213,7 @@ struct PatchEvaluation {
     Tessellation::TessInput factors;
     std::vector<Gpu::LdsWord> lds;
     std::vector<Word> factor_words;
+    std::vector<Word> offchip_words;
 };
 
 inline bool ExtractPatchFactors(const PatchWork& patch, PatchEvaluation& result,
@@ -1228,29 +1298,67 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         factor_output.resize(count);
         hull_resources = {hull_bindings, hull_storage};
     }
-    if (!admissible(patch.local, patch.local.resources, false) ||
-        !admissible(patch.hull, hull_resources, patch.factor_surface.has_value()))
+    auto local_resources = patch.local.resources;
+    std::vector<Gpu::RawBinding> local_bindings;
+    std::vector<Word> local_storage, offchip_words, local_output;
+    if (patch.offchip) {
+        if (!patch.offchip->words || patch.offchip->words > 262144)
+            return fail(DrawStatus::InvalidInput);
+        offchip_words.resize(2 + 2 * patch.offchip->words);
+        offchip_words[1] = patch.offchip->words;
+        if (patch.offchip->local) {
+            local_bindings.assign(local_resources.bindings.begin(), local_resources.bindings.end());
+            local_storage.assign(local_resources.storage.begin(), local_resources.storage.end());
+            if (!AppendOffchip(local_bindings, local_storage, *patch.offchip->local,
+                               offchip_words, true))
+                return fail(DrawStatus::InvalidInput);
+            local_output.resize(offchip_words.size());
+            local_resources = {local_bindings, local_storage};
+        }
+    }
+    if (!admissible(patch.local, local_resources, false))
         return fail(DrawStatus::UnsupportedStage);
     auto local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
     if (!local)
         return fail(DrawStatus::InvalidInput);
-    const auto ls = backend.Execute(*local, patch.local.code, budget, patch.local.resources);
+    const auto ls = backend.Execute(*local, patch.local.code, budget, local_resources, local_output);
     if (!ls)
         return fail(DrawStatus::ShaderFailed);
+    if (!local_output.empty())
+        offchip_words = std::move(local_output);
+    const auto factor_count = factor_output.size();
+    std::vector<Word> hull_output(factor_count);
+    if (patch.offchip && patch.offchip->hull) {
+        if (!patch.factor_surface) {
+            hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
+            hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
+        }
+        if (!AppendOffchip(hull_bindings, hull_storage, *patch.offchip->hull,
+                           offchip_words, true))
+            return fail(DrawStatus::InvalidInput);
+        hull_output.resize(factor_count + offchip_words.size());
+        hull_resources = {hull_bindings, hull_storage};
+    }
+    if (!admissible(patch.hull, hull_resources, patch.factor_surface.has_value()))
+        return fail(DrawStatus::UnsupportedStage);
     const auto payload = ReadPatchLds(*ls, patch.local.invocations, patch.lds_words);
     if (!payload)
         return fail(DrawStatus::ShaderFailed);
     auto hull = PreparePatchGroup(patch.hull, patch.lds_words, *payload);
     if (!hull)
         return fail(DrawStatus::InvalidInput);
-    const auto hs = backend.Execute(*hull, patch.hull.code, budget, hull_resources, factor_output);
+    const auto hs = backend.Execute(*hull, patch.hull.code, budget, hull_resources, hull_output);
     if (!hs)
         return fail(DrawStatus::ShaderFailed);
     auto lds = ReadPatchLds(*hs, patch.hull.invocations, patch.lds_words);
     if (!lds)
         return fail(DrawStatus::ShaderFailed);
+    std::copy_n(hull_output.begin(), factor_count, factor_output.begin());
+    if (patch.offchip && patch.offchip->hull)
+        offchip_words.assign(hull_output.begin() + factor_count, hull_output.end());
     PatchEvaluation result;
     result.lds = std::move(*lds);
+    result.offchip_words = std::move(offchip_words);
     if (!ExtractPatchFactors(patch, result, factor_output))
         return fail(DrawStatus::InvalidInput);
     result.factor_words = std::move(factor_output);
@@ -1317,7 +1425,8 @@ std::optional<std::vector<PatchEvaluation>> EvaluatePatchResidency(
             patch.factor_surface->sgpr != first.factor_surface->sgpr ||
             patch.factor_surface->scalar_offset != first.factor_surface->scalar_offset ||
             patch.factor_surface->count != first.factor_surface->count ||
-            patch.lds_words != first.lds_words || !patch.initial_lds.empty() ||
+            patch.lds_words != first.lds_words || patch.offchip != first.offchip ||
+            !patch.initial_lds.empty() ||
             !same_stage(first.local, patch.local) || !same_stage(first.hull, patch.hull) ||
             !append(patch.local, ls_count, ls_scalar, ls_inputs, i == 0) ||
             !append(patch.hull, hs_count, hs_scalar, hs_inputs, i == 0))
@@ -1346,6 +1455,7 @@ std::optional<std::vector<PatchEvaluation>> EvaluatePatchResidency(
     for (Word i = 0; i < patches.size(); ++i) {
         PatchEvaluation entry;
         entry.lds = shared.lds;
+        entry.offchip_words = shared.offchip_words;
         if (!ExtractPatchFactors(patches[i], entry, shared.factor_words,
                                  i * first.factor_surface->count))
             return std::nullopt;
@@ -1373,7 +1483,7 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
         !patches_per_residency || patches_per_residency > 128)
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes_code, false, {}, true, LocalMemoryAccess::Read) ||
-        !ReadOnlyBuffersAdmissible(tes_code, tes_resources) ||
+        !ReadOnlyBuffersAdmissible(tes_code, tes_resources, true) ||
         tes_code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};
     std::vector<PatchEvaluation> evaluations;
@@ -1385,6 +1495,8 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
     // Account for all retained LDS snapshots before allocating a residency.
     for (const auto& patch : patches) {
         retained_lds += std::uint64_t{patch.lds_words} * sizeof(Gpu::LdsWord);
+        if (patch.offchip)
+            retained_lds += (2 + 2 * std::uint64_t{patch.offchip->words}) * sizeof(Word);
         if (retained_lds > 64 * 1024 * 1024)
             return {DrawStatus::CapacityExceeded};
     }
@@ -1444,8 +1556,12 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
         if (found == patches.end())
             return {DrawStatus::InvalidInput};
         const auto index = static_cast<std::size_t>(found - patches.begin());
-        contexts.push_back(
-            {wave.patch, found->relative_patch, found->tes_user_data, evaluations[index].lds});
+        TesContext context{wave.patch, found->relative_patch, found->tes_user_data,
+                           evaluations[index].lds};
+        if (found->offchip && found->offchip->tes)
+            context.offchip = OffchipContext{*found->offchip->tes,
+                                            evaluations[index].offchip_words};
+        contexts.push_back(context);
     }
     const TessellationStage stage{tes_code, parameters, contexts, tes_resources};
     return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
