@@ -874,7 +874,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (inst.control.ds.gds || !Vector(dst) || !Vector(a))
                 return bad();
             op = {Op::Swizzle, dst.code, a.code, 0,
-                  Word{inst.control.ds.offset0} | (Word{inst.control.ds.offset1} << 8)};
+                  Word(inst.control.ds.offset0) | (Word(inst.control.ds.offset1) << 8)};
             break;
         case Opcode::DS_READ_B32:
         case Opcode::DS_WRITE_B32:
@@ -885,7 +885,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 (!write && !Vector(dst))) {
                 return bad();
             }
-            const auto offset = (Word{inst.control.ds.offset1} << 8) | inst.control.ds.offset0;
+            const auto offset = (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             op = {read    ? Op::LdsRead32
                   : write ? Op::LdsWrite32
                           : Op::LdsAtomicAdd32,
@@ -971,7 +971,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                        : !Vector(dst) || dst.code > VectorRegisters - regs * (dual ? 2 : 1)))
                 return bad();
             const Word flags =
-                Word{inst.control.ds.offset0} | (Word{inst.control.ds.offset1} << 8) |
+                Word(inst.control.ds.offset0) | (Word(inst.control.ds.offset1) << 8) |
                 (log_size << 16) | (Word{store} << 18) | (Word{sign} << 19) | (Word{dual} << 20) |
                 (Word{stride64} << 21) | (store && dual ? Word{second.code} << 24 : 0u);
             op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
@@ -1297,7 +1297,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 ((read || rtn) && (!Vector(dst) || dst.code > VectorRegisters - width)) ||
                 (cmp && (!Vector(b) || b.code > VectorRegisters - width)))
                 return bad();
-            const Word offset = (Word{inst.control.ds.offset1} << 8) | inst.control.ds.offset0;
+            const Word offset = (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             const Word flags = offset | (Word{wide} << 16) | (kind << 17) | (Word{rtn} << 19) |
                                (kind == 2 ? (static_cast<Word>(fn) << 20) : 0u) |
                                (cmp ? Word{b.code} << 24 : 0u);
@@ -1515,7 +1515,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (store)
                 result.write_buffer_mask |= 1u << (sharp / 4);
             op = {Op::BufferTransfer, b.code, a.code, sharp,
-                  Word{buf.offset} | (buf.idxen ? 4096u : 0u) | ((count - 1) << 13) |
+                  Word(buf.offset) | (buf.idxen ? 4096u : 0u) | ((count - 1) << 13) |
                       (store ? 32768u : 0u)};
             break;
         }

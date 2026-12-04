@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <string_view>
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -26,8 +28,6 @@
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
-#include <cstdlib>
-#include <string_view>
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -391,10 +391,10 @@ struct VirtualGraphicsBackend {
             return false;
         }
         auto& pool = runtime.GetStagingPool();
-        GraphicsStaging src{pool, pool.Request(input.size_bytes(), VideoCore::MemoryType::HostUncached,
-                                              4, true)};
-        GraphicsStaging dst{pool, pool.Request(output.size_bytes(), VideoCore::MemoryType::HostCached,
-                                              4, true)};
+        GraphicsStaging src{
+            pool, pool.Request(input.size_bytes(), VideoCore::MemoryType::HostUncached, 4, true)};
+        GraphicsStaging dst{
+            pool, pool.Request(output.size_bytes(), VideoCore::MemoryType::HostCached, 4, true)};
         if (!src.ref.mapped || !dst.ref.mapped) {
             return false;
         }
@@ -426,11 +426,11 @@ struct VirtualGraphicsBackend {
         runtime.AccessBuffer(dst.ref.buffer, dst.ref.offset, dst.ref.size,
                              vk::PipelineStageFlagBits2::eComputeShader,
                              vk::AccessFlagBits2::eShaderWrite);
-        const vk::MemoryBarrier2 output_barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-            .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+        const vk::MemoryBarrier2 output_barrier{.srcStageMask =
+                                                    vk::PipelineStageFlagBits2::eComputeShader,
+                                                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                                                .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                                .dstAccessMask = vk::AccessFlagBits2::eHostRead};
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &output_barrier});
         scheduler.Finish();
         dst.ref.Invalidate();
@@ -439,14 +439,15 @@ struct VirtualGraphicsBackend {
     }
 
     std::optional<std::vector<u32>> Execute(Shader::Virtual::WorkgroupState& group,
-        std::span<const Shader::Virtual::Instruction> code, u32 budget) {
+                                            std::span<const Shader::Virtual::Instruction> code,
+                                            u32 budget) {
         namespace V = Shader::Virtual;
         namespace G = V::Gpu;
         const u32 invocations = static_cast<u32>(std::popcount(group.Waves()[0].valid));
         auto state = G::PackWorkgroup(invocations, group, V::Status::Advanced);
         const auto program = G::PackProgram(code);
-        const G::Dispatch dispatch{G::AbiVersion, 1, invocations, 0,
-                                   static_cast<u32>(code.size()), budget, 0, 0, 0};
+        const G::Dispatch dispatch{G::AbiVersion, 1, invocations, 0, static_cast<u32>(code.size()),
+                                   budget,        0, 0,           0};
         if (!Run(wave, dispatch, program, state) ||
             state[0] != static_cast<u32>(V::Status::Halted)) {
             return std::nullopt;
@@ -454,7 +455,8 @@ struct VirtualGraphicsBackend {
         return state;
     }
 
-    Shader::Fragment::BatchResult Merge(const Shader::Fragment::MergerState& state,
+    Shader::Fragment::BatchResult Merge(
+        const Shader::Fragment::MergerState& state,
         std::span<Shader::Fragment::SampleState> samples,
         std::span<const Shader::Fragment::OrderedSampleEvent> events) {
         namespace F = Shader::Fragment;
@@ -490,12 +492,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto& vp = regs.viewport_control;
     // Initial production adapter: one uncompressed RGBA8 attachment, no
     // depth/stencil, no memory side effects, no other graphics stages.
-    if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs ||
-        regs.vgt_strmout_config.raw || !regs.num_indices ||
-        regs.num_indices > 4096 || regs.num_instances.NumInstances() > 16 ||
+    if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs || regs.vgt_strmout_config.raw ||
+        !regs.num_indices || regs.num_indices > 4096 || regs.num_instances.NumInstances() > 16 ||
         !cb || cb.NumSamples() != 1 || cb.BaseSlice() || cb.NumSlices() != 1 ||
-        cb.info.fast_clear || cb.info.compression || cb.info.dcc_enable ||
-        cb.CmaskAddress() || cb.FmaskAddress() || cb.attrib.force_dst_alpha_1 ||
+        cb.info.fast_clear || cb.info.compression || cb.info.dcc_enable || cb.CmaskAddress() ||
+        cb.FmaskAddress() || cb.attrib.force_dst_alpha_1 ||
         cb.info.comp_swap != AmdGpu::ColorBuffer::SwapMode::Standard ||
         cb.info.endian != AmdGpu::ColorBuffer::EndianSwap::None ||
         cb.info.round_mode != AmdGpu::ColorBuffer::RoundMode::ByHalf ||
@@ -513,23 +514,28 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         std::ranges::any_of(regs.aa_mask.pixel, [](u16 mask) { return !(mask & 1); }) ||
         cc.clip_disable || cc.user_clip_plane_enable || cc.dx_rasterization_kill ||
         cc.zclip_near_disable || cc.zclip_far_disable || cc.dx_linear_attr_clip_enable ||
-        pc.PolyMode() != AmdGpu::PolygonMode::Fill || pc.NeedsBias() ||
-        pc.enable_window_offset || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
-        out.clip_distance_enable || out.cull_distance_enable || out.vs_out_misc_enable ||
-        out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable || out.use_vtx_point_size ||
-        out.use_vtx_edge_flag || out.use_vtx_render_target_idx || out.use_vtx_viewport_idx ||
-        out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
-        vp.xy_transformed || vp.z_transformed || vp.w_transformed ||
-        regs.viewports[0].xscale == 0 ||
-        regs.ps_input_ena != regs.ps_input_addr) {
+        pc.PolyMode() != AmdGpu::PolygonMode::Fill || pc.NeedsBias() || pc.enable_window_offset ||
+        pc.persp_corr_dis || pc.multi_prim_ib_ena || out.clip_distance_enable ||
+        out.cull_distance_enable || out.vs_out_misc_enable || out.vs_out_ccdist0_enable ||
+        out.vs_out_ccdist1_enable || out.use_vtx_point_size || out.use_vtx_edge_flag ||
+        out.use_vtx_render_target_idx || out.use_vtx_viewport_idx || out.use_vtx_kill_flag ||
+        out.use_vtx_gs_cut_flag || vp.xy_transformed || vp.z_transformed || vp.w_transformed ||
+        regs.viewports[0].xscale == 0 || regs.ps_input_ena != regs.ps_input_addr) {
         return false;
     }
     R::TriangleDrawInput draw;
     switch (regs.primitive_type) {
-    case AmdGpu::PrimitiveType::TriangleList: draw.topology = R::Topology::TriangleList; break;
-    case AmdGpu::PrimitiveType::TriangleStrip: draw.topology = R::Topology::TriangleStrip; break;
-    case AmdGpu::PrimitiveType::TriangleFan: draw.topology = R::Topology::TriangleFan; break;
-    default: return false;
+    case AmdGpu::PrimitiveType::TriangleList:
+        draw.topology = R::Topology::TriangleList;
+        break;
+    case AmdGpu::PrimitiveType::TriangleStrip:
+        draw.topology = R::Topology::TriangleStrip;
+        break;
+    case AmdGpu::PrimitiveType::TriangleFan:
+        draw.topology = R::Topology::TriangleFan;
+        break;
+    default:
+        return false;
     }
     draw.strict = false; // Only reachable through explicit diagnostic opt-in.
     draw.vertex_count = regs.num_indices;
@@ -549,23 +555,25 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         if (params.code.empty() || params.code.size() > 4096) {
             return {};
         }
-        Shader::Gcn::GcnCodeSlice slice(params.code.data(), params.code.data() + params.code.size());
+        Shader::Gcn::GcnCodeSlice slice(params.code.data(),
+                                        params.code.data() + params.code.size());
         Shader::Gcn::GcnDecodeContext decoder;
         std::vector<Shader::Gcn::GcnInst> decoded;
         while (!slice.atEnd()) {
             decoded.push_back(decoder.decodeInstruction(slice));
         }
-        return V::CompileVirtualProgram(decoded, static_cast<u32>(pgm.settings.fp_round_mode32) |
-                       (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2), fragment);
+        return V::CompileVirtualProgram(decoded,
+                                        static_cast<u32>(pgm.settings.fp_round_mode32) |
+                                            (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
+                                        fragment);
     };
     const auto vs = compile(regs.vs_program, false), fs = compile(regs.ps_program, true);
     if (!vs || !fs || !R::ReplayShaderAdmissible(vs.code, false) ||
         !R::ReplayShaderAdmissible(fs.code, true)) {
         return false;
     }
-    if (std::ranges::any_of(fs.code, [](const auto& i) {
-            return i.op == V::Op::Export && i.dst != 0;
-        })) {
+    if (std::ranges::any_of(fs.code,
+                            [](const auto& i) { return i.op == V::Op::Export && i.dst != 0; })) {
         return false;
     }
 
@@ -603,8 +611,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         }
     }
     const auto& addr = regs.ps_input_addr;
-    if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena ||
-        addr.ancillary_ena || addr.pos_fixed_pt_ena) {
+    if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
+        addr.pos_fixed_pt_ena) {
         return false;
     }
     std::vector<R::BarycentricInput> barycentrics;
@@ -631,23 +639,32 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     builtin(addr.pos_y_float_ena, R::FragmentBuiltin::PositionY);
     builtin(addr.pos_z_float_ena, R::FragmentBuiltin::PositionZ);
     builtin(addr.pos_w_float_ena, R::FragmentBuiltin::PositionW);
-    builtin(addr.front_face_ena, regs.barycentric_control.front_face_all_bits ?
-            R::FragmentBuiltin::FrontFaceInteger : R::FragmentBuiltin::FrontFaceFloat);
+    builtin(addr.front_face_ena, regs.barycentric_control.front_face_all_bits
+                                     ? R::FragmentBuiltin::FrontFaceInteger
+                                     : R::FragmentBuiltin::FrontFaceFloat);
     builtin(addr.sample_coverage_ena, R::FragmentBuiltin::Coverage);
-    const R::VertexStage vertex{vs.code, std::span{regs.vs_program.user_data}.first(
-        regs.vs_program.settings.num_user_regs), parameters,
-        regs.vs_program.settings.vgpr_comp_cnt, regs.vgt_instance_step_rate_0,
+    const R::VertexStage vertex{
+        vs.code,
+        std::span{regs.vs_program.user_data}.first(regs.vs_program.settings.num_user_regs),
+        parameters,
+        regs.vs_program.settings.vgpr_comp_cnt,
+        regs.vgt_instance_step_rate_0,
         regs.vgt_instance_step_rate_1};
-    const R::FragmentStage fragment{fs.code, std::span{regs.ps_program.user_data}.first(
-        regs.ps_program.settings.num_user_regs), attributes, barycentrics, builtins, m0.value_or(0)};
+    const R::FragmentStage fragment{
+        fs.code,
+        std::span{regs.ps_program.user_data}.first(regs.ps_program.settings.num_user_regs),
+        attributes,
+        barycentrics,
+        builtins,
+        m0.value_or(0)};
 
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     auto& pool = runtime.GetStagingPool();
     const auto host_read = [&] {
         const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-            .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
         scheduler.CommandBuffer().pipelineBarrier2(
             {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         scheduler.Finish();
@@ -661,17 +678,18 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         if (regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32 ||
             regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
             regs.num_indices > regs.max_index_size || !base ||
-            offset > std::numeric_limits<VAddr>::max() - base ||
-            !IsMapped(base + offset, bytes)) {
+            offset > std::numeric_limits<VAddr>::max() - base || !IsMapped(base + offset, bytes)) {
             return false;
         }
         GraphicsStaging read{pool, pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
         if (!read.ref.mapped) {
             return false;
         }
-        const auto [source, source_offset] = buffer_cache.ObtainBuffer(
-            base + offset, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-        const vk::BufferCopy copy{.srcOffset = source_offset, .dstOffset = read.ref.offset, .size = bytes};
+        const auto [source, source_offset] =
+            buffer_cache.ObtainBuffer(base + offset, static_cast<u32>(bytes),
+                                      VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+        const vk::BufferCopy copy{
+            .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = bytes};
         scheduler.EndRendering();
         runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
         host_read();
@@ -702,11 +720,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     if (!pixels || pixels > bounds.samples || image.info.size.depth != 1 ||
         image.info.resources.layers != 1 || image.info.resources.levels != 1 ||
         image.info.guest_address != expected_image.guest_address ||
-        image.info.guest_size != expected_image.guest_size || image.info.size != expected_image.size ||
-        image.info.type != AmdGpu::ImageType::Color2D || !image.backing ||
-        image.backing->image.image_ci.format != vk::Format::eR8G8B8A8Unorm ||
-        image.backing->num_samples != 1 || image.info.num_samples != 1 || image.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
-        image.info.meta_info.cmask_addr || image.info.meta_info.fmask_addr) {
+        image.info.guest_size != expected_image.guest_size ||
+        image.info.size != expected_image.size || image.info.type != AmdGpu::ImageType::Color2D ||
+        !image.backing || image.backing->image.image_ci.format != vk::Format::eR8G8B8A8Unorm ||
+        image.backing->num_samples != 1 || image.info.num_samples != 1 ||
+        image.info.pixel_format != vk::Format::eR8G8B8A8Unorm || image.info.meta_info.cmask_addr ||
+        image.info.meta_info.fmask_addr) {
         return false;
     }
     auto sc = regs.GetCombinedScissor();
@@ -718,24 +737,25 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         sc.bottom_right_y = std::min(sc.bottom_right_y, s16(vsc.bottom_right_y));
     }
     const auto& v = regs.viewports[0];
-    const R::Viewport viewport{vp.xscale_enable ? v.xscale : 1.f,
-        vp.yscale_enable ? v.yscale : 1.f, vp.zscale_enable ? v.zscale : 1.f,
-        vp.xoffset_enable ? v.xoffset : 0.f, vp.yoffset_enable ? v.yoffset : 0.f,
-        vp.zoffset_enable ? v.zoffset : 0.f};
+    const R::Viewport viewport{
+        vp.xscale_enable ? v.xscale : 1.f,   vp.yscale_enable ? v.yscale : 1.f,
+        vp.zscale_enable ? v.zscale : 1.f,   vp.xoffset_enable ? v.xoffset : 0.f,
+        vp.yoffset_enable ? v.yoffset : 0.f, vp.zoffset_enable ? v.zoffset : 0.f};
     const R::ClipOptions clip{
-        cc.clip_space == AmdGpu::ClipSpace::MinusWToW ? R::ClipDepth::NegativeOneToOne :
-                                                      R::ClipDepth::ZeroToOne,
+        cc.clip_space == AmdGpu::ClipSpace::MinusWToW ? R::ClipDepth::NegativeOneToOne
+                                                      : R::ClipDepth::ZeroToOne,
         static_cast<R::CullMode>(pc.CullingMode()), pc.front_face == AmdGpu::FrontFace::Clockwise};
     const std::array<F::Point, 1> samples{{{F::Subpixel / 2, F::Subpixel / 2}}};
-    const R::DrawRasterState raster{viewport, clip,
-        {sc.top_left_x, sc.top_left_y, sc.bottom_right_x, sc.bottom_right_y},
-        samples, 1, width, height};
+    const R::DrawRasterState raster{
+        viewport, clip, {sc.top_left_x, sc.top_left_y, sc.bottom_right_x, sc.bottom_right_y},
+        samples,  1,    width,
+        height};
     F::MergerState merge;
     merge.targets[0].format = F::ColorFormat::Unorm8;
     merge.targets[0].write_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw & 15u;
 
-    const auto limits = static_cast<VkPhysicalDeviceLimits>(
-        instance.GetPhysicalDevice().getProperties().limits);
+    const auto limits =
+        static_cast<VkPhysicalDeviceLimits>(instance.GetPhysicalDevice().getProperties().limits);
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
     VirtualWaveReference wave;
@@ -745,18 +765,18 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return false;
     }
     VirtualGraphicsBackend backend{scheduler, runtime, wave, merger,
-        std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange)};
+                                   std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange)};
 
     // Attachment snapshot: all shader execution and merging are private.
     // A rejection can return to native graphics without repeating guest writes.
-    GraphicsStaging attachment{pool, pool.Request(pixels * 4, VideoCore::MemoryType::HostCached,
-                                                 4, true)};
+    GraphicsStaging attachment{
+        pool, pool.Request(pixels * 4, VideoCore::MemoryType::HostCached, 4, true)};
     if (!attachment.ref.mapped) {
         return false;
     }
     const vk::BufferImageCopy copy{.bufferOffset = attachment.ref.offset,
-        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .imageExtent = {width, height, 1}};
+                                   .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                   .imageExtent = {width, height, 1}};
     scheduler.EndRendering();
     runtime.DownloadImage(&image, attachment.ref.buffer, std::span{&copy, 1});
     host_read();
@@ -767,8 +787,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             framebuffer[i].colors[0][c] = attachment.ref.mapped[i * 4 + c];
         }
     }
-    const auto result = R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge,
-                                               framebuffer, backend, bounds);
+    const auto result =
+        R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer, backend, bounds);
     if (result.status != R::DrawStatus::Success) {
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;
@@ -782,10 +802,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     attachment.ref.Flush();
     (void)texture_cache.FindRenderTarget(image_id, desc);
     const vk::MemoryBarrier2 upload{.srcStageMask = vk::PipelineStageFlagBits2::eHost,
-        .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
-        .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
-    scheduler.CommandBuffer().pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &upload});
+                                    .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                                    .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
+    scheduler.CommandBuffer().pipelineBarrier2(
+        {.memoryBarrierCount = 1, .pMemoryBarriers = &upload});
     runtime.UploadImage(&image, attachment.ref.buffer, std::span{&copy, 1});
     image.InvalidateSubrects();
     scheduler.Finish();

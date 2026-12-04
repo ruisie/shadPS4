@@ -39,7 +39,7 @@ public:
             return false;
         }
         return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}),
-                             (params.samples - 1) / LocalSize + 1);
+                             (params.samples - 1) / Shader::Fragment::GpuMerge::LocalSize + 1);
     }
 
 private:

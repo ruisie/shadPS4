@@ -163,7 +163,7 @@ TEST(VirtualGcn, DecodesSpecialRegistersAndFpCompare) {
     WaveState wave(1);
     wave.SetVector(0, 0, 0);
     wave.SetVector(1, 0, 0x80000000u);
-    ASSERT_EQ(Run(wave, program.code, 16), Status::Halted);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 16), Status::Halted);
     EXPECT_EQ(wave.m0, 1u);
     EXPECT_EQ(wave.sgpr[0], 1u);
     EXPECT_EQ(wave.vcc, 1u);
