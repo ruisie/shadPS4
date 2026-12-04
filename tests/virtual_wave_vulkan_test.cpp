@@ -969,6 +969,34 @@ int main(int argc, char** argv) {
         assert(wave.vgpr[0][63]==104&&wave.vgpr[3][63]==107);
         ++checks;
     }
+    // Special registers and full 16-way FP predicate truth table, including
+    // NaN, infinity, signed zero, and denormal input flush.
+    {
+        WorkgroupState group(64, 0);
+        auto& wave=group.Waves()[0];
+        const Instruction code[]={{Op::SpecialMove,132,0x1234,0},
+            {Op::SpecialMove,0,4,3},{Op::SpecialMove,256,4,3},
+            {Op::SetExec,0,0,0,0},{Op::SpecialMove,1,7,3},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        assert(wave.m0_defined&&wave.m0==0x1234&&wave.sgpr[0]==0x1234);
+        assert(wave.vgpr[0][63]==0x1234&&wave.sgpr[1]==1);
+    }
+    for(Word mode:{0u,12u})for(Word f=0;f<32;++f) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        const Word lhs[]={0u,0x80000000u,0x3f800000u,0x7fc00001u,0xff800000u,1u};
+        const Word rhs[]={0x80000000u,0u,0x40000000u,0u,0x7f800000u,0u};
+        const Word relation[]={2u,2u,1u,8u,1u,mode==0?2u:4u};
+        Mask expected=0;
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,lhs[lane%6]);wave.SetVector(1,lane,rhs[lane%6]);
+            if(f&relation[lane%6])expected|=LaneBit(lane);
+        }
+        const Instruction code[]={{Op::FloatCompare,0,0,1,Mask{f}|0xa00u|(Mask{mode}<<12)},
+                                  {Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        assert(wave.vcc==expected&&wave.exec==((f&16u)?expected:ValidMask(64)));
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

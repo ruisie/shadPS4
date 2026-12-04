@@ -113,6 +113,14 @@ inline std::optional<unsigned> MaskWord(const Gcn::InstOperand& op) {
         return 2;
     case F::ExecHi:
         return 3;
+    case F::M0:
+        return 4;
+    case F::Scc:
+        return 5;
+    case F::VccZ:
+        return 6;
+    case F::ExecZ:
+        return 7;
     default:
         return std::nullopt;
     }
@@ -200,7 +208,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         case Opcode::S_MOV_B32: {
             const auto imm = Immediate(a);
-            if (Scalar(dst)) {
+            const auto source_special = MaskWord(a), dest_special = MaskWord(dst);
+            if (source_special || (dest_special && *dest_special == 4)) {
+                const auto src = EncodeOperand(a, false);
+                if (!src || (!Scalar(dst) && (!dest_special || *dest_special > 4)))
+                    return bad();
+                op = {Op::SpecialMove, Scalar(dst) ? dst.code : 128u + *dest_special,
+                      src->value, static_cast<Word>(src->kind)};
+            } else if (Scalar(dst)) {
                 if (Scalar(a)) {
                     op = {Op::SMove, dst.code, a.code};
                 } else if (imm) {
@@ -208,7 +223,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 } else {
                     return bad();
                 }
-            } else if (const auto part = MaskWord(dst); part && (Scalar(a) || imm)) {
+            } else if (const auto part = MaskWord(dst); part && *part < 4 && (Scalar(a) || imm)) {
                 op = {Op::MoveMaskWord, *part, Scalar(a) ? a.code : 0u, imm ? 1u : 0u,
                       imm.value_or(0)};
             } else {
@@ -499,6 +514,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 op = {Op::VMove, dst.code, a.code, Scalar(a) ? 1u : 0u};
             } else if (const auto imm = Immediate(a)) {
                 op = {Op::VImm, dst.code, 0, 0, *imm};
+            } else if (const auto special = MaskWord(a)) {
+                op = {Op::SpecialMove, 256u + dst.code, *special,
+                      static_cast<Word>(OperandKind::MaskWord)};
             } else {
                 return bad();
             }
@@ -574,6 +592,49 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::ScalarCompare, 0, lhs->value, rhs->value,
                   CompareControl(predicate, signed_compare, false, lhs->kind, rhs->kind)};
+            break;
+        }
+        case Opcode::V_CMP_F_F32:
+        case Opcode::V_CMP_LT_F32:
+        case Opcode::V_CMP_EQ_F32:
+        case Opcode::V_CMP_LE_F32:
+        case Opcode::V_CMP_GT_F32:
+        case Opcode::V_CMP_LG_F32:
+        case Opcode::V_CMP_GE_F32:
+        case Opcode::V_CMP_O_F32:
+        case Opcode::V_CMP_U_F32:
+        case Opcode::V_CMP_NGE_F32:
+        case Opcode::V_CMP_NLG_F32:
+        case Opcode::V_CMP_NGT_F32:
+        case Opcode::V_CMP_NLE_F32:
+        case Opcode::V_CMP_NEQ_F32:
+        case Opcode::V_CMP_NLT_F32:
+        case Opcode::V_CMP_TRU_F32:
+        case Opcode::V_CMPX_F_F32:
+        case Opcode::V_CMPX_LT_F32:
+        case Opcode::V_CMPX_EQ_F32:
+        case Opcode::V_CMPX_LE_F32:
+        case Opcode::V_CMPX_GT_F32:
+        case Opcode::V_CMPX_LG_F32:
+        case Opcode::V_CMPX_GE_F32:
+        case Opcode::V_CMPX_O_F32:
+        case Opcode::V_CMPX_U_F32:
+        case Opcode::V_CMPX_NGE_F32:
+        case Opcode::V_CMPX_NLG_F32:
+        case Opcode::V_CMPX_NGT_F32:
+        case Opcode::V_CMPX_NLE_F32:
+        case Opcode::V_CMPX_NEQ_F32:
+        case Opcode::V_CMPX_NLT_F32:
+        case Opcode::V_CMPX_TRU_F32: {
+            const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
+            if (!fp32_mode || *fp32_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC ||
+                !lhs || !rhs || inst.dst[1].field != F::VccLo)
+                return bad();
+            const Word predicate = static_cast<Word>(inst.opcode) -
+                                   static_cast<Word>(Opcode::V_CMP_F_F32);
+            op = {Op::FloatCompare, 0, lhs->value, rhs->value,
+                  Mask{predicate} | (static_cast<Mask>(lhs->kind) << 8) |
+                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12)};
             break;
         }
         case Opcode::V_CMP_F_I32:

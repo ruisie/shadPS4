@@ -113,6 +113,8 @@ enum class Op : std::uint8_t {
     Swizzle,
     ScalarBufferRead,
     BufferTransfer,
+    SpecialMove,
+    FloatCompare,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -263,6 +265,41 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
     return {result, result != 0, !vector};
 }
 
+inline bool SpecialDefined(const WaveState& s, Word operand) {
+    if (operand < 2)
+        return (s.vcc_defined & (1u << operand)) != 0;
+    switch (operand) {
+    case 2:
+    case 3:
+    case 7:
+        return true;
+    case 4:
+        return s.m0_defined;
+    case 5:
+        return s.scc_defined;
+    case 6:
+        return s.vcc_defined == 3;
+    default:
+        return false;
+    }
+}
+inline Word ReadSpecial(const WaveState& s, Word operand) {
+    if (operand < 4)
+        return static_cast<Word>((operand < 2 ? s.vcc : s.exec) >> ((operand & 1) * 32));
+    switch (operand) {
+    case 4:
+        return s.m0;
+    case 5:
+        return s.scc;
+    case 6:
+        return s.vcc == 0;
+    case 7:
+        return s.exec == 0;
+    default:
+        return 0;
+    }
+}
+
 inline bool EvalCompare(unsigned predicate, bool signed_compare, Word a, Word b) {
     const bool less =
         signed_compare ? std::bit_cast<std::int32_t>(a) < std::bit_cast<std::int32_t>(b) : a < b;
@@ -350,19 +387,60 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.scc_defined = true;
         return next();
     }
+    case Op::SpecialMove: {
+        // dst 0..127 SGPR, 128..132 VCC/EXEC/M0, 256..511 VGPR.
+        // a is the source and b its OperandKind; only special-register
+        // reads or writes are emitted by the decoder.
+        const bool vector = i.dst >= 256 && i.dst < 512;
+        if (!(sr(i.dst) || (i.dst >= 128 && i.dst <= 132) || vector) ||
+            i.b > 3 || i.imm != 0 ||
+            (i.b == 1 && !sr(i.a)) || (i.b == 2 && (!vector || !vr(i.a))) ||
+            (i.b == 3 && i.a >= 8))
+            return Status::InvalidProgram;
+        if (vector && !active)
+            return next();
+        if ((i.b == 1 && !sd(i.a)) || (i.b == 2 && !vd(i.a, active)) ||
+            (i.b == 3 && !SpecialDefined(s, i.a)))
+            return Status::UndefinedInput;
+        const Word value = i.b == 0 ? i.a : i.b == 1 ? s.sgpr[i.a] :
+                           i.b == 3 ? ReadSpecial(s, i.a) : 0u;
+        if (vector) {
+            for (Word lane = 0; lane < Width; ++lane)
+                if (active & LaneBit(lane))
+                    s.SetVector(i.dst - 256, lane, i.b == 2 ? s.vgpr[i.a][lane] : value);
+        } else if (sr(i.dst)) {
+            s.SetScalar(i.dst, value);
+        } else if (i.dst == 132) {
+            s.m0 = value;
+            s.m0_defined = true;
+        } else {
+            const Word part = i.dst - 128;
+            const unsigned shift = (part & 1u) * 32u;
+            const Mask keep = ~(Mask{0xffffffffu} << shift);
+            if (part < 2) {
+                s.vcc = (s.vcc & keep) | (Mask{value} << shift);
+                s.vcc_defined |= 1u << part;
+            } else {
+                s.exec = ((s.exec & keep) | (Mask{value} << shift)) & s.valid;
+            }
+        }
+        return next();
+    }
+    case Op::FloatCompare:
     case Op::FloatAlu:
     case Op::ScalarAlu:
     case Op::VectorAlu:
     case Op::ScalarCompare:
     case Op::VectorCompare: {
-        const bool floating = i.op == Op::FloatAlu;
+        const bool fp_compare = i.op == Op::FloatCompare;
+        const bool floating = i.op == Op::FloatAlu || fp_compare;
         const bool vector = floating || i.op == Op::VectorAlu || i.op == Op::VectorCompare;
-        const bool compare = i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
+        const bool compare = fp_compare || i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
         const auto function = static_cast<AluFunction>(i.imm & 255u);
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
-            (floating ? static_cast<unsigned>(function) > 2
+            (floating ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
                       : (!compare && static_cast<unsigned>(function) > 26)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
@@ -376,7 +454,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             case OperandKind::Vector:
                 return vector && vr(operand);
             case OperandKind::MaskWord:
-                return operand < 4;
+                return operand < 8;
             }
             return false;
         };
@@ -391,7 +469,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             case OperandKind::Vector:
                 return vd(operand, lanes);
             case OperandKind::MaskWord:
-                return operand >= 2 || (s.vcc_defined & (1u << operand)) != 0;
+                return SpecialDefined(s, operand);
             }
             return false;
         };
@@ -404,7 +482,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             case OperandKind::Vector:
                 return s.vgpr[operand][lane];
             case OperandKind::MaskWord:
-                return static_cast<Word>((operand < 2 ? s.vcc : active) >> ((operand & 1) * 32));
+                return ReadSpecial(s, operand);
             }
             return 0;
         };
@@ -429,6 +507,34 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                     s.scc_defined = true;
                 }
             }
+            return next();
+        }
+        if (fp_compare) {
+            Mask predicate = 0;
+            const Word mode = static_cast<Word>(i.imm >> 12);
+            for (Word lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                const Word a = Float32::FlushInput(read(ka, i.a, lane), mode);
+                const Word b = Float32::FlushInput(read(kb, i.b, lane), mode);
+                const auto nan = [](Word x) { return (x & 0x7fffffffu) > 0x7f800000u; };
+                Word relation;
+                if (nan(a) || nan(b))
+                    relation = 8;
+                else if (a == b || ((a | b) & 0x7fffffffu) == 0)
+                    relation = 2;
+                else {
+                    const Word ka = a & 0x80000000u ? ~a : a ^ 0x80000000u;
+                    const Word kb = b & 0x80000000u ? ~b : b ^ 0x80000000u;
+                    relation = ka < kb ? 1 : 4;
+                }
+                if (i.imm & relation)
+                    predicate |= LaneBit(lane);
+            }
+            s.vcc = predicate;
+            s.vcc_defined = 3;
+            if (i.imm & 16u)
+                s.exec = predicate;
             return next();
         }
         if (floating) {
