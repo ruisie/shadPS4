@@ -40,6 +40,7 @@ const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU 
 const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u, LDS_TRANSFER = 46u;
 const uint SWIZZLE = 47u, SCALAR_BUFFER_READ = 48u, BUFFER_TRANSFER = 49u;
 const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE = 53u;
+const uint VECTOR_TERNARY = 54u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -889,6 +890,37 @@ uint step_wave(uint w) {
         else {uvec2 m=exec_mask;m[dst-130u]=value;put_mask(base+EXEC,m&valid);}
         break;
     }
+    case VECTOR_TERNARY: {
+        uint c=imm.x,control=imm.y,fn=control>>6u;
+        uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
+        if(dst>=256u||fn>10u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+           !valid_operand(kc,c,true))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
+           !defined_operand(base,kc,c,exec_mask))return UNDEFINED_INPUT;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uint x=read_operand(base,ka,a,lane,exec_mask);
+            uint y=read_operand(base,kb,b,lane,exec_mask);
+            uint z=read_operand(base,kc,c,lane,exec_mask);
+            uint v=0u;
+            if(fn==0u)v=(x&0xffffffu)*(y&0xffffffu)+z;
+            else if(fn==1u)v=(((x&0xffffffu)^0x800000u)-0x800000u)*
+                              (((y&0xffffffu)^0x800000u)-0x800000u)+z;
+            else if(fn==2u)v=(x&y)|(~x&z);
+            else if(fn<=4u) {
+                uint shift=fn==3u?z&31u:(z&3u)*8u;
+                v=shift==0u?y:(y>>shift)|(x<<(32u-shift));
+            } else if(fn<=7u) {
+                uint lo=min(x,y),hi=max(x,y);
+                v=fn==5u?min(lo,z):fn==6u?max(hi,z):max(lo,min(hi,z));
+            } else {
+                int lo=min(int(x),int(y)),hi=max(int(x),int(y)),iz=int(z);
+                v=uint(fn==8u?min(lo,iz):fn==9u?max(hi,iz):max(lo,min(hi,iz)));
+            }
+            write_v(base,dst,lane,v);
+        }
+        break;
+    }
     case FLOAT_FMA: {
         uint c=imm.x,control=imm.y,mode=control>>6u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
@@ -1472,7 +1504,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 15u || buffer_count > 32u ||
+    if (params.version != 16u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

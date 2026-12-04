@@ -123,6 +123,7 @@ enum class Op : std::uint8_t {
     FloatCompare,
     FloatFma,
     Interpolate,
+    VectorTernary,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -165,6 +166,67 @@ enum class AluFunction : unsigned {
 };
 enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit };
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
+enum class TernaryFunction : unsigned {
+    Mad24U,
+    Mad24S,
+    BitInsert,
+    AlignBit,
+    AlignByte,
+    MinU,
+    MaxU,
+    MedU,
+    MinS,
+    MaxS,
+    MedS,
+};
+constexpr Mask TernaryControl(TernaryFunction fn, OperandKind a, OperandKind b, OperandKind c,
+                              Word value) {
+    const Word control = static_cast<Word>(a) | (static_cast<Word>(b) << 2) |
+                         (static_cast<Word>(c) << 4) | (static_cast<Word>(fn) << 6);
+    return Mask{value} | (Mask{control} << 32);
+}
+inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
+    const auto less = [fn](Word x, Word y) {
+        return fn >= TernaryFunction::MinS ? std::bit_cast<std::int32_t>(x) <
+                                                std::bit_cast<std::int32_t>(y)
+                                          : x < y;
+    };
+    switch (fn) {
+    case TernaryFunction::Mad24U:
+        return (a & 0xffffffu) * (b & 0xffffffu) + c;
+    case TernaryFunction::Mad24S:
+        return (((a & 0xffffffu) ^ 0x800000u) - 0x800000u) *
+                   (((b & 0xffffffu) ^ 0x800000u) - 0x800000u) + c;
+    case TernaryFunction::BitInsert:
+        return (a & b) | (~a & c);
+    case TernaryFunction::AlignBit:
+    case TernaryFunction::AlignByte: {
+        const Word shift = fn == TernaryFunction::AlignBit ? c & 31u : (c & 3u) * 8u;
+        return shift == 0 ? b : (b >> shift) | (a << (32 - shift));
+    }
+    default:
+        if (less(b, a)) {
+            const Word tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (less(c, b)) {
+            const Word tmp = b;
+            b = c;
+            c = tmp;
+        }
+        if (less(b, a)) {
+            const Word tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (fn == TernaryFunction::MinU || fn == TernaryFunction::MinS)
+            return a;
+        if (fn == TernaryFunction::MaxU || fn == TernaryFunction::MaxS)
+            return c;
+        return b;
+    }
+}
 enum class MaskFunction : unsigned {
     Move,
     And,
@@ -505,6 +567,30 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 s.vcc_defined |= 1u << part;
             } else {
                 s.exec = ((s.exec & keep) | (Mask{value} << shift)) & s.valid;
+            }
+        }
+        return next();
+    }
+    case Op::VectorTernary: {
+        const Word c = static_cast<Word>(i.imm);
+        const Word control = static_cast<Word>(i.imm >> 32);
+        const auto ka = static_cast<OperandKind>(control & 3);
+        const auto kb = static_cast<OperandKind>((control >> 2) & 3);
+        const auto kc = static_cast<OperandKind>((control >> 4) & 3);
+        const auto fn = static_cast<TernaryFunction>(control >> 6);
+        if (!vr(i.dst) || fn > TernaryFunction::MedS || !OperandValid(ka, i.a) ||
+            !OperandValid(kb, i.b) || !OperandValid(kc, c))
+            return Status::InvalidProgram;
+        if (!active)
+            return next();
+        if (!OperandDefined(s, ka, i.a, active) || !OperandDefined(s, kb, i.b, active) ||
+            !OperandDefined(s, kc, c, active))
+            return Status::UndefinedInput;
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (active & LaneBit(lane)) {
+                s.SetVector(i.dst, lane, EvalTernary(fn, ReadOperand(s, ka, i.a, lane),
+                                                    ReadOperand(s, kb, i.b, lane),
+                                                    ReadOperand(s, kc, c, lane)));
             }
         }
         return next();

@@ -1307,6 +1307,63 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   flags};
             break;
         }
+        case Opcode::V_MAD_U32_U24:
+        case Opcode::V_MAD_I32_I24:
+        case Opcode::V_BFI_B32:
+        case Opcode::V_ALIGNBIT_B32:
+        case Opcode::V_ALIGNBYTE_B32:
+        case Opcode::V_MIN3_U32:
+        case Opcode::V_MAX3_U32:
+        case Opcode::V_MED3_U32:
+        case Opcode::V_MIN3_I32:
+        case Opcode::V_MAX3_I32:
+        case Opcode::V_MED3_I32: {
+            TernaryFunction fn{};
+            switch (inst.opcode) {
+            case Opcode::V_MAD_U32_U24:
+                fn = TernaryFunction::Mad24U;
+                break;
+            case Opcode::V_MAD_I32_I24:
+                fn = TernaryFunction::Mad24S;
+                break;
+            case Opcode::V_BFI_B32:
+                fn = TernaryFunction::BitInsert;
+                break;
+            case Opcode::V_ALIGNBIT_B32:
+                fn = TernaryFunction::AlignBit;
+                break;
+            case Opcode::V_ALIGNBYTE_B32:
+                fn = TernaryFunction::AlignByte;
+                break;
+            case Opcode::V_MIN3_U32:
+                fn = TernaryFunction::MinU;
+                break;
+            case Opcode::V_MAX3_U32:
+                fn = TernaryFunction::MaxU;
+                break;
+            case Opcode::V_MED3_U32:
+                fn = TernaryFunction::MedU;
+                break;
+            case Opcode::V_MIN3_I32:
+                fn = TernaryFunction::MinS;
+                break;
+            case Opcode::V_MAX3_I32:
+                fn = TernaryFunction::MaxS;
+                break;
+            case Opcode::V_MED3_I32:
+                fn = TernaryFunction::MedS;
+                break;
+            default:
+                return bad();
+            }
+            const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
+            const auto third = EncodeOperand(inst.src[2], true);
+            if (!Vector(dst) || !lhs || !rhs || !third)
+                return bad();
+            op = {Op::VectorTernary, dst.code, lhs->value, rhs->value,
+                  TernaryControl(fn, lhs->kind, rhs->kind, third->kind, third->value)};
+            break;
+        }
         case Opcode::V_FMA_F32: {
             const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
             const auto third = EncodeOperand(inst.src[2], true);

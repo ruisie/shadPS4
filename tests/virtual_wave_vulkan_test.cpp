@@ -822,6 +822,39 @@ int main(int argc, char** argv) {
         }
         assert(wave.vector_defined[7] == 0x8000000180000001ull);
     }
+    // All three-source integer functions and aliasing of the third source.
+    {
+        using K = OperandKind;
+        using T = TernaryFunction;
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.SetVector(0, 0, 0xffffffffu);
+        wave.SetVector(0, 63, 0xffffffffu);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0x8000000000000001ull},
+            {Op::VectorTernary, 1, 0, 2, TernaryControl(T::Mad24U, K::Vector, K::Immediate, K::Immediate, 3)},
+            {Op::VectorTernary, 2, 0, 2, TernaryControl(T::Mad24S, K::Vector, K::Immediate, K::Immediate, 3)},
+            {Op::VectorTernary, 3, 0xff00ff00u, 0x12345678u, TernaryControl(T::BitInsert, K::Immediate, K::Immediate, K::Immediate, 0xabcdef01u)},
+            {Op::VectorTernary, 4, 0x12345678u, 0xabcdef01u, TernaryControl(T::AlignBit, K::Immediate, K::Immediate, K::Immediate, 0)},
+            {Op::VectorTernary, 5, 0x12345678u, 0xabcdef01u, TernaryControl(T::AlignByte, K::Immediate, K::Immediate, K::Immediate, 1)},
+            {Op::VectorTernary, 6, 0, 3, TernaryControl(T::MinU, K::Vector, K::Immediate, K::Immediate, 2)},
+            {Op::VectorTernary, 7, 0, 3, TernaryControl(T::MaxU, K::Vector, K::Immediate, K::Immediate, 2)},
+            {Op::VectorTernary, 8, 0, 3, TernaryControl(T::MedU, K::Vector, K::Immediate, K::Immediate, 2)},
+            {Op::VectorTernary, 9, 0, 3, TernaryControl(T::MinS, K::Vector, K::Immediate, K::Immediate, 2)},
+            {Op::VectorTernary, 10, 0, 3, TernaryControl(T::MaxS, K::Vector, K::Immediate, K::Immediate, 2)},
+            {Op::VectorTernary, 2, 0, 3, TernaryControl(T::MedS, K::Vector, K::Immediate, K::Vector, 2)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        for (Word lane : {0u, 63u}) {
+            assert(wave.vgpr[1][lane] == 0x2000001u && wave.vgpr[2][lane] == 1);
+            assert(wave.vgpr[3][lane] == 0x12cd5601u && wave.vgpr[4][lane] == 0xabcdef01u);
+            assert(wave.vgpr[5][lane] == 0x78abcdefu && wave.vgpr[6][lane] == 2);
+            assert(wave.vgpr[7][lane] == 0xffffffffu && wave.vgpr[8][lane] == 3);
+            assert(wave.vgpr[9][lane] == 0xffffffffu && wave.vgpr[10][lane] == 3);
+        }
+        assert(wave.vector_defined[2] == 0x8000000000000001ull);
+    }
     // Two descriptors overlap in guest memory. A write/atomic through one
     // must be visible to reads through the other descriptor.
     {
