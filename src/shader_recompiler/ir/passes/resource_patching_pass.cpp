@@ -300,17 +300,17 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
         case IR::Opcode::ImageSampleRaw: {
             IR::F32 fmaskx = ir.BitCast<IR::F32>(ir.Imm32(0x76543210));
             IR::F32 fmasky = ir.BitCast<IR::F32>(ir.Imm32(0xfedcba98));
-            inst.ReplaceUsesWith(ir.CompositeConstruct(fmaskx, fmasky));
+            inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(fmaskx, fmasky));
             return;
         }
         case IR::Opcode::ImageQueryLod:
-            inst.ReplaceUsesWith(ir.CompositeConstruct(ir.Imm32(1.f), ir.Imm32(1.f)));
+            inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(ir.Imm32(1.f), ir.Imm32(1.f)));
             return;
         case IR::Opcode::ImageQueryDimensions: {
             IR::Value dims = ir.CompositeConstruct(ir.Imm32(static_cast<u32>(image.width)),  // x
                                                    ir.Imm32(static_cast<u32>(image.height)), // y
                                                    ir.Imm32(1), ir.Imm32(1)); // depth, mip
-            inst.ReplaceUsesWith(dims);
+            inst.ReplaceUsesWithAndRemove(dims);
 
             // Track FMask resource to do specialization.
             descriptors.Add(FMaskResource{
