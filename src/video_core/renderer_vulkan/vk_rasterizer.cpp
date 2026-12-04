@@ -514,7 +514,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         !regs.num_indices || regs.num_indices > 4096 || regs.num_instances.NumInstances() > 16 ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
-        regs.color_control.degamma_enable || db.stencil_enable || db.depth_bounds_enable ||
+        regs.color_control.degamma_enable || db.depth_bounds_enable ||
         ds.kill_enable || ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) || regs.alpha_to_mask.enable ||
@@ -606,13 +606,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         planes.push_back(
             {desc, desc.info, {}, t, bytes_per_pixel, vk::ImageAspectFlagBits::eColor, true});
     }
-    if (db.depth_enable) {
+    if (db.depth_enable || db.stencil_enable) {
         const auto& depth = regs.depth_buffer;
         const auto& render = regs.depth_render_control;
         const auto& view = regs.depth_view;
         const auto& override = regs.depth_render_override;
-        if (!depth.DepthValid() || depth.StencilValid() ||
-            depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid ||
+        if (!depth.DepthValid() ||
+            (db.stencil_enable && !depth.StencilValid()) ||
+            (depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid &&
+             !depth.StencilValid()) ||
             depth.NumSamples() != 1 || depth.z_info.tile_surface_enable || view.slice_start ||
             view.NumSlices() != 1 || render.depth_clear_enable || render.stencil_clear_enable ||
             render.depth_copy || render.stencil_copy || render.resummarize_enable ||
@@ -628,17 +630,19 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         u32 bytes_per_pixel;
         switch (desc.info.pixel_format) {
         case vk::Format::eD16Unorm:
+        case vk::Format::eD16UnormS8Uint:
             merge.depth_format = F::DepthFormat::Unorm16;
             bytes_per_pixel = 2;
             break;
         case vk::Format::eD32Sfloat:
+        case vk::Format::eD32SfloatS8Uint:
             merge.depth_format = F::DepthFormat::Float32;
             bytes_per_pixel = 4;
             break;
         default:
             return false;
         }
-        merge.depth_test = true;
+        merge.depth_test = db.depth_enable;
         merge.depth_write = db.depth_write_enable;
         merge.depth_compare = static_cast<F::Compare>(db.depth_func);
         merge.color_on_depth_fail = db.enable_color_writes_on_depth_fail;
@@ -650,6 +654,37 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                           bytes_per_pixel,
                           vk::ImageAspectFlagBits::eDepth,
                           merge.depth_write});
+        if (db.stencil_enable) {
+            const auto& sc = regs.stencil_control;
+            const auto make_face = [](auto compare, auto fail, auto zfail, auto pass,
+                                      const AmdGpu::StencilRefMask& ref) {
+                return F::StencilFace{static_cast<F::Compare>(compare),
+                                      static_cast<F::StencilOp>(fail),
+                                      static_cast<F::StencilOp>(zfail),
+                                      static_cast<F::StencilOp>(pass), ref.stencil_test_val,
+                                      ref.stencil_op_val, ref.stencil_mask, ref.stencil_write_mask};
+            };
+            merge.stencil_test = true;
+            merge.backface_stencil = db.backface_enable;
+            merge.front = make_face(db.stencil_ref_func, sc.stencil_fail_front,
+                                    sc.stencil_zfail_front, sc.stencil_zpass_front,
+                                    regs.stencil_ref_front);
+            merge.back = make_face(db.stencil_bf_func, sc.stencil_fail_back,
+                                   sc.stencil_zfail_back, sc.stencil_zpass_back,
+                                   regs.stencil_ref_back);
+            const auto modifies = [](const F::StencilFace& face) {
+                return face.write_mask &&
+                       (face.fail != F::StencilOp::Keep || face.depth_fail != F::StencilOp::Keep ||
+                        face.pass != F::StencilOp::Keep);
+            };
+            const bool write = modifies(merge.front) ||
+                               (merge.backface_stencil && modifies(merge.back));
+            if (write && (view.stencil_read_only || !depth.StencilWriteValid() ||
+                          depth.StencilWriteAddress() != depth.StencilAddress()))
+                return false;
+            planes.push_back({desc, desc.info, {}, F::TargetCount + 1, 1,
+                              vk::ImageAspectFlagBits::eStencil, write});
+        }
     } else if (db.enable_color_writes_on_depth_fail || db.disable_color_writes_on_depth_pass) {
         return false;
     }
@@ -879,20 +914,43 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto overlaps = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
     };
+    const auto plane_address = [](const Plane& p) {
+        return p.target == F::TargetCount + 1 ? p.expected.stencil_addr
+                                             : p.expected.guest_address;
+    };
+    const auto plane_size = [](const Plane& p) {
+        return p.target == F::TargetCount + 1 ? p.expected.stencil_size
+                                             : p.expected.guest_size;
+    };
+    // Include the stencil plane in alias checks even if stencil tests are disabled.
+    const auto plane_overlaps = [&](VAddr address, u64 size, const Plane& p) {
+        return overlaps(address, size, p.expected.guest_address, p.expected.guest_size) ||
+               (p.expected.stencil_addr && p.expected.stencil_size &&
+                overlaps(address, size, p.expected.stencil_addr, p.expected.stencil_size));
+    };
     u64 attachment_bytes = 0;
     for (u32 i = 0; i < planes.size(); ++i) {
         auto& plane = planes[i];
         const auto& info = plane.expected;
-        if (!info.guest_address || !info.guest_size ||
-            !IsMapped(info.guest_address, info.guest_size) || info.size.width != width ||
+        if (!plane_address(plane) || !plane_size(plane) ||
+            !IsMapped(plane_address(plane), plane_size(plane)) || info.size.width != width ||
             info.size.height != height || info.size.depth != 1 || info.resources.layers != 1 ||
             info.resources.levels != 1 || info.num_samples != 1 || info.meta_info.cmask_addr ||
-            info.meta_info.fmask_addr || info.meta_info.htile_addr || info.props.has_stencil)
+            info.meta_info.fmask_addr || info.meta_info.htile_addr)
+            return false;
+        if (info.props.has_stencil &&
+            (!info.stencil_addr || !info.stencil_size ||
+             !IsMapped(info.stencil_addr, info.stencil_size) ||
+             overlaps(info.guest_address, info.guest_size, info.stencil_addr, info.stencil_size)))
             return false;
         for (u32 j = 0; j < i; ++j) {
-            const auto& other = planes[j].expected;
-            if (overlaps(info.guest_address, info.guest_size, other.guest_address,
-                         other.guest_size))
+            const auto& other = planes[j];
+            const bool same_depth_stencil = plane.target == F::TargetCount + 1 &&
+                                           other.target == F::TargetCount;
+            if (!same_depth_stencil &&
+                (plane_overlaps(plane_address(plane), plane_size(plane), other) ||
+                 (info.props.has_stencil &&
+                  plane_overlaps(info.stencil_addr, info.stencil_size, other))))
                 return false;
         }
         plane.offset = (attachment_bytes + 15) & ~u64{15};
@@ -930,8 +988,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 return false;
             }
             for (const auto& plane : planes) {
-                if (overlaps(address, bytes, plane.expected.guest_address,
-                             plane.expected.guest_size))
+                if (plane_overlaps(address, bytes, plane))
                     return false;
             }
             bool image_alias = false;
@@ -998,8 +1055,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 return false;
             }
             for (const auto& plane : planes) {
-                if (overlaps(expected.guest_address, expected.guest_size,
-                             plane.expected.guest_address, plane.expected.guest_size))
+                if (plane_overlaps(expected.guest_address, expected.guest_size, plane))
                     return false;
             }
             const auto id = texture_cache.FindImage(desc, true);
@@ -1056,10 +1112,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     // Resolve every cache entry before taking references, since the slot
     // storage may grow when an additional attachment is created.
     for (auto& plane : planes) {
-        plane.id = texture_cache.FindImage(plane.desc, true);
-        if (!plane.id)
-            return false;
-        texture_cache.UpdateImage(plane.id);
+        if (plane.expected.props.has_stencil) {
+            // RefreshImage currently uploads only the depth aspect. A combined
+            // surface is admitted only if both aspects already reside in a
+            // valid GPU cache image; never invent initial stencil contents.
+            plane.id = texture_cache.FindImageFromRange(plane.expected.guest_address,
+                                                        plane.expected.guest_size, true);
+            if (!plane.id)
+                return false;
+        } else {
+            plane.id = texture_cache.FindImage(plane.desc, true);
+            if (!plane.id)
+                return false;
+            texture_cache.UpdateImage(plane.id);
+        }
     }
     for (const auto& plane : planes) {
         const auto& image = texture_cache.GetImage(plane.id);
@@ -1072,7 +1138,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             image.backing->image.image_ci.format != expected.pixel_format ||
             image.info.pixel_format != expected.pixel_format || image.info.meta_info.cmask_addr ||
             image.info.meta_info.fmask_addr || image.info.meta_info.htile_addr ||
-            image.info.props.has_stencil)
+            image.info.props.has_stencil != expected.props.has_stencil ||
+            image.info.stencil_addr != expected.stencil_addr ||
+            image.info.stencil_size != expected.stencil_size ||
+            (expected.props.has_stencil && !image.HasGpuValidData()))
             return false;
     }
     auto sc = regs.GetCombinedScissor();
@@ -1136,7 +1205,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         for (u64 i = 0; i < pixels; ++i) {
             const auto* src = data + i * plane.bytes_per_pixel;
             auto& sample = framebuffer[i];
-            if (plane.target == F::TargetCount) {
+            if (plane.target == F::TargetCount + 1) {
+                sample.stencil = src[0];
+            } else if (plane.target == F::TargetCount) {
                 if (plane.bytes_per_pixel == 2) {
                     u16 value;
                     std::memcpy(&value, src, sizeof(value));
@@ -1166,7 +1237,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         for (u64 i = 0; i < pixels; ++i) {
             auto* dst = data + i * plane.bytes_per_pixel;
             const auto& sample = framebuffer[i];
-            if (plane.target == F::TargetCount) {
+            if (plane.target == F::TargetCount + 1) {
+                dst[0] = sample.stencil;
+            } else if (plane.target == F::TargetCount) {
                 if (plane.bytes_per_pixel == 2) {
                     const u16 value = static_cast<u16>(sample.depth);
                     std::memcpy(dst, &value, sizeof(value));
@@ -1191,7 +1264,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     for (const auto& plane : planes) {
         if (!plane.write)
             continue;
-        if (plane.target == F::TargetCount)
+        if (plane.target >= F::TargetCount)
             (void)texture_cache.FindDepthTarget(plane.id, plane.desc);
         else
             (void)texture_cache.FindRenderTarget(plane.id, plane.desc);

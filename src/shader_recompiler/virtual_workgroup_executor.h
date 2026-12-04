@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <vector>
 #include "shader_recompiler/virtual_wave_executor.h"
 

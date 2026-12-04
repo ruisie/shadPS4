@@ -83,7 +83,18 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
     const u32 height = copy.bufferImageHeight ? copy.bufferImageHeight : copy.imageExtent.height;
 
     const auto block = vk::blockExtent(pixel_format);
-    const u32 block_size = vk::blockSize(pixel_format);
+    u32 block_size = vk::blockSize(pixel_format);
+    // Vulkan buffer/image copies of combined depth-stencil formats use the
+    // selected aspect's compatible format, not the combined texel size.
+    if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil) {
+        block_size = 1;
+    } else if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth) {
+        if (pixel_format == vk::Format::eD16UnormS8Uint)
+            block_size = 2;
+        else if (pixel_format == vk::Format::eD32SfloatS8Uint ||
+                 pixel_format == vk::Format::eD24UnormS8Uint)
+            block_size = 4;
+    }
     const u32 row_pitch = (row_length / block[0]) * block_size;
     const u32 slice_pitch = (height / block[1]) * row_pitch;
 

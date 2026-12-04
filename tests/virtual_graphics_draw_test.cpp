@@ -157,6 +157,25 @@ int main() {
                .status == R::DrawStatus::Success);
     for (const auto& sample : packed_frame)
         assert(sample.colors[0] == expected);
+    // Distinct stencil test and replacement references must not collapse
+    // to Vulkan's single dynamic reference value.
+    auto stencil_merger = merger;
+    stencil_merger.stencil_test = true;
+    stencil_merger.front.compare = F::Compare::Equal;
+    stencil_merger.front.test_ref = 3;
+    stencil_merger.front.op_ref = 12;
+    stencil_merger.front.pass = F::StencilOp::ReplaceOp;
+    stencil_merger.front.fail = F::StencilOp::Invert;
+    auto stencil_frame = framebuffer;
+    for (Word i = 0; i < stencil_frame.size(); ++i) {
+        stencil_frame[i].depth = bits(1.f);
+        stencil_frame[i].stencil = i % 2 == 0 ? 3 : 5;
+    }
+    assert(R::ExecuteTriangleDraw(plan,vertex,multi_stage,raster,stencil_merger,stencil_frame,
+                                  backend).status == R::DrawStatus::Success);
+    for (Word i = 0; i < stencil_frame.size(); ++i) {
+        assert(stencil_frame[i].stencil == (i % 2 == 0 ? 12 : 250));
+    }
     auto original=framebuffer;
     R::DrawLimits limits;limits.events=3;
     assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==
