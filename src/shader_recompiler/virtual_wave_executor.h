@@ -105,6 +105,7 @@ enum class Op : std::uint8_t {
     VectorCompare,
     MaskAlu,
     BufferAtomic32,
+    PairAlu,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -135,6 +136,7 @@ enum class AluFunction : unsigned {
     Ff1,
     Flbit,
 };
+enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit };
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
 enum class MaskFunction : unsigned {
     Move,
@@ -444,6 +446,61 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.exec = predicate;
         return next();
     }
+    case Op::PairAlu: {
+        // a is a register pair, VCC, EXEC, zero or all ones; b is
+        // an immediate shift or a scalar/mask-word source.
+        const auto f = static_cast<PairFunction>(i.imm & 255u);
+        const auto kind = static_cast<OperandKind>((i.imm >> 8) & 3u);
+        const bool shift = static_cast<unsigned>(f) < 3;
+        if (i.imm >= 1024 || static_cast<unsigned>(f) > 5 ||
+            !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
+            (shift ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
+            (shift && (kind == OperandKind::Vector ||
+                       (kind == OperandKind::Scalar && !sr(i.b)) ||
+                       (kind == OperandKind::MaskWord && i.b >= 4)))) {
+            return Status::InvalidProgram;
+        }
+        if ((i.a < 128 && (!sd(i.a) || !sd(i.a + 1))) ||
+            (i.a == 128 && s.vcc_defined != 3) ||
+            (shift && kind == OperandKind::Scalar && !sd(i.b)) ||
+            (shift && kind == OperandKind::MaskWord && i.b < 2 &&
+             !(s.vcc_defined & (1u << i.b)))) {
+            return Status::UndefinedInput;
+        }
+        const Mask a = i.a < 128 ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32) :
+                       i.a == 128 ? s.vcc : i.a == 129 ? active : i.a == 130 ? 0 : ~Mask{0};
+        if (shift) {
+            const Word b = kind == OperandKind::Immediate ? i.b :
+                           kind == OperandKind::Scalar ? s.sgpr[i.b] :
+                           static_cast<Word>((i.b < 2 ? s.vcc : active) >> ((i.b & 1u) * 32));
+            const unsigned count = b & 63u;
+            Mask value = f == PairFunction::Shl ? a << count :
+                         f == PairFunction::Shr ? a >> count :
+                         std::bit_cast<Mask>(std::bit_cast<std::int64_t>(a) >> count);
+            if (i.dst == 128) {
+                s.vcc = value;
+                s.vcc_defined = 3;
+            } else if (i.dst == 129) {
+                value &= s.valid;
+                s.exec = value;
+            } else {
+                s.SetScalar(i.dst, static_cast<Word>(value));
+                s.SetScalar(i.dst + 1, static_cast<Word>(value >> 32));
+            }
+            s.scc = value != 0;
+            s.scc_defined = true;
+        } else {
+            const Word value = f == PairFunction::Pop ? static_cast<Word>(std::popcount(a)) :
+                !a ? ~Word{0} : f == PairFunction::Ff1 ? static_cast<Word>(std::countr_zero(a)) :
+                static_cast<Word>(std::countl_zero(a));
+            s.SetScalar(i.dst, value);
+            if (f == PairFunction::Pop) {
+                s.scc = value != 0;
+                s.scc_defined = true;
+            }
+        }
+        return next();
+    }
     case Op::MaskAlu: {
         // Pair register or VCC(128), EXEC(129), zero(130), ones(131).
         const auto f = static_cast<MaskFunction>(i.imm);
@@ -620,27 +677,29 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     case Op::ReadLane:
     case Op::ReadFirstLane: {
-        if (!sr(i.dst) || !vr(i.a) || (i.op == Op::ReadLane && !sr(i.b)))
+        if (!sr(i.dst) || !vr(i.a) ||
+            (i.op == Op::ReadLane && (i.imm > 1 || (!i.imm && !sr(i.b)))))
             return Status::InvalidProgram;
-        if (i.op == Op::ReadLane && !sd(i.b))
+        if (i.op == Op::ReadLane && !i.imm && !sd(i.b))
             return Status::UndefinedInput;
         const unsigned first = active ? static_cast<unsigned>(std::countr_zero(active)) : 0u;
-        const unsigned l = i.op == Op::ReadLane ? s.sgpr[i.b] & 63u : first;
+        const unsigned l = i.op == Op::ReadLane ? (i.imm ? i.b : s.sgpr[i.b]) & 63u : first;
         if (!(s.valid & LaneBit(l)) || !vd(i.a, LaneBit(l)))
             return Status::UndefinedInput;
         s.SetScalar(i.dst, s.vgpr[i.a][l]);
         return next();
     }
     case Op::WriteLane: {
-        if (!vr(i.dst) || !sr(i.a) || !sr(i.b))
+        if (!vr(i.dst) || i.imm > 3 || (!(i.imm & 1u) && !sr(i.a)) ||
+            (!(i.imm & 2u) && !sr(i.b)))
             return Status::InvalidProgram;
-        if (!sd(i.a) || !sd(i.b))
+        if ((!(i.imm & 1u) && !sd(i.a)) || (!(i.imm & 2u) && !sd(i.b)))
             return Status::UndefinedInput;
-        const unsigned l = s.sgpr[i.b] & 63u;
+        const unsigned l = ((i.imm & 2u) ? i.b : s.sgpr[i.b]) & 63u;
         if (!(s.valid & LaneBit(l)))
             return Status::UndefinedInput;
         // Scalar-sourced write bypasses EXEC; unrelated lanes are untouched.
-        s.SetVector(i.dst, l, s.sgpr[i.a]);
+        s.SetVector(i.dst, l, (i.imm & 1u) ? i.a : s.sgpr[i.a]);
         return next();
     }
     case Op::Nop:

@@ -37,7 +37,7 @@ const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31
 const uint EXPORT = 32u, BUFFER_READ = 33u, BUFFER_WRITE = 34u;
 const uint V_SHIFT_LEFT = 35u, V_ADD_CARRY = 36u;
 const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU = 41u;
-const uint BUFFER_ATOMIC = 42u;
+const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -394,6 +394,47 @@ uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm
     return ADVANCED;
 }
 
+uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
+    uint f=imm.x&255u, kind=(imm.x>>8u)&3u;
+    bool shift=f<3u;
+    if(imm.y!=0u || imm.x>=1024u || f>5u || !mask_source_valid(a) ||
+       (shift ? !(dst<127u || dst==128u || dst==129u) : dst>=128u) ||
+       (shift && (kind==2u || !valid_operand(kind,b,false)))) return INVALID;
+    if(!mask_source_defined(base,a) || (shift && !defined_operand(base,kind,b,mask)))
+        return UNDEFINED_INPUT;
+    uvec2 v=read_mask_source(base,a,mask);
+    if(shift) {
+        uint n=read_operand(base,kind,b,0u,mask)&63u;
+        uvec2 value=v;
+        if(n!=0u) {
+            if(f==0u) {
+                value=n<32u?uvec2(v.x<<n,(v.y<<n)|(v.x>>(32u-n))):uvec2(0u,v.x<<(n-32u));
+            } else {
+                uint sign=f==2u?uint(int(v.y)>>31):0u;
+                if(n<32u) value=uvec2((v.x>>n)|(v.y<<(32u-n)),f==2u?uint(int(v.y)>>n):v.y>>n);
+                else value=uvec2(f==2u?uint(int(v.y)>>(n-32u)):v.y>>(n-32u),sign);
+            }
+        }
+        if(dst==128u) {put_mask(base+VCC,value);words[base+VCC_DEFINED]=3u;}
+        else if(dst==129u) {value&=valid;put_mask(base+EXEC,value);}
+        else {write_s(base,dst,value.x);write_s(base,dst+1u,value.y);}
+        words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;
+    } else {
+        uint value=0xffffffffu;
+        if(f==3u) value=uint(bitCount(v.x)+bitCount(v.y));
+        else if(f==4u) {
+            if(v.x!=0u)value=uint(findLSB(v.x));
+            else if(v.y!=0u)value=32u+uint(findLSB(v.y));
+        } else {
+            if(v.y!=0u)value=31u-uint(findMSB(v.y));
+            else if(v.x!=0u)value=63u-uint(findMSB(v.x));
+        }
+        write_s(base,dst,value);
+        if(f==3u){words[base+SCC]=uint(value!=0u);words[base+SCC_DEFINED]=1u;}
+    }
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -430,6 +471,11 @@ uint step_wave(uint w) {
     case S_COMPARE:
     case V_COMPARE: {
         uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
+        if (status != ADVANCED) return status;
+        break;
+    }
+    case PAIR_ALU: {
+        uint status = step_pair(base, exec_mask, valid, dst, a, b, imm);
         if (status != ADVANCED) return status;
         break;
     }
@@ -494,11 +540,12 @@ uint step_wave(uint w) {
         break;
     case READ_LANE:
     case READ_FIRST_LANE: {
-        if (dst >= 128u || a >= 256u || (op == READ_LANE && b >= 128u)) return INVALID;
-        if (op == READ_LANE && !s_defined(base, b)) return UNDEFINED_INPUT;
+        if (dst >= 128u || a >= 256u ||
+            (op == READ_LANE && (imm.y != 0u || imm.x > 1u || (imm.x == 0u && b >= 128u)))) return INVALID;
+        if (op == READ_LANE && imm.x == 0u && !s_defined(base, b)) return UNDEFINED_INPUT;
         uint lane = 0u;
         if (op == READ_LANE) {
-            lane = words[base + SGPR + b] & 63u;
+            lane = (imm.x != 0u ? b : words[base + SGPR + b]) & 63u;
         } else if (exec_mask.x != 0u) {
             lane = uint(findLSB(exec_mask.x));
         } else if (exec_mask.y != 0u) {
@@ -511,11 +558,13 @@ uint step_wave(uint w) {
         break;
     }
     case WRITE_LANE: {
-        if (dst >= 256u || a >= 128u || b >= 128u) return INVALID;
-        if (!s_defined(base, a) || !s_defined(base, b)) return UNDEFINED_INPUT;
-        uint lane = words[base + SGPR + b] & 63u;
+        if (dst >= 256u || imm.y != 0u || imm.x > 3u ||
+            ((imm.x & 1u)==0u && a>=128u) || ((imm.x & 2u)==0u && b>=128u)) return INVALID;
+        if (((imm.x&1u)==0u && !s_defined(base,a)) || ((imm.x&2u)==0u && !s_defined(base,b)))
+            return UNDEFINED_INPUT;
+        uint lane = ((imm.x&2u)!=0u ? b : words[base+SGPR+b]) & 63u;
         if (!lane_set(valid, lane)) return UNDEFINED_INPUT;
-        write_v(base, dst, lane, words[base + SGPR + a]);
+        write_v(base, dst, lane, (imm.x&1u)!=0u ? a : words[base+SGPR+a]);
         break;
     }
     case NOP:
@@ -801,7 +850,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 8u || buffer_count > 32u ||
+    if (params.version != 9u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

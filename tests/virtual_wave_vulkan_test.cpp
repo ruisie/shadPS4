@@ -734,6 +734,30 @@ int main(int argc, char** argv) {
         assert(std::equal(expected.begin(),expected.end(),state.mapped));
         ++checks;
     }
+    // Full-width scalar shifts at every boundary, and immediate lane operations.
+    for (Word shift : {0u,1u,15u,31u,32u,33u,63u,64u,127u}) {
+        const auto pair_control = [](PairFunction f) { return static_cast<Mask>(f); };
+        const Instruction pairs[] = {
+            {Op::SImm,0,0,0,0x89abcdefu}, {Op::SImm,1,0,0,0x81234567u},
+            {Op::PairAlu,2,0,shift,pair_control(PairFunction::Shl)},
+            {Op::PairAlu,4,0,shift,pair_control(PairFunction::Shr)},
+            {Op::PairAlu,6,0,shift,pair_control(PairFunction::Sar)},
+            {Op::PairAlu,8,0,0,pair_control(PairFunction::Pop)},
+            {Op::PairAlu,9,0,0,pair_control(PairFunction::Ff1)},
+            {Op::PairAlu,10,0,0,pair_control(PairFunction::Flbit)},
+            {Op::SetExec,0,0,0,0}, {Op::WriteLane,0,0xdeadbeefu,63,3},
+            {Op::ReadLane,11,0,63,1}, {Op::Halt},
+        };
+        WorkgroupState group(64,0);
+        checks += Compare(device,vm,64,pairs,group,budgets,Status::Halted);
+        const auto& wave=group.Waves()[0];
+        const Mask input=0x8123456789abcdefull;
+        const auto pair=[&](Word r){return Mask{wave.sgpr[r]}|(Mask{wave.sgpr[r+1]}<<32);};
+        assert(pair(2)==(input<<(shift&63)) && pair(4)==(input>>(shift&63)));
+        assert(pair(6)==std::bit_cast<Mask>(std::bit_cast<std::int64_t>(input)>>(shift&63)));
+        assert(wave.sgpr[8]==static_cast<Word>(std::popcount(input)));
+        assert(wave.sgpr[9]==0 && wave.sgpr[10]==0 && wave.sgpr[11]==0xdeadbeefu);
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

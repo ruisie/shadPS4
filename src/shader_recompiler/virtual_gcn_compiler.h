@@ -67,6 +67,22 @@ inline std::optional<Word> Immediate(const Gcn::InstOperand& op) {
         return 0;
     case F::LiteralConst:
         return op.code;
+    case F::ConstFloatPos_0_5:
+        return 0x3f000000u;
+    case F::ConstFloatNeg_0_5:
+        return 0xbf000000u;
+    case F::ConstFloatPos_1_0:
+        return 0x3f800000u;
+    case F::ConstFloatNeg_1_0:
+        return 0xbf800000u;
+    case F::ConstFloatPos_2_0:
+        return 0x40000000u;
+    case F::ConstFloatNeg_2_0:
+        return 0xc0000000u;
+    case F::ConstFloatPos_4_0:
+        return 0x40800000u;
+    case F::ConstFloatNeg_4_0:
+        return 0xc0800000u;
     case F::SignedConstIntPos:
         if (op.code >= Gcn::SignedConstIntPosMin && op.code <= Gcn::SignedConstIntPosMax) {
             return op.code - Gcn::SignedConstIntPosMin + 1u;
@@ -432,6 +448,33 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
             op = {Op::MaskAlu, *dest, *lhs, *rhs, static_cast<Mask>(function)};
             break;
         }
+        case Opcode::S_LSHL_B64:
+        case Opcode::S_LSHR_B64:
+        case Opcode::S_ASHR_I64:
+        case Opcode::S_BCNT1_I32_B64:
+        case Opcode::S_FF1_I32_B64:
+        case Opcode::S_FLBIT_I32_B64: {
+            PairFunction function{};
+            switch (inst.opcode) {
+            case Opcode::S_LSHL_B64: function = PairFunction::Shl; break;
+            case Opcode::S_LSHR_B64: function = PairFunction::Shr; break;
+            case Opcode::S_ASHR_I64: function = PairFunction::Sar; break;
+            case Opcode::S_BCNT1_I32_B64: function = PairFunction::Pop; break;
+            case Opcode::S_FF1_I32_B64: function = PairFunction::Ff1; break;
+            case Opcode::S_FLBIT_I32_B64: function = PairFunction::Flbit; break;
+            default: return bad();
+            }
+            const bool shift = static_cast<unsigned>(function) < 3;
+            const auto lhs = MaskSource(a);
+            const auto dest = shift ? MaskSource(dst, true) :
+                              Scalar(dst) ? std::optional<Word>{dst.code} : std::nullopt;
+            const auto rhs = shift ? EncodeOperand(b, false) :
+                             std::optional{EncodedOperand{OperandKind::Immediate, 0}};
+            if (!lhs || !dest || !rhs) return bad();
+            op = {Op::PairAlu, *dest, *lhs, rhs->value,
+                  static_cast<Mask>(function) | (static_cast<Mask>(rhs->kind) << 8)};
+            break;
+        }
         case Opcode::V_MOV_B32:
             if (!Vector(dst)) {
                 return bad();
@@ -724,20 +767,30 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
             break;
         }
         case Opcode::V_READLANE_B32:
-        case Opcode::V_READFIRSTLANE_B32:
-            if (!Scalar(dst) || !Vector(a) ||
-                (inst.opcode == Opcode::V_READLANE_B32 && !Scalar(b))) {
+        case Opcode::V_READFIRSTLANE_B32: {
+            const bool first = inst.opcode == Opcode::V_READFIRSTLANE_B32;
+            const auto lane = first ? std::optional{EncodedOperand{OperandKind::Immediate, 0}} :
+                                      EncodeOperand(b, false);
+            if (!Scalar(dst) || !Vector(a) || !lane ||
+                (lane->kind != OperandKind::Immediate && lane->kind != OperandKind::Scalar)) {
                 return bad();
             }
-            op = {inst.opcode == Opcode::V_READLANE_B32 ? Op::ReadLane : Op::ReadFirstLane,
-                  dst.code, a.code, inst.opcode == Opcode::V_READLANE_B32 ? b.code : 0u};
+            op = {first ? Op::ReadFirstLane : Op::ReadLane, dst.code, a.code,
+                  lane->value, first ? 0u : static_cast<Word>(lane->kind == OperandKind::Immediate)};
             break;
-        case Opcode::V_WRITELANE_B32:
-            if (!Vector(dst) || !Scalar(a) || !Scalar(b)) {
-                return bad();
-            }
-            op = {Op::WriteLane, dst.code, a.code, b.code};
+        }
+        case Opcode::V_WRITELANE_B32: {
+            const auto value = EncodeOperand(a, false), lane = EncodeOperand(b, false);
+            const auto legal = [](const auto& operand) {
+                return operand && (operand->kind == OperandKind::Immediate ||
+                                   operand->kind == OperandKind::Scalar);
+            };
+            if (!Vector(dst) || !legal(value) || !legal(lane)) return bad();
+            const Word flags = Word{value->kind == OperandKind::Immediate} |
+                               (Word{lane->kind == OperandKind::Immediate} << 1);
+            op = {Op::WriteLane, dst.code, value->value, lane->value, flags};
             break;
+        }
         case Opcode::DS_READ_B32:
         case Opcode::DS_WRITE_B32:
         case Opcode::DS_ADD_RTN_U32: {
