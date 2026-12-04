@@ -799,6 +799,35 @@ int main(int argc, char** argv) {
                           state.mapped + plan->resource_offset / 4));
         assert(std::ranges::all_of(storage, [](Word value) { return value == 13; }));
     }
+    for (Word mode = 0; mode < 16; ++mode) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        const Word values[] = {0u, 0x80000000u, 1u, 0x007fffffu, 0x00800000u,
+            0x3f800000u, 0x33800000u, 0xbf800000u, 0x7f7fffffu, 0xff7fffffu, 0x40000000u};
+        for (Word lane = 0; lane < 64; ++lane) {
+            wave.SetVector(0, lane, values[lane % std::size(values)]);
+            wave.SetVector(1, lane, values[(lane * 3 + 5) % std::size(values)]);
+        }
+        std::vector<Instruction> code;
+        for (Word f=0;f<=2;++f) {
+            code.push_back({Op::FloatAlu, f+2, 0, 1,
+                            Mask{f}|(2u<<8)|(2u<<10)|(Mask{mode}<<12)});
+        }
+        code.push_back({Op::Halt});
+        checks += Compare(device,vm,64,code,group,budgets,Status::Halted);
+    }
+    // Reject nonfinite inputs before mutating any destination lane.
+    {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,0x3f800000u);
+            wave.SetVector(1,lane,lane==63?0x7fc00000u:0x3f800000u);
+        }
+        const Instruction code[]={{Op::FloatAlu,2,0,1,0xca00u},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::UndefinedInput);
+        assert(wave.vector_defined[2]==0);
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

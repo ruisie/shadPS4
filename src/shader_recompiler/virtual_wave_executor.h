@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include "shader_recompiler/virtual_float32.h"
 
 namespace Shader::Virtual {
 
@@ -106,6 +107,7 @@ enum class Op : std::uint8_t {
     MaskAlu,
     BufferAtomic32,
     PairAlu,
+    FloatAlu,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -343,16 +345,20 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.scc_defined = true;
         return next();
     }
+    case Op::FloatAlu:
     case Op::ScalarAlu:
     case Op::VectorAlu:
     case Op::ScalarCompare:
     case Op::VectorCompare: {
-        const bool vector = i.op == Op::VectorAlu || i.op == Op::VectorCompare;
+        const bool floating = i.op == Op::FloatAlu;
+        const bool vector = floating || i.op == Op::VectorAlu || i.op == Op::VectorCompare;
         const bool compare = i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
         const auto function = static_cast<AluFunction>(i.imm & 255u);
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
-        if (i.imm >= 4096 || (!compare && static_cast<unsigned>(function) > 26) ||
+        if (i.imm >= (floating ? 65536u : 4096u) ||
+            (floating ? static_cast<unsigned>(function) > 2 :
+             (!compare && static_cast<unsigned>(function) > 26)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;
@@ -397,8 +403,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             }
             return 0;
         };
-        const bool needs_flag =
-            !compare && (function == AluFunction::AddC || function == AluFunction::SubB ||
+        const bool needs_flag = !floating && !compare && (function == AluFunction::AddC || function == AluFunction::SubB ||
                          function == AluFunction::Select);
         if ((!vector || active) &&
             (!defined(ka, i.a, active) || !defined(kb, i.b, active) ||
@@ -416,6 +421,23 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 if (result.writes_condition) {
                     s.scc = result.condition;
                     s.scc_defined = true;
+                }
+            }
+            return next();
+        }
+        if (floating) {
+            const auto f = static_cast<Float32::Function>(i.imm & 255u);
+            const Word mode = static_cast<Word>(i.imm >> 12);
+            for (unsigned lane = 0; lane < Width; ++lane) {
+                if ((active & LaneBit(lane)) &&
+                    (!Float32::Finite(read(ka, i.a, lane)) || !Float32::Finite(read(kb, i.b, lane)))) {
+                    return Status::UndefinedInput;
+                }
+            }
+            for (unsigned lane = 0; lane < Width; ++lane) {
+                if (active & LaneBit(lane)) {
+                    s.SetVector(i.dst, lane, Float32::Evaluate(f, read(ka, i.a, lane),
+                                                               read(kb, i.b, lane), mode));
                 }
             }
             return next();

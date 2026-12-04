@@ -156,7 +156,8 @@ inline std::optional<Word> MaskSource(const Gcn::InstOperand& op, bool dest = fa
 }
 } // namespace Detail
 
-inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source) {
+inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
+                                           std::optional<Word> fp32_mode = std::nullopt) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -805,6 +806,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
                   : write ? Op::LdsWrite32
                           : Op::LdsAtomicAdd32,
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
+            break;
+        }
+        case Opcode::V_ADD_F32:
+        case Opcode::V_SUB_F32:
+        case Opcode::V_SUBREV_F32:
+        case Opcode::V_MUL_F32: {
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst)) return bad();
+            const auto f = inst.opcode == Opcode::V_ADD_F32 ? Float32::Function::Add :
+                           inst.opcode == Opcode::V_MUL_F32 ? Float32::Function::Mul :
+                           Float32::Function::Sub;
+            const bool reverse = inst.opcode == Opcode::V_SUBREV_F32;
+            const auto lhs = EncodeOperand(reverse ? b : a, true);
+            const auto rhs = EncodeOperand(reverse ? a : b, true);
+            if (!lhs || !rhs) return bad();
+            op = {Op::FloatAlu, dst.code, lhs->value, rhs->value, static_cast<Mask>(f) |
+                  (static_cast<Mask>(lhs->kind) << 8) | (static_cast<Mask>(rhs->kind) << 10) |
+                  (static_cast<Mask>(*fp32_mode) << 12)};
             break;
         }
         case Opcode::V_ADD_I32:

@@ -37,7 +37,7 @@ const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31
 const uint EXPORT = 32u, BUFFER_READ = 33u, BUFFER_WRITE = 34u;
 const uint V_SHIFT_LEFT = 35u, V_ADD_CARRY = 36u;
 const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU = 41u;
-const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u;
+const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -291,15 +291,82 @@ bool eval_compare(uint f, bool signed_compare, uint a, uint b) {
     }
     return false;
 }
+// Integer-only finite binary32, explicit rounding and denormal controls.
+bool fp_finite(uint x) { return (x & 0x7f800000u) != 0x7f800000u; }
+uint fp_flush(uint x,uint mode) {
+    return (mode&4u)==0u && (x&0x7f800000u)==0u ? x&0x80000000u : x;
+}
+uint fp_jam(uint x,uint n) {
+    if(n==0u)return x;
+    if(n>=32u)return uint(x!=0u);
+    return (x>>n)|uint((x<<(32u-n))!=0u);
+}
+uint fp_round(uint sign,int exp,uint sig,uint mode) {
+    if(exp<1){sig=fp_jam(sig,uint(1-exp));exp=1;}
+    uint rem=sig&7u, rounded=sig>>3u, rounding=mode&3u;
+    bool up=rounding==0u?(rem>4u||(rem==4u&&(rounded&1u)!=0u)):
+            rounding==1u?(sign==0u&&rem!=0u):rounding==2u?(sign!=0u&&rem!=0u):false;
+    rounded+=uint(up);
+    if(rounded>=0x1000000u){rounded>>=1u;++exp;}
+    if(exp>=255) {
+        bool inf=rounding==0u||(rounding==1u&&sign==0u)||(rounding==2u&&sign!=0u);
+        return sign|(inf?0x7f800000u:0x7f7fffffu);
+    }
+    if(exp==1&&rounded<0x800000u)return sign|((mode&8u)!=0u?rounded:0u);
+    return sign|(uint(exp)<<23u)|(rounded&0x7fffffu);
+}
+uint fp_add(uint a,uint b,uint mode) {
+    uint sign=a&0x80000000u;
+    int ea=int((a>>23u)&255u), eb=int((b>>23u)&255u);
+    uint sa=(a&0x7fffffu)|(ea!=0?0x800000u:0u);
+    uint sb=(b&0x7fffffu)|(eb!=0?0x800000u:0u);
+    ea=max(ea,1);eb=max(eb,1);
+    if(ea<eb||(ea==eb&&sa<sb)) {
+        uint t=a;a=b;b=t;t=sa;sa=sb;sb=t;
+        int e=ea;ea=eb;eb=e;sign=a&0x80000000u;
+    }
+    sa<<=3u;sb=fp_jam(sb<<3u,uint(ea-eb));
+    uint sig;
+    if(((a^b)&0x80000000u)==0u) {
+        sig=sa+sb;
+        if((sig&0x8000000u)!=0u){sig=fp_jam(sig,1u);++ea;}
+    } else {
+        sig=sa-sb;
+        if(sig==0u)return (mode&3u)==2u?0x80000000u:0u;
+        while(sig<0x4000000u&&ea>1){sig<<=1u;--ea;}
+    }
+    return fp_round(sign,ea,sig,mode);
+}
+uint fp_mul(uint a,uint b,uint mode) {
+    uint sign=(a^b)&0x80000000u;
+    int ea=int((a>>23u)&255u),eb=int((b>>23u)&255u);
+    uint sa=(a&0x7fffffu)|(ea!=0?0x800000u:0u);
+    uint sb=(b&0x7fffffu)|(eb!=0?0x800000u:0u);
+    if(sa==0u||sb==0u)return sign;
+    ea=max(ea,1);eb=max(eb,1);
+    while(sa<0x800000u){sa<<=1u;--ea;}
+    while(sb<0x800000u){sb<<=1u;--eb;}
+    uint hi,lo;umulExtended(sa,sb,hi,lo);
+    bool high=(hi&0x8000u)!=0u;
+    uint shift=high?21u:20u;
+    uint sig=(lo>>shift)|(hi<<(32u-shift))|uint((lo&((1u<<shift)-1u))!=0u);
+    return fp_round(sign,ea+eb-127+int(high),sig,mode);
+}
+uint fp_eval(uint f,uint a,uint b,uint mode) {
+    a=fp_flush(a,mode);b=fp_flush(b,mode);
+    return f==2u?fp_mul(a,b,mode):fp_add(a,f==1u?b^0x80000000u:b,mode);
+}
 uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
-    bool vector = op == V_ALU || op == V_COMPARE;
+    bool floating = op == FLOAT_ALU;
+    bool vector = floating || op == V_ALU || op == V_COMPARE;
     bool compare = op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
-    if (imm.y != 0u || imm.x >= 4096u || (!compare && f > 26u) ||
+    if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
+        (floating ? f > 2u : (!compare && f > 26u)) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (!compare && dst >= (vector ? 256u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
-    bool needs_flag = !compare && (f == 4u || f == 5u || f == 22u);
+    bool needs_flag = !floating && !compare && (f == 4u || f == 5u || f == 22u);
     if ((!vector || !empty_mask(mask)) &&
         (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
          (needs_flag && (vector ? words[base + VCC_DEFINED] != 3u :
@@ -316,6 +383,18 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
                 words[base + SCC] = value.y;
                 words[base + SCC_DEFINED] = 1u;
             }
+        }
+        return ADVANCED;
+    }
+    if (floating) {
+        for(uint lane=0u;lane<64u;++lane) {
+            if(lane_set(mask,lane) &&
+               (!fp_finite(read_operand(base,ka,a,lane,mask)) ||
+                !fp_finite(read_operand(base,kb,b,lane,mask)))) return UNDEFINED_INPUT;
+        }
+        for(uint lane=0u;lane<64u;++lane) {
+            if(lane_set(mask,lane)) write_v(base,dst,lane,fp_eval(f,
+                read_operand(base,ka,a,lane,mask),read_operand(base,kb,b,lane,mask),imm.x>>12u));
         }
         return ADVANCED;
     }
@@ -466,6 +545,7 @@ uint step_wave(uint w) {
         words[base + SCC_DEFINED] = 1u;
         break;
     }
+    case FLOAT_ALU:
     case S_ALU:
     case V_ALU:
     case S_COMPARE:
@@ -750,14 +830,23 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
         return ADVANCED;
     }
     bool cmp = op == V_COMPARE;
+    bool floating = op == FLOAT_ALU;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
-    if (imm.y != 0u || imm.x >= 4096u || (!cmp && f > 26u) ||
+    if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
+        (floating ? f > 2u : (!cmp && f > 26u)) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
-    bool needs_flag = !cmp && (f == 4u || f == 5u || f == 22u);
+    bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
     if (!empty_mask(mask) &&
         (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
          (needs_flag && words[base + VCC_DEFINED] != 3u))) return UNDEFINED_INPUT;
+    if (floating) {
+        for(uint lane=0u;lane<64u;++lane) {
+            if(lane_set(mask,lane) &&
+               (!fp_finite(read_operand(base,ka,a,lane,mask)) ||
+                !fp_finite(read_operand(base,kb,b,lane,mask)))) return UNDEFINED_INPUT;
+        }
+    }
     return ADVANCED;
 }
 
@@ -772,7 +861,7 @@ void cooperative_step(uint w) {
     uint op = valid_pc ? code[pc * 6u] : 0xffffffffu;
     bool parallel_op = op == V_IMM || op == LANE_ID || op == V_MOVE ||
                        op == V_ADD || op == V_ADD_CARRY || op == V_CMP_EQ ||
-                       op == V_SHIFT_LEFT || op == V_ALU || op == V_COMPARE;
+                       op == V_SHIFT_LEFT || op == V_ALU || op == V_COMPARE || op == FLOAT_ALU;
     rendezvous();
     if (!parallel_op) {
         if (lane == 0u) cooperative_status = step_wave(w);
@@ -805,7 +894,8 @@ void cooperative_step(uint w) {
         } else {
             uint lhs = read_operand(base,(imm.x>>8u)&3u,a,lane,mask);
             uint rhs = read_operand(base,(imm.x>>10u)&3u,b,lane,mask);
-            if (compare) predicate = eval_compare(f&7u,(f&8u)!=0u,lhs,rhs);
+            if (op == FLOAT_ALU) value = fp_eval(f,lhs,rhs,imm.x>>12u);
+            else if (compare) predicate = eval_compare(f&7u,(f&8u)!=0u,lhs,rhs);
             else {
                 uvec3 v = eval_alu(f,lhs,rhs,lane_set(get_mask(base+VCC),lane),true);
                 value = v.x;
@@ -850,7 +940,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 9u || buffer_count > 32u ||
+    if (params.version != 10u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

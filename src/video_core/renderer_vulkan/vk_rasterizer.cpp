@@ -32,6 +32,7 @@ namespace Vulkan {
 
 struct VirtualComputeCache {
     u64 hash{};
+    u32 fp32_mode{};
     std::vector<u32> guest_words;
     Shader::Virtual::CompileResult program;
     std::vector<u32> packed;
@@ -359,8 +360,11 @@ bool Rasterizer::TryVirtualCompute() {
     if (params.code.empty() || params.code.size() > 4096) {
         return false;
     }
-    // Cache decoding by the actual instruction words, not hash alone.
+    const u32 fp32_mode = static_cast<u32>(cs.settings.fp_round_mode32) |
+                          (static_cast<u32>(cs.settings.fp_denorm_mode32) << 2);
+    // Cache decoding by instruction words and guest arithmetic mode, not hash alone.
     if (!virtual_compute_code || virtual_compute_code->hash != params.hash ||
+        virtual_compute_code->fp32_mode != fp32_mode ||
         !std::ranges::equal(virtual_compute_code->guest_words, params.code)) {
         Shader::Gcn::GcnCodeSlice slice(params.code.data(),
                                         params.code.data() + params.code.size());
@@ -372,7 +376,7 @@ bool Rasterizer::TryVirtualCompute() {
         auto cache = std::make_unique<VirtualComputeCache>();
         cache->hash = params.hash;
         cache->guest_words.assign(params.code.begin(), params.code.end());
-        cache->program = V::CompileVirtualProgram(decoded);
+        cache->program = V::CompileVirtualProgram(decoded, fp32_mode);
         if (cache->program) {
             cache->packed = G::PackProgram(cache->program.code);
         }
