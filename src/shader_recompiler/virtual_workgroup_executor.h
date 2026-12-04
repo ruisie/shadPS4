@@ -16,24 +16,49 @@ namespace Shader::Virtual {
 // A single raw, non-swizzled resource snapshot. The owner copies it back
 // only after successful execution of the entire admitted dispatch.
 enum class AtomicFunction : Word {
-    Swap, CmpSwap, Add, Sub, MinS, MinU, MaxS, MaxU, And, Or, Xor, Inc, Dec,
+    Swap,
+    CmpSwap,
+    Add,
+    Sub,
+    MinS,
+    MinU,
+    MaxS,
+    MaxU,
+    And,
+    Or,
+    Xor,
+    Inc,
+    Dec,
 };
 
 inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
     switch (fn) {
-    case AtomicFunction::Swap: return value;
-    case AtomicFunction::CmpSwap: return old == compare ? value : old;
-    case AtomicFunction::Add: return old + value;
-    case AtomicFunction::Sub: return old - value;
-    case AtomicFunction::MinS: return std::bit_cast<std::int32_t>(old) < std::bit_cast<std::int32_t>(value) ? old : value;
-    case AtomicFunction::MaxS: return std::bit_cast<std::int32_t>(old) > std::bit_cast<std::int32_t>(value) ? old : value;
-    case AtomicFunction::MinU: return std::min(old, value);
-    case AtomicFunction::MaxU: return std::max(old, value);
-    case AtomicFunction::And: return old & value;
-    case AtomicFunction::Or: return old | value;
-    case AtomicFunction::Xor: return old ^ value;
-    case AtomicFunction::Inc: return old >= value ? 0 : old + 1;
-    case AtomicFunction::Dec: return old == 0 || old > value ? value : old - 1;
+    case AtomicFunction::Swap:
+        return value;
+    case AtomicFunction::CmpSwap:
+        return old == compare ? value : old;
+    case AtomicFunction::Add:
+        return old + value;
+    case AtomicFunction::Sub:
+        return old - value;
+    case AtomicFunction::MinS:
+        return std::bit_cast<std::int32_t>(old) < std::bit_cast<std::int32_t>(value) ? old : value;
+    case AtomicFunction::MaxS:
+        return std::bit_cast<std::int32_t>(old) > std::bit_cast<std::int32_t>(value) ? old : value;
+    case AtomicFunction::MinU:
+        return std::min(old, value);
+    case AtomicFunction::MaxU:
+        return std::max(old, value);
+    case AtomicFunction::And:
+        return old & value;
+    case AtomicFunction::Or:
+        return old | value;
+    case AtomicFunction::Xor:
+        return old ^ value;
+    case AtomicFunction::Inc:
+        return old >= value ? 0 : old + 1;
+    case AtomicFunction::Dec:
+        return old == 0 || old > value ? value : old - 1;
     }
     return old;
 }
@@ -130,9 +155,11 @@ public:
             case Op::BufferRead32:
             case Op::BufferWrite32:
             case Op::BufferAtomic32: {
-                if (buffers.empty()) return Status::InvalidProgram;
+                if (buffers.empty())
+                    return Status::InvalidProgram;
                 const auto status = StepBuffer(wave, inst, buffers);
-                if (status != Status::Advanced) return status;
+                if (status != Status::Advanced)
+                    return status;
                 break;
             }
             case Op::LdsRead32:
@@ -234,13 +261,15 @@ private:
         }
         std::array<Word, 4> descriptor{};
         for (unsigned k = 0; k < 4; ++k) {
-            if (!wave.scalar_defined[inst.b + k]) return Status::UndefinedInput;
+            if (!wave.scalar_defined[inst.b + k])
+                return Status::UndefinedInput;
             descriptor[k] = wave.sgpr[inst.b + k];
         }
         const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
             return binding.sgpr == inst.b && binding.descriptor == descriptor;
         });
-        if (found == buffers.end()) return Status::MemoryFault;
+        if (found == buffers.end())
+            return Status::MemoryFault;
         auto& buffer = *found;
         const bool indexed = (inst.imm & 4096u) != 0;
         const Word stride = (descriptor[1] >> 16) & 0x3fffu;
@@ -256,33 +285,42 @@ private:
         std::array<std::size_t, Width> addresses{};
         std::array<Word, Width> values{}, comparisons{};
         for (unsigned lane = 0; lane < Width; ++lane) {
-            if (!(active & LaneBit(lane))) continue;
-            const Mask offset = Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) +
-                                (inst.imm & 4095u);
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask offset =
+                Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) + (inst.imm & 4095u);
             if (offset > 0xffffffffu || offset % 4 || offset / 4 >= buffer.data.size())
                 return Status::MemoryFault;
             addresses[lane] = static_cast<std::size_t>(offset / 4);
-            if (!read) values[lane] = wave.vgpr[inst.dst][lane];
-            if (cmp) comparisons[lane] = wave.vgpr[inst.dst + 1][lane];
+            if (!read)
+                values[lane] = wave.vgpr[inst.dst][lane];
+            if (cmp)
+                comparisons[lane] = wave.vgpr[inst.dst + 1][lane];
         }
         if (!read && !atomic) {
             for (unsigned lane = 0; lane < Width; ++lane) {
-                if (!(active & LaneBit(lane))) continue;
+                if (!(active & LaneBit(lane)))
+                    continue;
                 for (unsigned other = 0; other < lane; ++other) {
                     if ((active & LaneBit(other)) && addresses[other] == addresses[lane] &&
-                        values[other] != values[lane]) return Status::ConflictingWrites;
+                        values[other] != values[lane])
+                        return Status::ConflictingWrites;
                 }
             }
         }
         for (unsigned lane = 0; lane < Width; ++lane) {
-            if (!(active & LaneBit(lane))) continue;
+            if (!(active & LaneBit(lane)))
+                continue;
             auto& word = buffer.data[addresses[lane]];
-            if (read) wave.SetVector(inst.dst, lane, word);
+            if (read)
+                wave.SetVector(inst.dst, lane, word);
             else if (atomic) {
                 const Word old = word;
                 word = AtomicValue(fn, old, values[lane], comparisons[lane]);
-                if (rtn) wave.SetVector(inst.dst, lane, old);
-            } else word = values[lane];
+                if (rtn)
+                    wave.SetVector(inst.dst, lane, old);
+            } else
+                word = values[lane];
         }
         ++wave.pc;
         return Status::Advanced;

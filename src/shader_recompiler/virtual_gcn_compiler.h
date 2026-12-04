@@ -107,23 +107,33 @@ struct EncodedOperand {
 };
 
 inline std::optional<EncodedOperand> EncodeOperand(const Gcn::InstOperand& op, bool vector) {
-    if (Scalar(op)) return EncodedOperand{OperandKind::Scalar, op.code};
-    if (vector && Vector(op)) return EncodedOperand{OperandKind::Vector, op.code};
-    if (auto value = Immediate(op)) return EncodedOperand{OperandKind::Immediate, *value};
-    if (auto mask = MaskWord(op)) return EncodedOperand{OperandKind::MaskWord, *mask};
+    if (Scalar(op))
+        return EncodedOperand{OperandKind::Scalar, op.code};
+    if (vector && Vector(op))
+        return EncodedOperand{OperandKind::Vector, op.code};
+    if (auto value = Immediate(op))
+        return EncodedOperand{OperandKind::Immediate, *value};
+    if (auto mask = MaskWord(op))
+        return EncodedOperand{OperandKind::MaskWord, *mask};
     return std::nullopt;
 }
 
 inline std::optional<Word> MaskSource(const Gcn::InstOperand& op, bool dest = false) {
-    if (Pair(op)) return op.code;
-    if (!Plain(op)) return std::nullopt;
+    if (Pair(op))
+        return op.code;
+    if (!Plain(op))
+        return std::nullopt;
     using F = Gcn::OperandField;
-    if (op.field == F::VccLo) return 128;
-    if (op.field == F::ExecLo) return 129;
+    if (op.field == F::VccLo)
+        return 128;
+    if (op.field == F::ExecLo)
+        return 129;
     if (!dest && op.field != F::LiteralConst) {
         if (auto value = Immediate(op)) {
-            if (*value == 0) return 130;
-            if (*value == ~Word{0}) return 131;
+            if (*value == 0)
+                return 130;
+            if (*value == ~Word{0})
+                return 131;
         }
     }
     return std::nullopt;
@@ -201,8 +211,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
                 const auto imm = *Immediate(a);
                 const Mask high = a.field == F::SignedConstIntNeg ? Mask{0xffffffffu} << 32 : 0;
                 op = {Op::SetExec, 0, 0, 0, high | imm};
-            } else if (const auto dest = MaskSource(dst, true), src = MaskSource(a);
-                       dest && src) {
+            } else if (const auto dest = MaskSource(dst, true), src = MaskSource(a); dest && src) {
                 op = {Op::MaskAlu, *dest, *src, 130, static_cast<Mask>(MaskFunction::Move)};
             } else {
                 return bad();
@@ -237,41 +246,97 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
         case Opcode::S_FLBIT_I32_B32: {
             AluFunction function{};
             switch (inst.opcode) {
-            case Opcode::S_ADD_U32: function = AluFunction::AddU; break;
-            case Opcode::S_SUB_U32: function = AluFunction::SubU; break;
-            case Opcode::S_ADD_I32: function = AluFunction::AddS; break;
-            case Opcode::S_SUB_I32: function = AluFunction::SubS; break;
-            case Opcode::S_ADDC_U32: function = AluFunction::AddC; break;
-            case Opcode::S_SUBB_U32: function = AluFunction::SubB; break;
-            case Opcode::S_AND_B32: function = AluFunction::And; break;
-            case Opcode::S_OR_B32: function = AluFunction::Or; break;
-            case Opcode::S_XOR_B32: function = AluFunction::Xor; break;
-            case Opcode::S_ANDN2_B32: function = AluFunction::AndNot; break;
-            case Opcode::S_ORN2_B32: function = AluFunction::OrNot; break;
-            case Opcode::S_NAND_B32: function = AluFunction::Nand; break;
-            case Opcode::S_NOR_B32: function = AluFunction::Nor; break;
-            case Opcode::S_XNOR_B32: function = AluFunction::Xnor; break;
-            case Opcode::S_LSHL_B32: function = AluFunction::Shl; break;
-            case Opcode::S_LSHR_B32: function = AluFunction::Shr; break;
-            case Opcode::S_ASHR_I32: function = AluFunction::Sar; break;
-            case Opcode::S_MIN_U32: function = AluFunction::MinU; break;
-            case Opcode::S_MAX_U32: function = AluFunction::MaxU; break;
-            case Opcode::S_MIN_I32: function = AluFunction::MinS; break;
-            case Opcode::S_MAX_I32: function = AluFunction::MaxS; break;
-            case Opcode::S_MUL_I32: function = AluFunction::Mul; break;
-            case Opcode::S_CSELECT_B32: function = AluFunction::Select; break;
-            case Opcode::S_NOT_B32: function = AluFunction::Not; break;
-            case Opcode::S_BCNT1_I32_B32: function = AluFunction::Pop; break;
-            case Opcode::S_FF1_I32_B32: function = AluFunction::Ff1; break;
-            case Opcode::S_FLBIT_I32_B32: function = AluFunction::Flbit; break;
-            default: return bad();
+            case Opcode::S_ADD_U32:
+                function = AluFunction::AddU;
+                break;
+            case Opcode::S_SUB_U32:
+                function = AluFunction::SubU;
+                break;
+            case Opcode::S_ADD_I32:
+                function = AluFunction::AddS;
+                break;
+            case Opcode::S_SUB_I32:
+                function = AluFunction::SubS;
+                break;
+            case Opcode::S_ADDC_U32:
+                function = AluFunction::AddC;
+                break;
+            case Opcode::S_SUBB_U32:
+                function = AluFunction::SubB;
+                break;
+            case Opcode::S_AND_B32:
+                function = AluFunction::And;
+                break;
+            case Opcode::S_OR_B32:
+                function = AluFunction::Or;
+                break;
+            case Opcode::S_XOR_B32:
+                function = AluFunction::Xor;
+                break;
+            case Opcode::S_ANDN2_B32:
+                function = AluFunction::AndNot;
+                break;
+            case Opcode::S_ORN2_B32:
+                function = AluFunction::OrNot;
+                break;
+            case Opcode::S_NAND_B32:
+                function = AluFunction::Nand;
+                break;
+            case Opcode::S_NOR_B32:
+                function = AluFunction::Nor;
+                break;
+            case Opcode::S_XNOR_B32:
+                function = AluFunction::Xnor;
+                break;
+            case Opcode::S_LSHL_B32:
+                function = AluFunction::Shl;
+                break;
+            case Opcode::S_LSHR_B32:
+                function = AluFunction::Shr;
+                break;
+            case Opcode::S_ASHR_I32:
+                function = AluFunction::Sar;
+                break;
+            case Opcode::S_MIN_U32:
+                function = AluFunction::MinU;
+                break;
+            case Opcode::S_MAX_U32:
+                function = AluFunction::MaxU;
+                break;
+            case Opcode::S_MIN_I32:
+                function = AluFunction::MinS;
+                break;
+            case Opcode::S_MAX_I32:
+                function = AluFunction::MaxS;
+                break;
+            case Opcode::S_MUL_I32:
+                function = AluFunction::Mul;
+                break;
+            case Opcode::S_CSELECT_B32:
+                function = AluFunction::Select;
+                break;
+            case Opcode::S_NOT_B32:
+                function = AluFunction::Not;
+                break;
+            case Opcode::S_BCNT1_I32_B32:
+                function = AluFunction::Pop;
+                break;
+            case Opcode::S_FF1_I32_B32:
+                function = AluFunction::Ff1;
+                break;
+            case Opcode::S_FLBIT_I32_B32:
+                function = AluFunction::Flbit;
+                break;
+            default:
+                return bad();
             }
             const auto lhs = EncodeOperand(a, false);
             const bool unary = function == AluFunction::Not || function == AluFunction::Pop ||
                                function == AluFunction::Ff1 || function == AluFunction::Flbit;
-            const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}} :
-                                    EncodeOperand(b, false);
-            if (!Scalar(dst) || !lhs || !rhs) return bad();
+            const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
+                                   : EncodeOperand(b, false);
+            if (!Scalar(dst) || !lhs || !rhs)
+                return bad();
             op = {Op::ScalarAlu, dst.code, lhs->value, rhs->value,
                   AluControl(function, lhs->kind, rhs->kind)};
             break;
@@ -297,26 +362,65 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
         case Opcode::S_XNOR_SAVEEXEC_B64: {
             MaskFunction function{};
             switch (inst.opcode) {
-            case Opcode::S_AND_B64: function = MaskFunction::And; break;
-            case Opcode::S_OR_B64: function = MaskFunction::Or; break;
-            case Opcode::S_XOR_B64: function = MaskFunction::Xor; break;
-            case Opcode::S_ANDN2_B64: function = MaskFunction::AndNot; break;
-            case Opcode::S_ORN2_B64: function = MaskFunction::OrNot; break;
-            case Opcode::S_NAND_B64: function = MaskFunction::Nand; break;
-            case Opcode::S_NOR_B64: function = MaskFunction::Nor; break;
-            case Opcode::S_XNOR_B64: function = MaskFunction::Xnor; break;
-            case Opcode::S_NOT_B64: function = MaskFunction::Not; break;
-            case Opcode::S_WQM_B64: function = MaskFunction::Wqm; break;
-            case Opcode::S_CSELECT_B64: function = MaskFunction::Select; break;
-            case Opcode::S_AND_SAVEEXEC_B64: function = MaskFunction::SaveAnd; break;
-            case Opcode::S_OR_SAVEEXEC_B64: function = MaskFunction::SaveOr; break;
-            case Opcode::S_XOR_SAVEEXEC_B64: function = MaskFunction::SaveXor; break;
-            case Opcode::S_ANDN2_SAVEEXEC_B64: function = MaskFunction::SaveAndNot; break;
-            case Opcode::S_ORN2_SAVEEXEC_B64: function = MaskFunction::SaveOrNot; break;
-            case Opcode::S_NAND_SAVEEXEC_B64: function = MaskFunction::SaveNand; break;
-            case Opcode::S_NOR_SAVEEXEC_B64: function = MaskFunction::SaveNor; break;
-            case Opcode::S_XNOR_SAVEEXEC_B64: function = MaskFunction::SaveXnor; break;
-            default: return bad();
+            case Opcode::S_AND_B64:
+                function = MaskFunction::And;
+                break;
+            case Opcode::S_OR_B64:
+                function = MaskFunction::Or;
+                break;
+            case Opcode::S_XOR_B64:
+                function = MaskFunction::Xor;
+                break;
+            case Opcode::S_ANDN2_B64:
+                function = MaskFunction::AndNot;
+                break;
+            case Opcode::S_ORN2_B64:
+                function = MaskFunction::OrNot;
+                break;
+            case Opcode::S_NAND_B64:
+                function = MaskFunction::Nand;
+                break;
+            case Opcode::S_NOR_B64:
+                function = MaskFunction::Nor;
+                break;
+            case Opcode::S_XNOR_B64:
+                function = MaskFunction::Xnor;
+                break;
+            case Opcode::S_NOT_B64:
+                function = MaskFunction::Not;
+                break;
+            case Opcode::S_WQM_B64:
+                function = MaskFunction::Wqm;
+                break;
+            case Opcode::S_CSELECT_B64:
+                function = MaskFunction::Select;
+                break;
+            case Opcode::S_AND_SAVEEXEC_B64:
+                function = MaskFunction::SaveAnd;
+                break;
+            case Opcode::S_OR_SAVEEXEC_B64:
+                function = MaskFunction::SaveOr;
+                break;
+            case Opcode::S_XOR_SAVEEXEC_B64:
+                function = MaskFunction::SaveXor;
+                break;
+            case Opcode::S_ANDN2_SAVEEXEC_B64:
+                function = MaskFunction::SaveAndNot;
+                break;
+            case Opcode::S_ORN2_SAVEEXEC_B64:
+                function = MaskFunction::SaveOrNot;
+                break;
+            case Opcode::S_NAND_SAVEEXEC_B64:
+                function = MaskFunction::SaveNand;
+                break;
+            case Opcode::S_NOR_SAVEEXEC_B64:
+                function = MaskFunction::SaveNor;
+                break;
+            case Opcode::S_XNOR_SAVEEXEC_B64:
+                function = MaskFunction::SaveXnor;
+                break;
+            default:
+                return bad();
             }
             const auto lhs = MaskSource(a);
             const auto dest = MaskSource(dst, true);
@@ -352,24 +456,63 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
         case Opcode::S_CMP_GT_U32:
         case Opcode::S_CMP_LG_U32:
         case Opcode::S_CMP_GE_U32: {
-            unsigned predicate{}; bool signed_compare{};
+            unsigned predicate{};
+            bool signed_compare{};
             switch (inst.opcode) {
-            case Opcode::S_CMP_LT_I32: predicate = 1; signed_compare = true; break;
-            case Opcode::S_CMP_EQ_I32: predicate = 2; signed_compare = true; break;
-            case Opcode::S_CMP_LE_I32: predicate = 3; signed_compare = true; break;
-            case Opcode::S_CMP_GT_I32: predicate = 4; signed_compare = true; break;
-            case Opcode::S_CMP_LG_I32: predicate = 5; signed_compare = true; break;
-            case Opcode::S_CMP_GE_I32: predicate = 6; signed_compare = true; break;
-            case Opcode::S_CMP_LT_U32: predicate = 1; signed_compare = false; break;
-            case Opcode::S_CMP_EQ_U32: predicate = 2; signed_compare = false; break;
-            case Opcode::S_CMP_LE_U32: predicate = 3; signed_compare = false; break;
-            case Opcode::S_CMP_GT_U32: predicate = 4; signed_compare = false; break;
-            case Opcode::S_CMP_LG_U32: predicate = 5; signed_compare = false; break;
-            case Opcode::S_CMP_GE_U32: predicate = 6; signed_compare = false; break;
-            default: return bad();
+            case Opcode::S_CMP_LT_I32:
+                predicate = 1;
+                signed_compare = true;
+                break;
+            case Opcode::S_CMP_EQ_I32:
+                predicate = 2;
+                signed_compare = true;
+                break;
+            case Opcode::S_CMP_LE_I32:
+                predicate = 3;
+                signed_compare = true;
+                break;
+            case Opcode::S_CMP_GT_I32:
+                predicate = 4;
+                signed_compare = true;
+                break;
+            case Opcode::S_CMP_LG_I32:
+                predicate = 5;
+                signed_compare = true;
+                break;
+            case Opcode::S_CMP_GE_I32:
+                predicate = 6;
+                signed_compare = true;
+                break;
+            case Opcode::S_CMP_LT_U32:
+                predicate = 1;
+                signed_compare = false;
+                break;
+            case Opcode::S_CMP_EQ_U32:
+                predicate = 2;
+                signed_compare = false;
+                break;
+            case Opcode::S_CMP_LE_U32:
+                predicate = 3;
+                signed_compare = false;
+                break;
+            case Opcode::S_CMP_GT_U32:
+                predicate = 4;
+                signed_compare = false;
+                break;
+            case Opcode::S_CMP_LG_U32:
+                predicate = 5;
+                signed_compare = false;
+                break;
+            case Opcode::S_CMP_GE_U32:
+                predicate = 6;
+                signed_compare = false;
+                break;
+            default:
+                return bad();
             }
             const auto lhs = EncodeOperand(a, false), rhs = EncodeOperand(b, false);
-            if (!lhs || !rhs) return bad();
+            if (!lhs || !rhs)
+                return bad();
             op = {Op::ScalarCompare, 0, lhs->value, rhs->value,
                   CompareControl(predicate, signed_compare, false, lhs->kind, rhs->kind)};
             break;
@@ -406,45 +549,176 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
         case Opcode::V_CMPX_NE_U32:
         case Opcode::V_CMPX_GE_U32:
         case Opcode::V_CMPX_TRU_U32: {
-            unsigned predicate{}; bool signed_compare{}, update_exec{};
+            unsigned predicate{};
+            bool signed_compare{}, update_exec{};
             switch (inst.opcode) {
-            case Opcode::V_CMP_F_I32: predicate = 0; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_LT_I32: predicate = 1; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_EQ_I32: predicate = 2; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_LE_I32: predicate = 3; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_GT_I32: predicate = 4; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_NE_I32: predicate = 5; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_GE_I32: predicate = 6; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMP_TRU_I32: predicate = 7; signed_compare = true; update_exec = false; break;
-            case Opcode::V_CMPX_F_I32: predicate = 0; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_LT_I32: predicate = 1; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_EQ_I32: predicate = 2; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_LE_I32: predicate = 3; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_GT_I32: predicate = 4; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_NE_I32: predicate = 5; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_GE_I32: predicate = 6; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMPX_TRU_I32: predicate = 7; signed_compare = true; update_exec = true; break;
-            case Opcode::V_CMP_F_U32: predicate = 0; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_LT_U32: predicate = 1; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_EQ_U32: predicate = 2; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_LE_U32: predicate = 3; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_GT_U32: predicate = 4; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_NE_U32: predicate = 5; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_GE_U32: predicate = 6; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMP_TRU_U32: predicate = 7; signed_compare = false; update_exec = false; break;
-            case Opcode::V_CMPX_F_U32: predicate = 0; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_LT_U32: predicate = 1; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_EQ_U32: predicate = 2; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_LE_U32: predicate = 3; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_GT_U32: predicate = 4; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_NE_U32: predicate = 5; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_GE_U32: predicate = 6; signed_compare = false; update_exec = true; break;
-            case Opcode::V_CMPX_TRU_U32: predicate = 7; signed_compare = false; update_exec = true; break;
-            default: return bad();
+            case Opcode::V_CMP_F_I32:
+                predicate = 0;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_LT_I32:
+                predicate = 1;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_EQ_I32:
+                predicate = 2;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_LE_I32:
+                predicate = 3;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_GT_I32:
+                predicate = 4;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_NE_I32:
+                predicate = 5;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_GE_I32:
+                predicate = 6;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_TRU_I32:
+                predicate = 7;
+                signed_compare = true;
+                update_exec = false;
+                break;
+            case Opcode::V_CMPX_F_I32:
+                predicate = 0;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_LT_I32:
+                predicate = 1;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_EQ_I32:
+                predicate = 2;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_LE_I32:
+                predicate = 3;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_GT_I32:
+                predicate = 4;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_NE_I32:
+                predicate = 5;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_GE_I32:
+                predicate = 6;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_TRU_I32:
+                predicate = 7;
+                signed_compare = true;
+                update_exec = true;
+                break;
+            case Opcode::V_CMP_F_U32:
+                predicate = 0;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_LT_U32:
+                predicate = 1;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_EQ_U32:
+                predicate = 2;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_LE_U32:
+                predicate = 3;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_GT_U32:
+                predicate = 4;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_NE_U32:
+                predicate = 5;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_GE_U32:
+                predicate = 6;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMP_TRU_U32:
+                predicate = 7;
+                signed_compare = false;
+                update_exec = false;
+                break;
+            case Opcode::V_CMPX_F_U32:
+                predicate = 0;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_LT_U32:
+                predicate = 1;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_EQ_U32:
+                predicate = 2;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_LE_U32:
+                predicate = 3;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_GT_U32:
+                predicate = 4;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_NE_U32:
+                predicate = 5;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_GE_U32:
+                predicate = 6;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            case Opcode::V_CMPX_TRU_U32:
+                predicate = 7;
+                signed_compare = false;
+                update_exec = true;
+                break;
+            default:
+                return bad();
             }
             const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
             if (inst.encoding != Gcn::InstEncoding::VOPC || !lhs || !rhs ||
-                inst.dst[1].field != F::VccLo) return bad();
+                inst.dst[1].field != F::VccLo)
+                return bad();
             op = {Op::VectorCompare, 0, lhs->value, rhs->value,
                   CompareControl(predicate, signed_compare, update_exec, lhs->kind, rhs->kind)};
             break;
@@ -506,45 +780,97 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
         case Opcode::V_FFBL_B32: {
             AluFunction function{};
             switch (inst.opcode) {
-            case Opcode::V_ADD_I32: function = AluFunction::AddU; break;
-            case Opcode::V_SUB_I32: function = AluFunction::SubU; break;
-            case Opcode::V_SUBREV_I32: function = AluFunction::SubU; break;
-            case Opcode::V_ADDC_U32: function = AluFunction::AddC; break;
-            case Opcode::V_SUBB_U32: function = AluFunction::SubB; break;
-            case Opcode::V_SUBBREV_U32: function = AluFunction::SubB; break;
-            case Opcode::V_AND_B32: function = AluFunction::And; break;
-            case Opcode::V_OR_B32: function = AluFunction::Or; break;
-            case Opcode::V_XOR_B32: function = AluFunction::Xor; break;
-            case Opcode::V_LSHL_B32: function = AluFunction::Shl; break;
-            case Opcode::V_LSHLREV_B32: function = AluFunction::Shl; break;
-            case Opcode::V_LSHR_B32: function = AluFunction::Shr; break;
-            case Opcode::V_LSHRREV_B32: function = AluFunction::Shr; break;
-            case Opcode::V_ASHR_I32: function = AluFunction::Sar; break;
-            case Opcode::V_ASHRREV_I32: function = AluFunction::Sar; break;
-            case Opcode::V_MIN_U32: function = AluFunction::MinU; break;
-            case Opcode::V_MAX_U32: function = AluFunction::MaxU; break;
-            case Opcode::V_MIN_I32: function = AluFunction::MinS; break;
-            case Opcode::V_MAX_I32: function = AluFunction::MaxS; break;
-            case Opcode::V_MUL_LO_U32: function = AluFunction::Mul; break;
-            case Opcode::V_MUL_LO_I32: function = AluFunction::Mul; break;
-            case Opcode::V_CNDMASK_B32: function = AluFunction::Select; break;
-            case Opcode::V_NOT_B32: function = AluFunction::Not; break;
-            case Opcode::V_FFBL_B32: function = AluFunction::Ff1; break;
-            default: return bad();
+            case Opcode::V_ADD_I32:
+                function = AluFunction::AddU;
+                break;
+            case Opcode::V_SUB_I32:
+                function = AluFunction::SubU;
+                break;
+            case Opcode::V_SUBREV_I32:
+                function = AluFunction::SubU;
+                break;
+            case Opcode::V_ADDC_U32:
+                function = AluFunction::AddC;
+                break;
+            case Opcode::V_SUBB_U32:
+                function = AluFunction::SubB;
+                break;
+            case Opcode::V_SUBBREV_U32:
+                function = AluFunction::SubB;
+                break;
+            case Opcode::V_AND_B32:
+                function = AluFunction::And;
+                break;
+            case Opcode::V_OR_B32:
+                function = AluFunction::Or;
+                break;
+            case Opcode::V_XOR_B32:
+                function = AluFunction::Xor;
+                break;
+            case Opcode::V_LSHL_B32:
+                function = AluFunction::Shl;
+                break;
+            case Opcode::V_LSHLREV_B32:
+                function = AluFunction::Shl;
+                break;
+            case Opcode::V_LSHR_B32:
+                function = AluFunction::Shr;
+                break;
+            case Opcode::V_LSHRREV_B32:
+                function = AluFunction::Shr;
+                break;
+            case Opcode::V_ASHR_I32:
+                function = AluFunction::Sar;
+                break;
+            case Opcode::V_ASHRREV_I32:
+                function = AluFunction::Sar;
+                break;
+            case Opcode::V_MIN_U32:
+                function = AluFunction::MinU;
+                break;
+            case Opcode::V_MAX_U32:
+                function = AluFunction::MaxU;
+                break;
+            case Opcode::V_MIN_I32:
+                function = AluFunction::MinS;
+                break;
+            case Opcode::V_MAX_I32:
+                function = AluFunction::MaxS;
+                break;
+            case Opcode::V_MUL_LO_U32:
+                function = AluFunction::Mul;
+                break;
+            case Opcode::V_MUL_LO_I32:
+                function = AluFunction::Mul;
+                break;
+            case Opcode::V_CNDMASK_B32:
+                function = AluFunction::Select;
+                break;
+            case Opcode::V_NOT_B32:
+                function = AluFunction::Not;
+                break;
+            case Opcode::V_FFBL_B32:
+                function = AluFunction::Ff1;
+                break;
+            default:
+                return bad();
             }
-            const bool reverse = inst.opcode == Opcode::V_SUBREV_I32 ||
-                inst.opcode == Opcode::V_SUBBREV_U32 || inst.opcode == Opcode::V_LSHLREV_B32 ||
-                inst.opcode == Opcode::V_LSHRREV_B32 || inst.opcode == Opcode::V_ASHRREV_I32;
+            const bool reverse =
+                inst.opcode == Opcode::V_SUBREV_I32 || inst.opcode == Opcode::V_SUBBREV_U32 ||
+                inst.opcode == Opcode::V_LSHLREV_B32 || inst.opcode == Opcode::V_LSHRREV_B32 ||
+                inst.opcode == Opcode::V_ASHRREV_I32;
             const auto lhs = EncodeOperand(reverse ? b : a, true);
             const bool unary = function == AluFunction::Not || function == AluFunction::Ff1;
-            const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}} :
-                                    EncodeOperand(reverse ? a : b, true);
-            const bool writes_vcc = function == AluFunction::AddU || function == AluFunction::SubU ||
+            const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
+                                   : EncodeOperand(reverse ? a : b, true);
+            const bool writes_vcc = function == AluFunction::AddU ||
+                                    function == AluFunction::SubU ||
                                     function == AluFunction::AddC || function == AluFunction::SubB;
             if (!Vector(dst) || !lhs || !rhs ||
                 ((writes_vcc || function == AluFunction::Select) &&
                  inst.encoding != Gcn::InstEncoding::VOP2) ||
-                (writes_vcc && inst.dst[1].field != F::VccLo)) return bad();
+                (writes_vcc && inst.dst[1].field != F::VccLo))
+                return bad();
             op = {Op::VectorAlu, dst.code, lhs->value, rhs->value,
                   AluControl(function, lhs->kind, rhs->kind)};
             break;
@@ -571,38 +897,70 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
             const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
-            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen ||
-                buf.addr64 || buf.lds || buf.tfe || (!atomic && buf.glc) || buf.slc ||
-                !Vector(a) || !Vector(b) || !Scalar(inst.src[2]) ||
-                sharp > ScalarRegisters - 4 || !soffset || *soffset != 0) return bad();
-            if (!result.raw_buffer_sgpr) result.raw_buffer_sgpr = sharp;
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen || buf.addr64 ||
+                buf.lds || buf.tfe || (!atomic && buf.glc) || buf.slc || !Vector(a) || !Vector(b) ||
+                !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 || !soffset || *soffset != 0)
+                return bad();
+            if (!result.raw_buffer_sgpr)
+                result.raw_buffer_sgpr = sharp;
             const bool write = inst.opcode != Opcode::BUFFER_LOAD_DWORD;
             result.writes_buffer |= write;
             result.buffer_mask |= 1u << (sharp / 4);
-            if (write) result.write_buffer_mask |= 1u << (sharp / 4);
+            if (write)
+                result.write_buffer_mask |= 1u << (sharp / 4);
             Mask flags = Mask{buf.offset} | (buf.idxen ? 4096u : 0u);
             AtomicFunction fn{};
             if (atomic) {
                 switch (inst.opcode) {
-                case Opcode::BUFFER_ATOMIC_SWAP: fn = AtomicFunction::Swap; break;
-                case Opcode::BUFFER_ATOMIC_CMPSWAP: fn = AtomicFunction::CmpSwap; break;
-                case Opcode::BUFFER_ATOMIC_ADD: fn = AtomicFunction::Add; break;
-                case Opcode::BUFFER_ATOMIC_SUB: fn = AtomicFunction::Sub; break;
-                case Opcode::BUFFER_ATOMIC_SMIN: fn = AtomicFunction::MinS; break;
-                case Opcode::BUFFER_ATOMIC_UMIN: fn = AtomicFunction::MinU; break;
-                case Opcode::BUFFER_ATOMIC_SMAX: fn = AtomicFunction::MaxS; break;
-                case Opcode::BUFFER_ATOMIC_UMAX: fn = AtomicFunction::MaxU; break;
-                case Opcode::BUFFER_ATOMIC_AND: fn = AtomicFunction::And; break;
-                case Opcode::BUFFER_ATOMIC_OR: fn = AtomicFunction::Or; break;
-                case Opcode::BUFFER_ATOMIC_XOR: fn = AtomicFunction::Xor; break;
-                case Opcode::BUFFER_ATOMIC_INC: fn = AtomicFunction::Inc; break;
-                case Opcode::BUFFER_ATOMIC_DEC: fn = AtomicFunction::Dec; break;
-                default: return bad();
+                case Opcode::BUFFER_ATOMIC_SWAP:
+                    fn = AtomicFunction::Swap;
+                    break;
+                case Opcode::BUFFER_ATOMIC_CMPSWAP:
+                    fn = AtomicFunction::CmpSwap;
+                    break;
+                case Opcode::BUFFER_ATOMIC_ADD:
+                    fn = AtomicFunction::Add;
+                    break;
+                case Opcode::BUFFER_ATOMIC_SUB:
+                    fn = AtomicFunction::Sub;
+                    break;
+                case Opcode::BUFFER_ATOMIC_SMIN:
+                    fn = AtomicFunction::MinS;
+                    break;
+                case Opcode::BUFFER_ATOMIC_UMIN:
+                    fn = AtomicFunction::MinU;
+                    break;
+                case Opcode::BUFFER_ATOMIC_SMAX:
+                    fn = AtomicFunction::MaxS;
+                    break;
+                case Opcode::BUFFER_ATOMIC_UMAX:
+                    fn = AtomicFunction::MaxU;
+                    break;
+                case Opcode::BUFFER_ATOMIC_AND:
+                    fn = AtomicFunction::And;
+                    break;
+                case Opcode::BUFFER_ATOMIC_OR:
+                    fn = AtomicFunction::Or;
+                    break;
+                case Opcode::BUFFER_ATOMIC_XOR:
+                    fn = AtomicFunction::Xor;
+                    break;
+                case Opcode::BUFFER_ATOMIC_INC:
+                    fn = AtomicFunction::Inc;
+                    break;
+                case Opcode::BUFFER_ATOMIC_DEC:
+                    fn = AtomicFunction::Dec;
+                    break;
+                default:
+                    return bad();
                 }
-                if (fn == AtomicFunction::CmpSwap && b.code + 1 >= VectorRegisters) return bad();
+                if (fn == AtomicFunction::CmpSwap && b.code + 1 >= VectorRegisters)
+                    return bad();
                 flags |= (static_cast<Mask>(fn) << 13) | (buf.glc ? 1u << 17 : 0u);
             }
-            op = {atomic ? Op::BufferAtomic32 : write ? Op::BufferWrite32 : Op::BufferRead32,
+            op = {atomic  ? Op::BufferAtomic32
+                  : write ? Op::BufferWrite32
+                          : Op::BufferRead32,
                   b.code, a.code, sharp, flags};
             break;
         }

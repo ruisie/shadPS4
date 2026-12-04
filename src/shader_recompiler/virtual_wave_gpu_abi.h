@@ -184,7 +184,7 @@ struct RawBinding {
 };
 
 inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBinding> bindings,
-                              std::span<const Word> storage) {
+                             std::span<const Word> storage) {
     if (state.empty() || storage.empty() || bindings.empty() || bindings.size() > MaxRawBuffers ||
         std::uint64_t{state.size()} + bindings.size() * RawBufferHeader + storage.size() >
             std::numeric_limits<Word>::max()) {
@@ -192,9 +192,8 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
     }
     Word seen = 0;
     for (const auto& b : bindings) {
-        if (b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
-            (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() ||
-            !b.count || b.count > storage.size() - b.first) {
+        if (b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 || (seen & (1u << (b.sgpr / 4))) ||
+            b.first > storage.size() || !b.count || b.count > storage.size() - b.first) {
             return false;
         }
         seen |= 1u << (b.sgpr / 4);
@@ -210,8 +209,10 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
 }
 
 inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffer) {
-    if (buffer.data.size() > std::numeric_limits<Word>::max()) return false;
-    const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size()), buffer.sgpr};
+    if (buffer.data.size() > std::numeric_limits<Word>::max())
+        return false;
+    const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size()),
+                             buffer.sgpr};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }
 

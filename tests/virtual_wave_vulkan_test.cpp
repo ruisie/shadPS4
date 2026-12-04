@@ -701,7 +701,7 @@ int main(int argc, char** argv) {
         assert(Gpu::AppendRawBuffers(initial,bindings,storage));
         Buffer program(device,Gpu::PackProgram(memory)), state(device,initial);
         assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
-        assert(group->Run(memory,32,views)==Status::Halted);
+        assert(group->Run(memory, 32, std::span{views})==Status::Halted);
         device.Execute(vm,{Gpu::AbiVersion,1,n,0,std::size(memory),32,128,0,2});
         auto expected=Gpu::PackWorkgroup(n,*group,Status::Halted);
         assert(Gpu::AppendRawBuffers(expected,bindings,storage));

@@ -35,7 +35,9 @@ public:
             const auto count = std::max(1u, params.buffer_count);
             if (params.serial_group >= params.groups || count > MaxRawBuffers ||
                 (VkDeviceSize{group_words} * params.groups + RawBufferHeader * count +
-                 params.buffer_words) * sizeof(Shader::Virtual::Word) > kernel.OutputBytes()) {
+                 params.buffer_words) *
+                        sizeof(Shader::Virtual::Word) >
+                    kernel.OutputBytes()) {
                 return false;
             }
             // One group at a time when resources are shared. The caller must

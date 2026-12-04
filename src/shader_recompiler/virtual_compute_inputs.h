@@ -18,8 +18,8 @@ struct ComputeInputs {
 // GCN compute prologue, matching the existing translator's SGPR/VGPR layout.
 // No graphics-stage placement assumptions are used here.
 inline std::optional<WorkgroupState> PrepareCompute(const ComputeInputs& input) {
-    const auto layout = LogicalWaveLayout::Make(input.local_size[0], input.local_size[1],
-                                                 input.local_size[2]);
+    const auto layout =
+        LogicalWaveLayout::Make(input.local_size[0], input.local_size[1], input.local_size[2]);
     if (!layout || layout->invocations > WorkgroupState::MaxInvocations ||
         input.user_data.size() > 16 || (input.enabled_group_ids & ~7u)) {
         return std::nullopt;
@@ -31,14 +31,16 @@ inline std::optional<WorkgroupState> PrepareCompute(const ComputeInputs& input) 
     for (Word w = 0; w < group.Waves().size(); ++w) {
         auto& wave = group.Waves()[w];
         Word sgpr = 0;
-        for (const Word value : input.user_data) wave.SetScalar(sgpr++, value);
+        for (const Word value : input.user_data)
+            wave.SetScalar(sgpr++, value);
         for (Word axis = 0; axis < 3; ++axis) {
             if (input.enabled_group_ids & (1u << axis)) {
                 wave.SetScalar(sgpr++, input.group_id[axis]);
             }
         }
         for (Word lane = 0; lane < Width; ++lane) {
-            if (!(wave.valid & LaneBit(lane))) continue;
+            if (!(wave.valid & LaneBit(lane)))
+                continue;
             const Word index = w * Width + lane;
             const Word xy = index / input.local_size[0];
             wave.SetVector(0, lane, index % input.local_size[0]);
