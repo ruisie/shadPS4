@@ -220,8 +220,8 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
     Word seen = 0;
     for (const auto& b : bindings) {
         if (b.kind > ResourceKind::ImageHigh || b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
-            (seen & (1u << (b.sgpr / 4))) ||
-            b.first > storage.size() || !b.count || b.count > storage.size() - b.first) {
+            (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
+            b.count > storage.size() - b.first) {
             return false;
         }
         seen |= 1u << (b.sgpr / 4);

@@ -128,8 +128,7 @@ struct ReadOnlyBufferSet {
     bool Valid() const {
         if (bindings.empty())
             return storage.empty();
-        if (storage.empty() || bindings.size() > Gpu::MaxRawBuffers ||
-            storage.size() > 1024 * 1024)
+        if (storage.empty() || bindings.size() > Gpu::MaxRawBuffers || storage.size() > 1024 * 1024)
             return false;
         Word seen = 0;
         for (const auto& b : bindings) {
@@ -144,9 +143,8 @@ struct ReadOnlyBufferSet {
     }
 
     bool Contains(Word sgpr, Virtual::ResourceKind kind = Virtual::ResourceKind::Buffer) const {
-        return std::ranges::any_of(bindings, [=](const auto& b) {
-            return b.sgpr == sgpr && b.kind == kind;
-        });
+        return std::ranges::any_of(bindings,
+                                   [=](const auto& b) { return b.sgpr == sgpr && b.kind == kind; });
     }
 };
 
@@ -256,7 +254,8 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
              !resources.Contains(inst.b + 4, Virtual::ResourceKind::ImageHigh)))
             return false;
         if ((inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
-             inst.op == Op::BufferTransfer) && !resources.Contains(inst.b))
+             inst.op == Op::BufferTransfer) &&
+            !resources.Contains(inst.b))
             return false;
     }
     return true;
@@ -370,7 +369,8 @@ struct CpuDrawBackend {
         std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
         std::vector<Virtual::RawBufferView> views;
         for (const auto& b : resources.bindings)
-            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr, b.kind});
+            views.push_back(
+                {b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr, b.kind});
         const auto status = state.Run(code, budget, std::span{views});
         if (!std::equal(storage.begin(), storage.end(), resources.storage.begin()))
             return std::nullopt;
@@ -482,7 +482,8 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                 auto state = PrepareDrawFragment(quads, wave, original, triangle, fs, raster);
                 if (!state)
                     return {DrawStatus::ShaderFailed};
-                const auto packed = backend.Execute(*state, fs.code, limits.instructions, fs.resources);
+                const auto packed =
+                    backend.Execute(*state, fs.code, limits.instructions, fs.resources);
                 if (!packed)
                     return {DrawStatus::ShaderFailed};
                 ++result.fragment_waves;
@@ -610,11 +611,11 @@ struct TessellationStage {
 
 template <typename Backend>
 DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
-                                         const TessellationStage& tes, const FragmentStage& fs,
-                                         const DrawRasterState& raster,
-                                         const Fragment::MergerState& merger,
-                                         std::span<Fragment::SampleState> framebuffer,
-                                         Backend& backend, bool strict, DrawLimits limits = {}) {
+                                          const TessellationStage& tes, const FragmentStage& fs,
+                                          const DrawRasterState& raster,
+                                          const Fragment::MergerState& merger,
+                                          std::span<Fragment::SampleState> framebuffer,
+                                          Backend& backend, bool strict, DrawLimits limits = {}) {
     // Fragment wave packing is still a candidate profile, even when the
     // tessellation plan has separately been certified.
     if (strict)

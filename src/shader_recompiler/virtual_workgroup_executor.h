@@ -390,9 +390,8 @@ private:
         };
         const auto lo = find(0, ResourceKind::ImageLow);
         const auto hi = find(1, ResourceKind::ImageHigh);
-        if (lo == resources.end() || hi == resources.end() ||
-            lo->data.data() != hi->data.data() || lo->data.size() != hi->data.size() ||
-            lo->data.size() < 2)
+        if (lo == resources.end() || hi == resources.end() || lo->data.data() != hi->data.data() ||
+            lo->data.size() != hi->data.size() || lo->data.size() < 2)
             return Status::MemoryFault;
         const auto data = lo->data;
         const Word width = data[0], height = data[1];
@@ -439,8 +438,8 @@ private:
                 return Status::UndefinedInput;
             const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
             const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
-            const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
-            const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
+            const Word fx = linear ? static_cast<Word>(*qx - 128 - ix * 256) : 0;
+            const Word fy = linear ? static_cast<Word>(*qy - 128 - iy * 256) : 0;
             const auto fetch = [&](std::int32_t tx, std::int32_t ty, Word component) {
                 const Word sx = AddressTexel(tx, width, clamp_x);
                 const Word sy = AddressTexel(ty, height, clamp_y);

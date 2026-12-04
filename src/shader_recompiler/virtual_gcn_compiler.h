@@ -1633,10 +1633,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool sampled = inst.opcode != Opcode::IMAGE_LOAD;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
-            if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) ||
-                sharp > ScalarRegisters - 8 || a.code >= VectorRegisters - 1 ||
-                !image.dmask || dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
-                image.da || image.r128 || image.tfe || image.lwe || image.glc || image.slc)
+            if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
+                a.code >= VectorRegisters - 1 || !image.dmask ||
+                dst.code > VectorRegisters - std::popcount(Word(image.dmask)) || image.da ||
+                image.r128 || image.tfe || image.lwe || image.glc || image.slc)
                 return bad();
             const Word sampler = sampled ? inst.src[3].code * 4 : 0;
             if (sampled && (!Scalar(inst.src[3]) || sampler > ScalarRegisters - 4))

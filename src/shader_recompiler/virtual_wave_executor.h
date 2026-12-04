@@ -1213,6 +1213,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.export_done |= i.b != 0;
         return next();
     }
+    case Op::ImageLoad2D:
     case Op::BufferAtomic32:
     case Op::ScalarBufferRead:
     case Op::BufferTransfer:

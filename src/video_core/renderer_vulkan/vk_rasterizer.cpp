@@ -440,7 +440,8 @@ struct VirtualGraphicsBackend {
 
     std::optional<std::vector<u32>> Execute(Shader::Virtual::WorkgroupState& group,
                                             std::span<const Shader::Virtual::Instruction> code,
-                                            u32 budget, Shader::Replay::ReadOnlyBufferSet resources = {}) {
+                                            u32 budget,
+                                            Shader::Replay::ReadOnlyBufferSet resources = {}) {
         namespace V = Shader::Virtual;
         namespace G = V::Gpu;
         const u32 invocations = static_cast<u32>(std::popcount(group.Waves()[0].valid));
@@ -452,8 +453,14 @@ struct VirtualGraphicsBackend {
              !G::AppendRawBuffers(state, resources.bindings, resources.storage))) {
             return std::nullopt;
         }
-        const G::Dispatch dispatch{G::AbiVersion, 1, invocations, 0, static_cast<u32>(code.size()),
-                                   budget, static_cast<u32>(resources.storage.size()), 0,
+        const G::Dispatch dispatch{G::AbiVersion,
+                                   1,
+                                   invocations,
+                                   0,
+                                   static_cast<u32>(code.size()),
+                                   budget,
+                                   static_cast<u32>(resources.storage.size()),
+                                   0,
                                    static_cast<u32>(resources.bindings.size())};
         if (!Run(wave, dispatch, program, state) ||
             state[0] != static_cast<u32>(V::Status::Halted)) {
@@ -508,12 +515,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
         regs.color_control.degamma_enable || db.stencil_enable || db.depth_bounds_enable ||
-        ds.kill_enable || ds.stencil_test_val_export_enable ||
-        ds.stencil_op_val_export_enable || ds.coverage_to_mask_enable ||
-        (db.depth_write_enable && !db.depth_enable) ||
-        (ds.z_export_enable && !db.depth_enable) ||
-        regs.alpha_to_mask.enable || regs.mode_control.msaa_enable ||
-        regs.aa_config.NumSamples() != 1 || regs.mode_control.line_stripple_enable ||
+        ds.kill_enable || ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
+        ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
+        (ds.z_export_enable && !db.depth_enable) || regs.alpha_to_mask.enable ||
+        regs.mode_control.msaa_enable || regs.aa_config.NumSamples() != 1 ||
+        regs.mode_control.line_stripple_enable ||
         std::ranges::any_of(regs.aa_mask.pixel, [](u16 mask) { return !(mask & 1); }) ||
         cc.clip_disable || cc.user_clip_plane_enable || cc.dx_rasterization_kill ||
         cc.zclip_near_disable || cc.zclip_far_disable || cc.dx_linear_attr_clip_enable ||
@@ -550,8 +556,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             continue;
         const auto& cb = regs.color_buffers[t];
         if (!cb || cb.NumSamples() != 1 || cb.BaseSlice() || cb.NumSlices() != 1 ||
-            cb.info.fast_clear || cb.info.compression || cb.info.dcc_enable ||
-            cb.CmaskAddress() || cb.FmaskAddress() || cb.attrib.force_dst_alpha_1 ||
+            cb.info.fast_clear || cb.info.compression || cb.info.dcc_enable || cb.CmaskAddress() ||
+            cb.FmaskAddress() || cb.attrib.force_dst_alpha_1 ||
             cb.info.comp_swap != AmdGpu::ColorBuffer::SwapMode::Standard ||
             cb.info.endian != AmdGpu::ColorBuffer::EndianSwap::None ||
             cb.info.round_mode != AmdGpu::ColorBuffer::RoundMode::ByHalf) {
@@ -582,7 +588,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         target.write_mask = mask;
         const auto& blend = regs.blend_control[t];
         if (blend.enable) {
-            const auto rgb = decode(blend.color_src_factor, blend.color_dst_factor, blend.color_func);
+            const auto rgb =
+                decode(blend.color_src_factor, blend.color_dst_factor, blend.color_func);
             const auto alpha =
                 blend.separate_alpha_blend
                     ? decode(blend.alpha_src_factor, blend.alpha_dst_factor, blend.alpha_func)
@@ -596,8 +603,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             target.alpha = *alpha;
             merge.blend_constant = regs.blend_constants;
         }
-        planes.push_back({desc, desc.info, {}, t, bytes_per_pixel,
-                          vk::ImageAspectFlagBits::eColor, true});
+        planes.push_back(
+            {desc, desc.info, {}, t, bytes_per_pixel, vk::ImageAspectFlagBits::eColor, true});
     }
     if (db.depth_enable) {
         const auto& depth = regs.depth_buffer;
@@ -606,17 +613,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         const auto& override = regs.depth_render_override;
         if (!depth.DepthValid() || depth.StencilValid() ||
             depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid ||
-            depth.NumSamples() != 1 || depth.z_info.tile_surface_enable ||
-            view.slice_start || view.NumSlices() != 1 || render.depth_clear_enable ||
-            render.stencil_clear_enable || render.depth_copy || render.stencil_copy ||
-            render.resummarize_enable || render.decompress_enable ||
-            override.force_shader_z_order || override.force_color_kill ||
-            override.force_z_read || override.force_z_dirty || override.force_z_valid ||
-            ds.z_order != AmdGpu::ZOrder::LateZ || ds.depth_before_shader ||
-            ds.conservative_z_export != AmdGpu::ConservativeDepth::Any ||
-            (db.depth_write_enable &&
-             (view.z_read_only || !depth.DepthWriteValid() ||
-              depth.DepthWriteAddress() != depth.DepthAddress()))) {
+            depth.NumSamples() != 1 || depth.z_info.tile_surface_enable || view.slice_start ||
+            view.NumSlices() != 1 || render.depth_clear_enable || render.stencil_clear_enable ||
+            render.depth_copy || render.stencil_copy || render.resummarize_enable ||
+            render.decompress_enable || override.force_shader_z_order ||
+            override.force_color_kill || override.force_z_read || override.force_z_dirty ||
+            override.force_z_valid || ds.z_order != AmdGpu::ZOrder::LateZ ||
+            ds.depth_before_shader || ds.conservative_z_export != AmdGpu::ConservativeDepth::Any ||
+            (db.depth_write_enable && (view.z_read_only || !depth.DepthWriteValid() ||
+                                       depth.DepthWriteAddress() != depth.DepthAddress()))) {
             return false;
         }
         ImageDesc desc(depth, view, db, 0, liverpool->last_db_extent);
@@ -638,8 +643,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         merge.depth_compare = static_cast<F::Compare>(db.depth_func);
         merge.color_on_depth_fail = db.enable_color_writes_on_depth_fail;
         merge.disable_color_on_pass = db.disable_color_writes_on_depth_pass;
-        planes.push_back({desc, desc.info, {}, F::TargetCount, bytes_per_pixel,
-                          vk::ImageAspectFlagBits::eDepth, merge.depth_write});
+        planes.push_back({desc,
+                          desc.info,
+                          {},
+                          F::TargetCount,
+                          bytes_per_pixel,
+                          vk::ImageAspectFlagBits::eDepth,
+                          merge.depth_write});
     } else if (db.enable_color_writes_on_depth_fail || db.disable_color_writes_on_depth_pass) {
         return false;
     }
@@ -828,8 +838,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         const u64 copy_bytes = (prefix + bytes + 3) & ~u64{3};
         if (!IsMapped(aligned, copy_bytes))
             return false;
-        GraphicsStaging read{
-            pool, pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
+        GraphicsStaging read{pool,
+                             pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
         if (!read.ref.mapped) {
             return false;
         }
@@ -875,14 +885,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         const auto& info = plane.expected;
         if (!info.guest_address || !info.guest_size ||
             !IsMapped(info.guest_address, info.guest_size) || info.size.width != width ||
-            info.size.height != height || info.size.depth != 1 ||
-            info.resources.layers != 1 || info.resources.levels != 1 ||
-            info.num_samples != 1 || info.meta_info.cmask_addr || info.meta_info.fmask_addr ||
-            info.meta_info.htile_addr || info.props.has_stencil)
+            info.size.height != height || info.size.depth != 1 || info.resources.layers != 1 ||
+            info.resources.levels != 1 || info.num_samples != 1 || info.meta_info.cmask_addr ||
+            info.meta_info.fmask_addr || info.meta_info.htile_addr || info.props.has_stencil)
             return false;
         for (u32 j = 0; j < i; ++j) {
             const auto& other = planes[j].expected;
-            if (overlaps(info.guest_address, info.guest_size, other.guest_address, other.guest_size))
+            if (overlaps(info.guest_address, info.guest_size, other.guest_address,
+                         other.guest_size))
                 return false;
         }
         plane.offset = (attachment_bytes + 15) & ~u64{15};
@@ -915,12 +925,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             if (!sharp.Valid() || !address || (address & 3) || sharp.swizzle_enable ||
                 sharp.cache_swizzle || sharp.add_tid_enable || sharp.stride % 4 || !bytes ||
                 bytes % 4 || bytes > max_bytes - result.storage.size() * 4 ||
-                bytes > std::numeric_limits<VAddr>::max() - address ||
-                !IsMapped(address, bytes) || texture_cache.IsMeta(address)) {
+                bytes > std::numeric_limits<VAddr>::max() - address || !IsMapped(address, bytes) ||
+                texture_cache.IsMeta(address)) {
                 return false;
             }
             for (const auto& plane : planes) {
-                if (overlaps(address, bytes, plane.expected.guest_address, plane.expected.guest_size))
+                if (overlaps(address, bytes, plane.expected.guest_address,
+                             plane.expected.guest_size))
                     return false;
             }
             bool image_alias = false;
@@ -930,13 +941,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             });
             if (image_alias)
                 return false;
-            GraphicsStaging read{
-                pool, pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
+            GraphicsStaging read{pool,
+                                 pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
             if (!read.ref.mapped)
                 return false;
             const auto [source, source_offset] = buffer_cache.ObtainBuffer(
-                address, static_cast<u32>(bytes),
-                VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+                address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
             const vk::BufferCopy copy{
                 .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = bytes};
             scheduler.EndRendering();
@@ -972,8 +982,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             const u64 needed = 2 + count * 4;
             const u64 remaining = max_bytes / 4 - result.storage.size();
             if (needed > remaining || !expected.guest_size ||
-                !IsMapped(expected.guest_address, expected.guest_size) ||
-                expected.props.is_depth || expected.props.is_block || expected.size.width != width ||
+                !IsMapped(expected.guest_address, expected.guest_size) || expected.props.is_depth ||
+                expected.props.is_block || expected.size.width != width ||
                 expected.size.height != height)
                 return false;
             u32 bpp;
@@ -1029,10 +1039,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             std::array<u32, 4> low{}, high{};
             std::copy_n(descriptor.begin(), 4, low.begin());
             std::copy_n(descriptor.begin() + 4, 4, high.begin());
-            result.bindings.push_back({low, first, static_cast<u32>(needed), sgpr,
-                                       V::ResourceKind::ImageLow});
-            result.bindings.push_back({high, first, static_cast<u32>(needed), sgpr + 4,
-                                       V::ResourceKind::ImageHigh});
+            result.bindings.push_back(
+                {low, first, static_cast<u32>(needed), sgpr, V::ResourceKind::ImageLow});
+            result.bindings.push_back(
+                {high, first, static_cast<u32>(needed), sgpr + 4, V::ResourceKind::ImageHigh});
         }
         return true;
     };
@@ -1057,8 +1067,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         if (image.info.guest_address != expected.guest_address ||
             image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
             image.info.type != AmdGpu::ImageType::Color2D || image.info.resources.layers != 1 ||
-            image.info.resources.levels != 1 || image.info.num_samples != 1 ||
-            !image.backing || image.backing->num_samples != 1 ||
+            image.info.resources.levels != 1 || image.info.num_samples != 1 || !image.backing ||
+            image.backing->num_samples != 1 ||
             image.backing->image.image_ci.format != expected.pixel_format ||
             image.info.pixel_format != expected.pixel_format || image.info.meta_info.cmask_addr ||
             image.info.meta_info.fmask_addr || image.info.meta_info.htile_addr ||
