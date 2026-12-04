@@ -166,7 +166,8 @@ inline std::optional<Word> MaskSource(const Gcn::InstOperand& op, bool dest = fa
 
 inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<Word> fp32_mode = std::nullopt,
-                                           bool allow_interpolation = false) {
+                                           bool allow_interpolation = false,
+                                           Word packed_fp16_targets = 0) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -1716,12 +1717,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         case Opcode::EXP: {
             const auto& exp = inst.control.exp;
-            // Compressed exports and VM require stage-specific interpretation;
-            // don't silently lose that information in this reference adapter.
+            // Packed FP16 color exports are explicitly selected by the caller.
+            // Keep both packed pairs intact until the fragment-stage decoder.
             const bool legal_target = exp.target <= 8 || (exp.target == 9 && exp.en == 0) ||
                                       (exp.target >= 12 && exp.target <= 15) || exp.target >= 32;
-            if (exp.compr || exp.vm || !legal_target) {
+            const bool packed = exp.target < 8 && (packed_fp16_targets & (1u << exp.target));
+            if (exp.vm || !legal_target || bool(exp.compr) != packed) {
                 return bad();
+            }
+            if (packed) {
+                if ((exp.en & 2u && !(exp.en & 1u)) || (exp.en & 8u && !(exp.en & 4u)))
+                    return bad();
+                Word registers = 0;
+                for (unsigned pair = 0; pair < 2; ++pair) {
+                    if (exp.en & (1u << (pair * 2))) {
+                        if (!Vector(inst.src[pair]))
+                            return bad();
+                        registers |= Word{inst.src[pair].code} << (pair * 16);
+                    }
+                }
+                op = {Op::Export, static_cast<Word>(exp.target), static_cast<Word>(exp.en & 5u),
+                      static_cast<Word>(exp.done), registers};
+                break;
             }
             Word registers = 0;
             for (unsigned c = 0; c < 4; ++c) {

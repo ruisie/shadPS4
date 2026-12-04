@@ -274,10 +274,32 @@ struct FragmentExportLayout {
     bool depth{};
     bool sample_mask{};
     Word mask_log2_samples{};
+    Word packed_fp16_targets{};
     constexpr Word Components() const {
         return (depth ? 1u : 0u) | (sample_mask ? 4u : 0u);
     }
 };
+
+// Bit-exact binary16 to binary32 expansion, including signed zero and
+// subnormals. Nonfinite exports are rejected by the merger's contract.
+constexpr Word ExpandHalf(Word h) {
+    h &= 0xffffu;
+    const Word sign = (h & 0x8000u) << 16;
+    const Word exponent = (h >> 10) & 31u;
+    Word fraction = h & 1023u;
+    if (exponent == 31)
+        return sign | 0x7f800000u | (fraction << 13);
+    if (exponent)
+        return sign | ((exponent + 112u) << 23) | (fraction << 13);
+    if (!fraction)
+        return sign;
+    Word e = 113;
+    while (!(fraction & 1024u)) {
+        fraction <<= 1;
+        --e;
+    }
+    return sign | (e << 23) | ((fraction & 1023u) << 13);
+}
 
 // Helper lanes never create output-merger events.
 inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const Word> state,
@@ -291,6 +313,20 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         const auto value = ReadTarget(state, invocations, lane, target);
         if (!value) {
             return std::nullopt;
+        }
+        if (layout.packed_fp16_targets & (1u << target)) {
+            if (value->written & ~5u)
+                return std::nullopt;
+            for (Word pair = 0; pair < 4; pair += 2) {
+                if (value->written & (1u << pair)) {
+                    result.written[target] |= 3u << pair;
+                    result.colors[target][pair] =
+                        std::bit_cast<float>(ExpandHalf(value->values[pair]));
+                    result.colors[target][pair + 1] =
+                        std::bit_cast<float>(ExpandHalf(value->values[pair] >> 16));
+                }
+            }
+            continue;
         }
         result.written[target] = value->written;
         for (Word c = 0; c < 4; ++c) {

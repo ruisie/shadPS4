@@ -125,6 +125,29 @@ TEST(VirtualGcn, DecodesRawExportWithComponentMask) {
     EXPECT_EQ(CompileVirtualProgram(decoded).status, CompileStatus::UnsupportedOperand);
 }
 
+TEST(VirtualGcn, DecodesExplicitPackedFragmentExport) {
+    using namespace Shader::Gcn;
+    // exp mrt0, v0, v1, off, off compr done.
+    const u32 raw[] = {0xF8000C0Fu, 0x00000100u, 0xBF810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    EXPECT_EQ(CompileVirtualProgram(decoded).status, CompileStatus::UnsupportedOperand);
+    const auto program = CompileVirtualProgram(decoded, 12, true, 1);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].op, Op::Export);
+    EXPECT_EQ(program.code[0].a, 5u);
+    EXPECT_EQ(program.code[0].imm, 0x00010000u);
+    WaveState wave(1);
+    wave.SetVector(0, 0, 0x38003400u);
+    wave.SetVector(1, 0, 0x3c003a00u);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 4), Status::Halted);
+    EXPECT_EQ(wave.exports[0][0], 0x38003400u);
+    EXPECT_EQ(wave.exports[2][0], 0x3c003a00u);
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.

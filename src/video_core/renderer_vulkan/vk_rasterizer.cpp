@@ -539,6 +539,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     };
     std::vector<Plane> planes;
     F::MergerState merge;
+    u32 packed_fp16_targets = 0;
     const auto decode = [](auto src, auto dst, auto op) {
         return F::DecodeSingleSourceBlendEquation(static_cast<u32>(src), static_cast<u32>(dst),
                                                   static_cast<u32>(op));
@@ -553,10 +554,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             cb.CmaskAddress() || cb.FmaskAddress() || cb.attrib.force_dst_alpha_1 ||
             cb.info.comp_swap != AmdGpu::ColorBuffer::SwapMode::Standard ||
             cb.info.endian != AmdGpu::ColorBuffer::EndianSwap::None ||
-            cb.info.round_mode != AmdGpu::ColorBuffer::RoundMode::ByHalf ||
-            regs.color_export_format.GetFormat(t) != AmdGpu::ShaderExportFormat::ABGR_32) {
+            cb.info.round_mode != AmdGpu::ColorBuffer::RoundMode::ByHalf) {
             return false;
         }
+        const auto format = regs.color_export_format.GetFormat(t);
+        if (format == AmdGpu::ShaderExportFormat::ABGR_FP16)
+            packed_fp16_targets |= 1u << t;
+        else if (format != AmdGpu::ShaderExportFormat::ABGR_32)
+            return false;
         ImageDesc desc(cb, liverpool->last_cb_extent[t]);
         auto& target = merge.targets[t];
         u32 bytes_per_pixel = 4;
@@ -663,7 +668,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     if (is_indexed && (regs.enable_primitive_restart & 1)) {
         draw.restart = regs.primitive_restart_index;
     }
-    const auto compile = [](const AmdGpu::ShaderProgram& pgm, bool fragment) -> V::CompileResult {
+    const auto compile = [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm,
+                                               bool fragment) -> V::CompileResult {
         if (!pgm.Address<u32*>() || pgm.settings.scratch_en ||
             pgm.settings.num_user_regs > pgm.user_data.size()) {
             return {};
@@ -682,10 +688,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return V::CompileVirtualProgram(decoded,
                                         static_cast<u32>(pgm.settings.fp_round_mode32) |
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
-                                        fragment);
+                                        fragment, fragment ? packed_fp16_targets : 0);
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
-                                          regs.depth_eqaa.mask_export_num_samples};
+                                          regs.depth_eqaa.mask_export_num_samples,
+                                          packed_fp16_targets};
     if ((exports.sample_mask && exports.mask_log2_samples != 0) ||
         (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;
@@ -801,31 +808,52 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     };
     std::vector<u32> indices;
     if (is_indexed) {
-        // 32-bit indices only in this first adapter (copy alignment).
+        const bool index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+        const u32 index_size = index16 ? 2 : 4;
         const VAddr base = regs.index_base_address.Address<VAddr>();
-        const u64 offset = u64{index_offset} * 4;
-        const u64 bytes = u64{regs.num_indices} * 4;
-        if (regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32 ||
+        const u64 offset = u64{index_offset} * index_size;
+        const u64 bytes = u64{regs.num_indices} * index_size;
+        if ((!index16 && regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32) ||
             regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
             regs.num_indices > regs.max_index_size || !base ||
-            offset > std::numeric_limits<VAddr>::max() - base || !IsMapped(base + offset, bytes)) {
+            offset > std::numeric_limits<VAddr>::max() - base) {
             return false;
         }
-        GraphicsStaging read{pool, pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
+        const VAddr address = base + offset;
+        if (address % index_size || address > std::numeric_limits<VAddr>::max() - 3 ||
+            bytes > std::numeric_limits<VAddr>::max() - address - 3)
+            return false;
+        const VAddr aligned = address & ~VAddr{3};
+        const u32 prefix = static_cast<u32>(address - aligned);
+        const u64 copy_bytes = (prefix + bytes + 3) & ~u64{3};
+        if (!IsMapped(aligned, copy_bytes))
+            return false;
+        GraphicsStaging read{
+            pool, pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
         if (!read.ref.mapped) {
             return false;
         }
         const auto [source, source_offset] =
-            buffer_cache.ObtainBuffer(base + offset, static_cast<u32>(bytes),
+            buffer_cache.ObtainBuffer(aligned, static_cast<u32>(copy_bytes),
                                       VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
         const vk::BufferCopy copy{
-            .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = bytes};
+            .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = copy_bytes};
         scheduler.EndRendering();
         runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
         host_read();
         read.ref.Invalidate();
         indices.resize(regs.num_indices);
-        std::memcpy(indices.data(), read.ref.mapped, bytes);
+        if (index16) {
+            for (u32 i = 0; i < regs.num_indices; ++i) {
+                u16 index;
+                std::memcpy(&index, read.ref.mapped + prefix + i * 2, sizeof(index));
+                indices[i] = index;
+            }
+            if (draw.restart)
+                *draw.restart &= 0xffffu;
+        } else {
+            std::memcpy(indices.data(), read.ref.mapped + prefix, bytes);
+        }
         draw.indices = indices;
     }
     const R::DrawLimits bounds{4096, 4096, 8192, 32768, 262144, 4096};

@@ -142,6 +142,21 @@ int main() {
                .status == R::DrawStatus::Success);
     for (const auto& sample : mixed_frame)
         assert(sample.depth == 32768);
+    static_assert(R::ExpandHalf(0x0001u) == 0x33800000u);
+    static_assert(R::ExpandHalf(0x8000u) == 0x80000000u);
+    static_assert(R::ExpandHalf(0x7c00u) == 0x7f800000u);
+    static_assert(R::ExpandHalf(0x3c00u) == 0x3f800000u);
+    const Instruction packed_fs[] = {
+        {Op::VImm,0,0,0,0x3a003400u}, {Op::VImm,1,0,0,0x3c003800u},
+        {Op::Export,0,5,1,0x00010000u}, {Op::Halt}};
+    const R::FragmentStage packed_stage{packed_fs,{},{},{},{},0,{false,false,0,1}};
+    auto packed_frame = framebuffer;
+    for (auto& sample : packed_frame)
+        sample.depth = bits(1.f);
+    assert(R::ExecuteTriangleDraw(plan,vertex,packed_stage,raster,merger,packed_frame,backend)
+               .status == R::DrawStatus::Success);
+    for (const auto& sample : packed_frame)
+        assert(sample.colors[0] == expected);
     auto original=framebuffer;
     R::DrawLimits limits;limits.events=3;
     assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==

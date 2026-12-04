@@ -638,6 +638,17 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     assert(buffered.status == R::DrawStatus::Success && buffered.passed == size * size);
     for (const auto& pixel : integrated_fb)
         assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
+    const Instruction packed_fs[] = {
+        {Op::VImm,0,0,0,0x38003400u}, {Op::VImm,1,0,0,0x3c003a00u},
+        {Op::Export,0,5,1,0x00010000u}, {Op::Halt}};
+    const R::FragmentStage packed_stage{packed_fs,{},{},{},{},0,{false,false,0,1}};
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan,stage,packed_stage,draw_raster,merger,
+                                             integrated_fb,backend,false).status ==
+           R::DrawStatus::Success);
+    for (const auto& pixel : integrated_fb)
+        assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;
