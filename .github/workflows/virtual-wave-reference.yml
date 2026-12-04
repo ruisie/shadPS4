@@ -47,7 +47,7 @@ jobs:
           spirv-val --target-env vulkan1.1 virtual-wave.spv
       - name: CPU reference tests
         run: |
-          for test in virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad; do
+          for test in virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger; do
             g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/${test}_test.cpp -o "$test"
             "./$test"
           done

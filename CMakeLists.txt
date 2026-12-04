@@ -1072,6 +1072,7 @@ endif()
 set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/recompiler.cpp
                       src/shader_recompiler/fragment_quad.h
+                      src/shader_recompiler/fragment_merger.h
                       src/shader_recompiler/tessellation_geometry.cpp
                       src/shader_recompiler/tessellation_geometry.h
                       src/shader_recompiler/tessellation_replay.h

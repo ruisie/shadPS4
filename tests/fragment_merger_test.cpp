@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <cassert>
+#include <iostream>
+#include "shader_recompiler/fragment_merger.h"
+
+using namespace Shader::Fragment;
+
+int main() {
+    std::uint64_t checks = 0;
+    // Exhaust every ROP3 truth table over all binary input combinations.
+    for (Raw op = 0; op < 256; ++op) {
+        for (Raw b = 0; b < 2; ++b) {
+            for (Raw s = 0; s < 2; ++s) {
+                for (Raw d = 0; d < 2; ++d) {
+                    const Raw expected = (op >> (b * 4 + s * 2 + d)) & 1;
+                    assert((Logic(static_cast<std::uint8_t>(op), s, d, b) & 1) == expected);
+                    ++checks;
+                }
+            }
+        }
+    }
+    StencilFace face;
+    face.test_ref = 0x96;
+    face.op_ref = 0x53;
+    for (Raw old = 0; old < 256; ++old) {
+        const Raw expected[] = {old, 0, 255, 0x96, 0x53, std::min(old + 1, 255u),
+            old == 0 ? 0 : old - 1, ~old, old + 1, old - 1, old & 0x53, old | 0x53,
+            old ^ 0x53, ~(old & 0x53), ~(old | 0x53), ~(old ^ 0x53)};
+        for (Raw op = 0; op < 16; ++op) {
+            for (Raw mask : {0u, 0x0fu, 0xaau, 255u}) {
+                face.write_mask = static_cast<std::uint8_t>(mask);
+                assert(ApplyStencil(static_cast<StencilOp>(op), static_cast<std::uint8_t>(old), face) ==
+                       ((old & ~mask) | (expected[op] & mask)));
+                ++checks;
+            }
+        }
+    }
+    for (Raw v = 0; v < 256; ++v) {
+        for (unsigned c = 0; c < 4; ++c) {
+            for (auto f : {ColorFormat::Unorm8, ColorFormat::Srgb8}) {
+                assert(EncodeColor(f, DecodeColor(f, v, c), c) == v);
+                ++checks;
+            }
+        }
+    }
+    for (Raw z = 0; z < 65536; ++z) {
+        assert(EncodeDepth(DepthFormat::Unorm16, DecodeDepth(DepthFormat::Unorm16, z)) == z);
+        ++checks;
+    }
+
+    MergerState state;
+    state.depth_format = DepthFormat::Float32;
+    state.depth_test = state.depth_write = true;
+    state.depth_compare = Compare::Less;
+    state.stencil_test = true;
+    state.front.pass = StencilOp::AddClamp;
+    state.front.depth_fail = StencilOp::ReplaceOp;
+    state.front.op_ref = 7;
+    state.targets[0].format = ColorFormat::Unorm8;
+    state.targets[1].format = ColorFormat::Float32;
+    state.targets[0].blend = true;
+    state.targets[0].rgb = {BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
+    state.targets[0].separate_alpha = true;
+    SampleState sample;
+    sample.depth = std::bit_cast<Raw>(1.f);
+    ShaderResult shader;
+    shader.colors[0] = {1.f, 0.f, 0.f, 0.5f};
+    shader.colors[1] = {2.f, -1.f, 0.f, 1.f};
+    shader.written[0] = 15;
+    shader.written[1] = 3;
+    SampleInput input{0.5f, true, true};
+    auto admission = Admit(state, input, sample);
+    assert(admission.invoke && !admission.early_committed);
+    assert(DecodeDepth(state.depth_format, sample.depth) == 1.f);
+    auto result = Finish(state, input, admission, shader, sample);
+    assert(result.status == MergeStatus::Success && result.query_pass && result.targets_written == 3);
+    assert(sample.stencil == 1 && DecodeDepth(state.depth_format, sample.depth) == 0.5f);
+    assert(sample.colors[0][0] == 128 && sample.colors[0][3] == 128);
+    assert(std::bit_cast<float>(sample.colors[1][0]) == 2.f);
+    assert(std::bit_cast<float>(sample.colors[1][1]) == -1.f);
+    auto first = sample;
+    input.depth = 0.75f;
+    admission = Admit(state, input, sample);
+    assert(admission.invoke);
+    result = Finish(state, input, admission, shader, sample);
+    assert(!result.query_pass && sample.stencil == 7 && sample.colors == first.colors);
+    shader.killed = true;
+    input.depth = 0.25f;
+    first = sample;
+    admission = Admit(state, input, sample);
+    result = Finish(state, input, admission, shader, sample);
+    assert(!result.query_pass && sample.depth == first.depth && sample.stencil == first.stencil);
+
+    state.schedule = Schedule::EarlyCommit;
+    admission = Admit(state, input, sample);
+    assert(admission.invoke && admission.early_committed);
+    assert(DecodeDepth(state.depth_format, sample.depth) == 0.25f && sample.stencil == 8);
+    first = sample;
+    result = Finish(state, input, admission, shader, sample);
+    assert(result.query_pass && sample.depth == first.depth && sample.colors == first.colors);
+    shader.depth = 0.1f;
+    assert(Finish(state, input, admission, shader, sample).status == MergeStatus::UnsupportedSchedule);
+    shader.depth.reset();
+    shader.killed = false;
+
+    state.schedule = Schedule::EarlyTestLateCommit;
+    input.depth = 0.75f;
+    shader.depth = 0.125f;
+    admission = Admit(state, input, sample);
+    assert(admission.invoke && !admission.early.depth_pass && !admission.early_committed);
+    result = Finish(state, input, admission, shader, sample);
+    assert(result.query_pass && DecodeDepth(state.depth_format, sample.depth) == 0.125f);
+    shader.depth.reset();
+
+    // Ordered blending; missing dual-source input is a transactional failure.
+    state.schedule = Schedule::Late;
+    state.depth_test = state.depth_write = state.stencil_test = false;
+    state.targets[0].rgb = {BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
+    SampleState samples[1]{};
+    OrderedSampleEvent events[] = {{1, 0, input, shader}, {2, 0, input, shader}};
+    events[1].shader.colors[0] = {0.f, 0.f, 1.f, 0.5f};
+    assert(MergeLateBatch(state, samples, events).passed == 2);
+    assert(samples[0].colors[0][0] == 64 && samples[0].colors[0][2] == 128);
+    first = samples[0];
+    events[1].ordinal = 1;
+    assert(MergeLateBatch(state, samples, events).status == MergeStatus::InvalidOrder);
+    assert(samples[0].colors == first.colors);
+    events[1].ordinal = 2;
+    state.targets[0].rgb.src = BlendFactor::Src1Alpha;
+    events[0].shader.source1 = Color{0, 0, 0, 0.25f};
+    assert(MergeLateBatch(state, samples, events).status == MergeStatus::InvalidExport);
+    assert(samples[0].colors == first.colors);
+    events[1].shader.source1 = Color{0, 0, 0, 0.5f};
+    assert(MergeLateBatch(state, samples, events).status == MergeStatus::Success);
+    std::cout << "Fragment merger numeric checks: " << checks << '\n';
+}
