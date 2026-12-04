@@ -32,8 +32,9 @@ public:
             return false;
         }
         if (params.buffer_words != 0) {
-            if (params.serial_group >= params.groups ||
-                (VkDeviceSize{group_words} * params.groups + RawBufferHeader +
+            const auto count = std::max(1u, params.buffer_count);
+            if (params.serial_group >= params.groups || count > MaxRawBuffers ||
+                (VkDeviceSize{group_words} * params.groups + RawBufferHeader * count +
                  params.buffer_words) * sizeof(Shader::Virtual::Word) > kernel.OutputBytes()) {
                 return false;
             }
@@ -41,7 +42,7 @@ public:
             // order subsequent group dispatches with storage-buffer dependencies.
             return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
         }
-        return params.serial_group == 0 &&
+        return params.serial_group == 0 && params.buffer_count == 0 &&
                kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);
     }
 

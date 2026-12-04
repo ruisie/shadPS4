@@ -15,6 +15,29 @@ namespace Shader::Virtual {
 // claim to reproduce hardware arbitration or to detect every guest data race.
 // A single raw, non-swizzled resource snapshot. The owner copies it back
 // only after successful execution of the entire admitted dispatch.
+enum class AtomicFunction : Word {
+    Swap, CmpSwap, Add, Sub, MinS, MinU, MaxS, MaxU, And, Or, Xor, Inc, Dec,
+};
+
+inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
+    switch (fn) {
+    case AtomicFunction::Swap: return value;
+    case AtomicFunction::CmpSwap: return old == compare ? value : old;
+    case AtomicFunction::Add: return old + value;
+    case AtomicFunction::Sub: return old - value;
+    case AtomicFunction::MinS: return std::bit_cast<std::int32_t>(old) < std::bit_cast<std::int32_t>(value) ? old : value;
+    case AtomicFunction::MaxS: return std::bit_cast<std::int32_t>(old) > std::bit_cast<std::int32_t>(value) ? old : value;
+    case AtomicFunction::MinU: return std::min(old, value);
+    case AtomicFunction::MaxU: return std::max(old, value);
+    case AtomicFunction::And: return old & value;
+    case AtomicFunction::Or: return old | value;
+    case AtomicFunction::Xor: return old ^ value;
+    case AtomicFunction::Inc: return old >= value ? 0 : old + 1;
+    case AtomicFunction::Dec: return old == 0 || old > value ? value : old - 1;
+    }
+    return old;
+}
+
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
     std::span<Word> data;
@@ -84,7 +107,7 @@ public:
         return true;
     }
 
-    Status StepOne(std::span<const Instruction> code, RawBufferView* buffer = nullptr) {
+    Status StepOne(std::span<const Instruction> code, std::span<RawBufferView> buffers = {}) {
         if (!IsValid()) {
             return Status::InvalidProgram;
         }
@@ -104,9 +127,10 @@ public:
                 waiting[index] = true;
                 break;
             case Op::BufferRead32:
-            case Op::BufferWrite32: {
-                if (!buffer) return Status::InvalidProgram;
-                const auto status = StepBuffer(wave, inst, *buffer);
+            case Op::BufferWrite32:
+            case Op::BufferAtomic32: {
+                if (buffers.empty()) return Status::InvalidProgram;
+                const auto status = StepBuffer(wave, inst, buffers);
                 if (status != Status::Advanced) return status;
                 break;
             }
@@ -133,7 +157,7 @@ public:
     }
 
     Status Run(std::span<const Instruction> code, std::size_t budget,
-               RawBufferView* buffer = nullptr) {
+               std::span<RawBufferView> buffers = {}) {
         if (!IsValid()) {
             return Status::InvalidProgram;
         }
@@ -141,12 +165,16 @@ public:
             return Status::Halted;
         }
         while (budget--) {
-            const auto status = StepOne(code, buffer);
+            const auto status = StepOne(code, buffers);
             if (status != Status::Advanced) {
                 return status;
             }
         }
         return Status::BudgetExhausted;
+    }
+
+    Status Run(std::span<const Instruction> code, std::size_t budget, RawBufferView* buffer) {
+        return Run(code, budget, buffer ? std::span{buffer, 1} : std::span<RawBufferView>{});
     }
 
 private:
@@ -183,41 +211,57 @@ private:
         return Status::Advanced;
     }
 
-    static Status StepBuffer(WaveState& wave, const Instruction& inst, RawBufferView& buffer) {
-        // dst = data VGPR (source on store), a = address VGPR, b = descriptor SGPR.
-        // imm bits 0..11 = offset, bit 12 = indexed (stride exactly 4).
+    static Status StepBuffer(WaveState& wave, const Instruction& inst,
+                             std::span<RawBufferView> buffers) {
+        // Offset bits 0..11, idxen bit 12, atomic function bits 13..16,
+        // GLC old-value return bit 17. All operands are snapshotted.
+        const bool read = inst.op == Op::BufferRead32;
+        const bool atomic = inst.op == Op::BufferAtomic32;
+        const auto fn = static_cast<AtomicFunction>((inst.imm >> 13) & 15);
+        const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
+        const bool rtn = atomic && (inst.imm & (1u << 17));
         if (inst.dst >= VectorRegisters || inst.a >= VectorRegisters ||
-            inst.b > ScalarRegisters - 4 || inst.imm > 8191) {
+            inst.b > ScalarRegisters - 4 || inst.imm >= (1u << 18) ||
+            (!atomic && inst.imm > 8191) || (atomic && static_cast<Word>(fn) > 12) ||
+            (cmp && inst.dst + 1 >= VectorRegisters)) {
             return Status::InvalidProgram;
         }
-        const bool read = inst.op == Op::BufferRead32;
-        const bool indexed = (inst.imm & 4096u) != 0;
-        const Word stride = (buffer.descriptor[1] >> 16) & 0x3fffu;
-        if (stride != (indexed ? 4u : 0u)) return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
             ++wave.pc;
             return Status::Advanced;
         }
-        for (unsigned i = 0; i < 4; ++i) {
-            if (!wave.scalar_defined[inst.b + i]) return Status::UndefinedInput;
-            if (wave.sgpr[inst.b + i] != buffer.descriptor[i]) return Status::MemoryFault;
+        std::array<Word, 4> descriptor{};
+        for (unsigned k = 0; k < 4; ++k) {
+            if (!wave.scalar_defined[inst.b + k]) return Status::UndefinedInput;
+            descriptor[k] = wave.sgpr[inst.b + k];
+        }
+        const auto found = std::ranges::find(buffers, descriptor, &RawBufferView::descriptor);
+        if (found == buffers.end()) return Status::MemoryFault;
+        auto& buffer = *found;
+        const bool indexed = (inst.imm & 4096u) != 0;
+        const Word stride = (descriptor[1] >> 16) & 0x3fffu;
+        if ((indexed && (stride == 0 || stride % 4)) || (!indexed && stride != 0)) {
+            return Status::InvalidProgram;
         }
         if ((wave.vector_defined[inst.a] & active) != active ||
-            (!read && (wave.vector_defined[inst.dst] & active) != active)) {
+            (!read && (wave.vector_defined[inst.dst] & active) != active) ||
+            (cmp && (wave.vector_defined[inst.dst + 1] & active) != active)) {
             return Status::UndefinedInput;
         }
         std::array<std::size_t, Width> addresses{};
-        std::array<Word, Width> values{};
+        std::array<Word, Width> values{}, comparisons{};
         for (unsigned lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane))) continue;
-            const Mask offset = Mask{wave.vgpr[inst.a][lane]} * (indexed ? 4 : 1) +
+            const Mask offset = Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) +
                                 (inst.imm & 4095u);
-            if (offset % 4 || offset / 4 >= buffer.data.size()) return Status::MemoryFault;
+            if (offset > 0xffffffffu || offset % 4 || offset / 4 >= buffer.data.size())
+                return Status::MemoryFault;
             addresses[lane] = static_cast<std::size_t>(offset / 4);
             if (!read) values[lane] = wave.vgpr[inst.dst][lane];
+            if (cmp) comparisons[lane] = wave.vgpr[inst.dst + 1][lane];
         }
-        if (!read) {
+        if (!read && !atomic) {
             for (unsigned lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane))) continue;
                 for (unsigned other = 0; other < lane; ++other) {
@@ -228,8 +272,13 @@ private:
         }
         for (unsigned lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane))) continue;
-            if (read) wave.SetVector(inst.dst, lane, buffer.data[addresses[lane]]);
-            else buffer.data[addresses[lane]] = values[lane];
+            auto& word = buffer.data[addresses[lane]];
+            if (read) wave.SetVector(inst.dst, lane, word);
+            else if (atomic) {
+                const Word old = word;
+                word = AtomicValue(fn, old, values[lane], comparisons[lane]);
+                if (rtn) wave.SetVector(inst.dst, lane, old);
+            } else word = values[lane];
         }
         ++wave.pc;
         return Status::Advanced;

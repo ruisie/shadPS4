@@ -104,6 +104,7 @@ enum class Op : std::uint8_t {
     ScalarCompare,
     VectorCompare,
     MaskAlu,
+    BufferAtomic32,
 };
 enum class AluFunction : unsigned {
     AddU, SubU, AddS, SubS, AddC, SubB, And, Or, Xor, AndNot, OrNot, Nand,
@@ -603,6 +604,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.export_done |= i.b != 0;
         return next();
     }
+    case Op::BufferAtomic32:
     case Op::BufferRead32:
     case Op::BufferWrite32:
     case Op::LdsRead32:

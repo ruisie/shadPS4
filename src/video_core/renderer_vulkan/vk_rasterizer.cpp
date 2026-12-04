@@ -384,14 +384,16 @@ bool Rasterizer::TryVirtualCompute() {
     }
     const auto& compiled = virtual_compute_code->program;
     if (!compiled || !compiled.raw_buffer_sgpr || !compiled.writes_buffer ||
-        *compiled.raw_buffer_sgpr + 4 > cs.settings.num_user_regs) {
+        *compiled.raw_buffer_sgpr + 4 > cs.settings.num_user_regs ||
+        std::popcount(compiled.buffer_mask) != 1) {
         return false;
     }
     // Do not route ordinary shaders through the slow reference interpreter.
     const bool wave_sensitive = std::ranges::any_of(compiled.code, [](const auto& inst) {
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::LdsAtomicAdd32 ||
-               inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32;
+               inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32 ||
+               inst.op == V::Op::BufferAtomic32;
     });
     if (!wave_sensitive || std::ranges::any_of(compiled.code, [](const auto& inst) {
             return inst.op == V::Op::Export;
@@ -403,7 +405,7 @@ bool Rasterizer::TryVirtualCompute() {
     const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
     if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
         sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
-        (sharp.stride != 0 && sharp.stride != 4) || !sharp.num_records ||
+        (sharp.stride % 4 != 0) || !sharp.num_records ||
         texture_cache.IsMeta(sharp.base_address)) {
         return false;
     }
@@ -414,8 +416,9 @@ bool Rasterizer::TryVirtualCompute() {
         return false;
     }
     for (const auto& inst : compiled.code) {
-        if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32) &&
-            sharp.stride != ((inst.imm & 4096u) ? 4u : 0u)) {
+        if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
+             inst.op == V::Op::BufferAtomic32) &&
+            ((inst.imm & 4096u) ? sharp.stride == 0 : sharp.stride != 0)) {
             return false;
         }
     }
@@ -487,7 +490,9 @@ bool Rasterizer::TryVirtualCompute() {
     }
     std::memcpy(program.mapped, code_words.data(), program.size);
     std::memcpy(state.mapped, state_words.data(), state_words.size() * sizeof(u32));
-    std::memcpy(state.mapped + state_words.size() * sizeof(u32), descriptor.data(), sizeof(descriptor));
+    const std::array<u32, G::RawBufferHeader> binding{descriptor[0], descriptor[1],
+        descriptor[2], descriptor[3], 0, static_cast<u32>(bytes / 4)};
+    std::memcpy(state.mapped + state_words.size() * sizeof(u32), binding.data(), sizeof(binding));
     program.Flush();
     state.Flush();
     if (!virtual_compute->BindBuffers(

@@ -7,7 +7,7 @@
 #include <optional>
 #include <vector>
 #include "shader_recompiler/frontend/instruction.h"
-#include "shader_recompiler/virtual_wave_executor.h"
+#include "shader_recompiler/virtual_workgroup_executor.h"
 
 namespace Shader::Virtual {
 
@@ -28,6 +28,8 @@ struct CompileResult {
     std::vector<Instruction> code;
     std::optional<Word> raw_buffer_sgpr{};
     bool writes_buffer{};
+    Word buffer_mask{};
+    Word write_buffer_mask{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -548,22 +550,60 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:
-        case Opcode::BUFFER_STORE_DWORD: {
+        case Opcode::BUFFER_STORE_DWORD:
+        case Opcode::BUFFER_ATOMIC_SWAP:
+        case Opcode::BUFFER_ATOMIC_CMPSWAP:
+        case Opcode::BUFFER_ATOMIC_ADD:
+        case Opcode::BUFFER_ATOMIC_SUB:
+        case Opcode::BUFFER_ATOMIC_SMIN:
+        case Opcode::BUFFER_ATOMIC_UMIN:
+        case Opcode::BUFFER_ATOMIC_SMAX:
+        case Opcode::BUFFER_ATOMIC_UMAX:
+        case Opcode::BUFFER_ATOMIC_AND:
+        case Opcode::BUFFER_ATOMIC_OR:
+        case Opcode::BUFFER_ATOMIC_XOR:
+        case Opcode::BUFFER_ATOMIC_INC:
+        case Opcode::BUFFER_ATOMIC_DEC: {
             const auto& buf = inst.control.mubuf;
             const auto soffset = Immediate(inst.src[3]);
             const Word sharp = inst.src[2].code * 4;
             // Only one raw, linear resource; no swizzle, format conversion,
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
+            const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
+                                inst.opcode != Opcode::BUFFER_STORE_DWORD;
             if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen ||
-                buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc ||
+                buf.addr64 || buf.lds || buf.tfe || (!atomic && buf.glc) || buf.slc ||
                 !Vector(a) || !Vector(b) || !Scalar(inst.src[2]) ||
-                sharp > ScalarRegisters - 4 || !soffset || *soffset != 0 ||
-                (result.raw_buffer_sgpr && *result.raw_buffer_sgpr != sharp)) return bad();
-            result.raw_buffer_sgpr = sharp;
-            const bool write = inst.opcode == Opcode::BUFFER_STORE_DWORD;
+                sharp > ScalarRegisters - 4 || !soffset || *soffset != 0) return bad();
+            if (!result.raw_buffer_sgpr) result.raw_buffer_sgpr = sharp;
+            const bool write = inst.opcode != Opcode::BUFFER_LOAD_DWORD;
             result.writes_buffer |= write;
-            op = {write ? Op::BufferWrite32 : Op::BufferRead32, b.code, a.code, sharp,
-                  Mask{buf.offset} | (buf.idxen ? 4096u : 0u)};
+            result.buffer_mask |= 1u << (sharp / 4);
+            if (write) result.write_buffer_mask |= 1u << (sharp / 4);
+            Mask flags = Mask{buf.offset} | (buf.idxen ? 4096u : 0u);
+            AtomicFunction fn{};
+            if (atomic) {
+                switch (inst.opcode) {
+                case Opcode::BUFFER_ATOMIC_SWAP: fn = AtomicFunction::Swap; break;
+                case Opcode::BUFFER_ATOMIC_CMPSWAP: fn = AtomicFunction::CmpSwap; break;
+                case Opcode::BUFFER_ATOMIC_ADD: fn = AtomicFunction::Add; break;
+                case Opcode::BUFFER_ATOMIC_SUB: fn = AtomicFunction::Sub; break;
+                case Opcode::BUFFER_ATOMIC_SMIN: fn = AtomicFunction::MinS; break;
+                case Opcode::BUFFER_ATOMIC_UMIN: fn = AtomicFunction::MinU; break;
+                case Opcode::BUFFER_ATOMIC_SMAX: fn = AtomicFunction::MaxS; break;
+                case Opcode::BUFFER_ATOMIC_UMAX: fn = AtomicFunction::MaxU; break;
+                case Opcode::BUFFER_ATOMIC_AND: fn = AtomicFunction::And; break;
+                case Opcode::BUFFER_ATOMIC_OR: fn = AtomicFunction::Or; break;
+                case Opcode::BUFFER_ATOMIC_XOR: fn = AtomicFunction::Xor; break;
+                case Opcode::BUFFER_ATOMIC_INC: fn = AtomicFunction::Inc; break;
+                case Opcode::BUFFER_ATOMIC_DEC: fn = AtomicFunction::Dec; break;
+                default: return bad();
+                }
+                if (fn == AtomicFunction::CmpSwap && b.code + 1 >= VectorRegisters) return bad();
+                flags |= (static_cast<Mask>(fn) << 13) | (buf.glc ? 1u << 17 : 0u);
+            }
+            op = {atomic ? Op::BufferAtomic32 : write ? Op::BufferWrite32 : Op::BufferRead32,
+                  b.code, a.code, sharp, flags};
             break;
         }
         case Opcode::EXP: {
