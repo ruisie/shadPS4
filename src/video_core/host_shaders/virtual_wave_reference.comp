@@ -31,6 +31,7 @@ const uint SAVE_EXEC_AND = 26u, SAVE_EXEC_OR_NOT = 27u, BRANCH_EXEC_NONZERO = 28
 const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31u;
 const uint EXPORT = 32u, BUFFER_READ = 33u, BUFFER_WRITE = 34u;
 const uint V_SHIFT_LEFT = 35u, V_ADD_CARRY = 36u;
+const uint S_ALU = 37u, V_ALU = 38u, S_COMPARE = 39u, V_COMPARE = 40u, MASK_ALU = 41u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -179,6 +180,175 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     return ADVANCED;
 }
 
+bool valid_operand(uint k, uint operand, bool vector) {
+    return k == 0u || (k == 1u && operand < 128u) ||
+           (k == 2u && vector && operand < 256u) || (k == 3u && operand < 4u);
+}
+bool defined_operand(uint base, uint k, uint operand, uvec2 mask) {
+    return k == 0u || (k == 1u && s_defined(base, operand)) ||
+           (k == 2u && defined_mask(base, operand, mask)) ||
+           (k == 3u && (operand >= 2u || (words[base + VCC_DEFINED] & (1u << operand)) != 0u));
+}
+uint read_operand(uint base, uint k, uint operand, uint lane, uvec2 mask) {
+    if (k == 0u) return operand;
+    if (k == 1u) return words[base + SGPR + operand];
+    if (k == 2u) return read_v(base, operand, lane);
+    return operand < 2u ? words[base + VCC + operand] : mask[operand & 1u];
+}
+uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector) {
+    uint result = 0u;
+    switch (f) {
+    case 0u: result = a + b; return uvec3(result, uint(result < a), 1u);
+    case 1u: return uvec3(a - b, uint(a < b), 1u);
+    case 2u: result = a + b; return uvec3(result, (~(a ^ b) & (a ^ result)) >> 31u, 1u);
+    case 3u: result = a - b; return uvec3(result, ((a ^ b) & (a ^ result)) >> 31u, 1u);
+    case 4u: {
+        uint first = a + b; result = first + uint(condition);
+        return uvec3(result, uint(first < a || result < first), 1u);
+    }
+    case 5u: result = a - b; return uvec3(result - uint(condition),
+                uint(a < b || result < uint(condition)), 1u);
+    case 6u: result = a & b; break;
+    case 7u: result = a | b; break;
+    case 8u: result = a ^ b; break;
+    case 9u: result = a & ~b; break;
+    case 10u: result = a | ~b; break;
+    case 11u: result = ~(a & b); break;
+    case 12u: result = ~(a | b); break;
+    case 13u: result = ~(a ^ b); break;
+    case 14u: result = a << (b & 31u); break;
+    case 15u: result = a >> (b & 31u); break;
+    case 16u: result = uint(int(a) >> (b & 31u)); break;
+    case 17u: return uvec3(min(a,b), uint(a <= b), uint(!vector));
+    case 18u: return uvec3(max(a,b), uint(a >= b), uint(!vector));
+    case 19u: return uvec3(uint(min(int(a),int(b))), uint(int(a) <= int(b)), uint(!vector));
+    case 20u: return uvec3(uint(max(int(a),int(b))), uint(int(a) >= int(b)), uint(!vector));
+    case 21u: return uvec3(a*b, 0u, 0u);
+    case 22u: return uvec3(vector ? (condition ? b : a) : (condition ? a : b), 0u, 0u);
+    case 23u: result = ~a; break;
+    case 24u: result = uint(bitCount(a)); break;
+    case 25u: return uvec3(uint(findLSB(a)), 0u, 0u);
+    case 26u: return uvec3(a != 0u ? 31u - uint(findMSB(a)) : 0xffffffffu, 0u, 0u);
+    }
+    return uvec3(result, uint(result != 0u), uint(!vector));
+}
+bool eval_compare(uint f, bool signed_compare, uint a, uint b) {
+    bool less = signed_compare ? int(a) < int(b) : a < b;
+    switch (f) {
+    case 0u: return false;
+    case 1u: return less;
+    case 2u: return a == b;
+    case 3u: return less || a == b;
+    case 4u: return !less && a != b;
+    case 5u: return a != b;
+    case 6u: return !less;
+    case 7u: return true;
+    }
+    return false;
+}
+uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
+    bool vector = op == V_ALU || op == V_COMPARE;
+    bool compare = op == S_COMPARE || op == V_COMPARE;
+    uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
+    if (imm.y != 0u || imm.x >= 4096u || (!compare && f > 26u) ||
+        (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
+        (!compare && dst >= (vector ? 256u : 128u)) ||
+        !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
+    bool needs_flag = !compare && (f == 4u || f == 5u || f == 22u);
+    if ((!vector || !empty_mask(mask)) &&
+        (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
+         (needs_flag && (vector ? words[base + VCC_DEFINED] != 3u :
+                                  words[base + SCC_DEFINED] == 0u)))) return UNDEFINED_INPUT;
+    if (!vector) {
+        uint lhs = read_operand(base,ka,a,0u,mask), rhs = read_operand(base,kb,b,0u,mask);
+        if (compare) {
+            words[base + SCC] = uint(eval_compare(f & 7u,(f & 8u)!=0u,lhs,rhs));
+            words[base + SCC_DEFINED] = 1u;
+        } else {
+            uvec3 value = eval_alu(f,lhs,rhs,words[base + SCC]!=0u,false);
+            write_s(base,dst,value.x);
+            if (value.z != 0u) {
+                words[base + SCC] = value.y;
+                words[base + SCC_DEFINED] = 1u;
+            }
+        }
+        return ADVANCED;
+    }
+    uvec2 predicate = uvec2(0u), vcc = get_mask(base + VCC);
+    bool write_vcc = compare || f == 0u || f == 1u || f == 4u || f == 5u;
+    for (uint lane=0u; lane<64u; ++lane) {
+        if (!lane_set(mask,lane)) continue;
+        uint lhs = read_operand(base,ka,a,lane,mask), rhs = read_operand(base,kb,b,lane,mask);
+        bool bit = false;
+        if (compare) bit = eval_compare(f & 7u,(f & 8u)!=0u,lhs,rhs);
+        else {
+            uvec3 value = eval_alu(f,lhs,rhs,lane_set(vcc,lane),true);
+            write_v(base,dst,lane,value.x);
+            bit = write_vcc && value.y != 0u;
+        }
+        if (bit) predicate[lane >> 5u] |= 1u << (lane & 31u);
+    }
+    if (write_vcc) {
+        put_mask(base + VCC,predicate);
+        words[base + VCC_DEFINED] = 3u;
+    }
+    if (compare && (f & 16u)!=0u) put_mask(base + EXEC,predicate);
+    return ADVANCED;
+}
+bool mask_source_valid(uint reg) { return reg < 127u || (reg >=128u && reg <=131u); }
+bool mask_source_defined(uint base,uint reg) {
+    return reg < 128u ? s_defined(base,reg) && s_defined(base,reg+1u) :
+           reg != 128u || words[base+VCC_DEFINED]==3u;
+}
+uvec2 read_mask_source(uint base,uint reg,uvec2 mask) {
+    if (reg < 128u) return get_mask(base+SGPR+reg);
+    if (reg == 128u) return get_mask(base+VCC);
+    if (reg == 129u) return mask;
+    return reg == 130u ? uvec2(0u) : uvec2(0xffffffffu);
+}
+uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm) {
+    uint f = imm.x;
+    bool save = f >=12u;
+    if (imm.y!=0u || f>19u || !mask_source_valid(a) || !mask_source_valid(b) ||
+        (save ? dst>=127u : !(dst<127u || dst==128u || dst==129u))) return INVALID;
+    if (!mask_source_defined(base,a) || !mask_source_defined(base,b) ||
+        (f==11u && words[base+SCC_DEFINED]==0u)) return UNDEFINED_INPUT;
+    uvec2 lhs=read_mask_source(base,a,mask), rhs=save?mask:read_mask_source(base,b,mask);
+    uvec2 value=uvec2(0u);
+    switch(f) {
+    case 0u: value=lhs; break;
+    case 1u: case 12u: value=lhs&rhs; break;
+    case 2u: case 13u: value=lhs|rhs; break;
+    case 3u: case 14u: value=lhs^rhs; break;
+    case 4u: case 15u: value=lhs&~rhs; break;
+    case 5u: case 16u: value=lhs|~rhs; break;
+    case 6u: case 17u: value=~(lhs&rhs); break;
+    case 7u: case 18u: value=~(lhs|rhs); break;
+    case 8u: case 19u: value=~(lhs^rhs); break;
+    case 9u: value=~lhs; break;
+    case 10u:
+        for(uint q=0u;q<8u;++q) {
+            uint quad=15u<<(q*4u);
+            if((lhs.x&quad)!=0u) value.x|=quad;
+            if((lhs.y&quad)!=0u) value.y|=quad;
+        }
+        break;
+    case 11u: value=words[base+SCC]!=0u?lhs:rhs; break;
+    }
+    if(save || dst==129u) value&=valid;
+    if(save) {
+        write_s(base,dst,mask.x); write_s(base,dst+1u,mask.y);
+        put_mask(base+EXEC,value);
+    } else if(dst==128u) {
+        put_mask(base+VCC,value); words[base+VCC_DEFINED]=3u;
+    } else if(dst==129u) put_mask(base+EXEC,value);
+    else { write_s(base,dst,value.x); write_s(base,dst+1u,value.y); }
+    if(f!=0u && f!=11u) {
+        words[base+SCC]=uint(!empty_mask(value)); words[base+SCC_DEFINED]=1u;
+    }
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -208,6 +378,19 @@ uint step_wave(uint w) {
         write_s(base, dst, sum);
         words[base + SCC] = uint(sum < lhs);
         words[base + SCC_DEFINED] = 1u;
+        break;
+    }
+    case S_ALU:
+    case V_ALU:
+    case S_COMPARE:
+    case V_COMPARE: {
+        uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
+        if (status != ADVANCED) return status;
+        break;
+    }
+    case MASK_ALU: {
+        uint status = step_mask(base, exec_mask, valid, dst, a, b, imm);
+        if (status != ADVANCED) return status;
         break;
     }
     case V_SHIFT_LEFT:
@@ -452,7 +635,7 @@ void main() {
         return;
     }
     buffer_base = stride * params.groups;
-    if (params.version != 5u || (params.buffer_words != 0u &&
+    if (params.version != 6u || (params.buffer_words != 0u &&
         (uint(words.length()) - buffer_base < 4u ||
          params.buffer_words > uint(words.length()) - buffer_base - 4u)) ||
         (params.buffer_words == 0u && params.serial_group != 0u) ||

@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 5;
+constexpr Word AbiVersion = 6;
 constexpr Word RawBufferHeader = 4;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
@@ -38,6 +38,7 @@ static_assert(static_cast<Word>(Op::Halt) == 20);
 static_assert(static_cast<Word>(Op::BranchVccNonzero) == 31);
 static_assert(static_cast<Word>(Op::Export) == 32);
 static_assert(static_cast<Word>(Op::VAddCarry) == 36);
+static_assert(static_cast<Word>(Op::MaskAlu) == 41);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {

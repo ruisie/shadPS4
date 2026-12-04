@@ -99,7 +99,94 @@ enum class Op : std::uint8_t {
     BufferWrite32,
     VShiftLeft,
     VAddCarry,
+    ScalarAlu,
+    VectorAlu,
+    ScalarCompare,
+    VectorCompare,
+    MaskAlu,
 };
+enum class AluFunction : unsigned {
+    AddU, SubU, AddS, SubS, AddC, SubB, And, Or, Xor, AndNot, OrNot, Nand,
+    Nor, Xnor, Shl, Shr, Sar, MinU, MaxU, MinS, MaxS, Mul, Select, Not, Pop,
+    Ff1, Flbit,
+};
+enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
+enum class MaskFunction : unsigned {
+    Move, And, Or, Xor, AndNot, OrNot, Nand, Nor, Xnor, Not, Wqm, Select,
+    SaveAnd, SaveOr, SaveXor, SaveAndNot, SaveOrNot, SaveNand, SaveNor, SaveXnor,
+};
+constexpr Word AluControl(AluFunction f, OperandKind a, OperandKind b) {
+    return static_cast<Word>(f) | (static_cast<Word>(a) << 8) |
+           (static_cast<Word>(b) << 10);
+}
+constexpr Word CompareControl(unsigned predicate, bool signed_compare, bool update_exec,
+                              OperandKind a, OperandKind b) {
+    return predicate | (Word{signed_compare} << 3) | (Word{update_exec} << 4) |
+           (static_cast<Word>(a) << 8) | (static_cast<Word>(b) << 10);
+}
+struct AluResult {
+    Word value{};
+    bool condition{};
+    bool writes_condition = true;
+};
+
+inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vector) {
+    const auto sa = std::bit_cast<std::int32_t>(a), sb = std::bit_cast<std::int32_t>(b);
+    Word result{};
+    switch (f) {
+    case AluFunction::AddU: result = a + b; return {result, result < a};
+    case AluFunction::SubU: return {a - b, a < b};
+    case AluFunction::AddS:
+        result = a + b; return {result, ((~(a ^ b) & (a ^ result)) >> 31) != 0};
+    case AluFunction::SubS:
+        result = a - b; return {result, (((a ^ b) & (a ^ result)) >> 31) != 0};
+    case AluFunction::AddC: {
+        const Word first = a + b;
+        result = first + Word{condition};
+        return {result, first < a || result < first};
+    }
+    case AluFunction::SubB:
+        result = a - b; return {result - Word{condition}, a < b || result < Word{condition}};
+    case AluFunction::And: result = a & b; break;
+    case AluFunction::Or: result = a | b; break;
+    case AluFunction::Xor: result = a ^ b; break;
+    case AluFunction::AndNot: result = a & ~b; break;
+    case AluFunction::OrNot: result = a | ~b; break;
+    case AluFunction::Nand: result = ~(a & b); break;
+    case AluFunction::Nor: result = ~(a | b); break;
+    case AluFunction::Xnor: result = ~(a ^ b); break;
+    case AluFunction::Shl: result = a << (b & 31u); break;
+    case AluFunction::Shr: result = a >> (b & 31u); break;
+    case AluFunction::Sar: result = std::bit_cast<Word>(sa >> (b & 31u)); break;
+    case AluFunction::MinU: return {a < b ? a : b, a <= b, !vector};
+    case AluFunction::MaxU: return {a > b ? a : b, a >= b, !vector};
+    case AluFunction::MinS: return {sa < sb ? a : b, sa <= sb, !vector};
+    case AluFunction::MaxS: return {sa > sb ? a : b, sa >= sb, !vector};
+    case AluFunction::Mul: return {a * b, false, false};
+    case AluFunction::Select: return {vector ? (condition ? b : a) : (condition ? a : b), false, false};
+    case AluFunction::Not: result = ~a; break;
+    case AluFunction::Pop: result = static_cast<Word>(std::popcount(a)); break;
+    case AluFunction::Ff1: return {a ? static_cast<Word>(std::countr_zero(a)) : ~Word{0}, false, false};
+    case AluFunction::Flbit: return {a ? static_cast<Word>(std::countl_zero(a)) : ~Word{0}, false, false};
+    }
+    return {result, result != 0, !vector};
+}
+
+inline bool EvalCompare(unsigned predicate, bool signed_compare, Word a, Word b) {
+    const bool less = signed_compare ? std::bit_cast<std::int32_t>(a) < std::bit_cast<std::int32_t>(b) : a < b;
+    switch (predicate) {
+    case 0: return false;
+    case 1: return less;
+    case 2: return a == b;
+    case 3: return less || a == b;
+    case 4: return !less && a != b;
+    case 5: return a != b;
+    case 6: return !less;
+    case 7: return true;
+    }
+    return false;
+}
+
 struct Instruction {
     Op op;
     unsigned dst{};
@@ -161,6 +248,150 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.SetScalar(i.dst, static_cast<Word>(sum));
         s.scc = (sum >> 32) != 0;
         s.scc_defined = true;
+        return next();
+    }
+    case Op::ScalarAlu:
+    case Op::VectorAlu:
+    case Op::ScalarCompare:
+    case Op::VectorCompare: {
+        const bool vector = i.op == Op::VectorAlu || i.op == Op::VectorCompare;
+        const bool compare = i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
+        const auto function = static_cast<AluFunction>(i.imm & 255u);
+        const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
+        const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
+        if (i.imm >= 4096 || (!compare && static_cast<unsigned>(function) > 26) ||
+            (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
+            (!compare && (vector ? !vr(i.dst) : !sr(i.dst)))) return Status::InvalidProgram;
+        const auto validate = [&](OperandKind k, Word operand) {
+            switch (k) {
+            case OperandKind::Immediate: return true;
+            case OperandKind::Scalar: return sr(operand);
+            case OperandKind::Vector: return vector && vr(operand);
+            case OperandKind::MaskWord: return operand < 4;
+            }
+            return false;
+        };
+        if (!validate(ka, i.a) || !validate(kb, i.b)) return Status::InvalidProgram;
+        const auto defined = [&](OperandKind k, Word operand, Mask lanes) {
+            switch (k) {
+            case OperandKind::Immediate: return true;
+            case OperandKind::Scalar: return sd(operand);
+            case OperandKind::Vector: return vd(operand, lanes);
+            case OperandKind::MaskWord: return operand >= 2 || (s.vcc_defined & (1u << operand)) != 0;
+            }
+            return false;
+        };
+        const auto read = [&](OperandKind k, Word operand, unsigned lane) -> Word {
+            switch (k) {
+            case OperandKind::Immediate: return operand;
+            case OperandKind::Scalar: return s.sgpr[operand];
+            case OperandKind::Vector: return s.vgpr[operand][lane];
+            case OperandKind::MaskWord:
+                return static_cast<Word>((operand < 2 ? s.vcc : active) >> ((operand & 1) * 32));
+            }
+            return 0;
+        };
+        const bool needs_flag = !compare && (function == AluFunction::AddC ||
+            function == AluFunction::SubB || function == AluFunction::Select);
+        if ((!vector || active) && (!defined(ka, i.a, active) || !defined(kb, i.b, active) ||
+            (needs_flag && (vector ? s.vcc_defined != 3 : !s.scc_defined)))) {
+            return Status::UndefinedInput;
+        }
+        if (!vector) {
+            const auto a = read(ka, i.a, 0), b = read(kb, i.b, 0);
+            if (compare) {
+                s.scc = EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, a, b);
+                s.scc_defined = true;
+            } else {
+                const auto result = EvalAlu(function, a, b, s.scc, false);
+                s.SetScalar(i.dst, result.value);
+                if (result.writes_condition) {
+                    s.scc = result.condition;
+                    s.scc_defined = true;
+                }
+            }
+            return next();
+        }
+        Mask predicate = 0;
+        bool write_vcc = compare || function == AluFunction::AddU || function == AluFunction::SubU ||
+                         function == AluFunction::AddC || function == AluFunction::SubB;
+        for (unsigned lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) continue;
+            const auto a = read(ka, i.a, lane), b = read(kb, i.b, lane);
+            if (compare) {
+                if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, a, b)) predicate |= LaneBit(lane);
+            } else {
+                const auto result = EvalAlu(function, a, b, (s.vcc & LaneBit(lane)) != 0, true);
+                s.SetVector(i.dst, lane, result.value);
+                if (write_vcc && result.condition) predicate |= LaneBit(lane);
+            }
+        }
+        if (write_vcc) {
+            s.vcc = predicate;
+            s.vcc_defined = 3;
+        }
+        if (compare && (i.imm & 16u)) s.exec = predicate;
+        return next();
+    }
+    case Op::MaskAlu: {
+        // Pair register or VCC(128), EXEC(129), zero(130), ones(131).
+        const auto f = static_cast<MaskFunction>(i.imm);
+        const bool save = i.imm >= 12;
+        const auto valid_source = [&](Word reg) { return sp(reg) || (reg >= 128 && reg <= 131); };
+        if (i.imm > 19 || !valid_source(i.a) || !valid_source(i.b) ||
+            (save ? !sp(i.dst) : !(sp(i.dst) || i.dst == 128 || i.dst == 129))) {
+            return Status::InvalidProgram;
+        }
+        const auto defined = [&](Word reg) {
+            return reg < 128 ? sd(reg) && sd(reg + 1) : reg != 128 || s.vcc_defined == 3;
+        };
+        const auto read = [&](Word reg) -> Mask {
+            if (reg < 128) return Mask{s.sgpr[reg]} | (Mask{s.sgpr[reg + 1]} << 32);
+            if (reg == 128) return s.vcc;
+            if (reg == 129) return active;
+            return reg == 130 ? 0 : ~Mask{0};
+        };
+        if (!defined(i.a) || !defined(i.b) || (f == MaskFunction::Select && !s.scc_defined))
+            return Status::UndefinedInput;
+        const Mask a = read(i.a), b = save ? active : read(i.b);
+        Mask value{};
+        switch (f) {
+        case MaskFunction::Move: value = a; break;
+        case MaskFunction::And: case MaskFunction::SaveAnd: value = a & b; break;
+        case MaskFunction::Or: case MaskFunction::SaveOr: value = a | b; break;
+        case MaskFunction::Xor: case MaskFunction::SaveXor: value = a ^ b; break;
+        case MaskFunction::AndNot: case MaskFunction::SaveAndNot: value = a & ~b; break;
+        case MaskFunction::OrNot: case MaskFunction::SaveOrNot: value = a | ~b; break;
+        case MaskFunction::Nand: case MaskFunction::SaveNand: value = ~(a & b); break;
+        case MaskFunction::Nor: case MaskFunction::SaveNor: value = ~(a | b); break;
+        case MaskFunction::Xnor: case MaskFunction::SaveXnor: value = ~(a ^ b); break;
+        case MaskFunction::Not: value = ~a; break;
+        case MaskFunction::Wqm:
+            for (unsigned lane = 0; lane < Width; lane += 4) {
+                const Mask quad = Mask{15} << lane;
+                if (a & quad) value |= quad;
+            }
+            break;
+        case MaskFunction::Select: value = s.scc ? a : b; break;
+        }
+        if (save || i.dst == 129) value &= s.valid;
+        if (save) {
+            s.SetScalar(i.dst, static_cast<Word>(active));
+            s.SetScalar(i.dst + 1, static_cast<Word>(active >> 32));
+            s.exec = value;
+        } else if (i.dst == 128) {
+            s.vcc = value;
+            s.vcc_defined = 3;
+        } else if (i.dst == 129) {
+            s.exec = value;
+        } else {
+            s.SetScalar(i.dst, static_cast<Word>(value));
+            s.SetScalar(i.dst + 1, static_cast<Word>(value >> 32));
+        }
+        if (f != MaskFunction::Move && f != MaskFunction::Select) {
+            s.scc = value != 0;
+            s.scc_defined = true;
+        }
         return next();
     }
     case Op::VShiftLeft: {

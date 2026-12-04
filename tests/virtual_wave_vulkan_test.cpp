@@ -653,6 +653,33 @@ int main(int argc, char** argv) {
                data[64] == 9 && data[65] == 8 && data[66] == 7);
         ++checks;
     }
+    // Broad scalar/vector ALU and mask semantics, including carry and SCC.
+    {
+        using K = OperandKind;
+        using A = AluFunction;
+        const Instruction alu[] = {
+            {Op::ScalarAlu, 0, 0xffffffffu, 1, AluControl(A::AddU,K::Immediate,K::Immediate)},
+            {Op::ScalarAlu, 1, 0, 0, AluControl(A::AddC,K::Scalar,K::Immediate)},
+            {Op::LaneId, 0},
+            {Op::VectorCompare, 0, 0, 32, CompareControl(1,false,false,K::Vector,K::Immediate)},
+            {Op::MaskAlu, 4, 128, 130, static_cast<Mask>(MaskFunction::SaveAnd)},
+            {Op::VectorAlu, 1, 0, 3, AluControl(A::Shl,K::Vector,K::Immediate)},
+            {Op::RestoreExec, 0, 4},
+            {Op::MaskAlu, 128, 129, 130, static_cast<Mask>(MaskFunction::Wqm)},
+            {Op::VectorCompare, 0, 0, 63, CompareControl(2,false,true,K::Vector,K::Immediate)},
+            {Op::MaskAlu, 129, 129, 130, static_cast<Mask>(MaskFunction::Wqm)},
+            {Op::VImm, 2, 0, 0, 7}, {Op::RestoreExec, 0, 4},
+            {Op::ScalarCompare, 0, 1, 1, CompareControl(2,false,false,K::Scalar,K::Immediate)},
+            {Op::Halt},
+        };
+        WorkgroupState group(64,0);
+        checks += Compare(device, vm, 64, alu, group, budgets, Status::Halted);
+        const auto& wave = group.Waves()[0];
+        assert(wave.sgpr[0] == 0 && wave.sgpr[1] == 1 && wave.scc);
+        assert(wave.vector_defined[1] == 0xffffffffu && wave.vgpr[1][31] == 248);
+        assert(wave.vector_defined[2] == 0xf000000000000000ull);
+        assert(wave.exec == ~Mask{0});
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);
