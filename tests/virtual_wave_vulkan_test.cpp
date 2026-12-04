@@ -835,6 +835,24 @@ int main(int argc, char** argv) {
         checks+=Compare(device,vm,64,code,group,budgets,Status::UndefinedInput);
         assert(wave.vector_defined[2]==0);
     }
+    // Parallel memory operations elect a unique writer for identical
+    // aliased stores, reject conflicting values before mutating LDS, and
+    // retain the earliest fault in logical lane order.
+    for (Word kind = 0; kind < 3; ++kind) {
+        WorkgroupState group(64, 8);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(0) | LaneBit(31) | LaneBit(63);
+        for (Word lane : {0u,31u,63u}) {
+            wave.SetVector(0,lane,kind==2&&lane==63?8:0);
+            wave.SetVector(1,lane,kind==1?lane:17);
+        }
+        const Instruction code[] = {{Op::LdsWrite32,0,0,1,0},
+                                    {Op::LdsRead32,2,0,0,0},{Op::Halt}};
+        const auto status=kind==0?Status::Halted:kind==1?Status::ConflictingWrites:Status::MemoryFault;
+        checks+=Compare(device,vm,64,code,group,short_budget,status);
+        assert(group.LdsDefined(0)==(kind==0));
+        if(kind==0)assert(wave.vgpr[2][63]==17);
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);
