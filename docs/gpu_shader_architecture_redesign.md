@@ -163,3 +163,7 @@ Generated from baseline opcodes.inc. Group counts are declaration inventory, not
 ### Time operations (1)
 
 `Memtime`
+
+## Follow-up audit and graphics decision (2026-12-04)
+- [Opcode audit ledger](gpu_ir_opcode_audit.csv): 424 declarations, textual emitter matches for all 424, literal IR builder references for 411, selected pass references for 299, candidate frontend origins for 326. These are source-reference candidates from static scanning, not exhaustive reachability or semantic proofs. The guarded/trap triage includes intended eliminations and may include neighboring code or call-site matches. Every semantic and execution status remains unverified/not run pending individual validation. Do not interpret the counts as coverage of correct execution.
+- [Graphics wave64 detailed design](gpu_graphics_wave64_design.md): accepted strategy ordering G0-G5 and explicit per-wave-op obligations. Native64, proved eliminations and local operations are the initial implementation scope. Restricted vertex compute prepass requires a validated guest invocation mapping; general fragment virtual-wave execution is unresolved. Unsupported is not a successful rendering fallback. No production code or GPU tests changed by this documentation work.
