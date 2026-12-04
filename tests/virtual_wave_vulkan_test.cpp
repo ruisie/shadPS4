@@ -394,7 +394,7 @@ struct VulkanDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& group,
                                              std::span<const Instruction> code, Word budget,
                                              Shader::Replay::ReadOnlyBufferSet resources = {}) {
-        const Word n=static_cast<Word>(std::popcount(group.Waves()[0].valid));
+        const Word n=group.InvocationCount();
         if (resources.bindings.empty()) {
             std::vector<Word> state;
             checks+=Compare(device,vm,n,code,group,std::span{&budget,1},Status::Halted,&state);
@@ -408,7 +408,8 @@ struct VulkanDrawBackend {
         Shader::Replay::CpuDrawBackend cpu;
         auto expected = cpu.Execute(group, code, budget, resources);
         assert(expected);
-        device.Execute(vm, {Gpu::AbiVersion, 1, n, 0, static_cast<Word>(code.size()), budget,
+        device.Execute(vm, {Gpu::AbiVersion, 1, n, static_cast<Word>(group.LdsWords()),
+                            static_cast<Word>(code.size()), budget,
                             static_cast<Word>(resources.storage.size()), 0,
                             static_cast<Word>(resources.bindings.size())});
         assert(std::equal(expected->begin(), expected->end(), state.mapped));
@@ -583,6 +584,50 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     // manually assembling its intermediate state in the test.
     std::vector<R::TesContext> contexts(plan.waves.size(), {input.patch, 19, {}});
     const R::TessellationStage stage{tes, parameters, contexts};
+    // Two LS waves store disjoint LDS words and meet at a barrier; HS then
+    // obtains the factors from the preserved LDS state. The TES consumes a
+    // patch constant from that same snapshot rather than a fabricated value.
+    const Instruction ls_code[] = {
+        {Op::LdsWrite32,0,0,1,0},{Op::Barrier},{Op::Halt}};
+    std::vector<R::PatchRegister> ls_inputs;
+    for (Word i=0; i<65; ++i) {
+        ls_inputs.push_back({i,0,i*4,false});
+        ls_inputs.push_back({i,1,std::bit_cast<Word>(1.f),false});
+    }
+    const Instruction hs_code[] = {
+        {Op::VImm,0,0,0,0},{Op::LdsRead32,1,0,0,256},
+        {Op::LdsWrite32,0,0,1,0},{Op::VImm,1,0,0,std::bit_cast<Word>(0.5f)},
+        {Op::LdsWrite32,0,0,1,260},{Op::Halt}};
+    R::PatchWork patch;
+    patch.mode=input;
+    patch.local={ls_code,65,ls_inputs};
+    patch.hull={hs_code,1,{}};
+    patch.lds_words=66;
+    patch.outer_address={0,4,8,12};
+    patch.inner_address={16,20};
+    patch.relative_patch=19;
+    const auto evaluated=R::EvaluatePatch(patch,backend,64);
+    assert(evaluated.status==R::DrawStatus::Success&&evaluated.factors.outer_written==15&&
+           evaluated.factors.inner_written==3&&evaluated.lds[65].defined_bytes==15&&
+           evaluated.lds[65].value==std::bit_cast<Word>(0.5f));
+    auto tes_lds=std::vector<Instruction>(std::begin(tes),std::end(tes));
+    tes_lds[0]={Op::VImm,4,0,0,0};
+    tes_lds.insert(tes_lds.begin()+1,{Op::LdsRead32,4,4,0,260});
+    auto patch_fb=std::vector<F::SampleState>(size*size);
+    for(auto& pixel:patch_fb)pixel.depth=std::bit_cast<Word>(1.f);
+    const auto patch_result=R::ExecutePatchTriangleDraw(std::span{&patch,1},tes_lds,parameters,{},
+        fragment,draw_raster,merger,patch_fb,backend,false);
+    assert(patch_result.status==R::DrawStatus::Success&&patch_result.passed==size*size);
+    for(Word i=0;i<patch_fb.size();++i) {
+        assert(patch_fb[i].colors==framebuffer[i].colors&&patch_fb[i].depth==framebuffer[i].depth);
+    }
+    auto invalid_patch=patch;
+    invalid_patch.outer_address[0]=264;
+    const auto old_patch_fb=patch_fb;
+    assert(R::ExecutePatchTriangleDraw(std::span{&invalid_patch,1},tes_lds,parameters,{},
+        fragment,draw_raster,merger,patch_fb,backend,false).status!=R::DrawStatus::Success);
+    for(Word i=0;i<patch_fb.size();++i)
+        assert(patch_fb[i].colors==old_patch_fb[i].colors&&patch_fb[i].depth==old_patch_fb[i].depth);
     std::vector<F::SampleState> integrated_fb(size * size);
     for (auto& pixel : integrated_fb)
         pixel.depth = std::bit_cast<Word>(1.f);

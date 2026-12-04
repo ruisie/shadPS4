@@ -4,6 +4,7 @@
 
 #include <unordered_map>
 #include "shader_recompiler/fragment_clip_replay.h"
+#include "shader_recompiler/tessellation_geometry.h"
 
 namespace Shader::Replay {
 
@@ -194,8 +195,11 @@ struct DrawResult {
     std::uint64_t sample_events{}, passed{};
 };
 
+enum class LocalMemoryAccess { None, Read, ReadWrite };
+
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
-                                   FragmentExportLayout exports = {}, bool allow_reads = false) {
+                                   FragmentExportLayout exports = {}, bool allow_reads = false,
+                                   LocalMemoryAccess local = LocalMemoryAccess::None) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
@@ -213,13 +217,27 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             break;
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
+            return false;
         case Op::LdsRead32:
+            if (local == LocalMemoryAccess::None)
+                return false;
+            break;
+        case Op::LdsWideAccess:
+            if (local == LocalMemoryAccess::None ||
+                (local == LocalMemoryAccess::Read && ((inst.imm >> 17) & 3u)))
+                return false;
+            break;
+        case Op::LdsTransfer:
+            if (local == LocalMemoryAccess::None ||
+                (local == LocalMemoryAccess::Read && (inst.imm & (1u << 18))))
+                return false;
+            break;
         case Op::LdsWrite32:
         case Op::LdsAtomicAdd32:
-        case Op::LdsWideAccess:
-        case Op::LdsTransfer:
         case Op::Barrier:
-            return false;
+            if (local != LocalMemoryAccess::ReadWrite)
+                return false;
+            break;
         case Op::Interpolate:
             if (!fragment)
                 return false;
@@ -376,7 +394,7 @@ struct CpuDrawBackend {
             return std::nullopt;
         if (status != Virtual::Status::Halted)
             return std::nullopt;
-        const Word n = static_cast<Word>(std::popcount(state.Waves()[0].valid));
+        const Word n = state.InvocationCount();
         return Gpu::PackWorkgroup(n, state, status);
     }
     Fragment::BatchResult Merge(const Fragment::MergerState& merger,
@@ -600,8 +618,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
 
 // Execute a prepared tessellation invocation plan with explicit guest TES
 // inputs, then use the same clipping, interpolation and transactional output
-// merger as ordinary triangle draws. No guest LS/HS or memory effects are
-// inferred by this candidate path.
+// merger as ordinary triangle draws. Patch LDS is supplied explicitly;
+// externally visible shader memory writes are not admitted.
 struct TessellationStage {
     std::span<const Virtual::Instruction> code;
     std::span<const Word> parameters;
@@ -622,7 +640,7 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::UnverifiedTopology};
     if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
-    if (!ReplayShaderAdmissible(tes.code, false, {}, true) ||
+    if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read) ||
         !ReadOnlyBuffersAdmissible(tes.code, tes.resources) ||
         !ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
@@ -678,12 +696,13 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         if (!packed)
             return {DrawStatus::ShaderFailed};
         for (Word lane = 0; lane < wave.count; ++lane) {
-            const auto pos = ReadTarget(*packed, wave.count, lane, 12);
+            const Word lds_words = static_cast<Word>(group->LdsWords());
+            const auto pos = ReadTarget(*packed, wave.count, lane, 12, lds_words);
             if (!pos || pos->written != 15)
                 return {DrawStatus::ShaderFailed};
             VertexOutput out{wave.patch, pos->values, {}};
             for (Word target : tes.parameters) {
-                const auto p = ReadTarget(*packed, wave.count, lane, target);
+                const auto p = ReadTarget(*packed, wave.count, lane, target, lds_words);
                 if (!p)
                     return {DrawStatus::ShaderFailed};
                 out.parameters.push_back(*p);
@@ -695,6 +714,237 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                                            framebuffer, backend, limits);
     result.vertex_waves = static_cast<Word>(plan.waves.size());
     return result;
+}
+
+// Explicit per-wave scalar and per-invocation vector entry registers.
+// No hardware allocation rule is inferred from a shader's CP count.
+struct PatchRegister {
+    Word invocation{};
+    Word reg{};
+    Word value{};
+    bool scalar{};
+};
+struct PatchStage {
+    std::span<const Virtual::Instruction> code;
+    Word invocations{};
+    std::span<const PatchRegister> inputs;
+    ReadOnlyBufferSet resources{};
+};
+
+struct PatchWork {
+    Tessellation::TessInput mode;
+    PatchStage local;
+    PatchStage hull;
+    Word lds_words{};
+    std::span<const Gpu::LdsWord> initial_lds{};
+    std::array<Word, 4> outer_address{~Word{0}, ~Word{0}, ~Word{0}, ~Word{0}};
+    std::array<Word, 2> inner_address{~Word{0}, ~Word{0}};
+    Word relative_patch{};
+    std::span<const Word> tes_user_data{};
+};
+
+inline std::optional<WorkgroupState> PreparePatchGroup(
+    const PatchStage& stage, Word lds_words, std::span<const Gpu::LdsWord> initial) {
+    if (!stage.invocations || stage.invocations > Virtual::WorkgroupState::MaxInvocations ||
+        lds_words > Virtual::WorkgroupState::MaxLdsBytes / sizeof(Word) ||
+        (!initial.empty() && initial.size() != lds_words))
+        return std::nullopt;
+    WorkgroupState group(stage.invocations, lds_words * sizeof(Word));
+    for (Word i = 0; i < initial.size(); ++i) {
+        if (!group.InitializeLds(i * sizeof(Word), initial[i].value, initial[i].defined_bytes))
+            return std::nullopt;
+    }
+    for (const auto& entry : stage.inputs) {
+        if (entry.scalar) {
+            if (entry.invocation >= group.Waves().size() || entry.reg >= Virtual::ScalarRegisters)
+                return std::nullopt;
+            auto& wave = group.Waves()[entry.invocation];
+            if (wave.scalar_defined[entry.reg])
+                return std::nullopt;
+            wave.SetScalar(entry.reg, entry.value);
+        } else {
+            if (entry.invocation >= stage.invocations || entry.reg >= Virtual::VectorRegisters)
+                return std::nullopt;
+            auto& wave = group.Waves()[entry.invocation / Virtual::Width];
+            const Word lane = entry.invocation % Virtual::Width;
+            if (wave.vector_defined[entry.reg] & Virtual::LaneBit(lane))
+                return std::nullopt;
+            wave.SetVector(entry.reg, lane, entry.value);
+        }
+    }
+    return group;
+}
+
+inline std::optional<std::vector<Gpu::LdsWord>> ReadPatchLds(
+    std::span<const Word> packed, Word invocations, Word lds_words) {
+    if (packed.empty() || packed.size() != Gpu::GroupWords(invocations, lds_words) ||
+        packed[0] != static_cast<Word>(Virtual::Status::Halted))
+        return std::nullopt;
+    for (Word w = 0; w < Gpu::WaveCount(invocations); ++w) {
+        if (!packed[Gpu::HeaderWords + w * Gpu::WaveWords + Gpu::Halted])
+            return std::nullopt;
+    }
+    const auto base = Gpu::HeaderWords + Gpu::WaveCount(invocations) * Gpu::WaveWords;
+    std::vector<Gpu::LdsWord> out(lds_words);
+    for (Word i = 0; i < lds_words; ++i) {
+        const Word defined = packed[base + lds_words + i];
+        if (defined > 15)
+            return std::nullopt;
+        out[i] = {packed[base + i], defined};
+    }
+    return out;
+}
+
+struct PatchEvaluation {
+    DrawStatus status = DrawStatus::Success;
+    Tessellation::TessInput factors;
+    std::vector<Gpu::LdsWord> lds;
+};
+
+// Local and hull stages are independent schedulers sharing an exact LDS
+// snapshot, including partially defined bytes. Only private effects are
+// allowed. Real PS4 graphics-stage scheduling is still an evidence gate.
+template <typename Backend>
+PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word budget) {
+    const auto fail = [](DrawStatus status) {
+        PatchEvaluation result;
+        result.status = status;
+        return result;
+    };
+    const auto admissible = [&](const PatchStage& stage) {
+        return stage.code.size() <= budget &&
+               ReplayShaderAdmissible(stage.code, false, {}, true, LocalMemoryAccess::ReadWrite) &&
+               ReadOnlyBuffersAdmissible(stage.code, stage.resources) &&
+               std::ranges::none_of(stage.code, [](const auto& inst) {
+                   return inst.op == Virtual::Op::Export;
+               });
+    };
+    if (!admissible(patch.local) || !admissible(patch.hull))
+        return fail(DrawStatus::UnsupportedStage);
+    auto local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
+    if (!local)
+        return fail(DrawStatus::InvalidInput);
+    const auto ls = backend.Execute(*local, patch.local.code, budget, patch.local.resources);
+    if (!ls)
+        return fail(DrawStatus::ShaderFailed);
+    const auto payload = ReadPatchLds(*ls, patch.local.invocations, patch.lds_words);
+    if (!payload)
+        return fail(DrawStatus::ShaderFailed);
+    auto hull = PreparePatchGroup(patch.hull, patch.lds_words, *payload);
+    if (!hull)
+        return fail(DrawStatus::InvalidInput);
+    const auto hs = backend.Execute(*hull, patch.hull.code, budget, patch.hull.resources);
+    if (!hs)
+        return fail(DrawStatus::ShaderFailed);
+    auto lds = ReadPatchLds(*hs, patch.hull.invocations, patch.lds_words);
+    if (!lds)
+        return fail(DrawStatus::ShaderFailed);
+    PatchEvaluation result;
+    result.factors = patch.mode;
+    result.factors.outer_bits = {};
+    result.factors.inner_bits = {};
+    result.factors.outer_written = result.factors.inner_written = 0;
+    const auto factors = [&](const auto& addresses, auto& bits, Word& defined) {
+        for (Word i = 0; i < addresses.size(); ++i) {
+            const Word addr = addresses[i];
+            if (addr == ~Word{0})
+                continue;
+            if (addr % sizeof(Word) || addr / sizeof(Word) >= lds->size())
+                return false;
+            const auto& entry = (*lds)[addr / sizeof(Word)];
+            if (entry.defined_bytes == 15) {
+                bits[i] = entry.value;
+                defined |= 1u << i;
+            }
+        }
+        return true;
+    };
+    if (!factors(patch.outer_address, result.factors.outer_bits, result.factors.outer_written) ||
+        !factors(patch.inner_address, result.factors.inner_bits, result.factors.inner_written))
+        return fail(DrawStatus::InvalidInput);
+    result.lds = std::move(*lds);
+    return result;
+}
+
+// Entire candidate LS -> HS -> tessellator -> TES -> FS transaction.
+// Bounds apply to aggregate mesh, retained LDS and replay allocation.
+template <typename Backend>
+DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
+                                    std::span<const Virtual::Instruction> tes_code,
+                                    std::span<const Word> parameters, ReadOnlyBufferSet tes_resources,
+                                    const FragmentStage& fragment, const DrawRasterState& raster,
+                                    const Fragment::MergerState& merger,
+                                    std::span<Fragment::SampleState> framebuffer,
+                                    Backend& backend, bool strict, DrawLimits limits = {}) {
+    if (strict)
+        return {DrawStatus::UnverifiedTopology};
+    if (patches.empty() || patches.size() > limits.primitives)
+        return {DrawStatus::InvalidInput};
+    if (!ReplayShaderAdmissible(tes_code, false, {}, true, LocalMemoryAccess::Read) ||
+        !ReadOnlyBuffersAdmissible(tes_code, tes_resources) ||
+        tes_code.size() > limits.instructions)
+        return {DrawStatus::UnsupportedStage};
+    std::vector<PatchEvaluation> evaluations;
+    std::vector<Tessellation::DomainMesh> meshes;
+    evaluations.reserve(patches.size());
+    meshes.reserve(patches.size());
+    Word remaining_points = limits.vertices, remaining_primitives = limits.primitives;
+    std::uint64_t retained_lds = 0;
+    for (const auto& patch : patches) {
+        if (std::ranges::any_of(evaluations, [&](const auto& p) {
+                return p.factors.patch == patch.mode.patch;
+            }))
+            return {DrawStatus::InvalidInput};
+        retained_lds += std::uint64_t{patch.lds_words} * sizeof(Gpu::LdsWord);
+        if (retained_lds > 64 * 1024 * 1024)
+            return {DrawStatus::CapacityExceeded};
+        auto evaluation = EvaluatePatch(patch, backend, limits.instructions);
+        if (evaluation.status != DrawStatus::Success)
+            return {evaluation.status};
+        const auto factors = Tessellation::PrepareFactors(evaluation.factors);
+        if (factors.status == Tessellation::GeometryStatus::Culled) {
+            evaluations.push_back(std::move(evaluation));
+            meshes.emplace_back();
+            continue;
+        }
+        if (factors.status != Tessellation::GeometryStatus::Success)
+            return {DrawStatus::ShaderFailed};
+        auto mesh = Tessellation::GenerateGeometry(factors, {remaining_points, remaining_primitives});
+        if (mesh.status != Tessellation::GeometryStatus::Success)
+            return {mesh.status == Tessellation::GeometryStatus::CapacityExceeded
+                        ? DrawStatus::CapacityExceeded : DrawStatus::ShaderFailed};
+        if (mesh.points.size() > remaining_points || mesh.primitives.size() > remaining_primitives)
+            return {DrawStatus::CapacityExceeded};
+        remaining_points -= static_cast<Word>(mesh.points.size());
+        remaining_primitives -= static_cast<Word>(mesh.primitives.size());
+        evaluations.push_back(std::move(evaluation));
+        meshes.push_back(std::move(mesh));
+    }
+    std::vector<Tessellation::PatchMesh> views;
+    for (const auto& mesh : meshes) {
+        if (!mesh.primitives.empty())
+            views.push_back(mesh.View());
+    }
+    if (views.empty())
+        return {};
+    const auto replay = Tessellation::BuildReplay(
+        views, {}, {limits.vertices, limits.vertices, limits.primitives, limits.events}, false);
+    if (!replay)
+        return {DrawStatus::CapacityExceeded};
+    std::vector<TesContext> contexts;
+    for (const auto& wave : replay.waves) {
+        const auto found = std::ranges::find_if(patches, [&](const auto& patch) {
+            return patch.mode.patch == wave.patch;
+        });
+        if (found == patches.end())
+            return {DrawStatus::InvalidInput};
+        const auto index = static_cast<std::size_t>(found - patches.begin());
+        contexts.push_back({wave.patch, found->relative_patch, found->tes_user_data,
+                            evaluations[index].lds});
+    }
+    const TessellationStage stage{tes_code, parameters, contexts, tes_resources};
+    return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger,
+                                         framebuffer, backend, false, limits);
 }
 
 } // namespace Shader::Replay

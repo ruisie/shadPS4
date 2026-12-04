@@ -165,13 +165,21 @@ public:
         return defined.at(index);
     }
 
-    bool InitializeLds(unsigned byte_address, Word value) {
-        if (byte_address % sizeof(Word) != 0 || byte_address / sizeof(Word) >= lds.size()) {
+    Word InvocationCount() const {
+        Word count = 0;
+        for (const auto& wave : waves)
+            count += static_cast<Word>(std::popcount(wave.valid));
+        return count;
+    }
+
+    bool InitializeLds(unsigned byte_address, Word value, Word defined_bytes = 15) {
+        if (defined_bytes > 15 || byte_address % sizeof(Word) != 0 ||
+            byte_address / sizeof(Word) >= lds.size()) {
             return false;
         }
         const auto index = byte_address / sizeof(Word);
         lds[index] = value;
-        defined[index] = 15;
+        defined[index] = defined_bytes;
         return true;
     }
 

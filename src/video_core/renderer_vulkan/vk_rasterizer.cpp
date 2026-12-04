@@ -444,7 +444,7 @@ struct VirtualGraphicsBackend {
                                             Shader::Replay::ReadOnlyBufferSet resources = {}) {
         namespace V = Shader::Virtual;
         namespace G = V::Gpu;
-        const u32 invocations = static_cast<u32>(std::popcount(group.Waves()[0].valid));
+        const u32 invocations = group.InvocationCount();
         auto state = G::PackWorkgroup(invocations, group, V::Status::Advanced);
         const auto program = G::PackProgram(code);
         const auto group_words = state.size();
@@ -456,7 +456,7 @@ struct VirtualGraphicsBackend {
         const G::Dispatch dispatch{G::AbiVersion,
                                    1,
                                    invocations,
-                                   0,
+                                   static_cast<u32>(group.LdsWords()),
                                    static_cast<u32>(code.size()),
                                    budget,
                                    static_cast<u32>(resources.storage.size()),

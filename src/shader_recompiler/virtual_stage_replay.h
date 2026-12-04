@@ -20,6 +20,7 @@ struct TesContext {
     Tessellation::PatchIdentity patch;
     Word relative_patch{};
     std::span<const Word> user_data;
+    std::span<const Gpu::LdsWord> lds{};
 };
 
 inline std::optional<WorkgroupState> PrepareTesWave(const Tessellation::ReplayPlan& plan,
@@ -27,7 +28,8 @@ inline std::optional<WorkgroupState> PrepareTesWave(const Tessellation::ReplayPl
                                                     bool strict) {
     if (!plan || wave_index >= plan.waves.size() ||
         (strict && !plan.profile.StrictlyAdmissible()) ||
-        context.user_data.size() > Virtual::ScalarRegisters) {
+        context.user_data.size() > Virtual::ScalarRegisters ||
+        context.lds.size() > Virtual::WorkgroupState::MaxLdsBytes / sizeof(Word)) {
         return std::nullopt;
     }
     const auto& wave = plan.waves[wave_index];
@@ -37,7 +39,12 @@ inline std::optional<WorkgroupState> PrepareTesWave(const Tessellation::ReplayPl
         wave.count > plan.invocations.size() - wave.first_output) {
         return std::nullopt;
     }
-    WorkgroupState result(wave.count, 0);
+    WorkgroupState result(wave.count, static_cast<Word>(context.lds.size() * sizeof(Word)));
+    for (Word i = 0; i < context.lds.size(); ++i) {
+        if (!result.InitializeLds(i * sizeof(Word), context.lds[i].value,
+                                  context.lds[i].defined_bytes))
+            return std::nullopt;
+    }
     auto& state = result.Waves()[0];
     state.exec = wave.initial_exec;
     for (Word reg = 0; reg < context.user_data.size(); ++reg) {
@@ -72,9 +79,9 @@ struct VertexOutput {
 };
 
 inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word invocations,
-                                           Word invocation, Word target) {
+                                           Word invocation, Word target, Word lds_words = 0) {
     if (target >= Virtual::ExportTargets || invocation >= invocations ||
-        state.size() != Gpu::GroupWords(invocations, 0) || state.empty() ||
+        state.size() != Gpu::GroupWords(invocations, lds_words) || state.empty() ||
         state[0] != static_cast<Word>(Virtual::Status::Halted)) {
         return std::nullopt;
     }
@@ -86,7 +93,7 @@ inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word inv
     RawTarget result;
     result.target = target;
     for (Word c = 0; c < 4; ++c) {
-        if (auto value = Gpu::ReadExport(state, invocations, 0, invocation, target, c)) {
+        if (auto value = Gpu::ReadExport(state, invocations, lds_words, invocation, target, c)) {
             result.written |= 1u << c;
             result.values[c] = *value;
         }
