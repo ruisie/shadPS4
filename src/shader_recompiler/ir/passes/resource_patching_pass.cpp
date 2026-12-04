@@ -971,7 +971,8 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         // Honor the existing explicit DMA opt-in and BDA capability checks.
         if (inst.GetOpcode() == IR::Opcode::ReadConstBuffer &&
             !inst.Flags<IR::BufferInstInfo>().sharp_source &&
-            EmulatorSettings.IsDirectMemoryAccessEnabled() && profile.support_bda &&
+            profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                            info.sw_stage == SwStage::Compute) &&
             ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
                 SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
             inst.ReplaceOpcode(IR::Opcode::ReadConstBufferDma);

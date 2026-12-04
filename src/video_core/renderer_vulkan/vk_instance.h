@@ -377,6 +377,14 @@ public:
                bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
     }
 
+    bool IsFragmentStoresAndAtomicsSupported() const {
+        return features.fragmentStoresAndAtomics;
+    }
+
+    bool IsVertexPipelineStoresAndAtomicsSupported() const {
+        return features.vertexPipelineStoresAndAtomics;
+    }
+
     bool IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits stage) const {
         return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
                bool(vk11_props.subgroupSupportedStages & stage);

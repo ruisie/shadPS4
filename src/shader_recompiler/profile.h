@@ -65,6 +65,14 @@ struct Profile {
     bool supports_tess_control_subgroup_arithmetic{};
     bool supports_tess_eval_subgroup_arithmetic{};
     bool supports_geometry_subgroup_arithmetic{};
+    bool supports_fragment_stores_and_atomics{};
+    bool supports_vertex_pipeline_stores_and_atomics{};
+
+    constexpr bool CanUseRuntimeAddressing(bool is_fragment, bool is_compute) const {
+        return direct_memory_access_enabled && support_bda && support_int64 &&
+               (is_compute || (is_fragment ? supports_fragment_stores_and_atomics
+                                           : supports_vertex_pipeline_stores_and_atomics));
+    }
 
     constexpr Profile ForCompute() const {
         Profile result = *this;

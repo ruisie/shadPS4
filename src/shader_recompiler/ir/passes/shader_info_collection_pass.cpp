@@ -283,7 +283,8 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !profile.support_bda) {
+    if (!profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                         info.sw_stage == SwStage::Compute)) {
         if (info.uses_dma) {
             LOG_WARNING(Render_Recompiler,
                         "Shader {:#x} requires runtime resource addressing; DMA is disabled or unsupported",
