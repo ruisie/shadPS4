@@ -405,19 +405,28 @@ struct VulkanDrawBackend {
         assert(Gpu::AppendRawBuffers(initial, resources.bindings, resources.storage));
         Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
         assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
-        Shader::Replay::CpuDrawBackend cpu;
-        std::vector<Word> expected_factors(factors.size());
-        auto expected = cpu.Execute(group, code, budget, resources, expected_factors);
-        assert(expected);
+        std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
+        std::vector<RawBufferView> views;
+        for (const auto& binding : resources.bindings)
+            views.push_back({binding.descriptor,
+                std::span{storage}.subspan(binding.first,binding.count),binding.sgpr,binding.kind});
+        const auto status=group.Run(code,budget,std::span{views});
+        auto expected=Gpu::PackWorkgroup(n,group,status);
         device.Execute(vm, {Gpu::AbiVersion, 1, n, static_cast<Word>(group.LdsWords()),
                             static_cast<Word>(code.size()), budget,
                             static_cast<Word>(resources.storage.size()), 0,
                             static_cast<Word>(resources.bindings.size())});
-        assert(std::equal(expected->begin(), expected->end(), state.mapped));
-        assert(resources.AcceptOutput(std::span{state.mapped,initial.size()}.last(
-                   resources.storage.size()),factors));
-        assert(std::equal(factors.begin(),factors.end(),expected_factors.begin()));
+        assert(std::equal(expected.begin(),expected.end(),state.mapped));
+        const auto actual=std::span{state.mapped,initial.size()}.last(resources.storage.size());
+        assert(std::equal(storage.begin(),storage.end(),actual.begin()));
         ++checks;
+        if(status!=Status::Halted)
+            return std::nullopt;
+        std::vector<Word> expected_factors(factors.size());
+        if(!resources.AcceptOutput(storage,expected_factors))
+            return std::nullopt;
+        assert(resources.AcceptOutput(actual,factors));
+        assert(std::equal(factors.begin(),factors.end(),expected_factors.begin()));
         return expected;
     }
     Shader::Fragment::BatchResult Merge(const Shader::Fragment::MergerState& state,
@@ -746,6 +755,36 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(geometry_fb[i].colors==framebuffer[i].colors&&geometry_fb[i].depth==framebuffer[i].depth);
     assert(R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,true).status==
            R::DrawStatus::UnverifiedTopology);
+    // Two patch residencies share one LS/HS wave and one LDS/factor
+    // surface. The second patch's addresses are not normalized back to zero.
+    const Instruction group_ls[]={{Op::LdsWrite32,0,0,1,0},{Op::Barrier},{Op::Halt}};
+    const Instruction group_hs[]={
+        {Op::TessFactorStore,1,0,0,(3u<<12)|(4u<<14)},
+        {Op::TessFactorStore,1,0,0,16u|(1u<<12)|(4u<<14)},{Op::Halt}};
+    const R::PatchRegister group_ls0[]={{0,0,0,false},{0,1,one,false}};
+    const R::PatchRegister group_ls1[]={{0,0,4,false},{0,1,2*one,false}};
+    const R::PatchRegister group_hs0[]={
+        {0,0,1,true},{0,1,2,true},{0,2,3,true},{0,3,4,true},{0,4,128,true},
+        {0,0,0,false},{0,1,one,false},{0,2,one,false},{0,3,one,false},{0,4,one,false}};
+    const Word two=std::bit_cast<Word>(2.f);
+    const R::PatchRegister group_hs1[]={
+        {0,0,1,true},{0,1,2,true},{0,2,3,true},{0,3,4,true},{0,4,128,true},
+        {0,0,24,false},{0,1,two,false},{0,2,two,false},{0,3,two,false},{0,4,two,false}};
+    auto p0=exported_patch,p1=exported_patch;
+    p0.local={group_ls,1,group_ls0};p1.local={group_ls,1,group_ls1};
+    p0.hull={group_hs,1,group_hs0};p1.hull={group_hs,1,group_hs1};
+    p0.lds_words=p1.lds_words=2;
+    p0.relative_patch=0;p1.relative_patch=1;++p1.mode.patch.patch;
+    const R::PatchWork grouped[]={p0,p1};
+    const auto residency=R::EvaluatePatchResidency(grouped,backend,64);
+    assert(residency&&residency->size()==2);
+    assert((*residency)[0].factors.outer_bits[0]==one&&
+           (*residency)[1].factors.outer_bits[0]==two);
+    for(const auto& e:*residency)
+        assert(e.lds[0].value==one&&e.lds[1].value==2*one&&e.lds[1].defined_bytes==15);
+    auto grouped_fb=initial_fb;
+    assert(R::ExecutePatchTriangleDraw(grouped,tes,parameters,{},fragment,draw_raster,merger,
+        grouped_fb,backend,false,{},&geometry,2).status==R::DrawStatus::Success);
     // LS/HS/TES and GS are part of the same transaction, including a late
     // GS rejection. No earlier patch or triangle may commit framebuffer effects.
     auto compound_fb = initial_fb;

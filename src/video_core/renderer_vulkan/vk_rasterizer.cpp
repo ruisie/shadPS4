@@ -704,7 +704,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     R::TriangleDrawInput draw;
     if (tessellated &&
         (regs.primitive_type != AmdGpu::PrimitiveType::PatchPrimitive ||
-         regs.ls_hs_config.num_patches != 1 || !regs.ls_hs_config.hs_input_control_points ||
+         !regs.ls_hs_config.num_patches || regs.ls_hs_config.num_patches > 128 ||
+         u32{regs.ls_hs_config.num_patches} * regs.ls_hs_config.hs_input_control_points >
+             V::WorkgroupState::MaxInvocations ||
+         u32{regs.ls_hs_config.num_patches} * regs.ls_hs_config.hs_output_control_points >
+             V::WorkgroupState::MaxInvocations ||
+         !regs.ls_hs_config.hs_input_control_points ||
          regs.ls_hs_config.hs_input_control_points > 32 ||
          !regs.ls_hs_config.hs_output_control_points ||
          regs.ls_hs_config.hs_output_control_points > 16 || regs.hs_program.settings.oc_lds_en ||
@@ -1356,10 +1361,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         hull_inputs.reserve(patch_plan.patches.size());
         patch_work.reserve(patch_plan.patches.size());
         for (const auto& patch : patch_plan.patches) {
-            auto local =
-                R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt);
-            auto hull =
-                R::BuildHullInputs(patch, hs_user, regs.ls_hs_config.hs_output_control_points, 0);
+            const u32 relative = patch.identity.patch % regs.ls_hs_config.num_patches;
+            auto local = R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt,
+                                             relative);
+            auto hull = R::BuildHullInputs(patch, hs_user, regs.ls_hs_config.hs_output_control_points,
+                                            0, relative);
             if (!local || !hull)
                 return false;
             local_inputs.push_back(std::move(*local));
@@ -1387,6 +1393,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             work.outer_address = {0, 4, 8, quad ? 12u : ~u32{0}};
             work.inner_address = {quad ? 16u : 12u, quad ? 20u : ~u32{0}};
             work.factor_surface = factor_surface;
+            work.relative_patch = relative;
             work.tes_user_data = vertex.user_data;
             patch_work.push_back(std::move(work));
         }
@@ -1510,7 +1517,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         tessellated ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters,
                                                   vertex.resources, fragment, raster, merge,
                                                   framebuffer, backend, false, bounds,
-                                                  geometry ? &geometry_stage : nullptr)
+                                                  geometry ? &geometry_stage : nullptr,
+                                                  regs.ls_hs_config.num_patches)
         : geometry  ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                    merge, framebuffer, backend, bounds)
                     : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
