@@ -58,8 +58,8 @@ public:
         }
         const bool reads = access == LdsAccess::Read || access == LdsAccess::ReadWrite;
         const bool writes = access == LdsAccess::Write || access == LdsAccess::ReadWrite;
-        const bool barrier = (reads && pending_write) ||
-                             (writes && (pending_read || pending_write));
+        const bool barrier =
+            (reads && pending_write) || (writes && (pending_read || pending_write));
         if (barrier) {
             Reset();
         }

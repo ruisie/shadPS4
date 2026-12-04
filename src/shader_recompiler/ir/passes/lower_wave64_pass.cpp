@@ -7,10 +7,10 @@
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
+#include "shader_recompiler/ir/passes/workgroup_convergence_analysis.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/logical_wave_layout.h"
 #include "shader_recompiler/profile.h"
-#include "shader_recompiler/ir/passes/workgroup_convergence_analysis.h"
 
 namespace Shader::Optimization {
 

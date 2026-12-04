@@ -100,7 +100,8 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
                        (Raw{target.scaled_minmax} << 2) | (Raw{target.logic} << 3);
         data[at + 2] = target.write_mask;
         data[at + 3] = target.rop3;
-        for (Raw c = 0; c < 4; ++c) data[at + 4 + c] = target.brush[c];
+        for (Raw c = 0; c < 4; ++c)
+            data[at + 4 + c] = target.brush[c];
         const auto equation = [&](const BlendEquation& e, Raw offset) {
             data[at + offset] = static_cast<Raw>(e.src);
             data[at + offset + 1] = static_cast<Raw>(e.dst);
@@ -121,7 +122,8 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
         data[at] = sample.depth;
         data[at + 1] = sample.stencil;
         for (Raw t = 0; t < TargetCount; ++t) {
-            for (Raw c = 0; c < 4; ++c) data[at + 2 + t * 4 + c] = sample.colors[t][c];
+            for (Raw c = 0; c < 4; ++c)
+                data[at + 2 + t * 4 + c] = sample.colors[t][c];
         }
         data[at + 34] = cursor[i] = prefix;
         data[at + 35] = counts[i];
@@ -132,17 +134,20 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
         const auto at = event_base + std::size_t{cursor[event.sample]++} * EventWords;
         const auto& shader = event.shader;
         data[at] = std::bit_cast<Raw>(event.input.depth);
-        data[at + 1] = Raw{event.input.covered} | (Raw{event.input.front_face} << 1) |
-                       (Raw{shader.killed} << 2) | (Raw{shader.sample_enabled} << 3) |
-                       (Raw{shader.depth.has_value()} << 4) |
-                       (Raw{shader.stencil_test_ref.has_value()} << 5) |
-                       (Raw{shader.stencil_op_ref.has_value()} << 6) |
-                       (Raw{shader.source1.has_value()} << 7);
-        if (shader.depth) data[at + 2] = std::bit_cast<Raw>(*shader.depth);
-        if (shader.stencil_test_ref) data[at + 3] = *shader.stencil_test_ref;
-        if (shader.stencil_op_ref) data[at + 4] = *shader.stencil_op_ref;
+        data[at + 1] =
+            Raw{event.input.covered} | (Raw{event.input.front_face} << 1) |
+            (Raw{shader.killed} << 2) | (Raw{shader.sample_enabled} << 3) |
+            (Raw{shader.depth.has_value()} << 4) | (Raw{shader.stencil_test_ref.has_value()} << 5) |
+            (Raw{shader.stencil_op_ref.has_value()} << 6) | (Raw{shader.source1.has_value()} << 7);
+        if (shader.depth)
+            data[at + 2] = std::bit_cast<Raw>(*shader.depth);
+        if (shader.stencil_test_ref)
+            data[at + 3] = *shader.stencil_test_ref;
+        if (shader.stencil_op_ref)
+            data[at + 4] = *shader.stencil_op_ref;
         if (shader.source1) {
-            for (Raw c = 0; c < 4; ++c) data[at + 5 + c] = std::bit_cast<Raw>((*shader.source1)[c]);
+            for (Raw c = 0; c < 4; ++c)
+                data[at + 5 + c] = std::bit_cast<Raw>((*shader.source1)[c]);
         }
         for (Raw t = 0; t < TargetCount; ++t) {
             data[at + 9 + t * 5] = shader.written[t];
@@ -185,7 +190,8 @@ inline BatchResult Commit(const MergerState& state, const Dispatch& dispatch,
         dest.depth = words[at + 2];
         dest.stencil = static_cast<std::uint8_t>(words[at + 3]);
         for (Raw t = 0; t < TargetCount; ++t) {
-            for (Raw c = 0; c < 4; ++c) dest.colors[t][c] = words[at + 4 + t * 4 + c];
+            for (Raw c = 0; c < 4; ++c)
+                dest.colors[t][c] = words[at + 4 + t * 4 + c];
         }
         if (!ValidSample(state, dest)) {
             return {MergeStatus::InvalidState};

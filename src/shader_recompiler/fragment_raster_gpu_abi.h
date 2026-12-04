@@ -77,7 +77,7 @@ inline std::vector<Word> PackInput(const Triangle& triangle, Scissor scissor,
 // Reconstruct the interpolation records from the exact GPU coverage mask.
 // Barycentric coefficients are still the CPU candidate reference here.
 inline QuadResult ReadQuad(std::span<const Word> output, Word index, const Dispatch& dispatch,
-                            const Triangle& triangle, QuadContext context, QuadOrigin origin) {
+                           const Triangle& triangle, QuadContext context, QuadOrigin origin) {
     QuadResult result;
     if (dispatch.version != AbiVersion || !dispatch.samples || dispatch.samples > 16 ||
         dispatch.reserved0 || dispatch.reserved1 || index >= dispatch.quads ||
@@ -96,8 +96,8 @@ inline QuadResult ReadQuad(std::span<const Word> output, Word index, const Dispa
         if (words[2 + lane] & ~allowed) {
             return {};
         }
-        const auto weights = Barycentric(
-            triangle, {x * Subpixel + Subpixel / 2, y * Subpixel + Subpixel / 2});
+        const auto weights =
+            Barycentric(triangle, {x * Subpixel + Subpixel / 2, y * Subpixel + Subpixel / 2});
         if (!weights) {
             return {};
         }

@@ -21,27 +21,56 @@ using Color = std::array<float, 4>;
 using RawColor = std::array<Raw, 4>;
 
 enum class Compare : std::uint8_t {
-    Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always,
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
 };
 
 template <typename T>
 constexpr bool Test(Compare op, T incoming, T stored) {
     switch (op) {
-    case Compare::Never: return false;
-    case Compare::Less: return incoming < stored;
-    case Compare::Equal: return incoming == stored;
-    case Compare::LessEqual: return incoming <= stored;
-    case Compare::Greater: return incoming > stored;
-    case Compare::NotEqual: return incoming != stored;
-    case Compare::GreaterEqual: return incoming >= stored;
-    case Compare::Always: return true;
+    case Compare::Never:
+        return false;
+    case Compare::Less:
+        return incoming < stored;
+    case Compare::Equal:
+        return incoming == stored;
+    case Compare::LessEqual:
+        return incoming <= stored;
+    case Compare::Greater:
+        return incoming > stored;
+    case Compare::NotEqual:
+        return incoming != stored;
+    case Compare::GreaterEqual:
+        return incoming >= stored;
+    case Compare::Always:
+        return true;
     }
     return false;
 }
 
 enum class StencilOp : std::uint8_t {
-    Keep, Zero, Ones, ReplaceTest, ReplaceOp, AddClamp, SubClamp, Invert,
-    AddWrap, SubWrap, And, Or, Xor, Nand, Nor, Xnor,
+    Keep,
+    Zero,
+    Ones,
+    ReplaceTest,
+    ReplaceOp,
+    AddClamp,
+    SubClamp,
+    Invert,
+    AddWrap,
+    SubWrap,
+    And,
+    Or,
+    Xor,
+    Nand,
+    Nor,
+    Xnor,
 };
 
 struct StencilFace {
@@ -58,22 +87,53 @@ struct StencilFace {
 constexpr std::uint8_t ApplyStencil(StencilOp op, std::uint8_t old, const StencilFace& face) {
     Raw value = old;
     switch (op) {
-    case StencilOp::Keep: break;
-    case StencilOp::Zero: value = 0; break;
-    case StencilOp::Ones: value = 255; break;
-    case StencilOp::ReplaceTest: value = face.test_ref; break;
-    case StencilOp::ReplaceOp: value = face.op_ref; break;
-    case StencilOp::AddClamp: value = std::min<Raw>(old + 1u, 255u); break;
-    case StencilOp::SubClamp: value = old == 0 ? 0 : old - 1u; break;
-    case StencilOp::Invert: value = ~Raw{old}; break;
-    case StencilOp::AddWrap: value = old + 1u; break;
-    case StencilOp::SubWrap: value = old - 1u; break;
-    case StencilOp::And: value = old & face.op_ref; break;
-    case StencilOp::Or: value = old | face.op_ref; break;
-    case StencilOp::Xor: value = old ^ face.op_ref; break;
-    case StencilOp::Nand: value = ~(old & face.op_ref); break;
-    case StencilOp::Nor: value = ~(old | face.op_ref); break;
-    case StencilOp::Xnor: value = ~(old ^ face.op_ref); break;
+    case StencilOp::Keep:
+        break;
+    case StencilOp::Zero:
+        value = 0;
+        break;
+    case StencilOp::Ones:
+        value = 255;
+        break;
+    case StencilOp::ReplaceTest:
+        value = face.test_ref;
+        break;
+    case StencilOp::ReplaceOp:
+        value = face.op_ref;
+        break;
+    case StencilOp::AddClamp:
+        value = std::min<Raw>(old + 1u, 255u);
+        break;
+    case StencilOp::SubClamp:
+        value = old == 0 ? 0 : old - 1u;
+        break;
+    case StencilOp::Invert:
+        value = ~Raw{old};
+        break;
+    case StencilOp::AddWrap:
+        value = old + 1u;
+        break;
+    case StencilOp::SubWrap:
+        value = old - 1u;
+        break;
+    case StencilOp::And:
+        value = old & face.op_ref;
+        break;
+    case StencilOp::Or:
+        value = old | face.op_ref;
+        break;
+    case StencilOp::Xor:
+        value = old ^ face.op_ref;
+        break;
+    case StencilOp::Nand:
+        value = ~(old & face.op_ref);
+        break;
+    case StencilOp::Nor:
+        value = ~(old | face.op_ref);
+        break;
+    case StencilOp::Xnor:
+        value = ~(old ^ face.op_ref);
+        break;
     }
     return static_cast<std::uint8_t>((old & ~face.write_mask) | (value & face.write_mask));
 }
@@ -81,10 +141,25 @@ constexpr std::uint8_t ApplyStencil(StencilOp op, std::uint8_t old, const Stenci
 enum class DepthFormat : std::uint8_t { None, Unorm16, Float32 };
 enum class ColorFormat : std::uint8_t { None, Unorm8, Srgb8, Float32 };
 enum class BlendFactor : std::uint8_t {
-    Zero, One, SrcColor, OneMinusSrcColor, SrcAlpha, OneMinusSrcAlpha,
-    DstAlpha, OneMinusDstAlpha, DstColor, OneMinusDstColor, SrcAlphaSaturate,
-    ConstantColor, OneMinusConstantColor, Src1Color, OneMinusSrc1Color,
-    Src1Alpha, OneMinusSrc1Alpha, ConstantAlpha, OneMinusConstantAlpha,
+    Zero,
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    DstColor,
+    OneMinusDstColor,
+    SrcAlphaSaturate,
+    ConstantColor,
+    OneMinusConstantColor,
+    Src1Color,
+    OneMinusSrc1Color,
+    Src1Alpha,
+    OneMinusSrc1Alpha,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
 };
 enum class BlendOp : std::uint8_t { Add, Subtract, Min, Max, ReverseSubtract };
 
@@ -160,7 +235,11 @@ struct ShaderResult {
 };
 
 enum class MergeStatus : std::uint8_t {
-    Success, InvalidState, InvalidExport, InvalidOrder, UnsupportedSchedule,
+    Success,
+    InvalidState,
+    InvalidExport,
+    InvalidOrder,
+    UnsupportedSchedule,
 };
 
 constexpr bool ValidCompare(Compare op) {
@@ -173,8 +252,10 @@ constexpr bool ValidFace(const StencilFace& face) {
 }
 
 constexpr bool ValidEquation(const BlendEquation& e) {
-    return static_cast<unsigned>(e.src) <= static_cast<unsigned>(BlendFactor::OneMinusConstantAlpha) &&
-           static_cast<unsigned>(e.dst) <= static_cast<unsigned>(BlendFactor::OneMinusConstantAlpha) &&
+    return static_cast<unsigned>(e.src) <=
+               static_cast<unsigned>(BlendFactor::OneMinusConstantAlpha) &&
+           static_cast<unsigned>(e.dst) <=
+               static_cast<unsigned>(BlendFactor::OneMinusConstantAlpha) &&
            static_cast<unsigned>(e.op) <= static_cast<unsigned>(BlendOp::ReverseSubtract);
 }
 
@@ -182,7 +263,8 @@ inline bool ValidState(const MergerState& s) {
     if (static_cast<unsigned>(s.schedule) > static_cast<unsigned>(Schedule::EarlyTestLateCommit) ||
         static_cast<unsigned>(s.depth_format) > static_cast<unsigned>(DepthFormat::Float32) ||
         !ValidCompare(s.depth_compare) || !ValidFace(s.front) || !ValidFace(s.back) ||
-        ((s.depth_test || s.depth_write || s.depth_bounds) && s.depth_format == DepthFormat::None) ||
+        ((s.depth_test || s.depth_write || s.depth_bounds) &&
+         s.depth_format == DepthFormat::None) ||
         (s.depth_write && !s.depth_test) || !std::isfinite(s.min_depth) ||
         !std::isfinite(s.max_depth) || s.min_depth > s.max_depth) {
         return false;
@@ -205,21 +287,24 @@ inline Raw EncodeDepth(DepthFormat format, float v) {
 }
 
 inline float DecodeDepth(DepthFormat format, Raw v) {
-    return format == DepthFormat::Unorm16 ? static_cast<float>(v) / 65535.f : std::bit_cast<float>(v);
+    return format == DepthFormat::Unorm16 ? static_cast<float>(v) / 65535.f
+                                          : std::bit_cast<float>(v);
 }
 
 inline bool ValidSample(const MergerState& s, const SampleState& sample) {
     if (s.depth_format == DepthFormat::Unorm16 && sample.depth > 65535) {
         return false;
     }
-    if (s.depth_format == DepthFormat::Float32 && !std::isfinite(DecodeDepth(s.depth_format, sample.depth))) {
+    if (s.depth_format == DepthFormat::Float32 &&
+        !std::isfinite(DecodeDepth(s.depth_format, sample.depth))) {
         return false;
     }
     for (unsigned t = 0; t < TargetCount; ++t) {
         const auto f = s.targets[t].format;
         if (f == ColorFormat::Unorm8 || f == ColorFormat::Srgb8) {
             for (Raw v : sample.colors[t]) {
-                if (v > 255) return false;
+                if (v > 255)
+                    return false;
             }
         }
     }
@@ -227,14 +312,17 @@ inline bool ValidSample(const MergerState& s, const SampleState& sample) {
 }
 
 inline float DecodeColor(ColorFormat f, Raw v, unsigned c) {
-    if (f == ColorFormat::Float32) return std::bit_cast<float>(v);
+    if (f == ColorFormat::Float32)
+        return std::bit_cast<float>(v);
     const float x = static_cast<float>(v) / 255.f;
-    if (f != ColorFormat::Srgb8 || c == 3) return x;
+    if (f != ColorFormat::Srgb8 || c == 3)
+        return x;
     return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
 }
 
 inline Raw EncodeColor(ColorFormat f, float x, unsigned c) {
-    if (f == ColorFormat::Float32) return std::bit_cast<Raw>(x);
+    if (f == ColorFormat::Float32)
+        return std::bit_cast<Raw>(x);
     x = std::clamp(x, 0.f, 1.f);
     if (f == ColorFormat::Srgb8 && c != 3) {
         x = x <= 0.0031308f ? x * 12.92f : 1.055f * std::pow(x, 1.f / 2.4f) - 0.055f;
@@ -248,36 +336,61 @@ constexpr Raw Logic(std::uint8_t rop, Raw src, Raw dst, Raw brush) {
     Raw out = 0;
     for (unsigned i = 0; i < 8; ++i) {
         if (rop & (1u << i)) {
-            out |= ((i & 4) ? brush : ~brush) & ((i & 2) ? src : ~src) &
-                   ((i & 1) ? dst : ~dst);
+            out |= ((i & 4) ? brush : ~brush) & ((i & 2) ? src : ~src) & ((i & 1) ? dst : ~dst);
         }
     }
     return out;
 }
 
-inline std::optional<float> Factor(BlendFactor f, unsigned c, const Color& src,
-                                   const Color& dst, const Color& constant,
-                                   const std::optional<Color>& src1) {
+inline std::optional<float> Factor(BlendFactor f, unsigned c, const Color& src, const Color& dst,
+                                   const Color& constant, const std::optional<Color>& src1) {
     switch (f) {
-    case BlendFactor::Zero: return 0.f;
-    case BlendFactor::One: return 1.f;
-    case BlendFactor::SrcColor: return src[c];
-    case BlendFactor::OneMinusSrcColor: return 1.f - src[c];
-    case BlendFactor::SrcAlpha: return src[3];
-    case BlendFactor::OneMinusSrcAlpha: return 1.f - src[3];
-    case BlendFactor::DstAlpha: return dst[3];
-    case BlendFactor::OneMinusDstAlpha: return 1.f - dst[3];
-    case BlendFactor::DstColor: return dst[c];
-    case BlendFactor::OneMinusDstColor: return 1.f - dst[c];
-    case BlendFactor::SrcAlphaSaturate: return c == 3 ? 1.f : std::min(src[3], 1.f - dst[3]);
-    case BlendFactor::ConstantColor: return constant[c];
-    case BlendFactor::OneMinusConstantColor: return 1.f - constant[c];
-    case BlendFactor::ConstantAlpha: return constant[3];
-    case BlendFactor::OneMinusConstantAlpha: return 1.f - constant[3];
-    case BlendFactor::Src1Color: if (src1) return (*src1)[c]; break;
-    case BlendFactor::OneMinusSrc1Color: if (src1) return 1.f - (*src1)[c]; break;
-    case BlendFactor::Src1Alpha: if (src1) return (*src1)[3]; break;
-    case BlendFactor::OneMinusSrc1Alpha: if (src1) return 1.f - (*src1)[3]; break;
+    case BlendFactor::Zero:
+        return 0.f;
+    case BlendFactor::One:
+        return 1.f;
+    case BlendFactor::SrcColor:
+        return src[c];
+    case BlendFactor::OneMinusSrcColor:
+        return 1.f - src[c];
+    case BlendFactor::SrcAlpha:
+        return src[3];
+    case BlendFactor::OneMinusSrcAlpha:
+        return 1.f - src[3];
+    case BlendFactor::DstAlpha:
+        return dst[3];
+    case BlendFactor::OneMinusDstAlpha:
+        return 1.f - dst[3];
+    case BlendFactor::DstColor:
+        return dst[c];
+    case BlendFactor::OneMinusDstColor:
+        return 1.f - dst[c];
+    case BlendFactor::SrcAlphaSaturate:
+        return c == 3 ? 1.f : std::min(src[3], 1.f - dst[3]);
+    case BlendFactor::ConstantColor:
+        return constant[c];
+    case BlendFactor::OneMinusConstantColor:
+        return 1.f - constant[c];
+    case BlendFactor::ConstantAlpha:
+        return constant[3];
+    case BlendFactor::OneMinusConstantAlpha:
+        return 1.f - constant[3];
+    case BlendFactor::Src1Color:
+        if (src1)
+            return (*src1)[c];
+        break;
+    case BlendFactor::OneMinusSrc1Color:
+        if (src1)
+            return 1.f - (*src1)[c];
+        break;
+    case BlendFactor::Src1Alpha:
+        if (src1)
+            return (*src1)[3];
+        break;
+    case BlendFactor::OneMinusSrc1Alpha:
+        if (src1)
+            return 1.f - (*src1)[3];
+        break;
     }
     return std::nullopt;
 }
@@ -285,22 +398,29 @@ inline std::optional<float> Factor(BlendFactor f, unsigned c, const Color& src,
 inline std::optional<float> Blend(const ColorTarget& target, const Color& src, const Color& dst,
                                   const Color& constant, const std::optional<Color>& src1,
                                   unsigned component) {
-    if (!target.blend) return src[component];
+    if (!target.blend)
+        return src[component];
     const auto& eq = component == 3 && target.separate_alpha ? target.alpha : target.rgb;
     float a = src[component], b = dst[component];
     if (target.scaled_minmax || (eq.op != BlendOp::Min && eq.op != BlendOp::Max)) {
         const auto sf = Factor(eq.src, component, src, dst, constant, src1);
         const auto df = Factor(eq.dst, component, src, dst, constant, src1);
-        if (!sf || !df) return std::nullopt;
+        if (!sf || !df)
+            return std::nullopt;
         a *= *sf;
         b *= *df;
     }
     switch (eq.op) {
-    case BlendOp::Add: return a + b;
-    case BlendOp::Subtract: return a - b;
-    case BlendOp::ReverseSubtract: return b - a;
-    case BlendOp::Min: return std::min(a, b);
-    case BlendOp::Max: return std::max(a, b);
+    case BlendOp::Add:
+        return a + b;
+    case BlendOp::Subtract:
+        return a - b;
+    case BlendOp::ReverseSubtract:
+        return b - a;
+    case BlendOp::Min:
+        return std::min(a, b);
+    case BlendOp::Max:
+        return std::max(a, b);
     }
     return std::nullopt;
 }
@@ -314,23 +434,29 @@ struct DepthOutcome {
 inline DepthOutcome DepthStencil(const MergerState& state, const SampleInput& input,
                                  const ShaderResult* shader, SampleState& sample, bool commit) {
     auto face = input.front_face || !state.backface_stencil ? state.front : state.back;
-    if (shader && shader->stencil_test_ref) face.test_ref = *shader->stencil_test_ref;
-    if (shader && shader->stencil_op_ref) face.op_ref = *shader->stencil_op_ref;
-    const bool sp = !state.stencil_test ||
-                    Test(face.compare, face.test_ref & face.read_mask, sample.stencil & face.read_mask);
+    if (shader && shader->stencil_test_ref)
+        face.test_ref = *shader->stencil_test_ref;
+    if (shader && shader->stencil_op_ref)
+        face.op_ref = *shader->stencil_op_ref;
+    const bool sp = !state.stencil_test || Test(face.compare, face.test_ref & face.read_mask,
+                                                sample.stencil & face.read_mask);
     const float z = shader && shader->depth ? *shader->depth : input.depth;
     const Raw raw = EncodeDepth(state.depth_format, z);
     const float effective = DecodeDepth(state.depth_format, raw);
-    const bool bounds = !state.depth_bounds ||
-                        (effective >= state.min_depth && effective <= state.max_depth);
-    const bool dp = bounds && (!state.depth_test ||
-                    Test(state.depth_compare, effective, DecodeDepth(state.depth_format, sample.depth)));
+    const bool bounds =
+        !state.depth_bounds || (effective >= state.min_depth && effective <= state.max_depth);
+    const bool dp =
+        bounds && (!state.depth_test || Test(state.depth_compare, effective,
+                                             DecodeDepth(state.depth_format, sample.depth)));
     if (commit) {
         if (state.stencil_test) {
-            sample.stencil = ApplyStencil(!sp ? face.fail : !dp ? face.depth_fail : face.pass,
+            sample.stencil = ApplyStencil(!sp   ? face.fail
+                                          : !dp ? face.depth_fail
+                                                : face.pass,
                                           sample.stencil, face);
         }
-        if (sp && dp && state.depth_write) sample.depth = raw;
+        if (sp && dp && state.depth_write)
+            sample.depth = raw;
     }
     return {sp, dp, sp && (dp ? !state.disable_color_on_pass : state.color_on_depth_fail)};
 }
@@ -350,12 +476,15 @@ inline Admission Admit(const MergerState& s, const SampleInput& input, SampleSta
     if (!ValidState(s) || !ValidSample(s, sample) || !std::isfinite(input.depth)) {
         return {MergeStatus::InvalidState};
     }
-    if (!input.covered) return {};
-    if (s.schedule == Schedule::Late) return {MergeStatus::Success, true};
+    if (!input.covered)
+        return {};
+    if (s.schedule == Schedule::Late)
+        return {MergeStatus::Success, true};
     const bool commit = s.schedule == Schedule::EarlyCommit;
     const auto result = DepthStencil(s, input, nullptr, sample, commit);
-    return {MergeStatus::Success, !commit || (result.stencil_pass && result.depth_pass) ||
-                                      result.color_allowed, commit, result};
+    return {MergeStatus::Success,
+            !commit || (result.stencil_pass && result.depth_pass) || result.color_allowed, commit,
+            result};
 }
 
 struct MergeResult {
@@ -364,15 +493,17 @@ struct MergeResult {
     Raw targets_written{};
 };
 
-inline MergeResult Finish(const MergerState& s, const SampleInput& input, const Admission& admission,
-                          const ShaderResult& shader, SampleState& sample) {
-    if (admission.status != MergeStatus::Success) return {admission.status};
+inline MergeResult Finish(const MergerState& s, const SampleInput& input,
+                          const Admission& admission, const ShaderResult& shader,
+                          SampleState& sample) {
+    if (admission.status != MergeStatus::Success)
+        return {admission.status};
     if (!ValidState(s) || !ValidSample(s, sample) || !std::isfinite(input.depth) ||
         (admission.early_committed != (input.covered && s.schedule == Schedule::EarlyCommit))) {
         return {MergeStatus::InvalidState};
     }
-    const bool early_pass = admission.early_committed && admission.early.stencil_pass &&
-                            admission.early.depth_pass;
+    const bool early_pass =
+        admission.early_committed && admission.early.stencil_pass && admission.early.depth_pass;
     if (s.schedule == Schedule::EarlyCommit &&
         (shader.depth || shader.stencil_test_ref || shader.stencil_op_ref)) {
         return {MergeStatus::UnsupportedSchedule};
@@ -380,7 +511,8 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input, const 
     if (!admission.invoke || !input.covered || shader.killed || !shader.sample_enabled) {
         return {MergeStatus::Success, early_pass};
     }
-    if (shader.depth && !std::isfinite(*shader.depth)) return {MergeStatus::InvalidExport};
+    if (shader.depth && !std::isfinite(*shader.depth))
+        return {MergeStatus::InvalidExport};
     if (shader.source1 &&
         !std::ranges::all_of(*shader.source1, [](float x) { return std::isfinite(x); })) {
         return {MergeStatus::InvalidExport};
@@ -388,14 +520,17 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input, const 
     // Transactional per-sample late update; an unsupported color export
     // cannot partially change depth/stencil or some MRTs.
     SampleState next = sample;
-    const auto outcome = admission.early_committed ? admission.early :
-                         DepthStencil(s, input, &shader, next, true);
-    MergeResult result{MergeStatus::Success, early_pass || (outcome.stencil_pass && outcome.depth_pass)};
+    const auto outcome =
+        admission.early_committed ? admission.early : DepthStencil(s, input, &shader, next, true);
+    MergeResult result{MergeStatus::Success,
+                       early_pass || (outcome.stencil_pass && outcome.depth_pass)};
     for (unsigned t = 0; t < TargetCount; ++t) {
         const auto& target = s.targets[t];
-        if (shader.written[t] & ~15u) return {MergeStatus::InvalidExport};
+        if (shader.written[t] & ~15u)
+            return {MergeStatus::InvalidExport};
         const Raw mask = shader.written[t] & target.write_mask;
-        if (target.format == ColorFormat::None || !mask || !outcome.color_allowed) continue;
+        if (target.format == ColorFormat::None || !mask || !outcome.color_allowed)
+            continue;
         const auto& src = shader.colors[t];
         Color dst{};
         for (unsigned c = 0; c < 4; ++c) {
@@ -406,13 +541,16 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input, const 
             return {MergeStatus::InvalidExport};
         }
         for (unsigned c = 0; c < 4; ++c) {
-            if (!(mask & (1u << c))) continue;
+            if (!(mask & (1u << c)))
+                continue;
             const auto value = Blend(target, src, dst, s.blend_constant, shader.source1, c);
-            if (!value || !std::isfinite(*value)) return {MergeStatus::InvalidExport};
+            if (!value || !std::isfinite(*value))
+                return {MergeStatus::InvalidExport};
             Raw raw = EncodeColor(target.format, *value, c);
             if (target.logic) {
                 raw = Logic(target.rop3, raw, sample.colors[t][c], target.brush[c]);
-                if (target.format != ColorFormat::Float32) raw &= 255;
+                if (target.format != ColorFormat::Float32)
+                    raw &= 255;
             }
             next.colors[t][c] = raw;
         }
@@ -439,8 +577,10 @@ struct BatchResult {
 // or retry an already committed draw. Failures leave the attachment unchanged.
 inline BatchResult MergeLateBatch(const MergerState& state, std::span<SampleState> samples,
                                   std::span<const OrderedSampleEvent> events) {
-    if (state.schedule != Schedule::Late) return {MergeStatus::UnsupportedSchedule};
-    if (!ValidState(state)) return {MergeStatus::InvalidState};
+    if (state.schedule != Schedule::Late)
+        return {MergeStatus::UnsupportedSchedule};
+    if (!ValidState(state))
+        return {MergeStatus::InvalidState};
     std::vector<SampleState> next(samples.begin(), samples.end());
     BatchResult result;
     std::uint64_t last = 0;
@@ -454,7 +594,8 @@ inline BatchResult MergeLateBatch(const MergerState& state, std::span<SampleStat
         auto& dest = next[event.sample];
         const auto admission = Admit(state, event.input, dest);
         const auto merged = Finish(state, event.input, admission, event.shader, dest);
-        if (merged.status != MergeStatus::Success) return {merged.status};
+        if (merged.status != MergeStatus::Success)
+            return {merged.status};
         result.passed += merged.query_pass;
     }
     std::ranges::copy(next, samples.begin());

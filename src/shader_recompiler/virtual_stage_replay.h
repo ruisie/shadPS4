@@ -23,8 +23,8 @@ struct TesContext {
 };
 
 inline std::optional<WorkgroupState> PrepareTesWave(const Tessellation::ReplayPlan& plan,
-                                                  Word wave_index, const TesContext& context,
-                                                  bool strict) {
+                                                    Word wave_index, const TesContext& context,
+                                                    bool strict) {
     if (!plan || wave_index >= plan.waves.size() ||
         (strict && !plan.profile.StrictlyAdmissible()) ||
         context.user_data.size() > Virtual::ScalarRegisters) {
@@ -78,9 +78,8 @@ inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word inv
         state[0] != static_cast<Word>(Virtual::Status::Halted)) {
         return std::nullopt;
     }
-    const auto wave = state.subspan(Gpu::HeaderWords + (invocation / Virtual::Width) *
-                                                          Gpu::WaveWords,
-                                    Gpu::WaveWords);
+    const auto wave = state.subspan(
+        Gpu::HeaderWords + (invocation / Virtual::Width) * Gpu::WaveWords, Gpu::WaveWords);
     if (!wave[Gpu::Halted] || !wave[Gpu::ExportDone]) {
         return std::nullopt;
     }
@@ -97,9 +96,9 @@ inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word inv
 
 // Collect the output slots in the original admission order. The primitive
 // stream refers to these slots, never to a deduplicated domain-point index.
-inline std::optional<std::vector<VertexOutput>>
-GatherTesOutputs(const Tessellation::ReplayPlan& plan,
-                 std::span<const std::vector<Word>> states, std::span<const Word> parameters) {
+inline std::optional<std::vector<VertexOutput>> GatherTesOutputs(
+    const Tessellation::ReplayPlan& plan, std::span<const std::vector<Word>> states,
+    std::span<const Word> parameters) {
     if (!plan || states.size() != plan.waves.size() || parameters.size() > 32) {
         return std::nullopt;
     }
@@ -114,8 +113,8 @@ GatherTesOutputs(const Tessellation::ReplayPlan& plan,
     outputs.reserve(plan.invocations.size());
     for (Word w = 0; w < plan.waves.size(); ++w) {
         const auto& wave = plan.waves[w];
-        if (wave.first_output != outputs.size() || wave.count == 0 ||
-            wave.count > Virtual::Width || wave.first_output > plan.invocations.size() ||
+        if (wave.first_output != outputs.size() || wave.count == 0 || wave.count > Virtual::Width ||
+            wave.first_output > plan.invocations.size() ||
             wave.count > plan.invocations.size() - wave.first_output) {
             return std::nullopt;
         }
@@ -184,9 +183,9 @@ inline std::optional<Fragment::Vertex> Project(const VertexOutput& output, const
     return Fragment::Vertex{{std::llround(sx), std::llround(sy)}, 1.0 / w, sz};
 }
 
-inline std::optional<Fragment::Triangle>
-SetupReplayTriangle(const Tessellation::ReplayPrimitive& primitive,
-                    std::span<const VertexOutput> vertices, const Viewport& viewport) {
+inline std::optional<Fragment::Triangle> SetupReplayTriangle(
+    const Tessellation::ReplayPrimitive& primitive, std::span<const VertexOutput> vertices,
+    const Viewport& viewport) {
     if (primitive.corners != 3 || primitive.provoking_slot >= 3) {
         return std::nullopt;
     }
@@ -211,17 +210,15 @@ struct FragmentInputLayout {
     Word x, y, coverage;
 };
 
-inline std::optional<WorkgroupState>
-PrepareFragmentWave(std::span<const Fragment::QuadRecord> quads,
-                    const Fragment::FragmentWave& wave, const FragmentInputLayout& layout,
-                    std::span<const Word> user_data, bool strict) {
-    if (strict || wave.quad_count == 0 || wave.quad_count > 16 ||
-        wave.first_quad > quads.size() || wave.quad_count > quads.size() - wave.first_quad ||
-        wave.valid != Virtual::ValidMask(wave.quad_count * 4) ||
-        (wave.coverage & wave.helper) || (wave.coverage | wave.helper) != wave.valid ||
-        layout.x >= Virtual::VectorRegisters || layout.y >= Virtual::VectorRegisters ||
-        layout.coverage >= Virtual::VectorRegisters || layout.x == layout.y ||
-        layout.x == layout.coverage || layout.y == layout.coverage ||
+inline std::optional<WorkgroupState> PrepareFragmentWave(
+    std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
+    const FragmentInputLayout& layout, std::span<const Word> user_data, bool strict) {
+    if (strict || wave.quad_count == 0 || wave.quad_count > 16 || wave.first_quad > quads.size() ||
+        wave.quad_count > quads.size() - wave.first_quad ||
+        wave.valid != Virtual::ValidMask(wave.quad_count * 4) || (wave.coverage & wave.helper) ||
+        (wave.coverage | wave.helper) != wave.valid || layout.x >= Virtual::VectorRegisters ||
+        layout.y >= Virtual::VectorRegisters || layout.coverage >= Virtual::VectorRegisters ||
+        layout.x == layout.y || layout.x == layout.coverage || layout.y == layout.coverage ||
         user_data.size() > Virtual::ScalarRegisters) {
         return std::nullopt;
     }
@@ -257,7 +254,7 @@ PrepareFragmentWave(std::span<const Fragment::QuadRecord> quads,
 // depth/stencil/mask export, kill and alpha-to-coverage are not inferred.
 // Helper lanes never create output-merger events.
 inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const Word> state,
-                                                              Word invocations, Word lane) {
+                                                               Word invocations, Word lane) {
     Fragment::ShaderResult result;
     for (Word target = 0; target < Fragment::TargetCount; ++target) {
         const auto value = ReadTarget(state, invocations, lane, target);

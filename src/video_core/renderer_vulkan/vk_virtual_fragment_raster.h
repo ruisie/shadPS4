@@ -31,8 +31,8 @@ public:
             params.samples > 16 || params.reserved0 || params.reserved1) {
             return false;
         }
-        const std::uint64_t input_words = HeaderWords + params.samples * 2u +
-                                          std::uint64_t{params.quads} * 2u;
+        const std::uint64_t input_words =
+            HeaderWords + params.samples * 2u + std::uint64_t{params.quads} * 2u;
         if (input_words > kernel.InputBytes() / 4 ||
             params.quads > kernel.OutputBytes() / (QuadWords * 4)) {
             return false;

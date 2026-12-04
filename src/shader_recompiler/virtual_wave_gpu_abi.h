@@ -152,8 +152,8 @@ inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& g
 
 // Read only a completed group's defined raw exports. A missing component
 // is not a zero-valued export and must remain missing in the stage ABI.
-inline std::optional<Word> ReadExport(std::span<const Word> group, Word invocations,
-                                      Word lds_words, Word invocation, Word target, Word component) {
+inline std::optional<Word> ReadExport(std::span<const Word> group, Word invocations, Word lds_words,
+                                      Word invocation, Word target, Word component) {
     const auto size = GroupWords(invocations, lds_words);
     if (size == 0 || group.size() != size || group[0] != static_cast<Word>(Status::Halted) ||
         invocation >= invocations || target >= ExportTargets || component >= 4) {

@@ -95,9 +95,9 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     // only subgroup memory barriers. Prefer workgroup control barriers only
     // where all participants are proven converged. Unknown expressions are
     // never treated as uniform merely because they don't read LocalId.
-    const bool requires_control = profile.subgroup_size != LogicalWaveLayout::Width ||
-                                  (profile.needs_lds_barriers &&
-                                   layout->invocations <= LogicalWaveLayout::Width);
+    const bool requires_control =
+        profile.subgroup_size != LogicalWaveLayout::Width ||
+        (profile.needs_lds_barriers && layout->invocations <= LogicalWaveLayout::Width);
     const auto converged = requires_control ? FindConvergedBlocks(program, false) : BlockSet{};
     bool pending_divergent_lds = false;
     bool unresolved_logical_wave = false;

@@ -27,8 +27,8 @@ public:
             !params.instructions || !params.budget ||
             params.instructions >
                 kernel.InputBytes() / (InstructionWords * sizeof(Shader::Virtual::Word)) ||
-            params.groups >
-                kernel.OutputBytes() / (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
+            params.groups > kernel.OutputBytes() /
+                                (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
             return false;
         }
         return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);

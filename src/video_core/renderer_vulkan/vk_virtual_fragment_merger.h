@@ -31,7 +31,8 @@ public:
             params.reserved1 || params.reserved2) {
             return false;
         }
-        const std::uint64_t input_words = ConfigWords + std::uint64_t{params.samples} * SampleWords +
+        const std::uint64_t input_words = ConfigWords +
+                                          std::uint64_t{params.samples} * SampleWords +
                                           std::uint64_t{params.events} * EventWords;
         if (input_words > kernel.InputBytes() / 4 ||
             params.samples > kernel.OutputBytes() / (OutputWords * 4)) {
