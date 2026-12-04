@@ -13,6 +13,7 @@
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_gcn_compiler.h"
 #include "shader_recompiler/virtual_graphics_draw.h"
+#include "shader_recompiler/virtual_texture_decode.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -1201,10 +1202,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             const u64 remaining = max_bytes / 4 - result.storage.size();
             if (needed > remaining || !expected.guest_size ||
                 !IsMapped(expected.guest_address, expected.guest_size) || expected.props.is_depth ||
-                expected.props.is_block || expected.size.width != width ||
-                expected.size.height != height)
+                expected.size.width != width || expected.size.height != height)
                 return false;
-            u32 bpp;
+            namespace Tex = V::Texture;
+            std::optional<Tex::BlockFormat> compressed;
+            u32 bpp = 0;
             switch (expected.pixel_format) {
             case vk::Format::eR8G8B8A8Unorm:
                 bpp = 4;
@@ -1212,9 +1214,40 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             case vk::Format::eR32G32B32A32Sfloat:
                 bpp = 16;
                 break;
+            case vk::Format::eBc1RgbUnormBlock:
+                compressed = Tex::BlockFormat::BC1Rgb;
+                break;
+            case vk::Format::eBc1RgbaUnormBlock:
+                compressed = Tex::BlockFormat::BC1Rgba;
+                break;
+            case vk::Format::eBc2UnormBlock:
+                compressed = Tex::BlockFormat::BC2;
+                break;
+            case vk::Format::eBc3UnormBlock:
+                compressed = Tex::BlockFormat::BC3;
+                break;
+            case vk::Format::eBc4UnormBlock:
+                compressed = Tex::BlockFormat::BC4U;
+                break;
+            case vk::Format::eBc4SnormBlock:
+                compressed = Tex::BlockFormat::BC4S;
+                break;
+            case vk::Format::eBc5UnormBlock:
+                compressed = Tex::BlockFormat::BC5U;
+                break;
+            case vk::Format::eBc5SnormBlock:
+                compressed = Tex::BlockFormat::BC5S;
+                break;
             default:
                 return false;
             }
+            if (bool(compressed) != bool(expected.props.is_block))
+                return false;
+            const auto transfer_size = [&](u32 w, u32 h) -> u64 {
+                return compressed ? u64{(w + 3) / 4} * ((h + 3) / 4) *
+                                        Tex::BlockBytes(*compressed)
+                                  : u64{w} * h * bpp;
+            };
             for (const auto& plane : planes) {
                 if (plane_overlaps(expected.guest_address, expected.guest_size, plane))
                     return false;
@@ -1239,7 +1272,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 copies.push_back({.bufferOffset = staging_bytes,
                                   .imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
                                   .imageExtent = {w, h, 1}});
-                staging_bytes += u64{w} * h * bpp;
+                staging_bytes += transfer_size(w, h);
             }
             GraphicsStaging read{
                 pool, pool.Request(staging_bytes, VideoCore::MemoryType::HostCached, 16, true)};
@@ -1258,7 +1291,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             for (const auto& copy : copies) {
                 const auto* src = read.ref.mapped + copy.bufferOffset - read.ref.offset;
                 const u64 texel_count = u64{copy.imageExtent.width} * copy.imageExtent.height;
-                if (bpp == 16) {
+                if (compressed) {
+                    if (!Tex::DecodeImage(*compressed, copy.imageExtent.width,
+                                          copy.imageExtent.height,
+                                          std::span<const u8>{src, static_cast<size_t>(transfer_size(
+                                              copy.imageExtent.width, copy.imageExtent.height))},
+                                          std::span{result.storage}.subspan(dest, texel_count * 4)))
+                        return false;
+                } else if (bpp == 16) {
                     std::memcpy(result.storage.data() + dest, src, texel_count * bpp);
                 } else {
                     for (u64 i = 0; i < texel_count * 4; ++i)

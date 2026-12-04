@@ -3,12 +3,34 @@
 #include <cassert>
 #include <iostream>
 #include "shader_recompiler/virtual_graphics_draw.h"
+#include "shader_recompiler/virtual_texture_decode.h"
 
 namespace R = Shader::Replay;
 namespace F = Shader::Fragment;
 using namespace Shader::Virtual;
 
 int main() {
+    namespace Tex = Shader::Virtual::Texture;
+    Tex::Block decoded{};
+    // Red endpoint, green endpoint, and all four color selectors.
+    const std::uint8_t bc1[] = {0x00,0xf8,0xe0,0x07,0xe4,0xe4,0xe4,0xe4};
+    assert(Tex::DecodeBlock(Tex::BlockFormat::BC1Rgba,bc1,decoded));
+    assert(decoded[0] == (Tex::Texel{1.f,0.f,0.f,1.f}));
+    assert(decoded[1] == (Tex::Texel{0.f,1.f,0.f,1.f}));
+    assert(decoded[2][0] == 2.f/3.f && decoded[3][1] == 2.f/3.f);
+    const std::uint8_t transparent[] = {0,0,0xff,0xff,0xff,0xff,0xff,0xff};
+    assert(Tex::DecodeBlock(Tex::BlockFormat::BC1Rgba,transparent,decoded));
+    assert(decoded[0][3] == 0.f);
+    assert(Tex::DecodeBlock(Tex::BlockFormat::BC1Rgb,transparent,decoded));
+    assert(decoded[0][3] == 1.f);
+    const std::uint8_t bc4[] = {128,127,0,0,0,0,0,0};
+    assert(Tex::DecodeBlock(Tex::BlockFormat::BC4S,bc4,decoded));
+    assert(decoded[0] == (Tex::Texel{-1.f,0.f,0.f,1.f}));
+    std::array<std::uint32_t,3*2*4> edge{};
+    assert(Tex::DecodeImage(Tex::BlockFormat::BC1Rgba,3,2,bc1,edge));
+    assert(edge[0] == std::bit_cast<std::uint32_t>(1.f));
+    assert(edge[4] == 0 && edge[5] == std::bit_cast<std::uint32_t>(1.f));
+    assert(!Tex::DecodeImage(Tex::BlockFormat::BC1Rgba,5,2,bc1,edge));
     const Word indices[] = {0,1,2,3,0xffffffffu,0,1,2};
     R::TriangleDrawInput input;
     input.topology=R::Topology::TriangleStrip;input.indices=indices;

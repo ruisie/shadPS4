@@ -95,8 +95,8 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
                  pixel_format == vk::Format::eD24UnormS8Uint)
             block_size = 4;
     }
-    const u32 row_pitch = (row_length / block[0]) * block_size;
-    const u32 slice_pitch = (height / block[1]) * row_pitch;
+    const u32 row_pitch = ((row_length + block[0] - 1) / block[0]) * block_size;
+    const u32 slice_pitch = ((height + block[1] - 1) / block[1]) * row_pitch;
 
     const u32 width_in_blocks = (copy.imageExtent.width + block[0] - 1) / block[0];
     const u32 height_in_blocks = (copy.imageExtent.height + block[1] - 1) / block[1];
