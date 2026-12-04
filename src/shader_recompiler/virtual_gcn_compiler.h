@@ -1373,7 +1373,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MUL_LO_I32:
         case Opcode::V_CNDMASK_B32:
         case Opcode::V_NOT_B32:
-        case Opcode::V_FFBL_B32: {
+        case Opcode::V_FFBL_B32:
+        case Opcode::V_FFBH_U32:
+        case Opcode::V_FFBH_I32:
+        case Opcode::V_BFREV_B32:
+        case Opcode::V_BCNT_U32_B32: {
             AluFunction function{};
             switch (inst.opcode) {
             case Opcode::V_ADD_I32:
@@ -1448,6 +1452,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::V_FFBL_B32:
                 function = AluFunction::Ff1;
                 break;
+            case Opcode::V_FFBH_U32:
+                function = AluFunction::Flbit;
+                break;
+            case Opcode::V_FFBH_I32:
+                function = AluFunction::SignedFlbit;
+                break;
+            case Opcode::V_BFREV_B32:
+                function = AluFunction::ReverseBits;
+                break;
+            case Opcode::V_BCNT_U32_B32:
+                function = AluFunction::PopAdd;
+                break;
             default:
                 return bad();
             }
@@ -1456,7 +1472,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 inst.opcode == Opcode::V_LSHLREV_B32 || inst.opcode == Opcode::V_LSHRREV_B32 ||
                 inst.opcode == Opcode::V_ASHRREV_I32;
             const auto lhs = EncodeOperand(reverse ? b : a, true);
-            const bool unary = function == AluFunction::Not || function == AluFunction::Ff1;
+            const bool unary = function == AluFunction::Not || function == AluFunction::Ff1 ||
+                               function == AluFunction::Flbit ||
+                               function == AluFunction::SignedFlbit ||
+                               function == AluFunction::ReverseBits;
             const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
                                    : EncodeOperand(reverse ? a : b, true);
             const bool writes_vcc = function == AluFunction::AddU ||

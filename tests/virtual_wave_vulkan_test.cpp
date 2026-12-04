@@ -738,6 +738,35 @@ int main(int argc, char** argv) {
         assert(wave.vector_defined[2] == 0xf000000000000000ull);
         assert(wave.exec == ~Mask{0});
     }
+    // Bit operations, inactive lanes and signed leading-bit edge cases.
+    {
+        using K = OperandKind;
+        using A = AluFunction;
+        const Instruction bits[] = {
+            {Op::SetExec, 0, 0, 0, 0x8000000100000001ull},
+            {Op::VectorAlu, 1, 0, 0, AluControl(A::ReverseBits, K::Vector, K::Immediate)},
+            {Op::VectorAlu, 2, 0, 0, AluControl(A::Flbit, K::Vector, K::Immediate)},
+            {Op::VectorAlu, 3, 0, 0, AluControl(A::SignedFlbit, K::Vector, K::Immediate)},
+            {Op::VectorAlu, 4, 0, 0xffffffffu, AluControl(A::PopAdd, K::Vector, K::Immediate)},
+            {Op::Halt},
+        };
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.SetVector(0, 0, 0u);
+        wave.SetVector(0, 32, 0xffffffffu);
+        wave.SetVector(0, 63, 0x80000001u);
+        wave.SetVector(1, 1, 123u);
+        checks += Compare(device, vm, 64, bits, group, budgets, Status::Halted);
+        assert(wave.vgpr[1][0] == 0 && wave.vgpr[1][32] == 0xffffffffu &&
+               wave.vgpr[1][63] == 0x80000001u && wave.vgpr[1][1] == 123u);
+        assert(wave.vgpr[2][0] == 0xffffffffu && wave.vgpr[2][32] == 0 &&
+               wave.vgpr[2][63] == 0);
+        assert(wave.vgpr[3][0] == 0xffffffffu && wave.vgpr[3][32] == 0xffffffffu &&
+               wave.vgpr[3][63] == 1);
+        assert(wave.vgpr[4][0] == 0xffffffffu && wave.vgpr[4][32] == 31 &&
+               wave.vgpr[4][63] == 1);
+        assert(wave.vector_defined[4] == 0x8000000100000001ull);
+    }
     // Two descriptors overlap in guest memory. A write/atomic through one
     // must be visible to reads through the other descriptor.
     {

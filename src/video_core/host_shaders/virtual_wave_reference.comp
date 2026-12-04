@@ -507,6 +507,12 @@ uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector) {
     case 24u: result = uint(bitCount(a)); break;
     case 25u: return uvec3(uint(findLSB(a)), 0u, 0u);
     case 26u: return uvec3(a != 0u ? 31u - uint(findMSB(a)) : 0xffffffffu, 0u, 0u);
+    case 27u: return uvec3(bitfieldReverse(a), 0u, 0u);
+    case 28u: {
+        uint bits = (a & 0x80000000u) != 0u ? ~a : a;
+        return uvec3(bits != 0u ? 31u - uint(findMSB(bits)) : 0xffffffffu, 0u, 0u);
+    }
+    case 29u: return uvec3(uint(bitCount(a)) + b, 0u, 0u);
     }
     return uvec3(result, uint(result != 0u), uint(!vector));
 }
@@ -645,7 +651,7 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > (fp_compare?31u:2u) : (!compare && f > 26u)) ||
+        (floating ? f > (fp_compare?31u:2u) : (!compare && f > 29u)) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (!compare && dst >= (vector ? 256u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
@@ -1235,7 +1241,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     bool floating = op == FLOAT_ALU;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > 2u : (!cmp && f > 26u)) ||
+        (floating ? f > 2u : (!cmp && f > 29u)) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);

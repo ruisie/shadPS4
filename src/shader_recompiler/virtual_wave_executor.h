@@ -152,6 +152,9 @@ enum class AluFunction : unsigned {
     Pop,
     Ff1,
     Flbit,
+    ReverseBits,
+    SignedFlbit,
+    PopAdd,
 };
 enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit };
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
@@ -269,6 +272,18 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {a ? static_cast<Word>(std::countr_zero(a)) : ~Word{0}, false, false};
     case AluFunction::Flbit:
         return {a ? static_cast<Word>(std::countl_zero(a)) : ~Word{0}, false, false};
+    case AluFunction::ReverseBits:
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            result = (result << 1) | (a & 1u);
+            a >>= 1;
+        }
+        return {result, false, false};
+    case AluFunction::SignedFlbit: {
+        const Word bits = (a & 0x80000000u) ? ~a : a;
+        return {bits ? static_cast<Word>(std::countl_zero(bits)) : ~Word{0}, false, false};
+    }
+    case AluFunction::PopAdd:
+        return {static_cast<Word>(std::popcount(a)) + b, false, false};
     }
     return {result, result != 0, !vector};
 }
@@ -552,7 +567,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
             (floating ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
-                      : (!compare && static_cast<unsigned>(function) > 26)) ||
+                      : (!compare && static_cast<unsigned>(function) >
+                                         static_cast<unsigned>(AluFunction::PopAdd))) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;
