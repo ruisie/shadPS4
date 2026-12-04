@@ -1072,6 +1072,7 @@ endif()
 set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/recompiler.cpp
                       src/shader_recompiler/virtual_stage_replay.h
+                      src/shader_recompiler/virtual_compute_inputs.h
                       src/shader_recompiler/fragment_quad.h
                       src/shader_recompiler/fragment_raster_gpu_abi.h
                       src/shader_recompiler/fragment_merger.h

@@ -5,11 +5,15 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
+#include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/resource.h"
+#include "shader_recompiler/virtual_compute_inputs.h"
+#include "shader_recompiler/virtual_gcn_compiler.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/host_shaders/virtual_wave_reference_comp.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -17,6 +21,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -322,12 +327,203 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     ResetBindings(false);
 }
 
+bool Rasterizer::TryVirtualCompute() {
+    namespace V = Shader::Virtual;
+    namespace G = Shader::Virtual::Gpu;
+    const auto& cs = liverpool->GetCsRegs();
+    // Keep the native fast path, patched shader behavior, and collection mode.
+    // The first admitted resource contract is deliberately bounded: one
+    // ordinary workgroup and one raw buffer, no other observable side effects.
+    if (instance.SubgroupSize() == V::Width ||
+        (instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute) ||
+        EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
+        !cs.Address<u32*>() || cs.dim_x != 1 || cs.dim_y != 1 || cs.dim_z != 1 ||
+        cs.start_x || cs.start_y || cs.start_z || cs.dispatch_initiator != 1 ||
+        cs.settings.scratch_en || cs.settings.num_user_regs > cs.user_data.size() ||
+        (cs.num_thread_x.partial && cs.num_thread_x.partial != cs.num_thread_x.full) ||
+        (cs.num_thread_y.partial && cs.num_thread_y.partial != cs.num_thread_y.full) ||
+        (cs.num_thread_z.partial && cs.num_thread_z.partial != cs.num_thread_z.full)) {
+        return false;
+    }
+    const auto params = AmdGpu::GetParams(cs);
+    if (params.code.empty() || params.code.size() > 4096) {
+        return false;
+    }
+    // Cache decoding by the actual instruction words, not hash alone.
+    if (!virtual_compute_code || virtual_compute_code->first != params.hash ||
+        !std::ranges::equal(virtual_compute_words, params.code)) {
+        Shader::Gcn::GcnCodeSlice slice(params.code.data(), params.code.data() + params.code.size());
+        Shader::Gcn::GcnDecodeContext decoder;
+        std::vector<Shader::Gcn::GcnInst> decoded;
+        while (!slice.atEnd()) {
+            decoded.push_back(decoder.decodeInstruction(slice));
+        }
+        auto compiled = V::CompileVirtualProgram(decoded);
+        virtual_compute_words.assign(params.code.begin(), params.code.end());
+        virtual_compute_code = std::make_unique<std::pair<u64, V::CompileResult>>(
+            params.hash, std::move(compiled));
+    }
+    const auto& compiled = virtual_compute_code->second;
+    if (!compiled || !compiled.raw_buffer_sgpr || !compiled.writes_buffer ||
+        *compiled.raw_buffer_sgpr + 4 > cs.settings.num_user_regs) {
+        return false;
+    }
+    // Do not route ordinary shaders through the slow reference interpreter.
+    const bool wave_sensitive = std::ranges::any_of(compiled.code, [](const auto& inst) {
+        return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
+               inst.op == V::Op::WriteLane || inst.op == V::Op::LdsAtomicAdd32 ||
+               inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32;
+    });
+    if (!wave_sensitive || std::ranges::any_of(compiled.code, [](const auto& inst) {
+            return inst.op == V::Op::Export;
+        })) {
+        return false;
+    }
+    std::array<u32, 4> descriptor{};
+    std::copy_n(cs.user_data.begin() + *compiled.raw_buffer_sgpr, 4, descriptor.begin());
+    const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
+    if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
+        sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
+        (sharp.stride != 0 && sharp.stride != 4) || !sharp.num_records ||
+        texture_cache.IsMeta(sharp.base_address)) {
+        return false;
+    }
+    // Check the size in 64 bits rather than using the wrapping descriptor helper.
+    const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
+    constexpr u64 max_buffer_bytes = 1024 * 1024;
+    if (bytes > max_buffer_bytes || bytes % 4 || !IsMapped(sharp.base_address, bytes)) {
+        return false;
+    }
+    for (const auto& inst : compiled.code) {
+        if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32) &&
+            sharp.stride != ((inst.imm & 4096u) ? 4u : 0u)) {
+            return false;
+        }
+    }
+    auto group = V::PrepareCompute({{cs.num_thread_x.full, cs.num_thread_y.full, cs.num_thread_z.full},
+                                    {0, 0, 0}, cs.settings.tgid_enable, cs.SharedMemSize(),
+                                    std::span{cs.user_data}.first(cs.settings.num_user_regs)});
+    if (!group) {
+        return false;
+    }
+    const u32 invocations = cs.num_thread_x.full * cs.num_thread_y.full * cs.num_thread_z.full;
+    auto state_words = G::PackWorkgroup(invocations, *group, V::Status::Advanced);
+    auto code_words = G::PackProgram(compiled.code);
+    if (state_words.empty() || code_words.empty()) {
+        return false;
+    }
+    const u64 resource_offset = (state_words.size() + G::RawBufferHeader) * sizeof(u32);
+    const u64 state_bytes = resource_offset + bytes;
+    const auto limits = instance.GetPhysicalDevice().getProperties().limits;
+    if (state_bytes > limits.maxStorageBufferRange ||
+        code_words.size() * sizeof(u32) > limits.maxStorageBufferRange) {
+        return false;
+    }
+    if (!virtual_compute) {
+        auto kernel = std::make_unique<VirtualWaveReference>();
+        const auto result = kernel->Initialize(static_cast<VkDevice>(instance.GetDevice()),
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+            static_cast<VkPhysicalDeviceLimits>(limits), VIRTUAL_WAVE_REFERENCE_COMP);
+        if (result != VK_SUCCESS) {
+            LOG_WARNING(Render_Vulkan, "Virtual compute pipeline creation failed: {}", int(result));
+            return false;
+        }
+        virtual_compute = std::move(kernel);
+    }
+    auto& pool = runtime.GetStagingPool();
+    const auto program = pool.Request(code_words.size() * sizeof(u32),
+                                      VideoCore::MemoryType::HostUncached, 4, true);
+    const auto state = pool.Request(state_bytes, VideoCore::MemoryType::HostCached, 4, true);
+    struct Release {
+        StagingBufferPool& pool;
+        StagingBufferRef program, state;
+        ~Release() {
+            pool.FreeDeferred(program);
+            pool.FreeDeferred(state);
+        }
+    } release{pool, program, state};
+    if (!program.mapped || !state.mapped) {
+        return false;
+    }
+    std::memcpy(program.mapped, code_words.data(), program.size);
+    std::memcpy(state.mapped, state_words.data(), state_words.size() * sizeof(u32));
+    std::memcpy(state.mapped + state_words.size() * sizeof(u32), descriptor.data(), sizeof(descriptor));
+    program.Flush();
+    state.Flush();
+    if (!virtual_compute->BindBuffers(
+            {static_cast<VkBuffer>(program.buffer->Handle()), program.offset, program.size},
+            {static_cast<VkBuffer>(state.buffer->Handle()), state.offset, state.size})) {
+        return false;
+    }
+    // Snapshot the current GPU-visible buffer into private storage. No guest
+    // buffer is marked written or modified until the VM has halted successfully.
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    if (!IsMapped(sharp.base_address, bytes)) {
+        return false;
+    }
+    const auto [src, src_offset] = buffer_cache.ObtainBuffer(
+        sharp.base_address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+    const vk::BufferCopy upload{.srcOffset = src_offset,
+                                .dstOffset = state.offset + resource_offset, .size = bytes};
+    runtime.CopyBuffer(src, state.buffer, std::span{&upload, 1});
+    runtime.FlushBarriers();
+    scheduler.EndRendering();
+    const auto cmdbuf = scheduler.CommandBuffer();
+    const vk::MemoryBarrier2 input{
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
+    const vk::DependencyInfo input_dep{.memoryBarrierCount = 1, .pMemoryBarriers = &input};
+    cmdbuf.pipelineBarrier2(input_dep);
+    // Bound each dispatch to avoid a GPU watchdog on guest loops. This path
+    // has no external side effects, so budget exhaustion safely rejects it.
+    const G::Dispatch dispatch{G::AbiVersion, 1, invocations, static_cast<u32>(group->LdsWords()),
+                              static_cast<u32>(compiled.code.size()), 8192,
+                              static_cast<u32>(bytes / 4)};
+    if (!virtual_compute->Record(static_cast<VkCommandBuffer>(cmdbuf), dispatch)) {
+        scheduler.Finish();
+        return false;
+    }
+    runtime.AccessBuffer(state.buffer, state.offset, state.size,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderWrite);
+    const vk::MemoryBarrier2 output{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    const vk::DependencyInfo output_dep{.memoryBarrierCount = 1, .pMemoryBarriers = &output};
+    cmdbuf.pipelineBarrier2(output_dep);
+    scheduler.Finish();
+    state.Invalidate();
+    u32 status{};
+    std::memcpy(&status, state.mapped, sizeof(status));
+    if (status != static_cast<u32>(V::Status::Halted)) {
+        LOG_WARNING(Render_Vulkan, "Virtual compute rejected shader {:#x}: status {}",
+                    params.hash, status);
+        return false;
+    }
+    const auto [dst, dst_offset] = buffer_cache.ObtainBuffer(
+        sharp.base_address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IsWritten);
+    const vk::BufferCopy download{.srcOffset = state.offset + resource_offset,
+                                  .dstOffset = dst_offset, .size = bytes};
+    runtime.CopyBuffer(state.buffer, dst, std::span{&download, 1});
+    texture_cache.InvalidateMemoryFromGPU(sharp.base_address, bytes);
+    DebugState.IncDispatch();
+    LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", params.hash);
+    return true;
+}
+
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
+    if (TryVirtualCompute()) {
+        return;
+    }
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {

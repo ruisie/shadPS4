@@ -19,8 +19,13 @@ namespace Core {
 class MemoryManager;
 }
 
+namespace Shader::Virtual {
+struct CompileResult;
+}
+
 namespace Vulkan {
 
+class VirtualWaveReference;
 class GraphicsPipeline;
 class Runtime;
 
@@ -119,6 +124,7 @@ private:
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
     bool FilterDraw();
+    bool TryVirtualCompute();
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
@@ -152,6 +158,9 @@ private:
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SxLock mapped_ranges_mutex;
     PipelineCache pipeline_cache;
+    std::unique_ptr<VirtualWaveReference> virtual_compute;
+    std::unique_ptr<std::pair<u64, Shader::Virtual::CompileResult>> virtual_compute_code;
+    std::vector<u32> virtual_compute_words;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
     const u32 submit_draw_interval;

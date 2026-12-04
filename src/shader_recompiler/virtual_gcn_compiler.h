@@ -26,7 +26,7 @@ struct CompileResult {
     CompileStatus status = CompileStatus::Success;
     Word byte_pc{};
     std::vector<Instruction> code;
-    std::optional<Word> raw_buffer_sgpr;
+    std::optional<Word> raw_buffer_sgpr{};
     bool writes_buffer{};
 
     explicit operator bool() const {

@@ -124,3 +124,23 @@ TEST(VirtualGcn, DecodesRawExportWithComponentMask) {
     decoded[0].control.exp.compr = 1;
     EXPECT_EQ(CompileVirtualProgram(decoded).status, CompileStatus::UnsupportedOperand);
 }
+
+TEST(VirtualGcn, DecodesRawIndexedBufferLoadStore) {
+    // buffer_load_dword v1, v0, s[0:3], 0 idxen
+    // buffer_store_dword v1, v0, s[0:3], 0 idxen
+    const u32 raw[] = {0xE0302000u, 0x80000100u, 0xE0702000u, 0x80000100u,
+                       0xBF810000u};
+    Shader::Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+    Shader::Gcn::GcnDecodeContext decoder;
+    std::vector<Shader::Gcn::GcnInst> decoded;
+    while (!slice.atEnd()) decoded.push_back(decoder.decodeInstruction(slice));
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program) << static_cast<int>(program.status);
+    ASSERT_EQ(program.code.size(), 3u);
+    ASSERT_TRUE(program.raw_buffer_sgpr);
+    EXPECT_EQ(*program.raw_buffer_sgpr, 0u);
+    EXPECT_TRUE(program.writes_buffer);
+    EXPECT_EQ(program.code[0].op, Op::BufferRead32);
+    EXPECT_EQ(program.code[1].op, Op::BufferWrite32);
+    EXPECT_EQ(program.code[0].imm, 4096u);
+}
