@@ -95,6 +95,10 @@ enum class Op : std::uint8_t {
     BranchVccZero,
     BranchVccNonzero,
     Export,
+    BufferRead32,
+    BufferWrite32,
+    VShiftLeft,
+    VAddCarry,
 };
 struct Instruction {
     Op op;
@@ -159,6 +163,25 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.scc_defined = true;
         return next();
     }
+    case Op::VShiftLeft: {
+        // a = value VGPR, b = shift source kind (0 immediate, 1 scalar, 2 vector)
+        if (!vr(i.dst) || !vr(i.a) || i.b > 2 ||
+            (i.b == 1 && i.imm >= ScalarRegisters) ||
+            (i.b == 2 && i.imm >= VectorRegisters) || (i.b == 0 && i.imm > 0xffffffffu))
+            return Status::InvalidProgram;
+        if (!vd(i.a, active) ||
+            (active && i.b == 1 && !sd(static_cast<unsigned>(i.imm))) ||
+            (i.b == 2 && !vd(static_cast<unsigned>(i.imm), active)))
+            return Status::UndefinedInput;
+        for (unsigned l = 0; l < Width; ++l) {
+            if (!(active & LaneBit(l))) continue;
+            const Word shift = i.b == 0 ? static_cast<Word>(i.imm) :
+                               i.b == 1 ? s.sgpr[i.imm] : s.vgpr[i.imm][l];
+            s.SetVector(i.dst, l, s.vgpr[i.a][l] << (shift & 31u));
+        }
+        return next();
+    }
+    case Op::VAddCarry:
     case Op::VAdd: {
         if (!vr(i.dst) || !vr(i.a) || !vr(i.b))
             return Status::InvalidProgram;
@@ -166,9 +189,17 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::UndefinedInput;
         // Snapshot all active source lanes before any destination update.
         std::array<Word, Width> result{};
-        for (unsigned l = 0; l < Width; ++l)
-            if (active & LaneBit(l))
+        Mask carry = 0;
+        for (unsigned l = 0; l < Width; ++l) {
+            if (active & LaneBit(l)) {
                 result[l] = s.vgpr[i.a][l] + s.vgpr[i.b][l];
+                if (result[l] < s.vgpr[i.a][l]) carry |= LaneBit(l);
+            }
+        }
+        if (i.op == Op::VAddCarry) {
+            s.vcc = carry;
+            s.vcc_defined = 3;
+        }
         for (unsigned l = 0; l < Width; ++l)
             if (active & LaneBit(l))
                 s.SetVector(i.dst, l, result[l]);
@@ -341,6 +372,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.export_done |= i.b != 0;
         return next();
     }
+    case Op::BufferRead32:
+    case Op::BufferWrite32:
     case Op::LdsRead32:
     case Op::LdsWrite32:
     case Op::LdsAtomicAdd32:

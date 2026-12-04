@@ -31,6 +31,11 @@ public:
                                 (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
             return false;
         }
+        if (params.buffer_words != 0 &&
+            (params.groups != 1 || (VkDeviceSize{group_words} + RawBufferHeader +
+             params.buffer_words) * sizeof(Shader::Virtual::Word) > kernel.OutputBytes())) {
+            return false;
+        }
         return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);
     }
 

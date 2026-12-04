@@ -15,6 +15,7 @@ layout(push_constant) uniform Dispatch {
     uint lds_words;
     uint instructions;
     uint budget;
+    uint buffer_words;
 } params;
 
 const uint ADVANCED = 0u, HALTED = 1u, INVALID = 2u, UNDEFINED_INPUT = 3u;
@@ -27,7 +28,8 @@ const uint LDS_READ = 16u, LDS_WRITE = 17u, LDS_ADD = 18u, BARRIER = 19u, HALT =
 const uint NOP = 21u, S_MOVE = 22u, S_MOVE_PAIR = 23u, V_MOVE = 24u, MOVE_MASK_WORD = 25u;
 const uint SAVE_EXEC_AND = 26u, SAVE_EXEC_OR_NOT = 27u, BRANCH_EXEC_NONZERO = 28u;
 const uint BRANCH_SCC_ZERO = 29u, BRANCH_VCC_ZERO = 30u, BRANCH_VCC_NONZERO = 31u;
-const uint EXPORT = 32u;
+const uint EXPORT = 32u, BUFFER_READ = 33u, BUFFER_WRITE = 34u;
+const uint V_SHIFT_LEFT = 35u, V_ADD_CARRY = 36u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -37,6 +39,7 @@ const uint WAVE_WORDS = 34059u;
 uint group_base;
 uint wave_count;
 uint lds_base;
+uint buffer_base;
 
 uvec2 get_mask(uint offset) {
     return uvec2(words[offset], words[offset + 1u]);
@@ -129,6 +132,52 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
     return ADVANCED;
 }
 
+uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
+    if (params.buffer_words == 0u || dst >= 256u || a >= 256u || b > 124u ||
+        imm.y != 0u || imm.x > 8191u) return INVALID;
+    bool read = op == BUFFER_READ, indexed = (imm.x & 4096u) != 0u;
+    uint stride = (words[buffer_base + 1u] >> 16u) & 0x3fffu;
+    if (stride != (indexed ? 4u : 0u)) return INVALID;
+    if (empty_mask(exec_mask)) return ADVANCED;
+    for (uint i = 0u; i < 4u; ++i) {
+        if (!s_defined(base, b + i)) return UNDEFINED_INPUT;
+        if (words[base + SGPR + b + i] != words[buffer_base + i]) return MEMORY_FAULT;
+    }
+    if (!defined_mask(base, a, exec_mask) || (!read && !defined_mask(base, dst, exec_mask)))
+        return UNDEFINED_INPUT;
+    uint addresses[64], values[64];
+    uint offset = imm.x & 4095u;
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(exec_mask, lane)) continue;
+        uint address = read_v(base, a, lane);
+        if (indexed) {
+            if (address > (0xffffffffu - offset) / 4u) return MEMORY_FAULT;
+            address *= 4u;
+        }
+        if (address > 0xffffffffu - offset) return MEMORY_FAULT;
+        address += offset;
+        if ((address & 3u) != 0u || address / 4u >= params.buffer_words) return MEMORY_FAULT;
+        addresses[lane] = address / 4u;
+        if (!read) values[lane] = read_v(base, dst, lane);
+    }
+    if (!read) {
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(exec_mask, lane)) continue;
+            for (uint other = 0u; other < lane; ++other) {
+                if (lane_set(exec_mask, other) && addresses[other] == addresses[lane] &&
+                    values[other] != values[lane]) return CONFLICTING_WRITES;
+            }
+        }
+    }
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(exec_mask, lane)) continue;
+        uint address = buffer_base + 4u + addresses[lane];
+        if (read) write_v(base, dst, lane, words[address]);
+        else words[address] = values[lane];
+    }
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -160,21 +209,38 @@ uint step_wave(uint w) {
         words[base + SCC_DEFINED] = 1u;
         break;
     }
+    case V_SHIFT_LEFT:
+        if (dst >= 256u || a >= 256u || b > 2u || imm.y != 0u ||
+            (b == 1u && imm.x >= 128u) || (b == 2u && imm.x >= 256u)) return INVALID;
+        if (!defined_mask(base, a, exec_mask) ||
+            (b == 1u && !empty_mask(exec_mask) && !s_defined(base, imm.x)) ||
+            (b == 2u && !defined_mask(base, imm.x, exec_mask))) return UNDEFINED_INPUT;
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(exec_mask, lane)) continue;
+            uint shift = b == 0u ? imm.x : b == 1u ? words[base + SGPR + imm.x] :
+                         read_v(base, imm.x, lane);
+            write_v(base, dst, lane, read_v(base, a, lane) << (shift & 31u));
+        }
+        break;
+    case V_ADD_CARRY:
     case V_ADD:
     case V_CMP_EQ: {
-        if (a >= 256u || b >= 256u || (op == V_ADD && dst >= 256u)) return INVALID;
+        if (a >= 256u || b >= 256u || (op != V_CMP_EQ && dst >= 256u)) return INVALID;
         if (!defined_mask(base, a, exec_mask) || !defined_mask(base, b, exec_mask)) return UNDEFINED_INPUT;
         uvec2 predicate = uvec2(0u);
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint lhs = read_v(base, a, lane), rhs = read_v(base, b, lane);
-            if (op == V_ADD) {
-                write_v(base, dst, lane, lhs + rhs);
+            if (op != V_CMP_EQ) {
+                uint sum = lhs + rhs;
+                write_v(base, dst, lane, sum);
+                if (op == V_ADD_CARRY && sum < lhs)
+                    predicate[lane >> 5u] |= 1u << (lane & 31u);
             } else if (lhs == rhs) {
                 predicate[lane >> 5u] |= 1u << (lane & 31u);
             }
         }
-        if (op == V_CMP_EQ) {
+        if (op == V_CMP_EQ || op == V_ADD_CARRY) {
             put_mask(base + VCC, predicate);
             words[base + VCC_DEFINED] = 3u;
         }
@@ -318,6 +384,12 @@ uint step_wave(uint w) {
         }
         words[base + EXPORT_DONE] |= b;
         break;
+    case BUFFER_READ:
+    case BUFFER_WRITE: {
+        uint status = step_buffer(base, exec_mask, op, dst, a, b, imm);
+        if (status != ADVANCED) return status;
+        break;
+    }
     case LDS_READ:
     case LDS_WRITE:
     case LDS_ADD: {
@@ -374,7 +446,11 @@ void main() {
     if (group >= uint(words.length()) / stride) return;
     group_base = group * stride;
     lds_base = group_base + 3u + wave_count * WAVE_WORDS;
-    if (params.version != 3u || params.instructions > uint(code.length()) / 6u ||
+    buffer_base = stride;
+    if (params.version != 4u || (params.buffer_words != 0u &&
+        (params.groups != 1u || uint(words.length()) - stride < 4u ||
+         params.buffer_words > uint(words.length()) - stride - 4u)) ||
+        params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         words[group_base] = INVALID;
         return;

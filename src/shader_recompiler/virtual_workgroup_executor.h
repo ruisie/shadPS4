@@ -13,6 +13,13 @@ namespace Shader::Virtual {
 // allocation, but have independent PCs, SGPRs, EXEC, and VGPRs. A round-robin
 // order supplies one legal serialization of competing atomics; it does not
 // claim to reproduce hardware arbitration or to detect every guest data race.
+// A single raw, non-swizzled resource snapshot. The owner copies it back
+// only after successful execution of the entire admitted dispatch.
+struct RawBufferView {
+    std::array<Word, 4> descriptor{};
+    std::span<Word> data;
+};
+
 class WorkgroupState {
 public:
     static constexpr unsigned MaxInvocations = 1024;
@@ -77,7 +84,7 @@ public:
         return true;
     }
 
-    Status StepOne(std::span<const Instruction> code) {
+    Status StepOne(std::span<const Instruction> code, RawBufferView* buffer = nullptr) {
         if (!IsValid()) {
             return Status::InvalidProgram;
         }
@@ -96,6 +103,13 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::BufferRead32:
+            case Op::BufferWrite32: {
+                if (!buffer) return Status::InvalidProgram;
+                const auto status = StepBuffer(wave, inst, *buffer);
+                if (status != Status::Advanced) return status;
+                break;
+            }
             case Op::LdsRead32:
             case Op::LdsWrite32:
             case Op::LdsAtomicAdd32: {
@@ -118,7 +132,8 @@ public:
         return ResolveBarrier();
     }
 
-    Status Run(std::span<const Instruction> code, std::size_t budget) {
+    Status Run(std::span<const Instruction> code, std::size_t budget,
+               RawBufferView* buffer = nullptr) {
         if (!IsValid()) {
             return Status::InvalidProgram;
         }
@@ -126,7 +141,7 @@ public:
             return Status::Halted;
         }
         while (budget--) {
-            const auto status = StepOne(code);
+            const auto status = StepOne(code, buffer);
             if (status != Status::Advanced) {
                 return status;
             }
@@ -165,6 +180,58 @@ private:
             }
             ++generation;
         }
+        return Status::Advanced;
+    }
+
+    static Status StepBuffer(WaveState& wave, const Instruction& inst, RawBufferView& buffer) {
+        // dst = data VGPR (source on store), a = address VGPR, b = descriptor SGPR.
+        // imm bits 0..11 = offset, bit 12 = indexed (stride exactly 4).
+        if (inst.dst >= VectorRegisters || inst.a >= VectorRegisters ||
+            inst.b > ScalarRegisters - 4 || inst.imm > 8191) {
+            return Status::InvalidProgram;
+        }
+        const bool read = inst.op == Op::BufferRead32;
+        const bool indexed = (inst.imm & 4096u) != 0;
+        const Word stride = (buffer.descriptor[1] >> 16) & 0x3fffu;
+        if (stride != (indexed ? 4u : 0u)) return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!wave.scalar_defined[inst.b + i]) return Status::UndefinedInput;
+            if (wave.sgpr[inst.b + i] != buffer.descriptor[i]) return Status::MemoryFault;
+        }
+        if ((wave.vector_defined[inst.a] & active) != active ||
+            (!read && (wave.vector_defined[inst.dst] & active) != active)) {
+            return Status::UndefinedInput;
+        }
+        std::array<std::size_t, Width> addresses{};
+        std::array<Word, Width> values{};
+        for (unsigned lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) continue;
+            const Mask offset = Mask{wave.vgpr[inst.a][lane]} * (indexed ? 4 : 1) +
+                                (inst.imm & 4095u);
+            if (offset % 4 || offset / 4 >= buffer.data.size()) return Status::MemoryFault;
+            addresses[lane] = static_cast<std::size_t>(offset / 4);
+            if (!read) values[lane] = wave.vgpr[inst.dst][lane];
+        }
+        if (!read) {
+            for (unsigned lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane))) continue;
+                for (unsigned other = 0; other < lane; ++other) {
+                    if ((active & LaneBit(other)) && addresses[other] == addresses[lane] &&
+                        values[other] != values[lane]) return Status::ConflictingWrites;
+                }
+            }
+        }
+        for (unsigned lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) continue;
+            if (read) wave.SetVector(inst.dst, lane, buffer.data[addresses[lane]]);
+            else buffer.data[addresses[lane]] = values[lane];
+        }
+        ++wave.pc;
         return Status::Advanced;
     }
 

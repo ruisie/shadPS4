@@ -585,6 +585,35 @@ int main(int argc, char** argv) {
     WorkgroupState undefined(64, 0);
     checks += Compare(device, vm, 64, undefined_export, undefined, short_budget,
                       Status::UndefinedInput);
+    // Real raw resource data: compare the complete state and staged writes.
+    for (Word n : {32u, 64u, 65u, 128u}) {
+        const Instruction memory[] = {
+            {Op::BufferRead32, 1, 0, 0, 4096}, {Op::VImm, 2, 0, 0, 3},
+            {Op::VAddCarry, 1, 1, 2}, {Op::VShiftLeft, 3, 0, 0, 2},
+            {Op::BufferWrite32, 1, 0, 0, 4096}, {Op::Halt},
+        };
+        WorkgroupState group(n, 0);
+        std::vector<Word> contents(n, 0xffffffffu);
+        RawBufferView resource{{0, 4u << 16, n, 0}, contents};
+        for (Word w = 0; w < group.Waves().size(); ++w) {
+            auto& wave = group.Waves()[w];
+            for (Word i = 0; i < 4; ++i) wave.SetScalar(i, resource.descriptor[i]);
+            for (Word lane = 0; lane < 64 && w * 64 + lane < n; ++lane)
+                wave.SetVector(0, lane, w * 64 + lane);
+        }
+        auto initial = Gpu::PackWorkgroup(n, group, Status::Advanced);
+        assert(Gpu::AppendRawBuffer(initial, resource));
+        Buffer program(device, Gpu::PackProgram(memory)), state(device, initial);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        const auto status = group.Run(memory, 64, &resource);
+        assert(status == Status::Halted);
+        device.Execute(vm, {Gpu::AbiVersion, 1, n, 0, std::size(memory), 64, n});
+        auto expected = Gpu::PackWorkgroup(n, group, status);
+        assert(Gpu::AppendRawBuffer(expected, resource));
+        assert(std::equal(expected.begin(), expected.end(), state.mapped));
+        assert(std::ranges::all_of(contents, [](Word v) { return v == 2; }));
+        ++checks;
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

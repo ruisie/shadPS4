@@ -26,6 +26,8 @@ struct CompileResult {
     CompileStatus status = CompileStatus::Success;
     Word byte_pc{};
     std::vector<Instruction> code;
+    std::optional<Word> raw_buffer_sgpr;
+    bool writes_buffer{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -236,6 +238,45 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source)
                   : write ? Op::LdsWrite32
                           : Op::LdsAtomicAdd32,
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
+            break;
+        }
+        case Opcode::V_LSHLREV_B32:
+        case Opcode::V_LSHL_B32: {
+            const bool reverse = inst.opcode == Opcode::V_LSHLREV_B32;
+            const auto& value = reverse ? b : a;
+            const auto& shift = reverse ? a : b;
+            if (!Vector(dst) || !Vector(value)) return bad();
+            if (const auto imm = Immediate(shift)) {
+                op = {Op::VShiftLeft, dst.code, value.code, 0, *imm};
+            } else if (Scalar(shift) || Vector(shift)) {
+                op = {Op::VShiftLeft, dst.code, value.code, Scalar(shift) ? 1u : 2u, shift.code};
+            } else {
+                return bad();
+            }
+            break;
+        }
+        case Opcode::V_ADD_I32:
+            if (inst.encoding != Gcn::InstEncoding::VOP2 || !Vector(dst) || !Vector(a) ||
+                !Vector(b) || inst.dst[1].field != F::VccLo) return bad();
+            op = {Op::VAddCarry, dst.code, a.code, b.code};
+            break;
+        case Opcode::BUFFER_LOAD_DWORD:
+        case Opcode::BUFFER_STORE_DWORD: {
+            const auto& buf = inst.control.mubuf;
+            const auto soffset = Immediate(inst.src[3]);
+            const Word sharp = inst.src[2].code * 4;
+            // Only one raw, linear resource; no swizzle, format conversion,
+            // per-thread implicit indexing, trap/status, or nonzero scalar offset.
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen ||
+                buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc ||
+                !Vector(a) || !Vector(b) || !Scalar(inst.src[2]) ||
+                sharp > ScalarRegisters - 4 || !soffset || *soffset != 0 ||
+                (result.raw_buffer_sgpr && *result.raw_buffer_sgpr != sharp)) return bad();
+            result.raw_buffer_sgpr = sharp;
+            const bool write = inst.opcode == Opcode::BUFFER_STORE_DWORD;
+            result.writes_buffer |= write;
+            op = {write ? Op::BufferWrite32 : Op::BufferRead32, b.code, a.code, sharp,
+                  Mask{buf.offset} | (buf.idxen ? 4096u : 0u)};
             break;
         }
         case Opcode::EXP: {

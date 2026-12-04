@@ -11,7 +11,8 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 3;
+constexpr Word AbiVersion = 4;
+constexpr Word RawBufferHeader = 4;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
@@ -36,6 +37,7 @@ static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
 static_assert(static_cast<Word>(Op::BranchVccNonzero) == 31);
 static_assert(static_cast<Word>(Op::Export) == 32);
+static_assert(static_cast<Word>(Op::VAddCarry) == 36);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -45,8 +47,9 @@ struct Dispatch {
     Word lds_words{};
     Word instructions{};
     Word budget{};
+    Word buffer_words{};
 };
-static_assert(sizeof(Dispatch) == 6 * sizeof(Word));
+static_assert(sizeof(Dispatch) == 7 * sizeof(Word));
 
 struct LdsWord {
     Word value{};
@@ -166,6 +169,17 @@ inline std::optional<Word> ReadExport(std::span<const Word> group, Word invocati
         return std::nullopt;
     }
     return wave[ExportValues + c * Width + lane];
+}
+
+inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffer) {
+    if (state.empty() || buffer.data.empty() ||
+        buffer.data.size() > std::numeric_limits<Word>::max() - RawBufferHeader ||
+        state.size() > std::numeric_limits<Word>::max() - RawBufferHeader - buffer.data.size()) {
+        return false;
+    }
+    state.insert(state.end(), buffer.descriptor.begin(), buffer.descriptor.end());
+    state.insert(state.end(), buffer.data.begin(), buffer.data.end());
+    return true;
 }
 
 inline std::vector<Word> PackProgram(std::span<const Instruction> instructions) {
