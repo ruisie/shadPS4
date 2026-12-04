@@ -85,3 +85,6 @@ References (public architecture constraints, not PS4-specific proof):
 - https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceSubgroupSizeControlProperties.html
 - https://docs.amd.com/v/u/en-US/southern-islands-instruction-set-architecture
 - https://github.com/ruisie/shadPS4/tree/8317cf44e0ac0a8f2bcde36f369ede568a1bc5a1/src/shader_recompiler
+
+## D8. Graphics invocation and replay ABI follow-up
+[Graphics invocation mapping and replay design](gpu_graphics_invocation_replay_design.md) defines the VGT model boundary, evidence-gated invocation placement, guest draw snapshot, stage input/output ABI, vertex replay/remap, compute/graphics synchronization and fragment capture/resolve obligations. [Feasibility review](gpu_graphics_compute_feasibility.md) supplies prior evidence and scope. A synthetic indexing model passes 2000 cases; it does not validate PS4 packing. GATE-4 remains open because actual guest mapping and general fragment behavior are not established. Production implementation remains blocked.
