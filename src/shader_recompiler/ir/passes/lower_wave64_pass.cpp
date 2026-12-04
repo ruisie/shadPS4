@@ -84,9 +84,14 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             case IR::Opcode::LaneId:
             case IR::Opcode::WaveId:
             case IR::Opcode::MaskedBitCount32:
+            case IR::Opcode::InverseBallot:
+            case IR::Opcode::BallotFindLsb:
                 worklist.push_back(&inst);
                 break;
             case IR::Opcode::ReadLane:
+            case IR::Opcode::Shuffle:
+            case IR::Opcode::ShuffleXor:
+            case IR::Opcode::QuadBroadcast:
             case IR::Opcode::Ballot:
             case IR::Opcode::GroupAny:
                 if (converged && scratch_fits) {
@@ -131,6 +136,15 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             inst->ReplaceUsesWithAndRemove(ir.IAdd(count, IR::U32{inst->Arg(1)}));
             break;
         }
+        case IR::Opcode::InverseBallot: {
+            const IR::U64 bit = ir.BitwiseAnd(
+                ir.ShiftRightLogical(IR::U64{inst->Arg(0)}, lane), ir.Imm64(u64{1}));
+            inst->ReplaceUsesWithAndRemove(ir.INotEqual(bit, ir.Imm64(u64{0})));
+            break;
+        }
+        case IR::Opcode::BallotFindLsb:
+            inst->ReplaceUsesWithAndRemove(ir.FindILsb(IR::U64{inst->Arg(0)}));
+            break;
         case IR::Opcode::WriteLane: {
             const IR::U32 target = ir.BitwiseAnd(IR::U32{inst->Arg(2)},
                                                  ir.Imm32(LogicalWaveLayout::LaneMask));
@@ -138,15 +152,30 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             inst->ReplaceUsesWithAndRemove(ir.Select(match, inst->Arg(1), inst->Arg(0)));
             break;
         }
-        case IR::Opcode::ReadLane: {
+        case IR::Opcode::ReadLane:
+        case IR::Opcode::Shuffle:
+        case IR::Opcode::ShuffleXor:
+        case IR::Opcode::QuadBroadcast: {
+            const auto opcode = inst->GetOpcode();
+            IR::U32 target{inst->Arg(1)};
+            if (opcode == IR::Opcode::ShuffleXor) {
+                target = ir.BitwiseXor(lane, target);
+            } else if (opcode == IR::Opcode::QuadBroadcast) {
+                target = ir.BitwiseOr(ir.BitwiseAnd(lane, ir.Imm32(~3u)),
+                                      ir.BitwiseAnd(target, ir.Imm32(3u)));
+            } else if (opcode == IR::Opcode::ReadLane) {
+                target = ir.BitwiseAnd(target, ir.Imm32(LogicalWaveLayout::LaneMask));
+            }
             ir.WriteSharedU32Scratch(IR::U32{inst->Arg(0)}, ScratchOffset(ir, index));
             ir.Barrier();
-            const IR::U32 target = ir.BitwiseAnd(IR::U32{inst->Arg(1)},
-                                                 ir.Imm32(LogicalWaveLayout::LaneMask));
             const IR::U32 source = ir.IAdd(base, target);
             // A missing lane in the final partial wave is undefined; keep the
             // actual LDS access in bounds rather than reading another workgroup.
-            const auto safe = ir.UMin(source, ir.Imm32(layout->invocations - 1));
+            const auto valid = ir.LogicalAnd(
+                ir.ILessThan(target, ir.Imm32(LogicalWaveLayout::Width), false),
+                ir.ILessThan(source, ir.Imm32(layout->invocations), false));
+            // Avoid reading another logical wave even for an invalid shuffle index.
+            const IR::U32 safe{ir.Select(valid, source, index)};
             const auto value = ir.LoadSharedU32Scratch(ScratchOffset(ir, safe));
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(value);
