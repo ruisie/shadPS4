@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <thread>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
 
@@ -335,7 +336,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     // CPU faults need only their own pages. Let the faulting thread wait for the
     // submitted timeline value instead of stalling the command processor. Publish
     // deferred copies on the GPU thread, in the normal callback order.
-    if (!assume_locks && !is_write && !async &&
+    const bool on_gpu_thread =
+        std::this_thread::get_id() == liverpool->GetGpuCommandProcessorThread();
+    if (!on_gpu_thread && !assume_locks && !is_write && !async &&
         size <= BYTES_PER_PAGE - device_addr % BYTES_PER_PAGE) {
         u64 tick = 0;
         liverpool->SendCommand<true>([&] {
@@ -389,7 +392,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
     };
-    if (assume_locks) {
+    if (assume_locks || on_gpu_thread) {
         flush_request();
     } else {
         liverpool->SendCommand<true>(std::move(flush_request));

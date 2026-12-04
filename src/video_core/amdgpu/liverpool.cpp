@@ -896,16 +896,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
-                event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
-                    auto* memory = Core::Memory::Instance();
-                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                event_eos->SignalFence([this](void* address, u64 data, u32 num_bytes) {
+                    WriteFenceLabel(address, data, num_bytes);
                 });
                 if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                     ASSERT(event_eos->size == 1);
                     if (rasterizer) {
                         rasterizer->Finish();
                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
-                        *event_eos->Address() = value;
+                        WriteFenceLabel(event_eos->Address(), value, sizeof(u32));
                     }
                 }
                 break;
@@ -916,9 +915,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     rasterizer->OnFence();
                 }
                 event_eop->SignalFence(
-                    [](void* address, u64 data, u32 num_bytes) {
-                        auto* memory = Core::Memory::Instance();
-                        ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    [this](void* address, u64 data, u32 num_bytes) {
+                        WriteFenceLabel(address, data, num_bytes);
                     },
                     [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
                 break;
@@ -1424,12 +1422,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             release_mem->SignalFence(
                 [this](void* address, u64 data, u32 num_bytes) {
-                    if (rasterizer) {
-                        rasterizer->InvalidateMemory(reinterpret_cast<VAddr>(address), num_bytes);
-                    }
-                    auto* memory = Core::Memory::Instance();
-                    ASSERT_MSG(memory->TryWriteBacking(address, &data, num_bytes),
-                               "ReleaseMem label write targets unmapped guest memory");
+                    WriteFenceLabel(address, data, num_bytes);
                 },
                 [pipe_id = queue.pipe_id] {
                     Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
@@ -1466,6 +1459,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     }
 
     FIBER_EXIT;
+}
+
+void Liverpool::WriteFenceLabel(void* address, u64 data, u32 num_bytes) {
+    ASSERT(num_bytes == sizeof(u32) || num_bytes == sizeof(u64));
+    const auto addr = reinterpret_cast<VAddr>(address);
+    // Labels are written after OnFence. Retire existing GPU-owned bytes
+    // before invalidating CPU/GPU caches, including the remainder of a
+    // tracked page. A backing write itself bypasses page-fault tracking.
+    if (rasterizer) {
+        rasterizer->ReadMemory(addr, num_bytes);
+        rasterizer->InvalidateMemory(addr, num_bytes);
+    }
+    auto* memory = Core::Memory::Instance();
+    ASSERT_MSG(memory->TryWriteBacking(address, &data, num_bytes),
+               "PM4 fence label write targets unmapped guest memory");
 }
 
 void Liverpool::HandleGetLodStats(const PM4CmdGetLodStats* get_lod) {

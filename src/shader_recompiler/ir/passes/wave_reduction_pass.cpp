@@ -350,7 +350,7 @@ bool TryLowerGraphicsWorklistReduction(IR::Inst& root) {
     auto* block = root.GetParent();
     const auto allowed_user = [&](IR::Inst* read, bool low_half) {
         return std::ranges::all_of(read->Uses(), [&](const auto& use) {
-            const auto* user = use.first;
+            const auto* user = use.user;
             if (user == &root || user->GetOpcode() == IR::Opcode::SetScalarRegister) {
                 return user->GetParent() == block;
             }

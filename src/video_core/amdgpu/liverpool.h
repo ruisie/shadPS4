@@ -194,6 +194,7 @@ private:
     void ProcessCommands();
     void ProcessCeQueue();
     void Process(std::stop_token stoken);
+    void WriteFenceLabel(void* address, u64 data, u32 num_bytes);
     void HandleGetLodStats(const PM4CmdGetLodStats* get_lod);
 
     struct GpuQueue {
