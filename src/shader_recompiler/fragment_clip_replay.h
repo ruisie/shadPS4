@@ -330,12 +330,14 @@ struct BarycentricInput {
     SampleLocation location = SampleLocation::Center;
     Word sample{};
 };
-inline bool BindVintrpInputs(
-    Virtual::WaveState& state, std::span<const Fragment::QuadRecord> quads,
-    const Fragment::FragmentWave& wave, const std::array<VertexOutput,3>& original,
-    const ClippedTriangle& triangle, std::span<const VintrpAttribute> attributes,
-    std::span<const BarycentricInput> coordinates, std::span<const Fragment::Point> samples,
-    Word m0_context, std::array<bool,Virtual::VectorRegisters>& used) {
+inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment::QuadRecord> quads,
+                             const Fragment::FragmentWave& wave,
+                             const std::array<VertexOutput, 3>& original,
+                             const ClippedTriangle& triangle,
+                             std::span<const VintrpAttribute> attributes,
+                             std::span<const BarycentricInput> coordinates,
+                             std::span<const Fragment::Point> samples, Word m0_context,
+                             std::array<bool, Virtual::VectorRegisters>& used) {
     if (wave.context.subprimitive != triangle.subprimitive || samples.empty() ||
         samples.size() > 16 || triangle.provoking >= 3)
         return false;
@@ -347,38 +349,45 @@ inline bool BindVintrpInputs(
             (seen & (1u << attr.attribute)))
             return false;
         seen |= 1u << attr.attribute;
-        for (Word c=0;c<4;++c) {
-            const Word component=attr.attribute*4+c;
-            bool present=true;
-            for (Word v=0;v<3;++v) {
-                const auto& out=original[attr.flat?triangle.provoking:v];
-                const auto found=std::ranges::find(out.parameters,attr.target,&RawTarget::target);
-                if(found==out.parameters.end()||!(found->written&(1u<<c))) {
-                    present=false;
+        for (Word c = 0; c < 4; ++c) {
+            const Word component = attr.attribute * 4 + c;
+            bool present = true;
+            for (Word v = 0; v < 3; ++v) {
+                const auto& out = original[attr.flat ? triangle.provoking : v];
+                const auto found =
+                    std::ranges::find(out.parameters, attr.target, &RawTarget::target);
+                if (found == out.parameters.end() || !(found->written & (1u << c))) {
+                    present = false;
                     break;
                 }
-                state.interp_values[component][v]=found->values[c];
+                state.interp_values[component][v] = found->values[c];
             }
-            state.interp_defined[component]=present;
+            state.interp_defined[component] = present;
         }
     }
     for (const auto& input : coordinates) {
-        if (input.i>=Virtual::VectorRegisters||input.j>=Virtual::VectorRegisters||
-            input.i==input.j||used[input.i]||used[input.j]||
-            input.mode==Fragment::Interpolation::Flat)
+        if (input.i >= Virtual::VectorRegisters || input.j >= Virtual::VectorRegisters ||
+            input.i == input.j || used[input.i] || used[input.j] ||
+            input.mode == Fragment::Interpolation::Flat)
             return false;
-        used[input.i]=used[input.j]=true;
-        for (Word q=0;q<wave.quad_count;++q)for(Word lane=0;lane<4;++lane) {
-            const auto& record=quads[wave.first_quad+q].lanes[lane];
-            const auto p=InterpolationPoint(record,{0,0,0,input.mode,input.location,input.sample},samples);
-            if(!p)return false;
-            const auto weights=OriginalWeights(triangle,*p,input.mode);
-            if(!weights)return false;
-            const float i=static_cast<float>((*weights)[1]),j=static_cast<float>((*weights)[2]);
-            if(!std::isfinite(i)||!std::isfinite(j))return false;
-            state.SetVector(input.i,q*4+lane,std::bit_cast<Word>(i));
-            state.SetVector(input.j,q*4+lane,std::bit_cast<Word>(j));
-        }
+        used[input.i] = used[input.j] = true;
+        for (Word q = 0; q < wave.quad_count; ++q)
+            for (Word lane = 0; lane < 4; ++lane) {
+                const auto& record = quads[wave.first_quad + q].lanes[lane];
+                const auto p = InterpolationPoint(
+                    record, {0, 0, 0, input.mode, input.location, input.sample}, samples);
+                if (!p)
+                    return false;
+                const auto weights = OriginalWeights(triangle, *p, input.mode);
+                if (!weights)
+                    return false;
+                const float i = static_cast<float>((*weights)[1]),
+                            j = static_cast<float>((*weights)[2]);
+                if (!std::isfinite(i) || !std::isfinite(j))
+                    return false;
+                state.SetVector(input.i, q * 4 + lane, std::bit_cast<Word>(i));
+                state.SetVector(input.j, q * 4 + lane, std::bit_cast<Word>(j));
+            }
     }
     return true;
 }
@@ -386,7 +395,7 @@ inline bool BindVintrpInputs(
 inline std::optional<WorkgroupState> PrepareVintrpFragmentWave(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
     const FragmentInputLayout& layout, std::span<const Word> user_data,
-    const std::array<VertexOutput,3>& original, const ClippedTriangle& triangle,
+    const std::array<VertexOutput, 3>& original, const ClippedTriangle& triangle,
     std::span<const VintrpAttribute> attributes, std::span<const BarycentricInput> coordinates,
     std::span<const Fragment::Point> samples, Word m0_context, bool strict) {
     auto group = PrepareFragmentWave(quads, wave, layout, user_data, strict);

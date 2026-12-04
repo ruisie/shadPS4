@@ -305,8 +305,8 @@ private:
         const bool reg_offset = scalar && (inst.imm & 32u);
         const bool indexed = !scalar && (inst.imm & 4096u);
         if (inst.b > ScalarRegisters - 4 || buffers.empty() ||
-            (scalar ? inst.imm >= 64 || !width || width > 16 ||
-                          (width & (width - 1)) || inst.dst > ScalarRegisters - width ||
+            (scalar ? inst.imm >= 64 || !width || width > 16 || (width & (width - 1)) ||
+                          inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
                     : inst.imm >= 65536 || inst.a >= VectorRegisters ||
                           inst.dst > VectorRegisters - width))
@@ -365,8 +365,7 @@ private:
                 return Status::MemoryFault;
             addresses[lane] = static_cast<Word>(byte / 4);
             for (Word k = 0; k < width; ++k)
-                values[lane][k] = store ? wave.vgpr[inst.dst + k][lane] :
-                                          data[addresses[lane] + k];
+                values[lane][k] = store ? wave.vgpr[inst.dst + k][lane] : data[addresses[lane] + k];
         }
         if (store) {
             for (Word lane = 0; lane < Width; ++lane) {
@@ -500,11 +499,9 @@ private:
         const Word second = flags >> 24;
         const Word count = dual ? 2 : 1, regs = size == 8 ? 2 : 1;
         if (inst.imm > std::numeric_limits<Word>::max() || (flags & (3u << 22)) ||
-            (sign && (store || size > 2)) || (dual && size < 4) ||
-            (!dual && stride64) || ((!store || !dual) && second) ||
-            inst.a >= VectorRegisters ||
-            (store ? inst.b > VectorRegisters - regs ||
-                         (dual && second > VectorRegisters - regs)
+            (sign && (store || size > 2)) || (dual && size < 4) || (!dual && stride64) ||
+            ((!store || !dual) && second) || inst.a >= VectorRegisters ||
+            (store ? inst.b > VectorRegisters - regs || (dual && second > VectorRegisters - regs)
                    : inst.dst > VectorRegisters - regs * count)) {
             return Status::InvalidProgram;
         }
@@ -530,9 +527,9 @@ private:
             if (!(active & LaneBit(lane)))
                 continue;
             for (Word part = 0; part < count; ++part) {
-                const Word offset = dual ? ((flags >> (part * 8)) & 255u) * size *
-                                               (stride64 ? 64u : 1u)
-                                         : flags & 65535u;
+                const Word offset =
+                    dual ? ((flags >> (part * 8)) & 255u) * size * (stride64 ? 64u : 1u)
+                         : flags & 65535u;
                 const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
                 if (address % size || address + size > lds.size() * sizeof(Word))
                     return Status::MemoryFault;

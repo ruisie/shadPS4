@@ -309,8 +309,7 @@ inline Word ReadSpecial(const WaveState& s, Word operand) {
 }
 
 inline bool OperandValid(OperandKind k, Word operand) {
-    return k == OperandKind::Immediate ||
-           (k == OperandKind::Scalar && operand < ScalarRegisters) ||
+    return k == OperandKind::Immediate || (k == OperandKind::Scalar && operand < ScalarRegisters) ||
            (k == OperandKind::Vector && operand < VectorRegisters) ||
            (k == OperandKind::MaskWord && operand < 8);
 }
@@ -433,18 +432,18 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         // a is the source and b its OperandKind; only special-register
         // reads or writes are emitted by the decoder.
         const bool vector = i.dst >= 256 && i.dst < 512;
-        if (!(sr(i.dst) || (i.dst >= 128 && i.dst <= 132) || vector) ||
-            i.b > 3 || i.imm != 0 ||
-            (i.b == 1 && !sr(i.a)) || (i.b == 2 && (!vector || !vr(i.a))) ||
-            (i.b == 3 && i.a >= 8))
+        if (!(sr(i.dst) || (i.dst >= 128 && i.dst <= 132) || vector) || i.b > 3 || i.imm != 0 ||
+            (i.b == 1 && !sr(i.a)) || (i.b == 2 && (!vector || !vr(i.a))) || (i.b == 3 && i.a >= 8))
             return Status::InvalidProgram;
         if (vector && !active)
             return next();
         if ((i.b == 1 && !sd(i.a)) || (i.b == 2 && !vd(i.a, active)) ||
             (i.b == 3 && !SpecialDefined(s, i.a)))
             return Status::UndefinedInput;
-        const Word value = i.b == 0 ? i.a : i.b == 1 ? s.sgpr[i.a] :
-                           i.b == 3 ? ReadSpecial(s, i.a) : 0u;
+        const Word value = i.b == 0   ? i.a
+                           : i.b == 1 ? s.sgpr[i.a]
+                           : i.b == 3 ? ReadSpecial(s, i.a)
+                                      : 0u;
         if (vector) {
             for (Word lane = 0; lane < Width; ++lane)
                 if (active & LaneBit(lane))
@@ -474,8 +473,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const Word mode = control >> 6;
-        if (!vr(i.dst) || mode > 15 || !OperandValid(ka, i.a) ||
-            !OperandValid(kb, i.b) || !OperandValid(kc, c))
+        if (!vr(i.dst) || mode > 15 || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
+            !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
             return next();
@@ -483,24 +482,24 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             !OperandDefined(s, kc, c, active))
             return Status::UndefinedInput;
         for (Word lane = 0; lane < Width; ++lane) {
-            if ((active & LaneBit(lane)) &&
-                (!Float32::Finite(ReadOperand(s, ka, i.a, lane)) ||
-                 !Float32::Finite(ReadOperand(s, kb, i.b, lane)) ||
-                 !Float32::Finite(ReadOperand(s, kc, c, lane))))
+            if ((active & LaneBit(lane)) && (!Float32::Finite(ReadOperand(s, ka, i.a, lane)) ||
+                                             !Float32::Finite(ReadOperand(s, kb, i.b, lane)) ||
+                                             !Float32::Finite(ReadOperand(s, kc, c, lane))))
                 return Status::UndefinedInput;
         }
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))
-                s.SetVector(i.dst, lane, Float32::Fma(ReadOperand(s, ka, i.a, lane),
-                    ReadOperand(s, kb, i.b, lane), ReadOperand(s, kc, c, lane), mode));
+                s.SetVector(i.dst, lane,
+                            Float32::Fma(ReadOperand(s, ka, i.a, lane),
+                                         ReadOperand(s, kb, i.b, lane), ReadOperand(s, kc, c, lane),
+                                         mode));
         return next();
     }
     case Op::Interpolate: {
         // imm bits 0..6 component, 7..8 P1/P2/MOV, 9..12 FP mode.
         const Word component = i.imm & 127u, fn = (i.imm >> 7) & 3u;
         const Word mode = (i.imm >> 9) & 15u;
-        if (!vr(i.dst) || i.imm >= 8192 || fn > 2 ||
-            (fn == 2 ? i.a > 2 : !vr(i.a)))
+        if (!vr(i.dst) || i.imm >= 8192 || fn > 2 || (fn == 2 ? i.a > 2 : !vr(i.a)))
             return Status::InvalidProgram;
         if (!active)
             return next();
@@ -531,8 +530,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word value = fn == 2 ? delta :
-                Float32::Fma(delta, s.vgpr[i.a][lane], fn == 0 ? p0 : s.vgpr[i.dst][lane], mode);
+            const Word value = fn == 2 ? delta
+                                       : Float32::Fma(delta, s.vgpr[i.a][lane],
+                                                      fn == 0 ? p0 : s.vgpr[i.dst][lane], mode);
             s.SetVector(i.dst, lane, value);
         }
         return next();
@@ -932,10 +932,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word source = control & 0x8000u ?
-                (lane & ~3u) | ((control >> ((lane & 3u) * 2)) & 3u) :
-                (lane & ~31u) | ((((lane & 31u) & (control & 31u)) |
-                    ((control >> 5) & 31u)) ^ ((control >> 10) & 31u));
+            const Word source =
+                control & 0x8000u
+                    ? (lane & ~3u) | ((control >> ((lane & 3u) * 2)) & 3u)
+                    : (lane & ~31u) | ((((lane & 31u) & (control & 31u)) | ((control >> 5) & 31u)) ^
+                                       ((control >> 10) & 31u));
             // Inactive source semantics are not certified for this guest.
             // Admit only fully participating, defined source lanes.
             if (!(active & LaneBit(source)) || !vd(i.a, LaneBit(source)))

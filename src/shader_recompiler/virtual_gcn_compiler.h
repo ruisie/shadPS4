@@ -214,8 +214,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 const auto src = EncodeOperand(a, false);
                 if (!src || (!Scalar(dst) && (!dest_special || *dest_special > 4)))
                     return bad();
-                op = {Op::SpecialMove, Scalar(dst) ? dst.code : 128u + *dest_special,
-                      src->value, static_cast<Word>(src->kind)};
+                op = {Op::SpecialMove, Scalar(dst) ? dst.code : 128u + *dest_special, src->value,
+                      static_cast<Word>(src->kind)};
             } else if (Scalar(dst)) {
                 if (Scalar(a)) {
                     op = {Op::SMove, dst.code, a.code};
@@ -628,11 +628,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_CMPX_NLT_F32:
         case Opcode::V_CMPX_TRU_F32: {
             const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
-            if (!fp32_mode || *fp32_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC ||
-                !lhs || !rhs || inst.dst[1].field != F::VccLo)
+            if (!fp32_mode || *fp32_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC || !lhs ||
+                !rhs || inst.dst[1].field != F::VccLo)
                 return bad();
-            const Word predicate = static_cast<Word>(inst.opcode) -
-                                   static_cast<Word>(Opcode::V_CMP_F_F32);
+            const Word predicate =
+                static_cast<Word>(inst.opcode) - static_cast<Word>(Opcode::V_CMP_F_F32);
             op = {Op::FloatCompare, 0, lhs->value, rhs->value,
                   Mask{predicate} | (static_cast<Mask>(lhs->kind) << 8) |
                       (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12)};
@@ -909,32 +909,70 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             Word log_size{};
             bool store = false, sign = false, dual = false, stride64 = false;
             switch (inst.opcode) {
-            case Opcode::DS_READ_I8: sign = true; break;
-            case Opcode::DS_READ_U8: break;
-            case Opcode::DS_READ_I16: sign = true; log_size = 1; break;
-            case Opcode::DS_READ_U16: log_size = 1; break;
-            case Opcode::DS_WRITE_B8: store = true; break;
-            case Opcode::DS_WRITE_B16: store = true; log_size = 1; break;
-            case Opcode::DS_READ2_B32: dual = true; log_size = 2; break;
-            case Opcode::DS_READ2_B64: dual = true; log_size = 3; break;
-            case Opcode::DS_READ2ST64_B32: dual = stride64 = true; log_size = 2; break;
-            case Opcode::DS_READ2ST64_B64: dual = stride64 = true; log_size = 3; break;
-            case Opcode::DS_WRITE2_B32: store = dual = true; log_size = 2; break;
-            case Opcode::DS_WRITE2_B64: store = dual = true; log_size = 3; break;
-            case Opcode::DS_WRITE2ST64_B32: store = dual = stride64 = true; log_size = 2; break;
-            case Opcode::DS_WRITE2ST64_B64: store = dual = stride64 = true; log_size = 3; break;
-            default: return bad();
+            case Opcode::DS_READ_I8:
+                sign = true;
+                break;
+            case Opcode::DS_READ_U8:
+                break;
+            case Opcode::DS_READ_I16:
+                sign = true;
+                log_size = 1;
+                break;
+            case Opcode::DS_READ_U16:
+                log_size = 1;
+                break;
+            case Opcode::DS_WRITE_B8:
+                store = true;
+                break;
+            case Opcode::DS_WRITE_B16:
+                store = true;
+                log_size = 1;
+                break;
+            case Opcode::DS_READ2_B32:
+                dual = true;
+                log_size = 2;
+                break;
+            case Opcode::DS_READ2_B64:
+                dual = true;
+                log_size = 3;
+                break;
+            case Opcode::DS_READ2ST64_B32:
+                dual = stride64 = true;
+                log_size = 2;
+                break;
+            case Opcode::DS_READ2ST64_B64:
+                dual = stride64 = true;
+                log_size = 3;
+                break;
+            case Opcode::DS_WRITE2_B32:
+                store = dual = true;
+                log_size = 2;
+                break;
+            case Opcode::DS_WRITE2_B64:
+                store = dual = true;
+                log_size = 3;
+                break;
+            case Opcode::DS_WRITE2ST64_B32:
+                store = dual = stride64 = true;
+                log_size = 2;
+                break;
+            case Opcode::DS_WRITE2ST64_B64:
+                store = dual = stride64 = true;
+                log_size = 3;
+                break;
+            default:
+                return bad();
             }
             const Word regs = log_size == 3 ? 2 : 1;
             const auto& second = inst.src[2];
             if (inst.control.ds.gds || !Vector(a) ||
                 (store ? !Vector(b) || b.code > VectorRegisters - regs ||
-                    (dual && (!Vector(second) || second.code > VectorRegisters - regs))
+                             (dual && (!Vector(second) || second.code > VectorRegisters - regs))
                        : !Vector(dst) || dst.code > VectorRegisters - regs * (dual ? 2 : 1)))
                 return bad();
-            const Word flags = Word{inst.control.ds.offset0} |
-                (Word{inst.control.ds.offset1} << 8) | (log_size << 16) |
-                (Word{store} << 18) | (Word{sign} << 19) | (Word{dual} << 20) |
+            const Word flags =
+                Word{inst.control.ds.offset0} | (Word{inst.control.ds.offset1} << 8) |
+                (log_size << 16) | (Word{store} << 18) | (Word{sign} << 19) | (Word{dual} << 20) |
                 (Word{stride64} << 21) | (store && dual ? Word{second.code} << 24 : 0u);
             op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
             break;
@@ -1282,8 +1320,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_INTERP_P1_F32:
         case Opcode::V_INTERP_P2_F32:
         case Opcode::V_INTERP_MOV_F32: {
-            const Word fn = inst.opcode == Opcode::V_INTERP_P1_F32 ? 0 :
-                            inst.opcode == Opcode::V_INTERP_P2_F32 ? 1 : 2;
+            const Word fn = inst.opcode == Opcode::V_INTERP_P1_F32   ? 0
+                            : inst.opcode == Opcode::V_INTERP_P2_F32 ? 1
+                                                                     : 2;
             const Word attr = inst.control.vintrp.attr;
             if (!allow_interpolation || !fp32_mode || *fp32_mode > 15 || !Vector(dst) ||
                 attr >= 32 || (fn == 2 ? a.code > 2 : !Vector(a)))
@@ -1442,14 +1481,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word count = smrd.count;
             if (inst.encoding != Gcn::InstEncoding::SMRD || !Scalar(a) || !Scalar(dst) ||
                 sharp % 4 || sharp > ScalarRegisters - 4 || !count || count > 16 ||
-                dst.code + count > Gcn::ScalarGPRMax + 1 ||
-                (!smrd.imm && !Scalar(b)))
+                dst.code + count > Gcn::ScalarGPRMax + 1 || (!smrd.imm && !Scalar(b)))
                 return bad();
             if (!result.raw_buffer_sgpr)
                 result.raw_buffer_sgpr = sharp;
             result.buffer_mask |= 1u << (sharp / 4);
-            op = {Op::ScalarBufferRead, dst.code, smrd.imm ? Word{smrd.offset} : b.code,
-                  sharp, count | (smrd.imm ? 0u : 32u)};
+            op = {Op::ScalarBufferRead, dst.code, smrd.imm ? Word{smrd.offset} : b.code, sharp,
+                  count | (smrd.imm ? 0u : 32u)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORDX2:
@@ -1465,10 +1503,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORDX2 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
-            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen ||
-                buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
-                !Vector(b) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 ||
-                !soffset || *soffset || count < 2 || count > 4 || b.code + count > VectorRegisters)
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen || buf.addr64 ||
+                buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) || !Vector(b) ||
+                !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 || !soffset || *soffset ||
+                count < 2 || count > 4 || b.code + count > VectorRegisters)
                 return bad();
             if (!result.raw_buffer_sgpr)
                 result.raw_buffer_sgpr = sharp;

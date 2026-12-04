@@ -216,7 +216,8 @@ inline std::optional<WorkgroupState> PrepareFragmentState(
     if (strict || wave.quad_count == 0 || wave.quad_count > 16 || wave.first_quad > quads.size() ||
         wave.quad_count > quads.size() - wave.first_quad ||
         wave.valid != Virtual::ValidMask(wave.quad_count * 4) || (wave.coverage & wave.helper) ||
-        (wave.coverage | wave.helper) != wave.valid || user_data.size() > Virtual::ScalarRegisters) {
+        (wave.coverage | wave.helper) != wave.valid ||
+        user_data.size() > Virtual::ScalarRegisters) {
         return std::nullopt;
     }
     WorkgroupState result(wave.quad_count * 4, 0);

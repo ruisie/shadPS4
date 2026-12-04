@@ -11,8 +11,14 @@ namespace Shader::Replay {
 // so failure can discard all private state and attachments without replaying
 // externally visible operations. Actual PS4 topology remains a proof gate.
 enum class DrawStatus {
-    Success, InvalidInput, UnsupportedStage, UnverifiedTopology, CapacityExceeded,
-    ShaderFailed, RasterFailed, MergeFailed,
+    Success,
+    InvalidInput,
+    UnsupportedStage,
+    UnverifiedTopology,
+    CapacityExceeded,
+    ShaderFailed,
+    RasterFailed,
+    MergeFailed,
 };
 enum class Topology { TriangleList, TriangleStrip, TriangleFan };
 struct DrawLimits {
@@ -44,16 +50,14 @@ struct TriangleDrawInput {
     Word draw{};
     bool strict = true;
 };
-inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input,
-                                           DrawLimits limits = {}) {
+inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLimits limits = {}) {
     if (input.strict)
         return {DrawStatus::UnverifiedTopology, {}, {}};
     const auto count = input.indices.empty() ? input.vertex_count : input.indices.size();
     if (count > std::numeric_limits<Word>::max() || !input.instance_count ||
         std::uint64_t{input.base_instance} + input.instance_count - 1 >
             std::numeric_limits<Word>::max() ||
-        static_cast<unsigned>(input.topology) > 2 ||
-        (input.indices.empty() && input.restart))
+        static_cast<unsigned>(input.topology) > 2 || (input.indices.empty() && input.restart))
         return {DrawStatus::InvalidInput, {}, {}};
     TriangleDrawPlan result;
     // Reject huge input streams before walking them, even if all vertices
@@ -98,8 +102,8 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input,
                 if (!input.last_provoking)
                     provoking = 1;
             }
-            result.primitives.push_back({identity, static_cast<Word>(result.primitives.size()),
-                                         3, ordered, provoking});
+            result.primitives.push_back(
+                {identity, static_cast<Word>(result.primitives.size()), 3, ordered, provoking});
             if (input.topology == Topology::TriangleList) {
                 length = 0;
             } else if (input.topology == Topology::TriangleStrip) {
@@ -124,7 +128,14 @@ struct VertexStage {
     Word step_rate0{}, step_rate1{};
 };
 enum class FragmentBuiltin {
-    Zero, PositionX, PositionY, PositionZ, PositionW, FrontFaceInteger, FrontFaceFloat, Coverage,
+    Zero,
+    PositionX,
+    PositionY,
+    PositionZ,
+    PositionW,
+    FrontFaceInteger,
+    FrontFaceFloat,
+    Coverage,
 };
 struct BuiltinInput {
     Word vgpr{};
@@ -158,20 +169,29 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
     for (const auto& inst : code) {
         using Virtual::Op;
         switch (inst.op) {
-        case Op::BufferRead32: case Op::BufferWrite32: case Op::BufferAtomic32:
-        case Op::BufferTransfer: case Op::ScalarBufferRead:
-        case Op::LdsRead32: case Op::LdsWrite32: case Op::LdsAtomicAdd32:
-        case Op::LdsWideAccess: case Op::LdsTransfer: case Op::Barrier:
+        case Op::BufferRead32:
+        case Op::BufferWrite32:
+        case Op::BufferAtomic32:
+        case Op::BufferTransfer:
+        case Op::ScalarBufferRead:
+        case Op::LdsRead32:
+        case Op::LdsWrite32:
+        case Op::LdsAtomicAdd32:
+        case Op::LdsWideAccess:
+        case Op::LdsTransfer:
+        case Op::Barrier:
             return false;
         case Op::Interpolate:
-            if (!fragment) return false;
-            break;
-        case Op::Export:
-            if (fragment ? inst.dst >= Fragment::TargetCount :
-                (inst.dst != 12 && (inst.dst < 32 || inst.dst >= 64)))
+            if (!fragment)
                 return false;
             break;
-        default: break;
+        case Op::Export:
+            if (fragment ? inst.dst >= Fragment::TargetCount
+                         : (inst.dst != 12 && (inst.dst < 32 || inst.dst >= 64)))
+                return false;
+            break;
+        default:
+            break;
         }
     }
     return true;
@@ -179,8 +199,8 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
 
 inline std::optional<WorkgroupState> PrepareVertexWave(
     std::span<const VertexInvocation> invocations, const VertexStage& stage) {
-    if (invocations.empty() || invocations.size() > Virtual::Width ||
-        stage.user_data.size() > 16 || stage.input_vgprs > 3)
+    if (invocations.empty() || invocations.size() > Virtual::Width || stage.user_data.size() > 16 ||
+        stage.input_vgprs > 3)
         return std::nullopt;
     WorkgroupState group(static_cast<Word>(invocations.size()), 0);
     auto& wave = group.Waves()[0];
@@ -202,15 +222,15 @@ inline std::optional<WorkgroupState> PrepareVertexWave(
 }
 
 inline std::optional<Fragment::Point> CenterPoint(const Fragment::QuadLane& lane) {
-    const Fragment::Point p{std::int64_t{lane.x} * Fragment::Subpixel + Fragment::Subpixel/2,
-                            std::int64_t{lane.y} * Fragment::Subpixel + Fragment::Subpixel/2};
+    const Fragment::Point p{std::int64_t{lane.x} * Fragment::Subpixel + Fragment::Subpixel / 2,
+                            std::int64_t{lane.y} * Fragment::Subpixel + Fragment::Subpixel / 2};
     if (!Fragment::ValidPoint(p))
         return std::nullopt;
     return p;
 }
 
 inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::QuadLane& lane,
-                                         const ClippedTriangle& tri, bool front) {
+                                        const ClippedTriangle& tri, bool front) {
     if (kind == FragmentBuiltin::Zero)
         return 0;
     if (kind == FragmentBuiltin::Coverage)
@@ -247,25 +267,26 @@ inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::Qu
 
 inline std::optional<WorkgroupState> PrepareDrawFragment(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
-    const std::array<VertexOutput,3>& vertices, const ClippedTriangle& triangle,
+    const std::array<VertexOutput, 3>& vertices, const ClippedTriangle& triangle,
     const FragmentStage& stage, const DrawRasterState& raster) {
     auto group = PrepareFragmentState(quads, wave, stage.user_data, false);
     if (!group)
         return std::nullopt;
     auto& state = group->Waves()[0];
-    std::array<bool,Virtual::VectorRegisters> used{};
+    std::array<bool, Virtual::VectorRegisters> used{};
     for (const auto& input : stage.builtins) {
         if (input.vgpr >= Virtual::VectorRegisters || used[input.vgpr])
             return std::nullopt;
         used[input.vgpr] = true;
         for (Word q = 0; q < wave.quad_count; ++q) {
             for (Word lane = 0; lane < 4; ++lane) {
-                const auto& record = quads[wave.first_quad+q].lanes[lane];
-                const auto value = BuiltinValue(input.kind, record, triangle,
-                    triangle.raster.positive_winding == raster.clip.front_positive);
+                const auto& record = quads[wave.first_quad + q].lanes[lane];
+                const auto value =
+                    BuiltinValue(input.kind, record, triangle,
+                                 triangle.raster.positive_winding == raster.clip.front_positive);
                 if (!value)
                     return std::nullopt;
-                state.SetVector(input.vgpr, q*4+lane, *value);
+                state.SetVector(input.vgpr, q * 4 + lane, *value);
             }
         }
     }
@@ -286,17 +307,19 @@ struct CpuDrawBackend {
         return Gpu::PackWorkgroup(n, state, status);
     }
     Fragment::BatchResult Merge(const Fragment::MergerState& merger,
-                                 std::span<Fragment::SampleState> framebuffer,
-                                 std::span<const Fragment::OrderedSampleEvent> events) {
+                                std::span<Fragment::SampleState> framebuffer,
+                                std::span<const Fragment::OrderedSampleEvent> events) {
         return Fragment::MergeLateBatch(merger, framebuffer, events);
     }
 };
 
 template <typename Backend>
 DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
-    std::span<const Tessellation::ReplayPrimitive> primitives, const FragmentStage& fs,
-    const DrawRasterState& raster, const Fragment::MergerState& merger,
-    std::span<Fragment::SampleState> framebuffer, Backend& backend, DrawLimits limits = {}) {
+                                    std::span<const Tessellation::ReplayPrimitive> primitives,
+                                    const FragmentStage& fs, const DrawRasterState& raster,
+                                    const Fragment::MergerState& merger,
+                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                    DrawLimits limits = {}) {
     if (!ReplayShaderAdmissible(fs.code, true) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
@@ -324,7 +347,7 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
     Word quad_count = 0;
     std::vector<Fragment::OrderedSampleEvent> events;
     for (const auto& primitive : primitives) {
-        std::array<VertexOutput,3> original;
+        std::array<VertexOutput, 3> original;
         if (primitive.corners != 3 || primitive.provoking_slot >= 3)
             return {DrawStatus::InvalidInput};
         for (Word c = 0; c < 3; ++c) {
@@ -333,8 +356,8 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                 return {DrawStatus::InvalidInput};
             original[c] = outputs[slot];
         }
-        const auto clipped = ClipPrimitive(original, primitive.provoking_slot,
-                                            raster.viewport, raster.clip);
+        const auto clipped =
+            ClipPrimitive(original, primitive.provoking_slot, raster.viewport, raster.clip);
         if (clipped.status == Fragment::RasterStatus::Empty)
             continue;
         if (clipped.status != Fragment::RasterStatus::Success)
@@ -343,8 +366,10 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
             auto minx = triangle.raster.vertices[0].position.x, maxx = minx;
             auto miny = triangle.raster.vertices[0].position.y, maxy = miny;
             for (const auto& v : triangle.raster.vertices) {
-                minx = std::min(minx, v.position.x); maxx = std::max(maxx, v.position.x);
-                miny = std::min(miny, v.position.y); maxy = std::max(maxy, v.position.y);
+                minx = std::min(minx, v.position.x);
+                maxx = std::max(maxx, v.position.x);
+                miny = std::min(miny, v.position.y);
+                maxy = std::max(maxy, v.position.y);
             }
             const auto floor_pixel = [](std::int64_t x) {
                 return static_cast<int>(std::floor(double(x) / Fragment::Subpixel));
@@ -355,16 +380,21 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
             const int bottom = std::min(scissor.bottom, floor_pixel(maxy) + 1);
             if (left >= right || top >= bottom)
                 continue;
-            const Fragment::QuadContext context{primitive.patch.draw, primitive.patch.instance,
-                primitive.ordinal, triangle.subprimitive, 0, 0, 0};
+            const Fragment::QuadContext context{primitive.patch.draw,
+                                                primitive.patch.instance,
+                                                primitive.ordinal,
+                                                triangle.subprimitive,
+                                                0,
+                                                0,
+                                                0};
             std::vector<Fragment::QuadRecord> quads;
             for (int y = top & ~1; y < bottom; y += 2) {
                 for (int x = left & ~1; x < right; x += 2) {
                     if (quad_count == limits.quads)
                         return {DrawStatus::CapacityExceeded};
                     ++quad_count;
-                    const auto q = Fragment::RasterizeQuad(triangle.raster, context, x, y,
-                                                           scissor, raster.samples, raster.sample_mask);
+                    const auto q = Fragment::RasterizeQuad(triangle.raster, context, x, y, scissor,
+                                                           raster.samples, raster.sample_mask);
                     if (q.status == Fragment::RasterStatus::Success)
                         quads.push_back(q.quad);
                     else if (q.status != Fragment::RasterStatus::Empty)
@@ -396,19 +426,28 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                             continue;
                         if (events.size() >= limits.events)
                             return {DrawStatus::CapacityExceeded};
-                        const Fragment::Point p{std::int64_t{pixel.x}*Fragment::Subpixel+raster.samples[sample].x,
-                                                std::int64_t{pixel.y}*Fragment::Subpixel+raster.samples[sample].y};
-                        std::array<double,3> depth{};
+                        const Fragment::Point p{
+                            std::int64_t{pixel.x} * Fragment::Subpixel + raster.samples[sample].x,
+                            std::int64_t{pixel.y} * Fragment::Subpixel + raster.samples[sample].y};
+                        std::array<double, 3> depth{};
                         for (Word i = 0; i < 3; ++i)
-                            depth[triangle.raster.source_indices[i]] = triangle.raster.vertices[i].depth;
+                            depth[triangle.raster.source_indices[i]] =
+                                triangle.raster.vertices[i].depth;
                         const auto z = Fragment::Interpolate(triangle.raster, p, depth,
                                                              Fragment::Interpolation::Linear);
                         if (!z || !std::isfinite(static_cast<float>(*z)))
                             return {DrawStatus::RasterFailed};
-                        const Word index = static_cast<Word>((std::uint64_t{static_cast<Word>(pixel.y)} *
-                            raster.width + static_cast<Word>(pixel.x)) * samples + sample);
-                        events.push_back({events.size(), index, {static_cast<float>(*z), true,
-                            triangle.raster.positive_winding == raster.clip.front_positive}, *shader});
+                        const Word index = static_cast<Word>(
+                            (std::uint64_t{static_cast<Word>(pixel.y)} * raster.width +
+                             static_cast<Word>(pixel.x)) *
+                                samples +
+                            sample);
+                        events.push_back(
+                            {events.size(),
+                             index,
+                             {static_cast<float>(*z), true,
+                              triangle.raster.positive_winding == raster.clip.front_positive},
+                             *shader});
                     }
                 }
             }
@@ -428,8 +467,10 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
 
 template <typename Backend>
 DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& vs,
-    const FragmentStage& fs, const DrawRasterState& raster, const Fragment::MergerState& merger,
-    std::span<Fragment::SampleState> framebuffer, Backend& backend, DrawLimits limits = {}) {
+                               const FragmentStage& fs, const DrawRasterState& raster,
+                               const Fragment::MergerState& merger,
+                               std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                               DrawLimits limits = {}) {
     if (plan.status != DrawStatus::Success)
         return {plan.status};
     if (!ReplayShaderAdmissible(vs.code, false) || vs.code.size() > limits.instructions ||
@@ -439,9 +480,9 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         return {DrawStatus::CapacityExceeded};
     Word seen = 0;
     for (Word target : vs.parameters) {
-        if (target < 32 || target >= 64 || (seen & (1u << (target-32))))
+        if (target < 32 || target >= 64 || (seen & (1u << (target - 32))))
             return {DrawStatus::InvalidInput};
-        seen |= 1u << (target-32);
+        seen |= 1u << (target - 32);
     }
     std::vector<VertexOutput> outputs;
     outputs.reserve(plan.vertices.size());
@@ -449,23 +490,23 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
     while (outputs.size() < plan.vertices.size()) {
         const auto first = outputs.size();
         Word count = 1;
-        while (count < Virtual::Width && first+count < plan.vertices.size() &&
-               plan.vertices[first+count].identity == plan.vertices[first].identity)
+        while (count < Virtual::Width && first + count < plan.vertices.size() &&
+               plan.vertices[first + count].identity == plan.vertices[first].identity)
             ++count;
-        const auto invocations = std::span{plan.vertices}.subspan(first,count);
-        auto group = PrepareVertexWave(invocations,vs);
+        const auto invocations = std::span{plan.vertices}.subspan(first, count);
+        auto group = PrepareVertexWave(invocations, vs);
         if (!group)
             return {DrawStatus::ShaderFailed};
-        const auto packed = backend.Execute(*group,vs.code,limits.instructions);
+        const auto packed = backend.Execute(*group, vs.code, limits.instructions);
         if (!packed)
             return {DrawStatus::ShaderFailed};
         for (Word lane = 0; lane < count; ++lane) {
-            const auto pos = ReadTarget(*packed,count,lane,12);
+            const auto pos = ReadTarget(*packed, count, lane, 12);
             if (!pos || pos->written != 15)
                 return {DrawStatus::ShaderFailed};
-            VertexOutput out{invocations[lane].identity,pos->values,{}};
+            VertexOutput out{invocations[lane].identity, pos->values, {}};
             for (Word target : vs.parameters) {
-                const auto p = ReadTarget(*packed,count,lane,target);
+                const auto p = ReadTarget(*packed, count, lane, target);
                 if (!p)
                     return {DrawStatus::ShaderFailed};
                 out.parameters.push_back(*p);
@@ -474,8 +515,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         }
         ++waves;
     }
-    auto result = ExecuteTriangleFragments(outputs,plan.primitives,fs,raster,merger,
-                                           framebuffer,backend,limits);
+    auto result = ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
+                                           framebuffer, backend, limits);
     result.vertex_waves = waves;
     return result;
 }
