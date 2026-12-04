@@ -336,7 +336,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     ResetBindings(false);
 }
 
-bool Rasterizer::TryVirtualCompute() {
+bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     namespace V = Shader::Virtual;
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
@@ -346,7 +346,8 @@ bool Rasterizer::TryVirtualCompute() {
     if (instance.SubgroupSize() == V::Width ||
         (instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute) ||
         EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
-        !cs.Address<u32*>() || !cs.dim_x || !cs.dim_y || !cs.dim_z || cs.start_x || cs.start_y ||
+        !cs.Address<u32*>() || (!indirect_address && (!cs.dim_x || !cs.dim_y || !cs.dim_z)) ||
+        cs.start_x || cs.start_y ||
         cs.start_z || cs.dispatch_initiator != 1 || cs.settings.scratch_en ||
         cs.settings.num_user_regs > cs.user_data.size() ||
         (cs.num_thread_x.partial && cs.num_thread_x.partial != cs.num_thread_x.full) ||
@@ -354,7 +355,7 @@ bool Rasterizer::TryVirtualCompute() {
         (cs.num_thread_z.partial && cs.num_thread_z.partial != cs.num_thread_z.full)) {
         return false;
     }
-    const std::array<u32, 3> dimensions{cs.dim_x, cs.dim_y, cs.dim_z};
+    std::array<u32, 3> dimensions{cs.dim_x, cs.dim_y, cs.dim_z};
     const auto limits = instance.GetPhysicalDevice().getProperties().limits;
     const auto params = AmdGpu::GetParams(cs);
     if (params.code.empty() || params.code.size() > 4096) {
@@ -488,6 +489,46 @@ bool Rasterizer::TryVirtualCompute() {
     const auto& code_words = virtual_compute_code->packed;
     if (!group_words || code_words.empty()) {
         return false;
+    }
+    if (indirect_address) {
+        // Fetch GPU-visible arguments only after static admission. Never
+        // infer the dimensions from stale CPU memory or modify guest registers.
+        Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+        if (!IsMapped(indirect_address, sizeof(dimensions))) {
+            return false;
+        }
+        auto& pool = runtime.GetStagingPool();
+        const auto args = pool.Request(sizeof(dimensions), VideoCore::MemoryType::HostCached,
+                                       4, true);
+        struct ReleaseArgs {
+            StagingBufferPool& pool;
+            StagingBufferRef ref;
+            ~ReleaseArgs() {
+                pool.FreeDeferred(ref);
+            }
+        } release_args{pool, args};
+        if (!args.mapped) {
+            return false;
+        }
+        const auto [source, source_offset] = buffer_cache.ObtainBuffer(
+            indirect_address, sizeof(dimensions), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+        const vk::BufferCopy copy{.srcOffset = source_offset, .dstOffset = args.offset,
+                                  .size = sizeof(dimensions)};
+        runtime.CopyBuffer(source, args.buffer, std::span{&copy, 1});
+        const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+        const vk::DependencyInfo dependency{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+        scheduler.CommandBuffer().pipelineBarrier2(dependency);
+        scheduler.Finish();
+        args.Invalidate();
+        std::memcpy(dimensions.data(), args.mapped, sizeof(dimensions));
+        if (!dimensions[0] || !dimensions[1] || !dimensions[2]) {
+            // A zero-dimensional indirect dispatch has no invocations.
+            DebugState.IncDispatch();
+            return true;
+        }
     }
     // The memory ceiling now bounds a batch rather than the guest dispatch.
     const auto batches = V::PlanComputeBatches(
@@ -749,6 +790,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
+    if (size == 3 * sizeof(u32) && address <= std::numeric_limits<VAddr>::max() - offset &&
+        (address + offset) != 0 && TryVirtualCompute(address + offset)) {
+        return;
+    }
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
