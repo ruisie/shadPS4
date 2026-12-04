@@ -294,8 +294,9 @@ bool TryLowerReduction(IR::Inst& root, const Reduction& reduction,
 // Recognize the entire five-step xor butterfly, not arbitrary lane reads.
 // Partitioning the worklist per native subgroup is a compatibility path,
 // not general cross-subgroup wave64 communication.
-bool TryLowerFragmentMin(IR::Inst& root) {
-    if (root.GetOpcode() != IR::Opcode::UMin32) {
+bool TryLowerGraphicsWorklistReduction(IR::Inst& root) {
+    const auto op = root.GetOpcode();
+    if (op != IR::Opcode::UMin32 && op != IR::Opcode::BitwiseOr32) {
         return false;
     }
     const auto* left = Producer(root.Arg(0), IR::Opcode::ReadLane);
@@ -314,7 +315,7 @@ bool TryLowerFragmentMin(IR::Inst& root) {
     IR::Value source = left->Arg(0);
     u32 masks = 0;
     for (u32 step = 0; step < 5; ++step) {
-        const auto* min = Producer(source, IR::Opcode::UMin32);
+        const auto* min = Producer(source, op);
         if (!min || min->GetParent() != root.GetParent()) {
             return false;
         }
@@ -344,20 +345,24 @@ bool TryLowerFragmentMin(IR::Inst& root) {
     }
     auto* block = root.GetParent();
     const auto point = IR::Block::InstructionList::s_iterator_to(root);
-    const auto result = block->PrependNewInst(point, IR::Opcode::GroupUMin32, {source});
+    const auto group_op = op == IR::Opcode::UMin32 ? IR::Opcode::GroupUMin32
+                                                 : IR::Opcode::GroupBitwiseOr32;
+    const auto result = block->PrependNewInst(point, group_op, {source});
     root.ReplaceUsesWithAndRemove(IR::Value{&*result});
-    LOG_INFO(Render_Recompiler, "Partitioning complete fragment half-wave minimum on wave32");
+    LOG_INFO(Render_Recompiler, "Partitioning graphics worklist {} on wave32", op);
     return true;
 }
 
 } // Anonymous namespace
 
 void WaveReductionPass(IR::Program& program, const Profile& profile) {
-    if (program.info.hw_stage == HwStage::Fragment && profile.subgroup_size == 32 &&
-        profile.supports_fragment_subgroup_arithmetic) {
+    const bool graphics_arithmetic =
+        (program.info.hw_stage == HwStage::Fragment && profile.supports_fragment_subgroup_arithmetic) ||
+        (program.info.hw_stage == HwStage::Vertex && profile.supports_vertex_subgroup_arithmetic);
+    if (profile.subgroup_size == 32 && graphics_arithmetic) {
         for (auto* block : program.blocks) {
             for (auto& inst : block->Instructions()) {
-                TryLowerFragmentMin(inst);
+                TryLowerGraphicsWorklistReduction(inst);
             }
         }
         return;

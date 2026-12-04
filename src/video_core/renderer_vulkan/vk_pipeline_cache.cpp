@@ -401,6 +401,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .force_compute_wave64 = instance.IsSubgroupSize64Supported(),
         .supports_compute_subgroup_arithmetic = instance.IsComputeSubgroupArithmeticSupported(),
         .supports_fragment_subgroup_arithmetic = instance.IsFragmentSubgroupArithmeticSupported(),
+        .supports_vertex_subgroup_arithmetic = instance.IsVertexSubgroupArithmeticSupported(),
     };
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",

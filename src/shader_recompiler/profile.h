@@ -61,6 +61,7 @@ struct Profile {
     bool force_compute_wave64{};
     bool supports_compute_subgroup_arithmetic{};
     bool supports_fragment_subgroup_arithmetic{};
+    bool supports_vertex_subgroup_arithmetic{};
 
     constexpr Profile ForCompute() const {
         Profile result = *this;

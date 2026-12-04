@@ -578,6 +578,13 @@ static bool EmitComputeOffsetBitFieldUExtract(Xbyak::CodeGenerator& c, Xbyak::Re
 
 static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
     switch (inst->GetOpcode()) {
+    case IR::Opcode::ReadLane:
+    case IR::Opcode::ReadFirstLane:
+    case IR::Opcode::GroupUMin32:
+    case IR::Opcode::GroupUMax32:
+    case IR::Opcode::GroupBitwiseOr32:
+    case IR::Opcode::GroupBitwiseAnd32:
+    case IR::Opcode::Phi:
     case IR::Opcode::GetUserData:
     case IR::Opcode::ReadConst:
     case IR::Opcode::ReadConstBuffer:
@@ -600,6 +607,56 @@ static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
     }
 }
 
+// A CPU walker cannot evaluate a genuinely lane-dependent address. Accept
+// an exchange/reduction only if its input is already provably the same on
+// every lane; accept a phi only if all incoming values are identical.
+static bool IsWalkerUniform(IR::Value value, PassInfo& pass_info, u32 depth = 0) {
+    if (value.IsImmediate()) {
+        return value.Type() == IR::Type::U32;
+    }
+    if (depth >= 32) {
+        return false;
+    }
+    auto* inst = value.TryInst();
+    if (!inst) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+        return true;
+    case IR::Opcode::ReadConst:
+    case IR::Opcode::ReadConstBuffer:
+        return GetFlatbufOffset(pass_info.DeduplicateInstruction(inst)) != 0;
+    case IR::Opcode::ReadLane:
+    case IR::Opcode::ReadFirstLane:
+    case IR::Opcode::GroupUMin32:
+    case IR::Opcode::GroupUMax32:
+    case IR::Opcode::GroupBitwiseOr32:
+    case IR::Opcode::GroupBitwiseAnd32:
+        return IsWalkerUniform(inst->Arg(0), pass_info, depth + 1);
+    case IR::Opcode::Phi:
+        if (inst->NumArgs() == 0) {
+            return false;
+        }
+        for (size_t i = 1; i < inst->NumArgs(); ++i) {
+            if (inst->Arg(i) != inst->Arg(0)) {
+                return false;
+            }
+        }
+        return IsWalkerUniform(inst->Arg(0), pass_info, depth + 1);
+    default:
+        if (!IsAllowedOffsetInstruction(inst)) {
+            return false;
+        }
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            if (!IsWalkerUniform(inst->Arg(i), pass_info, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
                           const IR::Value& off_dw) {
     ASSERT(reg != ecx && reg != edx);
@@ -612,6 +669,19 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
     }
     auto inst = off_dw.Inst();
     switch (inst->GetOpcode()) {
+    case IR::Opcode::ReadLane:
+    case IR::Opcode::ReadFirstLane:
+    case IR::Opcode::GroupUMin32:
+    case IR::Opcode::GroupUMax32:
+    case IR::Opcode::GroupBitwiseOr32:
+    case IR::Opcode::GroupBitwiseAnd32:
+    case IR::Opcode::Phi:
+        if (IsWalkerUniform(off_dw, pass_info)) {
+            return ComputeOffset(c, reg, pass_info, inst->Arg(0));
+        }
+        LOG_ERROR(Render_Recompiler, "SRT offset depends on runtime lane or control flow: {}",
+                  magic_enum::enum_name(inst->GetOpcode()));
+        return false;
     case IR::Opcode::GetUserData:
         c.mov(reg, ptr[rsi + (static_cast<u32>(inst->Arg(0).ScalarReg()) << 2)]);
         return true;
