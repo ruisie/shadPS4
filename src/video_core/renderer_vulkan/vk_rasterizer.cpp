@@ -509,9 +509,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto& ds = regs.depth_shader_control;
     const auto& vp = regs.viewport_control;
     const bool tessellated = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
+    const bool geometry = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
     // Candidate adapter: bounded single-sample attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
-    if ((!tessellated && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
+    if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
         regs.vgt_strmout_config.raw || !regs.num_indices || regs.num_indices > 4096 ||
         regs.num_instances.NumInstances() > 16 ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
@@ -739,7 +740,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     }
     const auto compile =
         [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm, bool fragment,
-                              std::optional<V::TessFactorTarget> factor = {}) -> V::CompileResult {
+                              std::optional<V::TessFactorTarget> factor = {},
+                              std::optional<V::GeometryRingLayout> ring = {}) -> V::CompileResult {
         if (!pgm.Address<u32*>() || pgm.settings.scratch_en ||
             pgm.settings.num_user_regs > pgm.user_data.size()) {
             return {};
@@ -775,7 +777,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return V::CompileVirtualProgram(decoded,
                                         static_cast<u32>(pgm.settings.fp_round_mode32) |
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
-                                        fragment, fragment ? packed_fp16_targets : 0, factor);
+                                        fragment, fragment ? packed_fp16_targets : 0, factor, {}, ring);
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
@@ -784,7 +786,70 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;
     }
-    const auto vs = compile(regs.vs_program, false), fs = compile(regs.ps_program, true);
+    std::vector<V::GeometryCopyAttribute> copy_attributes;
+    std::optional<V::GeometryRingLayout> es_ring, gs_ring;
+    u32 gs_input_mask = 0, gs_output_mask = 0;
+    constexpr u32 gs_input_slot = 120, gs_output_slot = 124;
+    if (geometry) {
+        const u32 input_components = regs.vgt_esgs_ring_itemsize;
+        const u32 output_components = regs.vgt_gs_vert_itemsize[0];
+        const u32 max_vertices = regs.vgt_gs_max_vert_out;
+        if (regs.vgt_gs_mode.onchip || regs.vgt_gs_mode.es_passthru ||
+            regs.vgt_gs_instance_cnt.IsEnabled() ||
+            regs.vgt_gs_out_prim_type.GetPrimitiveType(0) !=
+                AmdGpu::GsOutputPrimitiveType::TriangleStrip ||
+            input_components < 4 || input_components > 132 || input_components % 4 ||
+            !output_components || output_components > 132 || !max_vertices || max_vertices > 256 ||
+            regs.vgt_gs_vert_itemsize[1] || regs.vgt_gs_vert_itemsize[2] ||
+            regs.vgt_gs_vert_itemsize[3] || !regs.vs_program.Address<u32*>())
+            return false;
+        const auto copy = AmdGpu::GetParams(regs.vs_program);
+        if (copy.code.empty() || copy.code.size() > 4096)
+            return false;
+        Shader::Gcn::GcnCodeSlice slice(copy.code.data(), copy.code.data() + copy.code.size());
+        Shader::Gcn::GcnDecodeContext decoder;
+        std::vector<Shader::Gcn::GcnInst> decoded;
+        while (!slice.atEnd())
+            decoded.push_back(decoder.decodeInstruction(slice));
+        auto mapping = V::ParseVirtualGeometryCopy(decoded);
+        if (!mapping)
+            return false;
+        copy_attributes = std::move(*mapping);
+        std::array<u32, 64> written{};
+        for (const auto& attr : copy_attributes) {
+            if (attr.target >= written.size() || attr.component >= 4 ||
+                attr.byte_offset % (max_vertices * 64) ||
+                attr.byte_offset / (max_vertices * 64) >= output_components)
+                return false;
+            written[attr.target] |= 1u << attr.component;
+        }
+        if (written[12] != 15)
+            return false;
+        for (u32 t = 32; t < 64; ++t) {
+            if (written[t] && written[t] != 15)
+                return false;
+            if (written[t])
+                gs_output_mask |= 1u << (t - 32);
+        }
+        const u32 count = input_components / 4 - 1;
+        gs_input_mask = count == 32 ? ~u32{0} : (1u << count) - 1;
+        es_ring = V::GeometryRingLayout{true, input_components, 0, 0, 0, 0, {}};
+        gs_ring = V::GeometryRingLayout{false, input_components, gs_input_slot, gs_output_slot,
+                                        max_vertices, output_components, copy_attributes};
+    }
+    const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
+    const auto vs = compile(vertex_program, false, {}, es_ring);
+    const auto fs = compile(regs.ps_program, true);
+    V::CompileResult gs;
+    if (geometry) {
+        gs = compile(regs.gs_program, false, {}, gs_ring);
+        if (!gs || !gs.geometry_read_sgpr || !gs.geometry_write_sgpr ||
+            !vs.geometry_write_sgpr || gs.writes_buffer ||
+            !R::ReplayShaderAdmissible(gs.code, false, {}, true, R::LocalMemoryAccess::None,
+                                       false, true) ||
+            ((gs.buffer_mask | gs.image_mask | (gs.image_mask << 1)) & 0xc0000000u))
+            return false;
+    }
     V::CompileResult ls, hs;
     std::optional<R::FactorSurface> factor_surface;
     if (tessellated) {
@@ -900,11 +965,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                                      ? R::FragmentBuiltin::FrontFaceInteger
                                      : R::FragmentBuiltin::FrontFaceFloat);
     builtin(addr.sample_coverage_ena, R::FragmentBuiltin::Coverage);
+    std::vector<u32> es_parameters;
+    if (geometry) {
+        for (u32 t : parameters)
+            if (t < 32 || t >= 64 || !(gs_output_mask & (1u << (t - 32))))
+                return false;
+        for (u32 t = 0; t < 32; ++t)
+            if (gs_input_mask & (1u << t))
+                es_parameters.push_back(t + 32);
+    }
     R::VertexStage vertex{
         vs.code,
-        std::span{regs.vs_program.user_data}.first(regs.vs_program.settings.num_user_regs),
-        parameters,
-        regs.vs_program.settings.vgpr_comp_cnt,
+        std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs),
+        geometry ? std::span<const u32>{es_parameters} : std::span<const u32>{parameters},
+        vertex_program.settings.vgpr_comp_cnt,
         regs.vgt_instance_step_rate_0,
         regs.vgt_instance_step_rate_1};
     R::FragmentStage fragment{
@@ -1046,7 +1120,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
         std::vector<u32> storage;
     };
-    Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers;
+    Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers, geometry_buffers;
     const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
                               Snapshot& result) {
         constexpr u64 max_bytes = 4 * 1024 * 1024;
@@ -1209,6 +1283,16 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     }
     vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
     fragment.resources = {fragment_buffers.bindings, fragment_buffers.storage};
+    R::GeometryStage geometry_stage{};
+    if (geometry) {
+        const auto user = std::span{regs.gs_program.user_data}.first(
+            regs.gs_program.settings.num_user_regs);
+        if (!snapshot(gs, user, geometry_buffers))
+            return false;
+        geometry_stage = {gs.code, user, gs_input_mask, gs_output_mask,
+                          gs_input_slot, gs_output_slot, regs.vgt_gs_max_vert_out,
+                          {geometry_buffers.bindings, geometry_buffers.storage}, draw.last_provoking};
+    }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
     if (tessellated) {
@@ -1376,8 +1460,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                             ? R::ExecutePatchTriangleDraw(patch_work, vs.code, parameters,
                                                           vertex.resources, fragment, raster, merge,
                                                           framebuffer, backend, false, bounds)
-                            : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge,
-                                                     framebuffer, backend, bounds);
+                            : geometry
+                                ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage,
+                                    fragment, raster, merge, framebuffer, backend, bounds)
+                                : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge,
+                                                         framebuffer, backend, bounds);
     if (result.status != R::DrawStatus::Success) {
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;

@@ -650,24 +650,30 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
     return result;
 }
 
+struct VertexEvaluation {
+    DrawStatus status = DrawStatus::Success;
+    std::vector<VertexOutput> outputs;
+    Word waves{};
+};
+
 template <typename Backend>
-DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& vs,
-                               const FragmentStage& fs, const DrawRasterState& raster,
-                               const Fragment::MergerState& merger,
-                               std::span<Fragment::SampleState> framebuffer, Backend& backend,
-                               DrawLimits limits = {}) {
+VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexStage& vs,
+                                     Backend& backend, DrawLimits limits = {}) {
+    const auto fail = [](DrawStatus status) {
+        return VertexEvaluation{status, {}, 0};
+    };
     if (plan.status != DrawStatus::Success)
-        return {plan.status};
+        return fail(plan.status);
     if (!ReplayShaderAdmissible(vs.code, false, {}, true) ||
         !ReadOnlyBuffersAdmissible(vs.code, vs.resources) || vs.code.size() > limits.instructions ||
         vs.parameters.size() > 32)
-        return {DrawStatus::UnsupportedStage};
+        return fail(DrawStatus::UnsupportedStage);
     if (plan.vertices.size() > limits.vertices || plan.primitives.size() > limits.primitives)
-        return {DrawStatus::CapacityExceeded};
+        return fail(DrawStatus::CapacityExceeded);
     Word seen = 0;
     for (Word target : vs.parameters) {
         if (target < 32 || target >= 64 || (seen & (1u << (target - 32))))
-            return {DrawStatus::InvalidInput};
+            return fail(DrawStatus::InvalidInput);
         seen |= 1u << (target - 32);
     }
     std::vector<VertexOutput> outputs;
@@ -682,33 +688,44 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         const auto invocations = std::span{plan.vertices}.subspan(first, count);
         auto group = PrepareVertexWave(invocations, vs);
         if (!group)
-            return {DrawStatus::ShaderFailed};
+            return fail(DrawStatus::ShaderFailed);
         const auto packed = backend.Execute(*group, vs.code, limits.instructions, vs.resources);
         if (!packed)
-            return {DrawStatus::ShaderFailed};
+            return fail(DrawStatus::ShaderFailed);
         for (Word lane = 0; lane < count; ++lane) {
             const auto pos = ReadTarget(*packed, count, lane, 12);
             if (!pos || pos->written != 15)
-                return {DrawStatus::ShaderFailed};
+                return fail(DrawStatus::ShaderFailed);
             VertexOutput out{invocations[lane].identity, pos->values, {}};
             for (Word target : vs.parameters) {
                 const auto p = ReadTarget(*packed, count, lane, target);
                 if (!p)
-                    return {DrawStatus::ShaderFailed};
+                    return fail(DrawStatus::ShaderFailed);
                 out.parameters.push_back(*p);
             }
             outputs.push_back(std::move(out));
         }
         ++waves;
     }
-    auto result = ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
-                                           framebuffer, backend, limits);
-    result.vertex_waves = waves;
+    return {DrawStatus::Success, std::move(outputs), waves};
+}
+
+template <typename Backend>
+DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& vs,
+                               const FragmentStage& fs, const DrawRasterState& raster,
+                               const Fragment::MergerState& merger,
+                               std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                               DrawLimits limits = {}) {
+    auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
+    if (evaluated.status != DrawStatus::Success)
+        return {evaluated.status};
+    auto result = ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster,
+                                           merger, framebuffer, backend, limits);
+    result.vertex_waves = evaluated.waves;
     return result;
 }
 
-// Explicit normalized geometry stage. Raw ES/GS ring lowering remains a
-// separate admission boundary. Triangle strips are expanded in invocation
+// Explicit normalized geometry stage. Triangle strips are expanded in invocation
 // and emission order; Cut resets parity without joining adjacent strips.
 struct GeometryStage {
     std::span<const Virtual::Instruction> code;
@@ -719,6 +736,7 @@ struct GeometryStage {
     Word output_slot{};
     Word max_vertices{};
     ReadOnlyBufferSet resources{};
+    bool last_provoking = true;
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -840,10 +858,14 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                     std::array<Word, 3> tri{pending[(length - 3) % 3],
                                             pending[(length - 2) % 3],
                                             pending[(length - 1) % 3]};
-                    if ((length - 3) & 1u)
+                    Word provoking = gs.last_provoking ? 2 : 0;
+                    if ((length - 3) & 1u) {
                         std::swap(tri[0], tri[1]);
+                        if (!gs.last_provoking)
+                            provoking = 1;
+                    }
                     result.primitives.push_back({identity,
-                        static_cast<Word>(result.primitives.size()), 3, tri, 2});
+                        static_cast<Word>(result.primitives.size()), 3, tri, provoking});
                 }
                 if (cut)
                     length = 0;
@@ -867,6 +889,22 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
         return {geometry.status};
     return ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster,
                                     merger, framebuffer, backend, limits);
+}
+
+template <typename Backend>
+DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexStage& vs,
+                                      const GeometryStage& gs, const FragmentStage& fs,
+                                      const DrawRasterState& raster,
+                                      const Fragment::MergerState& merger,
+                                      std::span<Fragment::SampleState> framebuffer,
+                                      Backend& backend, DrawLimits limits = {}) {
+    auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
+    if (evaluated.status != DrawStatus::Success)
+        return {evaluated.status};
+    auto result = ExecuteGeometryTriangleDraw(evaluated.outputs, plan.primitives, gs, fs,
+                                               raster, merger, framebuffer, backend, false, limits);
+    result.vertex_waves = evaluated.waves;
+    return result;
 }
 
 // Execute a prepared tessellation invocation plan with explicit guest TES
