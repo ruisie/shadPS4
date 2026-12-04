@@ -22,8 +22,10 @@ constexpr Word FlushInput(Word x, Word mode) {
     return (mode & 4u) == 0 && (x & Infinity) == 0 ? x & Sign : x;
 }
 constexpr Word ShiftJam(Word x, unsigned n) {
-    if (!n) return x;
-    if (n >= 32) return Word{x != 0};
+    if (!n)
+        return x;
+    if (n >= 32)
+        return Word{x != 0};
     return (x >> n) | Word{(x << (32 - n)) != 0};
 }
 constexpr Word RoundPack(Word sign, int exp, Word sig, Word mode) {
@@ -34,17 +36,18 @@ constexpr Word RoundPack(Word sign, int exp, Word sig, Word mode) {
     const Word remainder = sig & 7u;
     Word rounded = sig >> 3;
     const Word rounding = mode & 3u;
-    const bool up = rounding == 0 ? (remainder > 4 || (remainder == 4 && (rounded & 1u))) :
-                    rounding == 1 ? (sign == 0 && remainder != 0) :
-                    rounding == 2 ? (sign != 0 && remainder != 0) : false;
+    const bool up = rounding == 0   ? (remainder > 4 || (remainder == 4 && (rounded & 1u)))
+                    : rounding == 1 ? (sign == 0 && remainder != 0)
+                    : rounding == 2 ? (sign != 0 && remainder != 0)
+                                    : false;
     rounded += Word{up};
     if (rounded >= 0x1000000u) {
         rounded >>= 1;
         ++exp;
     }
     if (exp >= 255) {
-        const bool inf = rounding == 0 || (rounding == 1 && sign == 0) ||
-                         (rounding == 2 && sign != 0);
+        const bool inf =
+            rounding == 0 || (rounding == 1 && sign == 0) || (rounding == 2 && sign != 0);
         return sign | (inf ? Infinity : Infinity - 1);
     }
     if (exp == 1 && rounded < 0x800000u) {
@@ -76,7 +79,8 @@ constexpr Word Add(Word a, Word b, Word mode) {
         }
     } else {
         sig = sa - sb;
-        if (!sig) return (mode & 3u) == 2 ? Sign : 0;
+        if (!sig)
+            return (mode & 3u) == 2 ? Sign : 0;
         while (sig < 0x4000000u && ea > 1) {
             sig <<= 1;
             --ea;
@@ -89,11 +93,18 @@ constexpr Word Mul(Word a, Word b, Word mode) {
     int ea = static_cast<int>((a >> 23) & 255u), eb = static_cast<int>((b >> 23) & 255u);
     Word sa = (a & Fraction) | (ea ? 0x800000u : 0);
     Word sb = (b & Fraction) | (eb ? 0x800000u : 0);
-    if (!sa || !sb) return sign;
+    if (!sa || !sb)
+        return sign;
     ea = ea ? ea : 1;
     eb = eb ? eb : 1;
-    while (sa < 0x800000u) { sa <<= 1; --ea; }
-    while (sb < 0x800000u) { sb <<= 1; --eb; }
+    while (sa < 0x800000u) {
+        sa <<= 1;
+        --ea;
+    }
+    while (sb < 0x800000u) {
+        sb <<= 1;
+        --eb;
+    }
     const std::uint64_t product = std::uint64_t{sa} * sb;
     const bool high = (product & (std::uint64_t{1} << 47)) != 0;
     const unsigned shift = high ? 21 : 20;
@@ -104,8 +115,7 @@ constexpr Word Mul(Word a, Word b, Word mode) {
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
     a = FlushInput(a, mode);
     b = FlushInput(b, mode);
-    return f == Function::Mul ? Mul(a, b, mode) :
-           Add(a, f == Function::Sub ? b ^ Sign : b, mode);
+    return f == Function::Mul ? Mul(a, b, mode) : Add(a, f == Function::Sub ? b ^ Sign : b, mode);
 }
 
 } // namespace Shader::Virtual::Float32

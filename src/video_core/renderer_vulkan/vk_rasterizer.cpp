@@ -347,9 +347,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         (instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute) ||
         EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
         !cs.Address<u32*>() || (!indirect_address && (!cs.dim_x || !cs.dim_y || !cs.dim_z)) ||
-        cs.start_x || cs.start_y ||
-        cs.start_z || cs.dispatch_initiator != 1 || cs.settings.scratch_en ||
-        cs.settings.num_user_regs > cs.user_data.size() ||
+        cs.start_x || cs.start_y || cs.start_z || cs.dispatch_initiator != 1 ||
+        cs.settings.scratch_en || cs.settings.num_user_regs > cs.user_data.size() ||
         (cs.num_thread_x.partial && cs.num_thread_x.partial != cs.num_thread_x.full) ||
         (cs.num_thread_y.partial && cs.num_thread_y.partial != cs.num_thread_y.full) ||
         (cs.num_thread_z.partial && cs.num_thread_z.partial != cs.num_thread_z.full)) {
@@ -393,8 +392,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::LdsAtomicAdd32 ||
                inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32 ||
-               inst.op == V::Op::LdsWideAccess ||
-               inst.op == V::Op::BufferAtomic32;
+               inst.op == V::Op::LdsWideAccess || inst.op == V::Op::BufferAtomic32;
     });
     if (!wave_sensitive || std::ranges::any_of(compiled.code, [](const auto& inst) {
             return inst.op == V::Op::Export;
@@ -499,8 +497,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             return false;
         }
         auto& pool = runtime.GetStagingPool();
-        const auto args = pool.Request(sizeof(dimensions), VideoCore::MemoryType::HostCached,
-                                       4, true);
+        const auto args =
+            pool.Request(sizeof(dimensions), VideoCore::MemoryType::HostCached, 4, true);
         struct ReleaseArgs {
             StagingBufferPool& pool;
             StagingBufferRef ref;
@@ -513,8 +511,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         }
         const auto [source, source_offset] = buffer_cache.ObtainBuffer(
             indirect_address, sizeof(dimensions), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-        const vk::BufferCopy copy{.srcOffset = source_offset, .dstOffset = args.offset,
-                                  .size = sizeof(dimensions)};
+        const vk::BufferCopy copy{
+            .srcOffset = source_offset, .dstOffset = args.offset, .size = sizeof(dimensions)};
         runtime.CopyBuffer(source, args.buffer, std::span{&copy, 1});
         const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
                                          .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -532,9 +530,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         }
     }
     // The memory ceiling now bounds a batch rather than the guest dispatch.
-    const auto batches = V::PlanComputeBatches(
-        dimensions, group_words, static_cast<u32>(resources.size()), bytes,
-        std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange));
+    const auto batches =
+        V::PlanComputeBatches(dimensions, group_words, static_cast<u32>(resources.size()), bytes,
+                              std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange));
     if (!batches || code_words.size() * sizeof(u32) > limits.maxStorageBufferRange) {
         return false;
     }
@@ -567,8 +565,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         }
     }
     const u32 acyclic_steps = static_cast<u32>(compiled.code.size()) * G::WaveCount(invocations);
-    const u32 slices = has_backedge ? max_loop_slices :
-                       std::max(1u, (acyclic_steps + slice_steps - 1) / slice_steps);
+    const u32 slices = has_backedge ? max_loop_slices
+                                    : std::max(1u, (acyclic_steps + slice_steps - 1) / slice_steps);
     // Explicit latency policy, not a guest architectural limitation.
     if (u64{group_count} * slices > max_serial_dispatches) {
         return false;
@@ -579,8 +577,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             const u32 xy = absolute / dimensions[0];
             const std::array<u32, 3> group_id{absolute % dimensions[0], xy % dimensions[1],
                                               xy / dimensions[1]};
-            auto group = V::PrepareCompute({local, group_id, cs.settings.tgid_enable,
-                cs.SharedMemSize(), std::span{cs.user_data}.first(cs.settings.num_user_regs)});
+            auto group =
+                V::PrepareCompute({local, group_id, cs.settings.tgid_enable, cs.SharedMemSize(),
+                                   std::span{cs.user_data}.first(cs.settings.num_user_regs)});
             if (!group) {
                 return false;
             }
@@ -596,9 +595,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     if (!virtual_compute) {
         auto kernel = std::make_unique<VirtualWaveReference>();
         auto result = kernel->Initialize(static_cast<VkDevice>(instance.GetDevice()),
-                                          VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
-                                          static_cast<VkPhysicalDeviceLimits>(limits),
-                                          VIRTUAL_WAVE_COOPERATIVE_COMP, true);
+                                         VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+                                         static_cast<VkPhysicalDeviceLimits>(limits),
+                                         VIRTUAL_WAVE_COOPERATIVE_COMP, true);
         if (result != VK_SUCCESS) {
             kernel = std::make_unique<VirtualWaveReference>();
             result = kernel->Initialize(static_cast<VkDevice>(instance.GetDevice()),
@@ -684,9 +683,15 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                                     .dstStageMask = vk::PipelineStageFlagBits2::eHost,
                                     .dstAccessMask = vk::AccessFlagBits2::eHostRead};
     const vk::DependencyInfo output_dep{.memoryBarrierCount = 1, .pMemoryBarriers = &output};
-    G::Dispatch dispatch{G::AbiVersion, batch_capacity, invocations, lds_words,
-                         static_cast<u32>(compiled.code.size()), slice_steps,
-                         static_cast<u32>(bytes / 4), 0, static_cast<u32>(resources.size())};
+    G::Dispatch dispatch{G::AbiVersion,
+                         batch_capacity,
+                         invocations,
+                         lds_words,
+                         static_cast<u32>(compiled.code.size()),
+                         slice_steps,
+                         static_cast<u32>(bytes / 4),
+                         0,
+                         static_cast<u32>(resources.size())};
     for (u32 first = 0; first < group_count;) {
         const u32 count = batches->Count(first);
         if (first != 0) {
@@ -722,7 +727,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             std::memcpy(&status, state.mapped + u64{index} * group_words * sizeof(u32),
                         sizeof(status));
             if (status != static_cast<u32>(V::Status::Halted)) {
-                LOG_WARNING(Render_Vulkan, "Virtual compute rejected shader {:#x}: group {} status {}",
+                LOG_WARNING(Render_Vulkan,
+                            "Virtual compute rejected shader {:#x}: group {} status {}",
                             params.hash, first + index, status);
                 return false;
             }

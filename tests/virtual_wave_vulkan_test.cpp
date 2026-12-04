@@ -860,7 +860,7 @@ int main(int argc, char** argv) {
             for (Word rtn : {0u,1u}) {
                 WorkgroupState group(64,8);
                 assert(group.InitializeLds(0,0xffffffffu));
-                assert(group.InitializeLds(1,0x80000000u));
+                assert(group.InitializeLds(4,0x80000000u));
                 auto& wave=group.Waves()[0];
                 wave.exec=LaneBit(0)|LaneBit(63);
                 for(Word lane:{0u,63u}) {

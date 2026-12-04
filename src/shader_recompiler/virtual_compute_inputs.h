@@ -21,11 +21,12 @@ struct ComputeBatchPlan {
 
 // Reuse bounded group-state storage across batches while retaining one
 // private resource snapshot for the entire dispatch.
-inline std::optional<ComputeBatchPlan>
-PlanComputeBatches(std::array<Word, 3> dimensions, Word group_words, Word bindings,
-                   std::uint64_t resource_bytes, std::uint64_t max_state_bytes) {
-    if (!group_words || !bindings || bindings > Gpu::MaxRawBuffers ||
-        !resource_bytes || resource_bytes % sizeof(Word)) {
+inline std::optional<ComputeBatchPlan> PlanComputeBatches(std::array<Word, 3> dimensions,
+                                                          Word group_words, Word bindings,
+                                                          std::uint64_t resource_bytes,
+                                                          std::uint64_t max_state_bytes) {
+    if (!group_words || !bindings || bindings > Gpu::MaxRawBuffers || !resource_bytes ||
+        resource_bytes % sizeof(Word)) {
         return std::nullopt;
     }
     std::uint64_t groups = 1;
@@ -41,8 +42,8 @@ PlanComputeBatches(std::array<Word, 3> dimensions, Word group_words, Word bindin
         group_bytes > max_state_bytes - resource_bytes - table_bytes) {
         return std::nullopt;
     }
-    const auto capacity = std::min(groups, (max_state_bytes - resource_bytes - table_bytes) /
-                                             group_bytes);
+    const auto capacity =
+        std::min(groups, (max_state_bytes - resource_bytes - table_bytes) / group_bytes);
     const auto resource_offset = capacity * group_bytes + table_bytes;
     return ComputeBatchPlan{static_cast<Word>(groups), static_cast<Word>(capacity), group_words,
                             resource_offset, resource_offset + resource_bytes};

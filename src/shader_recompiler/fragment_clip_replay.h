@@ -39,38 +39,58 @@ struct ClipResult {
 inline double PlaneDistance(const ClipVertex& v, Word plane, ClipDepth depth) {
     const auto& p = v.position;
     switch (plane) {
-    case 0: return p[3] + p[0];
-    case 1: return p[3] - p[0];
-    case 2: return p[3] + p[1];
-    case 3: return p[3] - p[1];
-    case 4: return depth == ClipDepth::ZeroToOne ? p[2] : p[3] + p[2];
-    default: return p[3] - p[2];
+    case 0:
+        return p[3] + p[0];
+    case 1:
+        return p[3] - p[0];
+    case 2:
+        return p[3] + p[1];
+    case 3:
+        return p[3] - p[1];
+    case 4:
+        return depth == ClipDepth::ZeroToOne ? p[2] : p[3] + p[2];
+    default:
+        return p[3] - p[2];
     }
 }
 
-inline ClipVertex ClipIntersection(const ClipVertex& a, const ClipVertex& b,
-                                   double da, double db, Word plane, ClipDepth depth) {
+inline ClipVertex ClipIntersection(const ClipVertex& a, const ClipVertex& b, double da, double db,
+                                   Word plane, ClipDepth depth) {
     const double wa = std::abs(db), wb = std::abs(da), sum = wa + wb;
     ClipVertex v;
-    for (Word k = 0; k < 4; ++k) v.position[k] = (wa*a.position[k] + wb*b.position[k])/sum;
-    for (Word k = 0; k < 3; ++k) v.basis[k] = (wa*a.basis[k] + wb*b.basis[k])/sum;
+    for (Word k = 0; k < 4; ++k)
+        v.position[k] = (wa * a.position[k] + wb * b.position[k]) / sum;
+    for (Word k = 0; k < 3; ++k)
+        v.basis[k] = (wa * a.basis[k] + wb * b.basis[k]) / sum;
     // Put the intersection exactly on the clipping plane. Symmetric edge
     // evaluation avoids a different endpoint when adjacent triangles reverse
     // the direction of the same edge.
     auto& p = v.position;
     switch (plane) {
-    case 0: p[0] = -p[3]; break;
-    case 1: p[0] = p[3]; break;
-    case 2: p[1] = -p[3]; break;
-    case 3: p[1] = p[3]; break;
-    case 4: p[2] = depth == ClipDepth::ZeroToOne ? 0.0 : -p[3]; break;
-    case 5: p[2] = p[3]; break;
+    case 0:
+        p[0] = -p[3];
+        break;
+    case 1:
+        p[0] = p[3];
+        break;
+    case 2:
+        p[1] = -p[3];
+        break;
+    case 3:
+        p[1] = p[3];
+        break;
+    case 4:
+        p[2] = depth == ClipDepth::ZeroToOne ? 0.0 : -p[3];
+        break;
+    case 5:
+        p[2] = p[3];
+        break;
     }
     return v;
 }
 
 inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Word provoking,
-                                 const Viewport& viewport, ClipOptions options = {}) {
+                                const Viewport& viewport, ClipOptions options = {}) {
     using Status = Fragment::RasterStatus;
     if (provoking >= 3 || static_cast<unsigned>(options.depth) > 1 ||
         static_cast<unsigned>(options.cull) > 3) {
@@ -79,21 +99,24 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
     std::vector<ClipVertex> polygon(3);
     std::array<double, 3> original_w{};
     for (Word v = 0; v < 3; ++v) {
-        if (original[v].patch != original[0].patch) return {Status::InvalidInput, {}};
+        if (original[v].patch != original[0].patch)
+            return {Status::InvalidInput, {}};
         for (Word c = 0; c < 4; ++c) {
             const double f = std::bit_cast<float>(original[v].position[c]);
-            if (!std::isfinite(f)) return {Status::InvalidInput, {}};
+            if (!std::isfinite(f))
+                return {Status::InvalidInput, {}};
             polygon[v].position[c] = f;
         }
         original_w[v] = polygon[v].position[3];
         polygon[v].basis[v] = 1.0;
     }
     for (Word plane = 0; plane < 6; ++plane) {
-        if (polygon.empty()) return {Status::Empty, {}};
+        if (polygon.empty())
+            return {Status::Empty, {}};
         std::vector<ClipVertex> next;
         const auto append = [&](const ClipVertex& v) {
-            if (next.empty() || next.back().position != v.position ||
-                next.back().basis != v.basis) next.push_back(v);
+            if (next.empty() || next.back().position != v.position || next.back().basis != v.basis)
+                next.push_back(v);
         };
         ClipVertex previous = polygon.back();
         double dp = PlaneDistance(previous, plane, options.depth);
@@ -102,77 +125,91 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
             if ((dp < 0) != (dc < 0)) {
                 append(ClipIntersection(previous, current, dp, dc, plane, options.depth));
             }
-            if (dc >= 0) append(current);
+            if (dc >= 0)
+                append(current);
             previous = current;
             dp = dc;
         }
         if (next.size() > 1 && next.front().position == next.back().position &&
-            next.front().basis == next.back().basis) next.pop_back();
-        if (next.size() > 12) return {Status::CapacityExceeded, {}};
+            next.front().basis == next.back().basis)
+            next.pop_back();
+        if (next.size() > 12)
+            return {Status::CapacityExceeded, {}};
         polygon = std::move(next);
     }
-    if (polygon.size() < 3 || options.cull == CullMode::Both) return {Status::Empty, {}};
+    if (polygon.size() < 3 || options.cull == CullMode::Both)
+        return {Status::Empty, {}};
     std::vector<Fragment::Vertex> projected;
     projected.reserve(polygon.size());
     for (const auto& v : polygon) {
         const auto& p = v.position;
-        if (p[3] <= 0.0) return {Status::InvalidInput, {}};
-        const double iw = 1.0/p[3];
-        const double sx = (p[0]*iw*viewport.scale_x+viewport.offset_x)*Fragment::Subpixel;
-        const double sy = (p[1]*iw*viewport.scale_y+viewport.offset_y)*Fragment::Subpixel;
-        const double sz = p[2]*iw*viewport.scale_z+viewport.offset_z;
+        if (p[3] <= 0.0)
+            return {Status::InvalidInput, {}};
+        const double iw = 1.0 / p[3];
+        const double sx = (p[0] * iw * viewport.scale_x + viewport.offset_x) * Fragment::Subpixel;
+        const double sy = (p[1] * iw * viewport.scale_y + viewport.offset_y) * Fragment::Subpixel;
+        const double sz = p[2] * iw * viewport.scale_z + viewport.offset_z;
         if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
-            std::abs(sx)>Fragment::CoordLimit || std::abs(sy)>Fragment::CoordLimit) {
+            std::abs(sx) > Fragment::CoordLimit || std::abs(sy) > Fragment::CoordLimit) {
             return {Status::InvalidInput, {}};
         }
-        projected.push_back({{std::llround(sx),std::llround(sy)},iw,sz});
+        projected.push_back({{std::llround(sx), std::llround(sy)}, iw, sz});
     }
     ClipResult result;
-    for (Word i = 1; i+1 < polygon.size(); ++i) {
-        auto raster = Fragment::SetupTriangle({projected[0],projected[i],projected[i+1]},0);
-        if (!raster) continue;
+    for (Word i = 1; i + 1 < polygon.size(); ++i) {
+        auto raster = Fragment::SetupTriangle({projected[0], projected[i], projected[i + 1]}, 0);
+        if (!raster)
+            continue;
         const bool front = raster->positive_winding == options.front_positive;
         if ((front && options.cull == CullMode::Front) ||
-            (!front && options.cull == CullMode::Back)) continue;
-        result.triangles.push_back({*raster,{polygon[0],polygon[i],polygon[i+1]},
-                                    original_w,provoking,i-1});
+            (!front && options.cull == CullMode::Back))
+            continue;
+        result.triangles.push_back(
+            {*raster, {polygon[0], polygon[i], polygon[i + 1]}, original_w, provoking, i - 1});
     }
-    if (result.triangles.empty()) result.status = Status::Empty;
+    if (result.triangles.empty())
+        result.status = Status::Empty;
     return result;
 }
 
 // Return interpolation coefficients in the original primitive (not in the
 // clipped triangle). No-perspective interpolation uses the original clip W
 // to convert the homogeneous edge basis into a screen-space basis.
-inline std::optional<std::array<double,3>>
-OriginalWeights(const ClippedTriangle& triangle, Fragment::Point p,
-                Fragment::Interpolation mode) {
-    std::array<double,3> result{};
-    if (triangle.provoking >= 3) return std::nullopt;
+inline std::optional<std::array<double, 3>> OriginalWeights(const ClippedTriangle& triangle,
+                                                            Fragment::Point p,
+                                                            Fragment::Interpolation mode) {
+    std::array<double, 3> result{};
+    if (triangle.provoking >= 3)
+        return std::nullopt;
     if (mode == Fragment::Interpolation::Flat) {
         result[triangle.provoking] = 1.0;
         return result;
     }
     if (mode != Fragment::Interpolation::Linear && mode != Fragment::Interpolation::Perspective)
         return std::nullopt;
-    const auto bary = Fragment::Barycentric(triangle.raster,p);
-    if (!bary) return std::nullopt;
+    const auto bary = Fragment::Barycentric(triangle.raster, p);
+    if (!bary)
+        return std::nullopt;
     double denominator = 0.0;
-    for (Word v=0;v<3;++v) {
+    for (Word v = 0; v < 3; ++v) {
         const auto& cv = triangle.vertices[v];
-        if (cv.position[3] <= 0.0) return std::nullopt;
-        const double factor = (*bary)[v]/cv.position[3];
+        if (cv.position[3] <= 0.0)
+            return std::nullopt;
+        const double factor = (*bary)[v] / cv.position[3];
         denominator += factor;
-        for (Word k=0;k<3;++k) {
-            result[k] += factor*cv.basis[k]*
-                         (mode==Fragment::Interpolation::Linear?triangle.original_w[k]:1.0);
+        for (Word k = 0; k < 3; ++k) {
+            result[k] += factor * cv.basis[k] *
+                         (mode == Fragment::Interpolation::Linear ? triangle.original_w[k] : 1.0);
         }
     }
-    if (mode==Fragment::Interpolation::Perspective) {
-        if (!std::isfinite(denominator)||denominator==0.0) return std::nullopt;
-        for (auto& value:result) value/=denominator;
+    if (mode == Fragment::Interpolation::Perspective) {
+        if (!std::isfinite(denominator) || denominator == 0.0)
+            return std::nullopt;
+        for (auto& value : result)
+            value /= denominator;
     }
-    if (!std::ranges::all_of(result,[](double v){return std::isfinite(v);})) return std::nullopt;
+    if (!std::ranges::all_of(result, [](double v) { return std::isfinite(v); }))
+        return std::nullopt;
     return result;
 }
 
@@ -189,76 +226,90 @@ struct Interpolant {
 inline std::optional<Fragment::Point> InterpolationPoint(const Fragment::QuadLane& lane,
                                                          const Interpolant& input,
                                                          std::span<const Fragment::Point> samples) {
-    Fragment::Point offset{Fragment::Subpixel/2,Fragment::Subpixel/2};
-    if (input.location==SampleLocation::Sample) {
-        if (input.sample>=samples.size()) return std::nullopt;
-        offset=samples[input.sample];
-    } else if (input.location==SampleLocation::Centroid) {
+    Fragment::Point offset{Fragment::Subpixel / 2, Fragment::Subpixel / 2};
+    if (input.location == SampleLocation::Sample) {
+        if (input.sample >= samples.size())
+            return std::nullopt;
+        offset = samples[input.sample];
+    } else if (input.location == SampleLocation::Centroid) {
         // Explicit candidate centroid rule: first covered sample; uncovered
         // helper lanes use center. Real PS4 centroid priority needs evidence.
         if (lane.coverage) {
-            const auto index=static_cast<Word>(std::countr_zero(lane.coverage));
-            if (index>=samples.size()) return std::nullopt;
-            offset=samples[index];
+            const auto index = static_cast<Word>(std::countr_zero(lane.coverage));
+            if (index >= samples.size())
+                return std::nullopt;
+            offset = samples[index];
         }
-    } else if (input.location!=SampleLocation::Center) return std::nullopt;
-    if(offset.x<0||offset.x>=Fragment::Subpixel||offset.y<0||offset.y>=Fragment::Subpixel)
+    } else if (input.location != SampleLocation::Center)
         return std::nullopt;
-    return Fragment::Point{std::int64_t{lane.x}*Fragment::Subpixel+offset.x,
-                           std::int64_t{lane.y}*Fragment::Subpixel+offset.y};
+    if (offset.x < 0 || offset.x >= Fragment::Subpixel || offset.y < 0 ||
+        offset.y >= Fragment::Subpixel)
+        return std::nullopt;
+    return Fragment::Point{std::int64_t{lane.x} * Fragment::Subpixel + offset.x,
+                           std::int64_t{lane.y} * Fragment::Subpixel + offset.y};
 }
 
-inline std::optional<Word> ReadInterpolant(const std::array<VertexOutput,3>& original,
+inline std::optional<Word> ReadInterpolant(const std::array<VertexOutput, 3>& original,
                                            const ClippedTriangle& triangle,
                                            const Interpolant& input, Fragment::Point p) {
-    if(input.target<32||input.target>=64||input.component>=4||triangle.provoking>=3)
+    if (input.target < 32 || input.target >= 64 || input.component >= 4 || triangle.provoking >= 3)
         return std::nullopt;
-    std::array<Word,3> bits{};
-    for(Word i=0;i<3;++i) {
-        if(input.mode==Fragment::Interpolation::Flat&&i!=triangle.provoking)continue;
-        const auto found=std::ranges::find(original[i].parameters,input.target,&RawTarget::target);
-        if(found==original[i].parameters.end()||!(found->written&(1u<<input.component)))
+    std::array<Word, 3> bits{};
+    for (Word i = 0; i < 3; ++i) {
+        if (input.mode == Fragment::Interpolation::Flat && i != triangle.provoking)
+            continue;
+        const auto found =
+            std::ranges::find(original[i].parameters, input.target, &RawTarget::target);
+        if (found == original[i].parameters.end() || !(found->written & (1u << input.component)))
             return std::nullopt;
-        bits[i]=found->values[input.component];
+        bits[i] = found->values[input.component];
     }
-    if(input.mode==Fragment::Interpolation::Flat)return bits[triangle.provoking];
-    const auto weights=OriginalWeights(triangle,p,input.mode);
-    if(!weights)return std::nullopt;
-    double value=0.0;
-    for(Word i=0;i<3;++i) {
-        const double f=std::bit_cast<float>(bits[i]);
-        if(!std::isfinite(f))return std::nullopt;
-        value+=(*weights)[i]*f;
+    if (input.mode == Fragment::Interpolation::Flat)
+        return bits[triangle.provoking];
+    const auto weights = OriginalWeights(triangle, p, input.mode);
+    if (!weights)
+        return std::nullopt;
+    double value = 0.0;
+    for (Word i = 0; i < 3; ++i) {
+        const double f = std::bit_cast<float>(bits[i]);
+        if (!std::isfinite(f))
+            return std::nullopt;
+        value += (*weights)[i] * f;
     }
-    const float rounded=static_cast<float>(value);
-    if(!std::isfinite(rounded))return std::nullopt;
+    const float rounded = static_cast<float>(value);
+    if (!std::isfinite(rounded))
+        return std::nullopt;
     return std::bit_cast<Word>(rounded);
 }
 
 inline std::optional<WorkgroupState> PrepareInterpolatedFragmentWave(
-    std::span<const Fragment::QuadRecord> quads,const Fragment::FragmentWave& wave,
-    const FragmentInputLayout& layout,std::span<const Word> user_data,
-    const std::array<VertexOutput,3>& original,const ClippedTriangle& triangle,
-    std::span<const Interpolant> inputs,std::span<const Fragment::Point> samples,bool strict) {
-    auto result=PrepareFragmentWave(quads,wave,layout,user_data,strict);
-    if(!result||wave.context.subprimitive!=triangle.subprimitive||samples.empty()||samples.size()>16)
+    std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
+    const FragmentInputLayout& layout, std::span<const Word> user_data,
+    const std::array<VertexOutput, 3>& original, const ClippedTriangle& triangle,
+    std::span<const Interpolant> inputs, std::span<const Fragment::Point> samples, bool strict) {
+    auto result = PrepareFragmentWave(quads, wave, layout, user_data, strict);
+    if (!result || wave.context.subprimitive != triangle.subprimitive || samples.empty() ||
+        samples.size() > 16)
         return std::nullopt;
-    std::array<bool,Virtual::VectorRegisters> used{};
-    used[layout.x]=used[layout.y]=used[layout.coverage]=true;
-    auto& state=result->Waves()[0];
-    for(const auto& input:inputs) {
-        if(input.vgpr>=Virtual::VectorRegisters||used[input.vgpr])return std::nullopt;
-        used[input.vgpr]=true;
-        for(Word q=0;q<wave.quad_count;++q) {
-            const auto& quad=quads[wave.first_quad+q];
-            for(Word lane=0;lane<4;++lane) {
-                const auto p=InterpolationPoint(quad.lanes[lane],input,samples);
-                if(!p)return std::nullopt;
-                const auto bits=ReadInterpolant(original,triangle,input,*p);
-                if(!bits)return std::nullopt;
+    std::array<bool, Virtual::VectorRegisters> used{};
+    used[layout.x] = used[layout.y] = used[layout.coverage] = true;
+    auto& state = result->Waves()[0];
+    for (const auto& input : inputs) {
+        if (input.vgpr >= Virtual::VectorRegisters || used[input.vgpr])
+            return std::nullopt;
+        used[input.vgpr] = true;
+        for (Word q = 0; q < wave.quad_count; ++q) {
+            const auto& quad = quads[wave.first_quad + q];
+            for (Word lane = 0; lane < 4; ++lane) {
+                const auto p = InterpolationPoint(quad.lanes[lane], input, samples);
+                if (!p)
+                    return std::nullopt;
+                const auto bits = ReadInterpolant(original, triangle, input, *p);
+                if (!bits)
+                    return std::nullopt;
                 // Inputs are initialized for helpers as well as covered lanes;
                 // EXEC and side-effect eligibility remain separate.
-                state.SetVector(input.vgpr,q*4+lane,*bits);
+                state.SetVector(input.vgpr, q * 4 + lane, *bits);
             }
         }
     }

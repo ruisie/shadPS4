@@ -358,8 +358,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
-            (floating ? static_cast<unsigned>(function) > 2 :
-             (!compare && static_cast<unsigned>(function) > 26)) ||
+            (floating ? static_cast<unsigned>(function) > 2
+                      : (!compare && static_cast<unsigned>(function) > 26)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;
@@ -404,8 +404,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             }
             return 0;
         };
-        const bool needs_flag = !floating && !compare && (function == AluFunction::AddC || function == AluFunction::SubB ||
-                         function == AluFunction::Select);
+        const bool needs_flag = !floating && !compare &&
+                                (function == AluFunction::AddC || function == AluFunction::SubB ||
+                                 function == AluFunction::Select);
         if ((!vector || active) &&
             (!defined(ka, i.a, active) || !defined(kb, i.b, active) ||
              (needs_flag && (vector ? s.vcc_defined != 3 : !s.scc_defined)))) {
@@ -430,15 +431,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             const auto f = static_cast<Float32::Function>(i.imm & 255u);
             const Word mode = static_cast<Word>(i.imm >> 12);
             for (unsigned lane = 0; lane < Width; ++lane) {
-                if ((active & LaneBit(lane)) &&
-                    (!Float32::Finite(read(ka, i.a, lane)) || !Float32::Finite(read(kb, i.b, lane)))) {
+                if ((active & LaneBit(lane)) && (!Float32::Finite(read(ka, i.a, lane)) ||
+                                                 !Float32::Finite(read(kb, i.b, lane)))) {
                     return Status::UndefinedInput;
                 }
             }
             for (unsigned lane = 0; lane < Width; ++lane) {
                 if (active & LaneBit(lane)) {
-                    s.SetVector(i.dst, lane, Float32::Evaluate(f, read(ka, i.a, lane),
-                                                               read(kb, i.b, lane), mode));
+                    s.SetVector(
+                        i.dst, lane,
+                        Float32::Evaluate(f, read(ka, i.a, lane), read(kb, i.b, lane), mode));
                 }
             }
             return next();
@@ -478,28 +480,30 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (i.imm >= 1024 || static_cast<unsigned>(f) > 5 ||
             !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
             (shift ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
-            (shift && (kind == OperandKind::Vector ||
-                       (kind == OperandKind::Scalar && !sr(i.b)) ||
+            (shift && (kind == OperandKind::Vector || (kind == OperandKind::Scalar && !sr(i.b)) ||
                        (kind == OperandKind::MaskWord && i.b >= 4)))) {
             return Status::InvalidProgram;
         }
-        if ((i.a < 128 && (!sd(i.a) || !sd(i.a + 1))) ||
-            (i.a == 128 && s.vcc_defined != 3) ||
+        if ((i.a < 128 && (!sd(i.a) || !sd(i.a + 1))) || (i.a == 128 && s.vcc_defined != 3) ||
             (shift && kind == OperandKind::Scalar && !sd(i.b)) ||
-            (shift && kind == OperandKind::MaskWord && i.b < 2 &&
-             !(s.vcc_defined & (1u << i.b)))) {
+            (shift && kind == OperandKind::MaskWord && i.b < 2 && !(s.vcc_defined & (1u << i.b)))) {
             return Status::UndefinedInput;
         }
-        const Mask a = i.a < 128 ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32) :
-                       i.a == 128 ? s.vcc : i.a == 129 ? active : i.a == 130 ? 0 : ~Mask{0};
+        const Mask a = i.a < 128    ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)
+                       : i.a == 128 ? s.vcc
+                       : i.a == 129 ? active
+                       : i.a == 130 ? 0
+                                    : ~Mask{0};
         if (shift) {
-            const Word b = kind == OperandKind::Immediate ? i.b :
-                           kind == OperandKind::Scalar ? s.sgpr[i.b] :
-                           static_cast<Word>((i.b < 2 ? s.vcc : active) >> ((i.b & 1u) * 32));
+            const Word b = kind == OperandKind::Immediate ? i.b
+                           : kind == OperandKind::Scalar
+                               ? s.sgpr[i.b]
+                               : static_cast<Word>((i.b < 2 ? s.vcc : active) >> ((i.b & 1u) * 32));
             const unsigned count = b & 63u;
-            Mask value = f == PairFunction::Shl ? a << count :
-                         f == PairFunction::Shr ? a >> count :
-                         std::bit_cast<Mask>(std::bit_cast<std::int64_t>(a) >> count);
+            Mask value = f == PairFunction::Shl ? a << count
+                         : f == PairFunction::Shr
+                             ? a >> count
+                             : std::bit_cast<Mask>(std::bit_cast<std::int64_t>(a) >> count);
             if (i.dst == 128) {
                 s.vcc = value;
                 s.vcc_defined = 3;
@@ -513,9 +517,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.scc = value != 0;
             s.scc_defined = true;
         } else {
-            const Word value = f == PairFunction::Pop ? static_cast<Word>(std::popcount(a)) :
-                !a ? ~Word{0} : f == PairFunction::Ff1 ? static_cast<Word>(std::countr_zero(a)) :
-                static_cast<Word>(std::countl_zero(a));
+            const Word value = f == PairFunction::Pop   ? static_cast<Word>(std::popcount(a))
+                               : !a                     ? ~Word{0}
+                               : f == PairFunction::Ff1 ? static_cast<Word>(std::countr_zero(a))
+                                                        : static_cast<Word>(std::countl_zero(a));
             s.SetScalar(i.dst, value);
             if (f == PairFunction::Pop) {
                 s.scc = value != 0;
@@ -700,8 +705,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     case Op::ReadLane:
     case Op::ReadFirstLane: {
-        if (!sr(i.dst) || !vr(i.a) ||
-            (i.op == Op::ReadLane && (i.imm > 1 || (!i.imm && !sr(i.b)))))
+        if (!sr(i.dst) || !vr(i.a) || (i.op == Op::ReadLane && (i.imm > 1 || (!i.imm && !sr(i.b)))))
             return Status::InvalidProgram;
         if (i.op == Op::ReadLane && !i.imm && !sd(i.b))
             return Status::UndefinedInput;
@@ -713,8 +717,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     }
     case Op::WriteLane: {
-        if (!vr(i.dst) || i.imm > 3 || (!(i.imm & 1u) && !sr(i.a)) ||
-            (!(i.imm & 2u) && !sr(i.b)))
+        if (!vr(i.dst) || i.imm > 3 || (!(i.imm & 1u) && !sr(i.a)) || (!(i.imm & 2u) && !sr(i.b)))
             return Status::InvalidProgram;
         if ((!(i.imm & 1u) && !sd(i.a)) || (!(i.imm & 2u) && !sd(i.b)))
             return Status::UndefinedInput;
