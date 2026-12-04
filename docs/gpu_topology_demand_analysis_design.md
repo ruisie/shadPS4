@@ -118,3 +118,6 @@ return {maskCases,waterfallCases,worklistCases,negativeCases};
 
 ## 7. Completion criteria and remaining facts
 Design defines topology analysis, proof rules and selection interface. Before production code: finish per-opcode effects/semantic registry with actual ISA references, control and mask proofs, real dump-specific R09/R10 obligations, actual guest mapping evidence for residual topology demand, review resource ABI and all gates. No PS4 or host GPU test in this turn; no claim of complete graphics coverage. Prefer native exact transforms if proven; otherwise fallback must reproduce observable guest input membership rather than guessed grouping.
+
+## Corrected execution-stage and equivalence review
+See [actual shader equivalence review](gpu_graphics_shader_equivalence_review.md), which supersedes earlier prefix-based stage labels and residual counts. e942b202 executes as TES (SPIR-V model 2), not ordinary vertex; the compute fallback must include tessellation input generation. Expanded final IR scan includes GroupUMin32: 18/257 (17 FS, 1 TES). Five R09 sites have pre-loop coordinate dependencies, one needs representative/address/Phi proof; R10 own-bit neutrality is unproved; six FS GroupUMin32 sites are R12 stutter-elimination candidates. No actual shader is certified; no GPU tests or production code. Design gates remain open.
