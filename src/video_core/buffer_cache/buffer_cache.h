@@ -102,6 +102,13 @@ public:
     /// Unmark a region as modified from the GPU.
     void UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write = false);
 
+    // Track validity of asynchronous texture readbacks under the same lock
+    // as GPU buffer writes and CPU invalidation.
+    PendingImageReadbacks::Ticket BeginImageReadback(VAddr addr, u64 size);
+    void InvalidateImageReadbacks(VAddr addr, u64 size);
+    void CompleteImageReadback(const PendingImageReadbacks::Ticket& ticket, VAddr addr,
+                               const u8* data, bool discard_buffer_cache);
+
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool async = false,
                     bool assume_locks = false);
@@ -174,6 +181,7 @@ private:
     std::unique_ptr<Buffer> null_index_buffer;
     std::mutex gpu_write_mutex;
     GpuWriteRanges gpu_modified_ranges;
+    PendingImageReadbacks pending_image_readbacks;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

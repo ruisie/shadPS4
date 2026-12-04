@@ -137,3 +137,42 @@ TEST(GpuWriteRanges, PartialCpuUploadPreservesPendingGpuBytes) {
     writes.ForEachCleanPage(0, 8192, 4096, [&](VAddr, u64 size) { clean_bytes += size; });
     EXPECT_EQ(clean_bytes, 0u);
 }
+
+TEST(PendingImageReadbacks, LaterWriteInvalidatesOnlyOverlappingBytes) {
+    VideoCore::PendingImageReadbacks pending;
+    auto ticket = pending.Begin(100, 100);
+    pending.Invalidate(125, 25);
+    std::vector<std::pair<VAddr, VAddr>> copied;
+    pending.Complete(ticket, [&](VAddr first, VAddr last) {
+        copied.emplace_back(first, last);
+        return true;
+    });
+    EXPECT_EQ(copied, (std::vector<std::pair<VAddr, VAddr>>{{100, 125}, {150, 200}}));
+}
+
+TEST(PendingImageReadbacks, PriorityCompletionCannotBeOverwrittenByOlderTransfer) {
+    VideoCore::PendingImageReadbacks pending;
+    auto old = pending.Begin(0, 64);
+    auto newer = pending.Begin(16, 16);
+    pending.Complete(newer, [](VAddr, VAddr) { return true; });
+    newer.reset();
+    std::vector<std::pair<VAddr, VAddr>> copied;
+    pending.Complete(old, [&](VAddr first, VAddr last) {
+        copied.emplace_back(first, last);
+        return true;
+    });
+    EXPECT_EQ(copied, (std::vector<std::pair<VAddr, VAddr>>{{0, 16}, {32, 64}}));
+}
+
+TEST(PendingImageReadbacks, FailedTransferDoesNotInvalidateOlderTransfer) {
+    VideoCore::PendingImageReadbacks pending;
+    auto old = pending.Begin(0, 64);
+    auto newer = pending.Begin(0, 64);
+    pending.Complete(newer, [](VAddr, VAddr) { return false; });
+    size_t bytes = 0;
+    pending.Complete(old, [&](VAddr first, VAddr last) {
+        bytes += last - first;
+        return true;
+    });
+    EXPECT_EQ(bytes, 64u);
+}

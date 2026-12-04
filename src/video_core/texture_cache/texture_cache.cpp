@@ -120,7 +120,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     const auto discard_buffer_cache = True(flags & DownloadMemoryFlags::DiscardBufferCache);
     ASSERT(!(is_sync && is_priority));
 
-    u32 copy_size = 0;
+    u64 copy_size = 0;
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
     for (u32 mip = 0; mip < image_mips; ++mip) {
         const u32 width = std::max(image.info.size.width >> mip, 1u);
@@ -143,24 +143,24 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
             .imageOffset = {0, 0, 0},
             .imageExtent = {extent_width, extent_height, depth},
         });
-        copy_size += mip_size;
+        copy_size = std::max(copy_size, u64{mip_offset} + mip_size);
     }
     if (buffer_copies.empty()) {
         return;
     }
-    ASSERT(copy_size <= image.info.guest_size);
+    ASSERT(copy_size <= image_size);
+    const auto ticket = buffer_cache.BeginImageReadback(image_addr, copy_size);
+    if (!ticket) {
+        return;
+    }
     const auto download =
         runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, !is_sync);
 
     tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
 
-    const auto write_data = [this, image_addr, copy_size, download, discard_buffer_cache, is_sync] {
+    const auto write_data = [this, image_addr, ticket, download, discard_buffer_cache, is_sync] {
         download.Invalidate();
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr), download.mapped,
-                                                  copy_size);
-        if (discard_buffer_cache) {
-            buffer_cache.UnmarkRegionAsGpuModified(image_addr, copy_size, true);
-        }
+        buffer_cache.CompleteImageReadback(ticket, image_addr, download.mapped, discard_buffer_cache);
         if (!is_sync) {
             runtime.GetStagingPool().FreeDeferred(download);
         }
@@ -726,6 +726,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     if (desc.type == BindingType::Storage) {
+        buffer_cache.InvalidateImageReadbacks(image.info.guest_address, image.info.guest_size);
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
@@ -768,6 +769,7 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
 
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    buffer_cache.InvalidateImageReadbacks(image.info.guest_address, image.info.guest_size);
     image.flags |= ImageFlagBits::GpuModified;
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
@@ -810,6 +812,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    buffer_cache.InvalidateImageReadbacks(image.info.guest_address, image.info.guest_size);
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
     UpdateImage(image_id);

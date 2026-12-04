@@ -123,11 +123,13 @@ void BufferCache::TickFrame() {
 }
 
 void BufferCache::MapMemory(VAddr addr, u64 size) {
+    InvalidateImageReadbacks(addr, size);
     std::scoped_lock lock{unmapped_mutex};
     unmapped_ranges.Subtract(addr, size);
 }
 
 void BufferCache::UnmapMemory(VAddr addr, u64 size) {
+    InvalidateImageReadbacks(addr, size);
     std::scoped_lock lock{unmapped_mutex};
     unmapped_ranges.Add(addr, size);
     release_pending = true;
@@ -259,6 +261,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         ReadMemory(device_addr, size, true, false, assume_locks);
     });
+    InvalidateImageReadbacks(device_addr, size);
 }
 
 void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write) {
@@ -267,6 +270,7 @@ void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is
         return;
     }
     std::scoped_lock lock{gpu_write_mutex};
+    pending_image_readbacks.Invalidate(device_addr, size);
     gpu_modified_ranges.Discard(device_addr, size);
     const auto first = device_addr - device_addr % BYTES_PER_PAGE;
     const auto last = Common::AlignUp(device_addr + size, u64{BYTES_PER_PAGE});
@@ -279,6 +283,54 @@ void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is
         [&](VAddr start, u64 length) {
             memory_tracker->UnmarkRegionAsGpuModified(start, length, is_write);
         });
+}
+
+PendingImageReadbacks::Ticket BufferCache::BeginImageReadback(VAddr addr, u64 size) {
+    std::scoped_lock lock{gpu_write_mutex};
+    constexpr u64 AddressLimit = u64{1} << ADDRESS_SPACE_BITS;
+    if (size == 0 || addr >= AddressLimit || size > AddressLimit - addr) {
+        return {};
+    }
+    return pending_image_readbacks.Begin(addr, size);
+}
+
+void BufferCache::InvalidateImageReadbacks(VAddr addr, u64 size) {
+    constexpr u64 AddressLimit = u64{1} << ADDRESS_SPACE_BITS;
+    if (size == 0 || addr >= AddressLimit || size > AddressLimit - addr) {
+        return;
+    }
+    std::scoped_lock lock{gpu_write_mutex};
+    pending_image_readbacks.Invalidate(addr, size);
+}
+
+void BufferCache::CompleteImageReadback(const PendingImageReadbacks::Ticket& ticket,
+                                        VAddr addr, const u8* data, bool discard_buffer_cache) {
+    std::scoped_lock lock{gpu_write_mutex};
+    RangeSet changed_pages;
+    pending_image_readbacks.Complete(ticket, [&](VAddr first, VAddr last) {
+        // Use page-sized copies: TryWriteBacking returns true if ANY bytes
+        // were mapped, not if an entire multi-page transfer was written.
+        bool written = false;
+        for (VAddr start = first; start < last;) {
+            const VAddr end = std::min<VAddr>(last, start + BYTES_PER_PAGE - start % BYTES_PER_PAGE);
+            if (memory->TryWriteBacking(std::bit_cast<u8*>(start), data + start - addr, end - start)) {
+                written = true;
+                if (discard_buffer_cache) {
+                    gpu_modified_ranges.Discard(start, end - start);
+                    changed_pages.Add(start - start % BYTES_PER_PAGE, BYTES_PER_PAGE);
+                }
+            }
+            start = end;
+        }
+        return written;
+    });
+    changed_pages.ForEach([&](VAddr first, VAddr last) {
+        memory_tracker->MarkRegionAsCpuModified(first, last - first);
+        gpu_modified_ranges.ForEachCleanPage(first, last - first, BYTES_PER_PAGE,
+            [&](VAddr start, u64 size) {
+                memory_tracker->UnmarkRegionAsGpuModified(start, size, true);
+            });
+    });
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
@@ -486,6 +538,7 @@ void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
 
 void BufferCache::StampGpuWrite(VAddr addr, u64 size) {
     std::scoped_lock lock{gpu_write_mutex};
+    pending_image_readbacks.Invalidate(addr, size);
     gpu_modified_ranges.Stamp(addr, size);
     memory_tracker->MarkRegionAsGpuModified(addr, size);
 }

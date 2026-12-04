@@ -4,6 +4,8 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
+#include <vector>
 #include "video_core/buffer_cache/range_set.h"
 
 namespace VideoCore {
@@ -68,6 +70,74 @@ public:
 private:
     RangeMap<u64> ranges;
     u64 generation{};
+};
+
+// Pending image transfers also cover bytes which are not present in the
+// buffer dirty map. Track validity until their callbacks finish, even if a
+// newer buffer write has already been read back and retired.
+class PendingImageReadbacks {
+public:
+    struct Transfer {
+        u64 sequence{};
+        RangeSet valid;
+    };
+    using Ticket = std::shared_ptr<Transfer>;
+
+    Ticket Begin(VAddr addr, u64 size) {
+        Prune();
+        auto ticket = std::make_shared<Transfer>();
+        ticket->sequence = ++sequence;
+        if (size != 0) {
+            ticket->valid.Add(addr, size);
+        }
+        pending.emplace_back(ticket);
+        return ticket;
+    }
+
+    void Invalidate(VAddr addr, u64 size) {
+        if (size == 0) {
+            return;
+        }
+        Prune();
+        for (auto& weak : pending) {
+            if (auto ticket = weak.lock()) {
+                ticket->valid.Subtract(addr, size);
+            }
+        }
+    }
+
+    template <typename Func>
+    void Complete(const Ticket& ticket, Func&& write) {
+        if (!ticket) {
+            return;
+        }
+        // Completion order can differ from submission order (priority
+        // callbacks). A newer completed image must never be replaced by an
+        // older image, even if the newer ticket is no longer alive.
+        ticket->valid.ForEach([&](VAddr start, VAddr end) {
+            if (!write(start, end)) {
+                return;
+            }
+            for (auto& weak : pending) {
+                if (auto older = weak.lock(); older && older->sequence < ticket->sequence) {
+                    older->valid.Subtract(start, end - start);
+                }
+            }
+        });
+        ticket->valid.Clear();
+        std::erase_if(pending, [&](const auto& weak) {
+            const auto other = weak.lock();
+            return !other || other == ticket;
+        });
+    }
+
+private:
+    void Prune() {
+        std::erase_if(pending, [](const auto& weak) { return weak.expired(); });
+    }
+
+    u64 sequence{};
+    std::vector<std::weak_ptr<Transfer>> pending;
 };
 
 } // namespace VideoCore
