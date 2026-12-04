@@ -499,7 +499,8 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         inst.ReplaceUsesWithAndRemove(ir.BufferAtomicIAdd(handle, address_dwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicIAdd64:
-        inst.ReplaceUsesWithAndRemove(ir.BufferAtomicIAdd(handle, address_qwords, IR::U64{inst.Arg(1)}, {}));
+        inst.ReplaceUsesWithAndRemove(
+            ir.BufferAtomicIAdd(handle, address_qwords, IR::U64{inst.Arg(1)}, {}));
         break;
     case IR::Opcode::SharedAtomicISub32:
     case IR::Opcode::SharedAtomicISub64:
@@ -526,14 +527,14 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         break;
     }
     case IR::Opcode::SharedAtomicFMin32: {
-        buffer.used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32
-                                                                          : IR::Type::U32;
+        buffer.used_types |=
+            profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
         inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMin(handle, address_dwords, inst.Arg(1), {}));
         break;
     }
     case IR::Opcode::SharedAtomicFMax32: {
-        buffer.used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32
-                                                                          : IR::Type::U32;
+        buffer.used_types |=
+            profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
         inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMax(handle, address_dwords, inst.Arg(1), {}));
         break;
     }

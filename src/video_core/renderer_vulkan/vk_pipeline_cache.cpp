@@ -339,8 +339,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .max_shared_memory_size = instance.MaxComputeSharedMemorySize(),
         .supported_spirv = SpirvVersion1_6,
         .subgroup_size = instance.SubgroupSize(),
-        .required_wave64_stages = static_cast<u32>(
-            static_cast<VkShaderStageFlags>(instance.RequiredWave64Stages())),
+        .required_wave64_stages =
+            static_cast<u32>(static_cast<VkShaderStageFlags>(instance.RequiredWave64Stages())),
         .sparse_page_shift = sparse_page_shift,
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),
@@ -688,13 +688,26 @@ static Shader::Profile EffectiveStageProfile(const Shader::Profile& base, SwStag
     auto effective = base;
     vk::ShaderStageFlagBits bit{};
     switch (stage) {
-    case SwStage::Fragment: bit = vk::ShaderStageFlagBits::eFragment; break;
-    case SwStage::TessellationControl: bit = vk::ShaderStageFlagBits::eTessellationControl; break;
-    case SwStage::TessellationEval: bit = vk::ShaderStageFlagBits::eTessellationEvaluation; break;
-    case SwStage::Vertex: bit = vk::ShaderStageFlagBits::eVertex; break;
-    case SwStage::Geometry: bit = vk::ShaderStageFlagBits::eGeometry; break;
-    case SwStage::Compute: bit = vk::ShaderStageFlagBits::eCompute; break;
-    default: return effective;
+    case SwStage::Fragment:
+        bit = vk::ShaderStageFlagBits::eFragment;
+        break;
+    case SwStage::TessellationControl:
+        bit = vk::ShaderStageFlagBits::eTessellationControl;
+        break;
+    case SwStage::TessellationEval:
+        bit = vk::ShaderStageFlagBits::eTessellationEvaluation;
+        break;
+    case SwStage::Vertex:
+        bit = vk::ShaderStageFlagBits::eVertex;
+        break;
+    case SwStage::Geometry:
+        bit = vk::ShaderStageFlagBits::eGeometry;
+        break;
+    case SwStage::Compute:
+        bit = vk::ShaderStageFlagBits::eCompute;
+        break;
+    default:
+        return effective;
     }
     if (base.required_wave64_stages & static_cast<u32>(bit)) {
         effective.subgroup_size = 64;
@@ -710,7 +723,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
     const auto stage_profile = EffectiveStageProfile(profile, info.sw_stage);
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, stage_profile);
+    const auto ir_program =
+        Shader::TranslateProgram(code, pools, info, runtime_info, stage_profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(stage_profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 

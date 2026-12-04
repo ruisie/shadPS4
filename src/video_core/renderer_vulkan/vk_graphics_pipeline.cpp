@@ -252,7 +252,8 @@ GraphicsPipeline::GraphicsPipeline(
     };
     for (auto& stage : shader_stages) {
         stage.pNext = (profile.required_wave64_stages & static_cast<u32>(stage.stage))
-                          ? &subgroup_size_ci : nullptr;
+                          ? &subgroup_size_ci
+                          : nullptr;
     }
 
     const auto depth_format =

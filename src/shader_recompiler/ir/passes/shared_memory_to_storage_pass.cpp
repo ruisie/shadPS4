@@ -126,9 +126,10 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
     const bool needs_int64_spill =
         True(CalculateSpecialSharedAtomicTypes(program) & IR::Type::U64) &&
         !profile.supports_shared_int64_atomics && profile.supports_buffer_int64_atomics;
-    if (used_types == IR::Type::Void || (!needs_int64_spill && shared_memory_size <= profile.max_shared_memory_size &&
-                                         (profile.supports_workgroup_explicit_memory_layout ||
-                                          std::popcount(static_cast<u32>(used_types)) == 1))) {
+    if (used_types == IR::Type::Void ||
+        (!needs_int64_spill && shared_memory_size <= profile.max_shared_memory_size &&
+         (profile.supports_workgroup_explicit_memory_layout ||
+          std::popcount(static_cast<u32>(used_types)) == 1))) {
         return;
     }
 
@@ -196,10 +197,12 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 continue;
             }
             case IR::Opcode::SharedAtomicFMin32:
-                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMin(handle, address32, inst.Arg(1), {}));
+                inst.ReplaceUsesWithAndRemove(
+                    ir.BufferAtomicFMin(handle, address32, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicFMax32:
-                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMax(handle, address32, inst.Arg(1), {}));
+                inst.ReplaceUsesWithAndRemove(
+                    ir.BufferAtomicFMax(handle, address32, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicInc32:
             case IR::Opcode::SharedAtomicInc64:

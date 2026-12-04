@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Standalone: c++ -std=c++20 -Wall -Wextra -Werror -Isrc tests/logical_wave_layout_test.cpp -o /tmp/logical-wave-test
 #include <cassert>

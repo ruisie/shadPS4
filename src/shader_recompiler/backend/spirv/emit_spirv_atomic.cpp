@@ -54,8 +54,8 @@ static Id AtomicTransform(EmitContext& ctx, Id type, Id pointer, Id scope, Id se
     ctx.AddLabel(loop);
     const Id old{ctx.OpAtomicLoad(type, pointer, scope, semantics)};
     const Id replacement{transform(old)};
-    const Id observed{ctx.OpAtomicCompareExchange(type, pointer, scope, semantics, semantics,
-                                                 replacement, old)};
+    const Id observed{
+        ctx.OpAtomicCompareExchange(type, pointer, scope, semantics, semantics, replacement, old)};
     const Id success{ctx.OpIEqual(ctx.U1[1], observed, old)};
     ctx.OpLoopMerge(done, retry, spv::LoopControlMask::MaskNone);
     ctx.OpBranchConditional(success, done, retry);
@@ -73,15 +73,15 @@ static Id AtomicTransform(EmitContext& ctx, Id type, Id pointer, Id scope, Id se
     return ctx.OpPhi(type, old, done, undefined, skip);
 }
 
-static Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
-                        Id limit, Id zero, Id one, bool increment) {
+static Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics, Id limit,
+                        Id zero, Id one, bool increment) {
     return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id old) {
         if (increment) {
             const Id wrap{ctx.OpUGreaterThanEqual(ctx.U1[1], old, limit)};
             return ctx.OpSelect(type, wrap, zero, ctx.OpIAdd(type, old, one));
         }
         const Id wrap{ctx.OpLogicalOr(ctx.U1[1], ctx.OpIEqual(ctx.U1[1], old, zero),
-                                     ctx.OpUGreaterThan(ctx.U1[1], old, limit))};
+                                      ctx.OpUGreaterThan(ctx.U1[1], old, limit))};
         return ctx.OpSelect(type, wrap, limit, ctx.OpISub(type, old, one));
     });
 }
@@ -259,29 +259,29 @@ Id EmitSharedAtomicCmpSwap64(EmitContext& ctx, Id offset, Id value, Id cmp_value
 Id EmitSharedAtomicInc32(EmitContext& ctx, Id offset, Id limit) {
     const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
-                         ctx.u32_zero_value, ctx.ConstU32(1u), true);
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
+                         ctx.ConstU32(1u), true);
 }
 
 Id EmitSharedAtomicInc64(EmitContext& ctx, Id offset, Id limit) {
     const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit,
-                         ctx.u64_zero_value, ctx.Constant(ctx.U64, u64{1}), true);
+    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit, ctx.u64_zero_value,
+                         ctx.Constant(ctx.U64, u64{1}), true);
 }
 
 Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset, Id limit) {
     const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
-                         ctx.u32_zero_value, ctx.ConstU32(1u), false);
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
+                         ctx.ConstU32(1u), false);
 }
 
 Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset, Id limit) {
     const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit,
-                         ctx.u64_zero_value, ctx.Constant(ctx.U64, u64{1}), false);
+    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit, ctx.u64_zero_value,
+                         ctx.Constant(ctx.U64, u64{1}), false);
 }
 
 Id EmitBufferAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
@@ -335,29 +335,29 @@ Id EmitBufferAtomicUMax64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
 Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit) {
     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
-                         ctx.u32_zero_value, ctx.ConstU32(1u), true);
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
+                         ctx.ConstU32(1u), true);
 }
 
 Id EmitBufferAtomicInc64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit) {
     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit,
-                         ctx.u64_zero_value, ctx.Constant(ctx.U64, u64{1}), true);
+    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit, ctx.u64_zero_value,
+                         ctx.Constant(ctx.U64, u64{1}), true);
 }
 
 Id EmitBufferAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit) {
     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
-                         ctx.u32_zero_value, ctx.ConstU32(1u), false);
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
+                         ctx.ConstU32(1u), false);
 }
 
 Id EmitBufferAtomicDec64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit) {
     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit,
-                         ctx.u64_zero_value, ctx.Constant(ctx.U64, u64{1}), false);
+    return BoundedAtomic(ctx, ctx.U64, ptr, scope, semantics, limit, ctx.u64_zero_value,
+                         ctx.Constant(ctx.U64, u64{1}), false);
 }
 
 Id EmitBufferAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
@@ -398,8 +398,7 @@ Id EmitBufferAtomicCmpSwap64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id ad
                              Id cmp_value) {
     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return ctx.OpAtomicCompareExchange(ctx.U64, ptr, scope, semantics, semantics, value,
-                                       cmp_value);
+    return ctx.OpAtomicCompareExchange(ctx.U64, ptr, scope, semantics, semantics, value, cmp_value);
 }
 
 Id EmitBufferAtomicFCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
@@ -438,15 +437,15 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
 Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id limit) {
     const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
-                         ctx.u32_zero_value, ctx.ConstU32(1u), true);
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
+                         ctx.ConstU32(1u), true);
 }
 
 Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id limit) {
     const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit,
-                         ctx.u32_zero_value, ctx.ConstU32(1u), false);
+    return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
+                         ctx.ConstU32(1u), false);
 }
 
 Id EmitImageAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {

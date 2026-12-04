@@ -25,9 +25,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .requiredSubgroupSize = 64,
     };
     const vk::PipelineShaderStageCreateInfo shader_ci = {
-        .pNext = (profile.required_wave64_stages &
-                  static_cast<u32>(vk::ShaderStageFlagBits::eCompute))
-                     ? &subgroup_size_ci : nullptr,
+        .pNext =
+            (profile.required_wave64_stages & static_cast<u32>(vk::ShaderStageFlagBits::eCompute))
+                ? &subgroup_size_ci
+                : nullptr,
         .stage = vk::ShaderStageFlagBits::eCompute,
         .module = module,
         .pName = "main",

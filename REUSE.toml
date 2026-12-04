@@ -136,3 +136,24 @@ SPDX-License-Identifier = "MIT"
 path = "src/video_core/host_shaders/fsr/*"
 SPDX-FileCopyrightText = "Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved."
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+    "docs/gpu_graphics_compute_feasibility.md",
+    "docs/gpu_graphics_invocation_replay_design.md",
+    "docs/gpu_graphics_shader_equivalence_review.md",
+    "docs/gpu_graphics_topology_design.md",
+    "docs/gpu_graphics_wave64_design.md",
+    "docs/gpu_guest_tessellator_detailed_design.md",
+    "docs/gpu_ir_opcode_audit.csv",
+    "docs/gpu_ir_operation_contracts.csv",
+    "docs/gpu_remaining_detailed_design.md",
+    "docs/gpu_shader_architecture_redesign.md",
+    "docs/gpu_shader_detailed_design.md",
+    "docs/gpu_tes_compute_replay_design.md",
+    "docs/gpu_topology_demand_analysis_design.md",
+    "docs/gpu_virtual_fragment_renderer_design.md",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "shadPS4 Emulator Project"
+SPDX-License-Identifier = "GPL-2.0-or-later"

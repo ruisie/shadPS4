@@ -647,8 +647,8 @@ Value IREmitter::BufferAtomicFMax(const Value& handle, const Value& address, con
     return Inst(Opcode::BufferAtomicFMax32, Flags{info}, handle, address, value);
 }
 
-Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address,
-                                  const Value& limit, BufferInstInfo info) {
+Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address, const Value& limit,
+                                 BufferInstInfo info) {
     switch (limit.Type()) {
     case Type::U32:
         return Inst(Opcode::BufferAtomicInc32, Flags{info}, handle, address, limit);
@@ -659,8 +659,8 @@ Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address,
     }
 }
 
-Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address,
-                                  const Value& limit, BufferInstInfo info) {
+Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address, const Value& limit,
+                                 BufferInstInfo info) {
     switch (limit.Type()) {
     case Type::U32:
         return Inst(Opcode::BufferAtomicDec32, Flags{info}, handle, address, limit);
