@@ -13,6 +13,9 @@ struct Profile {
     u32 max_shared_memory_size{};
     u32 supported_spirv{0x00010000};
     u32 subgroup_size{};
+    // Vulkan stage bits for which the device can request an actual wave64.
+    // Serialized with the host profile; per-stage compilation uses the same decision.
+    u32 required_wave64_stages{};
     u32 sparse_page_shift{};
     bool support_int8{};
     bool support_int16{};

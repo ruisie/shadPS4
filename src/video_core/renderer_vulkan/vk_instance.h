@@ -248,8 +248,22 @@ public:
     }
 
     /// Returns true if the subgroup size can be set to match guest subgroup size
+    vk::ShaderStageFlags RequiredWave64Stages() const {
+        if (!vk13_features.subgroupSizeControl || vk13_props.minSubgroupSize > 64 ||
+            vk13_props.maxSubgroupSize < 64) {
+            return {};
+        }
+        auto stages = vk13_props.requiredSubgroupSizeStages & vk11_props.subgroupSupportedStages;
+        // Conservatively require support for the largest legal compute workgroup.
+        if (u64{vk13_props.maxComputeWorkgroupSubgroups} * 64 <
+            properties.limits.maxComputeWorkGroupInvocations) {
+            stages &= ~vk::ShaderStageFlagBits::eCompute;
+        }
+        return stages;
+    }
+
     bool IsSubgroupSize64Supported() const {
-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+        return static_cast<bool>(RequiredWave64Stages());
     }
 
     /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.

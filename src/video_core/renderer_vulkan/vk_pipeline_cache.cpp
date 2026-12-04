@@ -339,6 +339,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .max_shared_memory_size = instance.MaxComputeSharedMemorySize(),
         .supported_spirv = SpirvVersion1_6,
         .subgroup_size = instance.SubgroupSize(),
+        .required_wave64_stages = static_cast<u32>(
+            static_cast<VkShaderStageFlags>(instance.RequiredWave64Stages())),
         .sparse_page_shift = sparse_page_shift,
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),
@@ -681,6 +683,25 @@ bool PipelineCache::RefreshComputeKey() {
     return true;
 }
 
+// Keep compiler width and pipeline required-size flags in agreement for every stage.
+static Shader::Profile EffectiveStageProfile(const Shader::Profile& base, SwStage stage) {
+    auto effective = base;
+    vk::ShaderStageFlagBits bit{};
+    switch (stage) {
+    case SwStage::Fragment: bit = vk::ShaderStageFlagBits::eFragment; break;
+    case SwStage::TessellationControl: bit = vk::ShaderStageFlagBits::eTessellationControl; break;
+    case SwStage::TessellationEval: bit = vk::ShaderStageFlagBits::eTessellationEvaluation; break;
+    case SwStage::Vertex: bit = vk::ShaderStageFlagBits::eVertex; break;
+    case SwStage::Geometry: bit = vk::ShaderStageFlagBits::eGeometry; break;
+    case SwStage::Compute: bit = vk::ShaderStageFlagBits::eCompute; break;
+    default: return effective;
+    }
+    if (base.required_wave64_stages & static_cast<u32>(bit)) {
+        effective.subgroup_size = 64;
+    }
+    return effective;
+}
+
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
@@ -688,8 +709,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const auto stage_profile = EffectiveStageProfile(profile, info.sw_stage);
+    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, stage_profile);
+    auto spv = Shader::Backend::SPIRV::EmitSPIRV(stage_profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -718,13 +740,14 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(hw_stage, sw_stage);
+    const auto stage_profile = EffectiveStageProfile(profile, sw_stage);
     auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
     if (new_program) {
         it_pgm.value() = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto& program = it_pgm.value();
         auto start = binding;
         const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
-        auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, start);
+        auto spec = Shader::StageSpecialization(program->info, runtime_info, stage_profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
 
         RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
@@ -740,7 +763,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    auto spec = Shader::StageSpecialization(info, runtime_info, stage_profile, binding);
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash = HashCombine(params.hash, perm_idx);

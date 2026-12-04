@@ -251,7 +251,8 @@ GraphicsPipeline::GraphicsPipeline(
         .requiredSubgroupSize = 64,
     };
     for (auto& stage : shader_stages) {
-        stage.pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr;
+        stage.pNext = (profile.required_wave64_stages & static_cast<u32>(stage.stage))
+                          ? &subgroup_size_ci : nullptr;
     }
 
     const auto depth_format =
