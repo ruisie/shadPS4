@@ -1,0 +1,321 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+#include <vector>
+#include "shader_recompiler/virtual_wave_executor.h"
+
+namespace Shader::Fragment {
+
+using Word = Virtual::Word;
+using Mask = Virtual::Mask;
+
+// Candidate raster coordinates: x right, y down, 8 fractional bits. The
+// caller supplies sample locations and scissor explicitly. Neither the
+// quantization nor the sample layout is certified PS4 behavior.
+constexpr std::int64_t Subpixel = 256;
+constexpr std::int64_t CoordLimit = 1ll << 27;
+
+struct Point {
+    std::int64_t x{};
+    std::int64_t y{};
+};
+
+struct Vertex {
+    Point position;
+    double reciprocal_w = 1.0;
+    double depth{};
+};
+
+struct Scissor {
+    std::int32_t left{};
+    std::int32_t top{};
+    std::int32_t right{};
+    std::int32_t bottom{};
+
+    bool Contains(std::int64_t x, std::int64_t y) const {
+        return x >= left && x < right && y >= top && y < bottom;
+    }
+};
+
+inline bool ValidPoint(Point p) {
+    return p.x >= -CoordLimit && p.x <= CoordLimit && p.y >= -CoordLimit && p.y <= CoordLimit;
+}
+
+inline std::int64_t Edge(Point a, Point b, Point p) {
+    // Callers validate coordinates before use. Difference products and
+    // their subtraction fit in signed 64 bits at the candidate limit.
+    return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+inline bool InclusiveEdge(Point a, Point b) {
+    // Positive-area triangles in y-down coordinates: include top/left.
+    return b.y < a.y || (b.y == a.y && b.x > a.x);
+}
+
+struct Triangle {
+    std::array<Vertex, 3> vertices{};
+    std::array<Word, 3> source_indices{};
+    std::int64_t area{};
+    Word provoking{};
+    bool positive_winding{};
+};
+
+inline std::optional<Triangle> SetupTriangle(std::array<Vertex, 3> vertices, Word provoking) {
+    if (provoking >= 3) {
+        return std::nullopt;
+    }
+    for (const auto& vertex : vertices) {
+        if (!ValidPoint(vertex.position) || !std::isfinite(vertex.reciprocal_w) ||
+            !std::isfinite(vertex.depth)) {
+            return std::nullopt;
+        }
+    }
+    auto area = Edge(vertices[0].position, vertices[1].position, vertices[2].position);
+    if (area == 0) {
+        return std::nullopt;
+    }
+    Triangle triangle{vertices, {0, 1, 2}, area, provoking, area > 0};
+    if (area < 0) {
+        std::swap(triangle.vertices[1], triangle.vertices[2]);
+        std::swap(triangle.source_indices[1], triangle.source_indices[2]);
+        triangle.area = -area;
+    }
+    return triangle;
+}
+
+inline std::optional<std::array<double, 3>> Barycentric(const Triangle& triangle, Point p) {
+    if (triangle.area <= 0 || !ValidPoint(p)) {
+        return std::nullopt;
+    }
+    const auto& v = triangle.vertices;
+    std::array<double, 3> weights{};
+    for (Word i = 0; i < 3; ++i) {
+        weights[triangle.source_indices[i]] =
+            static_cast<double>(Edge(v[(i + 1) % 3].position, v[(i + 2) % 3].position, p)) /
+            static_cast<double>(triangle.area);
+    }
+    return weights;
+}
+
+inline bool Covered(const Triangle& triangle, Point p) {
+    if (triangle.area <= 0 || !ValidPoint(p)) {
+        return false;
+    }
+    for (Word i = 0; i < 3; ++i) {
+        const auto a = triangle.vertices[i].position;
+        const auto b = triangle.vertices[(i + 1) % 3].position;
+        const auto edge = Edge(a, b, p);
+        if (edge < 0 || (edge == 0 && !InclusiveEdge(a, b))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+enum class Interpolation : std::uint8_t {
+    Flat,
+    Linear,
+    Perspective,
+};
+
+inline std::optional<double> Interpolate(const Triangle& triangle, Point p,
+                                         const std::array<double, 3>& attributes,
+                                         Interpolation mode) {
+    if (mode == Interpolation::Flat) {
+        return attributes[triangle.provoking];
+    }
+    const auto weights = Barycentric(triangle, p);
+    if (!weights) {
+        return std::nullopt;
+    }
+    double numerator = 0.0, denominator = 0.0;
+    for (Word i = 0; i < 3; ++i) {
+        const Word original = triangle.source_indices[i];
+        const double weight = (*weights)[original] *
+                              (mode == Interpolation::Perspective ? triangle.vertices[i].reciprocal_w
+                                                                   : 1.0);
+        numerator += weight * attributes[original];
+        denominator += weight;
+    }
+    if (mode == Interpolation::Linear) {
+        return numerator;
+    }
+    if (mode != Interpolation::Perspective || denominator == 0.0 ||
+        !std::isfinite(denominator)) {
+        return std::nullopt;
+    }
+    return numerator / denominator;
+}
+
+struct QuadContext {
+    Word draw{};
+    Word instance{};
+    Word primitive{};
+    Word subprimitive{};
+    Word sample_group{};
+    Word layer{};
+    Word tile{};
+    bool operator==(const QuadContext&) const = default;
+};
+
+struct QuadLane {
+    std::int32_t x{};
+    std::int32_t y{};
+    Word coverage{};
+    std::array<double, 3> center_weights{};
+};
+
+struct QuadRecord {
+    QuadContext context;
+    std::array<QuadLane, 4> lanes{};
+    Word covered{};
+    Word helpers{};
+};
+
+enum class RasterStatus : std::uint8_t {
+    Success,
+    Empty,
+    InvalidInput,
+    CapacityExceeded,
+    UnverifiedTopology,
+};
+
+struct QuadResult {
+    RasterStatus status = RasterStatus::InvalidInput;
+    QuadRecord quad;
+};
+
+// A covered primitive creates all four lanes of its quad, including helpers
+// outside the scissor. Coverage and helper availability do not imply EXEC
+// or side-effect eligibility after depth tests or guest WQM transitions.
+inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, std::int32_t x,
+                               std::int32_t y, Scissor scissor, std::span<const Point> samples,
+                               Word sample_mask) {
+    QuadResult result;
+    result.quad.context = context;
+    if ((x % 2) != 0 || (y % 2) != 0 || samples.empty() || samples.size() > 16 ||
+        triangle.area <= 0 || scissor.left > scissor.right || scissor.top > scissor.bottom) {
+        return result;
+    }
+    for (const auto& sample : samples) {
+        if (sample.x < 0 || sample.x >= Subpixel || sample.y < 0 || sample.y >= Subpixel) {
+            return result;
+        }
+    }
+    for (Word lane = 0; lane < 4; ++lane) {
+        const std::int64_t px = std::int64_t{x} + (lane & 1u);
+        const std::int64_t py = std::int64_t{y} + (lane >> 1);
+        const Point origin{px * Subpixel, py * Subpixel};
+        const Point center{origin.x + Subpixel / 2, origin.y + Subpixel / 2};
+        if (!ValidPoint(origin) ||
+            !ValidPoint({origin.x + Subpixel - 1, origin.y + Subpixel - 1})) {
+            return result;
+        }
+        const auto weights = Barycentric(triangle, center);
+        if (!weights) {
+            return result;
+        }
+        auto& dest = result.quad.lanes[lane];
+        dest.x = static_cast<std::int32_t>(px);
+        dest.y = static_cast<std::int32_t>(py);
+        dest.center_weights = *weights;
+        if (scissor.Contains(px, py)) {
+            for (Word s = 0; s < samples.size(); ++s) {
+                if ((sample_mask & (1u << s)) &&
+                    Covered(triangle, {origin.x + samples[s].x, origin.y + samples[s].y})) {
+                    dest.coverage |= 1u << s;
+                }
+            }
+        }
+        if (dest.coverage != 0) {
+            result.quad.covered |= 1u << lane;
+        }
+    }
+    if (result.quad.covered == 0) {
+        result.status = RasterStatus::Empty;
+        return result;
+    }
+    result.quad.helpers = 0xfu & ~result.quad.covered;
+    result.status = RasterStatus::Success;
+    return result;
+}
+
+struct Derivative {
+    std::array<double, 4> value{};
+    Word defined{};
+};
+
+inline Derivative FineDerivative(const std::array<double, 4>& snapshot, Word defined,
+                                 bool horizontal) {
+    Derivative result;
+    for (Word lane = 0; lane < 4; ++lane) {
+        const Word a = horizontal ? lane & ~1u : lane & ~2u;
+        const Word b = a | (horizontal ? 1u : 2u);
+        const Word required = (1u << a) | (1u << b);
+        if ((defined & required) == required) {
+            result.value[lane] = snapshot[b] - snapshot[a];
+            result.defined |= 1u << lane;
+        }
+    }
+    return result;
+}
+
+struct FragmentWave {
+    QuadContext context;
+    Word first_quad{};
+    Word quad_count{};
+    Mask valid{};
+    Mask coverage{};
+    Mask helper{};
+};
+
+struct WavePlan {
+    RasterStatus status = RasterStatus::Success;
+    std::vector<FragmentWave> waves;
+};
+
+// Candidate packs whole quads in input order and flushes on any context
+// change. It deliberately does not claim this is guest hardware membership.
+inline WavePlan PackWaves(std::span<const QuadRecord> quads, Word max_waves, bool strict) {
+    if (strict) {
+        return {RasterStatus::UnverifiedTopology, {}};
+    }
+    WavePlan result;
+    FragmentWave current;
+    for (std::size_t i = 0; i < quads.size(); ++i) {
+        const auto& quad = quads[i];
+        if (quad.covered == 0 || (quad.covered & ~0xfu) != 0 ||
+            quad.helpers != (0xfu & ~quad.covered)) {
+            return {RasterStatus::InvalidInput, {}};
+        }
+        if (current.quad_count == 0 || current.quad_count == 16 ||
+            current.context != quad.context) {
+            if (current.quad_count != 0) {
+                result.waves.push_back(current);
+            }
+            if (result.waves.size() >= max_waves || i > std::numeric_limits<Word>::max()) {
+                return {RasterStatus::CapacityExceeded, {}};
+            }
+            current = {quad.context, static_cast<Word>(i)};
+        }
+        const Word shift = current.quad_count * 4;
+        current.coverage |= Mask{quad.covered} << shift;
+        current.helper |= Mask{quad.helpers} << shift;
+        ++current.quad_count;
+        current.valid = Virtual::ValidMask(current.quad_count * 4);
+    }
+    if (current.quad_count != 0) {
+        result.waves.push_back(current);
+    }
+    return result;
+}
+
+} // namespace Shader::Fragment
