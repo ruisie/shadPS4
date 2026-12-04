@@ -29,7 +29,7 @@ TEST(VirtualGcn, DecodesScalarBranchAndVectorMove) {
     ASSERT_EQ(program.code.size(), 7u);
     EXPECT_EQ(program.code[3].imm, 5u);
     WaveState wave(64);
-    ASSERT_EQ(Run(wave, program.code, 10), Status::Halted);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 10), Status::Halted);
     EXPECT_TRUE(wave.scc);
     EXPECT_EQ(wave.sgpr[2], 0u);
     EXPECT_EQ(wave.vector_defined[0], ValidMask(64));
@@ -76,7 +76,7 @@ TEST(VirtualGcn, SaveExecHandlesAliasingAndScalarScc) {
     EXPECT_EQ(wave.sgpr[4], 4u);
     EXPECT_EQ(wave.sgpr[5], 1u << 8);
     EXPECT_TRUE(wave.scc);
-    EXPECT_EQ(Run(wave, code, 3), Status::Halted);
+    EXPECT_EQ(Shader::Virtual::Run(wave, code, 3), Status::Halted);
     EXPECT_EQ(wave.exec, LaneBit(40) | LaneBit(2));
 
     WaveState masks(64);

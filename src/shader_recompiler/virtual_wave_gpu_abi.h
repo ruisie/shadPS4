@@ -114,4 +114,38 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
     return result;
 }
 
+// Preserve the entire scheduler state, including partially completed barriers,
+// so a differential test can compare at every dispatch budget boundary.
+inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& group, Status status) {
+    std::vector<LdsWord> lds(group.LdsWords());
+    for (std::size_t i = 0; i < lds.size(); ++i) {
+        lds[i] = {group.LdsValue(i), group.LdsDefined(i)};
+    }
+    auto state = PackInitialGroup(invocations, group.Waves(), lds);
+    if (state.empty() || group.BarrierGeneration() > std::numeric_limits<Word>::max()) {
+        return {};
+    }
+    state[0] = static_cast<Word>(status);
+    state[1] = static_cast<Word>(group.Cursor());
+    state[2] = static_cast<Word>(group.BarrierGeneration());
+    for (Word w = 0; w < group.Waves().size(); ++w) {
+        state[HeaderWords + w * WaveWords + Waiting] = group.IsWaiting(w);
+    }
+    return state;
+}
+
+inline std::vector<Word> PackProgram(std::span<const Instruction> instructions) {
+    if (instructions.empty() || instructions.size() >
+                                    std::numeric_limits<Word>::max() / InstructionWords) {
+        return {};
+    }
+    std::vector<Word> result;
+    result.reserve(instructions.size() * InstructionWords);
+    for (const auto& inst : instructions) {
+        const auto words = PackInstruction(inst);
+        result.insert(result.end(), words.begin(), words.end());
+    }
+    return result;
+}
+
 } // namespace Shader::Virtual::Gpu

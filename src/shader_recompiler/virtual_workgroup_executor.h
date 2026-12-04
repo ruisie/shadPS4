@@ -39,8 +39,32 @@ public:
         return waves;
     }
 
+    std::span<const WaveState> Waves() const {
+        return waves;
+    }
+
     std::size_t BarrierGeneration() const {
         return generation;
+    }
+
+    std::size_t Cursor() const {
+        return cursor;
+    }
+
+    bool IsWaiting(std::size_t wave) const {
+        return waiting.at(wave);
+    }
+
+    std::size_t LdsWords() const {
+        return lds.size();
+    }
+
+    Word LdsValue(std::size_t index) const {
+        return lds.at(index);
+    }
+
+    bool LdsDefined(std::size_t index) const {
+        return defined.at(index);
     }
 
     bool InitializeLds(unsigned byte_address, Word value) {
