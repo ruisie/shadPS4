@@ -4,18 +4,35 @@
 #include <unordered_set>
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
+#include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Optimization {
 
-static bool IsLoadShared(const IR::Inst& inst) {
+static bool IsSpilledShared(const IR::Inst& inst, const Info& info) {
+    if (!IsBufferInstruction(inst) || !inst.Arg(0).IsImmediate() ||
+        inst.Arg(0).Type() != IR::Type::U32) {
+        return false;
+    }
+    const u32 binding = inst.Arg(0).U32();
+    return binding < info.buffers.size() &&
+           info.buffers[binding].buffer_type == BufferType::SharedMemory;
+}
+
+static bool IsLoadShared(const IR::Inst& inst, const Info& info) {
+    if (IsSpilledShared(inst, info)) {
+        return !IsBufferStore(inst);
+    }
     return inst.GetOpcode() == IR::Opcode::LoadSharedU16 ||
            inst.GetOpcode() == IR::Opcode::LoadSharedU32 ||
            inst.GetOpcode() == IR::Opcode::LoadSharedU64;
 }
 
-static bool IsWriteShared(const IR::Inst& inst) {
+static bool IsWriteShared(const IR::Inst& inst, const Info& info) {
+    if (IsSpilledShared(inst, info)) {
+        return IsBufferStore(inst);
+    }
     const IR::Opcode opcode = inst.GetOpcode();
     if (opcode >= IR::Opcode::SharedAtomicIAdd32 && opcode <= IR::Opcode::SharedAtomicCmpSwap64) {
         return !inst.Flags<bool>();
@@ -25,7 +42,7 @@ static bool IsWriteShared(const IR::Inst& inst) {
 }
 
 // Inserts barriers when a shared memory write and read occur in the same basic block.
-static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false) {
+static void EmitBarrierInBlock(IR::Block* block, const Info& info, bool subgroup = false) {
     const auto emit_barrier = [subgroup](IR::IREmitter& ir) {
         if (subgroup) {
             ir.SubgroupBarrier();
@@ -40,7 +57,7 @@ static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false) {
     };
     BarrierAction action{};
     for (IR::Inst& inst : block->Instructions()) {
-        if (IsLoadShared(inst)) {
+        if (IsLoadShared(inst, info)) {
             if (action == BarrierAction::BarrierOnRead) {
                 IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
                 emit_barrier(ir);
@@ -48,7 +65,7 @@ static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false) {
             action = BarrierAction::BarrierOnWrite;
             continue;
         }
-        if (IsWriteShared(inst)) {
+        if (IsWriteShared(inst, info)) {
             if (action == BarrierAction::BarrierOnWrite) {
                 IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
                 emit_barrier(ir);
@@ -57,7 +74,7 @@ static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false) {
         }
     }
     if (action != BarrierAction::None) {
-        IR::IREmitter ir{*block, --block->end()};
+        IR::IREmitter ir{*block};
         emit_barrier(ir);
     }
 }
@@ -144,7 +161,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
         // with subgroup memory barriers.
         for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
             if (node.type == IR::AbstractSyntaxNode::Type::Block) {
-                EmitBarrierInBlock(node.data.block, true);
+                EmitBarrierInBlock(node.data.block, program.info, true);
             }
         }
         return;
@@ -179,7 +196,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
             continue;
         }
         if (node.type == Type::Block && divergence_depth == 0) {
-            EmitBarrierInBlock(node.data.block);
+            EmitBarrierInBlock(node.data.block, program.info);
         }
     }
 }

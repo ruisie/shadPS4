@@ -20,8 +20,8 @@ using BlockSet = std::unordered_set<const IR::Block*>;
 // Positive proof only. Unknown values, memory reads, Phi cycles and physical
 // subgroup state never become workgroup-uniform by default. The bounded walk
 // also prevents a pathological SSA expression from exhausting the compiler stack.
-static bool IsWorkgroupUniform(const IR::Value& value, unsigned& budget,
-                               const BlockSet& converged, bool single_wave) {
+static bool IsWorkgroupUniform(const IR::Value& value, unsigned& budget, const BlockSet& converged,
+                               bool single_wave) {
     if (value.IsImmediate()) {
         return true;
     }
@@ -172,8 +172,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     }
     const bool scratch_fits =
         layout->FitsScratch(runtime_info.hw.cs.shared_memory_size, profile.max_shared_memory_size);
-    const auto converged_blocks =
-        FindConvergedBlocks(program, scratch_fits && layout->invocations <= LogicalWaveLayout::Width);
+    const auto converged_blocks = FindConvergedBlocks(
+        program, scratch_fits && layout->invocations <= LogicalWaveLayout::Width);
     std::vector<IR::Inst*> worklist;
     for (IR::Block* block : program.blocks) {
         const bool converged = converged_blocks.contains(block);

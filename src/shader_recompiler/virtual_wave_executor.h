@@ -188,10 +188,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::InvalidProgram;
         if (i.op == Op::ReadLane && !sd(i.b))
             return Status::UndefinedInput;
-        if (i.op == Op::ReadFirstLane && !active)
-            return Status::UndefinedInput;
-        const unsigned l = i.op == Op::ReadLane ? s.sgpr[i.b] & 63u
-                                                : static_cast<unsigned>(std::countr_zero(active));
+        const unsigned first = active ? static_cast<unsigned>(std::countr_zero(active)) : 0u;
+        const unsigned l = i.op == Op::ReadLane ? s.sgpr[i.b] & 63u : first;
         if (!(s.valid & LaneBit(l)) || !vd(i.a, LaneBit(l)))
             return Status::UndefinedInput;
         s.SetScalar(i.dst, s.vgpr[i.a][l]);

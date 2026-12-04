@@ -27,6 +27,18 @@ int main() {
             }
         }
     }
+    for (unsigned n = 1; n <= Width; ++n) {
+        WaveState empty(n);
+        empty.SetVector(0, 0, 0x12345678u);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0}, {Op::ReadFirstLane, 0, 0}, {Op::Halt}};
+        assert(Run(empty, code, 3) == Status::Halted);
+        assert(empty.sgpr[0] == 0x12345678u && empty.scalar_defined[0]);
+        WaveState missing(n);
+        assert(Run(missing, code, 3) == Status::UndefinedInput);
+        assert(!missing.scalar_defined[0]);
+        checked += 2;
+    }
     WaveState loop(64);
     const Instruction loop_code[] = {{Op::Branch, 0, 0, 0, 0}};
     assert(Run(loop, loop_code, 100) == Status::BudgetExhausted && loop.pc == 0);

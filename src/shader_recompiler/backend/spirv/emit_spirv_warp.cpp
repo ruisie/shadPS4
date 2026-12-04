@@ -51,7 +51,9 @@ Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask) {
 
 Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
     RequireComputeWave64(ctx);
-    return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
+    // Shuffle accepts a dynamic lane index without dynamic broadcast support.
+    const Id target{ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(63u))};
+    return ctx.OpGroupNonUniformShuffle(ctx.U32[1], SubgroupScope(ctx), value, target);
 }
 
 Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, Id lane) {

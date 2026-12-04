@@ -40,10 +40,15 @@ void EmitBarrier(EmitContext& ctx) {
 }
 
 void EmitSubgroupBarrier(EmitContext& ctx) {
-    const auto semantics{static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
-                                          spv::MemorySemanticsMask::WorkgroupMemory)};
+    auto semantics =
+        spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory;
+    if (std::ranges::any_of(ctx.info.buffers, [](const auto& buffer) {
+            return buffer.buffer_type == BufferType::SharedMemory;
+        })) {
+        semantics = semantics | spv::MemorySemanticsMask::UniformMemory;
+    }
     ctx.OpMemoryBarrier(ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup)),
-                        ctx.ConstU32(semantics));
+                        ctx.ConstU32(static_cast<u32>(semantics)));
 }
 
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {

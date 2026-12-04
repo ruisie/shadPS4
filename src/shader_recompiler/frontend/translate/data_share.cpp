@@ -103,6 +103,15 @@ void Translator::EmitDataShare(const GcnInst& inst) {
 
 void Translator::V_READFIRSTLANE_B32(const GcnInst& inst) {
     const IR::U32 value{GetSrc(inst.src[0])};
+    if (info.hw_stage == HwStage::Compute) {
+        // GCN selects the first bit of guest EXEC, not host participation.
+        // Southern Islands ISA: an empty EXEC selects lane zero.
+        const IR::U64 exec = ir.Ballot(ir.GetExec());
+        const IR::U32 lane{ir.Select(ir.IEqual(exec, ir.Imm64(u64{0})), ir.Imm32(0u),
+                                     ir.FindILsb(exec))};
+        SetDst(inst.dst[0], ir.ReadLane(value, lane));
+        return;
+    }
     SetDst(inst.dst[0], ir.ReadFirstLane(value));
 }
 
