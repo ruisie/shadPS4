@@ -97,3 +97,6 @@ References (public architecture constraints, not PS4-specific proof):
 
 ## Corrected execution-stage and equivalence review
 See [actual shader equivalence review](gpu_graphics_shader_equivalence_review.md), which supersedes earlier prefix-based stage labels and residual counts. e942b202 executes as TES (SPIR-V model 2), not ordinary vertex; the compute fallback must include tessellation input generation. Expanded final IR scan includes GroupUMin32: 18/257 (17 FS, 1 TES). Five R09 sites have pre-loop coordinate dependencies, one needs representative/address/Phi proof; R10 own-bit neutrality is unproved; six FS GroupUMin32 sites are R12 stutter-elimination candidates. No actual shader is certified; no GPU tests or production code. Design gates remain open.
+
+## Selected TES fallback decision (2026-12-04)
+The user selected preserving the original logical Wave64 using TES compute replay, not investigating producer-side invariants for partitioning the observed worklist. See [TES compute replay design](gpu_tes_compute_replay_design.md). This supersedes the previous R10 alternative prioritization for this case. Explicit compute tessellation is the primary fallback design; native tessellator capture is an optional proven-equivalent optimization. Actual PS4 tessellation/membership evidence, all semantic audit and design gates remain open. No production changes.
