@@ -1,0 +1,223 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <algorithm>
+#include <limits>
+#include <vector>
+#include "shader_recompiler/virtual_wave_executor.h"
+
+namespace Shader::Virtual {
+
+// Reference scheduler for a bounded workgroup. All waves share the same LDS
+// allocation, but have independent PCs, SGPRs, EXEC, and VGPRs. A round-robin
+// order supplies one legal serialization of competing atomics; it does not
+// claim to reproduce hardware arbitration or to detect every guest data race.
+class WorkgroupState {
+public:
+    static constexpr unsigned MaxInvocations = 1024;
+    static constexpr unsigned MaxLdsBytes = 65536;
+
+    WorkgroupState(unsigned invocations, unsigned lds_bytes) {
+        if (invocations == 0 || invocations > MaxInvocations || lds_bytes > MaxLdsBytes ||
+            lds_bytes % sizeof(Word) != 0) {
+            return;
+        }
+        for (unsigned base = 0; base < invocations; base += Width) {
+            waves.emplace_back(std::min(Width, invocations - base));
+        }
+        waiting.resize(waves.size());
+        lds.resize(lds_bytes / sizeof(Word));
+        defined.resize(lds.size());
+    }
+
+    bool IsValid() const {
+        return !waves.empty();
+    }
+
+    std::span<WaveState> Waves() {
+        return waves;
+    }
+
+    std::size_t BarrierGeneration() const {
+        return generation;
+    }
+
+    bool InitializeLds(unsigned byte_address, Word value) {
+        if (byte_address % sizeof(Word) != 0 || byte_address / sizeof(Word) >= lds.size()) {
+            return false;
+        }
+        const auto index = byte_address / sizeof(Word);
+        lds[index] = value;
+        defined[index] = true;
+        return true;
+    }
+
+    Status StepOne(std::span<const Instruction> code) {
+        if (!IsValid()) {
+            return Status::InvalidProgram;
+        }
+        for (std::size_t attempt = 0; attempt < waves.size(); ++attempt) {
+            const std::size_t index = cursor;
+            cursor = (cursor + 1) % waves.size();
+            auto& wave = waves[index];
+            if (wave.halted || waiting[index]) {
+                continue;
+            }
+            if (wave.pc >= code.size() || (wave.exec & ~wave.valid)) {
+                return Status::InvalidProgram;
+            }
+            const auto inst = code[wave.pc];
+            switch (inst.op) {
+            case Op::Barrier:
+                waiting[index] = true;
+                break;
+            case Op::LdsRead32:
+            case Op::LdsWrite32:
+            case Op::LdsAtomicAdd32: {
+                const auto result = StepLds(wave, inst);
+                if (result != Status::Advanced) {
+                    return result;
+                }
+                break;
+            }
+            default: {
+                const auto result = Step(wave, code);
+                if (result != Status::Advanced && result != Status::Halted) {
+                    return result;
+                }
+                break;
+            }
+            }
+            return ResolveBarrier();
+        }
+        return ResolveBarrier();
+    }
+
+    Status Run(std::span<const Instruction> code, std::size_t budget) {
+        if (!IsValid()) {
+            return Status::InvalidProgram;
+        }
+        if (std::ranges::all_of(waves, [](const auto& wave) { return wave.halted; })) {
+            return Status::Halted;
+        }
+        while (budget--) {
+            const auto status = StepOne(code);
+            if (status != Status::Advanced) {
+                return status;
+            }
+        }
+        return Status::BudgetExhausted;
+    }
+
+private:
+    Status ResolveBarrier() {
+        std::size_t arrivals = 0;
+        std::size_t halted = 0;
+        std::size_t barrier_pc = 0;
+        for (std::size_t i = 0; i < waves.size(); ++i) {
+            if (waves[i].halted) {
+                ++halted;
+            } else if (waiting[i]) {
+                if (arrivals != 0 && waves[i].pc != barrier_pc) {
+                    return Status::BarrierMismatch;
+                }
+                barrier_pc = waves[i].pc;
+                ++arrivals;
+            }
+        }
+        if (halted == waves.size()) {
+            return Status::Halted;
+        }
+        // Require matching participation in this reference subset. Early wave
+        // termination with outstanding barriers needs a separate ISA proof.
+        if (halted != 0 && arrivals != 0) {
+            return Status::BarrierMismatch;
+        }
+        if (arrivals == waves.size()) {
+            for (std::size_t i = 0; i < waves.size(); ++i) {
+                ++waves[i].pc;
+                waiting[i] = false;
+            }
+            ++generation;
+        }
+        return Status::Advanced;
+    }
+
+    Status StepLds(WaveState& wave, const Instruction& inst) {
+        const bool read = inst.op == Op::LdsRead32;
+        const bool atomic = inst.op == Op::LdsAtomicAdd32;
+        if (inst.a >= VectorRegisters || (!read && inst.b >= VectorRegisters) ||
+            ((read || atomic) && inst.dst >= VectorRegisters) ||
+            inst.imm > std::numeric_limits<Word>::max()) {
+            return Status::InvalidProgram;
+        }
+        const Mask active = wave.exec;
+        const auto has = [&](unsigned reg) {
+            return (wave.vector_defined[reg] & active) == active;
+        };
+        if (!has(inst.a) || (!read && !has(inst.b))) {
+            return Status::UndefinedInput;
+        }
+        std::array<std::size_t, Width> addresses{};
+        std::array<Word, Width> data{};
+        // Validate every active lane and snapshot all operands before writing
+        // any memory or aliased destination register.
+        for (unsigned lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) {
+                continue;
+            }
+            const Mask byte_address = Mask{wave.vgpr[inst.a][lane]} + inst.imm;
+            if (byte_address % sizeof(Word) != 0 || byte_address / sizeof(Word) >= lds.size()) {
+                return Status::MemoryFault;
+            }
+            addresses[lane] = static_cast<std::size_t>(byte_address / sizeof(Word));
+            if ((read || atomic) && !defined[addresses[lane]]) {
+                return Status::UndefinedInput;
+            }
+            if (!read) {
+                data[lane] = wave.vgpr[inst.b][lane];
+            }
+        }
+        if (!read && !atomic) {
+            for (unsigned lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane))) {
+                    continue;
+                }
+                for (unsigned other = 0; other < lane; ++other) {
+                    if ((active & LaneBit(other)) && addresses[other] == addresses[lane] &&
+                        data[other] != data[lane]) {
+                        return Status::ConflictingWrites;
+                    }
+                }
+            }
+        }
+        for (unsigned lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) {
+                continue;
+            }
+            const auto address = addresses[lane];
+            if (read) {
+                wave.SetVector(inst.dst, lane, lds[address]);
+            } else if (atomic) {
+                const Word previous = lds[address];
+                lds[address] += data[lane];
+                wave.SetVector(inst.dst, lane, previous);
+            } else {
+                lds[address] = data[lane];
+                defined[address] = true;
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
+    std::vector<WaveState> waves;
+    std::vector<bool> waiting;
+    std::vector<Word> lds;
+    std::vector<bool> defined;
+    std::size_t cursor{};
+    std::size_t generation{};
+};
+
+} // namespace Shader::Virtual

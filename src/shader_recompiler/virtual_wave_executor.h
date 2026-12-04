@@ -70,6 +70,10 @@ enum class Op : std::uint8_t {
     Branch,
     BranchExecZero,
     BranchScc,
+    LdsRead32,
+    LdsWrite32,
+    LdsAtomicAdd32,
+    Barrier,
     Halt,
 };
 struct Instruction {
@@ -85,6 +89,9 @@ enum class Status : std::uint8_t {
     InvalidProgram,
     UndefinedInput,
     BudgetExhausted,
+    MemoryFault,
+    ConflictingWrites,
+    BarrierMismatch,
 };
 
 inline Status Step(WaveState& s, std::span<const Instruction> code) {
@@ -218,6 +225,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (i.op == Op::BranchScc && s.scc))
             return target();
         return next();
+    case Op::LdsRead32:
+    case Op::LdsWrite32:
+    case Op::LdsAtomicAdd32:
+    case Op::Barrier:
+        // These operations require workgroup state.
+        return Status::InvalidProgram;
     case Op::Halt:
         s.halted = true;
         return Status::Halted;
