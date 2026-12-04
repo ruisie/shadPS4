@@ -661,9 +661,7 @@ struct VertexEvaluation {
 template <typename Backend>
 VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexStage& vs,
                                      Backend& backend, DrawLimits limits = {}) {
-    const auto fail = [](DrawStatus status) {
-        return VertexEvaluation{status, {}, 0};
-    };
+    const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
     if (plan.status != DrawStatus::Success)
         return fail(plan.status);
     if (!ReplayShaderAdmissible(vs.code, false, {}, true) ||
@@ -721,8 +719,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
-    auto result = ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster,
-                                           merger, framebuffer, backend, limits);
+    auto result = ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster, merger,
+                                           framebuffer, backend, limits);
     result.vertex_waves = evaluated.waves;
     return result;
 }
@@ -751,9 +749,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                     std::span<const Tessellation::ReplayPrimitive> primitives,
                                     const GeometryStage& gs, Backend& backend, bool strict,
                                     DrawLimits limits = {}) {
-    const auto fail = [](DrawStatus status) {
-        return GeometryResult{status, {}, {}};
-    };
+    const auto fail = [](DrawStatus status) { return GeometryResult{status, {}, {}}; };
     if (strict)
         return fail(DrawStatus::UnverifiedTopology);
     if (!gs.max_vertices || gs.max_vertices > 256 || gs.input_slot == gs.output_slot ||
@@ -777,7 +773,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
         std::vector<Word> storage(gs.resources.storage.begin(), gs.resources.storage.end());
         std::vector<Gpu::RawBinding> bindings(gs.resources.bindings.begin(),
                                               gs.resources.bindings.end());
-        const auto required = 4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
+        const auto required =
+            4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
         if (required + storage.size() > 1024 * 1024)
             return fail(DrawStatus::CapacityExceeded);
         const Word input_start = static_cast<Word>(storage.size());
@@ -803,23 +800,28 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                 for (Word t = 0; t < 32; ++t) {
                     if (!(gs.input_targets & (1u << t)))
                         continue;
-                    const auto p = std::ranges::find_if(vertex.parameters, [=](const auto& x) {
-                        return x.target == t + 32;
-                    });
+                    const auto p = std::ranges::find_if(
+                        vertex.parameters, [=](const auto& x) { return x.target == t + 32; });
                     if (p == vertex.parameters.end() || p->written != 15)
                         return fail(DrawStatus::InvalidInput);
                     storage.insert(storage.end(), p->values.begin(), p->values.end());
                 }
             }
         }
-        bindings.push_back({{}, input_start, 2 + lanes * 3 * inputs, gs.input_slot,
+        bindings.push_back({{},
+                            input_start,
+                            2 + lanes * 3 * inputs,
+                            gs.input_slot,
                             Virtual::ResourceKind::GeometryInput});
         const Word output_start = static_cast<Word>(storage.size());
         const Word output_words = 2 + lanes + lanes * gs.max_vertices * stride;
         storage.resize(output_start + output_words);
         storage[output_start] = gs.max_vertices;
         storage[output_start + 1] = gs.output_targets;
-        bindings.push_back({{}, output_start, output_words, gs.output_slot,
+        bindings.push_back({{},
+                            output_start,
+                            output_words,
+                            gs.output_slot,
                             Virtual::ResourceKind::GeometryStream});
         const ReadOnlyBufferSet resources{bindings, storage};
         if (!ReadOnlyBuffersAdmissible(gs.code, resources))
@@ -857,8 +859,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                 if (length >= 3) {
                     if (result.primitives.size() >= limits.primitives)
                         return fail(DrawStatus::CapacityExceeded);
-                    std::array<Word, 3> tri{pending[(length - 3) % 3],
-                                            pending[(length - 2) % 3],
+                    std::array<Word, 3> tri{pending[(length - 3) % 3], pending[(length - 2) % 3],
                                             pending[(length - 1) % 3]};
                     Word provoking = gs.last_provoking ? 2 : 0;
                     if ((length - 3) & 1u) {
@@ -866,8 +867,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                         if (!gs.last_provoking)
                             provoking = 1;
                     }
-                    result.primitives.push_back({identity,
-                        static_cast<Word>(result.primitives.size()), 3, tri, provoking});
+                    result.primitives.push_back(
+                        {identity, static_cast<Word>(result.primitives.size()), 3, tri, provoking});
                 }
                 if (cut)
                     length = 0;
@@ -880,31 +881,31 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
 
 template <typename Backend>
 DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
-                                        std::span<const Tessellation::ReplayPrimitive> primitives,
-                                        const GeometryStage& gs, const FragmentStage& fs,
-                                        const DrawRasterState& raster,
-                                        const Fragment::MergerState& merger,
-                                        std::span<Fragment::SampleState> framebuffer,
-                                        Backend& backend, bool strict, DrawLimits limits = {}) {
+                                       std::span<const Tessellation::ReplayPrimitive> primitives,
+                                       const GeometryStage& gs, const FragmentStage& fs,
+                                       const DrawRasterState& raster,
+                                       const Fragment::MergerState& merger,
+                                       std::span<Fragment::SampleState> framebuffer,
+                                       Backend& backend, bool strict, DrawLimits limits = {}) {
     const auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
     if (geometry.status != DrawStatus::Success)
         return {geometry.status};
-    return ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster,
-                                    merger, framebuffer, backend, limits);
+    return ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster, merger,
+                                    framebuffer, backend, limits);
 }
 
 template <typename Backend>
 DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexStage& vs,
-                                      const GeometryStage& gs, const FragmentStage& fs,
-                                      const DrawRasterState& raster,
-                                      const Fragment::MergerState& merger,
-                                      std::span<Fragment::SampleState> framebuffer,
-                                      Backend& backend, DrawLimits limits = {}) {
+                                     const GeometryStage& gs, const FragmentStage& fs,
+                                     const DrawRasterState& raster,
+                                     const Fragment::MergerState& merger,
+                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                     DrawLimits limits = {}) {
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
-    auto result = ExecuteGeometryTriangleDraw(evaluated.outputs, plan.primitives, gs, fs,
-                                               raster, merger, framebuffer, backend, false, limits);
+    auto result = ExecuteGeometryTriangleDraw(evaluated.outputs, plan.primitives, gs, fs, raster,
+                                              merger, framebuffer, backend, false, limits);
     result.vertex_waves = evaluated.waves;
     return result;
 }

@@ -778,7 +778,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return V::CompileVirtualProgram(decoded,
                                         static_cast<u32>(pgm.settings.fp_round_mode32) |
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
-                                        fragment, fragment ? packed_fp16_targets : 0, factor, {}, ring);
+                                        fragment, fragment ? packed_fp16_targets : 0, factor, {},
+                                        ring);
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
@@ -835,8 +836,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         const u32 count = input_components / 4 - 1;
         gs_input_mask = count == 32 ? ~u32{0} : (1u << count) - 1;
         es_ring = V::GeometryRingLayout{true, input_components, 0, 0, 0, 0, {}};
-        gs_ring = V::GeometryRingLayout{false, input_components, gs_input_slot, gs_output_slot,
-                                        max_vertices, output_components, copy_attributes};
+        gs_ring =
+            V::GeometryRingLayout{false,        input_components,  gs_input_slot,  gs_output_slot,
+                                  max_vertices, output_components, copy_attributes};
     }
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring);
@@ -844,10 +846,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     V::CompileResult gs;
     if (geometry) {
         gs = compile(regs.gs_program, false, {}, gs_ring);
-        if (!gs || !gs.geometry_read_sgpr || !gs.geometry_write_sgpr ||
-            !vs.geometry_write_sgpr || gs.writes_buffer ||
-            !R::ReplayShaderAdmissible(gs.code, false, {}, true, R::LocalMemoryAccess::None,
-                                       false, true) ||
+        if (!gs || !gs.geometry_read_sgpr || !gs.geometry_write_sgpr || !vs.geometry_write_sgpr ||
+            gs.writes_buffer ||
+            !R::ReplayShaderAdmissible(gs.code, false, {}, true, R::LocalMemoryAccess::None, false,
+                                       true) ||
             ((gs.buffer_mask | gs.image_mask | (gs.image_mask << 1)) & 0xc0000000u))
             return false;
     }
@@ -1244,8 +1246,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             if (bool(compressed) != bool(expected.props.is_block))
                 return false;
             const auto transfer_size = [&](u32 w, u32 h) -> u64 {
-                return compressed ? u64{(w + 3) / 4} * ((h + 3) / 4) *
-                                        Tex::BlockBytes(*compressed)
+                return compressed ? u64{(w + 3) / 4} * ((h + 3) / 4) * Tex::BlockBytes(*compressed)
                                   : u64{w} * h * bpp;
             };
             for (const auto& plane : planes) {
@@ -1292,11 +1293,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 const auto* src = read.ref.mapped + copy.bufferOffset - read.ref.offset;
                 const u64 texel_count = u64{copy.imageExtent.width} * copy.imageExtent.height;
                 if (compressed) {
-                    if (!Tex::DecodeImage(*compressed, copy.imageExtent.width,
-                                          copy.imageExtent.height,
-                                          std::span<const u8>{src, static_cast<size_t>(transfer_size(
-                                              copy.imageExtent.width, copy.imageExtent.height))},
-                                          std::span{result.storage}.subspan(dest, texel_count * 4)))
+                    if (!Tex::DecodeImage(
+                            *compressed, copy.imageExtent.width, copy.imageExtent.height,
+                            std::span<const u8>{
+                                src, static_cast<size_t>(transfer_size(copy.imageExtent.width,
+                                                                       copy.imageExtent.height))},
+                            std::span{result.storage}.subspan(dest, texel_count * 4)))
                         return false;
                 } else if (bpp == 16) {
                     std::memcpy(result.storage.data() + dest, src, texel_count * bpp);
@@ -1325,13 +1327,19 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     fragment.resources = {fragment_buffers.bindings, fragment_buffers.storage};
     R::GeometryStage geometry_stage{};
     if (geometry) {
-        const auto user = std::span{regs.gs_program.user_data}.first(
-            regs.gs_program.settings.num_user_regs);
+        const auto user =
+            std::span{regs.gs_program.user_data}.first(regs.gs_program.settings.num_user_regs);
         if (!snapshot(gs, user, geometry_buffers))
             return false;
-        geometry_stage = {gs.code, user, gs_input_mask, gs_output_mask,
-                          gs_input_slot, gs_output_slot, regs.vgt_gs_max_vert_out,
-                          {geometry_buffers.bindings, geometry_buffers.storage}, draw.last_provoking};
+        geometry_stage = {gs.code,
+                          user,
+                          gs_input_mask,
+                          gs_output_mask,
+                          gs_input_slot,
+                          gs_output_slot,
+                          regs.vgt_gs_max_vert_out,
+                          {geometry_buffers.bindings, geometry_buffers.storage},
+                          draw.last_provoking};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
@@ -1496,15 +1504,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             }
         }
     }
-    const auto result = tessellated
-                            ? R::ExecutePatchTriangleDraw(patch_work, vs.code, parameters,
-                                                          vertex.resources, fragment, raster, merge,
-                                                          framebuffer, backend, false, bounds)
-                            : geometry
-                                ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage,
-                                    fragment, raster, merge, framebuffer, backend, bounds)
-                                : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge,
-                                                         framebuffer, backend, bounds);
+    const auto result =
+        tessellated ? R::ExecutePatchTriangleDraw(patch_work, vs.code, parameters, vertex.resources,
+                                                  fragment, raster, merge, framebuffer, backend,
+                                                  false, bounds)
+        : geometry  ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
+                                                   merge, framebuffer, backend, bounds)
+                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
+                                             backend, bounds);
     if (result.status != R::DrawStatus::Success) {
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;
@@ -1749,12 +1756,13 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         ImageDesc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_written = written});
         const auto& info = desc.info;
         const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
-        const bool integer = info.pixel_format == vk::Format::eR32Uint ||
-                             info.pixel_format == vk::Format::eR32Sint;
+        const bool integer =
+            info.pixel_format == vk::Format::eR32Uint || info.pixel_format == vk::Format::eR32Sint;
         if ((!rgba && !integer) || (atomic && !integer) || info.props.is_depth ||
-            info.props.is_block || !info.guest_size || !IsMapped(info.guest_address, info.guest_size) ||
-            info.num_samples != 1 || info.resources.layers != 1 || info.resources.levels != 1 ||
-            info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
+            info.props.is_block || !info.guest_size ||
+            !IsMapped(info.guest_address, info.guest_size) || info.num_samples != 1 ||
+            info.resources.layers != 1 || info.resources.levels != 1 || info.meta_info.cmask_addr ||
+            info.meta_info.fmask_addr || info.meta_info.htile_addr)
             return false;
         for (const auto& range : merged)
             if (overlap(info.guest_address, info.guest_size, range.address,
@@ -1794,9 +1802,16 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         std::copy_n(words.begin(), 4, low.begin());
         std::copy_n(words.begin() + 4, 4, high.begin());
         resources.push_back({{low, first, count, sgpr,
-            written ? V::ResourceKind::ImageWriteLow : V::ResourceKind::ImageLow}, 0, 0, false});
-        resources.push_back({{high, first, count, sgpr + 4,
-            written ? V::ResourceKind::ImageWriteHigh : V::ResourceKind::ImageHigh}, 0, 0, false});
+                              written ? V::ResourceKind::ImageWriteLow : V::ResourceKind::ImageLow},
+                             0,
+                             0,
+                             false});
+        resources.push_back(
+            {{high, first, count, sgpr + 4,
+              written ? V::ResourceKind::ImageWriteHigh : V::ResourceKind::ImageHigh},
+             0,
+             0,
+             false});
     }
     if (!bytes || bytes > max_buffer_bytes)
         return false;
@@ -1957,9 +1972,13 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     }
     for (u32 index = 0; index < resources.size(); ++index) {
         const auto& b = resources[index].binding;
-        const std::array<u32, G::RawBufferHeader> binding{
-            b.descriptor[0], b.descriptor[1], b.descriptor[2], b.descriptor[3],
-            b.first,         b.count,         b.sgpr | (static_cast<u32>(b.kind) << 8)};
+        const std::array<u32, G::RawBufferHeader> binding{b.descriptor[0],
+                                                          b.descriptor[1],
+                                                          b.descriptor[2],
+                                                          b.descriptor[3],
+                                                          b.first,
+                                                          b.count,
+                                                          b.sgpr | (static_cast<u32>(b.kind) << 8)};
         std::memcpy(state.mapped + (total_group_words + index * G::RawBufferHeader) * sizeof(u32),
                     binding.data(), sizeof(binding));
     }
@@ -1989,31 +2008,32 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             return false;
         auto& image = texture_cache.GetImage(entry.id);
         const u64 pixels = u64{entry.width} * entry.height;
-        GraphicsStaging read{pool, pool.Request(pixels * entry.bpp,
-                              VideoCore::MemoryType::HostCached, 16, true)};
+        GraphicsStaging read{
+            pool, pool.Request(pixels * entry.bpp, VideoCore::MemoryType::HostCached, 16, true)};
         if (!read.ref.mapped)
             return false;
-        const vk::BufferImageCopy copy{.bufferOffset = read.ref.offset,
+        const vk::BufferImageCopy copy{
+            .bufferOffset = read.ref.offset,
             .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
             .imageExtent = {entry.width, entry.height, 1}};
         runtime.DownloadImage(&image, read.ref.buffer, std::span{&copy, 1});
         const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-            .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
         scheduler.CommandBuffer().pipelineBarrier2(
             {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         scheduler.Finish();
         read.ref.Invalidate();
         auto* dest = state.mapped + resource_offset + entry.offset;
-        const std::array<u32,2> header{entry.width, entry.height};
+        const std::array<u32, 2> header{entry.width, entry.height};
         std::memcpy(dest, header.data(), sizeof(header));
         dest += sizeof(header);
         if (entry.bpp == 16) {
             std::memcpy(dest, read.ref.mapped, pixels * 16);
         } else {
             for (u64 i = 0; i < pixels; ++i) {
-                std::array<u32,4> texel{0,0,0,1};
+                std::array<u32, 4> texel{0, 0, 0, 1};
                 std::memcpy(texel.data(), read.ref.mapped + i * 4, 4);
                 std::memcpy(dest + i * 16, texel.data(), sizeof(texel));
             }
@@ -2123,7 +2143,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         if (!image_valid(entry))
             return false;
         const auto* src = state.mapped + resource_offset + entry.offset;
-        std::array<u32,2> header{};
+        std::array<u32, 2> header{};
         std::memcpy(header.data(), src, sizeof(header));
         if (header[0] != entry.width || header[1] != entry.height)
             return false;
@@ -2162,7 +2182,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         (void)texture_cache.FindTexture(entry.id, entry.desc);
         auto& image = texture_cache.GetImage(entry.id);
         const auto& upload = image_uploads[i]->ref;
-        const vk::BufferImageCopy copy{.bufferOffset = upload.offset,
+        const vk::BufferImageCopy copy{
+            .bufferOffset = upload.offset,
             .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
             .imageExtent = {entry.width, entry.height, 1}};
         runtime.UploadImage(&image, upload.buffer, std::span{&copy, 1});

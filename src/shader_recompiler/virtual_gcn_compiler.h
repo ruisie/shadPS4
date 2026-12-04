@@ -215,21 +215,22 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
         case Opcode::S_MOVK_I32:
             if (!Scalar(d))
                 return std::nullopt;
-            sgpr[d.code] = static_cast<Word>(static_cast<std::int32_t>(
-                static_cast<std::int16_t>(inst.control.sopk.simm)));
+            sgpr[d.code] = static_cast<Word>(
+                static_cast<std::int32_t>(static_cast<std::int16_t>(inst.control.sopk.simm)));
             break;
         case Opcode::S_ADDK_I32:
             if (!Scalar(d) || !sgpr[d.code])
                 return std::nullopt;
-            *sgpr[d.code] += static_cast<Word>(static_cast<std::int32_t>(
-                static_cast<std::int16_t>(inst.control.sopk.simm)));
+            *sgpr[d.code] += static_cast<Word>(
+                static_cast<std::int32_t>(static_cast<std::int16_t>(inst.control.sopk.simm)));
             break;
         case Opcode::S_LSHL_B32:
         case Opcode::S_BFM_B32:
             if (!Scalar(d) || !a || !b || *b >= 32)
                 return std::nullopt;
-            sgpr[d.code] = inst.opcode == Opcode::S_LSHL_B32 ? *a << *b :
-                (*a >= 32 ? ~Word{0} : (Word{1} << *a) - 1) << *b;
+            sgpr[d.code] = inst.opcode == Opcode::S_LSHL_B32
+                               ? *a << *b
+                               : (*a >= 32 ? ~Word{0} : (Word{1} << *a) - 1) << *b;
             break;
         case Opcode::BUFFER_LOAD_DWORD: {
             const auto& buf = inst.control.mubuf;
@@ -286,12 +287,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     using namespace Detail;
     if (geometry_ring) {
         const auto& ring = *geometry_ring;
-        if (!ring.input_components || ring.input_components > 132 ||
-            ring.input_components % 4 || (!ring.export_stage &&
-            (!ring.output_vertices || ring.output_vertices > 256 || !ring.output_dwords ||
-             ring.output_dwords > 132 || ring.input_slot == ring.stream_slot ||
-             ring.input_slot > ScalarRegisters - 4 || ring.input_slot % 4 ||
-             ring.stream_slot > ScalarRegisters - 4 || ring.stream_slot % 4)))
+        if (!ring.input_components || ring.input_components > 132 || ring.input_components % 4 ||
+            (!ring.export_stage &&
+             (!ring.output_vertices || ring.output_vertices > 256 || !ring.output_dwords ||
+              ring.output_dwords > 132 || ring.input_slot == ring.stream_slot ||
+              ring.input_slot > ScalarRegisters - 4 || ring.input_slot % 4 ||
+              ring.stream_slot > ScalarRegisters - 4 || ring.stream_slot % 4)))
             return {CompileStatus::UnsupportedOperand, 0, {}};
         if (!ring.export_stage)
             geometry_stream = ring.stream_slot;
@@ -1796,9 +1797,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word count = atomic ? (inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ? 2 : 1)
                                       : std::popcount(Word(image.dmask));
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
-                a.code >= VectorRegisters - 1 || dst.code > VectorRegisters - count ||
-                image.da || image.r128 || image.tfe || image.lwe || image.slc ||
-                (!atomic && image.glc) ||
+                a.code >= VectorRegisters - 1 || dst.code > VectorRegisters - count || image.da ||
+                image.r128 || image.tfe || image.lwe || image.slc || (!atomic && image.glc) ||
                 (atomic ? image.dmask != (count == 2 ? 3u : 1u)
                         : (image.dmask != 1 && image.dmask != 15)))
                 return bad();
@@ -1806,18 +1806,40 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.write_image_mask |= 1u << (sharp / 4);
             AtomicFunction fn{};
             switch (inst.opcode) {
-            case Opcode::IMAGE_STORE: break;
-            case Opcode::IMAGE_ATOMIC_SWAP: fn = AtomicFunction::Swap; break;
-            case Opcode::IMAGE_ATOMIC_CMPSWAP: fn = AtomicFunction::CmpSwap; break;
-            case Opcode::IMAGE_ATOMIC_ADD: fn = AtomicFunction::Add; break;
-            case Opcode::IMAGE_ATOMIC_SMIN: fn = AtomicFunction::MinS; break;
-            case Opcode::IMAGE_ATOMIC_UMIN: fn = AtomicFunction::MinU; break;
-            case Opcode::IMAGE_ATOMIC_SMAX: fn = AtomicFunction::MaxS; break;
-            case Opcode::IMAGE_ATOMIC_UMAX: fn = AtomicFunction::MaxU; break;
-            case Opcode::IMAGE_ATOMIC_AND: fn = AtomicFunction::And; break;
-            case Opcode::IMAGE_ATOMIC_OR: fn = AtomicFunction::Or; break;
-            case Opcode::IMAGE_ATOMIC_XOR: fn = AtomicFunction::Xor; break;
-            default: return bad();
+            case Opcode::IMAGE_STORE:
+                break;
+            case Opcode::IMAGE_ATOMIC_SWAP:
+                fn = AtomicFunction::Swap;
+                break;
+            case Opcode::IMAGE_ATOMIC_CMPSWAP:
+                fn = AtomicFunction::CmpSwap;
+                break;
+            case Opcode::IMAGE_ATOMIC_ADD:
+                fn = AtomicFunction::Add;
+                break;
+            case Opcode::IMAGE_ATOMIC_SMIN:
+                fn = AtomicFunction::MinS;
+                break;
+            case Opcode::IMAGE_ATOMIC_UMIN:
+                fn = AtomicFunction::MinU;
+                break;
+            case Opcode::IMAGE_ATOMIC_SMAX:
+                fn = AtomicFunction::MaxS;
+                break;
+            case Opcode::IMAGE_ATOMIC_UMAX:
+                fn = AtomicFunction::MaxU;
+                break;
+            case Opcode::IMAGE_ATOMIC_AND:
+                fn = AtomicFunction::And;
+                break;
+            case Opcode::IMAGE_ATOMIC_OR:
+                fn = AtomicFunction::Or;
+                break;
+            case Opcode::IMAGE_ATOMIC_XOR:
+                fn = AtomicFunction::Xor;
+                break;
+            default:
+                return bad();
             }
             op = {atomic ? Op::ImageAtomic2D : Op::ImageStore2D, dst.code, a.code, sharp,
                   atomic ? (static_cast<Word>(fn) | (image.glc ? 16u : 0u)) : Word(image.dmask)};
@@ -1834,9 +1856,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
-                a.code >= VectorRegisters - ((explicit_mip || explicit_lod) ? 2u : 1u) || !image.dmask ||
-                dst.code > VectorRegisters - std::popcount(Word(image.dmask)) || image.da ||
-                image.r128 || image.tfe || image.lwe || image.glc || image.slc)
+                a.code >= VectorRegisters - ((explicit_mip || explicit_lod) ? 2u : 1u) ||
+                !image.dmask || dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
+                image.da || image.r128 || image.tfe || image.lwe || image.glc || image.slc)
                 return bad();
             const Word sampler = sampled ? inst.src[3].code * 4 : 0;
             if (sampled && (!Scalar(inst.src[3]) || sampler > ScalarRegisters - 4))
@@ -1875,9 +1897,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // This is an explicit diagnostic stage profile, not a general buffer store.
             if (geometry_ring && buf.glc && buf.slc && !atomic) {
                 const auto& ring = *geometry_ring;
-                if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds ||
-                    buf.tfe || !Vector(b) || !Scalar(inst.src[2]) ||
-                    sharp > ScalarRegisters - 4 || buf.offset % 4)
+                if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
+                    !Vector(b) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 ||
+                    buf.offset % 4)
                     return bad();
                 const bool read = inst.opcode == Opcode::BUFFER_LOAD_DWORD;
                 auto& slot = read ? result.geometry_read_sgpr : result.geometry_write_sgpr;
@@ -1888,8 +1910,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                     if (buf.offset || buf.idxen == buf.offen || !Vector(a))
                         return bad();
                     Word selector{};
-                    if (soffset && *soffset % 256 == 0 &&
-                        *soffset / 256 < ring.input_components)
+                    if (soffset && *soffset % 256 == 0 && *soffset / 256 < ring.input_components)
                         selector = *soffset / 256;
                     else if (Scalar(inst.src[3]))
                         selector = 0x10000u | inst.src[3].code;
@@ -1908,8 +1929,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                         if (buf.offset >= stride * ring.output_dwords)
                             return bad();
                         const Word copy_offset = (buf.offset / stride) * stride * 16;
-                        const auto attr = std::ranges::find_if(ring.copy_attributes,
-                            [&](const auto& entry) { return entry.byte_offset == copy_offset; });
+                        const auto attr =
+                            std::ranges::find_if(ring.copy_attributes, [&](const auto& entry) {
+                                return entry.byte_offset == copy_offset;
+                            });
                         if (attr == ring.copy_attributes.end())
                             return bad();
                         target = attr->target;
@@ -2091,10 +2114,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     // Binding slots cannot be reinterpreted across image and buffer kinds.
     const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;
     const Word ring_read = result.geometry_read_sgpr ? 1u << (*result.geometry_read_sgpr / 4) : 0;
-    const Word ring_write = result.geometry_write_sgpr ? 1u << (*result.geometry_write_sgpr / 4) : 0;
+    const Word ring_write =
+        result.geometry_write_sgpr ? 1u << (*result.geometry_write_sgpr / 4) : 0;
     if ((ring_read & ring_write) ||
-        ((ring_read | ring_write) & (factor_mask | result.buffer_mask | result.image_mask |
-                                    (result.image_mask << 1))) ||
+        ((ring_read | ring_write) &
+         (factor_mask | result.buffer_mask | result.image_mask | (result.image_mask << 1))) ||
         (result.image_mask & (result.image_mask << 1)) ||
         (result.buffer_mask & (result.image_mask | (result.image_mask << 1))) ||
         (factor_mask & (result.buffer_mask | result.image_mask | (result.image_mask << 1))))

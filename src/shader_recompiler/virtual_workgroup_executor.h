@@ -99,8 +99,14 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
 // Image snapshots use two tagged entries for the exact eight-dword T#.
 // Both reference the same canonical [width,height,RGBA32...] storage.
 enum class ResourceKind : Word {
-    Buffer, ImageLow, ImageHigh, TessFactors, GeometryInput, GeometryStream,
-    ImageWriteLow, ImageWriteHigh
+    Buffer,
+    ImageLow,
+    ImageHigh,
+    TessFactors,
+    GeometryInput,
+    GeometryStream,
+    ImageWriteLow,
+    ImageWriteHigh
 };
 
 struct RawBufferView {
@@ -412,8 +418,7 @@ private:
                 if (!vertex)
                     continue;
                 for (Word target = 0; target < ExportTargets; ++target) {
-                    if (target != 12 &&
-                        (target < 32 || !(targets & (1u << (target - 32)))))
+                    if (target != 12 && (target < 32 || !(targets & (1u << (target - 32)))))
                         continue;
                     for (Word component = 0; component < 4; ++component)
                         if (!(wave.export_defined[target * 4 + component] & LaneBit(lane)))
@@ -429,8 +434,7 @@ private:
                     Word dest = first + count * stride;
                     data[dest++] = 0;
                     for (Word target = 0; target < ExportTargets; ++target) {
-                        if (target != 12 &&
-                            (target < 32 || !(targets & (1u << (target - 32)))))
+                        if (target != 12 && (target < 32 || !(targets & (1u << (target - 32)))))
                             continue;
                         for (Word component = 0; component < 4; ++component) {
                             const Word index = target * 4 + component;
@@ -596,9 +600,8 @@ private:
         };
         const auto lo = find(0, ResourceKind::ImageWriteLow);
         const auto hi = find(1, ResourceKind::ImageWriteHigh);
-        if (lo == resources.end() || hi == resources.end() ||
-            lo->data.data() != hi->data.data() || lo->data.size() != hi->data.size() ||
-            lo->data.size() < 2)
+        if (lo == resources.end() || hi == resources.end() || lo->data.data() != hi->data.data() ||
+            lo->data.size() != hi->data.size() || lo->data.size() < 2)
             return Status::MemoryFault;
         auto data = lo->data;
         const Word w = data[0], h = data[1];
@@ -651,10 +654,12 @@ private:
         const Word sampler = (inst.imm >> 8) & 127u;
         if (!dmask || inst.imm >= 65536 || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u))) ||
-            (level_zero && !sampled) || (explicit_lod && (!sampled || level_zero || unnormalized)) ||
+            (level_zero && !sampled) ||
+            (explicit_lod && (!sampled || level_zero || unnormalized)) ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
-            inst.a >= VectorRegisters - ((explicit_mip || explicit_lod) ? 2u : 1u) || inst.b > ScalarRegisters - 8 ||
-            inst.b % 4 || inst.dst > VectorRegisters - std::popcount(dmask))
+            inst.a >= VectorRegisters - ((explicit_mip || explicit_lod) ? 2u : 1u) ||
+            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
+            inst.dst > VectorRegisters - std::popcount(dmask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
@@ -663,7 +668,8 @@ private:
         }
         if ((wave.vector_defined[inst.a] & active) != active ||
             (wave.vector_defined[inst.a + 1] & active) != active ||
-            ((explicit_mip || explicit_lod) && (wave.vector_defined[inst.a + 2] & active) != active))
+            ((explicit_mip || explicit_lod) &&
+             (wave.vector_defined[inst.a + 2] & active) != active))
             return Status::UndefinedInput;
         std::array<Word, 8> descriptor{};
         for (Word k = 0; k < 8; ++k) {
@@ -701,7 +707,8 @@ private:
                 Mask{std::max(1u, base_width >> levels)} * std::max(1u, base_height >> levels) * 4;
             ++levels;
         }
-        if (!levels || cursor != data.size() || (sampled && !level_zero && !explicit_lod && levels != 1))
+        if (!levels || cursor != data.size() ||
+            (sampled && !level_zero && !explicit_lod && levels != 1))
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         bool linear = false;
@@ -720,8 +727,8 @@ private:
             // Same min/mag filter: avoid unverified minification boundary rules.
             if (clamp_x > 2 || clamp_y > 2 || (s0 & 0x6ff80e00u) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) || (!explicit_lod && min_lod) ||
-                min_lod > max_lod || (s2 & 0x300fffffu) ||
-                mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
+                min_lod > max_lod || (s2 & 0x300fffffu) || mag != min || mag > 1 ||
+                ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
         }
@@ -749,9 +756,10 @@ private:
                 const auto lod = TextureCoordinate(wave.vgpr[inst.a + 2][lane], 1);
                 if (!lod)
                     return Status::UndefinedInput;
-                const Word q = std::min(static_cast<Word>(std::clamp(
-                    *lod, static_cast<std::int32_t>(min_lod), static_cast<std::int32_t>(max_lod))),
-                    (levels - 1) * 256);
+                const Word q =
+                    std::min(static_cast<Word>(std::clamp(*lod, static_cast<std::int32_t>(min_lod),
+                                                          static_cast<std::int32_t>(max_lod))),
+                             (levels - 1) * 256);
                 if (mip_filter == 1)
                     lo_mip = hi_mip = std::min((q + 128) / 256, levels - 1);
                 else if (mip_filter == 2) {
