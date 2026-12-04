@@ -114,6 +114,34 @@ int main() {
                .status == R::DrawStatus::UnsupportedStage);
     const Instruction store[] = {{Op::BufferTransfer,0,0,0,32768u},{Op::Halt}};
     assert(!R::ReplayShaderAdmissible(store,true,{},true));
+    // Mixed-format MRTs and a depth-only draw share one ordered sample transaction.
+    const Instruction multi_fs[] = {
+        {Op::VImm,0,0,0,bits(0.25f)}, {Op::VImm,1,0,0,bits(0.5f)},
+        {Op::VImm,2,0,0,bits(0.75f)}, {Op::VImm,3,0,0,bits(1.f)},
+        {Op::Export,0,15,0,0x03020100u}, {Op::Export,1,15,1,0x03020100u},
+        {Op::Halt}};
+    const R::FragmentStage multi_stage{multi_fs,{},{},{},{},0};
+    auto mixed_merger = merger;
+    mixed_merger.targets[1].format = F::ColorFormat::Float32;
+    mixed_merger.targets[0].write_mask = 5;
+    auto mixed_frame = framebuffer;
+    for (auto& sample : mixed_frame)
+        sample.depth = bits(1.f);
+    assert(R::ExecuteTriangleDraw(plan,vertex,multi_stage,raster,mixed_merger,mixed_frame,backend)
+               .status == R::DrawStatus::Success);
+    for (const auto& sample : mixed_frame) {
+        assert(sample.colors[0] == (F::RawColor{64,191,191,255}));
+        assert(sample.colors[1] == (F::RawColor{bits(0.25f),bits(0.5f),bits(0.75f),bits(1.f)}));
+        assert(sample.depth == bits(0.5f));
+    }
+    mixed_merger.targets = {};
+    mixed_merger.depth_format = F::DepthFormat::Unorm16;
+    for (auto& sample : mixed_frame)
+        sample.depth = 65535;
+    assert(R::ExecuteTriangleDraw(plan,vertex,multi_stage,raster,mixed_merger,mixed_frame,backend)
+               .status == R::DrawStatus::Success);
+    for (const auto& sample : mixed_frame)
+        assert(sample.depth == 32768);
     auto original=framebuffer;
     R::DrawLimits limits;limits.events=3;
     assert(R::ExecuteTriangleDraw(plan,vertex,fragment,raster,merger,framebuffer,backend,limits).status==

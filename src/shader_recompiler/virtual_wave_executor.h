@@ -187,16 +187,17 @@ constexpr Mask TernaryControl(TernaryFunction fn, OperandKind a, OperandKind b, 
 }
 inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
     const auto less = [fn](Word x, Word y) {
-        return fn >= TernaryFunction::MinS ? std::bit_cast<std::int32_t>(x) <
-                                                std::bit_cast<std::int32_t>(y)
-                                          : x < y;
+        return fn >= TernaryFunction::MinS
+                   ? std::bit_cast<std::int32_t>(x) < std::bit_cast<std::int32_t>(y)
+                   : x < y;
     };
     switch (fn) {
     case TernaryFunction::Mad24U:
         return (a & 0xffffffu) * (b & 0xffffffu) + c;
     case TernaryFunction::Mad24S:
         return (((a & 0xffffffu) ^ 0x800000u) - 0x800000u) *
-                   (((b & 0xffffffu) ^ 0x800000u) - 0x800000u) + c;
+                   (((b & 0xffffffu) ^ 0x800000u) - 0x800000u) +
+               c;
     case TernaryFunction::BitInsert:
         return (a & b) | (~a & c);
     case TernaryFunction::AlignBit:
@@ -369,8 +370,8 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {((1u << (a & 31u)) - 1u) << (b & 31u), false, false};
     case AluFunction::MaskCountLo:
     case AluFunction::MaskCountHi: {
-        const unsigned count = f == AluFunction::MaskCountLo ? (lane < 32 ? lane : 32)
-                                                           : (lane < 32 ? 0 : lane - 32);
+        const unsigned count =
+            f == AluFunction::MaskCountLo ? (lane < 32 ? lane : 32) : (lane < 32 ? 0 : lane - 32);
         const Word mask = count == 32 ? ~Word{0} : (Word{1} << count) - 1;
         return {static_cast<Word>(std::popcount(a & mask)) + b, false, false};
     }
@@ -588,9 +589,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::UndefinedInput;
         for (Word lane = 0; lane < Width; ++lane) {
             if (active & LaneBit(lane)) {
-                s.SetVector(i.dst, lane, EvalTernary(fn, ReadOperand(s, ka, i.a, lane),
-                                                    ReadOperand(s, kb, i.b, lane),
-                                                    ReadOperand(s, kc, c, lane)));
+                s.SetVector(i.dst, lane,
+                            EvalTernary(fn, ReadOperand(s, ka, i.a, lane),
+                                        ReadOperand(s, kb, i.b, lane),
+                                        ReadOperand(s, kc, c, lane)));
             }
         }
         return next();
@@ -807,7 +809,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, a, b))
                     predicate |= LaneBit(lane);
             } else {
-                const auto result = EvalAlu(function, a, b, (s.vcc & LaneBit(lane)) != 0, true, lane);
+                const auto result =
+                    EvalAlu(function, a, b, (s.vcc & LaneBit(lane)) != 0, true, lane);
                 s.SetVector(i.dst, lane, result.value);
                 if (write_vcc && result.condition)
                     predicate |= LaneBit(lane);
