@@ -404,6 +404,8 @@ public:
     // Only populated by the predicated compute backend: SSA values survive
     // physical reconvergence points, but inactive lanes do not update them.
     std::unordered_map<const IR::Inst*, std::pair<Id, Id>> masked_values;
+    // Per-instruction overrides used only during converged fragment evaluation.
+    std::unordered_map<const IR::Inst*, Id> fragment_helper_operands;
 
     size_t flatbuf_index{};
     size_t bda_pagetable_index{};

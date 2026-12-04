@@ -530,6 +530,166 @@ private:
         }
     }
 
+    // Only side-effect-free arithmetic, fragment inputs and mirrored private
+    // LDS reads may execute for inactive helper lanes. Never speculate guest
+    // buffer/image stores, atomics, discards, or control-flow phis.
+    bool IsHelperValue(IR::Opcode op) const {
+        if (!fragment) {
+            return false;
+        }
+        using Op = IR::Opcode;
+        switch (op) {
+        case Op::FragmentLdsLoad:
+        case Op::GetUserData:
+        case Op::GetAttribute:
+        case Op::GetAttributeU1:
+        case Op::GetAttributeU32:
+        case Op::CompositeConstructU32x2:
+        case Op::CompositeConstructU32x3:
+        case Op::CompositeConstructU32x4:
+        case Op::CompositeConstructU32x2x2:
+        case Op::CompositeExtractU32x2:
+        case Op::CompositeExtractU32x3:
+        case Op::CompositeExtractU32x4:
+        case Op::CompositeInsertU32x2:
+        case Op::CompositeInsertU32x3:
+        case Op::CompositeInsertU32x4:
+        case Op::CompositeShuffleU32x2:
+        case Op::CompositeShuffleU32x3:
+        case Op::CompositeShuffleU32x4:
+        case Op::CompositeConstructF32x2:
+        case Op::CompositeConstructF32x3:
+        case Op::CompositeConstructF32x4:
+        case Op::CompositeConstructF32x2x2:
+        case Op::CompositeExtractF32x2:
+        case Op::CompositeExtractF32x3:
+        case Op::CompositeExtractF32x4:
+        case Op::CompositeInsertF32x2:
+        case Op::CompositeInsertF32x3:
+        case Op::CompositeInsertF32x4:
+        case Op::CompositeShuffleF32x2:
+        case Op::CompositeShuffleF32x3:
+        case Op::CompositeShuffleF32x4:
+        case Op::SelectU1:
+        case Op::SelectU32:
+        case Op::SelectF32:
+        case Op::SelectU64:
+        case Op::BitCastU32F32:
+        case Op::BitCastF32U32:
+        case Op::FPAbs32:
+        case Op::FPAdd32:
+        case Op::FPSub32:
+        case Op::FPFma32:
+        case Op::FPMax32:
+        case Op::FPMin32:
+        case Op::FPMul32:
+        case Op::FPDiv32:
+        case Op::FPNeg32:
+        case Op::FPRecip32:
+        case Op::FPRecipSqrt32:
+        case Op::FPSaturate32:
+        case Op::FPClamp32:
+        case Op::FPRoundEven32:
+        case Op::FPFloor32:
+        case Op::FPCeil32:
+        case Op::FPTrunc32:
+        case Op::FPFract32:
+        case Op::FPOrdEqual32:
+        case Op::FPUnordEqual32:
+        case Op::FPOrdNotEqual32:
+        case Op::FPUnordNotEqual32:
+        case Op::FPOrdLessThan32:
+        case Op::FPUnordLessThan32:
+        case Op::FPOrdGreaterThan32:
+        case Op::FPUnordGreaterThan32:
+        case Op::FPOrdLessThanEqual32:
+        case Op::FPUnordLessThanEqual32:
+        case Op::FPOrdGreaterThanEqual32:
+        case Op::FPUnordGreaterThanEqual32:
+        case Op::FPIsNan32:
+        case Op::FPIsInf32:
+        case Op::IAdd32:
+        case Op::ISub32:
+        case Op::IMul32:
+        case Op::ShiftLeftLogical32:
+        case Op::ShiftRightLogical32:
+        case Op::ShiftRightArithmetic32:
+        case Op::BitwiseAnd32:
+        case Op::BitwiseOr32:
+        case Op::BitwiseXor32:
+        case Op::BitwiseNot32:
+        case Op::SLessThan32:
+        case Op::ULessThan32:
+        case Op::IEqual32:
+        case Op::SLessThanEqual32:
+        case Op::ULessThanEqual32:
+        case Op::SGreaterThan32:
+        case Op::UGreaterThan32:
+        case Op::INotEqual32:
+        case Op::SGreaterThanEqual32:
+        case Op::UGreaterThanEqual32:
+        case Op::LogicalOr:
+        case Op::LogicalAnd:
+        case Op::LogicalXor:
+        case Op::LogicalNot:
+        case Op::ConvertS32F32:
+        case Op::ConvertU32F32:
+        case Op::ConvertF32S32:
+        case Op::ConvertF32U32:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    Id HelperSelect(const IR::Inst& inst, Id active, Id guest, Id helper) {
+        const auto type = TypeId(ctx, inst.Type());
+        // SPIR-V before 1.4 requires a boolean vector condition for vector
+        // selects. Use that form for all versions.
+        u32 components = 1;
+        switch (inst.Type()) {
+        case IR::Type::U32x2: case IR::Type::F32x2: components = 2; break;
+        case IR::Type::U32x3: case IR::Type::F32x3: components = 3; break;
+        case IR::Type::U32x4: case IR::Type::F32x4: components = 4; break;
+        default: break;
+        }
+        if (components != 1) {
+            const std::array<Id, 4> lanes{active, active, active, active};
+            active = ctx.OpCompositeConstruct(ctx.TypeVector(ctx.U1[1], components),
+                                              std::span{lanes}.first(components));
+        }
+        return ctx.OpSelect(type, active, guest, helper);
+    }
+
+    void EmitHelperValue(IR::Inst& inst, Id active) {
+        // The guest SSA slots retain values across divergent branches/loops.
+        // Helper slots separately retain coordinate arithmetic for the full
+        // physical quad, without modifying guest state in inactive lanes.
+        for (size_t i = 0; i < inst.NumArgs(); ++i) {
+            const auto arg = inst.Arg(i);
+            auto* producer = arg.TryInst();
+            if (!producer || ctx.fragment_helper_operands.contains(producer)) {
+                continue;
+            }
+            if (const auto it = helper_values.find(producer); it != helper_values.end()) {
+                const auto guest = ctx.Def(arg);
+                const auto helper = ctx.OpLoad(TypeId(ctx, producer->Type()), it->second);
+                ctx.fragment_helper_operands.emplace(
+                    producer, HelperSelect(*producer, active, guest, helper));
+            }
+        }
+        EmitInst(ctx, &inst);
+        ctx.fragment_helper_operands.clear();
+        const auto result = inst.Definition<Id>();
+        const auto type = TypeId(ctx, inst.Type());
+        auto [it, inserted] = helper_values.try_emplace(&inst);
+        if (inserted) {
+            it->second = Private(type);
+        }
+        ctx.OpStore(it->second, result);
+        Guard(active, [&] { Save(inst, result); });
+    }
+
     bool IsSynchronization(IR::Opcode op) const {
         return !fragment && (op == IR::Opcode::Barrier || op == IR::Opcode::SubgroupBarrier);
     }
@@ -576,12 +736,8 @@ private:
                     Guard(active, [&] { Save(*it, value); });
                 }
                 ++it;
-            } else if (IsDerivativeRead(op)) {
-                // Sampling is read-only; execute outside the per-lane guard
-                // so a uniform guest sample does not acquire new divergence.
-                // Only logically active lanes receive the result.
-                EmitInst(ctx, &*it);
-                Guard(active, [&] { Save(*it, it->Definition<Id>()); });
+            } else if (IsDerivativeRead(op) || IsHelperValue(op)) {
+                EmitHelperValue(*it, active);
                 ++it;
             } else if (IsSynchronization(op)) {
                 // Logical wave memory ordering also spans native subgroups.
@@ -592,7 +748,8 @@ private:
                 do {
                     ++it;
                 } while (it != block.end() && !IsExchange(it->GetOpcode()) &&
-                         !IsDerivativeRead(it->GetOpcode()) && !IsSynchronization(it->GetOpcode()));
+                         !IsDerivativeRead(it->GetOpcode()) && !IsHelperValue(it->GetOpcode()) &&
+                         !IsSynchronization(it->GetOpcode()));
                 Guard(active, [&] {
                     for (auto cur = first; cur != it; ++cur) {
                         if (cur->GetOpcode() == Op::Phi || cur->GetOpcode() == Op::Prologue) {
@@ -641,6 +798,7 @@ private:
     const IR::Program& program;
     const bool fragment;
     std::unordered_map<const IR::Block*, u32> block_ids;
+    std::unordered_map<const IR::Inst*, Id> helper_values;
     std::vector<Scope> scopes;
     u32 num_threads{};
     Id live{}, predecessor{}, invocation{}, lane{}, wave_base{};

@@ -94,6 +94,9 @@ EmitContext::~EmitContext() = default;
 Id EmitContext::Def(const IR::Value& value) {
     if (!value.IsImmediate()) {
         auto* inst = value.Inst();
+        if (const auto it = fragment_helper_operands.find(inst); it != fragment_helper_operands.end()) {
+            return it->second;
+        }
         if (const auto it = masked_values.find(inst); it != masked_values.end()) {
             return OpLoad(it->second.first, it->second.second);
         }
