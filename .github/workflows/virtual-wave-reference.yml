@@ -6,6 +6,10 @@ on:
   push:
     paths:
       - 'src/shader_recompiler/virtual_*.h'
+      - 'src/shader_recompiler/workgroup_convergence.h'
+      - 'src/shader_recompiler/ir/passes/*wave64*'
+      - 'src/shader_recompiler/ir/passes/*convergence*'
+      - 'src/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp'
       - 'src/shader_recompiler/tessellation_*.h'
       - 'src/shader_recompiler/fragment_*.h'
       - 'src/shader_recompiler/tessellation_*.cpp'
@@ -13,12 +17,17 @@ on:
       - 'src/video_core/host_shaders/virtual_wave_reference.comp'
       - 'src/video_core/renderer_vulkan/vk_virtual_wave_reference.h'
       - 'tests/virtual_*_test.cpp'
+      - 'tests/workgroup_convergence_test.cpp'
       - 'tests/tessellation_*_test.cpp'
       - 'tests/fragment_*_test.cpp'
       - '.github/workflows/virtual-wave-reference.yml'
   pull_request:
     paths:
       - 'src/shader_recompiler/virtual_*.h'
+      - 'src/shader_recompiler/workgroup_convergence.h'
+      - 'src/shader_recompiler/ir/passes/*wave64*'
+      - 'src/shader_recompiler/ir/passes/*convergence*'
+      - 'src/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp'
       - 'src/shader_recompiler/tessellation_*.h'
       - 'src/shader_recompiler/fragment_*.h'
       - 'src/shader_recompiler/tessellation_*.cpp'
@@ -26,6 +35,7 @@ on:
       - 'src/video_core/host_shaders/virtual_wave_reference.comp'
       - 'src/video_core/renderer_vulkan/vk_virtual_wave_reference.h'
       - 'tests/virtual_*_test.cpp'
+      - 'tests/workgroup_convergence_test.cpp'
       - 'tests/tessellation_*_test.cpp'
       - 'tests/fragment_*_test.cpp'
       - '.github/workflows/virtual-wave-reference.yml'
@@ -47,7 +57,7 @@ jobs:
           spirv-val --target-env vulkan1.1 virtual-wave.spv
       - name: CPU reference tests
         run: |
-          for test in virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger; do
+          for test in workgroup_convergence virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger; do
             g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/${test}_test.cpp -o "$test"
             "./$test"
           done

@@ -5,6 +5,20 @@
 #include "shader_recompiler/workgroup_convergence.h"
 
 int main() {
+    using Shader::LdsAccess;
+    for (auto a : {LdsAccess::None, LdsAccess::Read, LdsAccess::Write, LdsAccess::ReadWrite}) {
+        for (auto b : {LdsAccess::None, LdsAccess::Read, LdsAccess::Write, LdsAccess::ReadWrite}) {
+            Shader::LdsHazards hazards;
+            assert(!hazards.Observe(a));
+            const bool conflict = a != LdsAccess::None && b != LdsAccess::None &&
+                                  (a != LdsAccess::Read || b != LdsAccess::Read);
+            assert(hazards.Observe(b) == conflict);
+            assert(hazards.Pending() == (a != LdsAccess::None || b != LdsAccess::None));
+            hazards.Reset();
+            assert(!hazards.Pending() && !hazards.Observe(b));
+        }
+    }
+
     using Shader::WorkgroupConvergence;
     unsigned checked = 0;
     for (unsigned bits = 0; bits < 256; ++bits) {
