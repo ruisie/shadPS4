@@ -808,6 +808,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::WriteLane, dst.code, value->value, lane->value, flags};
             break;
         }
+        case Opcode::DS_SWIZZLE_B32:
+            if (inst.control.ds.gds || !Vector(dst) || !Vector(a))
+                return bad();
+            op = {Op::Swizzle, dst.code, a.code, 0,
+                  Word{inst.control.ds.offset0} | (Word{inst.control.ds.offset1} << 8)};
+            break;
         case Opcode::DS_READ_B32:
         case Opcode::DS_WRITE_B32:
         case Opcode::DS_ADD_RTN_U32: {
@@ -1337,6 +1343,55 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::VectorAlu, dst.code, lhs->value, rhs->value,
                   AluControl(function, lhs->kind, rhs->kind)};
+            break;
+        }
+        case Opcode::S_BUFFER_LOAD_DWORD:
+        case Opcode::S_BUFFER_LOAD_DWORDX2:
+        case Opcode::S_BUFFER_LOAD_DWORDX4:
+        case Opcode::S_BUFFER_LOAD_DWORDX8:
+        case Opcode::S_BUFFER_LOAD_DWORDX16: {
+            const auto& smrd = inst.control.smrd;
+            const Word sharp = a.code * 2;
+            const Word count = smrd.count;
+            if (inst.encoding != Gcn::InstEncoding::SMRD || !Scalar(a) || !Scalar(dst) ||
+                sharp % 4 || sharp > ScalarRegisters - 4 || !count || count > 16 ||
+                dst.code + count > Gcn::ScalarGPRMax + 1 ||
+                (!smrd.imm && !Scalar(b)))
+                return bad();
+            if (!result.raw_buffer_sgpr)
+                result.raw_buffer_sgpr = sharp;
+            result.buffer_mask |= 1u << (sharp / 4);
+            op = {Op::ScalarBufferRead, dst.code, smrd.imm ? Word{smrd.offset} : b.code,
+                  sharp, count | (smrd.imm ? 0u : 32u)};
+            break;
+        }
+        case Opcode::BUFFER_LOAD_DWORDX2:
+        case Opcode::BUFFER_LOAD_DWORDX3:
+        case Opcode::BUFFER_LOAD_DWORDX4:
+        case Opcode::BUFFER_STORE_DWORDX2:
+        case Opcode::BUFFER_STORE_DWORDX3:
+        case Opcode::BUFFER_STORE_DWORDX4: {
+            const auto& buf = inst.control.mubuf;
+            const auto soffset = Immediate(inst.src[3]);
+            const Word sharp = inst.src[2].code * 4;
+            const Word count = buf.count;
+            const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORDX2 ||
+                               inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
+                               inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen ||
+                buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
+                !Vector(b) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 ||
+                !soffset || *soffset || count < 2 || count > 4 || b.code + count > VectorRegisters)
+                return bad();
+            if (!result.raw_buffer_sgpr)
+                result.raw_buffer_sgpr = sharp;
+            result.buffer_mask |= 1u << (sharp / 4);
+            result.writes_buffer |= store;
+            if (store)
+                result.write_buffer_mask |= 1u << (sharp / 4);
+            op = {Op::BufferTransfer, b.code, a.code, sharp,
+                  Word{buf.offset} | (buf.idxen ? 4096u : 0u) | ((count - 1) << 13) |
+                      (store ? 32768u : 0u)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

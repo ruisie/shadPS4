@@ -149,6 +149,21 @@ TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     EXPECT_EQ(wave.vgpr[5][0], 123u);
 }
 
+TEST(VirtualGcn, DecodesSwizzleAndScalarBufferLoad) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xD8D4801Bu, 0x01000000u,
+                       0xC2440102u, 0xBF810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program) << static_cast<int>(program.status) << " at " << program.byte_pc;
+    EXPECT_EQ(program.code[0].op, Op::Swizzle);
+    EXPECT_EQ(program.code[1].op, Op::ScalarBufferRead);
+}
+
 TEST(VirtualGcn, DecodesRawIndexedBufferLoadStore) {
     // buffer_load_dword v1, v0, s[0:3], 0 idxen
     // buffer_store_dword v1, v0, s[0:3], 0 idxen

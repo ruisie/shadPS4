@@ -922,6 +922,53 @@ int main(int argc, char** argv) {
         assert(wave.vgpr[0][63]==11&&wave.vgpr[1+wide][63]==21);
         if(wide)assert(wave.vgpr[1][63]==12&&wave.vgpr[3][63]==22);
     }
+    // Swizzle never crosses a 32-lane half (or a quad in quad mode).
+    for(Word control:{0x8000u|0x1bu,31u|(31u<<10),0u|(5u<<5)}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        for(Word lane=0;lane<64;++lane)wave.SetVector(0,lane,lane);
+        const Instruction code[]={{Op::Swizzle,0,0,0,control},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word lane=0;lane<64;++lane) {
+            const Word expected=(control&0x8000u)?(lane^3u):
+                control==(31u|(31u<<10))?(lane^31u):((lane&32u)|5u);
+            assert(wave.vgpr[0][lane]==expected);
+        }
+    }
+    // Scalar descriptor loads (EXEC=0) and contiguous vector loads/stores.
+    {
+        constexpr Word n=64,gw=Gpu::GroupWords(n,0);
+        const std::array<Word,4> desc{0,0,32,0};
+        std::vector<Word> storage(32);
+        for(Word i=0;i<storage.size();++i)storage[i]=100+i;
+        RawBufferView resource{desc,storage};
+        WorkgroupState group(n,0);
+        auto& wave=group.Waves()[0];
+        for(Word i=0;i<4;++i)wave.SetScalar(i,desc[i]);
+        wave.SetScalar(4,8);
+        wave.SetVector(0,0,0);wave.SetVector(0,63,16);
+        wave.exec=0;
+        const Instruction code[]={{Op::ScalarBufferRead,8,4,0,4u|32u},
+            {Op::SetExec,0,0,0,LaneBit(0)|LaneBit(63)},
+            {Op::BufferTransfer,0,0,0,3u<<13},{Op::VImm,4,0,0,32},
+            {Op::BufferTransfer,0,4,0,(3u<<13)|32768u},{Op::Halt}};
+        // Both lanes load different data then target the same address; the
+        // conflicting store is rejected without touching the resource.
+        const auto initial=Gpu::PackWorkgroup(n,group,Status::Advanced);
+        auto state_words=initial;assert(state_words.size()==gw);
+        assert(Gpu::AppendRawBuffer(state_words,resource));
+        Buffer program(device,Gpu::PackProgram(code)), state(device,state_words);
+        assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+        const auto status=group.Run(code,32,&resource);
+        assert(status==Status::ConflictingWrites);
+        device.Execute(vm,{Gpu::AbiVersion,1,n,0,std::size(code),32,32,0,1});
+        const auto expected=Gpu::PackWorkgroup(n,group,status);
+        assert(std::equal(expected.begin(),expected.end(),state.mapped));
+        assert(std::equal(storage.begin(),storage.end(),state.mapped+gw+Gpu::RawBufferHeader));
+        assert(wave.sgpr[8]==102&&wave.sgpr[11]==105);
+        assert(wave.vgpr[0][63]==104&&wave.vgpr[3][63]==107);
+        ++checks;
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

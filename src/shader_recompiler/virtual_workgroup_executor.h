@@ -188,6 +188,13 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::ScalarBufferRead:
+            case Op::BufferTransfer: {
+                const auto status = StepBufferTransfer(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
             case Op::BufferRead32:
             case Op::BufferWrite32:
             case Op::BufferAtomic32: {
@@ -284,6 +291,109 @@ private:
             }
             ++generation;
         }
+        return Status::Advanced;
+    }
+
+    // Descriptor-backed scalar and contiguous vector transfers. Scalar
+    // loads execute once per wave regardless of EXEC. Resource admission
+    // is limited to linear, checked ranges (no formatted or swizzled loads).
+    static Status StepBufferTransfer(WaveState& wave, const Instruction& inst,
+                                     std::span<RawBufferView> buffers) {
+        const bool scalar = inst.op == Op::ScalarBufferRead;
+        const bool store = !scalar && (inst.imm & 32768u);
+        const Word width = scalar ? inst.imm & 31u : 1u + ((inst.imm >> 13) & 3u);
+        const bool reg_offset = scalar && (inst.imm & 32u);
+        const bool indexed = !scalar && (inst.imm & 4096u);
+        if (inst.b > ScalarRegisters - 4 || buffers.empty() ||
+            (scalar ? inst.imm >= 64 || !width || width > 16 ||
+                          (width & (width - 1)) || inst.dst > ScalarRegisters - width ||
+                          (reg_offset && inst.a >= ScalarRegisters)
+                    : inst.imm >= 65536 || inst.a >= VectorRegisters ||
+                          inst.dst > VectorRegisters - width))
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!scalar && !active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        std::array<Word, 4> descriptor{};
+        for (Word k = 0; k < 4; ++k) {
+            if (!wave.scalar_defined[inst.b + k])
+                return Status::UndefinedInput;
+            descriptor[k] = wave.sgpr[inst.b + k];
+        }
+        const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
+            return binding.sgpr == inst.b && binding.descriptor == descriptor;
+        });
+        if (found == buffers.end())
+            return Status::MemoryFault;
+        auto& data = found->data;
+        const Word stride = (descriptor[1] >> 16) & 0x3fffu;
+        if (scalar) {
+            if (stride)
+                return Status::InvalidProgram;
+            if (reg_offset && !wave.scalar_defined[inst.a])
+                return Status::UndefinedInput;
+            const Word byte_offset = reg_offset ? wave.sgpr[inst.a] : 0;
+            if (reg_offset && (byte_offset & 3))
+                return Status::MemoryFault;
+            const Word offset = reg_offset ? byte_offset / 4 : inst.a;
+            if (offset > data.size() || width > data.size() - offset)
+                return Status::MemoryFault;
+            for (Word k = 0; k < width; ++k)
+                wave.SetScalar(inst.dst + k, data[offset + k]);
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        const Word offset = inst.imm & 4095u;
+        if (indexed ? stride == 0 || stride % 4 || offset + width * 4 > stride : stride != 0)
+            return Status::InvalidProgram;
+        if ((wave.vector_defined[inst.a] & active) != active)
+            return Status::UndefinedInput;
+        if (store)
+            for (Word k = 0; k < width; ++k)
+                if ((wave.vector_defined[inst.dst + k] & active) != active)
+                    return Status::UndefinedInput;
+        std::array<Word, Width> addresses{};
+        std::array<std::array<Word, 4>, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask byte = Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) + offset;
+            if (byte > 0xffffffffu || byte % 4 || byte / 4 > data.size() ||
+                width > data.size() - byte / 4)
+                return Status::MemoryFault;
+            addresses[lane] = static_cast<Word>(byte / 4);
+            for (Word k = 0; k < width; ++k)
+                values[lane][k] = store ? wave.vgpr[inst.dst + k][lane] :
+                                          data[addresses[lane] + k];
+        }
+        if (store) {
+            for (Word lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                for (Word other = 0; other < lane; ++other) {
+                    if (!(active & LaneBit(other)))
+                        continue;
+                    for (Word k = 0; k < width; ++k)
+                        for (Word j = 0; j < width; ++j)
+                            if (addresses[lane] + k == addresses[other] + j &&
+                                values[lane][k] != values[other][j])
+                                return Status::ConflictingWrites;
+                }
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            for (Word k = 0; k < width; ++k) {
+                if (store)
+                    data[addresses[lane] + k] = values[lane][k];
+                else
+                    wave.SetVector(inst.dst + k, lane, values[lane][k]);
+            }
+        }
+        ++wave.pc;
         return Status::Advanced;
     }
 

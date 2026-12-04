@@ -390,7 +390,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     // Do not route ordinary shaders through the slow reference interpreter.
     const bool wave_sensitive = std::ranges::any_of(compiled.code, [](const auto& inst) {
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
-               inst.op == V::Op::WriteLane || inst.op == V::Op::LdsAtomicAdd32 ||
+               inst.op == V::Op::WriteLane || inst.op == V::Op::Swizzle ||
+               inst.op == V::Op::LdsAtomicAdd32 ||
                inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32 ||
                inst.op == V::Op::LdsWideAccess || inst.op == V::Op::LdsTransfer ||
                inst.op == V::Op::BufferAtomic32;
@@ -434,6 +435,14 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             return false;
         }
         for (const auto& inst : compiled.code) {
+            if (inst.op == V::Op::ScalarBufferRead && inst.b == sgpr && sharp.stride != 0)
+                return false;
+            if (inst.op == V::Op::BufferTransfer && inst.b == sgpr) {
+                const u32 width = 1u + ((inst.imm >> 13) & 3u);
+                if ((inst.imm & 4096u) ? sharp.stride == 0 ||
+                        (inst.imm & 4095u) + width * 4 > sharp.stride : sharp.stride != 0)
+                    return false;
+            }
             if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
                  inst.op == V::Op::BufferAtomic32) &&
                 inst.b == sgpr &&

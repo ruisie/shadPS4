@@ -110,6 +110,9 @@ enum class Op : std::uint8_t {
     FloatAlu,
     LdsWideAccess,
     LdsTransfer,
+    Swizzle,
+    ScalarBufferRead,
+    BufferTransfer,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -704,6 +707,29 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::UndefinedInput;
         s.exec = (Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)) & s.valid;
         return next();
+    case Op::Swizzle: {
+        if (!vr(i.dst) || !vr(i.a) || i.imm > 65535)
+            return Status::InvalidProgram;
+        const Word control = static_cast<Word>(i.imm);
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word source = control & 0x8000u ?
+                (lane & ~3u) | ((control >> ((lane & 3u) * 2)) & 3u) :
+                (lane & ~31u) | ((((lane & 31u) & (control & 31u)) |
+                    ((control >> 5) & 31u)) ^ ((control >> 10) & 31u));
+            // Inactive source semantics are not certified for this guest.
+            // Admit only fully participating, defined source lanes.
+            if (!(active & LaneBit(source)) || !vd(i.a, LaneBit(source)))
+                return Status::UndefinedInput;
+            values[lane] = s.vgpr[i.a][source];
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, values[lane]);
+        return next();
+    }
     case Op::ReadLane:
     case Op::ReadFirstLane: {
         if (!sr(i.dst) || !vr(i.a) || (i.op == Op::ReadLane && (i.imm > 1 || (!i.imm && !sr(i.b)))))
@@ -837,6 +863,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     }
     case Op::BufferAtomic32:
+    case Op::ScalarBufferRead:
+    case Op::BufferTransfer:
     case Op::BufferRead32:
     case Op::BufferWrite32:
     case Op::LdsTransfer:
