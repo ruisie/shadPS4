@@ -573,3 +573,16 @@ foreach(wave_test logical_wave_layout virtual_wave_executor workgroup_convergenc
     endif()
     add_test(NAME shadps4_${wave_test}_test COMMAND shadps4_${wave_test}_test)
 endforeach()
+
+add_executable(shadps4_tessellation_geometry_test
+    tessellation_geometry_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/tessellation_geometry.cpp)
+target_include_directories(shadps4_tessellation_geometry_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(shadps4_tessellation_geometry_test PRIVATE shadps4_mesa_tessellator)
+target_compile_features(shadps4_tessellation_geometry_test PRIVATE cxx_std_20)
+if (MSVC)
+    target_compile_options(shadps4_tessellation_geometry_test PRIVATE /UNDEBUG)
+else()
+    target_compile_options(shadps4_tessellation_geometry_test PRIVATE -UNDEBUG)
+endif()
+add_test(NAME shadps4_tessellation_geometry_test COMMAND shadps4_tessellation_geometry_test)

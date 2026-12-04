@@ -6,20 +6,24 @@ on:
   push:
     paths:
       - 'src/shader_recompiler/virtual_*.h'
-      - 'src/shader_recompiler/tessellation_replay.h'
+      - 'src/shader_recompiler/tessellation_*.h'
+      - 'src/shader_recompiler/tessellation_*.cpp'
+      - 'externals/mesa_tessellator_reference/**'
       - 'src/video_core/host_shaders/virtual_wave_reference.comp'
       - 'src/video_core/renderer_vulkan/vk_virtual_wave_reference.h'
       - 'tests/virtual_*_test.cpp'
-      - 'tests/tessellation_replay_test.cpp'
+      - 'tests/tessellation_*_test.cpp'
       - '.github/workflows/virtual-wave-reference.yml'
   pull_request:
     paths:
       - 'src/shader_recompiler/virtual_*.h'
-      - 'src/shader_recompiler/tessellation_replay.h'
+      - 'src/shader_recompiler/tessellation_*.h'
+      - 'src/shader_recompiler/tessellation_*.cpp'
+      - 'externals/mesa_tessellator_reference/**'
       - 'src/video_core/host_shaders/virtual_wave_reference.comp'
       - 'src/video_core/renderer_vulkan/vk_virtual_wave_reference.h'
       - 'tests/virtual_*_test.cpp'
-      - 'tests/tessellation_replay_test.cpp'
+      - 'tests/tessellation_*_test.cpp'
       - '.github/workflows/virtual-wave-reference.yml'
   workflow_dispatch:
 
@@ -43,6 +47,11 @@ jobs:
             g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/${test}_test.cpp -o "$test"
             "./$test"
           done
+      - name: CPU tessellation geometry and replay
+        run: |
+          g++ -std=c++20 -O2 -fno-fast-math -fno-strict-aliasing -Iexternals/mesa_tessellator_reference -c externals/mesa_tessellator_reference/tessellator.cpp -o tessellator.o
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc -Iexternals/mesa_tessellator_reference tests/tessellation_geometry_test.cpp src/shader_recompiler/tessellation_geometry.cpp tessellator.o -o tessellation-geometry-test
+          ./tessellation-geometry-test
       - name: CPU and Vulkan differential execution
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/virtual_wave_vulkan_test.cpp -lvulkan -o virtual-wave-test
