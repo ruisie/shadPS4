@@ -176,7 +176,7 @@ struct ReadOnlyBufferSet {
             return false;
         Word seen = 0;
         for (const auto& b : bindings) {
-            if (b.kind > Virtual::ResourceKind::TessFactors ||
+            if (b.kind > Virtual::ResourceKind::GeometryStream ||
                 b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
                 (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
                 b.count > storage.size() - b.first)
@@ -186,13 +186,16 @@ struct ReadOnlyBufferSet {
         return true;
     }
 
-    // Only one explicitly private factor surface may change. Reject all
+    // Only one explicitly private output surface may change. Reject all
     // other memory mutations and any read-only binding that aliases it.
     bool AcceptOutput(std::span<const Word> actual, std::span<Word> factors = {}) const {
         if (actual.size() != storage.size())
             return false;
-        const auto factor = std::ranges::find_if(
-            bindings, [](const auto& b) { return b.kind == Virtual::ResourceKind::TessFactors; });
+        const auto writable = [](const auto& b) {
+            return b.kind == Virtual::ResourceKind::TessFactors ||
+                   b.kind == Virtual::ResourceKind::GeometryStream;
+        };
+        const auto factor = std::ranges::find_if(bindings, writable);
         if (factor == bindings.end())
             return factors.empty() && std::equal(actual.begin(), actual.end(), storage.begin());
         if (factor->count != factors.size() || factor->count < 2 || factor->first > actual.size() ||
@@ -201,7 +204,7 @@ struct ReadOnlyBufferSet {
         const auto end = factor->first + factor->count;
         for (const auto& binding : bindings) {
             if (&binding != &*factor &&
-                (binding.kind == Virtual::ResourceKind::TessFactors ||
+                (writable(binding) ||
                  (binding.first < end && factor->first < binding.first + binding.count)))
                 return false;
         }
@@ -270,12 +273,17 @@ enum class LocalMemoryAccess { None, Read, ReadWrite };
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
                                    FragmentExportLayout exports = {}, bool allow_reads = false,
                                    LocalMemoryAccess local = LocalMemoryAccess::None,
-                                   bool factor_export = false) {
+                                   bool factor_export = false, bool geometry = false) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
         switch (inst.op) {
+        case Op::GeometryRead:
+        case Op::GeometryEmit:
+            if (!geometry || fragment)
+                return false;
+            break;
         case Op::TessFactorStore:
             if (!factor_export)
                 return false;
@@ -342,6 +350,12 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
+        if (inst.op == Op::GeometryRead &&
+            !resources.Contains(inst.b, Virtual::ResourceKind::GeometryInput))
+            return false;
+        if (inst.op == Op::GeometryEmit &&
+            !resources.Contains(inst.b, Virtual::ResourceKind::GeometryStream))
+            return false;
         if (inst.op == Op::TessFactorStore &&
             !resources.Contains(inst.b, Virtual::ResourceKind::TessFactors))
             return false;
@@ -691,6 +705,168 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
                                            framebuffer, backend, limits);
     result.vertex_waves = waves;
     return result;
+}
+
+// Explicit normalized geometry stage. Raw ES/GS ring lowering remains a
+// separate admission boundary. Triangle strips are expanded in invocation
+// and emission order; Cut resets parity without joining adjacent strips.
+struct GeometryStage {
+    std::span<const Virtual::Instruction> code;
+    std::span<const Word> user_data;
+    Word input_targets{};
+    Word output_targets{};
+    Word input_slot{};
+    Word output_slot{};
+    Word max_vertices{};
+    ReadOnlyBufferSet resources{};
+};
+struct GeometryResult {
+    DrawStatus status = DrawStatus::Success;
+    std::vector<VertexOutput> vertices;
+    std::vector<Tessellation::ReplayPrimitive> primitives;
+};
+
+template <typename Backend>
+GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
+                                    std::span<const Tessellation::ReplayPrimitive> primitives,
+                                    const GeometryStage& gs, Backend& backend, bool strict,
+                                    DrawLimits limits = {}) {
+    const auto fail = [](DrawStatus status) {
+        return GeometryResult{status, {}, {}};
+    };
+    if (strict)
+        return fail(DrawStatus::UnverifiedTopology);
+    if (!gs.max_vertices || gs.max_vertices > 256 || gs.input_slot == gs.output_slot ||
+        gs.input_slot > Virtual::ScalarRegisters - 4 || gs.input_slot % 4 ||
+        gs.output_slot > Virtual::ScalarRegisters - 4 || gs.output_slot % 4 ||
+        gs.user_data.size() > Virtual::ScalarRegisters || !gs.resources.Valid() ||
+        gs.code.size() > limits.instructions || primitives.size() > limits.primitives ||
+        !ReplayShaderAdmissible(gs.code, false, {}, true, LocalMemoryAccess::None, false, true))
+        return fail(DrawStatus::UnsupportedStage);
+    GeometryResult result;
+    const Word inputs = 4 * (1 + std::popcount(gs.input_targets));
+    const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets));
+    for (std::size_t first = 0; first < primitives.size();) {
+        Word lanes = 1;
+        while (lanes < Virtual::Width && first + lanes < primitives.size() &&
+               primitives[first + lanes].patch == primitives[first].patch)
+            ++lanes;
+        // A batch cannot exceed the private-resource memory budget.
+        while (lanes > 1 && std::uint64_t{lanes} * gs.max_vertices * stride > 500000)
+            --lanes;
+        std::vector<Word> storage(gs.resources.storage.begin(), gs.resources.storage.end());
+        std::vector<Gpu::RawBinding> bindings(gs.resources.bindings.begin(),
+                                              gs.resources.bindings.end());
+        const auto required = 4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
+        if (required + storage.size() > 1024 * 1024)
+            return fail(DrawStatus::CapacityExceeded);
+        const Word input_start = static_cast<Word>(storage.size());
+        storage.push_back(3);
+        storage.push_back(gs.input_targets);
+        WorkgroupState group(lanes, 0);
+        auto& wave = group.Waves()[0];
+        for (Word s = 0; s < gs.user_data.size(); ++s)
+            wave.SetScalar(s, gs.user_data[s]);
+        for (Word lane = 0; lane < lanes; ++lane) {
+            const auto& primitive = primitives[first + lane];
+            if (primitive.corners != 3)
+                return fail(DrawStatus::UnsupportedStage);
+            wave.SetVector(0, lane, 0);
+            wave.SetVector(1, lane, 4);
+            wave.SetVector(2, lane, primitive.ordinal);
+            wave.SetVector(3, lane, 8);
+            for (Word slot : primitive.output_slots) {
+                if (slot >= vertices.size() || vertices[slot].patch != primitive.patch)
+                    return fail(DrawStatus::InvalidInput);
+                const auto& vertex = vertices[slot];
+                storage.insert(storage.end(), vertex.position.begin(), vertex.position.end());
+                for (Word t = 0; t < 32; ++t) {
+                    if (!(gs.input_targets & (1u << t)))
+                        continue;
+                    const auto p = std::ranges::find_if(vertex.parameters, [=](const auto& x) {
+                        return x.target == t + 32;
+                    });
+                    if (p == vertex.parameters.end() || p->written != 15)
+                        return fail(DrawStatus::InvalidInput);
+                    storage.insert(storage.end(), p->values.begin(), p->values.end());
+                }
+            }
+        }
+        bindings.push_back({{}, input_start, 2 + lanes * 3 * inputs, gs.input_slot,
+                            Virtual::ResourceKind::GeometryInput});
+        const Word output_start = static_cast<Word>(storage.size());
+        const Word output_words = 2 + lanes + lanes * gs.max_vertices * stride;
+        storage.resize(output_start + output_words);
+        storage[output_start] = gs.max_vertices;
+        storage[output_start + 1] = gs.output_targets;
+        bindings.push_back({{}, output_start, output_words, gs.output_slot,
+                            Virtual::ResourceKind::GeometryStream});
+        const ReadOnlyBufferSet resources{bindings, storage};
+        if (!ReadOnlyBuffersAdmissible(gs.code, resources))
+            return fail(DrawStatus::UnsupportedStage);
+        std::vector<Word> stream(output_words);
+        if (!backend.Execute(group, gs.code, limits.instructions, resources, stream))
+            return fail(DrawStatus::ShaderFailed);
+        for (Word lane = 0; lane < lanes; ++lane) {
+            const Word count = stream[2 + lane];
+            if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
+                return fail(DrawStatus::CapacityExceeded);
+            Word length = 0;
+            std::array<Word, 3> pending{};
+            const auto& identity = primitives[first + lane].patch;
+            for (Word i = 0; i < count; ++i) {
+                Word src = 2 + lanes + (lane * gs.max_vertices + i) * stride;
+                const Word cut = stream[src++];
+                if (cut > 1)
+                    return fail(DrawStatus::ShaderFailed);
+                VertexOutput vertex{identity, {}, {}};
+                for (Word& component : vertex.position)
+                    component = stream[src++];
+                for (Word t = 0; t < 32; ++t) {
+                    if (!(gs.output_targets & (1u << t)))
+                        continue;
+                    RawTarget target{t + 32, 15, {}};
+                    for (Word& component : target.values)
+                        component = stream[src++];
+                    vertex.parameters.push_back(target);
+                }
+                const Word slot = static_cast<Word>(result.vertices.size());
+                result.vertices.push_back(std::move(vertex));
+                pending[length % 3] = slot;
+                ++length;
+                if (length >= 3) {
+                    if (result.primitives.size() >= limits.primitives)
+                        return fail(DrawStatus::CapacityExceeded);
+                    std::array<Word, 3> tri{pending[(length - 3) % 3],
+                                            pending[(length - 2) % 3],
+                                            pending[(length - 1) % 3]};
+                    if ((length - 3) & 1u)
+                        std::swap(tri[0], tri[1]);
+                    result.primitives.push_back({identity,
+                        static_cast<Word>(result.primitives.size()), 3, tri, 2});
+                }
+                if (cut)
+                    length = 0;
+            }
+        }
+        first += lanes;
+    }
+    return result;
+}
+
+template <typename Backend>
+DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
+                                        std::span<const Tessellation::ReplayPrimitive> primitives,
+                                        const GeometryStage& gs, const FragmentStage& fs,
+                                        const DrawRasterState& raster,
+                                        const Fragment::MergerState& merger,
+                                        std::span<Fragment::SampleState> framebuffer,
+                                        Backend& backend, bool strict, DrawLimits limits = {}) {
+    const auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
+    if (geometry.status != DrawStatus::Success)
+        return {geometry.status};
+    return ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster,
+                                    merger, framebuffer, backend, limits);
 }
 
 // Execute a prepared tessellation invocation plan with explicit guest TES

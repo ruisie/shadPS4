@@ -41,6 +41,7 @@ const uint BUFFER_ATOMIC = 42u, PAIR_ALU = 43u, FLOAT_ALU = 44u, LDS_WIDE = 45u,
 const uint SWIZZLE = 47u, SCALAR_BUFFER_READ = 48u, BUFFER_TRANSFER = 49u;
 const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE = 53u;
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
+const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -1227,6 +1228,68 @@ uint step_wave(uint w) {
         }
         words[base + EXPORT_DONE] |= b;
         break;
+    case GEOMETRY_READ:
+    case GEOMETRY_EMIT: {
+        bool emit=op==GEOMETRY_EMIT;
+        if(wave_count!=1u||b>124u||(b&3u)!=0u||imm.y!=0u||
+           (emit?(imm.x<1u||imm.x>3u||a!=0u||dst!=0u):(dst>=256u||a>=256u)))return INVALID;
+        uint binding=0xffffffffu;
+        for(uint r=0u;r<buffer_count;++r) {
+            uint at=buffer_base+r*7u;
+            if(words[at+6u]==(b|(emit?1280u:1024u)))binding=at;
+        }
+        if(binding==0xffffffffu)return MEMORY_FAULT;
+        uint first=words[binding+4u],size=words[binding+5u];
+        if(first>params.buffer_words||size>params.buffer_words-first||size<2u)return MEMORY_FAULT;
+        uint start=buffer_data+first,capacity=words[start],targets=words[start+1u];
+        uint components=4u*(1u+uint(bitCount(targets))),lanes=params.invocations;
+        if(!emit) {
+            if(capacity!=3u||imm.x>=components||size!=2u+lanes*3u*components)return MEMORY_FAULT;
+            if(!defined_mask(base,a,exec_mask))return UNDEFINED_INPUT;
+            for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
+                uint address=read_v(base,a,lane);
+                if((address&3u)!=0u||address/4u>=3u)return MEMORY_FAULT;
+            }
+            for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
+                uint vertex=read_v(base,a,lane)/4u;
+                write_v(base,dst,lane,words[start+2u+(lane*3u+vertex)*components+imm.x]);
+            }
+        } else {
+            bool vertex=(imm.x&2u)!=0u,cut=(imm.x&1u)!=0u;
+            uint stride=1u+components;
+            if(capacity==0u||capacity>256u||size!=2u+lanes+lanes*capacity*stride)return MEMORY_FAULT;
+            for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
+                uint count=words[start+2u+lane];
+                if(count>capacity||(vertex&&count==capacity))return MEMORY_FAULT;
+                if(!vertex)continue;
+                for(uint target=0u;target<64u;++target) {
+                    if(target!=12u&&(target<32u||(targets&(1u<<(target-32u)))==0u))continue;
+                    for(uint component=0u;component<4u;++component)
+                        if(!lane_set(get_mask(base+EXPORT_DEFINED+(target*4u+component)*2u),lane))
+                            return UNDEFINED_INPUT;
+                }
+            }
+            for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
+                uint count=words[start+2u+lane],slot=start+2u+lanes+lane*capacity*stride;
+                if(vertex) {
+                    uint dest=slot+count*stride;
+                    words[dest++]=0u;
+                    for(uint target=0u;target<64u;++target) {
+                        if(target!=12u&&(target<32u||(targets&(1u<<(target-32u)))==0u))continue;
+                        for(uint component=0u;component<4u;++component) {
+                            uint index=target*4u+component;
+                            words[dest++]=words[base+EXPORT_VALUES+index*64u+lane];
+                            uint mask_at=base+EXPORT_DEFINED+index*2u+lane/32u;
+                            words[mask_at]&=~(1u<<(lane%32u));
+                        }
+                    }
+                    words[start+2u+lane]=++count;
+                }
+                if(cut&&count!=0u)words[slot+(count-1u)*stride]=1u;
+            }
+        }
+        break;
+    }
     case TESS_FACTOR_STORE: {
         uint count=1u+((imm.x>>12u)&3u),soffset=(imm.x>>14u)&127u;
         uint offset=imm.x&4095u;
@@ -1680,7 +1743,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 20u || buffer_count > 32u ||
+    if (params.version != 21u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

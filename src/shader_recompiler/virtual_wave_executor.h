@@ -126,6 +126,8 @@ enum class Op : std::uint8_t {
     VectorTernary,
     ImageLoad2D,
     TessFactorStore,
+    GeometryRead,
+    GeometryEmit,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1214,6 +1216,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.export_done |= i.b != 0;
         return next();
     }
+    case Op::GeometryRead:
+    case Op::GeometryEmit:
     case Op::TessFactorStore:
     case Op::ImageLoad2D:
     case Op::BufferAtomic32:

@@ -720,6 +720,32 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for (const auto& pixel : integrated_fb)
         assert(pixel.colors[0] == (F::RawColor{64,128,191,255}));
+    // GS reads ES/TES attributes, emits independent triangle strips and
+    // replays the resulting primitive stream through the same fragment path.
+    std::vector<Instruction> gs_code;
+    for (Word corner=0;corner<3;++corner) {
+        const Word address = corner==2 ? 3 : corner;
+        for (Word c=0;c<4;++c) {
+            gs_code.push_back({Op::GeometryRead,4+c,address,0,c});
+            gs_code.push_back({Op::GeometryRead,8+c,address,0,4+c});
+        }
+        gs_code.push_back({Op::Export,12,15,0,0x07060504u});
+        gs_code.push_back({Op::Export,33,15,0,0x0b0a0908u});
+        gs_code.push_back({Op::GeometryEmit,0,0,4,corner==2?3u:2u});
+    }
+    gs_code.push_back({Op::Halt});
+    const R::GeometryStage geometry{gs_code,{},2,2,0,4,3};
+    const auto expanded=R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,false);
+    assert(expanded.status==R::DrawStatus::Success&&expanded.vertices.size()==6&&
+           expanded.primitives.size()==2);
+    auto geometry_fb=initial_fb;
+    assert(R::ExecuteGeometryTriangleDraw(*vertices,plan.primitives,geometry,fragment,draw_raster,
+                                          merger,geometry_fb,backend,false).status==
+           R::DrawStatus::Success);
+    for(Word i=0;i<geometry_fb.size();++i)
+        assert(geometry_fb[i].colors==framebuffer[i].colors&&geometry_fb[i].depth==framebuffer[i].depth);
+    assert(R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,true).status==
+           R::DrawStatus::UnverifiedTopology);
     // Read a specific texel through the complete descriptor and dmask contract.
     const std::array<Word,8> image_desc{1,2,3,4,5,6,7,8};
     const Word texels[] = {2,1,0,0,0,0,std::bit_cast<Word>(0.25f),

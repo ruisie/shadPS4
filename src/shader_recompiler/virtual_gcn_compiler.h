@@ -175,7 +175,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<Word> fp32_mode = std::nullopt,
                                            bool allow_interpolation = false,
                                            Word packed_fp16_targets = 0,
-                                           std::optional<TessFactorTarget> factor = {}) {
+                                           std::optional<TessFactorTarget> factor = {},
+                                           std::optional<Word> geometry_stream = {}) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -210,6 +211,21 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // All operations admitted here complete synchronously.
             op.op = Op::Nop;
             break;
+        case Opcode::S_SENDMSG: {
+            if (!geometry_stream || *geometry_stream > ScalarRegisters - 4 || *geometry_stream % 4)
+                return bad();
+            const Word msg = inst.control.sopp.simm;
+            const Word mode = (msg >> 4) & 3u;
+            if (msg & ~63u)
+                return bad();
+            if (msg == 3 || (msg == 2 && mode == 0))
+                op.op = Op::Nop;
+            else if ((msg & 15u) == 2 && mode)
+                op = {Op::GeometryEmit, 0, 0, *geometry_stream, mode};
+            else
+                return bad();
+            break;
+        }
         case Opcode::S_ENDPGM:
             op.op = Op::Halt;
             break;

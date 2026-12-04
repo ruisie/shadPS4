@@ -98,7 +98,7 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
 
 // Image snapshots use two tagged entries for the exact eight-dword T#.
 // Both reference the same canonical [width,height,RGBA32...] storage.
-enum class ResourceKind : Word { Buffer, ImageLow, ImageHigh, TessFactors };
+enum class ResourceKind : Word { Buffer, ImageLow, ImageHigh, TessFactors, GeometryInput, GeometryStream };
 
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
@@ -202,6 +202,15 @@ public:
             case Op::Barrier:
                 waiting[index] = true;
                 break;
+            case Op::GeometryRead:
+            case Op::GeometryEmit: {
+                if (waves.size() != 1)
+                    return Status::InvalidProgram;
+                const auto status = StepGeometry(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
             case Op::TessFactorStore: {
                 const auto status = StepTessFactorStore(wave, inst, buffers);
                 if (status != Status::Advanced)
@@ -323,6 +332,100 @@ private:
     // Descriptor-backed scalar and contiguous vector transfers. Scalar
     // loads execute once per wave regardless of EXEC. Resource admission
     // is limited to linear, checked ranges (no formatted or swizzled loads).
+    // The stage adapter owns these resources. The input contains three
+    // vertices per invocation and the output is a bounded per-lane stream.
+    // Neither resource is an addressable guest buffer.
+    static Status StepGeometry(WaveState& wave, const Instruction& inst,
+                               std::span<RawBufferView> resources) {
+        const bool emit = inst.op == Op::GeometryEmit;
+        if (inst.b > ScalarRegisters - 4 || inst.b % 4 ||
+            (emit ? (inst.imm < 1 || inst.imm > 3 || inst.a || inst.dst)
+                  : (inst.dst >= VectorRegisters || inst.a >= VectorRegisters)))
+            return Status::InvalidProgram;
+        const auto binding = std::ranges::find_if(resources, [&](const auto& r) {
+            return r.sgpr == inst.b &&
+                   r.kind == (emit ? ResourceKind::GeometryStream : ResourceKind::GeometryInput);
+        });
+        if (binding == resources.end() || binding->data.size() < 2)
+            return Status::MemoryFault;
+        auto data = binding->data;
+        const Word capacity = data[0], targets = data[1];
+        const Word components = 4 * (1 + std::popcount(targets));
+        const Mask active = wave.exec;
+        const Word lanes = static_cast<Word>(std::popcount(wave.valid));
+        if (!emit) {
+            if (capacity != 3 || inst.imm >= components ||
+                data.size() != 2 + Mask{lanes} * 3 * components)
+                return Status::MemoryFault;
+            if ((wave.vector_defined[inst.a] & active) != active)
+                return Status::UndefinedInput;
+            for (Word lane = 0; lane < lanes; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                const Word address = wave.vgpr[inst.a][lane];
+                if (address % 4 || address / 4 >= 3)
+                    return Status::MemoryFault;
+            }
+            for (Word lane = 0; lane < lanes; ++lane) {
+                if (active & LaneBit(lane)) {
+                    const Word vertex = wave.vgpr[inst.a][lane] / 4;
+                    wave.SetVector(inst.dst, lane,
+                                   data[2 + (lane * 3 + vertex) * components + inst.imm]);
+                }
+            }
+        } else {
+            const bool vertex = (inst.imm & 2u) != 0, cut = (inst.imm & 1u) != 0;
+            const Word stride = 1 + components;
+            if (!capacity || capacity > 256 ||
+                data.size() != 2 + lanes + Mask{lanes} * capacity * stride)
+                return Status::MemoryFault;
+            // Validate every active lane before changing any stream.
+            for (Word lane = 0; lane < lanes; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                const Word count = data[2 + lane];
+                if (count > capacity || (vertex && count == capacity))
+                    return Status::MemoryFault;
+                if (!vertex)
+                    continue;
+                for (Word target = 0; target < ExportTargets; ++target) {
+                    if (target != 12 &&
+                        (target < 32 || !(targets & (1u << (target - 32)))))
+                        continue;
+                    for (Word component = 0; component < 4; ++component)
+                        if (!(wave.export_defined[target * 4 + component] & LaneBit(lane)))
+                            return Status::UndefinedInput;
+                }
+            }
+            for (Word lane = 0; lane < lanes; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                Word count = data[2 + lane];
+                const Word first = 2 + lanes + lane * capacity * stride;
+                if (vertex) {
+                    Word dest = first + count * stride;
+                    data[dest++] = 0;
+                    for (Word target = 0; target < ExportTargets; ++target) {
+                        if (target != 12 &&
+                            (target < 32 || !(targets & (1u << (target - 32)))))
+                            continue;
+                        for (Word component = 0; component < 4; ++component) {
+                            const Word index = target * 4 + component;
+                            data[dest++] = wave.exports[index][lane];
+                            // Output values after EmitVertex are not assumed to persist.
+                            wave.export_defined[index] &= ~LaneBit(lane);
+                        }
+                    }
+                    data[2 + lane] = ++count;
+                }
+                if (cut && count)
+                    data[first + (count - 1) * stride] = 1;
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     // Separate private factor export surface: [expected scalar offset,
     // count, value0, defined0, ...]. It cannot alias the guest LDS or raw
     // buffers. Validate all active lanes before changing any factor.
