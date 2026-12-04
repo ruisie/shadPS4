@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -264,6 +265,33 @@ public:
                 if (inst.Type() != IR::Type::Void) {
                     const auto type = TypeId(ctx, inst.Type());
                     ctx.masked_values.emplace(&inst, std::pair{type, Private(type)});
+                }
+            }
+        }
+        if (fragment) {
+            // Only values which feed an implicit derivative need helper
+            // evaluation. Other guest ALU keeps the normal masked path.
+            std::vector<const IR::Inst*> work;
+            for (const auto* block : program.blocks) {
+                for (const auto& inst : block->Instructions()) {
+                    if (IsDerivativeRead(inst.GetOpcode())) {
+                        work.push_back(&inst);
+                    }
+                }
+            }
+            while (!work.empty()) {
+                const auto* inst = work.back();
+                work.pop_back();
+                if (!IsDerivativeRead(inst->GetOpcode()) && !IsHelperValue(inst->GetOpcode())) {
+                    continue;
+                }
+                if (!helper_required.insert(inst).second) {
+                    continue;
+                }
+                for (size_t i = 0; i < inst->NumArgs(); ++i) {
+                    if (const auto* arg = inst->Arg(i).TryInst()) {
+                        work.push_back(arg);
+                    }
                 }
             }
         }
@@ -655,7 +683,7 @@ private:
         }
         if (components != 1) {
             const std::array<Id, 4> lanes{active, active, active, active};
-            active = ctx.OpCompositeConstruct(ctx.TypeVector(ctx.U1[1], components),
+            active = ctx.OpCompositeConstruct(ctx.U1[components],
                                               std::span{lanes}.first(components));
         }
         return ctx.OpSelect(type, active, guest, helper);
@@ -736,7 +764,7 @@ private:
                     Guard(active, [&] { Save(*it, value); });
                 }
                 ++it;
-            } else if (IsDerivativeRead(op) || IsHelperValue(op)) {
+            } else if (helper_required.contains(&*it)) {
                 EmitHelperValue(*it, active);
                 ++it;
             } else if (IsSynchronization(op)) {
@@ -748,7 +776,7 @@ private:
                 do {
                     ++it;
                 } while (it != block.end() && !IsExchange(it->GetOpcode()) &&
-                         !IsDerivativeRead(it->GetOpcode()) && !IsHelperValue(it->GetOpcode()) &&
+                         !helper_required.contains(&*it) &&
                          !IsSynchronization(it->GetOpcode()));
                 Guard(active, [&] {
                     for (auto cur = first; cur != it; ++cur) {
@@ -798,6 +826,7 @@ private:
     const IR::Program& program;
     const bool fragment;
     std::unordered_map<const IR::Block*, u32> block_ids;
+    std::unordered_set<const IR::Inst*> helper_required;
     std::unordered_map<const IR::Inst*, Id> helper_values;
     std::vector<Scope> scopes;
     u32 num_threads{};

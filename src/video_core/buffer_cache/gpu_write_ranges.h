@@ -107,7 +107,7 @@ public:
     }
 
     template <typename Func>
-    void Complete(const Ticket& ticket, Func&& write) {
+    void Complete(const Ticket& ticket, Func&& write, u64 granularity = 0) {
         if (!ticket) {
             return;
         }
@@ -115,13 +115,17 @@ public:
         // callbacks). A newer completed image must never be replaced by an
         // older image, even if the newer ticket is no longer alive.
         ticket->valid.ForEach([&](VAddr start, VAddr end) {
-            if (!write(start, end)) {
-                return;
-            }
-            for (auto& weak : pending) {
-                if (auto older = weak.lock(); older && older->sequence < ticket->sequence) {
-                    older->valid.Subtract(start, end - start);
+            while (start < end) {
+                const VAddr next = granularity == 0 ? end :
+                    start + std::min<u64>(end - start, granularity - start % granularity);
+                if (write(start, next)) {
+                    for (auto& weak : pending) {
+                        if (auto older = weak.lock(); older && older->sequence < ticket->sequence) {
+                            older->valid.Subtract(start, next - start);
+                        }
+                    }
                 }
+                start = next;
             }
         });
         ticket->valid.Clear();

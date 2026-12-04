@@ -176,3 +176,19 @@ TEST(PendingImageReadbacks, FailedTransferDoesNotInvalidateOlderTransfer) {
     });
     EXPECT_EQ(bytes, 64u);
 }
+
+TEST(PendingImageReadbacks, PartialMappedCompletionRetiresOnlySuccessfulPages) {
+    VideoCore::PendingImageReadbacks pending;
+    auto old = pending.Begin(0, 8192);
+    auto newer = pending.Begin(0, 8192);
+    pending.Complete(newer, [](VAddr start, VAddr end) {
+        EXPECT_EQ(end - start, 4096u);
+        return start == 4096;
+    }, 4096);
+    std::vector<std::pair<VAddr, VAddr>> copied;
+    pending.Complete(old, [&](VAddr first, VAddr last) {
+        copied.emplace_back(first, last);
+        return true;
+    });
+    EXPECT_EQ(copied, (std::vector<std::pair<VAddr, VAddr>>{{0, 4096}}));
+}

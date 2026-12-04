@@ -123,13 +123,11 @@ void BufferCache::TickFrame() {
 }
 
 void BufferCache::MapMemory(VAddr addr, u64 size) {
-    InvalidateImageReadbacks(addr, size);
     std::scoped_lock lock{unmapped_mutex};
     unmapped_ranges.Subtract(addr, size);
 }
 
 void BufferCache::UnmapMemory(VAddr addr, u64 size) {
-    InvalidateImageReadbacks(addr, size);
     std::scoped_lock lock{unmapped_mutex};
     unmapped_ranges.Add(addr, size);
     release_pending = true;
@@ -307,23 +305,18 @@ void BufferCache::CompleteImageReadback(const PendingImageReadbacks::Ticket& tic
                                         VAddr addr, const u8* data, bool discard_buffer_cache) {
     std::scoped_lock lock{gpu_write_mutex};
     RangeSet changed_pages;
-    pending_image_readbacks.Complete(ticket, [&](VAddr first, VAddr last) {
-        // Use page-sized copies: TryWriteBacking returns true if ANY bytes
-        // were mapped, not if an entire multi-page transfer was written.
-        bool written = false;
-        for (VAddr start = first; start < last;) {
-            const VAddr end = std::min<VAddr>(last, start + BYTES_PER_PAGE - start % BYTES_PER_PAGE);
-            if (memory->TryWriteBacking(std::bit_cast<u8*>(start), data + start - addr, end - start)) {
-                written = true;
-                if (discard_buffer_cache) {
-                    gpu_modified_ranges.Discard(start, end - start);
-                    changed_pages.Add(start - start % BYTES_PER_PAGE, BYTES_PER_PAGE);
-                }
-            }
-            start = end;
+    pending_image_readbacks.Complete(ticket, [&](VAddr start, VAddr end) {
+        // TryWriteBacking reports success if any page was written. Split at
+        // page boundaries so an unmapped page cannot retire other bytes.
+        if (!memory->TryWriteBacking(std::bit_cast<u8*>(start), data + start - addr, end - start)) {
+            return false;
         }
-        return written;
-    });
+        if (discard_buffer_cache) {
+            gpu_modified_ranges.Discard(start, end - start);
+            changed_pages.Add(start - start % BYTES_PER_PAGE, BYTES_PER_PAGE);
+        }
+        return true;
+    }, BYTES_PER_PAGE);
     changed_pages.ForEach([&](VAddr first, VAddr last) {
         memory_tracker->MarkRegionAsCpuModified(first, last - first);
         gpu_modified_ranges.ForEachCleanPage(first, last - first, BYTES_PER_PAGE,
