@@ -770,6 +770,31 @@ int main(int argc, char** argv) {
                wave.vgpr[3][2] == 3 && wave.vgpr[4][2] == 12);
         assert(wave.vector_defined[4] == 0x8000000100000005ull);
     }
+    // High products, 24-bit truncation, masks and logical Wave64 lane counts.
+    {
+        using K = OperandKind;
+        using A = AluFunction;
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0x8000000180000001ull},
+            {Op::VectorAlu, 1, 0xffffffffu, 2, AluControl(A::MulHighU, K::Immediate, K::Immediate)},
+            {Op::VectorAlu, 2, 0xffffffffu, 2, AluControl(A::MulHighS, K::Immediate, K::Immediate)},
+            {Op::VectorAlu, 3, 0x12ffffffu, 2, AluControl(A::Mul24U, K::Immediate, K::Immediate)},
+            {Op::VectorAlu, 4, 0x12ffffffu, 2, AluControl(A::Mul24S, K::Immediate, K::Immediate)},
+            {Op::VectorAlu, 5, 63, 31, AluControl(A::BitMask, K::Immediate, K::Immediate)},
+            {Op::VectorAlu, 6, 0xffffffffu, 3, AluControl(A::MaskCountLo, K::Immediate, K::Immediate)},
+            {Op::VectorAlu, 7, 0xffffffffu, 6, AluControl(A::MaskCountHi, K::Immediate, K::Vector)},
+            {Op::Halt},
+        };
+        WorkgroupState group(64, 0);
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        const auto& wave = group.Waves()[0];
+        for (unsigned lane : {0u, 31u, 32u, 63u}) {
+            assert(wave.vgpr[1][lane] == 1u && wave.vgpr[2][lane] == 0xffffffffu);
+            assert(wave.vgpr[3][lane] == 0x1fffffeu && wave.vgpr[4][lane] == 0xfffffffeu);
+            assert(wave.vgpr[5][lane] == 0x80000000u && wave.vgpr[7][lane] == lane + 3);
+        }
+        assert(wave.vector_defined[7] == 0x8000000180000001ull);
+    }
     // Two descriptors overlap in guest memory. A write/atomic through one
     // must be visible to reads through the other descriptor.
     {

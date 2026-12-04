@@ -473,7 +473,7 @@ uint read_operand(uint base, uint k, uint operand, uint lane, uvec2 mask) {
     if(operand==6u)return uint(empty_mask(get_mask(base+VCC)));
     return uint(empty_mask(mask));
 }
-uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector) {
+uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     uint result = 0u;
     switch (f) {
     case 0u: result = a + b; return uvec3(result, uint(result < a), 1u);
@@ -513,6 +513,25 @@ uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector) {
         return uvec3(bits != 0u ? 31u - uint(findMSB(bits)) : 0xffffffffu, 0u, 0u);
     }
     case 29u: return uvec3(uint(bitCount(a)) + b, 0u, 0u);
+    case 30u: {
+        uint hi,lo; umulExtended(a,b,hi,lo); return uvec3(hi,0u,0u);
+    }
+    case 31u: {
+        int hi,lo; imulExtended(int(a),int(b),hi,lo); return uvec3(uint(hi),0u,0u);
+    }
+    case 32u: return uvec3((a&0xffffffu)*(b&0xffffffu),0u,0u);
+    case 33u: {
+        uint x=((a&0xffffffu)^0x800000u)-0x800000u;
+        uint y=((b&0xffffffu)^0x800000u)-0x800000u;
+        return uvec3(x*y,0u,0u);
+    }
+    case 34u: return uvec3(((1u<<(a&31u))-1u)<<(b&31u),0u,0u);
+    case 35u:
+    case 36u: {
+        uint count=f==35u?min(lane,32u):(lane<32u?0u:lane-32u);
+        uint mask=count==32u?0xffffffffu:(1u<<count)-1u;
+        return uvec3(uint(bitCount(a&mask))+b,0u,0u);
+    }
     }
     return uvec3(result, uint(result != 0u), uint(!vector));
 }
@@ -651,7 +670,7 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > (fp_compare?31u:2u) : (!compare && f > 29u)) ||
+        (floating ? f > (fp_compare?31u:2u) : (!compare && f > 36u)) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (!compare && dst >= (vector ? 256u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
@@ -666,7 +685,7 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
             words[base + SCC] = uint(eval_compare(f & 7u,(f & 8u)!=0u,lhs,rhs));
             words[base + SCC_DEFINED] = 1u;
         } else {
-            uvec3 value = eval_alu(f,lhs,rhs,words[base + SCC]!=0u,false);
+            uvec3 value = eval_alu(f,lhs,rhs,words[base + SCC]!=0u,false,0u);
             write_s(base,dst,value.x);
             if (value.z != 0u) {
                 words[base + SCC] = value.y;
@@ -715,7 +734,7 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
         bool bit = false;
         if (compare) bit = eval_compare(f & 7u,(f & 8u)!=0u,lhs,rhs);
         else {
-            uvec3 value = eval_alu(f,lhs,rhs,lane_set(vcc,lane),true);
+            uvec3 value = eval_alu(f,lhs,rhs,lane_set(vcc,lane),true,lane);
             write_v(base,dst,lane,value.x);
             bit = write_vcc && value.y != 0u;
         }
@@ -1241,7 +1260,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     bool floating = op == FLOAT_ALU;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > 2u : (!cmp && f > 29u)) ||
+        (floating ? f > 2u : (!cmp && f > 36u)) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
@@ -1410,7 +1429,7 @@ void cooperative_step(uint w) {
             if (op == FLOAT_ALU) value = fp_eval(f,lhs,rhs,imm.x>>12u);
             else if (compare) predicate = eval_compare(f&7u,(f&8u)!=0u,lhs,rhs);
             else {
-                uvec3 v = eval_alu(f,lhs,rhs,lane_set(get_mask(base+VCC),lane),true);
+                uvec3 v = eval_alu(f,lhs,rhs,lane_set(get_mask(base+VCC),lane),true,lane);
                 value = v.x;
                 predicate = v.y != 0u;
             }

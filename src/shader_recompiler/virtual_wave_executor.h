@@ -155,6 +155,13 @@ enum class AluFunction : unsigned {
     ReverseBits,
     SignedFlbit,
     PopAdd,
+    MulHighU,
+    MulHighS,
+    Mul24U,
+    Mul24S,
+    BitMask,
+    MaskCountLo,
+    MaskCountHi,
 };
 enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit };
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
@@ -194,7 +201,8 @@ struct AluResult {
     bool writes_condition = true;
 };
 
-inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vector) {
+inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vector,
+                         unsigned lane = 0) {
     const auto sa = std::bit_cast<std::int32_t>(a), sb = std::bit_cast<std::int32_t>(b);
     Word result{};
     switch (f) {
@@ -284,6 +292,26 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
     }
     case AluFunction::PopAdd:
         return {static_cast<Word>(std::popcount(a)) + b, false, false};
+    case AluFunction::MulHighU:
+        return {static_cast<Word>((Mask{a} * b) >> 32), false, false};
+    case AluFunction::MulHighS:
+        return {static_cast<Word>(static_cast<Mask>(std::int64_t{sa} * sb) >> 32), false, false};
+    case AluFunction::Mul24U:
+        return {(a & 0xffffffu) * (b & 0xffffffu), false, false};
+    case AluFunction::Mul24S: {
+        const Word x = ((a & 0xffffffu) ^ 0x800000u) - 0x800000u;
+        const Word y = ((b & 0xffffffu) ^ 0x800000u) - 0x800000u;
+        return {x * y, false, false};
+    }
+    case AluFunction::BitMask:
+        return {((1u << (a & 31u)) - 1u) << (b & 31u), false, false};
+    case AluFunction::MaskCountLo:
+    case AluFunction::MaskCountHi: {
+        const unsigned count = f == AluFunction::MaskCountLo ? (lane < 32 ? lane : 32)
+                                                           : (lane < 32 ? 0 : lane - 32);
+        const Word mask = count == 32 ? ~Word{0} : (Word{1} << count) - 1;
+        return {static_cast<Word>(std::popcount(a & mask)) + b, false, false};
+    }
     }
     return {result, result != 0, !vector};
 }
@@ -567,7 +595,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
             (floating ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
-                      : (!compare && static_cast<unsigned>(function) > 29)) ||
+                      : (!compare && static_cast<unsigned>(function) > 36)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;
@@ -693,7 +721,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, a, b))
                     predicate |= LaneBit(lane);
             } else {
-                const auto result = EvalAlu(function, a, b, (s.vcc & LaneBit(lane)) != 0, true);
+                const auto result = EvalAlu(function, a, b, (s.vcc & LaneBit(lane)) != 0, true, lane);
                 s.SetVector(i.dst, lane, result.value);
                 if (write_vcc && result.condition)
                     predicate |= LaneBit(lane);

@@ -194,6 +194,35 @@ TEST(VirtualGcn, DecodesVectorBitOperations) {
     EXPECT_EQ(wave.vgpr[4][0], 2u);
 }
 
+TEST(VirtualGcn, DecodesWaveLaneCountsAndProducts) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {
+        0x460202C1u, // v_mbcnt_lo_u32_b32 v1, -1, v1
+        0x480402C1u, // v_mbcnt_hi_u32_b32 v2, -1, v1
+        0x12060100u, // v_mul_i32_i24 v3, v0, v0
+        0x16080100u, // v_mul_u32_u24 v4, v0, v0
+        0xBF810000u,
+    };
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program) << static_cast<int>(program.status) << " at " << program.byte_pc;
+    WaveState wave(64);
+    for (unsigned lane = 0; lane < Width; ++lane) {
+        wave.SetVector(0, lane, 0xffffffu);
+        wave.SetVector(1, lane, 0u);
+    }
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 5), Status::Halted);
+    for (unsigned lane = 0; lane < Width; ++lane) {
+        EXPECT_EQ(wave.vgpr[2][lane], lane);
+        EXPECT_EQ(wave.vgpr[3][lane], 1u);
+        EXPECT_EQ(wave.vgpr[4][lane], 0xfe000001u);
+    }
+}
+
 TEST(VirtualGcn, DecodesSwizzleAndScalarBufferLoad) {
     using namespace Shader::Gcn;
     const u32 raw[] = {0xD8D4801Bu, 0x01000000u,

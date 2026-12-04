@@ -1379,7 +1379,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_FFBH_U32:
         case Opcode::V_FFBH_I32:
         case Opcode::V_BFREV_B32:
-        case Opcode::V_BCNT_U32_B32: {
+        case Opcode::V_BCNT_U32_B32:
+        case Opcode::V_MUL_HI_U32:
+        case Opcode::V_MUL_HI_I32:
+        case Opcode::V_MUL_U32_U24:
+        case Opcode::V_MUL_I32_I24:
+        case Opcode::V_BFM_B32:
+        case Opcode::V_MBCNT_LO_U32_B32:
+        case Opcode::V_MBCNT_HI_U32_B32: {
             AluFunction function{};
             switch (inst.opcode) {
             case Opcode::V_ADD_I32:
@@ -1465,6 +1472,27 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_BCNT_U32_B32:
                 function = AluFunction::PopAdd;
+                break;
+            case Opcode::V_MUL_HI_U32:
+                function = AluFunction::MulHighU;
+                break;
+            case Opcode::V_MUL_HI_I32:
+                function = AluFunction::MulHighS;
+                break;
+            case Opcode::V_MUL_U32_U24:
+                function = AluFunction::Mul24U;
+                break;
+            case Opcode::V_MUL_I32_I24:
+                function = AluFunction::Mul24S;
+                break;
+            case Opcode::V_BFM_B32:
+                function = AluFunction::BitMask;
+                break;
+            case Opcode::V_MBCNT_LO_U32_B32:
+                function = AluFunction::MaskCountLo;
+                break;
+            case Opcode::V_MBCNT_HI_U32_B32:
+                function = AluFunction::MaskCountHi;
                 break;
             default:
                 return bad();
