@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
+#include "shader_recompiler/tessellation_geometry.h"
+#include "shader_recompiler/virtual_stage_replay.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 
 using namespace Shader::Virtual;
@@ -159,7 +161,8 @@ struct Buffer {
 
 static unsigned Compare(Device& device, Vulkan::VirtualWaveReference& vm, Word invocations,
                         std::span<const Instruction> code, WorkgroupState& group,
-                        std::span<const Word> budgets, Status expected_final) {
+                        std::span<const Word> budgets, Status expected_final,
+                        std::vector<Word>* final_gpu_state = nullptr) {
     const auto packed = Gpu::PackProgram(code);
     const auto initial = Gpu::PackWorkgroup(invocations, group, Status::Advanced);
     assert(!initial.empty() && !packed.empty());
@@ -184,6 +187,123 @@ static unsigned Compare(Device& device, Vulkan::VirtualWaveReference& vm, Word i
         if (status != Status::BudgetExhausted) break;
     }
     assert(status == expected_final);
+    if (final_gpu_state) {
+        final_gpu_state->assign(state.mapped, state.mapped + initial.size());
+    }
+    return checks;
+}
+
+static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace T = Shader::Tessellation;
+    namespace F = Shader::Fragment;
+    namespace R = Shader::Replay;
+    T::TessInput input;
+    input.patch = {1, 0, 0, 3, 0, 0};
+    input.domain = T::Domain::Quad;
+    input.outer_bits.fill(std::bit_cast<Word>(1.f));
+    input.inner_bits.fill(std::bit_cast<Word>(1.f));
+    input.outer_written = 15;
+    input.inner_written = 3;
+    const auto mesh = T::GenerateGeometry(T::PrepareFactors(input), {5000, 25000});
+    assert(mesh.status == T::GeometryStatus::Success);
+    const auto view = mesh.View();
+    const auto plan = T::BuildReplay(std::span{&view, 1}, {}, {10000, 1000, 10000, 30000}, false);
+    assert(plan && plan.primitives.size() == 2);
+    const Instruction tes[] = {
+        {Op::VImm, 4, 0, 0, std::bit_cast<Word>(0.5f)},
+        {Op::VImm, 5, 0, 0, std::bit_cast<Word>(1.f)},
+        {Op::Export, 12, 15, 0, 0x05040100u},
+        {Op::Export, 32, 3, 1, 0x00000302u},
+        {Op::Halt},
+    };
+    const Word budget[] = {1, 1, 16};
+    unsigned checks = 0;
+    std::vector<std::vector<Word>> states(plan.waves.size());
+    for (Word w = 0; w < plan.waves.size(); ++w) {
+        auto group = R::PrepareTesWave(plan, w, {input.patch, 19, {}}, false);
+        assert(group);
+        assert(!R::PrepareTesWave(plan, w, {input.patch, 19, {}}, true));
+        checks += Compare(device, vm, plan.waves[w].count, tes, *group, budget, Status::Halted,
+                          &states[w]);
+    }
+    const Word parameters[] = {32};
+    auto vertices = R::GatherTesOutputs(plan, states, parameters);
+    assert(vertices && vertices->size() == plan.invocations.size());
+    for (const auto& vertex : *vertices) {
+        assert(vertex.parameters[0].written == 3 && vertex.parameters[0].values[0] == 19);
+        assert(vertex.parameters[0].values[1] == input.patch.patch);
+    }
+    // No guest clipping is needed for these synthetic [0,1] clip coordinates.
+    // Use an explicit viewport, fixed single-sample layout, and late merger.
+    constexpr int size = 8;
+    const R::Viewport viewport{size, size, 1, 0, 0, 0};
+    const F::Point samples[] = {{128, 128}};
+    F::MergerState merger;
+    merger.depth_format = F::DepthFormat::Float32;
+    merger.depth_test = merger.depth_write = true;
+    merger.depth_compare = F::Compare::Less;
+    merger.targets[0].format = F::ColorFormat::Unorm8;
+    std::vector<F::SampleState> framebuffer(size * size);
+    for (auto& pixel : framebuffer) pixel.depth = std::bit_cast<Word>(1.f);
+    std::vector<F::OrderedSampleEvent> events;
+    std::array<unsigned, size * size> coverage{};
+    std::uint64_t ordinal = 0;
+    for (const auto& primitive : plan.primitives) {
+        auto triangle = R::SetupReplayTriangle(primitive, *vertices, viewport);
+        assert(triangle);
+        std::vector<F::QuadRecord> quads;
+        for (int y = 0; y < size; y += 2) {
+            for (int x = 0; x < size; x += 2) {
+                const F::QuadContext context{input.patch.draw, 0, primitive.ordinal, 0, 0, 0, 0};
+                const auto quad = F::RasterizeQuad(*triangle, context, x, y,
+                                                   {0, 0, size, size}, samples, 1);
+                assert(quad.status != F::RasterStatus::InvalidInput);
+                if (quad.status == F::RasterStatus::Success) quads.push_back(quad.quad);
+            }
+        }
+        const auto wave_plan = F::PackWaves(quads, 16, false);
+        assert(wave_plan.status == F::RasterStatus::Success);
+        const Instruction fs[] = {
+            {Op::VImm, 3, 0, 0, std::bit_cast<Word>(0.25f)},
+            {Op::VImm, 4, 0, 0, std::bit_cast<Word>(0.5f)},
+            {Op::VImm, 5, 0, 0, std::bit_cast<Word>(0.75f)},
+            {Op::VImm, 6, 0, 0, std::bit_cast<Word>(1.f)},
+            {Op::Export, 0, 15, 1, 0x06050403u}, {Op::Halt},
+        };
+        for (const auto& wave : wave_plan.waves) {
+            auto group = R::PrepareFragmentWave(quads, wave, {0, 1, 2}, {}, false);
+            assert(group);
+            std::vector<Word> state;
+            checks += Compare(device, vm, wave.quad_count * 4, fs, *group, budget, Status::Halted,
+                              &state);
+            for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
+                auto result = R::ReadFragmentColor(state, wave.quad_count * 4, lane);
+                assert(result);
+                if (!(wave.coverage & LaneBit(lane))) {
+                    assert(result->written[0] == 0);
+                    continue;
+                }
+                assert(result->written[0] == 15);
+                const auto& pixel = quads[wave.first_quad + lane / 4].lanes[lane % 4];
+                const Word slot = static_cast<Word>(pixel.y * size + pixel.x);
+                assert(slot < coverage.size());
+                ++coverage[slot];
+                events.push_back({ordinal++, slot, {0.5f, true, triangle->positive_winding},
+                                  *result});
+            }
+        }
+    }
+    assert(events.size() == size * size);
+    const auto merged = F::MergeLateBatch(merger, framebuffer, events);
+    assert(merged.status == F::MergeStatus::Success && merged.passed == size * size);
+    for (Word i = 0; i < coverage.size(); ++i) {
+        assert(coverage[i] == 1);
+        const F::RawColor expected{64, 128, 191, 255};
+        assert(framebuffer[i].colors[0] == expected);
+        assert(std::bit_cast<float>(framebuffer[i].depth) == 0.5f);
+    }
+    std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
+              << " framebuffer samples verified\n";
     return checks;
 }
 
@@ -257,5 +377,6 @@ int main(int argc, char** argv) {
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);
+    checks += ReplayDraw(device, vm);
     std::cout << "CPU/GPU full-state comparisons: " << checks << '\n';
 }

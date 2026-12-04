@@ -1,0 +1,281 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <bit>
+#include "shader_recompiler/fragment_merger.h"
+#include "shader_recompiler/fragment_quad.h"
+#include "shader_recompiler/tessellation_replay.h"
+#include "shader_recompiler/virtual_wave_gpu_abi.h"
+
+namespace Shader::Replay {
+
+using Virtual::Word;
+using Virtual::WorkgroupState;
+namespace Gpu = Virtual::Gpu;
+
+// Stage input values whose guest identity is not inferable from geometry
+// are explicit inputs. In particular relative_patch is not silently zeroed.
+struct TesContext {
+    Tessellation::PatchIdentity patch;
+    Word relative_patch{};
+    std::span<const Word> user_data;
+};
+
+inline std::optional<WorkgroupState> PrepareTesWave(const Tessellation::ReplayPlan& plan,
+                                                  Word wave_index, const TesContext& context,
+                                                  bool strict) {
+    if (!plan || wave_index >= plan.waves.size() ||
+        (strict && !plan.profile.StrictlyAdmissible()) ||
+        context.user_data.size() > Virtual::ScalarRegisters) {
+        return std::nullopt;
+    }
+    const auto& wave = plan.waves[wave_index];
+    if (wave.patch != context.patch || wave.count == 0 || wave.count > Virtual::Width ||
+        wave.valid != Virtual::ValidMask(wave.count) || (wave.initial_exec & ~wave.valid) ||
+        wave.first_output > plan.invocations.size() ||
+        wave.count > plan.invocations.size() - wave.first_output) {
+        return std::nullopt;
+    }
+    WorkgroupState result(wave.count, 0);
+    auto& state = result.Waves()[0];
+    state.exec = wave.initial_exec;
+    for (Word reg = 0; reg < context.user_data.size(); ++reg) {
+        state.SetScalar(reg, context.user_data[reg]);
+    }
+    for (Word lane = 0; lane < wave.count; ++lane) {
+        const auto& invocation = plan.invocations[wave.first_output + lane];
+        if (invocation.patch != context.patch || invocation.wave != wave_index ||
+            invocation.lane != lane) {
+            return std::nullopt;
+        }
+        // Matches the existing GCN TES prologue's register assignment, but
+        // the caller must supply the actual relative patch identifier.
+        state.SetVector(0, lane, invocation.coordinate_bits[0]);
+        state.SetVector(1, lane, invocation.coordinate_bits[1]);
+        state.SetVector(2, lane, context.relative_patch);
+        state.SetVector(3, lane, invocation.patch.patch);
+    }
+    return result;
+}
+
+struct RawTarget {
+    Word target{};
+    Word written{};
+    std::array<Word, 4> values{};
+};
+
+struct VertexOutput {
+    Tessellation::PatchIdentity patch;
+    std::array<Word, 4> position{};
+    std::vector<RawTarget> parameters;
+};
+
+inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word invocations,
+                                           Word invocation, Word target) {
+    if (target >= Virtual::ExportTargets || invocation >= invocations ||
+        state.size() != Gpu::GroupWords(invocations, 0) || state.empty() ||
+        state[0] != static_cast<Word>(Virtual::Status::Halted)) {
+        return std::nullopt;
+    }
+    const auto wave = state.subspan(Gpu::HeaderWords + (invocation / Virtual::Width) *
+                                                          Gpu::WaveWords,
+                                    Gpu::WaveWords);
+    if (!wave[Gpu::Halted] || !wave[Gpu::ExportDone]) {
+        return std::nullopt;
+    }
+    RawTarget result;
+    result.target = target;
+    for (Word c = 0; c < 4; ++c) {
+        if (auto value = Gpu::ReadExport(state, invocations, 0, invocation, target, c)) {
+            result.written |= 1u << c;
+            result.values[c] = *value;
+        }
+    }
+    return result;
+}
+
+// Collect the output slots in the original admission order. The primitive
+// stream refers to these slots, never to a deduplicated domain-point index.
+inline std::optional<std::vector<VertexOutput>>
+GatherTesOutputs(const Tessellation::ReplayPlan& plan,
+                 std::span<const std::vector<Word>> states, std::span<const Word> parameters) {
+    if (!plan || states.size() != plan.waves.size() || parameters.size() > 32) {
+        return std::nullopt;
+    }
+    Word seen = 0;
+    for (Word target : parameters) {
+        if (target < 32 || target > 63 || (seen & (1u << (target - 32)))) {
+            return std::nullopt;
+        }
+        seen |= 1u << (target - 32);
+    }
+    std::vector<VertexOutput> outputs;
+    outputs.reserve(plan.invocations.size());
+    for (Word w = 0; w < plan.waves.size(); ++w) {
+        const auto& wave = plan.waves[w];
+        if (wave.first_output != outputs.size() || wave.count == 0 ||
+            wave.count > Virtual::Width || wave.first_output > plan.invocations.size() ||
+            wave.count > plan.invocations.size() - wave.first_output) {
+            return std::nullopt;
+        }
+        for (Word lane = 0; lane < wave.count; ++lane) {
+            const auto& inv = plan.invocations[wave.first_output + lane];
+            if (inv.patch != wave.patch || inv.wave != w || inv.lane != lane) {
+                return std::nullopt;
+            }
+            const auto pos = ReadTarget(states[w], wave.count, lane, 12);
+            if (!pos || pos->written != 15) {
+                return std::nullopt;
+            }
+            VertexOutput out{wave.patch, pos->values, {}};
+            for (Word target : parameters) {
+                auto param = ReadTarget(states[w], wave.count, lane, target);
+                if (!param) {
+                    return std::nullopt;
+                }
+                out.parameters.push_back(*param);
+            }
+            outputs.push_back(std::move(out));
+        }
+    }
+    if (outputs.size() != plan.invocations.size()) {
+        return std::nullopt;
+    }
+    for (const auto& primitive : plan.primitives) {
+        if (!primitive.corners || primitive.corners > 3 ||
+            primitive.provoking_slot >= primitive.corners) {
+            return std::nullopt;
+        }
+        for (Word c = 0; c < primitive.corners; ++c) {
+            const auto slot = primitive.output_slots[c];
+            if (slot >= outputs.size() || outputs[slot].patch != primitive.patch) {
+                return std::nullopt;
+            }
+        }
+    }
+    return outputs;
+}
+
+// Unclipped reference path only. Clip planes and clipping-induced attributes
+// need an explicit implementation; reject positions outside the clip volume.
+// Quantization is a candidate round-to-nearest, not a PS4-certified rule.
+struct Viewport {
+    double scale_x{}, scale_y{}, scale_z = 1.0;
+    double offset_x{}, offset_y{}, offset_z{};
+};
+
+inline std::optional<Fragment::Vertex> Project(const VertexOutput& output, const Viewport& vp) {
+    const double x = std::bit_cast<float>(output.position[0]);
+    const double y = std::bit_cast<float>(output.position[1]);
+    const double z = std::bit_cast<float>(output.position[2]);
+    const double w = std::bit_cast<float>(output.position[3]);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w) ||
+        w <= 0.0 || x < -w || x > w || y < -w || y > w || z < 0.0 || z > w) {
+        return std::nullopt;
+    }
+    const double sx = (x / w * vp.scale_x + vp.offset_x) * Fragment::Subpixel;
+    const double sy = (y / w * vp.scale_y + vp.offset_y) * Fragment::Subpixel;
+    const double sz = z / w * vp.scale_z + vp.offset_z;
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+        std::abs(sx) > Fragment::CoordLimit || std::abs(sy) > Fragment::CoordLimit) {
+        return std::nullopt;
+    }
+    return Fragment::Vertex{{std::llround(sx), std::llround(sy)}, 1.0 / w, sz};
+}
+
+inline std::optional<Fragment::Triangle>
+SetupReplayTriangle(const Tessellation::ReplayPrimitive& primitive,
+                    std::span<const VertexOutput> vertices, const Viewport& viewport) {
+    if (primitive.corners != 3 || primitive.provoking_slot >= 3) {
+        return std::nullopt;
+    }
+    std::array<Fragment::Vertex, 3> setup{};
+    for (Word c = 0; c < 3; ++c) {
+        const auto slot = primitive.output_slots[c];
+        if (slot >= vertices.size() || vertices[slot].patch != primitive.patch) {
+            return std::nullopt;
+        }
+        const auto vertex = Project(vertices[slot], viewport);
+        if (!vertex) {
+            return std::nullopt;
+        }
+        setup[c] = *vertex;
+    }
+    return Fragment::SetupTriangle(setup, primitive.provoking_slot);
+}
+
+// Explicit diagnostic input layout. Guest PS input enables and interpolant
+// mapping are separate, so this is not a fixed PS4 VGPR convention.
+struct FragmentInputLayout {
+    Word x, y, coverage;
+};
+
+inline std::optional<WorkgroupState>
+PrepareFragmentWave(std::span<const Fragment::QuadRecord> quads,
+                    const Fragment::FragmentWave& wave, const FragmentInputLayout& layout,
+                    std::span<const Word> user_data, bool strict) {
+    if (strict || wave.quad_count == 0 || wave.quad_count > 16 ||
+        wave.first_quad > quads.size() || wave.quad_count > quads.size() - wave.first_quad ||
+        wave.valid != Virtual::ValidMask(wave.quad_count * 4) ||
+        (wave.coverage & wave.helper) || (wave.coverage | wave.helper) != wave.valid ||
+        layout.x >= Virtual::VectorRegisters || layout.y >= Virtual::VectorRegisters ||
+        layout.coverage >= Virtual::VectorRegisters || layout.x == layout.y ||
+        layout.x == layout.coverage || layout.y == layout.coverage ||
+        user_data.size() > Virtual::ScalarRegisters) {
+        return std::nullopt;
+    }
+    WorkgroupState result(wave.quad_count * 4, 0);
+    auto& state = result.Waves()[0];
+    // Ordinary execution begins on covered lanes. WQM and helper admission
+    // must be provided by a future stage-specific execution contract.
+    state.exec = wave.coverage;
+    for (Word reg = 0; reg < user_data.size(); ++reg) {
+        state.SetScalar(reg, user_data[reg]);
+    }
+    for (Word q = 0; q < wave.quad_count; ++q) {
+        const auto& quad = quads[wave.first_quad + q];
+        if (quad.context != wave.context || quad.covered != ((wave.coverage >> (q * 4)) & 15) ||
+            quad.helpers != ((wave.helper >> (q * 4)) & 15)) {
+            return std::nullopt;
+        }
+        for (Word lane = 0; lane < 4; ++lane) {
+            const auto& input = quad.lanes[lane];
+            if ((input.coverage != 0) != bool(quad.covered & (1u << lane))) {
+                return std::nullopt;
+            }
+            const Word slot = q * 4 + lane;
+            state.SetVector(layout.x, slot, std::bit_cast<Word>(input.x));
+            state.SetVector(layout.y, slot, std::bit_cast<Word>(input.y));
+            state.SetVector(layout.coverage, slot, input.coverage);
+        }
+    }
+    return result;
+}
+
+// Raw, uncompressed float32 MRT exports only. Other formats, dual source,
+// depth/stencil/mask export, kill and alpha-to-coverage are not inferred.
+// Helper lanes never create output-merger events.
+inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const Word> state,
+                                                              Word invocations, Word lane) {
+    Fragment::ShaderResult result;
+    for (Word target = 0; target < Fragment::TargetCount; ++target) {
+        const auto value = ReadTarget(state, invocations, lane, target);
+        if (!value) {
+            return std::nullopt;
+        }
+        result.written[target] = value->written;
+        for (Word c = 0; c < 4; ++c) {
+            if (value->written & (1u << c)) {
+                result.colors[target][c] = std::bit_cast<float>(value->values[c]);
+            }
+        }
+    }
+    const auto depth = ReadTarget(state, invocations, lane, 8);
+    if (!depth || depth->written != 0) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+} // namespace Shader::Replay
