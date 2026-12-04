@@ -225,6 +225,10 @@ int main(int argc, char** argv) {
     WorkgroupState diverged(65, 0);
     diverged.Waves()[1].pc = 1;
     checks += Compare(device, vm, 65, mismatch, diverged, short_budget, Status::BarrierMismatch);
+    const Instruction early_end[] = {{Op::Barrier}, {Op::Halt}};
+    WorkgroupState early(65, 0);
+    early.Waves()[1].pc = 1;
+    checks += Compare(device, vm, 65, early_end, early, short_budget, Status::Halted);
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

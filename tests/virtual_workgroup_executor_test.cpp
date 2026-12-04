@@ -50,7 +50,9 @@ int main() {
     assert(mismatch.Run(different, 2) == Status::BarrierMismatch);
     WorkgroupState early(65, 4);
     early.Waves()[1].pc = 1;
-    assert(early.Run(barrier, 2) == Status::BarrierMismatch);
+    assert(early.Run(barrier, 3) == Status::Halted);
+    assert(early.BarrierGeneration() == 1);
+    assert(early.Waves()[1].pc == 1);
 
     WorkgroupState bad(2, 4);
     auto& wave = bad.Waves()[0];

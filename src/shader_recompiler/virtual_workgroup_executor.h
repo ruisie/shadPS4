@@ -153,15 +153,15 @@ private:
         if (halted == waves.size()) {
             return Status::Halted;
         }
-        // Require matching participation in this reference subset. Early wave
-        // termination with outstanding barriers needs a separate ISA proof.
-        if (halted != 0 && arrivals != 0) {
-            return Status::BarrierMismatch;
-        }
-        if (arrivals == waves.size()) {
+        // The CIK compute reference contract releases a barrier when all
+        // remaining live waves arrive. S_ENDPGM waves leave the wait set.
+        // This is not a certified PS4 graphics-stage barrier policy.
+        if (arrivals == waves.size() - halted) {
             for (std::size_t i = 0; i < waves.size(); ++i) {
-                ++waves[i].pc;
-                waiting[i] = false;
+                if (waiting[i]) {
+                    ++waves[i].pc;
+                    waiting[i] = false;
+                }
             }
             ++generation;
         }

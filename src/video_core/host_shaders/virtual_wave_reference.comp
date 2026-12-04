@@ -329,12 +329,13 @@ uint resolve_barrier() {
         }
     }
     if (done == wave_count) return HALTED;
-    if (done != 0u && arrivals != 0u) return BARRIER_MISMATCH;
-    if (arrivals == wave_count) {
+    if (arrivals == wave_count - done) {
         for (uint w = 0u; w < wave_count; ++w) {
             uint base = wave_base(w);
-            ++words[base + PC];
-            words[base + WAITING] = 0u;
+            if (words[base + WAITING] != 0u) {
+                ++words[base + PC];
+                words[base + WAITING] = 0u;
+            }
         }
         ++words[group_base + 2u];
     }
