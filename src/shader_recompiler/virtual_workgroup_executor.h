@@ -6,7 +6,7 @@
 #include <limits>
 #include <optional>
 #include <vector>
-#include "shader_recompiler/virtual_cube_texture.h"
+#include "shader_recompiler/virtual_cube_edges.h"
 #include "shader_recompiler/virtual_wave_executor.h"
 
 namespace Shader::Virtual {
@@ -887,7 +887,7 @@ private:
             (sampled && !level_zero && !explicit_lod && !implicit_lod && levels != 1))
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
-        bool linear = false;
+        bool linear = false, seamless_cube = false;
         if (sampled) {
             for (Word k = 0; k < 4; ++k)
                 if (!wave.scalar_defined[sampler + k])
@@ -909,8 +909,7 @@ private:
                 ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
-            if (cube && !(s0 & (1u << 28)) && (linear || clamp_x != 2 || clamp_y != 2))
-                return Status::InvalidProgram;
+            seamless_cube = cube && !(s0 & (1u << 28));
         }
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
@@ -1007,6 +1006,25 @@ private:
                     layer0 = AddressTexel(iz, depth, clamp_z);
                     layer1 = linear ? AddressTexel(iz + 1, depth, clamp_z) : layer0;
                     fz = linear ? static_cast<Word>(*qz - 128 - iz * 256) : 0;
+                }
+                if (seamless_cube) {
+                    const auto fetch = [&](CubeTexture::TexelTap tap) {
+                        return data[mip_offsets[level] +
+                            ((Mask{tap.layer} * h + tap.y) * w + tap.x) * 4 + component];
+                    };
+                    const auto average = [](Word a, Word b, Word c) -> std::optional<Word> {
+                        if (!Float32::Finite(a) || !Float32::Finite(b) || !Float32::Finite(c))
+                            return std::nullopt;
+                        if (a == b && b == c)
+                            return a;
+                        constexpr Word third = 0x3eaaaaabu;
+                        const Word v = Float32::Fma(c, third,
+                            Float32::Fma(b, third,
+                                Float32::Evaluate(Float32::Function::Mul, a, third, 12), 12), 12);
+                        return Float32::Finite(v) ? std::optional<Word>{v} : std::nullopt;
+                    };
+                    return CubeTexture::SampleSeamless(layer0, w, *qx, *qy, linear, fetch,
+                                                       TextureLerp, average);
                 }
                 const auto sample_layer = [&](Word layer) -> std::optional<Word> {
                     const auto fetch = [&](std::int32_t tx, std::int32_t ty) {

@@ -773,8 +773,73 @@ bool fix_cube_coordinates(inout uint x,inout uint y,inout uint z,uint slices) {
     return true;
 }
 // Candidate seamless cube topology, matching virtual_cube_edges.h.
+const int CUBE_N[6]=int[6](1,-1,2,-2,3,-3);
+const int CUBE_S[6]=int[6](-3,3,1,1,1,-1);
+const int CUBE_T[6]=int[6](-2,-2,3,-3,-2,-2);
+uint cube_project(int axis,int normal,int tangent,uint at,uint size) {
+    if(axis==normal)return size-1u;
+    if(axis==-normal)return 0u;
+    return axis==tangent?at:size-1u-at;
+}
+uvec3 cube_across(uint layer,bool horizontal,bool high,uint at,uint size) {
+    uint f=layer%6u;
+    int axis=horizontal?CUBE_S[f]:CUBE_T[f];
+    int tangent=horizontal?CUBE_T[f]:CUBE_S[f];
+    int normal=high?axis:-axis;
+    uint next=uint(2*(abs(normal)-1)+int(normal<0));
+    return uvec3(layer-f+next,cube_project(CUBE_S[next],CUBE_N[f],tangent,at,size),
+                 cube_project(CUBE_T[next],CUBE_N[f],tangent,at,size));
+}
+uint cube_read(uint start,uint size,uvec3 tap,uint component) {
+    return words[start+((tap.x*size+tap.z)*size+tap.y)*4u+component];
+}
+bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uint value) {
+    if(x< -1||y< -1||x>int(size)||y>int(size))return false;
+    bool ox=x<0||x==int(size),oy=y<0||y==int(size);
+    uint sx=uint(clamp(x,0,int(size)-1)),sy=uint(clamp(y,0,int(size)-1));
+    uvec3 tap=uvec3(layer,sx,sy);
+    if(!ox||!oy) {
+        if(ox)tap=cube_across(layer,true,x>=0,sy,size);
+        if(oy)tap=cube_across(layer,false,y>=0,sx,size);
+        value=cube_read(start,size,tap,component);return true;
+    }
+    uvec3 taps[3]=uvec3[3](tap,cube_across(layer,true,x>=0,sy,size),
+                              cube_across(layer,false,y>=0,sx,size));
+    for(uint i=0u;i<3u;++i)for(uint j=i+1u;j<3u;++j)if(taps[j].x<taps[i].x) {
+        uvec3 t=taps[i];taps[i]=taps[j];taps[j]=t;
+    }
+    uint a=cube_read(start,size,taps[0],component),b=cube_read(start,size,taps[1],component),
+         c=cube_read(start,size,taps[2],component);
+    if(!fp_finite(a)||!fp_finite(b)||!fp_finite(c))return false;
+    if(a==b&&b==c){value=a;return true;}
+    const uint third=0x3eaaaaabu;
+    value=fp_fma(c,third,fp_fma(b,third,fp_eval(2u,a,third,12u),12u),12u);
+    return fp_finite(value);
+}
+bool cube_row(uint start,uint size,uint layer,int ix,int iy,uint fx,uint component,out uint value) {
+    uint a,b;
+    if(!cube_tap(start,size,layer,ix,iy,component,a))return false;
+    if(fx==0u){value=a;return true;}
+    return cube_tap(start,size,layer,ix+1,iy,component,b)&&texture_lerp(a,b,fx,value);
+}
+bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,bool linear,uint component,out uint value) {
+    int qx,qy;
+    if(size==0u||size>16384u||!texture_coordinate(x,size,qx)||!texture_coordinate(y,size,qy)||
+       qx<0||qy<0||qx>int(size)*256||qy>int(size)*256)return false;
+    if(!linear) {
+        value=cube_read(start,size,uvec3(layer,min(uint(qx/256),size-1u),
+                                             min(uint(qy/256),size-1u)),component);
+        return true;
+    }
+    int ix=floor_q8(qx-128),iy=floor_q8(qy-128);
+    uint fx=uint(qx-128-ix*256),fy=uint(qy-128-iy*256);
+    uint top,bottom;
+    if(!cube_row(start,size,layer,ix,iy,fx,component,top))return false;
+    if(fy==0u){value=top;return true;}
+    return cube_row(start,size,layer,ix,iy+1,fx,component,bottom)&&texture_lerp(top,bottom,fy,value);
+}
 bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,uint z,
-                   uint cx,uint cy,uint cz,bool unnormalized,bool linear,
+                   uint cx,uint cy,uint cz,bool unnormalized,bool linear,bool seamless_cube,
                    uint component,out uint value) {
     uint layer0=0u,layer1=0u,fz=0u;
     if(kind==1u||kind==3u) {
@@ -789,6 +854,7 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
         layer1=linear?address_texel(iz+1,depth,cz):layer0;
         fz=linear?uint(qz-128-iz*256):0u;
     }
+    if(seamless_cube)return sample_seamless_cube(start,w,layer0,x,y,linear,component,value);
     uint v0,v1;
     if(!sample_level(start+layer0*w*h*4u,w,h,x,y,cx,cy,unnormalized,linear,component,v0))return false;
     if(fz==0u||layer0==layer1){value=v0;return true;}
@@ -1618,7 +1684,7 @@ uint step_wave(uint w) {
         }
         if(levels==0u||cursor!=count||(sampled&&!level_zero&&!explicit_lod&&!implicit_lod&&levels!=1u))return MEMORY_FAULT;
         uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
-        bool linear=false;
+        bool linear=false,seamless_cube=false;
         if(sampled) {
             for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
             uint s0=words[base+SGPR+sampler_sgpr],s1=words[base+SGPR+sampler_sgpr+1u];
@@ -1631,7 +1697,7 @@ uint step_wave(uint w) {
                (s2&0x300fffffu)!=0u||mag!=min_filter||mag>1u||((s2>>26u)&3u)>2u)
                 return INVALID;
             linear=mag==1u;
-            if(cube&&(s0&(1u<<28u))==0u&&(linear||cx!=2u||cy!=2u))return INVALID;
+            seamless_cube=cube&&(s0&(1u<<28u))==0u;
         }
         uvec4 values[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
@@ -1682,12 +1748,12 @@ uint step_wave(uint w) {
                 uint first_value,second_value,result;
                 if(!sample_volume(start+mip_offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
                                   volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,
-                                  unnormalized,linear,component,first_value))
+                                  unnormalized,linear,seamless_cube,component,first_value))
                     return UNDEFINED_INPUT;
                 if(blend==0u||lo==hi){values[lane][component]=first_value;continue;}
                 if(!sample_volume(start+mip_offsets[hi],max(1u,bw>>hi),max(1u,bh>>hi),
                                   volume?max(1u,slices>>hi):slices,kind,x,y,z,cx,cy,cz,
-                                  unnormalized,linear,component,second_value)||
+                                  unnormalized,linear,seamless_cube,component,second_value)||
                    !texture_lerp(first_value,second_value,blend,result))return UNDEFINED_INPUT;
                 values[lane][component]=result;
             }
@@ -2021,7 +2087,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 30u || buffer_count > 32u ||
+    if (params.version != 31u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

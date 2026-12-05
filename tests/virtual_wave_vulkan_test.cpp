@@ -114,7 +114,11 @@ struct Device {
         const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr,
                                   1, &cmd, 0, nullptr};
         Check(vkQueueSubmit(queue, 1, &submit, fence));
-        Check(vkWaitForFences(device, 1, &fence, VK_TRUE, 30000000000ull));
+        // Software drivers may compile the reference interpreter on first dispatch.
+        const uint64_t timeout_ns = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU
+                                        ? 180'000'000'000ull
+                                        : 30'000'000'000ull;
+        Check(vkWaitForFences(device, 1, &fence, VK_TRUE, timeout_ns));
     }
 
     void Execute(Vulkan::VirtualWaveReference& vm, const Gpu::Dispatch& dispatch) {
@@ -1070,6 +1074,43 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                        (std::array<Word,4>{std::bit_cast<Word>(float(lane+16)),0,0,one}));
                 assert(R::ReadTarget(*result,12,lane,2)->values==
                        (std::array<Word,4>{1,1,12,2}));
+            }
+        }
+    }
+    // Candidate seamless edges: +X left meets +Z, top meets +Y.
+    // Nearest and disable_cube_wrap retain the selected face.
+    {
+        std::vector<Word> pixels{0x80000001u,1,12,3};
+        for (Word face=0;face<12;++face) {
+            pixels.push_back(std::bit_cast<Word>(float(face)*3.f));
+            pixels.push_back(0);pixels.push_back(0);pixels.push_back(one);
+        }
+        const Gpu::RawBinding bindings[]={
+            {{1,2,3,4},0,static_cast<Word>(pixels.size()),0,ResourceKind::ImageLow},
+            {{5,6,7,8},0,static_cast<Word>(pixels.size()),4,ResourceKind::ImageHigh}};
+        for(bool disabled:{false,true})for(bool linear:{false,true}) {
+            WorkgroupState group(6,0);
+            auto& w=group.Waves()[0];
+            auto user=sampled_user;
+            user[8]=2u|(2u<<3u)|(disabled?1u<<28u:0u);
+            user[9]=0;user[10]=linear?((1u<<20u)|(1u<<22u)):0u;user[11]=0;
+            for(Word i=0;i<user.size();++i)w.SetScalar(i,user[i]);
+            for(Word lane=0;lane<6;++lane) {
+                w.SetVector(0,lane,std::bit_cast<Word>(1.f));
+                w.SetVector(1,lane,std::bit_cast<Word>((lane%3)==1?1.f:1.5f));
+                w.SetVector(2,lane,std::bit_cast<Word>(lane<3?0.f:8.f));
+            }
+            const Instruction code[]={
+                {Op::ImageLoad2D,4,0,0,1u|16u|128u|(8u<<8)},
+                {Op::Export,0,1,1,4u},{Op::Halt}};
+            const auto result=backend.Execute(group,code,32,{bindings,pixels});
+            assert(result);
+            for(Word lane=0;lane<6;++lane) {
+                const float own=lane<3?0.f:18.f;
+                const float expected=own+(!disabled&&linear?6.f:0.f);
+                const auto actual=std::bit_cast<float>(R::ReadTarget(*result,6,lane,0)->values[0]);
+                // Both the left edge and the (+X,+Y,+Z) corner have mean 6.
+                assert(actual>=expected-0.00001f&&actual<=expected+0.00001f);
             }
         }
     }
