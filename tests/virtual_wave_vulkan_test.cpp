@@ -3246,6 +3246,84 @@ int main(int argc, char** argv) {
         checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
         assert(wave.vgpr[2][63]==0x40300000u&&wave.vgpr[3][63]==0x3f800000u);
     }
+    // Wide integer predicates, alias-safe shifts, carry and signed overflow.
+    for(bool sign:{false,true})for(Word pred=0;pred<8;++pred){
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(31)|LaneBit(32)|LaneBit(63);
+        const Mask lhs[]={0xffffffffffffffffull,0x8000000000000000ull,0x100000000ull};
+        const Mask rhs[]={0,0x7fffffffffffffffull,0x100000000ull};
+        const unsigned lanes[]={31,32,63};
+        Mask expected=0;
+        for(unsigned j=0;j<3;++j){
+            const auto lane=lanes[j];
+            wave.SetVector(0,lane,Word(lhs[j]));wave.SetVector(1,lane,Word(lhs[j]>>32));
+            wave.SetVector(2,lane,Word(rhs[j]));wave.SetVector(3,lane,Word(rhs[j]>>32));
+            const Mask x=lhs[j]^(sign?Mask{1}<<63:0),y=rhs[j]^(sign?Mask{1}<<63:0);
+            if(pred&(x<y?1u:x==y?2u:4u))expected|=LaneBit(lane);
+        }
+        const Instruction code[]={{Op::Int64Compare,0,0,2,Mask{pred}|(sign?8u:0u)|112u},
+                                  {Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        assert(wave.vcc==expected&&wave.exec==expected);
+    }
+    for(Word fn=0;fn<3;++fn)for(Word count:{0u,1u,31u,32u,33u,63u,64u,127u}){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(31)|LaneBit(32)|LaneBit(63);
+        constexpr Mask x=0x8000000100000001ull;
+        for(unsigned lane:{31u,32u,63u}){
+            wave.SetVector(0,lane,Word(x));wave.SetVector(1,lane,Word(x>>32));
+        }
+        const Instruction code[]={{Op::Vector64Shift,0,0,count,Mask{fn|4u}},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        const Word n=count&63u;
+        const Mask expected=fn==0?x<<n:fn==1?x>>n:
+            std::bit_cast<Mask>(std::bit_cast<std::int64_t>(x)>>n);
+        for(unsigned lane:{31u,32u,63u})
+            assert((Mask{wave.vgpr[0][lane]}|(Mask{wave.vgpr[1][lane]}<<32))==expected);
+    }
+    for(bool sign:{false,true}){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(31)|LaneBit(32);
+        for(unsigned lane:{31u,32u}){
+            wave.SetVector(0,lane,2);wave.SetVector(1,lane,3);
+            wave.SetVector(2,lane,0xffffffffu);
+            wave.SetVector(3,lane,sign?0x7fffffffu:0xffffffffu);
+        }
+        const Word control=2u|(2u<<2)|16u|(sign?32u:0u);
+        const Instruction code[]={{Op::Vector64Mad,2,0,1,Mask{2}|(Mask{control}<<32)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        assert(wave.vcc==wave.exec&&wave.vgpr[2][32]==5u);
+        assert(wave.vgpr[3][32]==(sign?0x80000000u:0u));
+    }
+    // Relative moves across the logical half-wave boundary, including
+    // scalar execution under empty EXEC and rejection without writes.
+    for(Word flags:{2u,4u,10u,12u,3u,5u,7u}){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        wave.m0=2;wave.m0_defined=true;
+        wave.exec=(flags&1u)?LaneBit(31)|LaneBit(32)|LaneBit(63):0;
+        const Word src=2u+((flags&2u)?2u:0u),dst=8u+((flags&4u)?2u:0u);
+        if(flags&1u){
+            for(unsigned lane:{31u,32u,63u})wave.SetVector(src,lane,100+lane);
+        }else{
+            wave.SetScalar(src,0x12345678u);
+            if(flags&8u)wave.SetScalar(src+1,0xfedcba98u);
+        }
+        const Instruction code[]={{Op::RelativeMove,8,2,0,flags},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        if(flags&1u)assert(wave.vector_defined[dst]==wave.exec&&wave.vgpr[dst][32]==132);
+        else{
+            assert(wave.sgpr[dst]==0x12345678u);
+            if(flags&8u)assert(wave.sgpr[dst+1]==0xfedcba98u);
+        }
+    }
+    for(Word offset:{1u,104u,0xffffffffu}){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        wave.m0=offset;wave.m0_defined=true;
+        const Instruction code[]={{Op::RelativeMove,0,2,0,10u},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::UndefinedInput);
+        assert(!wave.scalar_defined[0]);
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

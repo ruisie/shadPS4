@@ -812,6 +812,77 @@ TEST(VirtualGcn, DecodesDppAndSdwaWithoutLosingModifierBits) {
     EXPECT_EQ(undefined.vector_defined[0],0u);
 }
 
+TEST(VirtualGcn, DecodesRelativeMovesWithBoundedM0) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {
+        0xbe802e02u, // s_movrels_b32 s0, s2
+        0xbe822f04u, // s_movrels_b64 s[2:3], s[4:5]
+        0xbe843000u, // s_movreld_b32 s4, s0
+        0xbe863102u, // s_movreld_b64 s[6:7], s[2:3]
+        0x7e008700u, // v_movrels_b32 v0, v0
+        0x7e088500u, // v_movreld_b32 v4, v0
+        0x7e0c8900u, // v_movrelsd_b32 v6, v0
+        0xbf810000u,
+    };
+    const Opcode expected[] = {
+        Opcode::S_MOVRELS_B32, Opcode::S_MOVRELS_B64,
+        Opcode::S_MOVRELD_B32, Opcode::S_MOVRELD_B64,
+        Opcode::V_MOVRELS_B32, Opcode::V_MOVRELD_B32, Opcode::V_MOVRELSD_B32,
+    };
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd()) decoded.push_back(decoder.decodeInstruction(slice));
+    ASSERT_EQ(decoded.size(), 8u);
+    for (unsigned j=0;j<7;++j) EXPECT_EQ(decoded[j].opcode,expected[j]);
+    const auto program=CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    wave.m0=2; wave.m0_defined=true; wave.exec=LaneBit(31)|LaneBit(32)|LaneBit(63);
+    wave.SetScalar(4,11); wave.SetScalar(6,21); wave.SetScalar(7,22);
+    for(unsigned lane:{31u,32u,63u}) wave.SetVector(2,lane,lane+100);
+    ASSERT_EQ(Shader::Virtual::Run(wave,program.code,16),Status::Halted);
+    EXPECT_EQ(wave.sgpr[0],11u); EXPECT_EQ(wave.sgpr[2],21u); EXPECT_EQ(wave.sgpr[3],22u);
+    EXPECT_EQ(wave.sgpr[6],11u); EXPECT_EQ(wave.sgpr[8],21u); EXPECT_EQ(wave.sgpr[9],22u);
+    for(unsigned lane:{31u,32u,63u}) {
+        EXPECT_EQ(wave.vgpr[0][lane],lane+100);
+        EXPECT_EQ(wave.vgpr[6][lane],lane+100);
+        EXPECT_EQ(wave.vgpr[8][lane],lane+100);
+    }
+    EXPECT_EQ(wave.vector_defined[8],wave.exec);
+    WaveState rejected(64);
+    rejected.m0=0xffffffffu; rejected.m0_defined=true;
+    EXPECT_EQ(Shader::Virtual::Run(rejected,program.code,16),Status::UndefinedInput);
+    EXPECT_FALSE(rejected.scalar_defined[0]);
+}
+
+TEST(VirtualGcn, DecodesWideIntegerCompareAndShift) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {
+        0x7c000500u | (161u<<17), // v_cmp_lt_i64 vcc, v[0:1], v[2:3]
+        0xd0000004u | (353u<<17), 0x00020500u, // v_lshl_b64 v[4:5], v[0:1], v2
+        0xbf810000u,
+    };
+    GcnCodeSlice slice(raw,raw+std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while(!slice.atEnd())decoded.push_back(decoder.decodeInstruction(slice));
+    ASSERT_EQ(decoded.size(),3u);
+    EXPECT_EQ(decoded[0].opcode,Opcode::V_CMP_LT_I64);
+    EXPECT_EQ(decoded[1].opcode,Opcode::V_LSHL_B64);
+    const auto program=CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    wave.exec=LaneBit(31)|LaneBit(32);
+    wave.SetVector(0,31,1); wave.SetVector(1,31,0x80000000u);
+    wave.SetVector(0,32,2); wave.SetVector(1,32,0);
+    for(unsigned lane:{31u,32u}) {wave.SetVector(2,lane,32);wave.SetVector(3,lane,0);}
+    ASSERT_EQ(Shader::Virtual::Run(wave,program.code,8),Status::Halted);
+    EXPECT_EQ(wave.vcc,LaneBit(31)|LaneBit(32));
+    EXPECT_EQ(wave.vgpr[4][31],0u);EXPECT_EQ(wave.vgpr[5][31],1u);
+    EXPECT_EQ(wave.vgpr[4][32],0u);EXPECT_EQ(wave.vgpr[5][32],2u);
+}
+
 TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
     using namespace Shader::Gcn;
     for (const bool wide : {false, true}) {

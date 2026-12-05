@@ -105,10 +105,10 @@ S_NOR_SAVEEXEC_B64,SOP1,42,ScalarALU,,,yes,
 S_XNOR_SAVEEXEC_B64,SOP1,43,ScalarALU,,,yes,
 S_QUADMASK_B32,SOP1,44,ScalarALU,,,,
 S_QUADMASK_B64,SOP1,45,ScalarALU,,,,
-S_MOVRELS_B32,SOP1,46,ScalarALU,,,yes,
-S_MOVRELS_B64,SOP1,47,ScalarALU,,,yes,
-S_MOVRELD_B32,SOP1,48,ScalarALU,,,yes,
-S_MOVRELD_B64,SOP1,49,ScalarALU,,,yes,
+S_MOVRELS_B32,SOP1,46,ScalarALU,,,yes,tests/gcn/test_virtual_gcn.cpp
+S_MOVRELS_B64,SOP1,47,ScalarALU,,,yes,tests/gcn/test_virtual_gcn.cpp
+S_MOVRELD_B32,SOP1,48,ScalarALU,,,yes,tests/gcn/test_virtual_gcn.cpp
+S_MOVRELD_B64,SOP1,49,ScalarALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 S_CBRANCH_JOIN,SOP1,50,FlowControl,,,,
 S_MOV_REGRD_B32,SOP1,51,,,,,
 S_ABS_I32,SOP1,52,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
@@ -320,7 +320,7 @@ V_CMPX_TRU_I32,VOPC,151,VectorALU,V_CMPX_T_I32,,yes,
 V_CMPX_T_I32,VOPC,151,VectorALU,V_CMPX_TRU_I32,,yes,
 V_CMPX_CLASS_F32,VOPC,152,VectorALU,,,,
 V_CMP_F_I64,VOPC,160,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_CMP_LT_I64,VOPC,161,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
+V_CMP_LT_I64,VOPC,161,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CMP_EQ_I64,VOPC,162,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_LE_I64,VOPC,163,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_GT_I64,VOPC,164,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
@@ -511,9 +511,9 @@ V_FRACT_F64,VOP1,62,VectorALU,,src/shader_recompiler/frontend/translate/vector_a
 V_FREXP_EXP_I32_F32,VOP1,63,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_FREXP_MANT_F32,VOP1,64,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_CLREXCP,VOP1,65,Undefined,,,,
-V_MOVRELD_B32,VOP1,66,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_MOVRELS_B32,VOP1,67,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_MOVRELSD_B32,VOP1,68,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
+V_MOVRELD_B32,VOP1,66,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+V_MOVRELS_B32,VOP1,67,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+V_MOVRELSD_B32,VOP1,68,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_LOG_LEGACY_F32,VOP1,69,,,,,
 V_EXP_LEGACY_F32,VOP1,70,,,,,
 V_RCP_F16,VOP1,84,VectorALU,,,,
@@ -551,7 +551,7 @@ V_SAD_U32,VOP3,349,VectorALU,,src/shader_recompiler/frontend/translate/vector_al
 V_CVT_PK_U8_F32,VOP3,350,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_DIV_FIXUP_F32,VOP3,351,VectorALU,,,,
 V_DIV_FIXUP_F64,VOP3,352,VectorALU,,,yes,
-V_LSHL_B64,VOP3,353,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
+V_LSHL_B64,VOP3,353,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_LSHR_B64,VOP3,354,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_ASHR_I64,VOP3,355,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_ADD_F64,VOP3,356,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
