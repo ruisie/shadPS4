@@ -669,6 +669,24 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR8G8B8A8Srgb:
             target.format = F::ColorFormat::Srgb8;
             break;
+        case vk::Format::eR8G8B8A8Snorm:
+            target.format = F::ColorFormat::Snorm8;
+            break;
+        case vk::Format::eR16G16B16A16Unorm:
+            target.format = F::ColorFormat::Unorm16;
+            bytes_per_pixel = 8;
+            break;
+        case vk::Format::eR16G16B16A16Snorm:
+            target.format = F::ColorFormat::Snorm16;
+            bytes_per_pixel = 8;
+            break;
+        case vk::Format::eR16G16B16A16Sfloat:
+            target.format = F::ColorFormat::Float16;
+            bytes_per_pixel = 8;
+            break;
+        case vk::Format::eA2B10G10R10UnormPack32:
+            target.format = F::ColorFormat::Unorm1010102;
+            break;
         case vk::Format::eR32G32B32A32Sfloat:
             target.format = F::ColorFormat::Float32;
             bytes_per_pixel = 16;
@@ -2000,6 +2018,18 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
             } else if (plane.bytes_per_pixel == 16) {
                 std::memcpy(sample.colors[plane.target].data(), src, 16);
+            } else if (plane.bytes_per_pixel == 8) {
+                for (u32 c = 0; c < 4; ++c) {
+                    u16 value;
+                    std::memcpy(&value, src + c * 2, sizeof(value));
+                    sample.colors[plane.target][c] = value;
+                }
+            } else if (merge.targets[plane.target].format == F::ColorFormat::Unorm1010102) {
+                u32 packed;
+                std::memcpy(&packed, src, sizeof(packed));
+                for (u32 c = 0; c < 4; ++c)
+                    sample.colors[plane.target][c] =
+                        (packed >> (c * 10)) & F::ColorComponentMask(F::ColorFormat::Unorm1010102, c);
             } else {
                 for (u32 c = 0; c < 4; ++c)
                     sample.colors[plane.target][c] = src[c];
@@ -2057,6 +2087,17 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
             } else if (plane.bytes_per_pixel == 16) {
                 std::memcpy(dst, sample.colors[plane.target].data(), 16);
+            } else if (plane.bytes_per_pixel == 8) {
+                for (u32 c = 0; c < 4; ++c) {
+                    const u16 value = static_cast<u16>(sample.colors[plane.target][c]);
+                    std::memcpy(dst + c * 2, &value, sizeof(value));
+                }
+            } else if (merge.targets[plane.target].format == F::ColorFormat::Unorm1010102) {
+                u32 packed = 0;
+                for (u32 c = 0; c < 4; ++c)
+                    packed |= (sample.colors[plane.target][c] &
+                               F::ColorComponentMask(F::ColorFormat::Unorm1010102, c)) << (c * 10);
+                std::memcpy(dst, &packed, sizeof(packed));
             } else {
                 for (u32 c = 0; c < 4; ++c)
                     dst[c] = static_cast<u8>(sample.colors[plane.target][c]);
