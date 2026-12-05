@@ -647,7 +647,7 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     std::array<std::array<Word, 4>, 4> packed_locations{};
     for (auto& pixel : packed_locations)
         pixel[0] = 0x44c44cccu;
-    const auto msaa_locations = F::DecodeUniformSamplePositions(packed_locations, 4);
+    const auto msaa_locations = F::DecodeQuadSamplePositions(packed_locations, 4);
     assert(msaa_locations);
     auto msaa_raster = draw_raster;
     msaa_raster.samples = std::span{*msaa_locations}.first(4);
@@ -673,6 +673,32 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
         assert(msaa_fb[i].colors[0] ==
                (i & 1 ? F::RawColor{255, 255, 255, 255} : original_color));
+    }
+
+    packed_locations[1][0] = 0x4444cc44u;
+    packed_locations[2][0] = 0xcc444444u;
+    const auto parity_locations = F::DecodeQuadSamplePositions(packed_locations, 4);
+    assert(parity_locations);
+    msaa_raster.samples = std::span{*parity_locations}.first(4);
+    msaa_raster.per_lane_samples = std::span{*parity_locations}.first(16);
+    auto partial_plan = first_plan;
+    partial_plan.primitives.resize(1);
+    const R::TriangleDrawSubmission partial_draw{partial_plan, draws[0].vertex};
+    for (auto& sample : msaa_fb)
+        sample.colors[0] = original_color;
+    const auto patterned_msaa = R::ExecuteTriangleDrawBatch(std::span{&partial_draw, 1},
+                                                           msaa_fragment, msaa_raster, color_merger,
+                                                           msaa_fb, backend);
+    assert(patterned_msaa.status == R::DrawStatus::Success && patterned_msaa.passed == size * size);
+    for (Word y = 0; y < size; ++y) {
+        for (Word x = 0; x < size; ++x) {
+            for (Word sample = 0; sample < 4; ++sample) {
+                const bool changed = (sample & 1) &&
+                    (x + y < size - 1 || (x + y == size - 1 && sample == (x & 1 ? 1u : 3u)));
+                assert(msaa_fb[(y * size + x) * 4 + sample].colors[0] ==
+                       (changed ? F::RawColor{255, 255, 255, 255} : original_color));
+            }
+        }
     }
 
     // Exercise the shared prepared-TES draw orchestration rather than

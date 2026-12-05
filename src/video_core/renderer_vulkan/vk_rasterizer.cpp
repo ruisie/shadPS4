@@ -544,10 +544,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                          regs.depth_eqaa.enable_postz_overrasterization)) {
         return false;
     }
-    std::array<F::Point, 16> samples{};
+    std::array<F::Point, 64> samples{};
     if (multisampled) {
-        const auto locations =
-            F::DecodeUniformSamplePositions(regs.aa_sample_locations, sample_count);
+        const auto locations = F::DecodeQuadSamplePositions(regs.aa_sample_locations, sample_count);
         if (!locations)
             return false;
         samples = *locations;
@@ -1734,7 +1733,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         std::span{samples}.first(sample_count),
         full_sample_mask,
         width,
-        height};
+        height,
+        multisampled ? std::span<const F::Point>{samples}.first(4 * sample_count)
+                     : std::span<const F::Point>{}};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

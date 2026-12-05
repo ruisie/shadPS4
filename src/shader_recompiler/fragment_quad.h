@@ -28,24 +28,37 @@ struct Point {
     std::int64_t y{};
 };
 
-constexpr std::optional<std::array<Point, 16>> DecodeUniformSamplePositions(
+constexpr std::optional<std::array<Point, 64>> DecodeQuadSamplePositions(
     const std::array<std::array<Word, 4>, 4>& packed, Word samples) {
     if (!samples || samples > 16 || (samples & (samples - 1)))
         return std::nullopt;
-    std::array<Point, 16> positions{};
-    for (Word i = 0; i < samples; ++i) {
-        const Word shift = (i % 4) * 8;
-        const Word xy = (packed[0][i / 4] >> shift) & 255u;
-        for (Word pixel = 1; pixel < packed.size(); ++pixel)
-            if (((packed[pixel][i / 4] >> shift) & 255u) != xy)
-                return std::nullopt;
-        const auto center = [](Word nibble) {
-            const auto offset = static_cast<int>(nibble ^ 8u) - 8;
-            return Subpixel / 2 + offset * (Subpixel / 16);
-        };
-        positions[i] = {center(xy & 15u), center(xy >> 4)};
+    std::array<Point, 64> positions{};
+    const auto center = [](Word nibble) {
+        const auto offset = static_cast<int>(nibble ^ 8u) - 8;
+        return Subpixel / 2 + offset * (Subpixel / 16);
+    };
+    for (Word lane = 0; lane < packed.size(); ++lane) {
+        for (Word i = 0; i < samples; ++i) {
+            const Word shift = (i % 4) * 8;
+            const Word xy = (packed[lane][i / 4] >> shift) & 255u;
+            positions[lane * samples + i] = {center(xy & 15u), center(xy >> 4)};
+        }
     }
     return positions;
+}
+
+inline std::span<const Point> SamplePositionsForLane(std::span<const Point> shared,
+                                                     std::span<const Point> per_lane, Word lane) {
+    return per_lane.empty() ? shared : per_lane.subspan(lane * shared.size(), shared.size());
+}
+
+inline bool ValidSamplePositions(std::span<const Point> shared, std::span<const Point> per_lane) {
+    if (shared.empty() || shared.size() > 16 ||
+        (!per_lane.empty() && per_lane.size() != shared.size() * 4))
+        return false;
+    return std::ranges::all_of(per_lane.empty() ? shared : per_lane, [](Point sample) {
+        return sample.x >= 0 && sample.x < Subpixel && sample.y >= 0 && sample.y < Subpixel;
+    });
 }
 
 struct Vertex {
@@ -217,17 +230,12 @@ struct QuadResult {
 // or side-effect eligibility after depth tests or guest WQM transitions.
 inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, std::int32_t x,
                                 std::int32_t y, Scissor scissor, std::span<const Point> samples,
-                                Word sample_mask) {
+                                Word sample_mask, std::span<const Point> per_lane = {}) {
     QuadResult result;
     result.quad.context = context;
-    if ((x % 2) != 0 || (y % 2) != 0 || samples.empty() || samples.size() > 16 ||
+    if ((x % 2) != 0 || (y % 2) != 0 || !ValidSamplePositions(samples, per_lane) ||
         triangle.area <= 0 || scissor.left > scissor.right || scissor.top > scissor.bottom) {
         return result;
-    }
-    for (const auto& sample : samples) {
-        if (sample.x < 0 || sample.x >= Subpixel || sample.y < 0 || sample.y >= Subpixel) {
-            return result;
-        }
     }
     for (Word lane = 0; lane < 4; ++lane) {
         const std::int64_t px = std::int64_t{x} + (lane & 1u);
@@ -247,9 +255,11 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
         dest.y = static_cast<std::int32_t>(py);
         dest.center_weights = *weights;
         if (scissor.Contains(px, py)) {
-            for (Word s = 0; s < samples.size(); ++s) {
+            const auto lane_samples = SamplePositionsForLane(samples, per_lane, lane);
+            for (Word s = 0; s < lane_samples.size(); ++s) {
                 if ((sample_mask & (1u << s)) &&
-                    Covered(triangle, {origin.x + samples[s].x, origin.y + samples[s].y})) {
+                    Covered(triangle,
+                            {origin.x + lane_samples[s].x, origin.y + lane_samples[s].y})) {
                     dest.coverage |= 1u << s;
                 }
             }

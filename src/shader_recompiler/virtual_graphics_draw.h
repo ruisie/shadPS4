@@ -327,6 +327,7 @@ struct DrawRasterState {
     std::span<const Fragment::Point> samples;
     Word sample_mask{};
     Word width{}, height{};
+    std::span<const Fragment::Point> per_lane_samples{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -545,7 +546,8 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
         }
     }
     if (!BindVintrpInputs(state, quads, wave, vertices, triangle, stage.attributes,
-                          stage.barycentrics, raster.samples, stage.m0, used))
+                          stage.barycentrics, raster.samples, stage.m0, used,
+                          raster.per_lane_samples))
         return std::nullopt;
     return group;
 }
@@ -588,7 +590,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
     const auto samples = raster.samples.size();
-    if (!raster.width || !raster.height || samples == 0 || samples > 16 ||
+    if (!raster.width || !raster.height ||
+        !Fragment::ValidSamplePositions(raster.samples, raster.per_lane_samples) ||
         raster.width > Fragment::CoordLimit / Fragment::Subpixel ||
         raster.height > Fragment::CoordLimit / Fragment::Subpixel ||
         (raster.sample_mask & ~((1u << samples) - 1)) ||
@@ -596,9 +599,6 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         framebuffer_size > limits.samples || !Fragment::ValidState(merger) ||
         raster.scissor.left > raster.scissor.right || raster.scissor.top > raster.scissor.bottom)
         return {DrawStatus::InvalidInput};
-    for (const auto& p : raster.samples)
-        if (p.x < 0 || p.y < 0 || p.x >= Fragment::Subpixel || p.y >= Fragment::Subpixel)
-            return {DrawStatus::InvalidInput};
     if (outputs.size() > limits.vertices || primitives.size() > limits.primitives)
         return {DrawStatus::CapacityExceeded};
     const Fragment::Scissor scissor{
@@ -656,7 +656,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         return {DrawStatus::CapacityExceeded};
                     ++quad_count;
                     const auto q = Fragment::RasterizeQuad(triangle.raster, context, x, y, scissor,
-                                                           raster.samples, raster.sample_mask);
+                                                           raster.samples, raster.sample_mask,
+                                                           raster.per_lane_samples);
                     if (q.status == Fragment::RasterStatus::Success)
                         quads.push_back(q.quad);
                     else if (q.status != Fragment::RasterStatus::Empty)
@@ -679,6 +680,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     if (!(wave.coverage & Virtual::LaneBit(lane)))
                         continue;
                     const auto& pixel = quads[wave.first_quad + lane / 4].lanes[lane % 4];
+                    const auto positions = Fragment::SamplePositionsForLane(
+                        raster.samples, raster.per_lane_samples, lane % 4);
                     if (!scissor.Contains(pixel.x, pixel.y))
                         return {DrawStatus::RasterFailed};
                     for (Word sample = 0; sample < samples; ++sample) {
@@ -691,8 +694,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         if (events.size() >= limits.events)
                             return {DrawStatus::CapacityExceeded};
                         const Fragment::Point p{
-                            std::int64_t{pixel.x} * Fragment::Subpixel + raster.samples[sample].x,
-                            std::int64_t{pixel.y} * Fragment::Subpixel + raster.samples[sample].y};
+                            std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
+                            std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
                         std::array<double, 3> depth{};
                         for (Word i = 0; i < 3; ++i)
                             depth[triangle.raster.source_indices[i]] =

@@ -14,7 +14,10 @@ int main() {
     std::array<std::array<Word, 4>, 4> packed{};
     for (auto& pixel : packed)
         pixel[0] = 0x7f0834f1u;
-    const auto msaa = DecodeUniformSamplePositions(packed, 4);
+    packed[1][0] = 0x0000008fu;
+    packed[2][1] = 0x00004321u;
+    packed[3][0] ^= 1u << 16;
+    const auto msaa = DecodeQuadSamplePositions(packed, 4);
     assert(msaa);
     const Point expected_positions[] = {{144, 112}, {192, 176}, {0, 128}, {112, 240}};
     for (Word i = 0; i < 4; ++i) {
@@ -22,12 +25,15 @@ int main() {
         assert((*msaa)[i].y == expected_positions[i].y);
         ++checks;
     }
-    packed[3][0] ^= 1u << 16;
-    assert(!DecodeUniformSamplePositions(packed, 4));
-    assert(DecodeUniformSamplePositions(packed, 2));
-    assert(!DecodeUniformSamplePositions(packed, 3));
-    assert(!DecodeUniformSamplePositions(packed, 0));
-    assert(!DecodeUniformSamplePositions(packed, 32));
+    assert((*msaa)[4].x == 112 && (*msaa)[4].y == 0);
+    assert((*msaa)[8].x == 144 && (*msaa)[8].y == 112);
+    assert((*msaa)[14].x == 16 && (*msaa)[14].y == 128);
+    const auto eight = DecodeQuadSamplePositions(packed, 8);
+    assert(eight && (*eight)[20].x == 144 && (*eight)[20].y == 160);
+    assert(DecodeQuadSamplePositions(packed, 2));
+    assert(!DecodeQuadSamplePositions(packed, 3));
+    assert(!DecodeQuadSamplePositions(packed, 0));
+    assert(!DecodeQuadSamplePositions(packed, 32));
 
     const Point samples[] = {{128, 128}, {64, 64}, {192, 64}, {64, 192}, {192, 192}};
     for (int size = 2; size <= 32; size += 2) {
@@ -70,6 +76,18 @@ int main() {
     assert(quad.status == RasterStatus::Success && quad.quad.covered == 1);
     assert(quad.quad.helpers == 14);
     assert(quad.quad.lanes[3].center_weights[0] < 0);
+    const std::array<Point, 8> by_lane{{{64, 64}, {192, 192}, {64, 64}, {192, 192},
+                                        {192, 192}, {64, 64}, {64, 64}, {192, 192}}};
+    const auto patterned = RasterizeQuad(*tri, {}, 0, 0, {0, 0, 2, 2},
+                                         std::span{by_lane}.first(2), 3, by_lane);
+    assert(patterned.status == RasterStatus::Success && patterned.quad.covered == 7);
+    const std::array<Word, 4> parity_coverage{3, 1, 2, 0};
+    for (Word lane = 0; lane < 4; ++lane) {
+        assert(patterned.quad.lanes[lane].coverage == parity_coverage[lane]);
+        checks += 2;
+    }
+    assert(RasterizeQuad(*tri, {}, 0, 0, {0, 0, 2, 2}, std::span{by_lane}.first(2), 3,
+                         std::span{by_lane}.first(7)).status == RasterStatus::InvalidInput);
     for (Word mask = 0; mask < 16; ++mask) {
         const std::array<double, 4> values{2, 5, 7, 12};
         const auto dx = FineDerivative(values, mask, true);
