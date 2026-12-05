@@ -281,6 +281,37 @@ struct OffchipPatchTarget {
     bool writable{};
 };
 
+// Shared selection for DPP and SDWA. Arithmetic with condition-code
+// side effects is not silently treated as a flag-free operation.
+inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode) {
+    using Gcn::Opcode;
+    using F=ModifierFunction;
+    switch(opcode){
+    case Opcode::V_MOV_B32:return F::Move;
+    case Opcode::V_NOT_B32:return F::Not;
+    case Opcode::V_AND_B32:return F::And;
+    case Opcode::V_OR_B32:return F::Or;
+    case Opcode::V_XOR_B32:return F::Xor;
+    case Opcode::V_LSHL_B32:return F::Shl;
+    case Opcode::V_LSHR_B32:return F::Shr;
+    case Opcode::V_ASHR_I32:return F::Sar;
+    case Opcode::V_MIN_U32:return F::MinU;
+    case Opcode::V_MAX_U32:return F::MaxU;
+    case Opcode::V_MIN_I32:return F::MinS;
+    case Opcode::V_MAX_I32:return F::MaxS;
+    case Opcode::V_MUL_LO_U32:return F::Mul;
+    case Opcode::V_MUL_LO_I32:return F::Mul;
+    case Opcode::V_ADD_F32:return F::AddF32;
+    case Opcode::V_SUB_F32:return F::SubF32;
+    case Opcode::V_SUBREV_F32:return F::SubRevF32;
+    case Opcode::V_MUL_F32:return F::MulF32;
+    case Opcode::V_BFREV_B32:return F::ReverseBits;
+    case Opcode::V_LSHLREV_B32:return F::ShlRev;
+    case Opcode::V_LSHRREV_B32:return F::ShrRev;
+    case Opcode::V_ASHRREV_I32:return F::SarRev;
+    default:return std::nullopt;
+    }
+}
 inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<Word> fp32_mode = std::nullopt,
                                            bool allow_interpolation = false,
@@ -335,6 +366,29 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return CompileResult{CompileStatus::UnsupportedOperand, pcs[index], {}};
         };
         Instruction op{};
+        if(a.dpp){
+            const auto fn=DecodeModifierFunction(inst.opcode);
+            const auto& dp=*a.dpp;
+            if(!fn||!Vector(dst)||dp.fetch_inactive||!ValidDppControl(dp.raw_control)||
+               (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
+                                  inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
+            const bool floating=ModifierFloat(*fn);
+            if(floating&&(!fp32_mode||*fp32_mode>15))return bad();
+            auto x=a,y=b;x.dpp.reset();
+            const auto mod=[](Gcn::InstOperand& src) {
+                const Word result=Word(src.input_modifier.abs)|(Word(src.input_modifier.neg)<<1);
+                src.input_modifier.abs=false;src.input_modifier.neg=false;
+                return result;
+            };
+            const Word m0=mod(x),m1=ModifierUnary(*fn)?0:mod(y);
+            if(!Vector(x)||(!ModifierUnary(*fn)&&!Vector(y))||(!floating&&(m0||m1)))return bad();
+            op={Op::DppAlu,dst.code,x.code,ModifierUnary(*fn)?0u:y.code,
+                Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|
+                (Mask{dp.bank_mask}<<14)|(static_cast<Mask>(*fn)<<18)|
+                (Mask{floating?*fp32_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)};
+            result.code.push_back(op);
+            continue;
+        }
         switch (inst.opcode) {
         case Opcode::DS_NOP:
         case Opcode::V_NOP:

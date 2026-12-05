@@ -75,6 +75,8 @@ struct DppOperation {
     bool bc;
     u8 row_mask;
     u8 bank_mask;
+    u16 raw_control{};
+    bool fetch_inactive{};
 };
 
 struct InstOperand {
@@ -333,7 +335,8 @@ struct Dpp {
         } else if (dpp_ctrl == u32(DppCtrl::DppRowHalfMirror)) {
             return {DppCtrl::DppRowHalfMirror, 0, bool(bc), u8(row_mask), u8(bank_mask)};
         } else {
-            UNREACHABLE_MSG("malformed dpp_ctrl");
+            // Keep the encoding available for the backend admission check.
+            return {static_cast<DppCtrl>(dpp_ctrl), 0, bool(bc), u8(row_mask), u8(bank_mask)};
         }
     }
 };

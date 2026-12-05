@@ -43,7 +43,7 @@ const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
-const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u;
+const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1467,6 +1467,60 @@ uvec2 fp64_convert(uint f,uvec2 x,uint mode32,uint mode64){
     if(f<5u)return uvec2(fp64_to_int(x,f==3u,mode64),0u);
     return uvec2(fp64_to_fp32(x,mode64,mode32),0u);
 }
+bool modifier_unary(uint f){return f==0u||f==1u||f==17u;}
+bool modifier_float(uint f){return f>=13u&&f<=16u;}
+bool valid_dpp(uint c){
+    return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
+           (c>=0x121u&&c<=0x12fu)||c==0x130u||c==0x134u||c==0x138u||
+           c==0x13cu||(c>=0x140u&&c<=0x143u);
+}
+uint dpp_source(uint c,uint lane){
+    uint row=lane&~15u,local=lane&15u,n=c&15u;
+    if(c<256u)return (lane&~3u)|((c>>(2u*(lane&3u)))&3u);
+    if(c>=0x101u&&c<=0x10fu)return local+n<16u?lane+n:64u;
+    if(c>=0x111u&&c<=0x11fu)return local>=n?lane-n:64u;
+    if(c>=0x121u&&c<=0x12fu)return row|((local+16u-n)&15u);
+    if(c==0x130u)return lane+1u;
+    if(c==0x134u)return (lane+1u)&63u;
+    if(c==0x138u)return lane!=0u?lane-1u:64u;
+    if(c==0x13cu)return (lane+63u)&63u;
+    if(c==0x140u)return lane^15u;
+    if(c==0x141u)return lane^7u;
+    if(c==0x142u)return row!=0u?row-1u:64u;
+    if(c==0x143u)return lane>=32u?31u:64u;
+    return 64u;
+}
+uint modifier_input(uint x,uint m){
+    if((m&1u)!=0u)x&=0x7fffffffu;
+    if((m&2u)!=0u)x^=0x80000000u;
+    return x;
+}
+uint modifier_eval(uint f,uint x,uint y,uint mode){
+    switch(f){
+    case 0u:return x;
+    case 1u:return ~x;
+    case 2u:return x&y;
+    case 3u:return x|y;
+    case 4u:return x^y;
+    case 5u:return x<<(y&31u);
+    case 6u:return x>>(y&31u);
+    case 7u:return uint(int(x)>>(y&31u));
+    case 8u:return min(x,y);
+    case 9u:return max(x,y);
+    case 10u:return uint(min(int(x),int(y)));
+    case 11u:return uint(max(int(x),int(y)));
+    case 12u:return x*y;
+    case 13u:return fp_eval(0u,x,y,mode);
+    case 14u:return fp_eval(1u,x,y,mode);
+    case 15u:return fp_eval(1u,y,x,mode);
+    case 16u:return fp_eval(2u,x,y,mode);
+    case 17u:return bitfieldReverse(x);
+    case 18u:return y<<(x&31u);
+    case 19u:return y>>(x&31u);
+    case 20u:return uint(int(y)>>(x&31u));
+    }
+    return 0u;
+}
 uint fp64_relation(uvec2 a,uvec2 b,uint mode) {
     const uint sign_bit=0x80000000u, inf=0x7ff00000u;
     if ((mode&4u)==0u) {
@@ -1645,6 +1699,33 @@ uint step_wave(uint w) {
     case V_COMPARE: {
         uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
+        break;
+    }
+    case DPP_ALU: {
+        uint ctrl=imm.x&511u,rows=(imm.x>>10u)&15u,banks=(imm.x>>14u)&15u,
+             mode=(imm.x>>23u)&15u,f=(imm.x>>18u)&31u,
+             m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
+        bool bound=(imm.x&512u)!=0u,unary=modifier_unary(f),floating=modifier_float(f);
+        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>20u||
+           dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
+           (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
+        uint values[64];uvec2 writes=uvec2(0u);
+        for(uint lane=0u;lane<64u;++lane){
+            if(!lane_set(exec_mask,lane)||(rows&(1u<<(lane/16u)))==0u||
+               (banks&(1u<<((lane%16u)/4u)))==0u)continue;
+            uint src=dpp_source(ctrl,lane);
+            bool available=src<64u&&lane_set(exec_mask,src);
+            if(!available&&!bound)continue;
+            if((available&&!lane_set(get_mask(base+VGPR_DEFINED+a*2u),src))||
+               (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane)))return UNDEFINED_INPUT;
+            uint x=modifier_input(available?read_v(base,a,src):0u,m0);
+            uint y=unary?0u:modifier_input(read_v(base,b,lane),m1);
+            if(floating&&(!fp_finite(x)||!fp_finite(y)))return UNDEFINED_INPUT;
+            values[lane]=modifier_eval(f,x,y,mode);
+            writes[lane>>5u]|=1u<<(lane&31u);
+        }
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(writes,lane))
+            write_v(base,dst,lane,values[lane]);
         break;
     }
     case FLOAT64_FMA: {
@@ -2691,7 +2772,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 57u || buffer_count > 32u ||
+    if (params.version != 58u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

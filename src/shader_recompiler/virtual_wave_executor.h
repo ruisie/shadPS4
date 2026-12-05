@@ -140,6 +140,7 @@ enum class Op : std::uint8_t {
     Float64Alu,
     Float64Convert,
     Float64Fma,
+    DppAlu,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -617,6 +618,75 @@ constexpr Word Float64Relation(Mask a, Mask b, Word mode) {
     return ka < kb ? 1u : 4u;
 }
 
+// Modifier operations intentionally exclude instructions that write VCC/SCC.
+enum class ModifierFunction : Word {
+    Move, Not, And, Or, Xor, Shl, Shr, Sar, MinU, MaxU, MinS, MaxS, Mul,
+    AddF32, SubF32, SubRevF32, MulF32, ReverseBits, ShlRev, ShrRev, SarRev
+};
+constexpr bool ModifierUnary(ModifierFunction f) {
+    return f==ModifierFunction::Move||f==ModifierFunction::Not||f==ModifierFunction::ReverseBits;
+}
+constexpr bool ModifierFloat(ModifierFunction f) {
+    return f>=ModifierFunction::AddF32&&f<=ModifierFunction::MulF32;
+}
+constexpr bool ValidModifier(ModifierFunction f) { return f<=ModifierFunction::SarRev; }
+constexpr bool ValidDppControl(Word ctrl) {
+    return ctrl<256||(ctrl>=0x101&&ctrl<=0x10f)||(ctrl>=0x111&&ctrl<=0x11f)||
+           (ctrl>=0x121&&ctrl<=0x12f)||ctrl==0x130||ctrl==0x134||ctrl==0x138||
+           ctrl==0x13c||(ctrl>=0x140&&ctrl<=0x143);
+}
+// Returns Width for an out-of-bounds source. Row/bank masks are write masks.
+constexpr Word DppSource(Word ctrl,Word lane) {
+    const Word row=lane&~15u,local=lane&15u,shift=ctrl&15u;
+    if(ctrl<256)return (lane&~3u)|((ctrl>>(2*(lane&3u)))&3u);
+    if(ctrl>=0x101&&ctrl<=0x10f)return local+shift<16?lane+shift:Width;
+    if(ctrl>=0x111&&ctrl<=0x11f)return local>=shift?lane-shift:Width;
+    if(ctrl>=0x121&&ctrl<=0x12f)return row|((local+16-shift)&15u);
+    switch(ctrl){
+    case 0x130:return lane+1;
+    case 0x134:return (lane+1)&63u;
+    case 0x138:return lane?lane-1:Width;
+    case 0x13c:return (lane+63)&63u;
+    case 0x140:return lane^15u;
+    case 0x141:return lane^7u;
+    case 0x142:return row?row-1:Width;
+    case 0x143:return lane>=32?31:Width;
+    default:return Width;
+    }
+}
+inline Word EvalModifier(ModifierFunction f,Word x,Word y,Word mode) {
+    using F=ModifierFunction;
+    switch(f){
+    case F::Move:return x;
+    case F::Not:return ~x;
+    case F::And:return x&y;
+    case F::Or:return x|y;
+    case F::Xor:return x^y;
+    case F::Shl:return x<<(y&31u);
+    case F::Shr:return x>>(y&31u);
+    case F::Sar:return EvalAlu(AluFunction::Sar,x,y,false,true).value;
+    case F::MinU:return std::min(x,y);
+    case F::MaxU:return std::max(x,y);
+    case F::MinS:return EvalAlu(AluFunction::MinS,x,y,false,true).value;
+    case F::MaxS:return EvalAlu(AluFunction::MaxS,x,y,false,true).value;
+    case F::Mul:return x*y;
+    case F::AddF32:return Float32::Evaluate(Float32::Function::Add,x,y,mode);
+    case F::SubF32:return Float32::Evaluate(Float32::Function::Sub,x,y,mode);
+    case F::SubRevF32:return Float32::Evaluate(Float32::Function::Sub,y,x,mode);
+    case F::MulF32:return Float32::Evaluate(Float32::Function::Mul,x,y,mode);
+    case F::ReverseBits:return ReverseBits32(x);
+    case F::ShlRev:return y<<(x&31u);
+    case F::ShrRev:return y>>(x&31u);
+    case F::SarRev:return EvalAlu(AluFunction::Sar,y,x,false,true).value;
+    }
+    return 0;
+}
+inline Word ModifierInput(Word bits,Word mod) {
+    if(mod&1u)bits&=0x7fffffffu;
+    if(mod&2u)bits^=0x80000000u;
+    return bits;
+}
+
 inline constexpr Word ImageExplicitGradients = 1u << 19;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
@@ -1005,6 +1075,37 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         if (compare && (i.imm & 16u))
             s.exec = predicate;
+        return next();
+    }
+    case Op::DppAlu: {
+        const Word ctrl=Word(i.imm)&511u,rows=(Word(i.imm)>>10)&15u,
+            banks=(Word(i.imm)>>14)&15u,mode=(Word(i.imm)>>23)&15u;
+        const bool bound=(i.imm&512u)!=0;
+        const auto fn=static_cast<ModifierFunction>((i.imm>>18)&31u);
+        const Word mod0=Word(i.imm>>27)&3u,mod1=Word(i.imm>>29)&3u;
+        const bool unary=ModifierUnary(fn),floating=ModifierFloat(fn);
+        if(i.imm>=Mask{1}<<31||!ValidDppControl(ctrl)||!ValidModifier(fn)||
+           !vr(i.dst)||!vr(i.a)||(unary?i.b!=0:!vr(i.b))||
+           (!floating&&(mode||mod0||mod1)))return Status::InvalidProgram;
+        std::array<Word,Width> values{};
+        Mask writes=0;
+        for(Word lane=0;lane<Width;++lane){
+            if(!(active&LaneBit(lane))||!(rows&(1u<<(lane/16)))||
+               !(banks&(1u<<((lane%16)/4))))continue;
+            const Word source=DppSource(ctrl,lane);
+            const bool available=source<Width&&(active&LaneBit(source));
+            if(!available&&!bound)continue;
+            if((available&&!vd(i.a,LaneBit(source)))||
+               (!unary&&!vd(i.b,LaneBit(lane))))return Status::UndefinedInput;
+            const Word x=ModifierInput(available?s.vgpr[i.a][source]:0,mod0);
+            const Word y=unary?0:ModifierInput(s.vgpr[i.b][lane],mod1);
+            if(floating&&(!Float32::Finite(x)||!Float32::Finite(y)))return Status::UndefinedInput;
+            values[lane]=EvalModifier(fn,x,y,mode);
+            writes|=LaneBit(lane);
+        }
+        // Snapshot every source before writing any destination (including aliases).
+        for(Word lane=0;lane<Width;++lane)if(writes&LaneBit(lane))
+            s.SetVector(i.dst,lane,values[lane]);
         return next();
     }
     case Op::Float64Fma: {
