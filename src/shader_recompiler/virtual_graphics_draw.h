@@ -690,7 +690,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             continue;
                         const auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
                                                               fs.exports, sample);
-                        if (!shader)
+                        if (!shader || (samples > 1 && shader->depth &&
+                                        (*shader->depth < 0.0f || *shader->depth > 1.0f)))
                             return {DrawStatus::ShaderFailed};
                         if (events.size() >= limits.events)
                             return {DrawStatus::CapacityExceeded};

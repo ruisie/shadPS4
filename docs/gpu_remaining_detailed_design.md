@@ -318,7 +318,8 @@ attachment with stencil disabled. A depth-aspect multisample view
 provides integer pixel/sample fetches into the same pixel-major sample layout as color. The
 merger tests each covered sample against its own stored depth. It uses the fragment shader's
 depth export where enabled, applies the shader's sample mask, and updates the private copy
-when guest depth writes are enabled. Color and depth upload wait for the full private merge.
+when guest depth writes are enabled. A shader-exported depth outside [0, 1] rejects the draw
+before comparison against the stored depth. Color and depth upload wait for the full private merge.
 
 For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards

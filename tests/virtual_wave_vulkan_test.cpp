@@ -799,6 +799,19 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(msaa_fb[i].colors[0] ==
                (sample == 1 ? F::RawColor{255, 255, 255, 255} : original_color));
     }
+    auto invalid_export = std::to_array(depth_export_fs);
+    invalid_export[1].imm = std::bit_cast<Word>(-0.25f);
+    depth_export_fragment.code = invalid_export;
+    depth_merger.depth_write = false;
+    const auto before_invalid = msaa_fb;
+    const auto rejected_export = R::ExecuteTriangleDrawBatch(
+        std::span{draws}.first(1), depth_export_fragment, msaa_raster, depth_merger, msaa_fb,
+        backend);
+    assert(rejected_export.status == R::DrawStatus::ShaderFailed);
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        assert(msaa_fb[i].depth == before_invalid[i].depth);
+        assert(msaa_fb[i].colors == before_invalid[i].colors);
+    }
 
     // Exercise the shared prepared-TES draw orchestration rather than
     // manually assembling its intermediate state in the test.
