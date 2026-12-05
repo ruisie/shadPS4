@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <span>
 #include <utility>
+#include "shader_recompiler/virtual_float16.h"
 
 namespace Shader::Virtual::Texture::Bptc {
 using Block = std::array<std::array<float, 4>, 16>;
@@ -249,16 +250,7 @@ constexpr unsigned Finish(int v, bool snorm) {
     return (v < 0 && mag ? 0x8000u : 0u) | mag;
 }
 constexpr float HalfToFloat(unsigned h) {
-    const unsigned sign = (h & 0x8000u) << 16;
-    const unsigned exp = (h >> 10) & 31u, mant = h & 1023u;
-    if (exp == 0) {
-        if (!mant)
-            return std::bit_cast<float>(sign);
-        const unsigned top = std::bit_width(mant) - 1;
-        return std::bit_cast<float>(sign | ((top + 103) << 23) |
-                                    ((mant << (23 - top)) & 0x7fffffu));
-    }
-    return std::bit_cast<float>(sign | ((exp == 31 ? 255u : exp + 112) << 23) | (mant << 13));
+    return std::bit_cast<float>(Float16::ToFloatBits(h));
 }
 inline bool DecodeBC6H(Bytes bytes, Block& out, bool signed_format) {
     Reader r{bytes};
