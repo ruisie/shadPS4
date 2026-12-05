@@ -1924,6 +1924,29 @@ int main(int argc, char** argv) {
         assert(wave.scc_defined && wave.scc == scc && wave.exec == 0);
     }
     {
+        using K = OperandKind;
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        wave.scc = true;
+        wave.scc_defined = true;
+        wave.SetScalar(0, 0xffffffe2u);
+        wave.SetScalar(1, 0xffffffdeu);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::ScalarAlu, 2, 0, 1, AluControl(AluFunction::BitMask, K::Scalar, K::Scalar)},
+            {Op::PairAlu, 0, 0, 1, PairBitMaskControl(K::Scalar, K::Scalar)},
+            {Op::PairAlu, 4, 64, 63, PairBitMaskControl(K::Immediate, K::Immediate)},
+            {Op::PairAlu, 6, 7, 63, PairBitMaskControl(K::Immediate, K::Immediate)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 1, code, group, short_budget, Status::Halted);
+        assert(wave.sgpr[0] == 0xc0000000u && wave.sgpr[1] == 0xffffffffu);
+        assert(wave.sgpr[2] == 0xc0000000u);
+        assert(wave.sgpr[4] == 0 && wave.sgpr[5] == 0);
+        assert(wave.sgpr[6] == 0 && wave.sgpr[7] == 0x80000000u);
+        assert(wave.scc_defined && wave.scc && wave.exec == 0);
+    }
+    {
         using A = AluFunction;
         using K = OperandKind;
         using P = PairFunction;

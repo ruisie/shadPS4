@@ -227,11 +227,10 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
             break;
         case Opcode::S_LSHL_B32:
         case Opcode::S_BFM_B32:
-            if (!Scalar(d) || !a || !b || *b >= 32)
+            if (!Scalar(d) || !a || !b || (inst.opcode == Opcode::S_LSHL_B32 && *b >= 32))
                 return std::nullopt;
-            sgpr[d.code] = inst.opcode == Opcode::S_LSHL_B32
-                               ? *a << *b
-                               : (*a >= 32 ? ~Word{0} : (Word{1} << *a) - 1) << *b;
+            sgpr[d.code] =
+                inst.opcode == Opcode::S_LSHL_B32 ? *a << *b : Bitfield::MakeMask<Word>(*a, *b);
             break;
         case Opcode::BUFFER_LOAD_DWORD: {
             const auto& buf = inst.control.mubuf;
@@ -441,6 +440,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_MIN_I32:
         case Opcode::S_MAX_I32:
         case Opcode::S_MUL_I32:
+        case Opcode::S_BFM_B32:
         case Opcode::S_BFE_U32:
         case Opcode::S_BFE_I32:
         case Opcode::S_SEXT_I32_I8:
@@ -520,6 +520,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::S_MUL_I32:
                 function = AluFunction::Mul;
+                break;
+            case Opcode::S_BFM_B32:
+                function = AluFunction::BitMask;
                 break;
             case Opcode::S_BFE_U32:
                 function = AluFunction::ExtractU;
@@ -664,6 +667,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!lhs || !rhs || !dest || (static_cast<unsigned>(function) >= 12 && !Pair(dst)))
                 return bad();
             op = {Op::MaskAlu, *dest, *lhs, *rhs, static_cast<Mask>(function)};
+            break;
+        }
+        case Opcode::S_BFM_B64: {
+            const auto width = EncodeOperand(a, false), offset = EncodeOperand(b, false);
+            const auto dest = MaskSource(dst, true);
+            if (!width || !offset || !dest)
+                return bad();
+            op = {Op::PairAlu, *dest, width->value, offset->value,
+                  PairBitMaskControl(width->kind, offset->kind)};
             break;
         }
         case Opcode::S_LSHL_B64:

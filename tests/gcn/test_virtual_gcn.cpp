@@ -573,6 +573,30 @@ TEST(VirtualGcn, ScalarSignExtensionPreservesConditionFlagAndIgnoresExec) {
     }
 }
 
+TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
+    using namespace Shader::Gcn;
+    for (const bool wide : {false, true}) {
+        const u32 raw[] = {wide ? 0x92800100u : 0x92000100u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode, wide ? Opcode::S_BFM_B64 : Opcode::S_BFM_B32);
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = 0;
+        wave.scc = true;
+        wave.scc_defined = true;
+        wave.SetScalar(0, 0xffffffe2u);
+        wave.SetScalar(1, 0xffffffdeu);
+        ASSERT_EQ(group.Run(program.code, 4), Status::Halted);
+        EXPECT_EQ(wave.sgpr[0], 0xc0000000u);
+        EXPECT_EQ(wave.sgpr[1], wide ? 0xffffffffu : 0xffffffdeu);
+        EXPECT_TRUE(wave.scc_defined && wave.scc);
+    }
+}
+
 TEST(VirtualGcn, DecodesScalarZeroBitOperationsAndReverse) {
     using namespace Shader::Gcn;
     const u32 raw[] = {

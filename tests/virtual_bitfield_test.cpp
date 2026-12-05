@@ -24,6 +24,21 @@ static UInt Reference(UInt value, Word offset, Word width, bool sign_extend) {
 
 int main() {
     std::uint64_t checks = 0;
+    const auto check_masks = [&checks]<typename UInt>() {
+        constexpr Word bits = std::numeric_limits<UInt>::digits;
+        for (Word width = 0; width < 2 * bits; ++width) {
+            for (Word offset = 0; offset < 2 * bits; ++offset) {
+                UInt expected = 0;
+                const Word first = offset % bits;
+                for (Word bit = first; bit < bits && bit < first + width % bits; ++bit)
+                    expected |= UInt{1} << bit;
+                assert(MakeMask<UInt>(width, offset) == expected);
+                ++checks;
+            }
+        }
+    };
+    check_masks.operator()<Word>();
+    check_masks.operator()<std::uint64_t>();
     std::array<Word, 266> values{0, 1, 0xffffffffu, 0x80000000u, 0x7fffffffu,
                                  0xaaaaaaaau, 0x55555555u, 0x12345678u, 0x87654321u, 0xffu};
     Word random = 0x3bd92e17u;

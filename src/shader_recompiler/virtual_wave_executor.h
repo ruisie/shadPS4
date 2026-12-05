@@ -201,13 +201,15 @@ enum class PairFunction : unsigned {
     Ff0,
     ReverseBits,
     ExtractU,
-    ExtractS
+    ExtractS,
+    BitMask,
 };
 static_assert(static_cast<Word>(PairFunction::PopZero) == 6);
 static_assert(static_cast<Word>(PairFunction::Ff0) == 7);
 static_assert(static_cast<Word>(PairFunction::ReverseBits) == 8);
 static_assert(static_cast<Word>(PairFunction::ExtractU) == 9);
 static_assert(static_cast<Word>(PairFunction::ExtractS) == 10);
+static_assert(static_cast<Word>(PairFunction::BitMask) == 11);
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
 enum class TernaryFunction : unsigned {
     Mad24U,
@@ -321,6 +323,11 @@ enum class MaskFunction : unsigned {
 };
 constexpr Word AluControl(AluFunction f, OperandKind a, OperandKind b) {
     return static_cast<Word>(f) | (static_cast<Word>(a) << 8) | (static_cast<Word>(b) << 10);
+}
+
+constexpr Word PairBitMaskControl(OperandKind width, OperandKind offset) {
+    return static_cast<Word>(PairFunction::BitMask) | (static_cast<Word>(offset) << 8) |
+           (static_cast<Word>(width) << 10);
 }
 constexpr Word CompareControl(unsigned predicate, bool signed_compare, bool update_exec,
                               OperandKind a, OperandKind b) {
@@ -458,7 +465,7 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {x * y, false, false};
     }
     case AluFunction::BitMask:
-        return {((1u << (a & 31u)) - 1u) << (b & 31u), false, false};
+        return {Bitfield::MakeMask<Word>(a, b), false, false};
     case AluFunction::ExtractU:
     case AluFunction::ExtractS:
         result = Bitfield::ScalarExtract(a, b, f == AluFunction::ExtractS);
@@ -941,32 +948,41 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     }
     case Op::PairAlu: {
-        // Pair operands can name a register pair, VCC, EXEC, zero or all ones.
         const auto f = static_cast<PairFunction>(i.imm & 255u);
         const auto kind = static_cast<OperandKind>((i.imm >> 8) & 3u);
+        const auto width_kind = static_cast<OperandKind>((i.imm >> 10) & 3u);
         const bool shift = f <= PairFunction::Sar;
         const bool extract = f == PairFunction::ExtractU || f == PairFunction::ExtractS;
         const bool binary = shift || extract;
-        const bool writes_pair = binary || f == PairFunction::ReverseBits;
-        if (i.imm >= 1024 || f > PairFunction::ExtractS ||
-            !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
+        const bool make_mask = f == PairFunction::BitMask;
+        const bool writes_pair = binary || make_mask || f == PairFunction::ReverseBits;
+        const bool lhs_valid =
+            make_mask ? width_kind != OperandKind::Vector && OperandValid(width_kind, i.a)
+                      : (sp(i.a) || (i.a >= 128 && i.a <= 131));
+        if (i.imm >= (make_mask ? 4096u : 1024u) || f > PairFunction::BitMask || !lhs_valid ||
             (writes_pair ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
-            (binary && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
+            ((binary || make_mask) && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
             (shift && kind == OperandKind::MaskWord && i.b >= 4)) {
             return Status::InvalidProgram;
         }
-        if ((i.a < 128 && (!sd(i.a) || !sd(i.a + 1))) || (i.a == 128 && s.vcc_defined != 3) ||
-            (binary && !OperandDefined(s, kind, i.b, active))) {
+        const bool lhs_defined = make_mask   ? OperandDefined(s, width_kind, i.a, active)
+                                 : i.a < 128 ? sd(i.a) && sd(i.a + 1)
+                                             : i.a != 128 || s.vcc_defined == 3;
+        if (!lhs_defined || ((binary || make_mask) && !OperandDefined(s, kind, i.b, active))) {
             return Status::UndefinedInput;
         }
-        const Mask a = i.a < 128    ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)
+        const Mask a = make_mask    ? ReadOperand(s, width_kind, i.a, 0)
+                       : i.a < 128  ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)
                        : i.a == 128 ? s.vcc
                        : i.a == 129 ? active
                        : i.a == 130 ? 0
                                     : ~Mask{0};
         if (writes_pair) {
             Mask value;
-            if (extract) {
+            if (make_mask) {
+                value =
+                    Bitfield::MakeMask<Mask>(static_cast<Word>(a), ReadOperand(s, kind, i.b, 0));
+            } else if (extract) {
                 const Word control = ReadOperand(s, kind, i.b, 0);
                 value = Bitfield::ScalarExtract64(a, control, f == PairFunction::ExtractS);
             } else if (shift) {

@@ -33,8 +33,8 @@ S_LSHR_B32,SOP2,32,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_al
 S_LSHR_B64,SOP2,33,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_ASHR_I32,SOP2,34,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_ASHR_I64,SOP2,35,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
-S_BFM_B32,SOP2,36,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
-S_BFM_B64,SOP2,37,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
+S_BFM_B32,SOP2,36,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+S_BFM_B64,SOP2,37,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_MUL_I32,SOP2,38,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_BFE_U32,SOP2,39,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_BFE_I32,SOP2,40,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp

@@ -9,6 +9,12 @@ namespace Shader::Virtual::Bitfield {
 using Word = std::uint32_t;
 
 template <typename UInt>
+constexpr UInt MakeMask(Word width, Word offset) {
+    constexpr Word bits = std::numeric_limits<UInt>::digits;
+    return ((UInt{1} << (width & (bits - 1))) - 1) << (offset & (bits - 1));
+}
+
+template <typename UInt>
 constexpr UInt Extract(UInt value, Word offset, Word width, bool sign_extend) {
     constexpr Word bits = std::numeric_limits<UInt>::digits;
     offset &= bits - 1;
