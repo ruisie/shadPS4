@@ -244,6 +244,17 @@ original sample coordinates. The Z offset affects 3D views, and array layer sele
 original layer coordinate. Cubemap offset variants use the native path pending face-edge
 comparisons. [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
 
+#### Fixed texture borders
+
+Normalized 2D and 2D-array samples can use `CLAMP_BORDER` on either texel axis of an
+identity-swizzled, uncompressed RGBA snapshot. The renderer marks eligible snapshots so a sampler
+descriptor generated during shader execution can be checked against the image it actually uses.
+Each out-of-range filter tap contributes the selected fixed RGBA color. Transparent black is
+`(0,0,0,0)`, opaque black is `(0,0,0,1)`, and white is `(1,1,1,1)`. The existing array-layer,
+filter-weight and mip rules apply. Custom colors, half-border and mirror-once modes, swizzled or
+compressed images, and cube and volume border sampling require separate support.
+[Mesa GCN sampler mapping](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/tags/gitlab/mesa-22.3.6/src/gallium/drivers/radeonsi/si_state.c)
+
 #### Color logic operations
 
 The single-sample virtual graphics adapter admits the two-input ROP3 truth tables on RGBA8

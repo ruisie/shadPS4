@@ -1357,6 +1357,62 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     };
     check_extended(1);
     check_extended(2);
+
+    const auto check_border = [&](bool layered, bool admitted, Word type, bool linear, Word axis,
+                                  std::array<float, 3> uvw,
+                                  std::optional<std::array<Word, 4>> expected) {
+        const Word width = 1u | (admitted ? ImageSnapshotFixedBorder : 0u);
+        std::vector<Word> pixels = layered ? std::vector<Word>{width | 0x80000000u, 1, 2, 1}
+                                           : std::vector<Word>{width, 1};
+        pixels.insert(pixels.end(), red.begin(), red.end());
+        if (layered)
+            pixels.insert(pixels.end(), green.begin(), green.end());
+        const auto count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        auto user = sampled_user;
+        user[8] = 6u << (axis * 3u);
+        user[10] = linear ? (1u << 20) | (1u << 22) : 0;
+        user[11] = type << 30u;
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < user.size(); ++sgpr)
+            wave.SetScalar(sgpr, user[sgpr]);
+        for (Word reg = 0; reg < uvw.size(); ++reg)
+            wave.SetVector(reg, 0, std::bit_cast<Word>(uvw[reg]));
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 4, 0, 0, 15u | 16u | level_zero | (8u << 8) |
+                                           (layered ? 262144u : 0u)},
+            {Op::Export, 0, 15, 1, 0x07060504u},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        assert(result.has_value() == expected.has_value());
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) ==
+               (expected ? Status::Halted : Status::InvalidProgram));
+        if (expected) {
+            assert(R::ReadTarget(*result, 1, 0, 0)->values == *expected);
+            for (Word component = 0; component < 4; ++component)
+                assert(wave.vgpr[4 + component][0] == (*expected)[component]);
+        }
+    };
+    check_border(false, true, 0, false, 0, {-0.25f, 0.5f, 0}, std::array<Word, 4>{});
+    check_border(false, true, 0, false, 0, {0, 0.5f, 0}, red);
+    check_border(false, true, 1, false, 0, {1, 0.5f, 0}, std::array{0u, 0u, 0u, one});
+    check_border(false, true, 2, false, 1, {0.5f, 1.25f, 0}, white);
+    check_border(false, true, 0, true, 0, {0, 0.5f, 0}, std::array{half, 0u, 0u, half});
+    check_border(false, true, 1, true, 1, {0.5f, 1, 0}, std::array{half, 0u, 0u, one});
+    check_border(false, true, 2, true, 0, {1, 0.5f, 0}, std::array{one, half, half, one});
+    check_border(true, true, 2, true, 0, {0, 0.5f, 1}, std::array{half, one, half, one});
+    check_border(false, true, 3, false, 0, {1, 0.5f, 0}, std::nullopt);
+    check_border(false, false, 2, false, 0, {1, 0.5f, 0}, std::nullopt);
+
     // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
     // Distinct face and mip values make wrong face/LOD selection observable.
     {

@@ -1535,7 +1535,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             host_read();
             read.ref.Invalidate();
             const u32 first = static_cast<u32>(result.storage.size());
-            result.storage.push_back(width | (extended ? 0x80000000u : 0u));
+            const bool fixed_border =
+                !cube && !volume && !compressed && swizzle == AmdGpu::IdentityMapping;
+            result.storage.push_back(width | (extended ? 0x80000000u : 0u) |
+                                     (fixed_border ? V::ImageSnapshotFixedBorder : 0u));
             result.storage.push_back(height);
             if (extended) {
                 result.storage.push_back(slices);

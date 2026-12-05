@@ -11,6 +11,9 @@
 
 namespace Shader::Virtual {
 
+// The width word of a read-only, identity-swizzled RGBA snapshot can enable fixed borders.
+inline constexpr Word ImageSnapshotFixedBorder = 1u << 30;
+
 // Reference scheduler for a bounded workgroup. All waves share the same LDS
 // allocation, but have independent PCs, SGPRs, EXEC, and VGPRs. A round-robin
 // order supplies one legal serialization of competing atomics; it does not
@@ -721,6 +724,8 @@ private:
         const auto n = static_cast<std::int32_t>(width);
         if (clamp == 2)
             return static_cast<Word>(std::clamp(x, 0, n - 1));
+        if (clamp == 6)
+            return static_cast<Word>(x) < width ? static_cast<Word>(x) : width;
         const auto period = clamp == 1 ? n * 2 : n;
         auto m = x % period;
         if (m < 0)
@@ -881,7 +886,7 @@ private:
         const bool extended = (data[0] & 0x80000000u) != 0;
         if (extended && data.size() < 4)
             return Status::MemoryFault;
-        const Word base_width = data[0] & 0x7fffffffu, base_height = data[1];
+        const Word base_width = data[0] & 0x3fffffffu, base_height = data[1];
         const Word slices = extended ? data[2] : 1, kind = extended ? data[3] : 0;
         const bool array = kind == 1, volume = kind == 2, cube = kind == 3;
         if (!base_width || !base_height || base_width > 16384 || base_height > 16384 || !slices ||
@@ -920,6 +925,7 @@ private:
             (sampled && !level_zero && !select_lod && levels != 1))
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
+        Word border_ones = 0;
         std::int32_t lod_bias = 0;
         bool linear_mag = false, linear_min = false, seamless_cube = false;
         if (sampled) {
@@ -931,17 +937,24 @@ private:
             clamp_x = s0 & 7u;
             clamp_y = (s0 >> 3) & 7u;
             clamp_z = (s0 >> 6) & 7u;
+            const Word border = wave.sgpr[sampler + 3] >> 30;
+            const bool fixed_border = (data[0] & ImageSnapshotFixedBorder) && !cube && !volume &&
+                                      !unnormalized && border != 3;
+            const auto valid_clamp_xy = [fixed_border](Word mode) {
+                return mode <= 2 || (fixed_border && mode == 6);
+            };
             const Word mag = (s2 >> 20) & 3u, min = (s2 >> 22) & 3u;
             min_lod = s1 & 4095u;
             max_lod = (s1 >> 12) & 4095u;
             mip_filter = (s2 >> 26) & 3u;
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
-            if (clamp_x > 2 || clamp_y > 2 || (volume && clamp_z > 2) ||
+            if (!valid_clamp_xy(clamp_x) || !valid_clamp_xy(clamp_y) || (volume && clamp_z > 2) ||
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) || (!select_lod && (min_lod || lod_bias)) ||
                 min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
                 (unnormalized && mag != min) || mip_filter > 2)
                 return Status::InvalidProgram;
+            border_ones = border == 2 ? 15 : border == 1 ? 8 : 0;
             linear_mag = mag == 1;
             linear_min = min == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
@@ -1090,6 +1103,8 @@ private:
                     const auto fetch = [&](std::int32_t tx, std::int32_t ty) {
                         const Word sx = AddressTexel(tx, w, clamp_x);
                         const Word sy = AddressTexel(ty, h, clamp_y);
+                        if (sx == w || sy == h)
+                            return (border_ones & (1u << component)) ? 0x3f800000u : 0u;
                         return data[mip_offsets[level] + ((Mask{layer} * h + sy) * w + sx) * 4 +
                                     component];
                     };
