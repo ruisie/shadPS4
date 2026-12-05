@@ -95,3 +95,25 @@ The full native and virtual GCN suite passed all 93 tests. CTest passed 612 test
 eight with `NetLib.UnixDatagramSockets` excluded. That test fails in this environment, where
 `socket(AF_UNIX, SOCK_DGRAM)` returns `EPERM`. The repository's clang-format 23 check passed.
 No GTX 1660 Ti, PS4 hardware or game regression measurements were available for this revision.
+
+## Draw replay, texture sampling and data share (2026-12-05)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Route a single indexed or non-indexed indirect record through virtual graphics | [9ee366e8](https://github.com/ruisie/shadPS4/commit/9ee366e873e5653779e340de543cdc7b1448f704) | Checked record decoding, bounds, optional count, relative vertex and instance IDs, and SGPR base-value mapping. |
+| Select magnification and minification filters independently | [d6430d40](https://github.com/ruisie/shadPS4/commit/d6430d4008e3f269eb6baa56194860613ab3c3d7) | Compared the LOD boundary, sampler bias and clamp, one-level textures, level zero, and implicit quad gradients. |
+| Execute explicit texture gradients | [f4fee923](https://github.com/ruisie/shadPS4/commit/f4fee92361f6be5b393ec9a6b13989c160f91970) | Decoded VADDR and compared 2D, array and volume gradients, undefined operands, and single-lane operation. |
+| Execute 32- and 64-bit LDS reverse subtraction | [6f0cb34d](https://github.com/ruisie/shadPS4/commit/6f0cb34dcd1b86552231d263264ff1c32f8403d8) | Verified both return forms in virtual execution and native LDS operand order and wraparound. GDS and LDS spill execution remain open. |
+| Apply shader-provided fragment LOD bias | [4a7a6390](https://github.com/ruisie/shadPS4/commit/4a7a6390a84501cd3c943baa8857add8371b04ac) | Compared separate per-lane bias, sampler bias, mip filtering and clamp, and nonfinite rejection. |
+| Apply signed packed texel offsets in virtual samples | [40a12758](https://github.com/ruisie/shadPS4/commit/40a12758980a369852c28b1635610a8f6622cf8a) | Verified five decoded instruction forms, displacement at each mip, address modes, linear filtering, and array and volume behavior. |
+| Execute storage-image atomic subtraction | [f9234259](https://github.com/ruisie/shadPS4/commit/f923425936d827cb089bccb4b30cd62245ddea65) | Checked native IR lowering and CPU/Vulkan virtual execution with wraparound, GLC and competing lanes. |
+| Admit two-input ROP3 in virtual RGBA8 graphics | [91bd7ee3](https://github.com/ruisie/shadPS4/commit/91bd7ee3edc478e0cbd305f857fe7bd715241d25) | Verified all table admission decisions and XOR with an attachment component write mask in Vulkan draw replay. |
+
+At `91bd7ee3`, the standalone Linux Release build linked and ran `shadps4 --help`. Lavapipe
+serial and cooperative execution each passed 835 full-state comparisons. The merger suite
+also checked 1,024 ROP3 component results. CTest recorded 620 passes, eight skips and one
+failure. The execution environment denied creation of the Unix datagram socket used by
+`NetLib.UnixDatagramSockets`. The opcode audits and clang-format checks passed.
+
+The draw replay path remains opt-in. Multi-record indirect draws, MSAA/EQAA, broader shader and
+format support, and PS4 and GTX 1660 Ti validation remain open.
