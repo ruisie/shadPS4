@@ -46,7 +46,7 @@ static void TestBinary64() {
         assert(D::Eval(F::Ceil,1,0,mode)==((mode&4u)?one:0));
         checks+=11;
     }
-    std::cout<<"Finite FP64 independent numerical checks: "<<checks<<'\\n';
+    std::cout<<"Finite FP64 independent numerical checks: "<<checks<<'\n';
 }
 
 int main() {
