@@ -1024,6 +1024,55 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     };
     check_extended(1);
     check_extended(2);
+    // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
+    // Distinct face and mip values make wrong face/LOD selection observable.
+    {
+        std::vector<Word> pixels{0x80000002u,2,12,3};
+        for (Word level=0;level<2;++level) {
+            Word dim=2u>>level;
+            for (Word face=0;face<12;++face)
+                for (Word i=0;i<dim*dim;++i) {
+                    pixels.push_back(std::bit_cast<Word>(float(face+16*level)));
+                    pixels.push_back(std::bit_cast<Word>(float(i)));
+                    pixels.push_back(0);
+                    pixels.push_back(one);
+                }
+        }
+        const Gpu::RawBinding bindings[]={
+            {{1,2,3,4},0,static_cast<Word>(pixels.size()),0,ResourceKind::ImageLow},
+            {{5,6,7,8},0,static_cast<Word>(pixels.size()),4,ResourceKind::ImageHigh}};
+        for (Word da : {0u,262144u}) {
+            WorkgroupState group(12,0);
+            auto& w=group.Waves()[0];
+            auto user=sampled_user;
+            user[8]=2u|(2u<<3u);user[9]=256u<<12;user[10]=1u<<26;user[11]=0;
+            for (Word i=0;i<user.size();++i)w.SetScalar(i,user[i]);
+            for (Word lane=0;lane<12;++lane) {
+                w.SetVector(0,lane,std::bit_cast<Word>(1.75f));
+                w.SetVector(1,lane,std::bit_cast<Word>(1.25f));
+                w.SetVector(2,lane,std::bit_cast<Word>(float((lane/6)*8+lane%6)));
+                w.SetVector(3,lane,one);
+                w.SetVector(8,lane,1);
+            }
+            const Instruction code[]={
+                {Op::ImageLoad2D,4,0,0,da|15u|16u|128u|(8u<<8)},
+                {Op::Export,0,15,0,0x07060504u},
+                {Op::ImageLoad2D,4,0,0,da|15u|16u|32768u|(8u<<8)},
+                {Op::Export,1,15,0,0x07060504u},
+                {Op::ImageLoad2D,4,8,0,da|15u|131072u},
+                {Op::Export,2,15,1,0x07060504u},{Op::Halt}};
+            const auto result=backend.Execute(group,code,32,{bindings,pixels});
+            assert(result);
+            for (Word lane=0;lane<12;++lane) {
+                assert(R::ReadTarget(*result,12,lane,0)->values==
+                       (std::array<Word,4>{std::bit_cast<Word>(float(lane)),one,0,one}));
+                assert(R::ReadTarget(*result,12,lane,1)->values==
+                       (std::array<Word,4>{std::bit_cast<Word>(float(lane+16)),0,0,one}));
+                assert(R::ReadTarget(*result,12,lane,2)->values==
+                       (std::array<Word,4>{1,1,12,2}));
+            }
+        }
+    }
     std::cout << "Tessellation-to-fragment Vulkan replay: " << events.size()
               << " framebuffer samples verified\n";
     return checks+backend.checks;

@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <vector>
+#include "shader_recompiler/virtual_cube_texture.h"
 #include "shader_recompiler/virtual_wave_executor.h"
 
 namespace Shader::Virtual {
@@ -853,11 +854,14 @@ private:
             return Status::MemoryFault;
         const Word base_width = data[0] & 0x7fffffffu, base_height = data[1];
         const Word slices = extended ? data[2] : 1, kind = extended ? data[3] : 0;
-        const bool array = kind == 1, volume = kind == 2;
+        const bool array = kind == 1, volume = kind == 2, cube = kind == 3;
         if (!base_width || !base_height || base_width > 16384 || base_height > 16384 ||
-            !slices || slices > 16384 || (extended && !array && !volume) ||
-            array_view != array)
+            !slices || slices > 16384 || (extended && !array && !volume && !cube) ||
+            (!cube && array_view != array) ||
+            (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
+        if (cube && unnormalized)
+            return Status::InvalidProgram;
         const Word coords = query ? 1 : (extended ? 3 : 2);
         const Word operands = coords + Word(explicit_mip || explicit_lod);
         if (inst.a > VectorRegisters - operands)
@@ -905,12 +909,14 @@ private:
                 ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
+            if (cube && !(s0 & (1u << 28)) && (linear || clamp_x != 2 || clamp_y != 2))
+                return Status::InvalidProgram;
         }
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word x = wave.vgpr[inst.a][lane];
+            Word x = wave.vgpr[inst.a][lane];
             if (query) {
                 if (x >= levels)
                     return Status::MemoryFault;
@@ -918,8 +924,8 @@ private:
                                 std::max(1u, base_height >> x), extended ? depth_at(x) : 0, levels};
                 continue;
             }
-            const Word y = wave.vgpr[inst.a + 1][lane];
-            const Word z = extended ? wave.vgpr[inst.a + 2][lane] : 0;
+            Word y = wave.vgpr[inst.a + 1][lane];
+            Word z = extended ? wave.vgpr[inst.a + 2][lane] : 0;
             const Word mip = explicit_mip ? wave.vgpr[inst.a + coords][lane] : 0;
             if (mip >= levels)
                 return Status::MemoryFault;
@@ -933,6 +939,26 @@ private:
                 for (Word component = 0; component < 4; ++component)
                     values[lane][component] = data[at + component];
                 continue;
+            }
+            if (cube && !CubeTexture::FixCoordinates(x, y, z, slices))
+                return Status::UndefinedInput;
+            // With a fixed face, subtracting 1 from each S/T coordinate
+            // cancels in the Q8 gradient. Across faces the guest gradient
+            // semantics are not certified; do not guess a mip level.
+            if (cube && implicit_lod && levels > 1 && mip_filter) {
+                const Word first = lane & ~3u;
+                const Mask quad = Mask{15} << first;
+                if ((wave.valid & quad) != quad ||
+                    (wave.vector_defined[inst.a] & quad) != quad ||
+                    (wave.vector_defined[inst.a + 1] & quad) != quad ||
+                    (wave.vector_defined[inst.a + 2] & quad) != quad)
+                    return Status::UndefinedInput;
+                for (Word i = first; i < first + 4; ++i) {
+                    Word qx = wave.vgpr[inst.a][i], qy = wave.vgpr[inst.a + 1][i];
+                    Word qz = wave.vgpr[inst.a + 2][i];
+                    if (!CubeTexture::FixCoordinates(qx, qy, qz, slices) || qz != z)
+                        return Status::UndefinedInput;
+                }
             }
             Word lo_mip = mip, hi_mip = mip, blend = 0;
             if (explicit_lod || implicit_lod) {
@@ -967,7 +993,7 @@ private:
                 const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
                 const Word depth = depth_at(level);
                 Word layer0 = 0, layer1 = 0, fz = 0;
-                if (array) {
+                if (array || cube) {
                     const auto qz = TextureCoordinate(z, 1);
                     if (!qz)
                         return std::nullopt;
