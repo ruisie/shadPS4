@@ -209,6 +209,9 @@ enum class PairFunction : unsigned {
     ExtractU,
     ExtractS,
     BitMask,
+    BitClear,
+    BitSet,
+    SignedFlbit,
 };
 static_assert(static_cast<Word>(PairFunction::PopZero) == 6);
 static_assert(static_cast<Word>(PairFunction::Ff0) == 7);
@@ -1007,21 +1010,22 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto width_kind = static_cast<OperandKind>((i.imm >> 10) & 3u);
         const bool shift = f <= PairFunction::Sar;
         const bool extract = f == PairFunction::ExtractU || f == PairFunction::ExtractS;
+        const bool bit_set = f == PairFunction::BitClear || f == PairFunction::BitSet;
         const bool binary = shift || extract;
         const bool make_mask = f == PairFunction::BitMask;
-        const bool writes_pair = binary || make_mask || f == PairFunction::ReverseBits;
+        const bool writes_pair = binary || bit_set || make_mask || f == PairFunction::ReverseBits;
         const bool lhs_valid =
             make_mask ? width_kind != OperandKind::Vector && OperandValid(width_kind, i.a)
                       : mask_source_valid(i.a);
-        if (i.imm >= (make_mask ? 4096u : 1024u) || f > PairFunction::BitMask || !lhs_valid ||
+        if (i.imm >= (make_mask ? 4096u : 1024u) || f > PairFunction::SignedFlbit || !lhs_valid ||
             (writes_pair ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
-            ((binary || make_mask) && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
+            ((binary || bit_set || make_mask) && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
             (shift && kind == OperandKind::MaskWord && i.b >= 4)) {
             return Status::InvalidProgram;
         }
         const bool lhs_defined =
             make_mask ? OperandDefined(s, width_kind, i.a, active) : mask_source_defined(i.a);
-        if (!lhs_defined || ((binary || make_mask) && !OperandDefined(s, kind, i.b, active))) {
+        if (!lhs_defined || ((binary || bit_set || make_mask) && !OperandDefined(s, kind, i.b, active))) {
             return Status::UndefinedInput;
         }
         const Mask a = make_mask ? ReadOperand(s, width_kind, i.a, 0) : read_mask_source(i.a);
@@ -1030,6 +1034,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             if (make_mask) {
                 value =
                     Bitfield::MakeMask<Mask>(static_cast<Word>(a), ReadOperand(s, kind, i.b, 0));
+            } else if (bit_set) {
+                const Mask bit = Mask{1} << (ReadOperand(s, kind, i.b, 0) & 63u);
+                value = f == PairFunction::BitSet ? a | bit : a & ~bit;
             } else if (extract) {
                 const Word control = ReadOperand(s, kind, i.b, 0);
                 value = Bitfield::ScalarExtract64(a, control, f == PairFunction::ExtractS);
@@ -1059,10 +1066,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             }
         } else {
             const bool count = f == PairFunction::Pop || f == PairFunction::PopZero;
-            const Mask bits = f == PairFunction::PopZero || f == PairFunction::Ff0 ? ~a : a;
+            const Mask bits = f == PairFunction::PopZero || f == PairFunction::Ff0 ||
+                              (f == PairFunction::SignedFlbit && (a >> 63)) ? ~a : a;
             const Word value = count   ? static_cast<Word>(std::popcount(bits))
                                : !bits ? ~Word{0}
-                               : f == PairFunction::Flbit
+                               : (f == PairFunction::Flbit || f == PairFunction::SignedFlbit)
                                    ? static_cast<Word>(std::countl_zero(bits))
                                    : static_cast<Word>(std::countr_zero(bits));
             s.SetScalar(i.dst, value);

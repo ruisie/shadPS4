@@ -1191,16 +1191,17 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
     uint f=imm.x&255u, kind=(imm.x>>8u)&3u, width_kind=(imm.x>>10u)&3u;
     bool shift=f<3u;
     bool extract=f==9u || f==10u;
+    bool bit_set=f==12u || f==13u;
     bool binary=shift || extract;
     bool make_mask=f==PAIR_BIT_MASK;
-    bool writes_pair=binary || make_mask || f==8u;
+    bool writes_pair=binary || bit_set || make_mask || f==8u;
     bool lhs_valid=make_mask?valid_operand(width_kind,a,false):mask_source_valid(a);
-    if(imm.y!=0u || imm.x>=(make_mask?4096u:1024u) || f>PAIR_BIT_MASK || !lhs_valid ||
+    if(imm.y!=0u || imm.x>=(make_mask?4096u:1024u) || f>14u || !lhs_valid ||
        (writes_pair ? !(dst<127u || dst==128u || dst==129u) : dst>=128u) ||
-       ((binary || make_mask) && !valid_operand(kind,b,false)) ||
+       ((binary || bit_set || make_mask) && !valid_operand(kind,b,false)) ||
        (shift && kind==3u && b>=4u)) return INVALID;
     bool lhs_defined=make_mask?defined_operand(base,width_kind,a,mask):mask_source_defined(base,a);
-    if(!lhs_defined || ((binary || make_mask) && !defined_operand(base,kind,b,mask)))
+    if(!lhs_defined || ((binary || bit_set || make_mask) && !defined_operand(base,kind,b,mask)))
         return UNDEFINED_INPUT;
     uvec2 v=make_mask?uvec2(read_operand(base,width_kind,a,0u,mask),0u):read_mask_source(base,a,mask);
     if(writes_pair) {
@@ -1210,6 +1211,10 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
             uint offset=read_operand(base,kind,b,0u,mask)&63u;
             value=width==0u?uvec2(0u):shift_left_pair(shift_right_pair(uvec2(0xffffffffu),
                                                                      64u-width,false),offset);
+        } else if (bit_set) {
+            uint index=read_operand(base,kind,b,0u,mask)&63u;
+            uvec2 bit=shift_left_pair(uvec2(1u,0u),index);
+            value=f==13u?v|bit:v&~bit;
         } else if (extract) {
             uint control = read_operand(base,kind,b,0u,mask);
             uint offset = control & 63u;
@@ -1227,7 +1232,7 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
         else {write_s(base,dst,value.x);write_s(base,dst+1u,value.y);}
         if(binary){words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;}
     } else {
-        if(f==6u || f==7u) v=~v;
+        if(f==6u || f==7u || (f==14u && (v.y&0x80000000u)!=0u)) v=~v;
         bool count=f==3u || f==6u;
         uint value=0xffffffffu;
         if(count) value=uint(bitCount(v.x)+bitCount(v.y));
@@ -2354,7 +2359,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 52u || buffer_count > 32u ||
+    if (params.version != 53u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

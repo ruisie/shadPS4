@@ -364,6 +364,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op.op = Op::Barrier;
             break;
         case Opcode::S_MOVK_I32:
+        case Opcode::S_MULK_I32:
         case Opcode::S_ADDK_I32: {
             if (!Scalar(dst))
                 return bad();
@@ -372,7 +373,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 op = {Op::SImm, dst.code, 0, 0, immediate};
             } else {
                 op = {Op::ScalarAlu, dst.code, dst.code, immediate,
-                      AluControl(AluFunction::AddS, OperandKind::Scalar, OperandKind::Immediate)};
+                      AluControl(inst.opcode == Opcode::S_MULK_I32 ? AluFunction::Mul : AluFunction::AddS,
+                                 OperandKind::Scalar, OperandKind::Immediate)};
             }
             break;
         }
@@ -455,6 +457,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_BCNT1_I32_B32:
         case Opcode::S_FF0_I32_B32:
         case Opcode::S_FF1_I32_B32:
+        case Opcode::S_FLBIT_I32:
         case Opcode::S_FLBIT_I32_B32: {
             AluFunction function{};
             switch (inst.opcode) {
@@ -566,6 +569,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::S_FF1_I32_B32:
                 function = AluFunction::Ff1;
                 break;
+            case Opcode::S_FLBIT_I32:
+                function = AluFunction::SignedFlbit;
+                break;
             case Opcode::S_FLBIT_I32_B32:
                 function = AluFunction::Flbit;
                 break;
@@ -579,7 +585,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                function == AluFunction::ReverseBits ||
                                function == AluFunction::SignExtend8 ||
                                function == AluFunction::SignExtend16 ||
-                               function == AluFunction::AbsS;
+                               function == AluFunction::AbsS || function == AluFunction::SignedFlbit;
             const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
                                    : EncodeOperand(b, false);
             if (!Scalar(dst) || !lhs || !rhs)
@@ -698,6 +704,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_BCNT1_I32_B64:
         case Opcode::S_FF0_I32_B64:
         case Opcode::S_FF1_I32_B64:
+        case Opcode::S_FLBIT_I32_I64:
         case Opcode::S_FLBIT_I32_B64: {
             PairFunction function{};
             switch (inst.opcode) {
@@ -730,6 +737,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::S_FF1_I32_B64:
                 function = PairFunction::Ff1;
+                break;
+            case Opcode::S_FLBIT_I32_I64:
+                function = PairFunction::SignedFlbit;
                 break;
             case Opcode::S_FLBIT_I32_B64:
                 function = PairFunction::Flbit;
@@ -793,6 +803,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::ScalarCompare, 0, lhs->value, immediate,
                   CompareControl(predicates[offset], signed_compare, false, lhs->kind,
                                  OperandKind::Immediate)};
+            break;
+        }
+        case Opcode::S_BITSET0_B64:
+        case Opcode::S_BITSET1_B64: {
+            const auto index = EncodeOperand(a, false);
+            const auto pair = MaskSource(dst, true);
+            if (!index || !pair)
+                return bad();
+            const auto fn = inst.opcode == Opcode::S_BITSET0_B64 ?
+                PairFunction::BitClear : PairFunction::BitSet;
+            op = {Op::PairAlu, *pair, *pair, index->value,
+                  static_cast<Mask>(fn) | (static_cast<Mask>(index->kind) << 8)};
             break;
         }
         case Opcode::S_BITSET0_B32:
