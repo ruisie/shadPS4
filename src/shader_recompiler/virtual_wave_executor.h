@@ -135,6 +135,7 @@ enum class Op : std::uint8_t {
     ImageAtomic2D,
     PatchMemoryTransfer,
     ScalarBitCompare,
+    Float64Compare,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -595,6 +596,23 @@ inline bool EvalCompare(unsigned predicate, bool signed_compare, Word a, Word b)
     return false;
 }
 
+// Binary64 ordering without host double/int64 shader capabilities.
+// Quiet predicates only; signaling exception state is not modeled.
+constexpr Word Float64Relation(Mask a, Mask b, Word mode) {
+    constexpr Mask sign = Mask{1} << 63, inf = Mask{0x7ff} << 52;
+    if (!(mode & 4u)) {
+        if (!(a & inf)) a &= sign;
+        if (!(b & inf)) b &= sign;
+    }
+    if ((a & ~sign) > inf || (b & ~sign) > inf)
+        return 8;
+    if (a == b || !((a | b) & ~sign))
+        return 2;
+    const Mask ka = a & sign ? ~a : a ^ sign;
+    const Mask kb = b & sign ? ~b : b ^ sign;
+    return ka < kb ? 1u : 4u;
+}
+
 inline constexpr Word ImageExplicitGradients = 1u << 19;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
@@ -982,6 +1000,35 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.vcc_defined = 3;
         }
         if (compare && (i.imm & 16u))
+            s.exec = predicate;
+        return next();
+    }
+    case Op::Float64Compare: {
+        const bool av = (i.imm & 32u) != 0, bv = (i.imm & 64u) != 0;
+        const auto valid_pair = [&](Word reg, bool vector) {
+            return vector ? reg < VectorRegisters - 1 : sp(reg);
+        };
+        if (i.dst || i.imm >= 2048u || !valid_pair(i.a, av) || !valid_pair(i.b, bv))
+            return Status::InvalidProgram;
+        const auto defined = [&](Word reg, bool vector) {
+            return vector ? vd(reg, active) && vd(reg + 1, active)
+                          : sd(reg) && sd(reg + 1);
+        };
+        if (active && (!defined(i.a, av) || !defined(i.b, bv)))
+            return Status::UndefinedInput;
+        const auto read = [&](Word reg, bool vector, Word lane) -> Mask {
+            return vector ? Mask{s.vgpr[reg][lane]} | (Mask{s.vgpr[reg+1][lane]} << 32)
+                          : read_mask_source(reg);
+        };
+        Mask predicate = 0;
+        for (Word lane = 0; lane < Width; ++lane)
+            if ((active & LaneBit(lane)) &&
+                (i.imm & Float64Relation(read(i.a,av,lane),read(i.b,bv,lane),
+                                         static_cast<Word>(i.imm >> 7))))
+                predicate |= LaneBit(lane);
+        s.vcc = predicate;
+        s.vcc_defined = 3;
+        if (i.imm & 16u)
             s.exec = predicate;
         return next();
     }

@@ -288,7 +288,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<TessFactorTarget> factor = {},
                                            std::optional<Word> geometry_stream = {},
                                            std::optional<GeometryRingLayout> geometry_ring = {},
-                                           std::optional<OffchipPatchTarget> offchip = {}) {
+                                           std::optional<OffchipPatchTarget> offchip = {},
+                                           std::optional<Word> fp64_mode = std::nullopt) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -964,6 +965,58 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::FloatCompare, 0, lhs->value, rhs->value,
                   Mask{predicate} | (static_cast<Mask>(lhs->kind) << 8) |
                       (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12)};
+            break;
+        }
+        case Opcode::V_CMP_F_F64:
+        case Opcode::V_CMP_LT_F64:
+        case Opcode::V_CMP_EQ_F64:
+        case Opcode::V_CMP_LE_F64:
+        case Opcode::V_CMP_GT_F64:
+        case Opcode::V_CMP_LG_F64:
+        case Opcode::V_CMP_GE_F64:
+        case Opcode::V_CMP_O_F64:
+        case Opcode::V_CMP_U_F64:
+        case Opcode::V_CMP_NGE_F64:
+        case Opcode::V_CMP_NLG_F64:
+        case Opcode::V_CMP_NGT_F64:
+        case Opcode::V_CMP_NLE_F64:
+        case Opcode::V_CMP_NEQ_F64:
+        case Opcode::V_CMP_NLT_F64:
+        case Opcode::V_CMP_TRU_F64:
+        case Opcode::V_CMPX_F_F64:
+        case Opcode::V_CMPX_LT_F64:
+        case Opcode::V_CMPX_EQ_F64:
+        case Opcode::V_CMPX_LE_F64:
+        case Opcode::V_CMPX_GT_F64:
+        case Opcode::V_CMPX_LG_F64:
+        case Opcode::V_CMPX_GE_F64:
+        case Opcode::V_CMPX_O_F64:
+        case Opcode::V_CMPX_U_F64:
+        case Opcode::V_CMPX_NGE_F64:
+        case Opcode::V_CMPX_NLG_F64:
+        case Opcode::V_CMPX_NGT_F64:
+        case Opcode::V_CMPX_NLE_F64:
+        case Opcode::V_CMPX_NEQ_F64:
+        case Opcode::V_CMPX_NLT_F64:
+        case Opcode::V_CMPX_TRU_F64: {
+            // Plain register pairs only; inline FP64 constants and modifiers
+            // require width-aware decoding.
+            const auto pair_kind = [](const Gcn::InstOperand& src) -> std::optional<Word> {
+                if (Vector(src) && src.code < VectorRegisters - 1)
+                    return 1u;
+                if (Pair(src))
+                    return 0u;
+                return std::nullopt;
+            };
+            const auto lhs = pair_kind(a), rhs = pair_kind(b);
+            if (!fp64_mode || *fp64_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC ||
+                !lhs || !rhs || inst.dst[1].field != F::VccLo)
+                return bad();
+            const Word predicate =
+                static_cast<Word>(inst.opcode) - static_cast<Word>(Opcode::V_CMP_F_F64);
+            op = {Op::Float64Compare, 0, a.code, b.code,
+                  Mask{predicate} | (Mask{*lhs} << 5) | (Mask{*rhs} << 6) |
+                      (Mask{*fp64_mode} << 7)};
             break;
         }
         case Opcode::V_CMP_F_I32:

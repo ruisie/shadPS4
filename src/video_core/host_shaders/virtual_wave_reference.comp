@@ -43,7 +43,7 @@ const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
-const uint SCALAR_BIT_COMPARE = 62u;
+const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1249,6 +1249,21 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
     return ADVANCED;
 }
 
+uint fp64_relation(uvec2 a,uvec2 b,uint mode) {
+    const uint sign_bit=0x80000000u, inf=0x7ff00000u;
+    if ((mode&4u)==0u) {
+        if ((a.y&inf)==0u) a=uvec2(0u,a.y&sign_bit);
+        if ((b.y&inf)==0u) b=uvec2(0u,b.y&sign_bit);
+    }
+    uvec2 ma=uvec2(a.x,a.y&~sign_bit), mb=uvec2(b.x,b.y&~sign_bit);
+    if (ma.y>inf || (ma.y==inf && ma.x!=0u) ||
+        mb.y>inf || (mb.y==inf && mb.x!=0u)) return 8u;
+    if (all(equal(a,b)) || all(equal(ma|mb,uvec2(0u)))) return 2u;
+    uvec2 ka=(a.y&sign_bit)!=0u?~a:uvec2(a.x,a.y^sign_bit);
+    uvec2 kb=(b.y&sign_bit)!=0u?~b:uvec2(b.x,b.y^sign_bit);
+    return ka.y<kb.y || (ka.y==kb.y && ka.x<kb.x)?1u:4u;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -1412,6 +1427,31 @@ uint step_wave(uint w) {
     case V_COMPARE: {
         uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
+        break;
+    }
+    case FLOAT64_COMPARE: {
+        bool av=(imm.x&32u)!=0u,bv=(imm.x&64u)!=0u;
+        if(dst!=0u||imm.y!=0u||imm.x>=2048u||
+           a>=(av?255u:127u)||b>=(bv?255u:127u)) return INVALID;
+        if(!empty_mask(exec_mask)) {
+            if(av ? (!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask))
+                  : (!s_defined(base,a)||!s_defined(base,a+1u))) return UNDEFINED_INPUT;
+            if(bv ? (!defined_mask(base,b,exec_mask)||!defined_mask(base,b+1u,exec_mask))
+                  : (!s_defined(base,b)||!s_defined(base,b+1u))) return UNDEFINED_INPUT;
+        }
+        uvec2 predicate=uvec2(0u);
+        for(uint lane=0u;lane<64u;++lane) {
+            if(!lane_set(exec_mask,lane))continue;
+            uvec2 lhs=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):
+                         get_mask(base+SGPR+a);
+            uvec2 rhs=bv?uvec2(read_v(base,b,lane),read_v(base,b+1u,lane)):
+                         get_mask(base+SGPR+b);
+            if((imm.x&fp64_relation(lhs,rhs,imm.x>>7u))!=0u)
+                predicate[lane>>5u]|=1u<<(lane&31u);
+        }
+        put_mask(base+VCC,predicate);
+        words[base+VCC_DEFINED]=3u;
+        if((imm.x&16u)!=0u)put_mask(base+EXEC,predicate);
         break;
     }
     case SCALAR_BIT_COMPARE: {
@@ -2359,7 +2399,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 53u || buffer_count > 32u ||
+    if (params.version != 54u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
