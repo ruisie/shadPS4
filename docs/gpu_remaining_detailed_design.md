@@ -312,10 +312,11 @@ topology and performance still require hardware comparisons.
 ### Depth and stencil with multiple samples
 
 The adapter accepts equal-sample, late depth testing on a resident, uncompressed D32 float
-attachment with stencil and shader depth exports disabled. A depth-aspect multisample view
+attachment with stencil disabled. A depth-aspect multisample view
 provides integer pixel/sample fetches into the same pixel-major sample layout as color. The
-merger compares each covered sample with its own depth value and updates the private copy when
-guest depth writes are enabled. Color and depth upload wait for the full private merge.
+merger tests each covered sample against its own stored depth. It uses the fragment shader's
+depth export where enabled, applies the shader's sample mask, and updates the private copy
+when guest depth writes are enabled. Color and depth upload wait for the full private merge.
 
 For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards

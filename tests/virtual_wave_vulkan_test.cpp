@@ -750,6 +750,34 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(encoded == expected);
     }
 
+    const Instruction depth_export_fs[] = {
+        {Op::VImm, 0, 0, 0, 0xau},
+        {Op::VImm, 2, 0, 0, std::bit_cast<Word>(0.125f)},
+        {Op::Export, 8, 5, 0, 2u},
+        {Op::VImm, 1, 0, 0, fp_one},
+        {Op::Export, 0, 15, 1, 0x01010101u},
+        {Op::Halt},
+    };
+    auto depth_export_fragment = msaa_fragment;
+    depth_export_fragment.code = depth_export_fs;
+    depth_export_fragment.exports.depth = true;
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        msaa_fb[i].colors[0] = original_color;
+        msaa_fb[i].depth = std::bit_cast<Word>(i % 4 == 3 ? 0.0625f : 0.25f);
+    }
+    const auto depth_export_result = R::ExecuteTriangleDrawBatch(
+        std::span{draws}.first(1), depth_export_fragment, msaa_raster, depth_merger, msaa_fb,
+        backend);
+    assert(depth_export_result.status == R::DrawStatus::Success &&
+           depth_export_result.passed == size * size);
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        const auto sample = i % 4;
+        const auto expected = sample == 1 ? 0.125f : (sample == 3 ? 0.0625f : 0.25f);
+        assert(msaa_fb[i].depth == std::bit_cast<Word>(expected));
+        assert(msaa_fb[i].colors[0] ==
+               (sample == 1 ? F::RawColor{255, 255, 255, 255} : original_color));
+    }
+
     // Exercise the shared prepared-TES draw orchestration rather than
     // manually assembling its intermediate state in the test.
     std::vector<R::TesContext> contexts(plan.waves.size(), {input.patch, 19, {}});

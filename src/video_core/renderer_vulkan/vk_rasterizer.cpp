@@ -543,8 +543,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
          !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
                                      vk::FormatFeatureFlagBits2::eStorageImage) ||
          (db.depth_write_enable && !instance.IsSampleRateShadingSupported()) || db.stencil_enable ||
-         ds.z_export_enable || regs.depth_eqaa.ps_iter_samples ||
-         regs.depth_eqaa.max_anchor_samples != sample_log2 ||
+         regs.depth_eqaa.ps_iter_samples || regs.depth_eqaa.max_anchor_samples != sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
          regs.depth_eqaa.overrasterization_amount ||
          regs.depth_eqaa.enable_postz_overrasterization)) {
