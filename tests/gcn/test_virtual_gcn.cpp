@@ -359,6 +359,29 @@ TEST(VirtualGcn, DecodesPackedTexelOffsetBeforeOtherTextureOperands) {
     }
 }
 
+TEST(VirtualGcn, DecodesLevelZeroTextureGather) {
+    using namespace Shader::Gcn;
+    for (const Word encoding : {71u, 87u}) {
+        const bool offset = encoding == 87;
+        const u32 raw[] = {0xf0000200u | (encoding << 18), 0x00400000u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode, offset ? Opcode::IMAGE_GATHER4_LZ_O : Opcode::IMAGE_GATHER4_LZ);
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.code[0].imm,
+                  2u | 16u | 128u | ImageGather | (offset ? ImageTexelOffset : 0u) | (8u << 8));
+        decoded[0].control.mimg.dmask = 3;
+        EXPECT_FALSE(CompileVirtualProgram(decoded));
+        decoded[0].control.mimg.dmask = 2;
+        decoded[0].dst[0].code = 253;
+        EXPECT_FALSE(CompileVirtualProgram(decoded));
+        decoded[0].dst[0].code = 252;
+        EXPECT_TRUE(CompileVirtualProgram(decoded));
+    }
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.

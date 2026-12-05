@@ -842,18 +842,21 @@ private:
         const bool explicit_gradients = (inst.imm & ImageExplicitGradients) != 0;
         const bool sample_bias = (inst.imm & ImageShaderLodBias) != 0;
         const bool has_offset = (inst.imm & ImageTexelOffset) != 0;
+        const bool gather = (inst.imm & ImageGather) != 0;
+        const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= ImageTexelOffset * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= ImageGather * 2u || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
+            (gather && (!level_zero || unnormalized || std::popcount(dmask) != 1)) ||
             Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
             inst.a >= VectorRegisters || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            inst.dst > VectorRegisters - std::popcount(dmask))
+            inst.dst > VectorRegisters - std::popcount(output_mask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
@@ -895,6 +898,8 @@ private:
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
         if (cube && (unnormalized || explicit_gradients || has_offset))
+            return Status::InvalidProgram;
+        if (gather && (cube || volume))
             return Status::InvalidProgram;
         const Word coords = query ? 1 : (extended ? 3 : 2);
         const Word derivative_count = explicit_gradients ? (volume ? 6u : 4u) : 0u;
@@ -1011,7 +1016,7 @@ private:
                 }
             }
             Word lo_mip = mip, hi_mip = mip, blend = 0;
-            bool linear = linear_mag;
+            bool linear = gather || linear_mag;
             if (select_lod) {
                 std::optional<std::int32_t> lod{0};
                 if (explicit_lod)
@@ -1048,7 +1053,8 @@ private:
                 const auto bits = static_cast<std::int32_t>((packed_offset >> (axis * 8)) & 63u);
                 return ((bits ^ 32) - 32) * 256;
             };
-            const auto sample_level = [&](Word level, Word component) -> std::optional<Word> {
+            const auto sample_level = [&](Word level, Word output) -> std::optional<Word> {
+                const Word component = gather ? static_cast<Word>(std::countr_zero(dmask)) : output;
                 const Word w = std::max(1u, base_width >> level);
                 const Word h = std::max(1u, base_height >> level);
                 auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
@@ -1108,6 +1114,8 @@ private:
                         return data[mip_offsets[level] + ((Mask{layer} * h + sy) * w + sx) * 4 +
                                     component];
                     };
+                    if (gather)
+                        return fetch(ix + (output == 1 || output == 2), iy + (output < 2));
                     const Word p00 = fetch(ix, iy);
                     if (!linear)
                         return p00;
@@ -1126,7 +1134,7 @@ private:
                 return second ? TextureLerp(*first, *second, fz) : std::nullopt;
             };
             for (Word component = 0; component < 4; ++component) {
-                if (!(dmask & (1u << component)))
+                if (!(output_mask & (1u << component)))
                     continue;
                 const auto first_value = sample_level(lo_mip, component);
                 if (!first_value)
@@ -1149,7 +1157,7 @@ private:
                 continue;
             Word dest = inst.dst;
             for (Word component = 0; component < 4; ++component) {
-                if (dmask & (1u << component))
+                if (output_mask & (1u << component))
                     wave.SetVector(dest++, lane, values[lane][component]);
             }
         }

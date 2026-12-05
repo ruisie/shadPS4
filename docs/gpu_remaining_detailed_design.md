@@ -257,14 +257,14 @@ compressed images, and cube and volume border sampling require separate support.
 
 #### Gather and comparison sampling
 
-The first gather profile is `IMAGE_GATHER4_LZ` for normalized 2D and 2D-array color views.
-Require a single DMASK bit to select one post-swizzle component. The destination always spans
+The adapter supports `IMAGE_GATHER4_LZ` and `IMAGE_GATHER4_LZ_O` for normalized 2D and
+2D-array color views. A single DMASK bit selects one post-swizzle component. The destination spans
 four VGPRs. At mip zero, derive the same 2×2 footprint as linear filtering, apply the existing
 address modes to each tap and return the selected components in the Vulkan native path's order
-`(x0,y1)`, `(x1,y1)`, `(x1,y0)`, `(x0,y0)`. Do not blend the four values. Preserve the array
-layer for every tap and read every address register before writing an aliased destination.
-Test distinguishable values for each texel, component, layer and mip, including border taps.
-The implicit, bias and explicit mip variants require separate mip-selection verification.
+`(x0,y1)`, `(x1,y1)`, `(x1,y0)`, `(x0,y0)`. The offset variant displaces this footprint with its
+signed packed X/Y fields. The four values are returned without filtering. Every tap uses the
+same array layer, and all four results are computed before writing an aliased destination.
+The implicit and explicit mip variants and comparison gathers require separate verification.
 [Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
 
 Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference

@@ -1457,6 +1457,54 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     check_border(false, true, 3, false, 0, {1, 0.5f, 0}, std::nullopt);
     check_border(false, false, 2, false, 0, {1, 0.5f, 0}, std::nullopt);
 
+    const auto check_gather = [&](bool layered, bool offset, std::array<Word, 4> expected) {
+        const Word flags = ImageSnapshotFixedBorder | (layered ? 0x80000000u : 0u);
+        std::vector<Word> pixels = layered ? std::vector<Word>{flags | 2u, 2, 2, 1}
+                                           : std::vector<Word>{flags | 2u, 2};
+        if (layered)
+            pixels.resize(pixels.size() + 16);
+        for (const Word value : {2u, 11u, 23u, 37u}) {
+            pixels.insert(pixels.end(), {one, value, 0, one});
+        }
+        const auto count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[8] = 2u | (6u << 3);
+        user[10] = 0;
+        user[11] = 2u << 30;
+        for (Word sgpr = 0; sgpr < user.size(); ++sgpr)
+            wave.SetScalar(sgpr, user[sgpr]);
+        if (offset)
+            wave.SetVector(0, 0, 63u << 8);
+        wave.SetVector(Word(offset), 0, half);
+        wave.SetVector(Word(offset) + 1, 0, half);
+        if (layered)
+            wave.SetVector(Word(offset) + 2, 0, one);
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 0, 0, 0, 2u | 16u | level_zero | (8u << 8) | ImageGather |
+                                           (offset ? ImageTexelOffset : 0u) | (layered ? 262144u : 0u)},
+            {Op::Export, 0, 15, 1, 0x03020100u},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        assert(result && R::ReadTarget(*result, 1, 0, 0)->values == expected);
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) == Status::Halted);
+        for (Word reg = 0; reg < expected.size(); ++reg)
+            assert(wave.vgpr[reg][0] == expected[reg]);
+    };
+    check_gather(false, false, {23, 37, 11, 2});
+    check_gather(true, false, {23, 37, 11, 2});
+    check_gather(true, true, {2, 11, one, one});
+
     // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
     // Distinct face and mip values make wrong face/LOD selection observable.
     {

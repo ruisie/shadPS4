@@ -575,6 +575,7 @@ inline bool EvalCompare(unsigned predicate, bool signed_compare, Word a, Word b)
 inline constexpr Word ImageExplicitGradients = 1u << 19;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
+inline constexpr Word ImageGather = 1u << 22;
 
 struct Instruction {
     Op op;
