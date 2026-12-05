@@ -269,6 +269,25 @@ constexpr std::optional<BlendFactor> DecodeSingleSourceBlendFactor(Raw value) {
     }
 }
 
+constexpr bool IsDualSourceFactor(Raw value) {
+    return value >= 15 && value <= 18;
+}
+
+constexpr std::optional<BlendFactor> DecodeGuestBlendFactor(Raw value, bool dual_source) {
+    if (dual_source && IsDualSourceFactor(value))
+        return static_cast<BlendFactor>(value - 2);
+    return DecodeSingleSourceBlendFactor(value);
+}
+
+constexpr std::optional<BlendEquation> DecodeGuestBlendEquation(Raw src, Raw dst, Raw op,
+                                                               bool dual_source) {
+    const auto s = DecodeGuestBlendFactor(src, dual_source);
+    const auto d = DecodeGuestBlendFactor(dst, dual_source);
+    if (!s || !d || op > static_cast<Raw>(BlendOp::ReverseSubtract))
+        return std::nullopt;
+    return BlendEquation{*s, *d, static_cast<BlendOp>(op)};
+}
+
 constexpr std::optional<BlendEquation> DecodeSingleSourceBlendEquation(Raw src, Raw dst, Raw op) {
     const auto s = DecodeSingleSourceBlendFactor(src);
     const auto d = DecodeSingleSourceBlendFactor(dst);

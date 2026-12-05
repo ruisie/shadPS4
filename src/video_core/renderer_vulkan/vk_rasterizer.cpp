@@ -622,9 +622,25 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<Plane> planes;
     F::MergerState merge;
     u32 packed_fp16_targets = 0;
-    const auto decode = [](auto src, auto dst, auto op) {
-        return F::DecodeSingleSourceBlendEquation(static_cast<u32>(src), static_cast<u32>(dst),
-                                                  static_cast<u32>(op));
+    const auto& cb0_blend = regs.blend_control[0];
+    const auto dual_factor = [](auto factor) {
+        return F::IsDualSourceFactor(static_cast<u32>(factor));
+    };
+    const bool dual_source = cb0_blend.enable && !regs.color_buffers[0].info.blend_bypass &&
+        (dual_factor(cb0_blend.color_src_factor) || dual_factor(cb0_blend.color_dst_factor) ||
+         (cb0_blend.separate_alpha_blend &&
+          (dual_factor(cb0_blend.alpha_src_factor) || dual_factor(cb0_blend.alpha_dst_factor))));
+    if (dual_source) {
+        if (!(regs.color_target_mask.GetMask(0) & regs.color_shader_mask.GetMask(0)))
+            return false;
+        // A second bound color target would conflict with the MRT1 source export.
+        for (u32 t = 1; t < F::TargetCount; ++t)
+            if (regs.color_target_mask.GetMask(t))
+                return false;
+    }
+    const auto decode = [](auto src, auto dst, auto op, bool dual) {
+        return F::DecodeGuestBlendEquation(static_cast<u32>(src), static_cast<u32>(dst),
+                                            static_cast<u32>(op), dual);
     };
     for (u32 t = 0; t < F::TargetCount; ++t) {
         const u32 mask = regs.color_target_mask.GetMask(t) & regs.color_shader_mask.GetMask(t);
@@ -653,10 +669,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         }
         const auto format = regs.color_export_format.GetFormat(t);
-        if (format == AmdGpu::ShaderExportFormat::ABGR_FP16)
+        if (format == AmdGpu::ShaderExportFormat::ABGR_FP16) {
             packed_fp16_targets |= 1u << t;
-        else if (format != AmdGpu::ShaderExportFormat::ABGR_32)
+            if (dual_source && t == 0)
+                packed_fp16_targets |= 2u;
+        } else if (format != AmdGpu::ShaderExportFormat::ABGR_32) {
             return false;
+        }
         ImageDesc desc(cb, liverpool->last_cb_extent[t]);
         if (multisampled && desc.info.pixel_format != vk::Format::eR8G8B8A8Unorm)
             return false;
@@ -697,16 +716,19 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         target.write_mask = mask;
         const auto& blend = regs.blend_control[t];
         const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
-        if (!F::SupportsGuestColorLogic(rop3, target.format, blend.enable, blend.disable_rop3))
+        const bool blend_enabled = blend.enable && !cb.info.blend_bypass;
+        if (!F::SupportsGuestColorLogic(rop3, target.format, blend_enabled, blend.disable_rop3))
             return false;
         target.logic = regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy;
         target.rop3 = static_cast<u8>(rop3);
-        if (blend.enable) {
+        if (blend_enabled) {
             const auto rgb =
-                decode(blend.color_src_factor, blend.color_dst_factor, blend.color_func);
+                decode(blend.color_src_factor, blend.color_dst_factor, blend.color_func,
+                       dual_source && t == 0);
             const auto alpha =
                 blend.separate_alpha_blend
-                    ? decode(blend.alpha_src_factor, blend.alpha_dst_factor, blend.alpha_func)
+                    ? decode(blend.alpha_src_factor, blend.alpha_dst_factor, blend.alpha_func,
+                             dual_source && t == 0)
                     : rgb;
             if (!rgb || !alpha || (blend.NeedsSelfScale() && blend.separate_alpha_blend))
                 return false;
@@ -927,7 +949,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
-                                          packed_fp16_targets};
+                                          packed_fp16_targets, dual_source};
     if ((exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
         (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;

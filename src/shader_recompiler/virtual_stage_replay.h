@@ -293,6 +293,7 @@ struct FragmentExportLayout {
     bool sample_mask{};
     Word mask_log2_samples{};
     Word packed_fp16_targets{};
+    bool dual_source{};
     constexpr Word Components() const {
         return (depth ? 1u : 0u) | (sample_mask ? 4u : 0u);
     }
@@ -352,6 +353,18 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
                 result.colors[target][c] = std::bit_cast<float>(value->values[c]);
             }
         }
+    }
+    if (layout.dual_source) {
+        // Liverpool uses the MRT1 export as source 1 for target zero.
+        // An unwritten component is not a defined blending operand.
+        if (result.written[1] != 15)
+            return std::nullopt;
+        result.source1 = result.colors[1];
+        result.written[1] = 0;
+        result.colors[1] = {};
+        for (Word t = 2; t < Fragment::TargetCount; ++t)
+            if (result.written[t])
+                return std::nullopt;
     }
     const auto depth = ReadTarget(state, invocations, lane, 8);
     if (!depth || depth->written != layout.Components())
