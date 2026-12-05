@@ -90,6 +90,10 @@ public:
         return supports_float64_;
     }
 
+    bool supports_shared_int64_atomics() const {
+        return supports_shared_int64_atomics_;
+    }
+
     ~Runner();
     Runner(const Runner&) = delete;
     Runner& operator=(const Runner&) = delete;
@@ -111,6 +115,7 @@ private:
 
     std::uint32_t max_push_constant_size_ = 128;
     bool supports_float64_ = false;
+    bool supports_shared_int64_atomics_ = false;
 };
 
 } // namespace gcn_test

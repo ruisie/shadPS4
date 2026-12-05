@@ -228,10 +228,15 @@ std::expected<void, ErrorInfo> Runner::initialize() {
         .storageBuffer16BitAccess = VK_TRUE,
         .uniformAndStorageBuffer16BitAccess = VK_TRUE,
     };
+    const auto supported = physical_device_.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                         vk::PhysicalDeviceVulkan12Features>();
+    supports_shared_int64_atomics_ =
+        supported.get<vk::PhysicalDeviceVulkan12Features>().shaderSharedInt64Atomics;
     vk::PhysicalDeviceVulkan12Features v12_feat{
         .pNext = &v11_feat,
         .storageBuffer8BitAccess = VK_TRUE,
         .uniformAndStorageBuffer8BitAccess = VK_TRUE,
+        .shaderSharedInt64Atomics = supports_shared_int64_atomics_,
         .shaderFloat16 = VK_TRUE,
         .shaderInt8 = VK_TRUE,
     };

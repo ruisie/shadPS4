@@ -845,3 +845,68 @@ TEST_F(GcnTest, floor_f64_literal_is_high_dword) {
     EXPECT_EQ(*result_lo, 0U);
     EXPECT_EQ(*result_hi, 0xc0080000U);
 }
+
+using Shader::Gcn::OpcodeDS;
+
+static u64 EncodeDs(OpcodeDS opcode, u32 data = 0, u32 dst = 0, u32 offset = 8) {
+    constexpr u32 address_vgpr = 4;
+    return u64{0xd8000000u | (static_cast<u32>(opcode) << 18) | offset} |
+           (u64{address_vgpr} << 32) | (u64{data} << 40) | (u64{dst} << 56);
+}
+
+TEST_F(GcnTest, lds_wide_atomics_preserve_high_bits_and_return_old_value) {
+    auto runner = gcn_test::Runner::instance().value();
+    if (!runner->supports_shared_int64_atomics()) {
+        GTEST_SKIP() << "shaderSharedInt64Atomics is not supported";
+    }
+
+    struct AtomicCase {
+        OpcodeDS opcode;
+        u64 initial;
+        u64 operand;
+        u64 stored;
+    };
+    constexpr std::array cases{
+        AtomicCase{OpcodeDS::DS_ADD_RTN_U64, 0xffffffffu, 3u, 0x100000002ull},
+        AtomicCase{OpcodeDS::DS_SUB_RTN_U64, 0x100000000ull, 2u, 0xfffffffeu},
+        AtomicCase{OpcodeDS::DS_INC_RTN_U64, 0x100000000ull, 0x100000000ull, 0u},
+        AtomicCase{OpcodeDS::DS_DEC_RTN_U64, 0u, 0x100000004ull, 0x100000004ull},
+        AtomicCase{OpcodeDS::DS_MIN_RTN_I64, 3u, 0x8000000000000004ull, 0x8000000000000004ull},
+        AtomicCase{OpcodeDS::DS_MAX_RTN_I64, 0x8000000000000004ull, 3u, 3u},
+        AtomicCase{OpcodeDS::DS_MIN_RTN_U64, 3u, 0x8000000000000004ull, 3u},
+        AtomicCase{OpcodeDS::DS_MAX_RTN_U64, 3u, 0x8000000000000004ull, 0x8000000000000004ull},
+        AtomicCase{OpcodeDS::DS_AND_RTN_B64, 0xf0f000001f1full, 0xff000000ff00ull, 0xf00000001f00ull},
+        AtomicCase{OpcodeDS::DS_OR_RTN_B64, 0xf000000001ull, 0xf000000002ull, 0xf000000003ull},
+        AtomicCase{OpcodeDS::DS_XOR_RTN_B64, 0xf000000000ull, 0xf100000002ull, 0x100000002ull},
+    };
+
+    for (const auto& [opcode, initial, operand, stored] : cases) {
+        SCOPED_TRACE(static_cast<u32>(opcode));
+        const std::array<u64, 4> instructions{
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::Const0).Get(),
+            EncodeDs(OpcodeDS::DS_WRITE_B64, 0),
+            EncodeDs(opcode, 2, 8),
+            EncodeDs(OpcodeDS::DS_READ_B64, 0, 10),
+        };
+        const auto result = runner->run<std::array<u64, 2>>(
+            TranslateLdsToSpirv(instructions), std::array{initial, operand});
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, (std::array{initial, stored}));
+    }
+}
+
+TEST_F(GcnTest, lds_returning_dword_atomics) {
+    auto runner = gcn_test::Runner::instance().value();
+    const std::array<u64, 6> instructions{
+        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::Const0).Get(),
+        EncodeDs(OpcodeDS::DS_WRITE_B32, 0),
+        EncodeDs(OpcodeDS::DS_MIN_RTN_I32, 1, 8),
+        EncodeDs(OpcodeDS::DS_MAX_RTN_I32, 2, 9),
+        EncodeDs(OpcodeDS::DS_INC_RTN_U32, 2, 10),
+        EncodeDs(OpcodeDS::DS_DEC_RTN_U32, 3, 11),
+    };
+    const auto result = runner->run<std::array<u32, 4>>(
+        TranslateLdsToSpirv(instructions), std::array{1u, 0x80000000u, 7u, 9u});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, (std::array{1u, 0x80000000u, 7u, 0u}));
+}
