@@ -1764,7 +1764,9 @@ static void TestDepthWriteback(Device& device, VkImage image, VkImageView view,
                                VkImageSubresourceRange region, VkExtent2D extent,
                                VkSampleCountFlagBits samples, std::span<const Word> vertex,
                                std::span<const Word> fragment,
-                               Vulkan::VirtualAttachmentSamples& download, Buffer& readback) {
+                               Vulkan::VirtualAttachmentSamples& download, Buffer& readback,
+                               VkFormat format = VK_FORMAT_D32_SFLOAT) {
+    const bool unorm16 = format == VK_FORMAT_D16_UNORM;
     using Vulkan::VirtualDepthWriteback;
     assert(VirtualDepthWriteback::EncodeSample(0x3f800000u, 0u) == 0u);
     assert(VirtualDepthWriteback::EncodeSample(0u, 0x3f800000u) == 0x3f800000u);
@@ -1774,11 +1776,12 @@ static void TestDepthWriteback(Device& device, VkImage image, VkImageView view,
         assert(!VirtualDepthWriteback::EncodeSample(0u, bad));
     VirtualDepthWriteback upload;
     Check(upload.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
-                            vertex, fragment, extent, samples));
+                            vertex, fragment, extent, samples, format));
     const Word count = extent.width * extent.height * samples;
     std::vector<Word> expected(count);
     for (Word i = 0; i < count; ++i)
-        expected[i] = std::bit_cast<Word>(static_cast<float>(i + 1) / 512.f);
+        expected[i] = unorm16 ? (i * 257u + 1u) & 0xffffu
+                              : std::bit_cast<Word>(static_cast<float>(i + 1) / 512.f);
     Buffer input(device, expected);
     assert(!upload.BindBuffer({input.buffer, 0, sizeof(Word)}));
     assert(upload.BindBuffer(input.Descriptor()));
@@ -1813,7 +1816,8 @@ static void TestDepthWriteback(Device& device, VkImage image, VkImageView view,
 
     for (Word i = 0; i < count; ++i) {
         if ((i / samples + i % samples) % 3 == 0) {
-            expected[i] = std::bit_cast<Word>(1.f - static_cast<float>(i + 1) / 512.f);
+            expected[i] = unorm16 ? 0xffffu - expected[i]
+                                  : std::bit_cast<Word>(1.f - static_cast<float>(i + 1) / 512.f);
             input.mapped[i] = expected[i];
         } else {
             input.mapped[i] = VirtualDepthWriteback::PreserveSample;
@@ -1821,13 +1825,15 @@ static void TestDepthWriteback(Device& device, VkImage image, VkImageView view,
     }
     device.ExecuteKernel(record);
     assert(std::equal(expected.begin(), expected.end(), readback.mapped));
-    std::cout << "Multisample D32 writeback comparisons: " << 2 * count << '\n';
+    std::cout << (unorm16 ? "Multisample D16" : "Multisample D32")
+              << " writeback comparisons: " << 2 * count << '\n';
 }
 
 static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, bool depth,
                                   std::span<const Word> vertex = {},
-                                  std::span<const Word> fragment = {}) {
-    const auto format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+                                  std::span<const Word> fragment = {}, bool unorm16 = false) {
+    const auto format = depth ? (unorm16 ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT)
+                              : VK_FORMAT_R8G8B8A8_UNORM;
     const bool writeback = depth && !vertex.empty() && !fragment.empty() && device.depth_upload;
     const VkImageUsageFlags usage =
         depth ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -1844,7 +1850,7 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
                   << " unavailable\n";
         return;
     }
-    constexpr Word width = 11, height = 7;
+    const Word width = unorm16 ? 128u : 11u, height = unorm16 ? 128u : 7u;
     const VkImageCreateInfo image_info{
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, format,
         {width, height, 1}, 1, 1, samples, VK_IMAGE_TILING_OPTIMAL, usage,
@@ -1874,7 +1880,8 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
         std::vector<Word> colors(width * height * samples);
         constexpr float clear_depth = 0.625f;
         for (Word i = 0; i < colors.size(); ++i)
-            colors[i] = depth ? std::bit_cast<Word>(clear_depth) : 0x07131f53u * (i + 1);
+            colors[i] = depth ? (unorm16 ? 40959u : std::bit_cast<Word>(clear_depth))
+                              : 0x07131f53u * (i + 1);
         Buffer buffer(device, colors);
         assert(transfer.BindImage(view, buffer.Descriptor()));
         device.ExecuteKernel([&](VkCommandBuffer cmd) {
@@ -1906,11 +1913,12 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
             return transfer.Record(cmd, {width, height, samples, 0});
         });
         assert(std::equal(colors.begin(), colors.end(), buffer.mapped));
-        std::cout << (depth ? "Multisample D32" : "Multisample RGBA8")
+        std::cout << (depth ? (unorm16 ? "Multisample D16" : "Multisample D32")
+                            : "Multisample RGBA8")
                   << " transfer comparisons: " << colors.size() << '\n';
         if (writeback)
             TestDepthWriteback(device, image, view, region, {width, height}, samples, vertex,
-                               fragment, transfer, buffer);
+                               fragment, transfer, buffer, format);
         else if (!vertex.empty())
             std::cout << "Multisample D32 writeback unavailable\n";
     }
@@ -1923,8 +1931,8 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
                                  std::span<const Word> depth_spirv,
                                  std::span<const Word> vertex,
                                  std::span<const Word> fragment,
-                                 std::span<const Word> depth_fragment) {
-    constexpr VkFormat format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+                                 std::span<const Word> depth_fragment, bool unorm16 = false) {
+    const VkFormat format = unorm16 ? VK_FORMAT_D16_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -1988,7 +1996,8 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
             Check(write_depth.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
                                          vertex, depth_fragment, {width, height}, samples, format));
             std::vector<Word> expected(count, initial_stencil), zeros(count);
-            std::vector<Word> expected_depth(count, std::bit_cast<Word>(initial_depth));
+            std::vector<Word> expected_depth(count, unorm16 ? 40959u :
+                                                           std::bit_cast<Word>(initial_depth));
             Buffer input(device, zeros), stencil_output(device, zeros), depth_output(device, zeros);
             assert(read_stencil.BindImage(stencil_view, stencil_output.Descriptor()));
             assert(read_depth.BindImage(depth_view, depth_output.Descriptor()));
@@ -2059,7 +2068,7 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
             }
             for (Word i = 0; i < count; ++i) {
                 if (i % 3u == 1) {
-                    expected_depth[i] = std::bit_cast<Word>(0.25f);
+                    expected_depth[i] = unorm16 ? 16384u : std::bit_cast<Word>(0.25f);
                     input.mapped[i] = expected_depth[i];
                 } else {
                     input.mapped[i] = Vulkan::VirtualDepthWriteback::PreserveSample;
@@ -2085,7 +2094,8 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
                 return read(cmd);
             });
             compare();
-            std::cout << "Multisample D32S8 stencil and depth comparisons: "
+            std::cout << (unorm16 ? "Multisample D16S8" : "Multisample D32S8")
+                      << " stencil and depth comparisons: "
                       << 8 * count << " (" << sample_count << " samples)\n";
         }
         vkDestroyImageView(device.device, depth_view, nullptr);
@@ -2096,7 +2106,7 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
 }
 
 int main(int argc, char** argv) {
-    assert((argc >= 4 && argc <= 6) || argc == 8 || argc == 10);
+    assert((argc >= 4 && argc <= 6) || argc == 8 || argc == 10 || argc == 12);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
     const auto merger_spirv = ReadSpirv(argv[3]);
@@ -2107,9 +2117,15 @@ int main(int argc, char** argv) {
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true);
     if (argc >= 8)
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true, ReadSpirv(argv[6]), ReadSpirv(argv[7]));
-    if (argc == 10)
+    if (argc >= 10)
         TestStencilWriteback(device, ReadSpirv(argv[8]), ReadSpirv(argv[5]), ReadSpirv(argv[6]),
                              ReadSpirv(argv[9]), ReadSpirv(argv[7]));
+    if (argc == 12) {
+        TestAttachmentSamples(device, ReadSpirv(argv[10]), true, ReadSpirv(argv[6]),
+                              ReadSpirv(argv[11]), true);
+        TestStencilWriteback(device, ReadSpirv(argv[8]), ReadSpirv(argv[10]), ReadSpirv(argv[6]),
+                             ReadSpirv(argv[9]), ReadSpirv(argv[11]), true);
+    }
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;
