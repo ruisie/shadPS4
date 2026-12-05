@@ -139,10 +139,11 @@ enabled. The [Virtual Wave Reference workflow](https://github.com/ruisie/shadPS4
 passed. The associated [Build and Release run](https://github.com/ruisie/shadPS4/actions/runs/47525467199)
 tracks the Linux, Windows and macOS build and test jobs for this revision.
 
-At `9864a1c0`, all 105 focused GCN tests passed. The relinked Linux executable ran CLI help.
-The local CTest rerun passed 624 cases and skipped eight with `NetLib.UnixDatagramSockets`
+At `9864a1c0`, all 105 focused GCN tests passed. The Linux executable was relinked after
+recompiling the changed renderer and scalar translator with GCC and Clang 19. Both binaries ran
+CLI help. The local CTest rerun passed 624 cases and skipped eight with `NetLib.UnixDatagramSockets`
 excluded for the socket restriction above. The [Vulkan reference run](https://github.com/ruisie/shadPS4/actions/runs/47526490439)
-and the [cross-platform run](https://github.com/ruisie/shadPS4/actions/runs/47526490415)
-track GitHub verification of this code revision.
+and the Ubuntu, macOS and Windows C++ test jobs in the
+[cross-platform run](https://github.com/ruisie/shadPS4/actions/runs/47526490415) passed.
 
 The profiles and fallback conditions are described in the [detailed design](gpu_remaining_detailed_design.md#experimental-renderer-entry-point). Software Vulkan exercises the private draw stages, coverage, ordering and sample transfers. PM4 capture replay on PS4 and graphics results and performance on GTX 1660 Ti still require hardware access. EQAA in particular needs a verified mapping from coverage samples to stored fragments, including FMASK and the guest sample order. Exact guest wave assignment, texture precision and game regressions remain open.
