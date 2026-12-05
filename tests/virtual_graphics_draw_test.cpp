@@ -126,6 +126,46 @@ int main() {
     assert(result.sample_events==256&&result.passed==256);
     const F::RawColor expected{64,191,128,255};
     for(const auto& pixel:framebuffer)assert(pixel.colors[0]==expected&&pixel.depth==bits(0.5f));
+    auto next_vs = std::to_array(vs);
+    next_vs[9] = {Op::VMove, 8, 0, 1};
+    const Word next_user[] = {bits(1.f)};
+    const R::VertexStage next_vertex{next_vs, next_user, parameters, 3, 1, 2};
+    const R::TriangleDrawSubmission draws[] = {{plan, vertex}, {plan, next_vertex}};
+    auto batch_frame = framebuffer;
+    for (auto& sample : batch_frame)
+        sample.depth = bits(1.f);
+    auto batch_merger = merger;
+    batch_merger.depth_compare = F::Compare::LessEqual;
+    const auto batch = R::ExecuteTriangleDrawBatch(draws, fragment, raster, batch_merger,
+                                                  batch_frame, backend);
+    assert(batch.status == R::DrawStatus::Success && batch.vertex_waves == 2 &&
+           batch.sample_events == 512 && batch.passed == 512);
+    for (const auto& sample : batch_frame)
+        assert(sample.colors[0] == (F::RawColor{255, 191, 128, 255}));
+
+    const auto before_failure = batch_frame;
+    auto undefined_vertex = next_vertex;
+    undefined_vertex.user_data = {};
+    const R::TriangleDrawSubmission invalid_draws[] = {{plan, vertex}, {plan, undefined_vertex}};
+    assert(R::ExecuteTriangleDrawBatch(invalid_draws, fragment, raster, batch_merger,
+                                      batch_frame, backend)
+               .status == R::DrawStatus::ShaderFailed);
+    R::DrawLimits batch_limits;
+    batch_limits.events = 511;
+    assert(R::ExecuteTriangleDrawBatch(draws, fragment, raster, batch_merger,
+                                      batch_frame, backend, batch_limits)
+               .status == R::DrawStatus::CapacityExceeded);
+    batch_limits.events = 512;
+    batch_limits.vertices = plan.vertices.size() * 2 - 1;
+    assert(R::ExecuteTriangleDrawBatch(draws, fragment, raster, batch_merger,
+                                      batch_frame, backend, batch_limits)
+               .status == R::DrawStatus::CapacityExceeded);
+    for (std::size_t i = 0; i < batch_frame.size(); ++i) {
+        assert(batch_frame[i].colors == before_failure[i].colors);
+        assert(batch_frame[i].depth == before_failure[i].depth);
+        assert(batch_frame[i].stencil == before_failure[i].stencil);
+    }
+
     // Explicit MRTZ depth and sample mask: only samples 0 and 2 may write.
     const Instruction fs_mrtz[] = {
         {Op::VImm, 0, 0, 0, bits(0.125f)},

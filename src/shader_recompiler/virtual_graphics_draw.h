@@ -576,12 +576,13 @@ struct CpuDrawBackend {
 };
 
 template <typename Backend>
-DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
+DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                     std::span<const Tessellation::ReplayPrimitive> primitives,
                                     const FragmentStage& fs, const DrawRasterState& raster,
                                     const Fragment::MergerState& merger,
-                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
-                                    DrawLimits limits = {}) {
+                                    std::size_t framebuffer_size, Backend& backend,
+                                    std::vector<Fragment::OrderedSampleEvent>& events,
+                                    Word& quad_count, DrawLimits limits) {
     if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
@@ -591,8 +592,8 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
         raster.width > Fragment::CoordLimit / Fragment::Subpixel ||
         raster.height > Fragment::CoordLimit / Fragment::Subpixel ||
         (raster.sample_mask & ~((1u << samples) - 1)) ||
-        std::uint64_t{raster.width} * raster.height * samples != framebuffer.size() ||
-        framebuffer.size() > limits.samples || !Fragment::ValidState(merger) ||
+        std::uint64_t{raster.width} * raster.height * samples != framebuffer_size ||
+        framebuffer_size > limits.samples || !Fragment::ValidState(merger) ||
         raster.scissor.left > raster.scissor.right || raster.scissor.top > raster.scissor.bottom)
         return {DrawStatus::InvalidInput};
     for (const auto& p : raster.samples)
@@ -607,8 +608,6 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
     if (scissor.left >= scissor.right || scissor.top >= scissor.bottom)
         return {};
     DrawResult result;
-    Word quad_count = 0;
-    std::vector<Fragment::OrderedSampleEvent> events;
     for (const auto& primitive : primitives) {
         std::array<VertexOutput, 3> original;
         if (primitive.corners != 3 || primitive.provoking_slot >= 3)
@@ -718,6 +717,16 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
             }
         }
     }
+    return result;
+}
+
+template <typename Backend>
+DrawResult CommitTriangleFragments(const Fragment::MergerState& merger,
+                                   std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                   std::span<const Fragment::OrderedSampleEvent> events,
+                                   DrawResult result) {
+    if (result.status != DrawStatus::Success || events.empty())
+        return result;
     // Backend may fail after inspecting data: protect original attachments
     // even if its implementation does not offer a transactional commit.
     std::vector<Fragment::SampleState> next(framebuffer.begin(), framebuffer.end());
@@ -728,6 +737,21 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
     result.sample_events = events.size();
     result.passed = merged.passed;
     return result;
+}
+
+template <typename Backend>
+DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
+                                    std::span<const Tessellation::ReplayPrimitive> primitives,
+                                    const FragmentStage& fs, const DrawRasterState& raster,
+                                    const Fragment::MergerState& merger,
+                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                    DrawLimits limits = {}) {
+    Word quad_count = 0;
+    std::vector<Fragment::OrderedSampleEvent> events;
+    const auto result =
+        CollectTriangleFragments(outputs, primitives, fs, raster, merger, framebuffer.size(),
+                                 backend, events, quad_count, limits);
+    return CommitTriangleFragments(merger, framebuffer, backend, events, result);
 }
 
 struct VertexEvaluation {
@@ -801,6 +825,37 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
                                            framebuffer, backend, limits);
     result.vertex_waves = evaluated.waves;
     return result;
+}
+
+struct TriangleDrawSubmission {
+    const TriangleDrawPlan& plan;
+    VertexStage vertex;
+};
+
+template <typename Backend>
+DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draws,
+                                    const FragmentStage& fs, const DrawRasterState& raster,
+                                    const Fragment::MergerState& merger,
+                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                    DrawLimits limits = {}) {
+    Word quad_count = 0;
+    DrawResult result;
+    std::vector<Fragment::OrderedSampleEvent> events;
+    for (const auto& [plan, vertex] : draws) {
+        const auto evaluated = EvaluateVertexStage(plan, vertex, backend, limits);
+        if (evaluated.status != DrawStatus::Success)
+            return {evaluated.status};
+        const auto draw =
+            CollectTriangleFragments(evaluated.outputs, plan.primitives, fs, raster, merger,
+                                     framebuffer.size(), backend, events, quad_count, limits);
+        if (draw.status != DrawStatus::Success)
+            return draw;
+        result.vertex_waves += evaluated.waves;
+        result.fragment_waves += draw.fragment_waves;
+        limits.vertices -= plan.vertices.size();
+        limits.primitives -= plan.primitives.size();
+    }
+    return CommitTriangleFragments(merger, framebuffer, backend, events, result);
 }
 
 // Explicit normalized geometry stage. Triangle strips are expanded in invocation
