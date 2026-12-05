@@ -167,6 +167,15 @@ LDS ordering and preserves both dwords at width 64. Tests check wraparound, retu
 two active lanes targeting the same address. Storage fallback execution and PS4 arbitration still
 need separate comparisons.
 
+### Storage-image atomic subtraction
+
+`IMAGE_ATOMIC_SUB` subtracts DATA from the addressed 32-bit integer texel modulo 2³². Native
+translation negates the operand modulo 2³² and uses the existing storage-image atomic add. The
+atomic returns the original texel and the guest destination is written when GLC is set. Virtual
+compute uses the same subtraction in the storage-image transaction. Active lanes targeting the
+same texel are serialized in the established lane order. Tests cover wraparound, optional return,
+and competing lanes. PS4 arbitration remains a hardware comparison requirement.
+
 ### Experimental renderer entry point
 
 #### Single-record indirect draws

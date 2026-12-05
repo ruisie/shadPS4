@@ -1360,10 +1360,14 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
         wave.SetVector(1,lane,0);
         wave.SetVector(2,lane,10+lane%2);
         wave.SetVector(3,lane,1);
+        wave.SetVector(5, lane, 8);
+        wave.SetVector(6, lane, 3);
     }
     const Instruction code[] = {
         {Op::ImageStore2D,2,0,0,1},
         {Op::ImageAtomic2D,3,0,0,Word(AtomicFunction::Add)|16u},
+        {Op::ImageAtomic2D,5,0,0,Word(AtomicFunction::Sub)|16u},
+        {Op::ImageAtomic2D,6,0,0,Word(AtomicFunction::Sub)},
         {Op::ImageLoad2D,4,0,0,1},{Op::Halt}};
     Word data[]={2,1,0,0,0,1,0,0,0,1};
     const Gpu::RawBinding bindings[] = {
@@ -1379,10 +1383,12 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
     assert(group.Run(code,8,std::span{views})==Status::Halted);
     auto expected=Gpu::PackWorkgroup(4,group,Status::Halted);
     assert(Gpu::AppendRawBuffers(expected,bindings,data));
-    device.Execute(vm,{Gpu::AbiVersion,1,4,0,4,8,10,0,2});
+    device.Execute(vm,{Gpu::AbiVersion,1,4,0,std::size(code),8,10,0,2});
     assert(std::equal(expected.begin(),expected.end(),state.mapped));
-    assert(data[2]==12&&data[6]==13&&wave.vgpr[3][0]==10&&wave.vgpr[3][2]==11);
-    assert(wave.vgpr[4][0]==12&&wave.vgpr[4][1]==13);
+    assert(wave.vgpr[3][0] == 10 && wave.vgpr[3][2] == 11);
+    assert(wave.vgpr[5][0] == 12 && wave.vgpr[5][2] == 4 && wave.vgpr[6][2] == 3);
+    assert(data[2] == 0xfffffff6u && data[6] == 0xfffffff7u);
+    assert(wave.vgpr[4][0] == data[2] && wave.vgpr[4][1] == data[6]);
     return 1;
 }
 

@@ -11,6 +11,11 @@
 
 #include "gcn_test_runner.hpp"
 #include "instructions.hpp"
+#include "shader_recompiler/frontend/decode.h"
+#include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/profile.h"
+#include "shader_recompiler/recompiler.h"
+#include "shader_recompiler/runtime_info.h"
 #include "translator.hpp"
 #include "video_core/amdgpu/regs_shader.h"
 
@@ -980,6 +985,37 @@ static u64 EncodeDs(OpcodeDS opcode, u32 data = 0, u32 dst = 0, u32 offset = 8) 
     constexpr u32 address_vgpr = 4;
     return u64{0xd8000000u | (static_cast<u32>(opcode) << 18) | offset} |
            (u64{address_vgpr} << 32) | (u64{data} << 40) | (u64{dst} << 56);
+}
+
+TEST_F(GcnTest, image_atomic_subtract_uses_one_atomic_add_with_negated_operand) {
+    using namespace Shader;
+    const u32 raw[] = {0xf0483100u, 0x00000200u};
+    Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+    Gcn::GcnDecodeContext decoder;
+    const auto decoded = decoder.decodeInstruction(slice);
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    info.sw_stage = SwStage::Compute;
+    RuntimeInfo runtime{};
+    runtime.Initialize(HwStage::Compute, SwStage::Compute);
+    const Profile profile{};
+    Pools pools{};
+    auto* block = pools.block_pool.Create(pools.inst_pool);
+    Gcn::Translator translator(info, runtime, profile);
+    translator.EmitPrologue(block);
+    translator.TranslateInstruction(decoded);
+
+    const auto& instructions = block->Instructions();
+    const auto is_atomic_add = [](const IR::Inst& inst) {
+        return inst.GetOpcode() == IR::Opcode::ImageAtomicIAdd32;
+    };
+    const auto atomic = std::ranges::find_if(instructions, is_atomic_add);
+    ASSERT_NE(atomic, instructions.end());
+    EXPECT_EQ(std::ranges::count_if(instructions, is_atomic_add), 1);
+    const auto* delta = atomic->Arg(2).Inst();
+    ASSERT_NE(delta, nullptr);
+    EXPECT_EQ(delta->GetOpcode(), IR::Opcode::ISub32);
+    EXPECT_EQ(delta->Arg(0).U32(), 0u);
 }
 
 TEST_F(GcnTest, data_share_nop_leaves_registers_unmodified_without_lds) {

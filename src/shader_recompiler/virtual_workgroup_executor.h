@@ -751,7 +751,7 @@ private:
         const Word count = atomic ? (cmp ? 2u : 1u) : (inst.imm == 15 ? 4u : 1u);
         if (inst.a >= VectorRegisters - 1 || inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (inst.imm > 31 || static_cast<Word>(fn) > 10 || fn == AtomicFunction::Sub)
+            (atomic ? (inst.imm > 31 || static_cast<Word>(fn) > 10)
                     : (inst.imm != 1 && inst.imm != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec;

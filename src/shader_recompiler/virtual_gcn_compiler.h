@@ -2044,6 +2044,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_ATOMIC_SWAP:
         case Opcode::IMAGE_ATOMIC_CMPSWAP:
         case Opcode::IMAGE_ATOMIC_ADD:
+        case Opcode::IMAGE_ATOMIC_SUB:
         case Opcode::IMAGE_ATOMIC_SMIN:
         case Opcode::IMAGE_ATOMIC_UMIN:
         case Opcode::IMAGE_ATOMIC_SMAX:
@@ -2076,6 +2077,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::IMAGE_ATOMIC_ADD:
                 fn = AtomicFunction::Add;
+                break;
+            case Opcode::IMAGE_ATOMIC_SUB:
+                fn = AtomicFunction::Sub;
                 break;
             case Opcode::IMAGE_ATOMIC_SMIN:
                 fn = AtomicFunction::MinS;

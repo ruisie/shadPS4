@@ -147,6 +147,8 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return IMAGE_ATOMIC(AtomicOp::CmpSwap, inst);
     case Opcode::IMAGE_ATOMIC_ADD:
         return IMAGE_ATOMIC(AtomicOp::Add, inst);
+    case Opcode::IMAGE_ATOMIC_SUB:
+        return IMAGE_ATOMIC(AtomicOp::Sub, inst);
     case Opcode::IMAGE_ATOMIC_SMIN:
         return IMAGE_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::IMAGE_ATOMIC_UMIN:
@@ -580,6 +582,8 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
         }
         case AtomicOp::Add:
             return ir.ImageAtomicIAdd(handle, body, value, info);
+        case AtomicOp::Sub:
+            return ir.ImageAtomicIAdd(handle, body, ir.ISub(ir.Imm32(0u), IR::U32{value}), info);
         case AtomicOp::Smin:
             return ir.ImageAtomicIMin(handle, body, value, true, info);
         case AtomicOp::Umin:

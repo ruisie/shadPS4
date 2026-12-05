@@ -210,6 +210,39 @@ TEST(VirtualGcn, DecodesImageLoadAndCompactsDmask) {
     EXPECT_EQ(wave.vgpr[3][0],30u);
 }
 
+TEST(VirtualGcn, DecodesImageAtomicSubtractWithOptionalOldValue) {
+    using namespace Shader::Gcn;
+    for (const bool returns : {false, true}) {
+        const u32 raw[] = {0xf0481100u | (returns ? 0x2000u : 0u), 0x00000200u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode, Opcode::IMAGE_ATOMIC_SUB);
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.write_image_mask, 1u);
+        EXPECT_EQ(program.code[0].op, Op::ImageAtomic2D);
+        EXPECT_EQ(program.code[0].imm,
+                  static_cast<Word>(AtomicFunction::Sub) | (returns ? 16u : 0u));
+
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < 8; ++sgpr)
+            wave.SetScalar(sgpr, sgpr + 1);
+        wave.SetVector(0, 0, 0);
+        wave.SetVector(1, 0, 0);
+        wave.SetVector(2, 0, 5);
+        Word data[] = {1, 1, 3, 0, 0, 1};
+        RawBufferView bindings[] = {
+            {{1, 2, 3, 4}, data, 0, ResourceKind::ImageWriteLow},
+            {{5, 6, 7, 8}, data, 4, ResourceKind::ImageWriteHigh},
+        };
+        ASSERT_EQ(group.Run(program.code, 4, std::span{bindings}), Status::Halted);
+        EXPECT_EQ(data[2], 0xfffffffeu);
+        EXPECT_EQ(wave.vgpr[2][0], returns ? 3u : 5u);
+    }
+}
+
 TEST(VirtualGcn, DecodesExplicitLevelZeroTextureSample) {
     using namespace Shader::Gcn;
     const u32 raw[] = {0xF09C0F00u,0x00400200u,0xBF810000u};

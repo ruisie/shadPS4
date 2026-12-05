@@ -827,7 +827,7 @@ IMAGE_GET_RESINFO,MIMG,14,VectorMemory,,src/shader_recompiler/frontend/translate
 IMAGE_ATOMIC_SWAP,MIMG,15,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_ATOMIC_CMPSWAP,MIMG,16,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_ATOMIC_ADD,MIMG,17,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
-IMAGE_ATOMIC_SUB,MIMG,18,VectorMemory,,,,
+IMAGE_ATOMIC_SUB,MIMG,18,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 IMAGE_ATOMIC_SMIN,MIMG,20,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_ATOMIC_UMIN,MIMG,21,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_ATOMIC_SMAX,MIMG,22,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
