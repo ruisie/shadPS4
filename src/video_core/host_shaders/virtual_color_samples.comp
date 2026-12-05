@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, rgba8) uniform image2DMS target;
+layout(std430, set = 0, binding = 1) buffer Samples { uint colors[]; };
+layout(push_constant) uniform Transfer {
+    uint width;
+    uint height;
+    uint samples;
+    uint upload;
+} params;
+
+void main() {
+    uint pixel = gl_GlobalInvocationID.x;
+    if (pixel >= params.width * params.height)
+        return;
+    ivec2 position = ivec2(pixel % params.width, pixel / params.width);
+    for (uint s = 0; s < params.samples; ++s) {
+        uint index = pixel * params.samples + s;
+        if (params.upload != 0u)
+            imageStore(target, position, int(s), unpackUnorm4x8(colors[index]));
+        else
+            colors[index] = packUnorm4x8(imageLoad(target, position, int(s)));
+    }
+}

@@ -11,6 +11,7 @@
 #include "shader_recompiler/tessellation_geometry.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_stage_replay.h"
+#include "video_core/renderer_vulkan/vk_virtual_color_samples.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
@@ -35,6 +36,7 @@ struct Device {
     VkFence fence{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
+    VkBool32 storage_msaa{};
 
     Device() {
         const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "virtual-wave-test",
@@ -70,8 +72,13 @@ struct Device {
         const float priority = 1.0f;
         const VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0,
                                          family, 1, &priority};
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(physical, &supported);
+        storage_msaa = supported.shaderStorageImageMultisample;
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.shaderStorageImageMultisample = storage_msaa;
         const VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci,
-                                     0, nullptr, 0, nullptr, nullptr};
+                                     0, nullptr, 0, nullptr, &enabled};
         Check(vkCreateDevice(physical, &dci, nullptr, &device));
         vkGetDeviceQueue(device, family, 0, &queue);
         const VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -1462,12 +1469,78 @@ static std::vector<Word> ReadSpirv(const char* path) {
     return spirv;
 }
 
+static void TestColorSamples(Device& device, std::span<const Word> spirv) {
+    constexpr auto format = VK_FORMAT_R8G8B8A8_UNORM;
+    constexpr auto usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    constexpr auto samples = VK_SAMPLE_COUNT_4_BIT;
+    VkImageFormatProperties supported{};
+    if (!device.storage_msaa ||
+        vkGetPhysicalDeviceImageFormatProperties(device.physical, format, VK_IMAGE_TYPE_2D,
+                                                 VK_IMAGE_TILING_OPTIMAL, usage, 0,
+                                                 &supported) != VK_SUCCESS ||
+        !(supported.sampleCounts & samples)) {
+        std::cout << "RGBA8 multisample storage image unavailable\n";
+        return;
+    }
+    constexpr Word width = 11, height = 7;
+    const VkImageCreateInfo image_info{
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, format,
+        {width, height, 1}, 1, 1, samples, VK_IMAGE_TILING_OPTIMAL, usage,
+        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImage image{};
+    VkDeviceMemory memory{};
+    VkImageView view{};
+    Check(vkCreateImage(device.device, &image_info, nullptr, &image));
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device.device, image, &requirements);
+    assert(requirements.memoryTypeBits != 0);
+    const VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+                                        requirements.size,
+                                        static_cast<Word>(
+                                            std::countr_zero(requirements.memoryTypeBits))};
+    Check(vkAllocateMemory(device.device, &allocate, nullptr, &memory));
+    Check(vkBindImageMemory(device.device, image, memory, 0));
+    const VkImageSubresourceRange region{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr,
+                                          0, image, VK_IMAGE_VIEW_TYPE_2D, format, {}, region};
+    Check(vkCreateImageView(device.device, &view_info, nullptr, &view));
+    {
+        Vulkan::VirtualColorSamples transfer;
+        Check(transfer.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
+        std::vector<Word> colors(width * height * samples);
+        for (Word i = 0; i < colors.size(); ++i)
+            colors[i] = 0x07131f53u * (i + 1);
+        Buffer buffer(device, colors);
+        assert(transfer.BindImage(view, buffer.Descriptor()));
+        device.ExecuteKernel([&](VkCommandBuffer cmd) {
+            const VkImageMemoryBarrier init{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, region};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                                 1, &init);
+            return transfer.Record(cmd, {width, height, samples, 1});
+        });
+        std::fill_n(buffer.mapped, colors.size(), 0);
+        device.ExecuteKernel([&](VkCommandBuffer cmd) {
+            return transfer.Record(cmd, {width, height, samples, 0});
+        });
+        assert(std::equal(colors.begin(), colors.end(), buffer.mapped));
+        std::cout << "Multisample RGBA8 transfer comparisons: " << colors.size() << '\n';
+    }
+    vkDestroyImageView(device.device, view, nullptr);
+    vkDestroyImage(device.device, image, nullptr);
+    vkFreeMemory(device.device, memory, nullptr);
+}
+
 int main(int argc, char** argv) {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 5);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
     const auto merger_spirv = ReadSpirv(argv[3]);
     Device device;
+    if (argc == 5)
+        TestColorSamples(device, ReadSpirv(argv[4]));
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;
