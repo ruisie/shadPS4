@@ -1110,6 +1110,91 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     while (wait() != vk::Result::eSuccess) {
+        if (result == vk::Result::eErrorDeviceLost) {
+            LOG_ERROR(Render_Vulkan, "[GPU_FAULT] Present fence returned VK_ERROR_DEVICE_LOST");
+            if (instance.IsDeviceFaultReportingEnabled()) {
+                const VkDevice raw_device = static_cast<VkDevice>(device);
+                const auto get_fault_info = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
+                    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(raw_device,
+                                                                      "vkGetDeviceFaultInfoEXT"));
+                if (get_fault_info) {
+                    VkDeviceFaultCountsEXT counts{};
+                    counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+                    const VkResult count_result = get_fault_info(raw_device, &counts, nullptr);
+                    LOG_ERROR(Render_Vulkan,
+                              "[GPU_FAULT] count_result={} addresses={} vendor_infos={} binary={}",
+                              static_cast<int>(count_result), counts.addressInfoCount,
+                              counts.vendorInfoCount, counts.vendorBinarySize);
+                    if (count_result == VK_SUCCESS) {
+                        // Avoid unbounded memory allocations while the GPU is in a lost state.
+                        std::vector<VkDeviceFaultAddressInfoEXT> addresses(
+                            std::min(counts.addressInfoCount, 64u));
+                        std::vector<VkDeviceFaultVendorInfoEXT> vendors(
+                            std::min(counts.vendorInfoCount, 16u));
+                        counts.addressInfoCount = static_cast<u32>(addresses.size());
+                        counts.vendorInfoCount = static_cast<u32>(vendors.size());
+                        // Request the full optional NVIDIA/vendor crash dump when supported.
+                        // Keep the dump bounded in case the device reports a corrupt size.
+                        constexpr size_t MaxVendorDumpSize = 4 * 1024 * 1024;
+                        const size_t vendor_size = instance.IsDeviceFaultVendorBinaryEnabled()
+                                                       ? std::min(static_cast<size_t>(counts.vendorBinarySize),
+                                                                  MaxVendorDumpSize)
+                                                       : 0;
+                        std::vector<u8> vendor_binary(vendor_size);
+                        counts.vendorBinarySize = vendor_binary.size();
+
+                        VkDeviceFaultInfoEXT fault_info{};
+                        fault_info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+                        fault_info.pAddressInfos = addresses.data();
+                        fault_info.pVendorInfos = vendors.data();
+                        fault_info.pVendorBinaryData =
+                            vendor_binary.empty() ? nullptr : vendor_binary.data();
+                        const VkResult fault_result =
+                            get_fault_info(raw_device, &counts, &fault_info);
+                        LOG_ERROR(Render_Vulkan, "[GPU_FAULT] detail_result={} description={}",
+                                  static_cast<int>(fault_result), fault_info.description);
+                        if (fault_result == VK_SUCCESS || fault_result == VK_INCOMPLETE) {
+                            if (!vendor_binary.empty()) {
+                                const size_t bytes_to_save = std::min(
+                                    vendor_binary.size(), static_cast<size_t>(counts.vendorBinarySize));
+                                const auto dump_path =
+                                    Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
+                                    "vk_device_fault.bin";
+                                std::ofstream dump{dump_path, std::ios::binary};
+                                if (dump.is_open()) {
+                                    dump.write(reinterpret_cast<const char*>(vendor_binary.data()),
+                                               static_cast<std::streamsize>(bytes_to_save));
+                                    LOG_ERROR(Render_Vulkan,
+                                              "[GPU_FAULT] Saved {} vendor diagnostic bytes to {}",
+                                              bytes_to_save, dump_path.string());
+                                } else {
+                                    LOG_ERROR(Render_Vulkan,
+                                              "[GPU_FAULT] Could not save GPU diagnostic binary");
+                                }
+                            }
+                            for (u32 i = 0; i < counts.addressInfoCount; ++i) {
+                                const auto& address = addresses[i];
+                                LOG_ERROR(Render_Vulkan,
+                                          "[GPU_FAULT] address_type={} (4=unknown instruction pointer) address={:#x} precision={}",
+                                          static_cast<u32>(address.addressType),
+                                          address.reportedAddress, address.addressPrecision);
+                            }
+                            for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
+                                const auto& vendor = vendors[i];
+                                LOG_ERROR(Render_Vulkan,
+                                          "[GPU_FAULT] vendor={} code={:#x} data={:#x}",
+                                          vendor.description, vendor.vendorFaultCode,
+                                          vendor.vendorFaultData);
+                            }
+                        }
+                    }
+                } else {
+                    LOG_ERROR(Render_Vulkan, "[GPU_FAULT] vkGetDeviceFaultInfoEXT unavailable");
+                }
+            } else {
+                LOG_ERROR(Render_Vulkan, "[GPU_FAULT] Device fault reporting not supported");
+            }
+        }
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
         // Retry if the waiting times out

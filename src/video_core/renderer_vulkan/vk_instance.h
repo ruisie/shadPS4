@@ -380,6 +380,16 @@ public:
         return vk11_props.maxMemoryAllocationSize;
     }
 
+    /// Returns whether VK_EXT_device_fault reporting is enabled for this device.
+    bool IsDeviceFaultReportingEnabled() const {
+        return device_fault;
+    }
+
+    /// Returns whether vendor-specific GPU crash dumps are supported and enabled.
+    bool IsDeviceFaultVendorBinaryEnabled() const {
+        return device_fault_vendor_binary;
+    }
+
     /// Returns the vulkan 1.2 physical device properties.
     const vk::PhysicalDeviceVulkan12Properties& GetVk12Properties() const noexcept {
         return vk12_props;
@@ -553,6 +563,8 @@ private:
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};
+    bool device_fault{};
+    bool device_fault_vendor_binary{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};

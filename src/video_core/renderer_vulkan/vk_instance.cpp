@@ -220,7 +220,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR>();
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
+        vk::PhysicalDeviceFaultFeaturesEXT>();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -366,6 +367,13 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- shaderSubgroupClock: {}",
                  shader_clock_features.shaderSubgroupClock);
     }
+    // Capture GPU fault details without requiring a local Vulkan SDK or validation layer.
+    const auto fault_features = feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>();
+    device_fault = fault_features.deviceFault && add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    device_fault_vendor_binary = device_fault && fault_features.deviceFaultVendorBinary;
+    LOG_INFO(Render_Vulkan, "[GPU_FAULT] VK_EXT_device_fault enabled: {}, vendor binary: {}",
+             device_fault, device_fault_vendor_binary);
+
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
 
@@ -548,6 +556,10 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderClockFeaturesKHR{
             .shaderSubgroupClock = shader_clock_features.shaderSubgroupClock,
         },
+        vk::PhysicalDeviceFaultFeaturesEXT{
+            .deviceFault = fault_features.deviceFault,
+            .deviceFaultVendorBinary = device_fault_vendor_binary,
+        },
     };
 
     if (!custom_border_color) {
@@ -601,6 +613,9 @@ bool Instance::CreateDevice() {
     }
     if (!shader_clock) {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
+    }
+    if (!device_fault) {
+        device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
