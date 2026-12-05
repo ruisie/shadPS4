@@ -258,7 +258,7 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
                                (attr.target == exp.target && attr.component == component);
                     }))
                     return std::nullopt;
-                attributes.push_back({offset, exp.target, component});
+                attributes.push_back({offset, static_cast<Word>(exp.target), component});
             }
             break;
         }

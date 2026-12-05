@@ -342,3 +342,21 @@ TEST(VirtualGcn, DecodesRawIndexedBufferLoadStore) {
     EXPECT_EQ(program.code[1].op, Op::BufferWrite32);
     EXPECT_EQ(program.code[0].imm, 4096u);
 }
+
+TEST(VirtualGcn, GeometryCopyPreservesHighestParameterExportTarget) {
+    using namespace Shader::Gcn;
+    // buffer_load_dword v1 with byte offset 8, exp param31.x v1, s_endpgm.
+    const u32 raw[] = {0xe0302008u, 0x80000100u, 0xf8000bf1u, 1u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd()) {
+        decoded.push_back(decoder.decodeInstruction(slice));
+    }
+    auto attributes = ParseVirtualGeometryCopy(decoded);
+    ASSERT_TRUE(attributes);
+    ASSERT_EQ(attributes->size(), 1u);
+    EXPECT_EQ(attributes->front().byte_offset, 8u);
+    EXPECT_EQ(attributes->front().target, 63u);
+    EXPECT_EQ(attributes->front().component, 0u);
+}
