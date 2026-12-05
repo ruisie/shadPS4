@@ -486,6 +486,25 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             break;
         }
+        case Opcode::S_MOVRELS_B32:
+        case Opcode::S_MOVRELS_B64:
+        case Opcode::S_MOVRELD_B32:
+        case Opcode::S_MOVRELD_B64: {
+            const bool pair=inst.opcode==Opcode::S_MOVRELS_B64||inst.opcode==Opcode::S_MOVRELD_B64;
+            const bool source=inst.opcode==Opcode::S_MOVRELS_B32||inst.opcode==Opcode::S_MOVRELS_B64;
+            if(pair?(!Pair(dst)||!Pair(a)):(!Scalar(dst)||!Scalar(a)))return bad();
+            op={Op::RelativeMove,dst.code,a.code,0,Word(source?2:4)|(pair?8u:0u)};
+            break;
+        }
+        case Opcode::V_MOVRELS_B32:
+        case Opcode::V_MOVRELD_B32:
+        case Opcode::V_MOVRELSD_B32: {
+            if(!Vector(dst)||!Vector(a))return bad();
+            const Word flags=inst.opcode==Opcode::V_MOVRELS_B32?3u:
+                inst.opcode==Opcode::V_MOVRELD_B32?5u:7u;
+            op={Op::RelativeMove,dst.code,a.code,0,flags};
+            break;
+        }
         case Opcode::S_MOV_B32: {
             const auto imm = Immediate(a);
             const auto source_special = MaskWord(a), dest_special = MaskWord(dst);

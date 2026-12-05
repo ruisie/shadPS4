@@ -146,6 +146,7 @@ enum class Op : std::uint8_t {
     Int64Compare,
     Vector64Shift,
     Vector64Mad,
+    RelativeMove,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1273,6 +1274,31 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 binary?read(i.b,bv,lane):0,static_cast<Word>(i.imm>>5));
             s.SetVector(i.dst,lane,static_cast<Word>(value));
             s.SetVector(i.dst+1,lane,static_cast<Word>(value>>32));
+        }
+        return next();
+    }
+    case Op::RelativeMove: {
+        const bool vector=(i.imm&1u)!=0,source=(i.imm&2u)!=0,
+                   dest=(i.imm&4u)!=0,pair=(i.imm&8u)!=0;
+        const Word limit=vector?256u:104u, width=pair?2u:1u;
+        if(i.imm>=16u||i.b||(!source&&!dest)||(vector&&pair)||
+           (!vector&&source&&dest)||i.dst>limit-width||i.a>limit-width||
+           (pair&&((i.a|i.dst)&1u)))return Status::InvalidProgram;
+        if(vector&&!active)return next();
+        if(!s.m0_defined||(pair&&(s.m0&1u)))return Status::UndefinedInput;
+        // Check before addition, including overflow and special SGPR ranges.
+        if((source&&s.m0>limit-width-i.a)||(dest&&s.m0>limit-width-i.dst))
+            return Status::UndefinedInput;
+        const Word src=i.a+(source?s.m0:0u),dst=i.dst+(dest?s.m0:0u);
+        if(vector){
+            if(!vd(src,active))return Status::UndefinedInput;
+            for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane))
+                s.SetVector(dst,lane,s.vgpr[src][lane]);
+        }else{
+            if(!sd(src)||(pair&&!sd(src+1)))return Status::UndefinedInput;
+            const Word lo=s.sgpr[src],hi=pair?s.sgpr[src+1]:0u;
+            s.SetScalar(dst,lo);
+            if(pair)s.SetScalar(dst+1,hi);
         }
         return next();
     }
