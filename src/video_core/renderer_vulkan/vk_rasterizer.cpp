@@ -538,6 +538,17 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 sample_count = 1u << sample_log2;
     const u32 full_sample_mask = (1u << sample_count) - 1;
     const bool multisampled = sample_count != 1;
+    auto sample_masks = F::AllQuadSamples;
+    if (std::ranges::any_of(regs.aa_mask.pixel, [full_sample_mask](u16 mask) {
+            return (mask & full_sample_mask) != full_sample_mask;
+        })) {
+        if (!multisampled)
+            return false;
+        const auto masks = F::DecodeQuadSampleMasks(regs.aa_mask.pixel, sample_count);
+        if (!masks)
+            return false;
+        sample_masks = *masks;
+    }
     if (multisampled &&
         (!instance.IsMultisampleStorageImageSupported() ||
          !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
@@ -574,19 +585,16 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) || regs.alpha_to_mask.enable ||
         bool(regs.mode_control.msaa_enable) != multisampled ||
-        regs.mode_control.line_stripple_enable ||
-        std::ranges::any_of(
-            regs.aa_mask.pixel,
-            [&](u16 mask) { return (mask & full_sample_mask) != full_sample_mask; }) ||
-        cc.clip_disable || cc.user_clip_plane_enable || cc.dx_rasterization_kill ||
-        cc.zclip_near_disable || cc.zclip_far_disable || cc.dx_linear_attr_clip_enable ||
-        pc.PolyMode() != AmdGpu::PolygonMode::Fill || pc.NeedsBias() || pc.enable_window_offset ||
-        pc.persp_corr_dis || pc.multi_prim_ib_ena || out.clip_distance_enable ||
-        out.cull_distance_enable || out.vs_out_misc_enable || out.vs_out_ccdist0_enable ||
-        out.vs_out_ccdist1_enable || out.use_vtx_point_size || out.use_vtx_edge_flag ||
-        out.use_vtx_render_target_idx || out.use_vtx_viewport_idx || out.use_vtx_kill_flag ||
-        out.use_vtx_gs_cut_flag || vp.xy_transformed || vp.z_transformed || vp.w_transformed ||
-        regs.viewports[0].xscale == 0 || regs.ps_input_ena != regs.ps_input_addr) {
+        regs.mode_control.line_stripple_enable || cc.clip_disable || cc.user_clip_plane_enable ||
+        cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
+        cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
+        pc.NeedsBias() || pc.enable_window_offset || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
+        out.clip_distance_enable || out.cull_distance_enable || out.vs_out_misc_enable ||
+        out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable || out.use_vtx_point_size ||
+        out.use_vtx_edge_flag || out.use_vtx_render_target_idx || out.use_vtx_viewport_idx ||
+        out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag || vp.xy_transformed || vp.z_transformed ||
+        vp.w_transformed || regs.viewports[0].xscale == 0 ||
+        regs.ps_input_ena != regs.ps_input_addr) {
         return false;
     }
     using ImageDesc = VideoCore::TextureCache::ImageDesc;
@@ -1754,7 +1762,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         width,
         height,
         multisampled ? std::span<const F::Point>{samples}.first(4 * sample_count)
-                     : std::span<const F::Point>{}};
+                     : std::span<const F::Point>{},
+        sample_masks};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

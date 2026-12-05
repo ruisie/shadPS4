@@ -328,6 +328,7 @@ struct DrawRasterState {
     Word sample_mask{};
     Word width{}, height{};
     std::span<const Fragment::Point> per_lane_samples{};
+    Fragment::QuadSampleMasks per_lane_masks = Fragment::AllQuadSamples;
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -655,9 +656,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     if (quad_count == limits.quads)
                         return {DrawStatus::CapacityExceeded};
                     ++quad_count;
-                    const auto q = Fragment::RasterizeQuad(triangle.raster, context, x, y, scissor,
-                                                           raster.samples, raster.sample_mask,
-                                                           raster.per_lane_samples);
+                    const auto q = Fragment::RasterizeQuad(
+                        triangle.raster, context, x, y, scissor, raster.samples, raster.sample_mask,
+                        raster.per_lane_samples, raster.per_lane_masks);
                     if (q.status == Fragment::RasterStatus::Success)
                         quads.push_back(q.quad);
                     else if (q.status != Fragment::RasterStatus::Empty)

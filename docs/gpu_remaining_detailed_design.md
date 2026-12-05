@@ -286,10 +286,12 @@ other formats, and simultaneous logic and blending use the existing native draw 
 
 The experimental adapter accepts resident, uncompressed RGBA8 UNORM attachments with two,
 four or eight samples when coverage, exposed sample and stored-fragment counts agree. It
-decodes the signed sample offsets from PA_SC_AA_SAMPLE_LOCS. All four pixel parities must
-enable every sample. Sample positions are selected by the pixel's x/y parity within the aligned
-2×2 quad. Coverage, interpolation and depth evaluation use the corresponding position while
-the attachment sample index stays the same. Fragment shading runs once per pixel.
+decodes the signed sample offsets from PA_SC_AA_SAMPLE_LOCS. The pixel's x/y parity within the
+aligned 2×2 quad selects both the sample positions and the fixed AA coverage mask. A partial
+mask must repeat its active sample bits throughout the 16-bit register field. Covered samples
+are intersected with the fixed mask and any shader-exported mask. Interpolation and depth
+evaluation use the matching positions while keeping the attachment sample indices. Fragment
+shading runs once per pixel.
 Per-sample and centroid interpolation, stencil, EQAA and alpha-to-coverage use the existing
 native path. The adapter can also test multisample depth and write D32 depth on devices with
 sample-rate shading.

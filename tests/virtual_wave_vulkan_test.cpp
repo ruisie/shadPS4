@@ -694,6 +694,28 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                (i & 1 ? F::RawColor{255, 255, 255, 255} : original_color));
     }
 
+    const auto masks = F::DecodeQuadSampleMasks({0x5555, 0x8888, 0x2222, 0}, 4);
+    assert(masks && !F::DecodeQuadSampleMasks({0x5555, 0x8888, 0x2220, 0}, 4));
+    msaa_raster.per_lane_masks = *masks;
+    for (auto& sample : msaa_fb)
+        sample.colors[0] = original_color;
+    const auto quad_masked = R::ExecuteTriangleDrawBatch(std::span{draws}.first(1), msaa_fragment,
+                                                         msaa_raster, color_merger, msaa_fb,
+                                                         backend);
+    assert(quad_masked.status == R::DrawStatus::Success && quad_masked.passed == size * size / 2);
+    const Word expected_masks[] = {0, 8, 2, 0};
+    for (Word y = 0; y < size; ++y) {
+        for (Word x = 0; x < size; ++x) {
+            const auto expected = expected_masks[(x & 1) + 2 * (y & 1)];
+            for (Word sample = 0; sample < 4; ++sample) {
+                assert(msaa_fb[(y * size + x) * 4 + sample].colors[0] ==
+                       ((expected & (1u << sample)) ? F::RawColor{255, 255, 255, 255}
+                                                    : original_color));
+            }
+        }
+    }
+    msaa_raster.per_lane_masks = F::AllQuadSamples;
+
     packed_locations[1][0] = 0x4444cc44u;
     packed_locations[2][0] = 0xcc444444u;
     const auto parity_locations = F::DecodeQuadSamplePositions(packed_locations, 4);

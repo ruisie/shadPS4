@@ -28,6 +28,24 @@ struct Point {
     std::int64_t y{};
 };
 
+using QuadSampleMasks = std::array<Word, 4>;
+inline constexpr QuadSampleMasks AllQuadSamples{0xffffu, 0xffffu, 0xffffu, 0xffffu};
+
+constexpr std::optional<QuadSampleMasks> DecodeQuadSampleMasks(
+    const std::array<std::uint16_t, 4>& packed, Word samples) {
+    if (!samples || samples > 16 || (samples & (samples - 1)))
+        return std::nullopt;
+    const Word sample_bits = (1u << samples) - 1;
+    const Word repeat = 0xffffu / sample_bits;
+    QuadSampleMasks masks{};
+    for (Word lane = 0; lane < masks.size(); ++lane) {
+        masks[lane] = packed[lane] & sample_bits;
+        if (packed[lane] != masks[lane] * repeat)
+            return std::nullopt;
+    }
+    return masks;
+}
+
 constexpr std::optional<std::array<Point, 64>> DecodeQuadSamplePositions(
     const std::array<std::array<Word, 4>, 4>& packed, Word samples) {
     if (!samples || samples > 16 || (samples & (samples - 1)))
@@ -230,7 +248,8 @@ struct QuadResult {
 // or side-effect eligibility after depth tests or guest WQM transitions.
 inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, std::int32_t x,
                                 std::int32_t y, Scissor scissor, std::span<const Point> samples,
-                                Word sample_mask, std::span<const Point> per_lane = {}) {
+                                Word sample_mask, std::span<const Point> per_lane = {},
+                                const QuadSampleMasks& lane_masks = AllQuadSamples) {
     QuadResult result;
     result.quad.context = context;
     if ((x % 2) != 0 || (y % 2) != 0 || !ValidSamplePositions(samples, per_lane) ||
@@ -256,8 +275,9 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
         dest.center_weights = *weights;
         if (scissor.Contains(px, py)) {
             const auto lane_samples = SamplePositionsForLane(samples, per_lane, lane);
+            const Word enabled_samples = sample_mask & lane_masks[lane];
             for (Word s = 0; s < lane_samples.size(); ++s) {
-                if ((sample_mask & (1u << s)) &&
+                if ((enabled_samples & (1u << s)) &&
                     Covered(triangle,
                             {origin.x + lane_samples[s].x, origin.y + lane_samples[s].y})) {
                     dest.coverage |= 1u << s;

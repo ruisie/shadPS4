@@ -35,6 +35,13 @@ int main() {
     assert(!DecodeQuadSamplePositions(packed, 0));
     assert(!DecodeQuadSamplePositions(packed, 32));
 
+    assert(DecodeQuadSampleMasks({0xaaaa, 0x5555, 0, 0xffff}, 2) ==
+           (QuadSampleMasks{2, 1, 0, 3}));
+    assert(DecodeQuadSampleMasks({0x8080, 0x0303, 0x1111, 0}, 8) ==
+           (QuadSampleMasks{0x80, 0x03, 0x11, 0}));
+    assert(!DecodeQuadSampleMasks({0x8080, 0x0303, 0x0011, 0}, 8));
+    assert(!DecodeQuadSampleMasks({0xffff, 0xffff, 0xffff, 0xffff}, 3));
+
     const Point samples[] = {{128, 128}, {64, 64}, {192, 64}, {64, 192}, {192, 192}};
     for (int size = 2; size <= 32; size += 2) {
         for (int offset : {-4, 0, 4}) {
