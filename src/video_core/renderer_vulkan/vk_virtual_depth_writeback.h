@@ -62,7 +62,7 @@ public:
             return VK_ERROR_FEATURE_NOT_PRESENT;
         bytes = pixels * samples * sizeof(std::uint32_t);
         extent = size;
-        constants = {size.width, samples};
+        constants = {size.width, static_cast<std::uint32_t>(samples)};
         buffer_alignment = limits.minStorageBufferOffsetAlignment;
         device = dev;
 
