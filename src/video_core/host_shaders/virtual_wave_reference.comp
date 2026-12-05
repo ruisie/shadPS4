@@ -178,7 +178,7 @@ uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     }
     return old;
 }
-uint atomic_buffer_word(uint address, uint fn, uint value, uint comparator) {
+uint atomic_word(uint address, uint fn, uint value, uint comparator) {
     switch (fn) {
     case 0u: return atomicExchange(words[address], value);
     case 1u: return atomicCompSwap(words[address], comparator, value);
@@ -294,7 +294,7 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     return ADVANCED;
 }
 
-uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint flags=imm.x,width=(flags&(1u<<16u))!=0u?2u:1u,kind=(flags>>17u)&3u;
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
@@ -307,6 +307,16 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         if((!read&&!defined_mask(base,b+k,mask))||(cmp&&!defined_mask(base,cmp_reg+k,mask)))
             return UNDEFINED_INPUT;
     }
+    return ADVANCED;
+}
+
+uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint status = validate_lds_wide(base, mask, dst, a, b, imm);
+    if (status != ADVANCED) return status;
+    uint flags=imm.x,width=(flags&(1u<<16u))!=0u?2u:1u,kind=(flags>>17u)&3u;
+    bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
+    uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
+    bool cmp=atom&&fn==1u;
     uint addresses[64];
     uvec2 values[64],comparisons[64];
     for(uint lane=0u;lane<64u;++lane) {
@@ -415,7 +425,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
                 if (!lane_set(exec_mask, lane)) continue;
                 uint address = buffer_data + addresses[lane];
                 uint comparator = cmp ? comparisons[lane].x : 0u;
-                uint old = atomic_buffer_word(address, fn, values[lane].x, comparator);
+                uint old = atomic_word(address, fn, values[lane].x, comparator);
                 if (rtn) write_v(base, dst, lane, old);
             }
             return ADVANCED;
@@ -2867,6 +2877,7 @@ shared uint cooperative_status;
 shared uint selected_wave;
 shared uint lane_predicate[64];
 shared uint lane_address[64], lane_value[64], lane_error[64], lane_writer[64];
+shared uvec2 lane_lds_value[64], lane_lds_compare[64];
 shared uint memory_first, memory_count, memory_stride;
 
 void rendezvous() {
@@ -3010,8 +3021,8 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
             for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
                 if (!lane_set(mask, logical_lane)) continue;
                 uint comparator = cmp ? lane_predicate[logical_lane] : 0u;
-                uint old = atomic_buffer_word(lane_address[logical_lane], fn, lane_value[logical_lane],
-                                              comparator);
+                uint old = atomic_word(lane_address[logical_lane], fn, lane_value[logical_lane],
+                                       comparator);
                 if (rtn) write_v(base, data_reg, logical_lane, old);
             }
         }
@@ -3033,6 +3044,80 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
     rendezvous();
 }
 
+void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint lane = gl_LocalInvocationID.x;
+    uint width = (imm.x & (1u << 16u)) != 0u ? 2u : 1u;
+    uint fn = (imm.x >> 20u) & 15u;
+    uint cmp_reg = imm.x >> 24u;
+    bool cmp = fn == 1u;
+    bool rtn = (imm.x & (1u << 19u)) != 0u;
+    if (lane == 0u) cooperative_status = validate_lds_wide(base, mask, dst, a, b, imm);
+    rendezvous();
+    if (cooperative_status != ADVANCED) return;
+
+    lane_error[lane] = ADVANCED;
+    if (lane_set(mask, lane)) {
+        uint offset = imm.x & 65535u;
+        uint address = read_v(base, a, lane);
+        if (address > 0xffffffffu - offset) {
+            lane_error[lane] = MEMORY_FAULT;
+        } else {
+            address += offset;
+            uint first = address / 4u;
+            if (address % (width * 4u) != 0u || first > params.lds_words ||
+                width > params.lds_words - first) {
+                lane_error[lane] = MEMORY_FAULT;
+            } else {
+                lane_address[lane] = lds_base + first;
+                lane_lds_value[lane] = uvec2(0u);
+                lane_lds_compare[lane] = uvec2(0u);
+                for (uint k = 0u; k < width; ++k) {
+                    if (words[lane_address[lane] + params.lds_words + k] != 15u)
+                        lane_error[lane] = UNDEFINED_INPUT;
+                    lane_lds_value[lane][k] = read_v(base, b + k, lane);
+                    if (cmp) lane_lds_compare[lane][k] = read_v(base, cmp_reg + k, lane);
+                }
+            }
+        }
+    }
+    rendezvous();
+    if (lane == 0u) {
+        for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
+            if (lane_error[logical_lane] != ADVANCED) {
+                cooperative_status = lane_error[logical_lane];
+                break;
+            }
+        }
+        if (cooperative_status == ADVANCED) {
+            uvec2 pending = mask;
+            for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
+                if (!lane_set(pending, logical_lane)) continue;
+                uint address = lane_address[logical_lane];
+                if (width == 1u) {
+                    uint old = atomic_word(address, fn, lane_lds_value[logical_lane].x,
+                                           lane_lds_compare[logical_lane].x);
+                    if (rtn) write_v(base, dst, logical_lane, old);
+                } else {
+                    uvec2 value = uvec2(words[address], words[address + 1u]);
+                    for (uint next = logical_lane; next < 64u; ++next) {
+                        if (!lane_set(pending, next) || lane_address[next] != address) continue;
+                        pending[next >> 5u] &= ~(1u << (next & 31u));
+                        if (rtn) {
+                            write_v(base, dst, next, value.x);
+                            write_v(base, dst + 1u, next, value.y);
+                        }
+                        value = atomic_pair(fn, value, lane_lds_value[next], lane_lds_compare[next]);
+                    }
+                    words[address] = value.x;
+                    words[address + 1u] = value.y;
+                }
+            }
+            words[base + PC] = pc + 1u;
+        }
+    }
+    rendezvous();
+}
+
 void cooperative_step(uint w) {
     uint lane = gl_LocalInvocationID.x;
     uint base = wave_base(w);
@@ -3050,6 +3135,12 @@ void cooperative_step(uint w) {
         uint offset=pc*6u;
         cooperative_memory(base,pc,mask,op,code[offset+1u],code[offset+2u],
                            code[offset+3u],uvec2(code[offset+4u],code[offset+5u]));
+        return;
+    }
+    if (op == LDS_WIDE && ((code[pc * 6u + 4u] >> 17u) & 3u) == 2u) {
+        uint offset = pc * 6u;
+        cooperative_lds_atomic(base, pc, mask, code[offset + 1u], code[offset + 2u],
+                               code[offset + 3u], uvec2(code[offset + 4u], code[offset + 5u]));
         return;
     }
     if (!parallel_op) {

@@ -218,7 +218,9 @@ static unsigned Compare(Device& device, Vulkan::VirtualWaveReference& vm, Word i
         for (std::size_t i = 0; i < expected.size(); ++i) {
             if (expected[i] != state.mapped[i]) {
                 std::cerr << "Mismatch at word " << i << " expected " << expected[i] << " actual "
-                          << state.mapped[i] << " invocations " << invocations << '\n';
+                          << state.mapped[i] << " invocations " << invocations << " first opcode "
+                          << static_cast<Word>(code.front().op) << " control " << code.front().imm
+                          << '\n';
                 std::abort();
             }
         }
