@@ -671,6 +671,39 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     auto msaa_raster = draw_raster;
     msaa_raster.samples = std::span{*msaa_locations}.first(4);
     msaa_raster.sample_mask = 15;
+    const Instruction interpolation_fs[] = {
+        {Op::Export, 0, 15, 1, 0x03020100u}, {Op::Halt}};
+    const R::BarycentricInput interpolation_bary[] = {
+        {0, 1, F::Interpolation::Linear, R::SampleLocation::Sample, 0},
+        {2, 3, F::Interpolation::Perspective, R::SampleLocation::Centroid, 0}};
+    const R::FragmentStage interpolation_stage{interpolation_fs, {}, {},
+                                                interpolation_bary, {}, 0};
+    auto interpolation_raster = msaa_raster;
+    interpolation_raster.sample_rate = true;
+    interpolation_raster.centroid_priority = F::DecodeCentroidPriority(0x0123u, 4);
+    assert(interpolation_raster.centroid_priority);
+    interpolation_raster.per_lane_masks = {15, 5, 10, 3};
+    F::MergerState interpolation_merger;
+    interpolation_merger.targets[0].format = F::ColorFormat::Float32;
+    for (const bool before_mask : {false, true}) {
+        interpolation_raster.centroid_before_mask = before_mask;
+        std::vector<F::SampleState> actual(4 * size * size);
+        auto expected = actual;
+        R::CpuDrawBackend cpu;
+        const auto cpu_result = R::ExecuteTriangleDrawBatch(
+            std::span{draws}.first(1), interpolation_stage, interpolation_raster,
+            interpolation_merger, expected, cpu);
+        const auto gpu_result = R::ExecuteTriangleDrawBatch(
+            std::span{draws}.first(1), interpolation_stage, interpolation_raster,
+            interpolation_merger, actual, backend);
+        assert(cpu_result.status == R::DrawStatus::Success &&
+               gpu_result.status == R::DrawStatus::Success);
+        assert(cpu_result.passed == gpu_result.passed &&
+               cpu_result.sample_events == gpu_result.sample_events &&
+               cpu_result.fragment_waves == gpu_result.fragment_waves);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            assert(actual[i].colors == expected[i].colors);
+    }
     const Instruction msaa_fs[] = {
         {Op::VImm, 0, 0, 0, 0xau},
         {Op::Export, 8, 4, 0, 0},
