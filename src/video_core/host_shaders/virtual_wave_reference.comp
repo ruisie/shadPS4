@@ -1015,15 +1015,16 @@ uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm
 uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
     uint f=imm.x&255u, kind=(imm.x>>8u)&3u;
     bool shift=f<3u;
-    if(imm.y!=0u || imm.x>=1024u || f>7u || !mask_source_valid(a) ||
-       (shift ? !(dst<127u || dst==128u || dst==129u) : dst>=128u) ||
+    bool writes_pair=shift || f==8u;
+    if(imm.y!=0u || imm.x>=1024u || f>8u || !mask_source_valid(a) ||
+       (writes_pair ? !(dst<127u || dst==128u || dst==129u) : dst>=128u) ||
        (shift && (kind==2u || (kind==3u && b>=4u) || !valid_operand(kind,b,false)))) return INVALID;
     if(!mask_source_defined(base,a) || (shift && !defined_operand(base,kind,b,mask)))
         return UNDEFINED_INPUT;
     uvec2 v=read_mask_source(base,a,mask);
-    if(shift) {
-        uint n=read_operand(base,kind,b,0u,mask)&63u;
-        uvec2 value=v;
+    if(writes_pair) {
+        uint n=shift ? read_operand(base,kind,b,0u,mask)&63u : 0u;
+        uvec2 value=shift ? v : bitfieldReverse(v.yx);
         if(n!=0u) {
             if(f==0u) {
                 value=n<32u?uvec2(v.x<<n,(v.y<<n)|(v.x>>(32u-n))):uvec2(0u,v.x<<(n-32u));
@@ -1036,7 +1037,7 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
         if(dst==128u) {put_mask(base+VCC,value);words[base+VCC_DEFINED]=3u;}
         else if(dst==129u) {value&=valid;put_mask(base+EXEC,value);}
         else {write_s(base,dst,value.x);write_s(base,dst+1u,value.y);}
-        words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;
+        if(shift){words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;}
     } else {
         if(f==6u || f==7u) v=~v;
         bool count=f==3u || f==6u;
@@ -2104,7 +2105,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 33u || buffer_count > 32u ||
+    if (params.version != 34u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

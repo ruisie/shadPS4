@@ -645,6 +645,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_LSHL_B64:
         case Opcode::S_LSHR_B64:
         case Opcode::S_ASHR_I64:
+        case Opcode::S_BREV_B64:
         case Opcode::S_BCNT0_I32_B64:
         case Opcode::S_BCNT1_I32_B64:
         case Opcode::S_FF0_I32_B64:
@@ -660,6 +661,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::S_ASHR_I64:
                 function = PairFunction::Sar;
+                break;
+            case Opcode::S_BREV_B64:
+                function = PairFunction::ReverseBits;
                 break;
             case Opcode::S_BCNT0_I32_B64:
                 function = PairFunction::PopZero;
@@ -679,9 +683,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             default:
                 return bad();
             }
-            const bool shift = static_cast<unsigned>(function) < 3;
+            const bool shift = function <= PairFunction::Sar;
+            const bool writes_pair = shift || function == PairFunction::ReverseBits;
             const auto lhs = MaskSource(a);
-            const auto dest = shift         ? MaskSource(dst, true)
+            const auto dest = writes_pair   ? MaskSource(dst, true)
                               : Scalar(dst) ? std::optional<Word>{dst.code}
                                             : std::nullopt;
             const auto rhs = shift ? EncodeOperand(b, false)

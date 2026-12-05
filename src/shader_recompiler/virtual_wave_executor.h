@@ -181,9 +181,10 @@ static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
 static_assert(static_cast<Word>(AluFunction::PopZero) == 39);
 static_assert(static_cast<Word>(AluFunction::Ff0) == 40);
-enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit, PopZero, Ff0 };
+enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit, PopZero, Ff0, ReverseBits };
 static_assert(static_cast<Word>(PairFunction::PopZero) == 6);
 static_assert(static_cast<Word>(PairFunction::Ff0) == 7);
+static_assert(static_cast<Word>(PairFunction::ReverseBits) == 8);
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
 enum class TernaryFunction : unsigned {
     Mad24U,
@@ -303,6 +304,15 @@ constexpr Word CompareControl(unsigned predicate, bool signed_compare, bool upda
     return predicate | (Word{signed_compare} << 3) | (Word{update_exec} << 4) |
            (static_cast<Word>(a) << 8) | (static_cast<Word>(b) << 10);
 }
+inline Word ReverseBits32(Word value) {
+    Word result = 0;
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        result = (result << 1) | (value & 1u);
+        value >>= 1;
+    }
+    return result;
+}
+
 struct AluResult {
     Word value{};
     bool condition{};
@@ -395,11 +405,7 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
     case AluFunction::Flbit:
         return {a ? static_cast<Word>(std::countl_zero(a)) : ~Word{0}, false, false};
     case AluFunction::ReverseBits:
-        for (unsigned bit = 0; bit < 32; ++bit) {
-            result = (result << 1) | (a & 1u);
-            a >>= 1;
-        }
-        return {result, false, false};
+        return {ReverseBits32(a), false, false};
     case AluFunction::SignedFlbit: {
         const Word bits = (a & 0x80000000u) ? ~a : a;
         return {bits ? static_cast<Word>(std::countl_zero(bits)) : ~Word{0}, false, false};
@@ -895,9 +901,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         // an immediate shift or a scalar/mask-word source.
         const auto f = static_cast<PairFunction>(i.imm & 255u);
         const auto kind = static_cast<OperandKind>((i.imm >> 8) & 3u);
-        const bool shift = static_cast<unsigned>(f) < 3;
-        if (i.imm >= 1024 || f > PairFunction::Ff0 || !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
-            (shift ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
+        const bool shift = f <= PairFunction::Sar;
+        const bool writes_pair = shift || f == PairFunction::ReverseBits;
+        if (i.imm >= 1024 || f > PairFunction::ReverseBits ||
+            !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
+            (writes_pair ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
             (shift && (kind == OperandKind::Vector || (kind == OperandKind::Scalar && !sr(i.b)) ||
                        (kind == OperandKind::MaskWord && i.b >= 4)))) {
             return Status::InvalidProgram;
@@ -912,16 +920,23 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                        : i.a == 129 ? active
                        : i.a == 130 ? 0
                                     : ~Mask{0};
-        if (shift) {
-            const Word b = kind == OperandKind::Immediate ? i.b
-                           : kind == OperandKind::Scalar
-                               ? s.sgpr[i.b]
-                               : static_cast<Word>((i.b < 2 ? s.vcc : active) >> ((i.b & 1u) * 32));
-            const unsigned count = b & 63u;
-            Mask value = f == PairFunction::Shl ? a << count
-                         : f == PairFunction::Shr
-                             ? a >> count
-                             : std::bit_cast<Mask>(std::bit_cast<std::int64_t>(a) >> count);
+        if (writes_pair) {
+            Mask value;
+            if (shift) {
+                const Word b =
+                    kind == OperandKind::Immediate ? i.b
+                    : kind == OperandKind::Scalar
+                        ? s.sgpr[i.b]
+                        : static_cast<Word>((i.b < 2 ? s.vcc : active) >> ((i.b & 1u) * 32));
+                const unsigned count = b & 63u;
+                value = f == PairFunction::Shl ? a << count
+                        : f == PairFunction::Shr
+                            ? a >> count
+                            : std::bit_cast<Mask>(std::bit_cast<std::int64_t>(a) >> count);
+            } else {
+                value = Mask{ReverseBits32(static_cast<Word>(a >> 32))} |
+                        (Mask{ReverseBits32(static_cast<Word>(a))} << 32);
+            }
             if (i.dst == 128) {
                 s.vcc = value;
                 s.vcc_defined = 3;
@@ -932,8 +947,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 s.SetScalar(i.dst, static_cast<Word>(value));
                 s.SetScalar(i.dst + 1, static_cast<Word>(value >> 32));
             }
-            s.scc = value != 0;
-            s.scc_defined = true;
+            if (shift) {
+                s.scc = value != 0;
+                s.scc_defined = true;
+            }
         } else {
             const bool count = f == PairFunction::Pop || f == PairFunction::PopZero;
             const Mask bits = f == PairFunction::PopZero || f == PairFunction::Ff0 ? ~a : a;

@@ -108,6 +108,8 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             break;
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
+        case Opcode::S_BREV_B64:
+            return S_BREV_B64(inst);
         case Opcode::S_BCNT0_I32_B32:
         case Opcode::S_BCNT1_I32_B32:
             return S_BCNT_I32_B32(inst, inst.opcode == Opcode::S_BCNT0_I32_B32);
@@ -565,6 +567,13 @@ void Translator::S_NOT_B64(const GcnInst& inst) {
 
 void Translator::S_BREV_B32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.BitReverse(GetSrc(inst.src[0])));
+}
+
+void Translator::S_BREV_B64(const GcnInst& inst) {
+    const auto words = ir.UnpackUint2x32(GetSrc64(inst.src[0]));
+    const auto lo = ir.BitReverse(IR::U32{ir.CompositeExtract(words, 0)});
+    const auto hi = ir.BitReverse(IR::U32{ir.CompositeExtract(words, 1)});
+    SetDst64(inst.dst[0], ir.PackUint2x32(ir.CompositeConstruct(hi, lo)));
 }
 
 void Translator::S_BCNT_I32_B32(const GcnInst& inst, bool zeros) {

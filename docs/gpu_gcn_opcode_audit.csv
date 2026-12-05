@@ -72,7 +72,7 @@ S_NOT_B64,SOP1,8,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.
 S_WQM_B32,SOP1,9,ScalarALU,,,,
 S_WQM_B64,SOP1,10,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_BREV_B32,SOP1,11,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
-S_BREV_B64,SOP1,12,ScalarALU,,,,
+S_BREV_B64,SOP1,12,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_BCNT0_I32_B32,SOP1,13,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_BCNT0_I32_B64,SOP1,14,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_BCNT1_I32_B32,SOP1,15,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,

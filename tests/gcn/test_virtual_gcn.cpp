@@ -439,3 +439,23 @@ TEST(VirtualGcn, DecodesScalarZeroBitOperationsAndReverse) {
     EXPECT_TRUE(wave.scc);
     EXPECT_EQ(wave.exec, 0u);
 }
+
+TEST(VirtualGcn, DecodesScalarBitReverse64WithAliasedDestination) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xbe8a0c0au, 0xbf810000u}; // s_brev_b64 s[10:11], s[10:11]; s_endpgm
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const GcnInst decoded[] = {decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    ASSERT_EQ(decoded[0].opcode, Opcode::S_BREV_B64);
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    wave.SetScalar(10, 0x80000006u);
+    wave.SetScalar(11, 0x40000001u);
+    wave.exec = 0;
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 2), Status::Halted);
+    EXPECT_EQ(wave.sgpr[10], 0x80000002u);
+    EXPECT_EQ(wave.sgpr[11], 0x60000001u);
+    EXPECT_FALSE(wave.scc_defined);
+    EXPECT_EQ(wave.exec, 0u);
+}
