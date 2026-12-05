@@ -4,8 +4,11 @@
 #include <iostream>
 #include "shader_recompiler/virtual_wave_executor.h"
 
-int main() {
-    using namespace Shader::Virtual;
+namespace {
+
+using namespace Shader::Virtual;
+
+std::size_t CheckLaneSelection() {
     std::size_t checked = 0;
     for (unsigned n = 1; n <= Width; ++n) {
         for (unsigned lane = 0; lane < n; ++lane) {
@@ -39,6 +42,10 @@ int main() {
         assert(!missing.scalar_defined[0]);
         checked += 2;
     }
+    return checked;
+}
+
+void CheckScalarAndControlFlow() {
     WaveState loop(64);
     const Instruction loop_code[] = {{Op::Branch, 0, 0, 0, 0}};
     assert(Run(loop, loop_code, 100) == Status::BudgetExhausted && loop.pc == 0);
@@ -54,6 +61,9 @@ int main() {
     const Instruction scalar_code[] = {{Op::SImm, 0, 0, 0, 0xffffffffu}, {Op::SImm, 1, 0, 0, 1},
         {Op::SAdd, 0, 0, 1}, {Op::BranchScc, 0, 0, 0, 5}, {Op::SImm, 0, 0, 0, 9}, {Op::Halt}};
     assert(Run(scalar, scalar_code, 10) == Status::Halted && scalar.sgpr[0] == 0 && scalar.scc);
+}
+
+void CheckCubeAndBitfield() {
     // A bad active lane must not partially commit an aliased destination.
     using K = OperandKind;
     using T = TernaryFunction;
@@ -107,5 +117,13 @@ int main() {
         }
         assert(wave.vgpr[0][1] == 123u && wave.vector_defined[1] == wave.exec);
     }
+}
+
+} // namespace
+
+int main() {
+    const auto checked = CheckLaneSelection();
+    CheckScalarAndControlFlow();
+    CheckCubeAndBitfield();
     std::cout << "virtual wave lane-state checks: " << checked << '\n';
 }
