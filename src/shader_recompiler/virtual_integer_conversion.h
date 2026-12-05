@@ -25,8 +25,8 @@ constexpr Word ToFloat(Word value, bool signed_input, Word mode) {
         const Word remainder = magnitude & ((1u << shift) - 1);
         const Word half = 1u << (shift - 1);
         const Word rounding = mode & 3u;
-        const bool up = rounding == 0 ? remainder > half ||
-                                           (remainder == half && (significand & 1u))
+        const bool up = rounding == 0
+                            ? remainder > half || (remainder == half && (significand & 1u))
                         : rounding == 1 ? !sign && remainder != 0
                         : rounding == 2 ? sign && remainder != 0
                                         : false;
