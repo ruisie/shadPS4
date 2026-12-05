@@ -331,6 +331,7 @@ struct DrawRasterState {
     Fragment::QuadSampleMasks per_lane_masks = Fragment::AllQuadSamples;
     std::optional<Fragment::CentroidPriority> centroid_priority{};
     bool centroid_before_mask{};
+    bool sample_rate{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -550,7 +551,9 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
     }
     if (!BindVintrpInputs(state, quads, wave, vertices, triangle, stage.attributes,
                           stage.barycentrics, raster.samples, stage.m0, used,
-                          raster.per_lane_samples))
+                          raster.per_lane_samples,
+                          raster.sample_rate ? std::optional<Word>{wave.context.sample_group}
+                                             : std::nullopt))
         return std::nullopt;
     return group;
 }
@@ -601,6 +604,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         std::uint64_t{raster.width} * raster.height * samples != framebuffer_size ||
         framebuffer_size > limits.samples || !Fragment::ValidState(merger) ||
         raster.scissor.left > raster.scissor.right || raster.scissor.top > raster.scissor.bottom)
+        return {DrawStatus::InvalidInput};
+    if (raster.sample_rate && samples == 1)
         return {DrawStatus::InvalidInput};
     if (outputs.size() > limits.vertices || primitives.size() > limits.primitives)
         return {DrawStatus::CapacityExceeded};
@@ -669,58 +674,76 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         return {DrawStatus::RasterFailed};
                 }
             }
-            const auto waves = Fragment::PackWaves(quads, limits.quads, false);
-            if (waves.status != Fragment::RasterStatus::Success)
-                return {DrawStatus::RasterFailed};
-            for (const auto& wave : waves.waves) {
-                auto state = PrepareDrawFragment(quads, wave, original, triangle, fs, raster);
-                if (!state)
-                    return {DrawStatus::ShaderFailed};
-                const auto packed =
-                    backend.Execute(*state, fs.code, limits.instructions, fs.resources);
-                if (!packed)
-                    return {DrawStatus::ShaderFailed};
-                ++result.fragment_waves;
-                for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
-                    if (!(wave.coverage & Virtual::LaneBit(lane)))
-                        continue;
-                    const auto& pixel = quads[wave.first_quad + lane / 4].lanes[lane % 4];
-                    const auto positions = Fragment::SamplePositionsForLane(
-                        raster.samples, raster.per_lane_samples, lane % 4);
-                    if (!scissor.Contains(pixel.x, pixel.y))
-                        return {DrawStatus::RasterFailed};
-                    for (Word sample = 0; sample < samples; ++sample) {
-                        if (!(pixel.coverage & (1u << sample)))
+            const Word iterations = raster.sample_rate ? static_cast<Word>(samples) : 1u;
+            for (Word iteration = 0; iteration < iterations; ++iteration) {
+                std::vector<Fragment::QuadRecord> sample_quads;
+                std::span<const Fragment::QuadRecord> active_quads = quads;
+                if (raster.sample_rate) {
+                    for (const auto& quad : quads) {
+                        if (auto selected = Fragment::SelectSampleGroup(quad, iteration)) {
+                            if (iteration != 0) {
+                                if (quad_count == limits.quads)
+                                    return {DrawStatus::CapacityExceeded};
+                                ++quad_count;
+                            }
+                            sample_quads.push_back(*selected);
+                        }
+                    }
+                    active_quads = sample_quads;
+                }
+                const auto waves = Fragment::PackWaves(active_quads, limits.quads, false);
+                if (waves.status != Fragment::RasterStatus::Success)
+                    return {DrawStatus::RasterFailed};
+                for (const auto& wave : waves.waves) {
+                    auto state = PrepareDrawFragment(active_quads, wave, original, triangle, fs, raster);
+                    if (!state)
+                        return {DrawStatus::ShaderFailed};
+                    const auto packed =
+                        backend.Execute(*state, fs.code, limits.instructions, fs.resources);
+                    if (!packed)
+                        return {DrawStatus::ShaderFailed};
+                    ++result.fragment_waves;
+                    for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
+                        if (!(wave.coverage & Virtual::LaneBit(lane)))
                             continue;
-                        const auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
-                                                              fs.exports, sample);
-                        if (!shader || (samples > 1 && shader->depth &&
-                                        (*shader->depth < 0.0f || *shader->depth > 1.0f)))
-                            return {DrawStatus::ShaderFailed};
-                        if (events.size() >= limits.events)
-                            return {DrawStatus::CapacityExceeded};
-                        const Fragment::Point p{
-                            std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
-                            std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
-                        std::array<double, 3> depth{};
-                        for (Word i = 0; i < 3; ++i)
-                            depth[triangle.raster.source_indices[i]] =
-                                triangle.raster.vertices[i].depth;
-                        const auto z = Fragment::Interpolate(triangle.raster, p, depth,
-                                                             Fragment::Interpolation::Linear);
-                        if (!z || !std::isfinite(static_cast<float>(*z)))
+                        const auto& pixel = active_quads[wave.first_quad + lane / 4].lanes[lane % 4];
+                        const auto positions = Fragment::SamplePositionsForLane(
+                            raster.samples, raster.per_lane_samples, lane % 4);
+                        if (!scissor.Contains(pixel.x, pixel.y))
                             return {DrawStatus::RasterFailed};
-                        const Word index = static_cast<Word>(
-                            (std::uint64_t{static_cast<Word>(pixel.y)} * raster.width +
-                             static_cast<Word>(pixel.x)) *
-                                samples +
-                            sample);
-                        events.push_back(
-                            {events.size(),
-                             index,
-                             {static_cast<float>(*z), true,
-                              triangle.raster.positive_winding == raster.clip.front_positive},
-                             *shader});
+                        for (Word sample = 0; sample < samples; ++sample) {
+                            if (!(pixel.coverage & (1u << sample)))
+                                continue;
+                            const auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
+                                                                  fs.exports, sample);
+                            if (!shader || (samples > 1 && shader->depth &&
+                                            (*shader->depth < 0.0f || *shader->depth > 1.0f)))
+                                return {DrawStatus::ShaderFailed};
+                            if (events.size() >= limits.events)
+                                return {DrawStatus::CapacityExceeded};
+                            const Fragment::Point p{
+                                std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
+                                std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
+                            std::array<double, 3> depth{};
+                            for (Word i = 0; i < 3; ++i)
+                                depth[triangle.raster.source_indices[i]] =
+                                    triangle.raster.vertices[i].depth;
+                            const auto z = Fragment::Interpolate(triangle.raster, p, depth,
+                                                                 Fragment::Interpolation::Linear);
+                            if (!z || !std::isfinite(static_cast<float>(*z)))
+                                return {DrawStatus::RasterFailed};
+                            const Word index = static_cast<Word>(
+                                (std::uint64_t{static_cast<Word>(pixel.y)} * raster.width +
+                                 static_cast<Word>(pixel.x)) *
+                                    samples +
+                                sample);
+                            events.push_back(
+                                {events.size(),
+                                 index,
+                                 {static_cast<float>(*z), true,
+                                  triangle.raster.positive_winding == raster.clip.front_positive},
+                                 *shader});
+                        }
                     }
                 }
             }

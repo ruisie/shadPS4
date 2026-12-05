@@ -542,6 +542,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 sample_count = 1u << sample_log2;
     const u32 full_sample_mask = (1u << sample_count) - 1;
     const bool multisampled = sample_count != 1;
+    const bool sample_rate = multisampled && regs.depth_eqaa.ps_iter_samples == sample_log2;
     auto sample_masks = F::AllQuadSamples;
     if (std::ranges::any_of(regs.aa_mask.pixel, [full_sample_mask](u16 mask) {
             return (mask & full_sample_mask) != full_sample_mask;
@@ -558,7 +559,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
          !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
                                      vk::FormatFeatureFlagBits2::eStorageImage) ||
          (db.depth_write_enable && !instance.IsSampleRateShadingSupported()) ||
-         regs.depth_eqaa.ps_iter_samples || regs.depth_eqaa.max_anchor_samples != sample_log2 ||
+         (regs.depth_eqaa.ps_iter_samples && !sample_rate) ||
+         regs.depth_eqaa.max_anchor_samples != sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
          regs.depth_eqaa.overrasterization_amount ||
          regs.depth_eqaa.enable_postz_overrasterization)) {
@@ -1025,7 +1027,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& addr = regs.ps_input_addr;
     if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
         addr.pos_fixed_pt_ena ||
-        (multisampled && (addr.persp_sample_ena || addr.linear_sample_ena))) {
+        (multisampled && !sample_rate && (addr.persp_sample_ena || addr.linear_sample_ena)) ||
+        (sample_rate && (addr.sample_coverage_ena || addr.pos_x_float_ena || addr.pos_y_float_ena ||
+                         addr.pos_z_float_ena || addr.pos_w_float_ena || ds.mask_export_enable))) {
         return false;
     }
     std::optional<F::CentroidPriority> centroid_priority;
@@ -1787,7 +1791,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                      : std::span<const F::Point>{},
         sample_masks,
         centroid_priority,
-        bool(regs.aa_config.aa_mask_centroid_dtmn)};
+        bool(regs.aa_config.aa_mask_centroid_dtmn),
+        sample_rate};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

@@ -342,7 +342,8 @@ inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment
                              std::span<const BarycentricInput> coordinates,
                              std::span<const Fragment::Point> samples, Word m0_context,
                              std::array<bool, Virtual::VectorRegisters>& used,
-                             std::span<const Fragment::Point> per_lane_samples = {}) {
+                             std::span<const Fragment::Point> per_lane_samples = {},
+                             std::optional<Word> active_sample = std::nullopt) {
     if (wave.context.subprimitive != triangle.subprimitive || samples.empty() ||
         samples.size() > 16 || triangle.provoking >= 3 ||
         (!per_lane_samples.empty() && per_lane_samples.size() != 4 * samples.size()))
@@ -381,7 +382,8 @@ inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment
             for (Word lane = 0; lane < 4; ++lane) {
                 const auto& record = quads[wave.first_quad + q].lanes[lane];
                 const auto p = InterpolationPoint(
-                    record, {0, 0, 0, input.mode, input.location, input.sample},
+                    record, {0, 0, 0, input.mode, input.location,
+                             active_sample.value_or(input.sample)},
                     Fragment::SamplePositionsForLane(samples, per_lane_samples, lane));
                 if (!p)
                     return false;
