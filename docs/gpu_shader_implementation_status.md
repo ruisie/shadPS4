@@ -198,3 +198,23 @@ and writes around integer quantization boundaries, endpoints, partial coverage, 
 exports. Compare depth/stencil and color updates and identify host-format support or fallback.
 The next open raster work remains sample-rate invocation, centroid selection and interpolation;
 precise guest centroid priority, coverage and wave packing need capture evidence.
+
+## Centroid and full-rate MSAA interpolation (2026-12-06)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Decode centroid priority and select coverage before/after AA mask | `c9d883a` | Renderer and replay implementation; tests pending. |
+| Execute one wave group per covered sample and bind sample-dependent barycentrics | `30c8355` | Full-rate candidate path implemented; intermediate iteration counts remain rejected. |
+| Add CPU tests for centroid priority/masks, sample output and transactional failure | `045098b` | Tests authored; not executed in this session. |
+| Compare CPU and Vulkan fragment replay with full-rate and centroid inputs | `ba00df2` | Differential cases authored; CI results deferred. |
+| Honor SPI_BARYC_CNTL remapping and floating position location | `1fa4bec` | Renderer and input provider updated; upper-left X/Y supported. |
+| Test per-sample and upper-left coordinates | `6dc5c77` | CPU regression authored; execution pending. |
+
+For PS4 Base and Neo capture 2/4/8x equal-sample draws with all AA/DB/SPI register values,
+per-pixel sample positions, priority, mask ordering, I/J and X/Y/Z/W inputs, lane/quad/wave IDs,
+helper and EXEC masks, derivatives and output samples. Vary partial/full coverage, sample masks,
+center/centroid remapping, sample-rate mode, clipping, and the four pixel parities. Resolve the
+full-coverage centroid, helper position, W convention, and intermediate iteration/coverage map
+before broadening strict admission. Compare these traces and costs on GTX 1660 Ti. No hardware
+captures or actual game regression were available in this session. Build and CI confirmation
+remain deferred by user request; these commits are implemented candidates, not verified support.

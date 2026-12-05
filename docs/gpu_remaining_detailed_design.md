@@ -291,10 +291,10 @@ aligned 2×2 quad selects both the sample positions and the fixed AA coverage ma
 mask must repeat its active sample bits throughout the 16-bit register field. Covered samples
 are intersected with the fixed mask and any shader-exported mask. Interpolation and depth
 evaluation use the matching positions while keeping the attachment sample indices. Fragment
-shading runs once per pixel.
-Per-sample and centroid interpolation, stencil, EQAA and alpha-to-coverage use the existing
-native path. The adapter can also test multisample depth and write D32 depth on devices with
-sample-rate shading.
+shading can run once per pixel or once per covered sample under the full-rate candidate
+described below. Eligible multisample depth/stencil uses the separate aspect transfer and
+writeback paths below. EQAA, alpha-to-coverage and unsupported iteration or input profiles
+retain native fallback.
 
 The Vulkan device must support multisample storage images at the requested sample count.
 A compute transfer reads each sample to an RGBA8 word and restores each word to its
@@ -306,15 +306,15 @@ copy. [AMD CIK 3D register reference](https://www.amd.com/content/dam/amd/en/doc
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into bounded triangle draw replay. It executes the
 admitted shader stages and late merger on Vulkan compute, with CPU primitive assembly, clipping
 and raster coverage. The adapter accepts 16- and 32-bit index streams, the eligible multisample
-color and D32 depth profiles, and single-sample color and depth/stencil attachments. It
+color and D16/D32 depth/stencil profiles, and single-sample color and depth/stencil attachments. It
 snapshots attachment contents before execution and uploads results after every private stage
 succeeds. Rejected draws use the native path. PS4
 topology and performance still require hardware comparisons.
 
 ### Depth and stencil with multiple samples
 
-The adapter accepts equal-sample, late depth testing on a resident, uncompressed D32 float
-attachment with stencil disabled. A depth-aspect multisample view
+The adapter accepts equal-sample, late depth testing on resident, uncompressed depth/stencil
+attachments under the admitted format and aspect conditions. A depth-aspect multisample view
 provides integer pixel/sample fetches into the same pixel-major sample layout as color. The
 merger tests each covered sample against its own stored depth. It uses the fragment shader's
 depth export where enabled, applies the shader's sample mask, and updates the private copy
@@ -345,6 +345,33 @@ independent CPU calculations, but Vulkan execution and the guest quantization ru
 unverified. Compression, HTILE, unequal sample counts and unverified guest behavior remain
 outside admission.
 [Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
+
+### Centroid interpolation and full-rate fragment execution
+
+Decode PA_SC_CENTROID_PRIORITY_0/1 (DWORD indices A2F5/A2F6). The active prefix
+must be a permutation of the enabled sample IDs; invalid settings reject the virtual draw.
+Track geometric coverage independently of the fixed per-pixel sample mask. AA_MASK_CENTROID_DTMN
+chooses whether that mask participates in centroid selection (0: apply mask first, 1: apply mask
+after selection). The candidate selects the first eligible sample in register priority order,
+or the center for empty centroid coverage. Preserve this choice when splitting a pixel's coverage
+into sample groups; per-lane sample locations retain the pixel parity. SPI_BARYC_CNTL remaps
+center and centroid inputs independently for perspective and linear interpolation. Its
+POS_FLOAT_LOCATION selects center, centroid or iterated-sample position for floating X/Y/Z/W.
+POS_FLOAT_ULC is admitted for X/Y inputs; combined upper-left and Z/W is conservatively rejected.
+Position W retains the existing replay convention and still needs hardware verification.
+
+For equal-sample 2/4/8x MSAA admit DB_EQAA.PS_ITER_SAMPLES=0 or exactly
+log2(coverage sample count); the latter splits each covered quad by sample ID, recomputes
+coverage/EXEC/helper masks, sets sample_group, and supplies the sample position to VINTRP
+and fragment position inputs. The original geometric centroid choice is preserved. One
+private ordered transaction contains all sample groups; no attachment commits until success.
+The quad budget includes additional sample groups. No intermediate iteration-to-coverage
+mapping is assumed. Reject ancillary, sample-coverage input and shader mask export in
+full-rate mode, and unsupported sample-position selection in pixel-rate MSAA. Exact guest
+group packing, derivative behavior, full-coverage centroid selection and helper values are
+not certified. The current implementation remains opt-in. See the CIK 3D register reference,
+PA_SC_AA_CONFIG, PA_SC_CENTROID_PRIORITY_0/1 and SPI_BARYC_CNTL:
+https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf
 
 ### Enhanced quality antialiasing
 
