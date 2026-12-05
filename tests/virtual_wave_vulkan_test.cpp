@@ -2857,7 +2857,13 @@ int main(int argc, char** argv) {
         device.Execute(vm,{Gpu::AbiVersion,1,64,0,std::size(code),10,1});
         auto expected=Gpu::PackWorkgroup(64,group,Status::Halted);
         assert(Gpu::AppendRawBuffer(expected,view));
-        assert(std::equal(expected.begin(),expected.end(),state.mapped));
+        const auto mismatch = std::mismatch(expected.begin(), expected.end(), state.mapped);
+        if (mismatch.first != expected.end()) {
+            std::cerr << "Buffer atomic function " << fn << ", state word "
+                      << (mismatch.first - expected.begin()) << ", expected " << *mismatch.first
+                      << ", actual " << *mismatch.second << '\n';
+            std::abort();
+        }
         ++checks;
     }
     // Full-width scalar shifts at every boundary, and immediate lane operations.
