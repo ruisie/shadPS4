@@ -1618,6 +1618,52 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   (attr * 4 + inst.control.vintrp.chan) | (fn << 7) | (*fp32_mode << 9)};
             break;
         }
+        case Opcode::V_CVT_F32_I32:
+        case Opcode::V_CVT_F32_U32:
+        case Opcode::V_CVT_I32_F32:
+        case Opcode::V_CVT_U32_F32:
+        case Opcode::V_CVT_F32_UBYTE0:
+        case Opcode::V_CVT_F32_UBYTE1:
+        case Opcode::V_CVT_F32_UBYTE2:
+        case Opcode::V_CVT_F32_UBYTE3: {
+            using F = Float32::Function;
+            F f{};
+            switch (inst.opcode) {
+            case Opcode::V_CVT_F32_I32:
+                f = F::I32ToF32;
+                break;
+            case Opcode::V_CVT_F32_U32:
+                f = F::U32ToF32;
+                break;
+            case Opcode::V_CVT_I32_F32:
+                f = F::F32ToI32;
+                break;
+            case Opcode::V_CVT_U32_F32:
+                f = F::F32ToU32;
+                break;
+            case Opcode::V_CVT_F32_UBYTE0:
+                f = F::Byte0ToF32;
+                break;
+            case Opcode::V_CVT_F32_UBYTE1:
+                f = F::Byte1ToF32;
+                break;
+            case Opcode::V_CVT_F32_UBYTE2:
+                f = F::Byte2ToF32;
+                break;
+            case Opcode::V_CVT_F32_UBYTE3:
+                f = F::Byte3ToF32;
+                break;
+            default:
+                return bad();
+            }
+            const auto src = EncodeOperand(a, true);
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst) || !src)
+                return bad();
+            op = {Op::FloatAlu, dst.code, src->value, 0,
+                  static_cast<Mask>(f) | (static_cast<Mask>(src->kind) << 8) |
+                      (static_cast<Mask>(*fp32_mode) << 12)};
+            break;
+        }
         case Opcode::V_TRUNC_F32:
         case Opcode::V_CEIL_F32:
         case Opcode::V_FLOOR_F32:

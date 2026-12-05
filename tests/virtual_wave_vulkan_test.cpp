@@ -1734,6 +1734,31 @@ int main(int argc, char** argv) {
         assert(wave.vgpr[8][11] == 0x40000000u && wave.vgpr[8][12] == 0x40000000u);
         assert(wave.vgpr[8][13] == 0xc0000000u && wave.vgpr[8][14] == 0x80000000u);
     }
+    // Conversion inputs are raw bits, not necessarily finite floats.
+    for (Word mode = 0; mode < 16; ++mode) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+        wave.SetVector(0, 0, 0xffffffffu);
+        wave.SetVector(0, 31, 0x80000000u);
+        wave.SetVector(0, 32, 0x7f800000u);
+        wave.SetVector(0, 63, 0x4f000000u);
+        wave.SetVector(1, 1, 123u);
+        wave.vcc = 0x12345678u;
+        wave.vcc_defined = 3;
+        std::vector<Instruction> code;
+        for (Word f = 7; f <= 14; ++f) {
+            code.push_back({Op::FloatAlu, f - 6, 0, 0,
+                            Mask{f} | (2u << 8) | (Mask{mode} << 12)});
+        }
+        code.push_back({Op::Halt});
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        assert(wave.vgpr[1][0] == 0xbf800000u && wave.vgpr[1][31] == 0xcf000000u);
+        assert(wave.vgpr[3][0] == 0u && wave.vgpr[3][32] == 0x7fffffffu);
+        assert(wave.vgpr[3][63] == 0x7fffffffu && wave.vgpr[4][63] == 0x80000000u);
+        assert(wave.vgpr[4][32] == 0xffffffffu && wave.vgpr[8][31] == 0x43000000u);
+        assert(wave.vgpr[1][1] == 123u && wave.vcc == 0x12345678u);
+    }
     // Reject nonfinite inputs before mutating any destination lane.
     {
         WorkgroupState group(64,0);

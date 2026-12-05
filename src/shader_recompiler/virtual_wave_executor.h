@@ -768,7 +768,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (i.imm >= (floating ? 65536u : 4096u) ||
             (floating
                  ? static_cast<unsigned>(function) >
-                       (fp_compare ? 31u : static_cast<Word>(Float32::Function::RoundEven))
+                       (fp_compare ? 31u : static_cast<Word>(Float32::Function::Byte3ToF32))
                  : (!compare && static_cast<unsigned>(function) >
                                     (vector ? 36u : static_cast<unsigned>(AluFunction::Ff0)))) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
@@ -869,10 +869,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (floating) {
             const auto f = static_cast<Float32::Function>(i.imm & 255u);
             const Word mode = static_cast<Word>(i.imm >> 12);
-            for (unsigned lane = 0; lane < Width; ++lane) {
-                if ((active & LaneBit(lane)) && (!Float32::Finite(read(ka, i.a, lane)) ||
-                                                 !Float32::Finite(read(kb, i.b, lane)))) {
-                    return Status::UndefinedInput;
+            if (!Float32::IsConversion(f)) {
+                for (unsigned lane = 0; lane < Width; ++lane) {
+                    if ((active & LaneBit(lane)) && (!Float32::Finite(read(ka, i.a, lane)) ||
+                                                     !Float32::Finite(read(kb, i.b, lane)))) {
+                        return Status::UndefinedInput;
+                    }
                 }
             }
             for (unsigned lane = 0; lane < Width; ++lane) {

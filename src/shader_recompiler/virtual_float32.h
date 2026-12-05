@@ -4,13 +4,36 @@
 
 #include <cstdint>
 #include <utility>
+#include "shader_recompiler/virtual_integer_conversion.h"
 
 namespace Shader::Virtual::Float32 {
 
 // Finite binary32 arithmetic. Rounding and denormal controls follow the
 // guest register encoding. Nonfinite inputs require separate certification.
 using Word = std::uint32_t;
-enum class Function : Word { Add, Sub, Mul, Trunc, Ceil, Floor, RoundEven };
+enum class Function : Word {
+    Add,
+    Sub,
+    Mul,
+    Trunc,
+    Ceil,
+    Floor,
+    RoundEven,
+    I32ToF32,
+    U32ToF32,
+    F32ToI32,
+    F32ToU32,
+    Byte0ToF32,
+    Byte1ToF32,
+    Byte2ToF32,
+    Byte3ToF32,
+};
+static_assert(static_cast<Word>(Function::I32ToF32) == 7);
+static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
+
+constexpr bool IsConversion(Function f) {
+    return f >= Function::I32ToF32 && f <= Function::Byte3ToF32;
+}
 static_assert(static_cast<Word>(Function::Trunc) == 3);
 static_assert(static_cast<Word>(Function::Ceil) == 4);
 static_assert(static_cast<Word>(Function::Floor) == 5);
@@ -203,6 +226,13 @@ constexpr Word RoundIntegral(Function f, Word value) {
 }
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
+    if (f == Function::I32ToF32 || f == Function::U32ToF32)
+        return IntegerConversion::ToFloat(a, f == Function::I32ToF32, mode);
+    if (f == Function::F32ToI32 || f == Function::F32ToU32)
+        return IntegerConversion::FromFloat(a, f == Function::F32ToI32);
+    if (f >= Function::Byte0ToF32)
+        return IntegerConversion::ByteToFloat(a, static_cast<Word>(f) -
+                                                     static_cast<Word>(Function::Byte0ToF32));
     a = FlushInput(a, mode);
     if (f >= Function::Trunc)
         return RoundIntegral(f, a);
