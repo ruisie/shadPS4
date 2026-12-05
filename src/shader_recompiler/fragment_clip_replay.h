@@ -29,6 +29,7 @@ struct ClippedTriangle {
     std::array<double, 3> original_w;
     Word provoking{};
     Word subprimitive{};
+    std::optional<Fragment::SampleRectangle> rectangle{};
 };
 
 struct ClipResult {
@@ -170,6 +171,94 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
     if (result.triangles.empty())
         result.status = Status::Empty;
     return result;
+}
+
+// Restricted reference profile: fully inside clip volume, single-pixel
+// centered points or axis-aligned unit-width lines. A line's final pixel
+// is selected explicitly. The interpolation triangle is a mathematical
+// basis only; its edges never determine point/line coverage.
+inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, Word corners,
+                                  Word provoking, const Viewport& viewport, ClipOptions options,
+                                  bool last_pixel) {
+    using Status = Fragment::RasterStatus;
+    if (corners < 1 || corners > 2 || provoking >= corners)
+        return {Status::InvalidInput, {}};
+    std::array<ClipVertex, 3> cv{};
+    std::array<Fragment::Vertex, 3> projected{};
+    std::array<double, 3> w{};
+    for (Word i = 0; i < corners; ++i) {
+        for (Word c = 0; c < 4; ++c) {
+            cv[i].position[c] = std::bit_cast<float>(original[i].position[c]);
+            if (!std::isfinite(cv[i].position[c]))
+                return {Status::InvalidInput, {}};
+        }
+        cv[i].basis[i] = 1.0;
+        const auto& p = cv[i].position;
+        if (p[3] <= 0.0)
+            return {Status::UnverifiedTopology, {}};
+        for (Word plane = 0; plane < 6; ++plane)
+            if (PlaneDistance(cv[i], plane, options.depth) < 0)
+                return {Status::UnverifiedTopology, {}};
+        w[i] = p[3];
+        const double iw = 1.0 / p[3];
+        const double x = (p[0] * iw * viewport.scale_x + viewport.offset_x) * Fragment::Subpixel;
+        const double y = (p[1] * iw * viewport.scale_y + viewport.offset_y) * Fragment::Subpixel;
+        const double z = p[2] * iw * viewport.scale_z + viewport.offset_z;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+            std::abs(x) >= Fragment::CoordLimit - Fragment::Subpixel ||
+            std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
+            return {Status::InvalidInput, {}};
+        projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
+        const auto q = projected[i].position;
+        if (x != double(q.x) || y != double(q.y) ||
+            (q.x - Fragment::Subpixel / 2) % Fragment::Subpixel ||
+            (q.y - Fragment::Subpixel / 2) % Fragment::Subpixel)
+            return {Status::UnverifiedTopology, {}};
+    }
+    const auto a = projected[0].position;
+    const auto half = Fragment::Subpixel / 2;
+    Fragment::SampleRectangle rect{{a.x - half, a.y - half}, {a.x + half, a.y + half}};
+    projected[2] = projected[0];
+    cv[2] = cv[0];
+    w[2] = w[0];
+    if (corners == 1) {
+        projected[1] = projected[0];
+        projected[1].position.x += Fragment::Subpixel;
+        projected[2].position.y += Fragment::Subpixel;
+        cv[1] = cv[0];
+        w[1] = w[0];
+    } else {
+        const auto b = projected[1].position;
+        if ((a.x == b.x) == (a.y == b.y))
+            return {Status::UnverifiedTopology, {}};
+        if (a.y == b.y) {
+            projected[2].position.y += Fragment::Subpixel;
+            rect.min.x = std::min(a.x, b.x) - half;
+            rect.max.x = std::max(a.x, b.x) + half;
+            if (!last_pixel) {
+                if (a.x < b.x)
+                    rect.max.x -= Fragment::Subpixel;
+                else
+                    rect.min.x += Fragment::Subpixel;
+            }
+        } else {
+            projected[2].position.x += Fragment::Subpixel;
+            rect.min.y = std::min(a.y, b.y) - half;
+            rect.max.y = std::max(a.y, b.y) + half;
+            if (!last_pixel) {
+                if (a.y < b.y)
+                    rect.max.y -= Fragment::Subpixel;
+                else
+                    rect.min.y += Fragment::Subpixel;
+            }
+        }
+    }
+    auto triangle = Fragment::SetupTriangle(projected, provoking);
+    if (!triangle)
+        return {Status::InvalidInput, {}};
+    // Nonpolygon primitives use the front face, independent of cull mode.
+    triangle->positive_winding = options.front_positive;
+    return {Status::Success, {{*triangle, cv, w, provoking, 0, rect}}};
 }
 
 // Return interpolation coefficients in the original primitive (not in the

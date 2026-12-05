@@ -344,6 +344,8 @@ struct DrawRasterState {
     bool centroid_before_mask{};
     bool sample_rate{};
     Fragment::AlphaCoverageState alpha_coverage{};
+    bool unit_point_line{};
+    bool line_last_pixel{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -653,16 +655,23 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     DrawResult result;
     for (const auto& primitive : primitives) {
         std::array<VertexOutput, 3> original;
-        if (primitive.corners != 3 || primitive.provoking_slot >= 3)
+        if (!primitive.corners || primitive.corners > 3 ||
+            primitive.provoking_slot >= primitive.corners)
             return {DrawStatus::InvalidInput};
-        for (Word c = 0; c < 3; ++c) {
+        if (primitive.corners != 3 && (!raster.unit_point_line || samples != 1))
+            return {DrawStatus::UnsupportedStage};
+        for (Word c = 0; c < primitive.corners; ++c) {
             const Word slot = primitive.output_slots[c];
             if (slot >= outputs.size() || outputs[slot].patch != primitive.patch)
                 return {DrawStatus::InvalidInput};
             original[c] = outputs[slot];
         }
-        const auto clipped =
-            ClipPrimitive(original, primitive.provoking_slot, raster.viewport, raster.clip);
+        for (Word c = primitive.corners; c < 3; ++c)
+            original[c] = original[0];
+        const auto clipped = primitive.corners == 3
+            ? ClipPrimitive(original, primitive.provoking_slot, raster.viewport, raster.clip)
+            : SetupPointOrLine(original, primitive.corners, primitive.provoking_slot,
+                               raster.viewport, raster.clip, raster.line_last_pixel);
         if (clipped.status == Fragment::RasterStatus::Empty)
             continue;
         if (clipped.status != Fragment::RasterStatus::Success)
@@ -675,6 +684,12 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 maxx = std::max(maxx, v.position.x);
                 miny = std::min(miny, v.position.y);
                 maxy = std::max(maxy, v.position.y);
+            }
+            if (triangle.rectangle) {
+                minx = triangle.rectangle->min.x;
+                miny = triangle.rectangle->min.y;
+                maxx = triangle.rectangle->max.x - 1;
+                maxy = triangle.rectangle->max.y - 1;
             }
             const auto floor_pixel = [](std::int64_t x) {
                 return static_cast<int>(std::floor(double(x) / Fragment::Subpixel));
@@ -702,7 +717,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         triangle.raster, context, x, y, scissor, raster.samples, raster.sample_mask,
                         raster.per_lane_samples, raster.per_lane_masks,
                         raster.centroid_priority ? &*raster.centroid_priority : nullptr,
-                        raster.centroid_before_mask);
+                        raster.centroid_before_mask,
+                        triangle.rectangle ? &*triangle.rectangle : nullptr);
                     if (q.status == Fragment::RasterStatus::Success)
                         quads.push_back(q.quad);
                     else if (q.status != Fragment::RasterStatus::Empty)

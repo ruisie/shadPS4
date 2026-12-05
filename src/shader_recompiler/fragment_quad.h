@@ -85,6 +85,14 @@ struct Vertex {
     double depth{};
 };
 
+// Explicit screen-space coverage, separate from the interpolation basis.
+struct SampleRectangle {
+    Point min, max;
+    bool Contains(Point p) const {
+        return p.x >= min.x && p.x < max.x && p.y >= min.y && p.y < max.y;
+    }
+};
+
 struct Scissor {
     std::int32_t left{};
     std::int32_t top{};
@@ -270,11 +278,14 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
                                 Word sample_mask, std::span<const Point> per_lane = {},
                                 const QuadSampleMasks& lane_masks = AllQuadSamples,
                                 const CentroidPriority* centroid_priority = nullptr,
-                                bool centroid_before_mask = false) {
+                                bool centroid_before_mask = false,
+                                const SampleRectangle* rectangle = nullptr) {
     QuadResult result;
     result.quad.context = context;
     if ((x % 2) != 0 || (y % 2) != 0 || !ValidSamplePositions(samples, per_lane) ||
-        triangle.area <= 0 || scissor.left > scissor.right || scissor.top > scissor.bottom) {
+        triangle.area <= 0 || scissor.left > scissor.right || scissor.top > scissor.bottom ||
+        (rectangle && (!ValidPoint(rectangle->min) || !ValidPoint(rectangle->max) ||
+                       rectangle->min.x >= rectangle->max.x || rectangle->min.y >= rectangle->max.y))) {
         return result;
     }
     for (Word lane = 0; lane < 4; ++lane) {
@@ -299,8 +310,8 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
             const auto lane_samples = SamplePositionsForLane(samples, per_lane, lane);
             const Word enabled_samples = sample_mask & lane_masks[lane];
             for (Word s = 0; s < lane_samples.size(); ++s) {
-                if (Covered(triangle,
-                            {origin.x + lane_samples[s].x, origin.y + lane_samples[s].y})) {
+                const Point sample{origin.x + lane_samples[s].x, origin.y + lane_samples[s].y};
+                if (rectangle ? rectangle->Contains(sample) : Covered(triangle, sample)) {
                     geometric_coverage |= 1u << s;
                 }
             }

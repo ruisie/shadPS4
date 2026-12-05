@@ -806,7 +806,28 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
          (regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCw &&
           regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCcw)))
         return false;
+    const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
+    const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
+                           regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
+    const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
+    if ((point_draw || line_draw) && (tessellated || geometry || multisampled))
+        return false;
+    if (point_draw && (regs.reg_array[0xA280] != 0x00080008u ||
+                       (regs.reg_array[0xA1B5] & 2u)))
+        return false;
+    if (line_draw && (regs.line_control.width_fixed_point != 8u ||
+                      (line_control & ~0x1400u)))
+        return false;
     switch (regs.primitive_type) {
+    case AmdGpu::PrimitiveType::PointList:
+        draw.topology = R::Topology::PointList;
+        break;
+    case AmdGpu::PrimitiveType::LineList:
+        draw.topology = R::Topology::LineList;
+        break;
+    case AmdGpu::PrimitiveType::LineStrip:
+        draw.topology = R::Topology::LineStrip;
+        break;
     case AmdGpu::PrimitiveType::PatchPrimitive:
         if (!tessellated)
             return false;
@@ -1817,7 +1838,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         bool(regs.aa_config.aa_mask_centroid_dtmn),
         sample_rate,
         {alpha_coverage, {regs.alpha_to_mask.Offset(0), regs.alpha_to_mask.Offset(1),
-                          regs.alpha_to_mask.Offset(2), regs.alpha_to_mask.Offset(3)}}};
+                          regs.alpha_to_mask.Offset(2), regs.alpha_to_mask.Offset(3)}},
+        point_draw || line_draw,
+        bool(line_control & 0x400u)};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
