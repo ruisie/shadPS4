@@ -2503,6 +2503,30 @@ int main(int argc, char** argv) {
         assert(wave.sgpr[3] == 0x80000000u && wave.sgpr[4] == 3u);
         assert(wave.scc_defined && wave.scc && wave.exec == 0);
     }
+    for(Word f=0;f<6;++f)for(Word mode:{0u,1u,2u,3u,4u,8u,12u,15u}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+        constexpr Mask lhs[]={0x3ff0000000000000ull,0xbff8000000000000ull,
+                             0x0010000000000000ull,0x7fefffffffffffffull};
+        constexpr Mask rhs[]={0x3ca0000000000000ull,0x4000000000000000ull,
+                             0x3fe0000000000000ull,0x4000000000000000ull};
+        const Word lanes[]={0,31,32,63};
+        for(Word i=0;i<4;++i){
+            wave.SetVector(0,lanes[i],static_cast<Word>(lhs[i]));
+            wave.SetVector(1,lanes[i],static_cast<Word>(lhs[i]>>32));
+            wave.SetVector(2,lanes[i],static_cast<Word>(rhs[i]));
+            wave.SetVector(3,lanes[i],static_cast<Word>(rhs[i]>>32));
+        }
+        const bool binary=f<=1u;
+        const Instruction code[]={{Op::Float64Alu,0,0,binary?2u:0u,
+            Mask{f|8u|(binary?16u:0u)|(mode<<5)}},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        for(Word i=0;i<4;++i) {
+            const Mask result=Mask{wave.vgpr[0][lanes[i]]}|(Mask{wave.vgpr[1][lanes[i]]}<<32);
+            assert(result==Float64::Eval(static_cast<Float64::Function>(f),lhs[i],binary?rhs[i]:0,mode));
+        }
+    }
     for (Word predicate : {0u,1u,2u,4u,8u,15u,17u,18u,20u,24u,31u}) {
         for (Word mode : {0u,12u}) {
             WorkgroupState group(64,0);

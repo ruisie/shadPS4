@@ -452,3 +452,24 @@ by the shader, color, FMASK and resolved output before and after each draw. Repe
 locations permuted, depth enabled and partially covered pixels that previously shared a color
 fragment. Those results determine reassignment order, undefined-sample behavior and depth-anchor
 selection. The adapter requires a verified profile before admitting unequal sample counts. [Mesa GCN EQAA register and FMASK notes](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/heads/upstream/main/src/gallium/drivers/radeonsi/si_state.c)
+
+### Software binary64 arithmetic and comparison
+
+Virtual execution now lowers plain register-pair VOPC binary64 quiet comparisons and
+finite binary64 ADD/MUL/TRUNC/CEIL/FLOOR/RNDNE, without shaderFloat64 or shaderInt64.
+The stage FP64 rounding/denormal register fields are supplied separately from FP32 and
+included in the virtual compute code cache key. For comparisons the integer ordering key
+handles signed zeros, infinities, NaNs and input denorm flushing; the 16 predicates map to
+less/equal/greater/unordered bits, and CMPX updates logical EXEC as well as VCC. Signaling
+CMPS and exception-state updates, constants/modifiers, non-VOPC compare forms remain gated.
+The arithmetic reference uses 53-bit significands with three guard/round/sticky bits; multiply
+forms the full 106-bit product in four little-endian U32 limbs. Only the final rounding uses
+the requested mode. Input and output denorm controls are independent. Both the serial and
+cooperative dispatches can execute this path; cooperative currently delegates the instruction
+to the serial wave step. Nonfinite arithmetic operands reject the private replay before writes.
+The new micro-op ABI is 55. The scalar path also implements immediate multiply, signed first-bit
+scans and 64-bit bit set/clear without altering SCC where not written by the guest operation.
+Capture actual PS4 Base/Neo modes, signed scan all-sign-bit cases, pair aliasing, SCC, FP64
+subnormal/overflow/tie behavior, NaN classification and VCC/EXEC across lane 31/32. Differential
+CPU/Vulkan tests are authored. FMA, reciprocal/divide/sqrt, width conversions, general source
+modifiers and exception state still need implementation and verification.

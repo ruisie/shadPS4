@@ -256,3 +256,18 @@ absolute-value and SCC conventions; PS4 boundary behavior remains to be verified
 No full build, CI execution result, actual GPU validation or game regression was checked
 in this implementation phase, as requested. Additional MSAA formats, integer exports,
 compression/fast clear, unsupported scalar and vector opcodes, and normal routing remain open.
+
+## Additional scalar and software FP64 execution (2026-12-06)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| S_MULK_I32, signed first-bit scans, 64-bit bit set/clear | `7363a44` | Compiler, CPU/Vulkan pair execution, ABI 53. |
+| V_CMP and V_CMPX F64, 16 predicates each | `0463d33` | Register pairs, quiet relation bits and explicit FP64 mode, cache key, ABI 54. |
+| Raw decode and Vulkan scalar/compare tests | `b9cf26a` | Authored, not executed. |
+| Finite binary64 add, multiply, integral rounding | `cf3c53b` | Software 32-bit limbs in GLSL, full product and explicit rounding, ABI 55. |
+
+Raw decode tests, numerical CPU reference cases (random finite and all sixteen mode settings),
+and Vulkan differential arithmetic cases are included. Build and CI execution confirmation,
+PS4 Base/Neo traces, GTX 1660 Ti and actual-game validation remain deferred. The existing IR
+opcode set is unchanged. FP64 FMA/div/sqrt/reciprocal, width conversion, nonfinite arithmetic,
+modifiers, DPP/SDWA and dynamic resource/memory semantics are not complete.

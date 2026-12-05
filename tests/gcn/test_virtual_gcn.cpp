@@ -701,6 +701,41 @@ TEST(VirtualGcn, Binary64ComparePredicatesAndExec) {
     }
 }
 
+TEST(VirtualGcn, DecodesBinary64ArithmeticAndIntegralRounding) {
+    using namespace Shader::Gcn;
+    struct Case { Opcode opcode; u32 encoding; bool binary; Mask a,b,expected; };
+    const Case cases[]={
+        {Opcode::V_ADD_F64,356,true,0x3ff0000000000000ull,0x4000000000000000ull,0x4008000000000000ull},
+        {Opcode::V_MUL_F64,357,true,0x3ff8000000000000ull,0x4000000000000000ull,0x4008000000000000ull},
+        {Opcode::V_TRUNC_F64,23,false,0xbff8000000000000ull,0,0xbff0000000000000ull},
+        {Opcode::V_CEIL_F64,24,false,0xbff8000000000000ull,0,0xbff0000000000000ull},
+        {Opcode::V_FLOOR_F64,26,false,0xbff8000000000000ull,0,0xc000000000000000ull},
+        {Opcode::V_RNDNE_F64,25,false,0x4004000000000000ull,0,0x4000000000000000ull},
+    };
+    for(const auto& c:cases) {
+        const u32 raw[]={c.binary?(0xd0000000u|(c.encoding<<17)):
+                            (0x7e000100u|(c.encoding<<9)),
+                          c.binary?0x00020500u:0xbf810000u,0xbf810000u};
+        GcnCodeSlice slice(raw,raw+(c.binary?3:2));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode,c.opcode);
+        const auto program=CompileVirtualProgram(decoded,12,false,0,{},{},{},{},12);
+        ASSERT_TRUE(program);
+        WaveState wave(64);
+        wave.exec=LaneBit(32)|LaneBit(63);
+        for(Word lane:{32u,63u}) {
+            wave.SetVector(0,lane,static_cast<Word>(c.a));
+            wave.SetVector(1,lane,static_cast<Word>(c.a>>32));
+            wave.SetVector(2,lane,static_cast<Word>(c.b));
+            wave.SetVector(3,lane,static_cast<Word>(c.b>>32));
+        }
+        ASSERT_EQ(Shader::Virtual::Run(wave,program.code,4),Status::Halted);
+        for(Word lane:{32u,63u})
+            EXPECT_EQ(Mask{wave.vgpr[0][lane]}|(Mask{wave.vgpr[1][lane]}<<32),c.expected);
+    }
+}
+
 TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
     using namespace Shader::Gcn;
     for (const bool wide : {false, true}) {
