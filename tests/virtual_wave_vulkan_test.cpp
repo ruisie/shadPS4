@@ -1901,8 +1901,153 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
     vkFreeMemory(device.device, memory, nullptr);
 }
 
+static void TestStencilWriteback(Device& device, std::span<const Word> stencil_spirv,
+                                 std::span<const Word> depth_spirv,
+                                 std::span<const Word> vertex,
+                                 std::span<const Word> fragment) {
+    constexpr VkFormat format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    VkImageFormatProperties supported{};
+    if (!device.depth_upload ||
+        vkGetPhysicalDeviceImageFormatProperties(device.physical, format, VK_IMAGE_TYPE_2D,
+                                                 VK_IMAGE_TILING_OPTIMAL, usage, 0,
+                                                 &supported) != VK_SUCCESS) {
+        std::cout << "Multisample stencil writeback unavailable\n";
+        return;
+    }
+    constexpr Word width = 11, height = 7;
+    constexpr Word initial_stencil = 0xa5u;
+    constexpr float initial_depth = 0.625f;
+    constexpr VkImageSubresourceRange both{VK_IMAGE_ASPECT_DEPTH_BIT |
+                                           VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    for (const auto samples : {VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_4_BIT,
+                               VK_SAMPLE_COUNT_8_BIT}) {
+        if (!(supported.sampleCounts & samples) ||
+            !(device.props.limits.sampledImageStencilSampleCounts & samples) ||
+            !(device.props.limits.sampledImageDepthSampleCounts & samples) ||
+            !(device.props.limits.framebufferStencilSampleCounts & samples))
+            continue;
+        const Word sample_count = static_cast<Word>(samples);
+        const Word count = width * height * sample_count;
+        const VkImageCreateInfo image_info{
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, format,
+            {width, height, 1}, 1, 1, samples, VK_IMAGE_TILING_OPTIMAL, usage,
+            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImage image{};
+        VkDeviceMemory memory{};
+        Check(vkCreateImage(device.device, &image_info, nullptr, &image));
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device.device, image, &requirements);
+        assert(requirements.memoryTypeBits);
+        const VkMemoryAllocateInfo alloc{
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size,
+            static_cast<Word>(std::countr_zero(requirements.memoryTypeBits))};
+        Check(vkAllocateMemory(device.device, &alloc, nullptr, &memory));
+        Check(vkBindImageMemory(device.device, image, memory, 0));
+        const auto make_view = [&](VkImageAspectFlags aspect) {
+            const VkImageViewCreateInfo info{
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, image,
+                VK_IMAGE_VIEW_TYPE_2D, format, {}, {aspect, 0, 1, 0, 1}};
+            VkImageView view{};
+            Check(vkCreateImageView(device.device, &info, nullptr, &view));
+            return view;
+        };
+        const auto stencil_view = make_view(VK_IMAGE_ASPECT_STENCIL_BIT);
+        const auto depth_view = make_view(VK_IMAGE_ASPECT_DEPTH_BIT);
+        {
+            Vulkan::VirtualAttachmentSamples read_stencil, read_depth;
+            Vulkan::VirtualDepthWriteback write;
+            Check(read_stencil.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
+                                          stencil_spirv, true));
+            Check(read_depth.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
+                                        depth_spirv, true));
+            Check(write.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
+                                   vertex, fragment, {width, height}, samples, format, true));
+            std::vector<Word> expected(count, initial_stencil), zeros(count);
+            Buffer input(device, zeros), stencil_output(device, zeros), depth_output(device, zeros);
+            assert(read_stencil.BindImage(stencil_view, stencil_output.Descriptor()));
+            assert(read_depth.BindImage(depth_view, depth_output.Descriptor()));
+            assert(write.BindBuffer(input.Descriptor()));
+            const auto transition = [&](VkCommandBuffer cmd, VkImageLayout old_layout,
+                                        VkImageLayout new_layout, VkAccessFlags src,
+                                        VkAccessFlags dst, VkPipelineStageFlags src_stage,
+                                        VkPipelineStageFlags dst_stage) {
+                const VkImageMemoryBarrier barrier{
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, src, dst, old_layout,
+                    new_layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, both};
+                vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr,
+                                     1, &barrier);
+            };
+            constexpr VkPipelineStageFlags tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            const auto read = [&](VkCommandBuffer cmd) {
+                return read_stencil.Record(cmd, {width, height, sample_count, 0}) &&
+                       read_depth.Record(cmd, {width, height, sample_count, 0});
+            };
+            const auto compare = [&] {
+                assert(std::equal(expected.begin(), expected.end(), stencil_output.mapped));
+                assert(std::all_of(depth_output.mapped, depth_output.mapped + count,
+                                   [](Word value) {
+                                       return value == std::bit_cast<Word>(initial_depth);
+                                   }));
+            };
+            device.ExecuteKernel([&](VkCommandBuffer cmd) {
+                transition(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                           0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT);
+                const VkClearDepthStencilValue clear{initial_depth, initial_stencil};
+                vkCmdClearDepthStencilImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &both);
+                transition(cmd, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                return read(cmd);
+            });
+            compare();
+            for (Word pass = 0; pass < 2; ++pass) {
+                Word changed = 0;
+                for (Word i = 0; i < count; ++i) {
+                    const Word next = pass == 0 ? (i * 73u + 19u) & 0xffu
+                                      : i % 3u == 0 ? expected[i] ^ 0x81u : expected[i];
+                    const Word diff = expected[i] ^ next;
+                    input.mapped[i] = diff;
+                    changed |= diff;
+                    expected[i] = next;
+                }
+                device.ExecuteKernel([&](VkCommandBuffer cmd) {
+                    transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                               VK_ACCESS_SHADER_READ_BIT,
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, tests);
+                    const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                               VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &host,
+                                         0, nullptr, 0, nullptr);
+                    if (!write.Record(cmd, stencil_view, changed))
+                        return false;
+                    transition(cmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               VK_ACCESS_SHADER_READ_BIT, tests, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    return read(cmd);
+                });
+                compare();
+            }
+            std::cout << "Multisample D32S8 stencil and depth comparisons: "
+                      << 6 * count << " (" << sample_count << " samples)\n";
+        }
+        vkDestroyImageView(device.device, depth_view, nullptr);
+        vkDestroyImageView(device.device, stencil_view, nullptr);
+        vkDestroyImage(device.device, image, nullptr);
+        vkFreeMemory(device.device, memory, nullptr);
+    }
+}
+
 int main(int argc, char** argv) {
-    assert((argc >= 4 && argc <= 6) || argc == 8);
+    assert((argc >= 4 && argc <= 6) || argc == 8 || argc == 10);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
     const auto merger_spirv = ReadSpirv(argv[3]);
@@ -1911,8 +2056,11 @@ int main(int argc, char** argv) {
         TestAttachmentSamples(device, ReadSpirv(argv[4]), false);
     if (argc == 6)
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true);
-    if (argc == 8)
+    if (argc >= 8)
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true, ReadSpirv(argv[6]), ReadSpirv(argv[7]));
+    if (argc == 10)
+        TestStencilWriteback(device, ReadSpirv(argv[8]), ReadSpirv(argv[5]), ReadSpirv(argv[6]),
+                             ReadSpirv(argv[9]));
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;
