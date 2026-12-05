@@ -182,6 +182,12 @@ struct ColorTarget {
     RawColor brush{};
 };
 
+constexpr bool SupportsGuestColorLogic(Raw rop3, ColorFormat format, bool blend,
+                                       bool rop3_disabled) {
+    return rop3 == 0xccu || (format == ColorFormat::Unorm8 && !blend && !rop3_disabled &&
+                             rop3 <= 0xffu && (rop3 >> 4) == (rop3 & 15u));
+}
+
 // Liverpool CB_BLEND_CONTROL factors are sparse, unlike the portable enum.
 // The single-export replay path must reject dual-source factors rather than
 // treating the unavailable second export as zero.

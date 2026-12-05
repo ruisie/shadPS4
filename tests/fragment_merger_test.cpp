@@ -25,6 +25,16 @@ int main() {
     assert(alpha && alpha->op == BlendOp::ReverseSubtract);
     assert(!DecodeSingleSourceBlendEquation(15, 1, 0));
     assert(!DecodeSingleSourceBlendEquation(1, 0, 5));
+    for (Raw op = 0; op < 256; ++op) {
+        assert(SupportsGuestColorLogic(op, ColorFormat::Unorm8, false, false) == (op % 17 == 0));
+        ++checks;
+    }
+    assert(!SupportsGuestColorLogic(0x66, ColorFormat::Unorm8, true, false));
+    assert(!SupportsGuestColorLogic(0x66, ColorFormat::Unorm8, false, true));
+    assert(!SupportsGuestColorLogic(0x66, ColorFormat::Srgb8, false, false));
+    assert(!SupportsGuestColorLogic(0x66, ColorFormat::Float32, false, false));
+    assert(!SupportsGuestColorLogic(0x111, ColorFormat::Unorm8, false, false));
+    assert(SupportsGuestColorLogic(0xcc, ColorFormat::Float32, true, true));
     // Exhaust every ROP3 truth table over all binary input combinations.
     for (Raw op = 0; op < 256; ++op) {
         for (Raw b = 0; b < 2; ++b) {

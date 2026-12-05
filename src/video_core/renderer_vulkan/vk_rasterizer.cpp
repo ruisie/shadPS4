@@ -537,7 +537,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
                        regs.num_instances.NumInstances() > 16)) ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
-        regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
         regs.color_control.degamma_enable || db.depth_bounds_enable || ds.kill_enable ||
         ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
@@ -611,6 +610,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         target.write_mask = mask;
         const auto& blend = regs.blend_control[t];
+        const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
+        if (!F::SupportsGuestColorLogic(rop3, target.format, blend.enable, blend.disable_rop3))
+            return false;
+        target.logic = regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy;
+        target.rop3 = static_cast<u8>(rop3);
         if (blend.enable) {
             const auto rgb =
                 decode(blend.color_src_factor, blend.color_dst_factor, blend.color_func);

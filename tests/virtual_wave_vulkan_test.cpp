@@ -926,6 +926,23 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for(const auto& pixel:integrated_fb)
         assert(pixel.colors[0]==(F::RawColor{32,64,96,128}));
+    auto xor_merger = merger;
+    auto& xor_target = xor_merger.targets[0];
+    assert(F::SupportsGuestColorLogic(0x66, xor_target.format, xor_target.blend, false));
+    xor_target.logic = true;
+    xor_target.rop3 = 0x66;
+    xor_target.write_mask = 0xb;
+    auto xor_fb = integrated_fb;
+    for (auto& pixel : xor_fb) {
+        pixel.depth = std::bit_cast<Word>(1.f);
+        pixel.colors[0] = {0x33, 0x55, 0xaa, 0xcc};
+    }
+    assert(R::ExecuteTessellatedTriangleDraw(plan, stage, lz_stage, draw_raster, xor_merger,
+                                             xor_fb, backend, false)
+               .status == R::DrawStatus::Success);
+    for (const auto& pixel : xor_fb)
+        assert(pixel.colors[0] == (F::RawColor{0x13, 0x15, 0xaa, 0x4c}));
+
     // Explicit fractional LOD combines the point-filtered level zero
     // texel with the red level-one texel, independent of host sampler.
     sampled_user[9]=256u<<12;

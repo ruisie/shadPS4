@@ -240,4 +240,18 @@ original sample coordinates. The Z offset affects 3D views, and array layer sele
 original layer coordinate. Cubemap offset variants use the native path pending face-edge
 comparisons. [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
 
-`SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into the bounded direct triangle draw adapter. It executes the admitted vertex/fragment bytecode and late merger on Vulkan compute, with CPU primitive assembly, clipping and raster coverage. The initial adapter admits a single uncompressed RGBA8 attachment, single sampling, no depth/stencil, no blending, and no shader resource effects; indexed draws currently require 32-bit indices. The current guest-visible attachment is snapshotted before execution, and uploaded only after all private stages succeed. Rejected draws remain on the native path. This is a diagnostic compatibility candidate, not a proven PS4 topology or a performance path. Do not enable it by default without hardware differential evidence.
+#### Color logic operations
+
+The single-sample virtual graphics adapter admits the two-input ROP3 truth tables on RGBA8
+UNORM targets with blending and the ROP disable bit clear. Their low and high nibbles match
+because each output bit depends only on the source and destination. The ordered merger encodes
+the shader color, applies the operation to the stored destination bits, and honors the component
+write mask. Copy continues to use the existing blend and format rules. Brush-dependent tables,
+other formats, and simultaneous logic and blending use the existing native draw path.
+
+`SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into bounded triangle draw replay. It executes the
+admitted shader stages and late merger on Vulkan compute, with CPU primitive assembly, clipping
+and raster coverage. The adapter accepts 16- and 32-bit index streams and eligible single-sample
+color and depth/stencil attachments. It snapshots attachment contents before execution and
+uploads results after every private stage succeeds. Rejected draws use the native path. PS4
+topology and performance still require hardware comparisons.
