@@ -742,6 +742,24 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         }
     }
 
+    auto stencil_merger = color_merger;
+    stencil_merger.stencil_test = true;
+    stencil_merger.front = {F::Compare::Equal, F::StencilOp::Zero, F::StencilOp::Keep,
+                            F::StencilOp::ReplaceOp, 0x33, 0x5a, 0xff, 0x0f};
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        msaa_fb[i].colors[0] = original_color;
+        msaa_fb[i].stencil = i % 4 == 3 ? 0x33 : 0x22;
+    }
+    const auto sample_stencil = R::ExecuteTriangleDrawBatch(
+        std::span{draws}.first(1), msaa_fragment, msaa_raster, stencil_merger, msaa_fb, backend);
+    assert(sample_stencil.status == R::DrawStatus::Success && sample_stencil.passed == size * size);
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        const auto sample = i % 4;
+        assert(msaa_fb[i].stencil == (sample == 3 ? 0x3a : sample == 1 ? 0x20 : 0x22));
+        assert(msaa_fb[i].colors[0] ==
+               (sample == 3 ? F::RawColor{255, 255, 255, 255} : original_color));
+    }
+
     auto depth_merger = color_merger;
     depth_merger.depth_test = true;
     depth_merger.depth_format = F::DepthFormat::Float32;
@@ -1904,7 +1922,8 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
 static void TestStencilWriteback(Device& device, std::span<const Word> stencil_spirv,
                                  std::span<const Word> depth_spirv,
                                  std::span<const Word> vertex,
-                                 std::span<const Word> fragment) {
+                                 std::span<const Word> fragment,
+                                 std::span<const Word> depth_fragment) {
     constexpr VkFormat format = VK_FORMAT_D32_SFLOAT_S8_UINT;
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -1927,7 +1946,8 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
         if (!(supported.sampleCounts & samples) ||
             !(device.props.limits.sampledImageStencilSampleCounts & samples) ||
             !(device.props.limits.sampledImageDepthSampleCounts & samples) ||
-            !(device.props.limits.framebufferStencilSampleCounts & samples))
+            !(device.props.limits.framebufferStencilSampleCounts & samples) ||
+            !(device.props.limits.framebufferDepthSampleCounts & samples))
             continue;
         const Word sample_count = static_cast<Word>(samples);
         const Word count = width * height * sample_count;
@@ -1958,18 +1978,22 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
         const auto depth_view = make_view(VK_IMAGE_ASPECT_DEPTH_BIT);
         {
             Vulkan::VirtualAttachmentSamples read_stencil, read_depth;
-            Vulkan::VirtualDepthWriteback write;
+            Vulkan::VirtualDepthWriteback write, write_depth;
             Check(read_stencil.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
                                           stencil_spirv, true));
             Check(read_depth.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
                                         depth_spirv, true));
             Check(write.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
                                    vertex, fragment, {width, height}, samples, format, true));
+            Check(write_depth.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
+                                         vertex, depth_fragment, {width, height}, samples, format));
             std::vector<Word> expected(count, initial_stencil), zeros(count);
+            std::vector<Word> expected_depth(count, std::bit_cast<Word>(initial_depth));
             Buffer input(device, zeros), stencil_output(device, zeros), depth_output(device, zeros);
             assert(read_stencil.BindImage(stencil_view, stencil_output.Descriptor()));
             assert(read_depth.BindImage(depth_view, depth_output.Descriptor()));
             assert(write.BindBuffer(input.Descriptor()));
+            assert(write_depth.BindBuffer(input.Descriptor()));
             const auto transition = [&](VkCommandBuffer cmd, VkImageLayout old_layout,
                                         VkImageLayout new_layout, VkAccessFlags src,
                                         VkAccessFlags dst, VkPipelineStageFlags src_stage,
@@ -1988,10 +2012,7 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
             };
             const auto compare = [&] {
                 assert(std::equal(expected.begin(), expected.end(), stencil_output.mapped));
-                assert(std::all_of(depth_output.mapped, depth_output.mapped + count,
-                                   [](Word value) {
-                                       return value == std::bit_cast<Word>(initial_depth);
-                                   }));
+                assert(std::equal(expected_depth.begin(), expected_depth.end(), depth_output.mapped));
             };
             device.ExecuteKernel([&](VkCommandBuffer cmd) {
                 transition(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -2036,8 +2057,36 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
                 });
                 compare();
             }
+            for (Word i = 0; i < count; ++i) {
+                if (i % 3u == 1) {
+                    expected_depth[i] = std::bit_cast<Word>(0.25f);
+                    input.mapped[i] = expected_depth[i];
+                } else {
+                    input.mapped[i] = Vulkan::VirtualDepthWriteback::PreserveSample;
+                }
+            }
+            device.ExecuteKernel([&](VkCommandBuffer cmd) {
+                transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                           VK_ACCESS_SHADER_READ_BIT,
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, tests);
+                const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                           VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &host,
+                                     0, nullptr, 0, nullptr);
+                if (!write_depth.Record(cmd, depth_view))
+                    return false;
+                transition(cmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_ACCESS_SHADER_READ_BIT, tests, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                return read(cmd);
+            });
+            compare();
             std::cout << "Multisample D32S8 stencil and depth comparisons: "
-                      << 6 * count << " (" << sample_count << " samples)\n";
+                      << 8 * count << " (" << sample_count << " samples)\n";
         }
         vkDestroyImageView(device.device, depth_view, nullptr);
         vkDestroyImageView(device.device, stencil_view, nullptr);
@@ -2060,7 +2109,7 @@ int main(int argc, char** argv) {
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true, ReadSpirv(argv[6]), ReadSpirv(argv[7]));
     if (argc == 10)
         TestStencilWriteback(device, ReadSpirv(argv[8]), ReadSpirv(argv[5]), ReadSpirv(argv[6]),
-                             ReadSpirv(argv[9]));
+                             ReadSpirv(argv[9]), ReadSpirv(argv[7]));
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;
