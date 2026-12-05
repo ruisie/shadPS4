@@ -423,7 +423,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                     (inst.dst != 8 || (inst.a & ~exports.Components())))
                     return false;
                 if (inst.dst < Fragment::TargetCount &&
-                    (exports.packed_fp16_targets & (1u << inst.dst)) && (inst.a & ~5u))
+                    (exports.PackedTargets() & (1u << inst.dst)) && (inst.a & ~5u))
                     return false;
             } else if (inst.dst != 12 && (inst.dst < 32 || inst.dst >= 64)) {
                 return false;

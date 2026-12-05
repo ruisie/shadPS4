@@ -621,7 +621,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     std::vector<Plane> planes;
     F::MergerState merge;
-    u32 packed_fp16_targets = 0;
+    u32 packed_fp16_targets = 0, packed_unorm16_targets = 0, packed_snorm16_targets = 0;
     const auto& cb0_blend = regs.blend_control[0];
     const auto dual_factor = [](auto factor) {
         return F::IsDualSourceFactor(static_cast<u32>(factor));
@@ -669,11 +669,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         }
         const auto format = regs.color_export_format.GetFormat(t);
-        if (format == AmdGpu::ShaderExportFormat::ABGR_FP16) {
-            packed_fp16_targets |= 1u << t;
-            if (dual_source && t == 0)
-                packed_fp16_targets |= 2u;
-        } else if (format != AmdGpu::ShaderExportFormat::ABGR_32) {
+        const u32 export_bits = (1u << t) | (dual_source && t == 0 ? 2u : 0u);
+        switch (format) {
+        case AmdGpu::ShaderExportFormat::ABGR_FP16:
+            packed_fp16_targets |= export_bits;
+            break;
+        case AmdGpu::ShaderExportFormat::ABGR_UNORM16:
+            packed_unorm16_targets |= export_bits;
+            break;
+        case AmdGpu::ShaderExportFormat::ABGR_SNORM16:
+            packed_snorm16_targets |= export_bits;
+            break;
+        case AmdGpu::ShaderExportFormat::ABGR_32:
+            break;
+        default:
             return false;
         }
         ImageDesc desc(cb, liverpool->last_cb_extent[t]);
@@ -906,7 +915,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         draw.restart = regs.primitive_restart_index;
     }
     const auto compile =
-        [packed_fp16_targets](const AmdGpu::ShaderProgram& pgm, bool fragment,
+        [packed_targets = packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets]
+        (const AmdGpu::ShaderProgram& pgm, bool fragment,
                               std::optional<V::TessFactorTarget> factor = {},
                               std::optional<V::GeometryRingLayout> ring = {}) -> V::CompileResult {
         if (!pgm.Address<u32*>() || pgm.settings.scratch_en ||
@@ -944,12 +954,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         return V::CompileVirtualProgram(decoded,
                                         static_cast<u32>(pgm.settings.fp_round_mode32) |
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
-                                        fragment, fragment ? packed_fp16_targets : 0, factor, {},
+                                        fragment, fragment ? packed_targets : 0, factor, {},
                                         ring);
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
-                                          packed_fp16_targets, dual_source};
+                                          packed_fp16_targets, dual_source, packed_unorm16_targets,
+                                          packed_snorm16_targets};
     if ((exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
         (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;

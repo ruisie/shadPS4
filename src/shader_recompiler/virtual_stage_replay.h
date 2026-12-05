@@ -294,6 +294,10 @@ struct FragmentExportLayout {
     Word mask_log2_samples{};
     Word packed_fp16_targets{};
     bool dual_source{};
+    Word packed_unorm16_targets{}, packed_snorm16_targets{};
+    constexpr Word PackedTargets() const {
+        return packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets;
+    }
     constexpr Word Components() const {
         return (depth ? 1u : 0u) | (sample_mask ? 4u : 0u);
     }
@@ -325,7 +329,10 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
                                                                Word invocations, Word lane,
                                                                FragmentExportLayout layout = {},
                                                                Word sample = 0) {
-    if ((layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16)
+    if ((layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16 ||
+        (layout.PackedTargets() & ~255u) ||
+        (layout.packed_fp16_targets & (layout.packed_unorm16_targets | layout.packed_snorm16_targets)) ||
+        (layout.packed_unorm16_targets & layout.packed_snorm16_targets))
         return std::nullopt;
     Fragment::ShaderResult result;
     for (Word target = 0; target < Fragment::TargetCount; ++target) {
@@ -333,16 +340,20 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         if (!value) {
             return std::nullopt;
         }
-        if (layout.packed_fp16_targets & (1u << target)) {
+        if (layout.PackedTargets() & (1u << target)) {
+            const Word bit = 1u << target;
+            const auto format = (layout.packed_unorm16_targets & bit) ? Fragment::ColorFormat::Unorm16
+                : (layout.packed_snorm16_targets & bit) ? Fragment::ColorFormat::Snorm16
+                                                       : Fragment::ColorFormat::Float16;
             if (value->written & ~5u)
                 return std::nullopt;
             for (Word pair = 0; pair < 4; pair += 2) {
                 if (value->written & (1u << pair)) {
                     result.written[target] |= 3u << pair;
                     result.colors[target][pair] =
-                        std::bit_cast<float>(ExpandHalf(value->values[pair]));
+                        Fragment::DecodeColor(format, value->values[pair] & 65535u, pair);
                     result.colors[target][pair + 1] =
-                        std::bit_cast<float>(ExpandHalf(value->values[pair] >> 16));
+                        Fragment::DecodeColor(format, value->values[pair] >> 16, pair + 1);
                 }
             }
             continue;
