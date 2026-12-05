@@ -1823,6 +1823,29 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   (attr * 4 + inst.control.vintrp.chan) | (fn << 7) | (*fp32_mode << 9)};
             break;
         }
+        case Opcode::V_CVT_F64_I32:
+        case Opcode::V_CVT_F64_U32:
+        case Opcode::V_CVT_F64_F32:
+        case Opcode::V_CVT_I32_F64:
+        case Opcode::V_CVT_U32_F64:
+        case Opcode::V_CVT_F32_F64: {
+            using Fn=Float64::Conversion;
+            const auto fn=inst.opcode==Opcode::V_CVT_F64_I32?Fn::I32ToF64:
+                          inst.opcode==Opcode::V_CVT_F64_U32?Fn::U32ToF64:
+                          inst.opcode==Opcode::V_CVT_F64_F32?Fn::F32ToF64:
+                          inst.opcode==Opcode::V_CVT_I32_F64?Fn::F64ToI32:
+                          inst.opcode==Opcode::V_CVT_U32_F64?Fn::F64ToU32:Fn::F64ToF32;
+            if(!fp32_mode||*fp32_mode>15||!fp64_mode||*fp64_mode>15||!Vector(dst)||
+               (Float64::WideResult(fn)&&dst.code>=VectorRegisters-1))return bad();
+            auto src=EncodeOperand(a,true);
+            if(!src)return bad();
+            if(Float64::WideSource(fn)&&
+               !((Vector(a)&&a.code<VectorRegisters-1)||Pair(a)))return bad();
+            op={Op::Float64Convert,dst.code,src->value,0,
+                static_cast<Mask>(fn)|(static_cast<Mask>(src->kind)<<3)|
+                (Mask{*fp32_mode}<<5)|(Mask{*fp64_mode}<<9)};
+            break;
+        }
         case Opcode::V_CVT_F32_I32:
         case Opcode::V_CVT_F32_U32:
         case Opcode::V_CVT_I32_F32:

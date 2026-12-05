@@ -138,6 +138,7 @@ enum class Op : std::uint8_t {
     ScalarBitCompare,
     Float64Compare,
     Float64Alu,
+    Float64Convert,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1003,6 +1004,34 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         if (compare && (i.imm & 16u))
             s.exec = predicate;
+        return next();
+    }
+    case Op::Float64Convert: {
+        using F=Float64::Conversion;
+        const auto fn=static_cast<F>(i.imm&7u);
+        const auto kind=static_cast<OperandKind>((i.imm>>3)&3u);
+        const bool wide=Float64::WideSource(fn),out=Float64::WideResult(fn);
+        const bool vector=kind==OperandKind::Vector;
+        if(i.b||i.imm>=8192u||fn>F::F64ToF32||!vr(i.dst)||(out&&i.dst>=VectorRegisters-1)||
+           !OperandValid(kind,i.a)||(wide&&!(vector?i.a<VectorRegisters-1:
+                         kind==OperandKind::Scalar&&sp(i.a))))return Status::InvalidProgram;
+        if(!active)return next();
+        if(!OperandDefined(s,kind,i.a,active)||(wide&&!OperandDefined(s,kind,i.a+1,active)))
+            return Status::UndefinedInput;
+        const auto read=[&](Word lane)->Mask {
+            const Mask lo=ReadOperand(s,kind,i.a,lane);
+            return wide?lo|(Mask{ReadOperand(s,kind,i.a+1,lane)}<<32):lo;
+        };
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Mask x=read(lane);
+            if((wide&&!Float64::Finite(x))||(fn==F::F32ToF64&&!Float32::Finite(Word(x))))
+                return Status::UndefinedInput;
+        }
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Mask x=Float64::Convert(fn,read(lane),Word(i.imm>>5)&15u,Word(i.imm>>9));
+            s.SetVector(i.dst,lane,Word(x));
+            if(out)s.SetVector(i.dst+1,lane,Word(x>>32));
+        }
         return next();
     }
     case Op::Float64Alu: {

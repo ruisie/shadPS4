@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <utility>
+#include "shader_recompiler/virtual_float32.h"
 
 namespace Shader::Virtual::Float64 {
 using Word=std::uint32_t;
@@ -114,5 +115,59 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     if(f==Function::Add)return Add(a,b,mode);
     if(f==Function::Mul)return Mul(a,b,mode);
     return Integral(f,a);
+}
+// Width-aware conversion. Use explicit source/destination modes; the finite
+// profile never depends on native FP64 arithmetic or an overflowing cast.
+enum class Conversion : Word { I32ToF64, U32ToF64, F32ToF64, F64ToI32, F64ToU32, F64ToF32 };
+constexpr bool WideSource(Conversion f) { return f>=Conversion::F64ToI32; }
+constexpr bool WideResult(Conversion f) { return !WideSource(f); }
+constexpr Bits FromInteger(Word input,bool signed_input) {
+    const Bits sign=signed_input&&(input>>31)?Sign:0;
+    const Word magnitude=sign?0u-input:input;
+    if(!magnitude)return 0;
+    const unsigned exponent=std::bit_width(magnitude)-1;
+    return sign|(Bits(exponent+1023)<<52)|((Bits(magnitude)<<(52-exponent))&Fraction);
+}
+constexpr Bits FromF32(Word input,Word mode32) {
+    input=Float32::FlushInput(input,mode32);
+    const Bits sign=Bits(input&Float32::Sign)<<32;
+    int exponent=int((input>>23)&255u);
+    Word sig=(input&Float32::Fraction)|(exponent?0x800000u:0u);
+    if(!sig)return sign;
+    if(!exponent)exponent=1;
+    while(sig<0x800000u){sig<<=1;--exponent;}
+    return sign|(Bits(exponent+896)<<52)|(Bits(sig&Float32::Fraction)<<29);
+}
+constexpr Word ToF32(Bits input,Word mode64,Word mode32) {
+    input=Flush(input,mode64);
+    const Word sign=Word(input>>32)&Float32::Sign;
+    int exp=int((input>>52)&2047u);
+    Bits sig=(input&Fraction)|(exp?Hidden:0);
+    if(!sig)return sign;
+    if(!exp)exp=1;
+    while(sig<Hidden){sig<<=1;--exp;}
+    return Float32::RoundPack(sign,exp-896,Word(Jam(sig,26)),mode32);
+}
+constexpr Word ToInteger(Bits input,bool signed_result,Word mode64) {
+    input=Flush(input,mode64);
+    const bool negative=(input&Sign)!=0;
+    if(!signed_result&&negative)return 0;
+    const int exp=int((input>>52)&2047u)-1023;
+    if(exp<0)return 0;
+    if(signed_result&&exp>=31)return negative?0x80000000u:0x7fffffffu;
+    if(exp>=32)return 0xffffffffu;
+    const Word value=Word(((input&Fraction)|Hidden)>>(52-exp));
+    return negative?0u-value:value;
+}
+constexpr Bits Convert(Conversion f,Bits input,Word mode32,Word mode64) {
+    switch(f) {
+    case Conversion::I32ToF64:return FromInteger(Word(input),true);
+    case Conversion::U32ToF64:return FromInteger(Word(input),false);
+    case Conversion::F32ToF64:return FromF32(Word(input),mode32);
+    case Conversion::F64ToI32:return ToInteger(input,true,mode64);
+    case Conversion::F64ToU32:return ToInteger(input,false,mode64);
+    case Conversion::F64ToF32:return ToF32(input,mode64,mode32);
+    }
+    return 0;
 }
 } // namespace Shader::Virtual::Float64
