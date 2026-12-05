@@ -392,39 +392,46 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
             }
         }
     }
-    uvec2 commit_mask = exec_mask;
     if (atom) {
-        for (uint lane = 0u; lane < 64u; ++lane) {
-            if (!lane_set(exec_mask, lane)) continue;
-            uint address = buffer_data + addresses[lane];
-            uvec2 old = uvec2(words[address], wide ? words[address + 1u] : 0u);
-            // Forward the previous logical lane's update before committing the wave.
-            for (uint prior = lane; prior != 0u;) {
-                --prior;
-                if (lane_set(exec_mask, prior) && addresses[prior] == addresses[lane]) {
-                    old = values[prior];
-                    commit_mask[prior >> 5u] &= ~(1u << (prior & 31u));
-                    break;
-                }
+        if (!wide) {
+            for (uint lane = 0u; lane < 64u; ++lane) {
+                if (!lane_set(exec_mask, lane)) continue;
+                uint address = buffer_data + addresses[lane];
+                uint old = atomicAdd(words[address], 0u);
+                uint comparator = cmp ? comparisons[lane].x : 0u;
+                uint value = atomic_value(fn, old, values[lane].x, comparator);
+                // Only the elected worker can touch this private backing during the step.
+                atomicExchange(words[address], value);
+                if (rtn) write_v(base, dst, lane, old);
             }
-            uvec2 comparator = cmp ? comparisons[lane] : uvec2(0u);
-            values[lane] = wide ? atomic_pair(fn, old, values[lane], comparator)
-                                : uvec2(atomic_value(fn, old.x, values[lane].x, comparator.x), 0u);
-            if (rtn) {
-                write_v(base, dst, lane, old.x);
-                if (wide) write_v(base, dst + 1u, lane, old.y);
-            }
+            return ADVANCED;
         }
+        uvec2 pending = exec_mask;
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(pending, lane)) continue;
+            uint address = buffer_data + addresses[lane];
+            uvec2 value = uvec2(words[address], words[address + 1u]);
+            for (uint next = lane; next < 64u; ++next) {
+                if (!lane_set(pending, next) || addresses[next] != addresses[lane]) continue;
+                pending[next >> 5u] &= ~(1u << (next & 31u));
+                if (rtn) {
+                    write_v(base, dst, next, value.x);
+                    write_v(base, dst + 1u, next, value.y);
+                }
+                value = atomic_pair(fn, value, values[next], cmp ? comparisons[next] : uvec2(0u));
+            }
+            words[address] = value.x;
+            words[address + 1u] = value.y;
+        }
+        return ADVANCED;
     }
     for (uint lane = 0u; lane < 64u; ++lane) {
-        if (!lane_set(commit_mask, lane)) continue;
+        if (!lane_set(exec_mask, lane)) continue;
         uint address = buffer_data + addresses[lane];
-        if (read) {
+        if (read)
             write_v(base, dst, lane, words[address]);
-        } else {
+        else
             words[address] = values[lane].x;
-            if (wide) words[address + 1u] = values[lane].y;
-        }
     }
     return ADVANCED;
 }
