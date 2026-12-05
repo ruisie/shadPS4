@@ -127,7 +127,18 @@ struct PsInput {
 };
 
 struct BarycentricControl {
-    u32 : 24;
+    u32 persp_center_cntl : 1;
+    u32 : 3;
+    u32 persp_centroid_cntl : 1;
+    u32 : 3;
+    u32 linear_center_cntl : 1;
+    u32 : 3;
+    u32 linear_centroid_cntl : 1;
+    u32 : 3;
+    u32 pos_float_location : 2;
+    u32 : 2;
+    u32 pos_float_ulc : 1;
+    u32 : 3;
     u32 front_face_all_bits : 1;
 };
 static_assert(sizeof(BarycentricControl) == sizeof(u32));

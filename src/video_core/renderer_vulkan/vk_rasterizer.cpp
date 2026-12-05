@@ -1025,15 +1025,25 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     const auto& addr = regs.ps_input_addr;
+    const auto& baryc = regs.barycentric_control;
+    const bool position_input = addr.pos_x_float_ena || addr.pos_y_float_ena ||
+                                addr.pos_z_float_ena || addr.pos_w_float_ena;
     if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
         addr.pos_fixed_pt_ena ||
         (multisampled && !sample_rate && (addr.persp_sample_ena || addr.linear_sample_ena)) ||
-        (sample_rate && (addr.sample_coverage_ena || addr.pos_x_float_ena || addr.pos_y_float_ena ||
-                         addr.pos_z_float_ena || addr.pos_w_float_ena || ds.mask_export_enable))) {
+        (sample_rate && (addr.sample_coverage_ena || ds.mask_export_enable)) ||
+        (position_input && (baryc.pos_float_location == 3 ||
+                            (multisampled && !sample_rate && baryc.pos_float_location == 2) ||
+                            (baryc.pos_float_ulc && (addr.pos_z_float_ena || addr.pos_w_float_ena))))) {
         return false;
     }
     std::optional<F::CentroidPriority> centroid_priority;
-    if (multisampled && (addr.persp_centroid_ena || addr.linear_centroid_ena)) {
+    const bool needs_centroid = (addr.persp_center_ena && baryc.persp_center_cntl) ||
+                                (addr.persp_centroid_ena && !baryc.persp_centroid_cntl) ||
+                                (addr.linear_center_ena && baryc.linear_center_cntl) ||
+                                (addr.linear_centroid_ena && !baryc.linear_centroid_cntl) ||
+                                (position_input && baryc.pos_float_location == 1);
+    if (multisampled && needs_centroid) {
         // PA_SC_CENTROID_PRIORITY_0/1, CIK register DWORD indices.
         const u64 packed = u64{regs.reg_array[0xA2F5]} | (u64{regs.reg_array[0xA2F6]} << 32);
         centroid_priority = F::DecodeCentroidPriority(packed, sample_count);
@@ -1050,20 +1060,29 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     };
     pair(addr.persp_sample_ena, F::Interpolation::Perspective, R::SampleLocation::Sample);
-    pair(addr.persp_center_ena, F::Interpolation::Perspective, R::SampleLocation::Center);
-    pair(addr.persp_centroid_ena, F::Interpolation::Perspective, R::SampleLocation::Centroid);
+    pair(addr.persp_center_ena, F::Interpolation::Perspective,
+         baryc.persp_center_cntl ? R::SampleLocation::Centroid : R::SampleLocation::Center);
+    pair(addr.persp_centroid_ena, F::Interpolation::Perspective,
+         baryc.persp_centroid_cntl ? R::SampleLocation::Center : R::SampleLocation::Centroid);
     pair(addr.linear_sample_ena, F::Interpolation::Linear, R::SampleLocation::Sample);
-    pair(addr.linear_center_ena, F::Interpolation::Linear, R::SampleLocation::Center);
-    pair(addr.linear_centroid_ena, F::Interpolation::Linear, R::SampleLocation::Centroid);
-    const auto builtin = [&](bool enabled, R::FragmentBuiltin kind) {
+    pair(addr.linear_center_ena, F::Interpolation::Linear,
+         baryc.linear_center_cntl ? R::SampleLocation::Centroid : R::SampleLocation::Center);
+    pair(addr.linear_centroid_ena, F::Interpolation::Linear,
+         baryc.linear_centroid_cntl ? R::SampleLocation::Center : R::SampleLocation::Centroid);
+    const auto builtin = [&](bool enabled, R::FragmentBuiltin kind,
+                             R::SampleLocation location = R::SampleLocation::Center,
+                             bool upper_left = false) {
         if (enabled) {
-            builtins.push_back({vgpr++, kind});
+            builtins.push_back({vgpr++, kind, location, upper_left});
         }
     };
-    builtin(addr.pos_x_float_ena, R::FragmentBuiltin::PositionX);
-    builtin(addr.pos_y_float_ena, R::FragmentBuiltin::PositionY);
-    builtin(addr.pos_z_float_ena, R::FragmentBuiltin::PositionZ);
-    builtin(addr.pos_w_float_ena, R::FragmentBuiltin::PositionW);
+    const auto position_location = static_cast<R::SampleLocation>(baryc.pos_float_location);
+    builtin(addr.pos_x_float_ena, R::FragmentBuiltin::PositionX, position_location,
+            bool(baryc.pos_float_ulc));
+    builtin(addr.pos_y_float_ena, R::FragmentBuiltin::PositionY, position_location,
+            bool(baryc.pos_float_ulc));
+    builtin(addr.pos_z_float_ena, R::FragmentBuiltin::PositionZ, position_location);
+    builtin(addr.pos_w_float_ena, R::FragmentBuiltin::PositionW, position_location);
     builtin(addr.front_face_ena, regs.barycentric_control.front_face_all_bits
                                      ? R::FragmentBuiltin::FrontFaceInteger
                                      : R::FragmentBuiltin::FrontFaceFloat);

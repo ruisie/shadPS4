@@ -309,6 +309,8 @@ enum class FragmentBuiltin {
 struct BuiltinInput {
     Word vgpr{};
     FragmentBuiltin kind{};
+    SampleLocation location = SampleLocation::Center;
+    bool upper_left{};
 };
 struct FragmentStage {
     std::span<const Virtual::Instruction> code;
@@ -489,7 +491,8 @@ inline std::optional<Fragment::Point> CenterPoint(const Fragment::QuadLane& lane
 }
 
 inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::QuadLane& lane,
-                                        const ClippedTriangle& tri, bool front) {
+                                        const ClippedTriangle& tri, bool front,
+                                        std::optional<Fragment::Point> position = std::nullopt) {
     if (kind == FragmentBuiltin::Zero)
         return 0;
     if (kind == FragmentBuiltin::Coverage)
@@ -500,14 +503,18 @@ inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::Qu
         return std::bit_cast<Word>(front ? 1.f : -1.f);
     double value{};
     if (kind == FragmentBuiltin::PositionX)
-        value = lane.x + 0.5;
+        value = position ? double(position->x) / Fragment::Subpixel : lane.x + 0.5;
     else if (kind == FragmentBuiltin::PositionY)
-        value = lane.y + 0.5;
+        value = position ? double(position->y) / Fragment::Subpixel : lane.y + 0.5;
     else if (kind == FragmentBuiltin::PositionZ || kind == FragmentBuiltin::PositionW) {
+        auto weights = position ? Fragment::Barycentric(tri.raster, *position)
+                                : std::optional{lane.center_weights};
+        if (!weights)
+            return std::nullopt;
         for (Word i = 0; i < 3; ++i) {
             const auto source = tri.raster.source_indices[i];
             const auto& vertex = tri.raster.vertices[i];
-            value += lane.center_weights[source] *
+            value += (*weights)[source] *
                      (kind == FragmentBuiltin::PositionZ ? vertex.depth : vertex.reciprocal_w);
         }
         if (kind == FragmentBuiltin::PositionW) {
@@ -540,9 +547,26 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
         for (Word q = 0; q < wave.quad_count; ++q) {
             for (Word lane = 0; lane < 4; ++lane) {
                 const auto& record = quads[wave.first_quad + q].lanes[lane];
-                const auto value =
-                    BuiltinValue(input.kind, record, triangle,
-                                 triangle.raster.positive_winding == raster.clip.front_positive);
+                std::optional<Fragment::Point> position;
+                if (input.kind >= FragmentBuiltin::PositionX &&
+                    input.kind <= FragmentBuiltin::PositionW) {
+                    if (input.upper_left) {
+                        position = Fragment::Point{
+                            std::int64_t{record.x} * Fragment::Subpixel,
+                            std::int64_t{record.y} * Fragment::Subpixel};
+                    } else if (input.location != SampleLocation::Center) {
+                        position = InterpolationPoint(
+                            record, {0, 0, 0, Fragment::Interpolation::Linear, input.location,
+                                     raster.sample_rate ? wave.context.sample_group : 0u},
+                            Fragment::SamplePositionsForLane(raster.samples,
+                                                            raster.per_lane_samples, lane));
+                        if (!position)
+                            return std::nullopt;
+                    }
+                }
+                const auto value = BuiltinValue(
+                    input.kind, record, triangle,
+                    triangle.raster.positive_winding == raster.clip.front_positive, position);
                 if (!value)
                     return std::nullopt;
                 state.SetVector(input.vgpr, q * 4 + lane, *value);
