@@ -21,7 +21,7 @@ enum class DrawStatus {
     RasterFailed,
     MergeFailed,
 };
-enum class Topology { TriangleList, TriangleStrip, TriangleFan };
+enum class Topology { TriangleList, TriangleStrip, TriangleFan, PointList, LineList, LineStrip };
 struct DrawLimits {
     Word vertices = 65536;
     Word primitives = 65536;
@@ -86,7 +86,7 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     if (count > std::numeric_limits<Word>::max() || !input.instance_count ||
         std::uint64_t{input.base_instance} + input.instance_count - 1 >
             std::numeric_limits<Word>::max() ||
-        static_cast<unsigned>(input.topology) > 2 || (input.indices.empty() && input.restart))
+        static_cast<unsigned>(input.topology) > static_cast<unsigned>(Topology::LineStrip) || (input.indices.empty() && input.restart))
         return {DrawStatus::InvalidInput, {}, {}};
     TriangleDrawPlan result;
     // Reject huge input streams before walking them, even if all vertices
@@ -94,6 +94,9 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     if (count && std::uint64_t{count} * input.instance_count >
                      std::uint64_t{limits.primitives} * 3 + limits.vertices)
         return {DrawStatus::CapacityExceeded, {}, {}};
+    const Word corners = input.topology == Topology::PointList ? 1u :
+                         (input.topology == Topology::LineList ||
+                          input.topology == Topology::LineStrip) ? 2u : 3u;
     for (Word instance = 0; instance < input.instance_count; ++instance) {
         const Word iid = input.base_instance + instance;
         Tessellation::PatchIdentity identity{input.draw, 0, iid, 0, 0, 0};
@@ -120,21 +123,27 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                 it = slots.emplace(vertex, slot).first;
             }
             pending[length++] = it->second;
-            if (length != 3)
+            if (length != corners)
                 continue;
             if (result.primitives.size() >= limits.primitives)
                 return {DrawStatus::CapacityExceeded, {}, {}};
             auto ordered = pending;
-            Word provoking = input.last_provoking ? 2 : 0;
+            Word provoking = input.last_provoking ? corners - 1 : 0;
+            for (Word unused = corners; unused < 3; ++unused)
+                ordered[unused] = Tessellation::InvalidSlot;
             if (input.topology == Topology::TriangleStrip && (parity & 1)) {
                 std::swap(ordered[0], ordered[1]);
                 if (!input.last_provoking)
                     provoking = 1;
             }
             result.primitives.push_back(
-                {identity, static_cast<Word>(result.primitives.size()), 3, ordered, provoking});
-            if (input.topology == Topology::TriangleList) {
+                {identity, static_cast<Word>(result.primitives.size()), corners, ordered, provoking});
+            if (input.topology == Topology::TriangleList || input.topology == Topology::PointList ||
+                input.topology == Topology::LineList) {
                 length = 0;
+            } else if (input.topology == Topology::LineStrip) {
+                pending[0] = pending[1];
+                length = 1;
             } else if (input.topology == Topology::TriangleStrip) {
                 pending[0] = pending[1];
                 pending[1] = pending[2];
