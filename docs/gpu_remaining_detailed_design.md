@@ -293,8 +293,8 @@ are intersected with the fixed mask and any shader-exported mask. Interpolation 
 evaluation use the matching positions while keeping the attachment sample indices. Fragment
 shading can run once per pixel or once per covered sample under the full-rate candidate
 described below. Eligible multisample depth/stencil uses the separate aspect transfer and
-writeback paths below. EQAA, alpha-to-coverage and unsupported iteration or input profiles
-retain native fallback.
+writeback paths below. Unequal EQAA, unverified alpha thresholds, and unsupported iteration or
+input profiles retain native fallback.
 
 The Vulkan device must support multisample storage images at the requested sample count.
 A compute transfer reads each sample to an RGBA8 word and restores each word to its
@@ -373,6 +373,37 @@ not certified. The current implementation remains opt-in. See the CIK 3D registe
 PA_SC_AA_CONFIG, PA_SC_CENTROID_PRIORITY_0/1 and SPI_BARYC_CNTL:
 https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf
 
+### Alpha-to-coverage
+
+The late ordered draw path reads alpha from the typed MRT0 export (including expanded FP16),
+intersects the generated mask with fixed and shader-exported masks, and gates the entire sample
+event before depth/stencil or color writes. DB_ALPHA_TO_MASK enable and DB_SHADER_CONTROL
+disable are both honored. Require equal coverage/alpha counts and pixel-rate execution. The
+four dither thresholds are keyed by pixel parity and the guest's offset/round encoding. With
+no measured threshold profile, only alpha <= 0 and alpha >= 1 are admitted; nonfinite or
+intermediate alpha and missing MRT0 alpha cause transaction rejection. The reusable profile
+represents one sample count and dither configuration with per-parity, per-sample float
+thresholds and inclusive/exclusive comparisons. Synthetic tests exercise this representation,
+not a claim that their threshold values represent PS4. Capture coverage bits and alpha around
+every threshold for 2/4/8x, all offsets and round settings, mask export and partial coverage.
+Do not enable a measured profile in the renderer until the register key and mask order are verified.
+
+### Point and line primitives
+
+The input planner supports point lists, line lists and line strips, including index reuse,
+restart and provoking vertex selection. The experimental direct VS renderer admits a restricted
+single-sample profile: fixed point size 1x1, line width 1, pixel-centered projected positions,
+axis-aligned nondegenerate lines, unclipped endpoints, no point sprite or shader point size,
+and no unsupported line control/stipple. The last-pixel bit selects terminal coverage.
+Point/line coverage is represented as an explicit half-open rectangle in subpixel coordinates;
+the separate interpolation basis retains original vertex attributes and allows extrapolated
+helper values. Both use the same ordered late merger and transactional fallback. This profile
+is a candidate until captured on PS4; it does not claim general diamond-exit, subpixel snapping,
+wide or diagonal lines, clipped endpoints, point sprites, MSAA points/lines, polygon modes,
+or GS-produced points/lines. Capture coverage, winding, flat/linear/perspective attributes,
+depth, endpoint behavior, primitive restart and wave membership for these cases. CIK register
+reference: PA_SU_POINT_SIZE, PA_SU_LINE_CNTL, PA_SC_LINE_CNTL, SPI_INTERP_CONTROL_0.
+
 ### Enhanced quality antialiasing
 
 Decode scan coverage, depth anchors, exposed coverage, pixel-shader iteration, export-mask width
@@ -382,6 +413,15 @@ fragment or represent an undefined sample. The map is part of the attachment sta
 snapshotted, validated and committed with color. A pixel-ordered set of blend events updates mapped
 fragments and coverage together. Resolve, texture reads and depth-anchor tests consume the same
 map instead of treating coverage IDs as Vulkan attachment sample IDs.
+
+The reference implementation in fragment_eqaa.h now decodes the independent register counts,
+explicit packed slot maps (entry width and undefined code supplied by the profile), and models
+independent physical color fragments and depth/stencil anchors. Coverage-weighted resolve uses
+the explicit color mapping and rejects undefined slots. Atomic reassignment accepts an explicit
+next mapping plus logical writes, checks aliased slots for conflicting values, preserves unused
+physical bytes, and publishes neither aspect if either fails. These operations do not infer the
+hardware allocation/eviction policy or FMASK tiling. The renderer uses the count decoder for
+admission but still rejects unequal storage/coverage/exposed counts and compressed metadata.
 
 The first PS4 comparison needs identical overlapping triangle draws with 8 coverage samples,
 4 depth anchors and 4 stored color fragments. Capture the AA registers, per-sample coverage exported

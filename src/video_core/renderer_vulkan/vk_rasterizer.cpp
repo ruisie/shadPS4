@@ -9,6 +9,7 @@
 #include "core/memory/kernel.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/resource.h"
+#include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_cube_texture.h"
@@ -630,6 +631,17 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!mask)
             continue;
         const auto& cb = regs.color_buffers[t];
+        if (multisampled) {
+            const auto layout = F::DecodeEqaaLayout(
+                sample_log2, regs.depth_eqaa.max_anchor_samples, cb.attrib.num_fragments_log2,
+                regs.aa_config.msaa_exposed_samples, regs.depth_eqaa.ps_iter_samples,
+                ds.mask_export_enable ? regs.depth_eqaa.mask_export_num_samples : 0u,
+                alpha_coverage ? regs.depth_eqaa.alpha_to_mask_num_samples : 0u);
+            if (!layout || cb.attrib.num_samples_log2 != sample_log2 ||
+                layout->anchors != layout->coverage || layout->fragments != layout->coverage ||
+                layout->exposed != layout->coverage)
+                return false; // Unequal mappings need validated FMASK/anchor transport.
+        }
         if (!cb || cb.NumSamples() != sample_count ||
             (multisampled && cb.attrib.num_samples_log2 != sample_log2) || cb.BaseSlice() ||
             cb.NumSlices() != 1 || cb.info.fast_clear || cb.info.compression ||

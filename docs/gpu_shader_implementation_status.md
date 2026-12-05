@@ -218,3 +218,21 @@ full-coverage centroid, helper position, W convention, and intermediate iteratio
 before broadening strict admission. Compare these traces and costs on GTX 1660 Ti. No hardware
 captures or actual game regression were available in this session. Build and CI confirmation
 remain deferred by user request; these commits are implemented candidates, not verified support.
+
+## Alpha coverage, point/line replay and EQAA reference model (2026-12-06)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Apply alpha coverage at the ordered sample event | `e4167a5` | Endpoint path integrated; fractional values require a measured profile and otherwise fall back. |
+| Alpha threshold/transaction tests | `5d90b4f` | Synthetic profile and attachment gating cases authored; not run. |
+| Assemble points and lines | `d3cb19a` | Indexed/nonindexed point list, line list and line strip planner. |
+| Restricted unit point/line replay | `e82b8a3` | Opt-in direct VS path for unclipped pixel-centered points and axis-aligned lines. |
+| Point/line tests | `a827d20` | Assembly, coverage, interpolation, depth, rejection/rollback cases authored. |
+| EQAA independent maps and transaction | `c2d39a9` | Explicit reference model, no unequal-sample renderer admission. |
+| EQAA reference tests | `2346171` | Synthetic 8 coverage / 4 anchor / 4 fragment cases, resolve and conflict rollback; not run. |
+
+All changes are implementation candidates; no full-build or CI result was checked on request.
+Collect PS4 Base/Neo and GTX 1660 Ti samples for alpha thresholds, line/point endpoint and
+subpixel rules, wave grouping and EQAA allocation/FMASK mapping as specified in the detailed
+design. Unequal-sample production replay, arbitrary line/point coverage and measured alpha
+thresholds are still unfinished. The normal renderer is unchanged outside the explicit opt-in.
