@@ -163,3 +163,22 @@ At `ef60f68b`, the Linux CLI ran after relinking the affected sources with Clang
 run recorded 625 passes and eight skips with the known Unix socket case excluded. GitHub tracks the
 [Vulkan differential workflow](https://github.com/ruisie/shadPS4/actions/runs/47531842793) and the
 [cross-platform builds and tests](https://github.com/ruisie/shadPS4/actions/runs/47531842783) for this revision.
+
+## Multisample D32S8 implementation (2026-12-06)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Fix Windows SDL enum narrowing in D32 writeback | `473b3cf` | Remote one-line diff confirmed; final build confirmation deferred by user. |
+| Read unsigned stencil samples and connect read-only D32S8 replay | `19cbf52` | Renderer admission and aspect transfer implementation; compilation and Vulkan execution not yet confirmed. |
+| Write changed stencil bits through masked attachment inversion; support combined-format depth writeback | `6ca57f3` | Production opt-in renderer path implemented; compilation and Vulkan execution not yet confirmed. |
+| Add Vulkan D32S8 differential test and SPIR-V build/validation jobs | `078103e` | Tests authored, results pending. |
+| Exercise per-sample stencil compare/masks and preservation of both aspects | `454168c` | Tests authored, results pending. |
+
+The equal-sample D32S8 path remains experimental. Full-build and CI confirmation are deferred
+until the implementation phase is complete. Do not claim hardware equivalence or game readiness
+from these changes. On PS4 Base/Neo, collect a PM4 draw with 2/4/8 samples, depth and stencil
+registers (including front/back masks and reference values), initial and final per-sample color,
+depth and stencil, and covered sample IDs. Repeat with fail/depth-fail/pass operations, partial
+write masks, depth-only writes, stencil-only writes, and shader discard/sample-mask export.
+Compare the same capture on GTX 1660 Ti, including fallback for ineligible compressed/aliased
+attachments; measure writeback pass and synchronization costs. No such captures are available.

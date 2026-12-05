@@ -325,8 +325,17 @@ For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the 
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
 unchanged samples. Validate backing usage, the writable depth view, the pipeline and descriptor
 before merging. After merging, reject changed depth values other than positive zero or normal
-numbers in [0, 1] before recording any color or depth updates. Combined depth/stencil still
-requires writeback for both aspects with preservation of every unmodified stencil byte.
+numbers in [0, 1] before recording any color or depth updates. Combined D32S8 is admitted by the same resident-image contract. Sample the depth and stencil
+aspects separately (the stencil fetch is unsigned integer), retain one U32 per sample for each
+aspect, and reject unsupported sample counts or usages before issuing guest writes. A stencil
+writeback uses old XOR new as the per-sample change mask. For each changed bit, a sample-rate
+fullscreen pass discards samples without that bit and applies INVERT with a one-bit dynamic
+stencil write mask. This takes at most eight passes, does not require shader stencil export, and
+preserves untouched samples. Depth-only and stencil-only rendering bind their respective aspect
+and load existing contents. Combined D32S8 depth writes use the actual attachment format.
+The implementation and differential tests are present; compilation, Vulkan validation, actual
+renderer capture replay, and performance are not yet verified on these revisions. D16 MSAA,
+compression, HTILE, unequal sample counts and unverified guest behavior remain outside admission.
 [Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
 
 ### Enhanced quality antialiasing
