@@ -195,6 +195,42 @@ int main() {
         assert(position_frame[i].colors[0][1] == bits(float(i / 32)));
     }
 
+    // Alpha coverage masks must gate depth/stencil as well as color writes.
+    auto alpha_raster = raster;
+    alpha_raster.alpha_coverage.enabled = true;
+    const Instruction alpha_fs[] = {
+        {Op::VImm, 0, 0, 0, bits(1.f)}, {Op::VImm, 1, 0, 0, bits(0.f)},
+        {Op::Export, 0, 15, 1, 0x01000000u}, {Op::Halt}};
+    auto alpha_code = std::to_array(alpha_fs);
+    const R::FragmentStage alpha_fragment{alpha_code, {}, {}, {}, {}, 0};
+    auto alpha_frame = framebuffer;
+    for (auto& sample : alpha_frame)
+        sample.depth = bits(1.f);
+    const auto alpha_zero = R::ExecuteTriangleDraw(plan, vertex, alpha_fragment, alpha_raster,
+        merger, alpha_frame, backend);
+    assert(alpha_zero.status == R::DrawStatus::Success && alpha_zero.passed == 0);
+    for (const auto& sample : alpha_frame)
+        assert(sample.depth == bits(1.f) && sample.colors[0] == expected);
+    alpha_code[1].imm = bits(0.5f);
+    const auto alpha_unknown = R::ExecuteTriangleDraw(plan, vertex, alpha_fragment, alpha_raster,
+        merger, alpha_frame, backend);
+    assert(alpha_unknown.status == R::DrawStatus::UnsupportedStage);
+    for (const auto& sample : alpha_frame)
+        assert(sample.depth == bits(1.f) && sample.colors[0] == expected);
+    F::AlphaCoverageProfile alpha_profile;
+    alpha_profile.samples = 4;
+    for (auto& thresholds : alpha_profile.threshold)
+        thresholds = {0.25f, 0.75f, 0.25f, 0.75f};
+    alpha_raster.alpha_coverage.profile = &alpha_profile;
+    const auto alpha_half = R::ExecuteTriangleDraw(plan, vertex, alpha_fragment, alpha_raster,
+        merger, alpha_frame, backend);
+    assert(alpha_half.status == R::DrawStatus::Success && alpha_half.passed == 128);
+    for (Word i = 0; i < alpha_frame.size(); ++i) {
+        assert(alpha_frame[i].depth == bits(i % 2 ? 1.f : 0.5f));
+        assert(alpha_frame[i].colors[0] ==
+               (i % 2 ? expected : F::RawColor{255, 255, 255, 128}));
+    }
+
     auto next_vs = std::to_array(vs);
     next_vs[9] = {Op::VMove, 8, 0, 1};
     const Word next_user[] = {bits(1.f)};

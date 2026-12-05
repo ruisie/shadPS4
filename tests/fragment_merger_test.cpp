@@ -7,6 +7,29 @@
 using namespace Shader::Fragment;
 
 int main() {
+    AlphaCoverageProfile profile;
+    profile.samples = 4;
+    profile.dither = {0, 2, 4, 6};
+    for (Raw lane = 0; lane < 4; ++lane) {
+        for (Raw s = 0; s < 4; ++s)
+            profile.threshold[lane][s] = float((s + lane) % 4 + 1) / 5.f;
+        profile.inclusive[lane] = 15;
+    }
+    assert(profile.Valid());
+    AlphaCoverageState alpha{true, profile.dither, &profile};
+    assert(AlphaCoverageMask(alpha, 4, 0, 0.f) == 0u);
+    assert(AlphaCoverageMask(alpha, 4, 0, 1.f) == 15u);
+    assert(AlphaCoverageMask(alpha, 4, 0, 0.4f) == 3u);
+    assert(AlphaCoverageMask(alpha, 4, 1, 0.4f) == 9u);
+    profile.inclusive[0] = 0;
+    assert(AlphaCoverageMask(alpha, 4, 0, 0.4f) == 1u);
+    assert(!AlphaCoverageMask(alpha, 8, 0, 0.4f));
+    alpha.profile = nullptr;
+    assert(!AlphaCoverageMask(alpha, 4, 0, 0.4f));
+    assert(AlphaCoverageMask(alpha, 4, 3, 1.f) == 15u);
+    assert(!AlphaCoverageMask(alpha, 4, 4, 1.f));
+    assert(!AlphaCoverageMask(alpha, 4, 0, std::numeric_limits<float>::quiet_NaN()));
+
     std::uint64_t checks = 0;
     // Check sparse guest factor mapping without relying on enum ordinal equality.
     for (Raw code = 0; code < 32; ++code) {
