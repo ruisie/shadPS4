@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include "shader_recompiler/virtual_bitfield.h"
 #include "shader_recompiler/virtual_cube.h"
 #include "shader_recompiler/virtual_float32.h"
 
@@ -171,7 +172,11 @@ enum class AluFunction : unsigned {
     BitMask,
     MaskCountLo,
     MaskCountHi,
+    ExtractU,
+    ExtractS,
 };
+static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
+static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
 enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit };
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
 enum class TernaryFunction : unsigned {
@@ -190,7 +195,13 @@ enum class TernaryFunction : unsigned {
     CubeS,
     CubeT,
     CubeMajor,
+    ExtractU,
+    ExtractS,
+    SadU,
 };
+static_assert(static_cast<Word>(TernaryFunction::ExtractU) == 15);
+static_assert(static_cast<Word>(TernaryFunction::ExtractS) == 16);
+static_assert(static_cast<Word>(TernaryFunction::SadU) == 17);
 static_assert(static_cast<Word>(TernaryFunction::CubeFace) == 11);
 static_assert(static_cast<Word>(TernaryFunction::CubeMajor) == 14);
 constexpr bool IsCubeFunction(TernaryFunction fn) {
@@ -221,6 +232,11 @@ inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
         return (((a & 0xffffffu) ^ 0x800000u) - 0x800000u) *
                    (((b & 0xffffffu) ^ 0x800000u) - 0x800000u) +
                c;
+    case TernaryFunction::ExtractU:
+    case TernaryFunction::ExtractS:
+        return Bitfield::VectorExtract(a, b, c, fn == TernaryFunction::ExtractS);
+    case TernaryFunction::SadU:
+        return Bitfield::Sad(a, b, c);
     case TernaryFunction::BitInsert:
         return (a & b) | (~a & c);
     case TernaryFunction::AlignBit:
@@ -391,6 +407,10 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
     }
     case AluFunction::BitMask:
         return {((1u << (a & 31u)) - 1u) << (b & 31u), false, false};
+    case AluFunction::ExtractU:
+    case AluFunction::ExtractS:
+        result = Bitfield::ScalarExtract(a, b, f == AluFunction::ExtractS);
+        break;
     case AluFunction::MaskCountLo:
     case AluFunction::MaskCountHi: {
         const unsigned count =
@@ -602,7 +622,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const auto fn = static_cast<TernaryFunction>(control >> 6);
-        if (!vr(i.dst) || fn > TernaryFunction::CubeMajor || !OperandValid(ka, i.a) ||
+        if (!vr(i.dst) || fn > TernaryFunction::SadU || !OperandValid(ka, i.a) ||
             !OperandValid(kb, i.b) || !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -715,7 +735,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
             (floating ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
-                      : (!compare && static_cast<unsigned>(function) > 36)) ||
+                      : (!compare && static_cast<unsigned>(function) > (vector ? 36u : 38u))) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;

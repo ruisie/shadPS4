@@ -427,6 +427,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_MIN_I32:
         case Opcode::S_MAX_I32:
         case Opcode::S_MUL_I32:
+        case Opcode::S_BFE_U32:
+        case Opcode::S_BFE_I32:
         case Opcode::S_CSELECT_B32:
         case Opcode::S_NOT_B32:
         case Opcode::S_BCNT1_I32_B32:
@@ -499,6 +501,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::S_MUL_I32:
                 function = AluFunction::Mul;
+                break;
+            case Opcode::S_BFE_U32:
+                function = AluFunction::ExtractU;
+                break;
+            case Opcode::S_BFE_I32:
+                function = AluFunction::ExtractS;
                 break;
             case Opcode::S_CSELECT_B32:
                 function = AluFunction::Select;
@@ -1464,6 +1472,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         case Opcode::V_MAD_U32_U24:
         case Opcode::V_MAD_I32_I24:
+        case Opcode::V_BFE_U32:
+        case Opcode::V_BFE_I32:
+        case Opcode::V_SAD_U32:
         case Opcode::V_BFI_B32:
         case Opcode::V_ALIGNBIT_B32:
         case Opcode::V_ALIGNBYTE_B32:
@@ -1484,6 +1495,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_MAD_I32_I24:
                 fn = TernaryFunction::Mad24S;
+                break;
+            case Opcode::V_BFE_U32:
+                fn = TernaryFunction::ExtractU;
+                break;
+            case Opcode::V_BFE_I32:
+                fn = TernaryFunction::ExtractS;
+                break;
+            case Opcode::V_SAD_U32:
+                fn = TernaryFunction::SadU;
                 break;
             case Opcode::V_BFI_B32:
                 fn = TernaryFunction::BitInsert;

@@ -360,3 +360,41 @@ TEST(VirtualGcn, GeometryCopyPreservesHighestParameterExportTarget) {
     EXPECT_EQ(attributes->front().target, 63u);
     EXPECT_EQ(attributes->front().component, 0u);
 }
+
+TEST(VirtualGcn, LowersBitfieldExtractAndSad) {
+    using namespace Shader::Gcn;
+    using F = OperandField;
+    const Opcode opcodes[] = {Opcode::S_BFE_U32, Opcode::S_BFE_I32, Opcode::V_BFE_U32,
+                              Opcode::V_BFE_I32, Opcode::V_SAD_U32};
+    std::array<GcnInst, 6> source{};
+    for (unsigned i = 0; i < 5; ++i) {
+        auto& inst = source[i];
+        inst.opcode = opcodes[i];
+        inst.length = i < 2 ? 4 : 8;
+        inst.dst[0].field = i < 2 ? F::ScalarGPR : F::VectorGPR;
+        inst.dst[0].code = i;
+        inst.src[0].field = i < 2 ? F::ScalarGPR : F::VectorGPR;
+        inst.src[0].code = 10;
+        inst.src[1].field = F::LiteralConst;
+        inst.src[1].code = i < 2 ? (31u | (32u << 16)) : 31u;
+        inst.src[2].field = F::LiteralConst;
+        inst.src[2].code = 31;
+    }
+    source[5].opcode = Opcode::S_ENDPGM;
+    source[5].length = 4;
+    const auto program = CompileVirtualProgram(source);
+    ASSERT_TRUE(program);
+    ASSERT_EQ(program.code.size(), source.size());
+    WaveState wave(64);
+    wave.SetScalar(10, 0x80000000u);
+    for (Word lane = 0; lane < Width; ++lane)
+        wave.SetVector(10, lane, 0x80000000u);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 10), Status::Halted);
+    EXPECT_EQ(wave.sgpr[0], 1u);
+    EXPECT_EQ(wave.sgpr[1], 0xffffffffu);
+    for (Word lane = 0; lane < Width; ++lane) {
+        EXPECT_EQ(wave.vgpr[2][lane], 1u);
+        EXPECT_EQ(wave.vgpr[3][lane], 0xffffffffu);
+        EXPECT_EQ(wave.vgpr[4][lane], 0x80000000u);
+    }
+}

@@ -73,5 +73,39 @@ int main() {
     assert(Step(cube, face) == Status::Advanced && cube.pc == 1);
     assert(cube.vgpr[0][0] == 0 && cube.vgpr[0][63] == 0x3f800000u);
     assert(cube.vector_defined[0] == cube.exec);
+    {
+        using A = AluFunction;
+        WaveState wave(64);
+        for (Word lane : {0u, 31u, 32u, 63u})
+            wave.SetVector(0, lane, 0x80000000u);
+        wave.SetVector(0, 1, 123u);
+        wave.vcc = 0x12345678u;
+        wave.vcc_defined = 3;
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::ScalarAlu, 0, 0x80000000u, (32u << 16) | 31u,
+             AluControl(A::ExtractU, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 1, 0x80000000u, (32u << 16) | 31u,
+             AluControl(A::ExtractS, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 2, 0xffffffffu, 31u,
+             AluControl(A::ExtractS, K::Immediate, K::Immediate)},
+            {Op::SetExec, 0, 0, 0, 0x8000000180000001ull},
+            {Op::VectorTernary, 1, 0, 31,
+             TernaryControl(T::ExtractU, K::Vector, K::Immediate, K::Immediate, 31)},
+            {Op::VectorTernary, 2, 0, 31,
+             TernaryControl(T::ExtractS, K::Vector, K::Immediate, K::Immediate, 31)},
+            {Op::VectorTernary, 0, 0, 0,
+             TernaryControl(T::SadU, K::Vector, K::Immediate, K::Immediate, 0xffffffffu)},
+            {Op::Halt},
+        };
+        assert(Run(wave, code, 32) == Status::Halted);
+        assert(wave.sgpr[0] == 1u && wave.sgpr[1] == 0xffffffffu && wave.sgpr[2] == 0u);
+        assert(wave.scc_defined && !wave.scc && wave.vcc == 0x12345678u);
+        for (Word lane : {0u, 31u, 32u, 63u}) {
+            assert(wave.vgpr[1][lane] == 1u && wave.vgpr[2][lane] == 0xffffffffu);
+            assert(wave.vgpr[0][lane] == 0x7fffffffu);
+        }
+        assert(wave.vgpr[0][1] == 123u && wave.vector_defined[1] == wave.exec);
+    }
     std::cout << "virtual wave lane-state checks: " << checked << '\n';
 }

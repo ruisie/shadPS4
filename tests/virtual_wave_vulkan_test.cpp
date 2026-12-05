@@ -1385,6 +1385,43 @@ int main(int argc, char** argv) {
         }
         assert(wave.vector_defined[7] == 0x8000000180000001ull);
     }
+    {
+        using A = AluFunction;
+        using K = OperandKind;
+        using T = TernaryFunction;
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        for (Word lane : {0u, 31u, 32u, 63u})
+            wave.SetVector(0, lane, 0x80000000u);
+        wave.SetVector(0, 1, 123u);
+        wave.vcc = 0x12345678u;
+        wave.vcc_defined = 3;
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::ScalarAlu, 0, 0x80000000u, (32u << 16) | 31u,
+             AluControl(A::ExtractU, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 1, 0x80000000u, (32u << 16) | 31u,
+             AluControl(A::ExtractS, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 2, 0xffffffffu, 31u,
+             AluControl(A::ExtractS, K::Immediate, K::Immediate)},
+            {Op::SetExec, 0, 0, 0, 0x8000000180000001ull},
+            {Op::VectorTernary, 1, 0, 31,
+             TernaryControl(T::ExtractU, K::Vector, K::Immediate, K::Immediate, 31)},
+            {Op::VectorTernary, 2, 0, 31,
+             TernaryControl(T::ExtractS, K::Vector, K::Immediate, K::Immediate, 31)},
+            {Op::VectorTernary, 0, 0, 0,
+             TernaryControl(T::SadU, K::Vector, K::Immediate, K::Immediate, 0xffffffffu)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        assert(wave.sgpr[0] == 1u && wave.sgpr[1] == 0xffffffffu && wave.sgpr[2] == 0u);
+        assert(wave.scc_defined && !wave.scc && wave.vcc == 0x12345678u);
+        for (Word lane : {0u, 31u, 32u, 63u}) {
+            assert(wave.vgpr[1][lane] == 1u && wave.vgpr[2][lane] == 0xffffffffu);
+            assert(wave.vgpr[0][lane] == 0x7fffffffu);
+        }
+        assert(wave.vgpr[0][1] == 123u && wave.vector_defined[1] == wave.exec);
+    }
     // All three-source integer functions and aliasing of the third source.
     {
         using K = OperandKind;
