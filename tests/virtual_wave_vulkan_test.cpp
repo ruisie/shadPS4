@@ -3324,6 +3324,27 @@ int main(int argc, char** argv) {
         checks+=Compare(device,vm,64,code,group,short_budget,Status::UndefinedInput);
         assert(!wave.scalar_defined[0]);
     }
+    // Classify the original bits, including signaling NaN and subnormals.
+    for(bool wide:{false,true})for(bool update:{false,true}){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        constexpr Mask fp64[]={0x7ff0000000000001ull,0x7ff8000000000000ull,
+            0xfff0000000000000ull,0xbff0000000000000ull,0x8000000000000001ull,
+            0x8000000000000000ull,0,1,0x3ff0000000000000ull,0x7ff0000000000000ull};
+        constexpr Word fp32[]={0x7f800001u,0x7fc00000u,0xff800000u,0xbf800000u,
+            0x80000001u,0x80000000u,0,1,0x3f800000u,0x7f800000u};
+        Mask expected=0;
+        for(Word lane=0;lane<64;++lane){
+            const Word cls=lane%10;
+            wave.SetVector(0,lane,wide?Word(fp64[cls]):fp32[cls]);
+            if(wide)wave.SetVector(1,lane,Word(fp64[cls]>>32));
+            wave.SetVector(2,lane,1u<<((lane&1u)?cls:(cls+1)%10));
+            if(lane&1u)expected|=LaneBit(lane);
+        }
+        const Word control=Word(wide)|(Word(update)<<1)|(wide?4u:8u)|(2u<<4);
+        const Instruction code[]={{Op::FloatClass,0,0,2,control},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        assert(wave.vcc==expected&&wave.exec==(update?expected:ValidMask(64)));
+    }
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);

@@ -883,6 +883,31 @@ TEST(VirtualGcn, DecodesWideIntegerCompareAndShift) {
     EXPECT_EQ(wave.vgpr[4][32],0u);EXPECT_EQ(wave.vgpr[5][32],2u);
 }
 
+TEST(VirtualGcn, DecodesFloatClassAndExecUpdate) {
+    using namespace Shader::Gcn;
+    const Opcode expected[]={Opcode::V_CMP_CLASS_F32,Opcode::V_CMPX_CLASS_F32,
+                             Opcode::V_CMP_CLASS_F64,Opcode::V_CMPX_CLASS_F64};
+    const Word enc[]={136,152,168,184};
+    for(unsigned j=0;j<4;++j){
+        const u32 raw[]={0x7c000500u|(enc[j]<<17),0xbf810000u};
+        GcnCodeSlice slice(raw,raw+std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode,expected[j]);
+        const auto program=CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        WaveState wave(64);
+        wave.exec=LaneBit(31)|LaneBit(32);
+        wave.SetVector(0,31,j>=2?0u:0x80000000u);
+        wave.SetVector(1,31,0x80000000u);
+        wave.SetVector(0,32,1);wave.SetVector(1,32,0);
+        wave.SetVector(2,31,1u<<5);wave.SetVector(2,32,1u<<5);
+        ASSERT_EQ(Shader::Virtual::Run(wave,program.code,8),Status::Halted);
+        EXPECT_EQ(wave.vcc,LaneBit(31));
+        EXPECT_EQ(wave.exec,(j&1u)?LaneBit(31):LaneBit(31)|LaneBit(32));
+    }
+}
+
 TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
     using namespace Shader::Gcn;
     for (const bool wide : {false, true}) {

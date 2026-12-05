@@ -147,6 +147,7 @@ enum class Op : std::uint8_t {
     Vector64Shift,
     Vector64Mad,
     RelativeMove,
+    FloatClass,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1275,6 +1276,32 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetVector(i.dst,lane,static_cast<Word>(value));
             s.SetVector(i.dst+1,lane,static_cast<Word>(value>>32));
         }
+        return next();
+    }
+    case Op::FloatClass: {
+        const bool wide=(i.imm&1u)!=0,update=(i.imm&2u)!=0,av=(i.imm&4u)!=0;
+        const auto ka=static_cast<OperandKind>((i.imm>>2)&3u),
+                   kb=static_cast<OperandKind>((i.imm>>4)&3u);
+        if(i.dst||i.imm>=64u||(wide&&(i.imm&8u))||
+           (wide?!WideOperandValid(i.a,av,false):!OperandValid(ka,i.a))||
+           !OperandValid(kb,i.b))return Status::InvalidProgram;
+        if(active&&((wide?!WideOperandDefined(s,i.a,av,active):!OperandDefined(s,ka,i.a,active))||
+                    !OperandDefined(s,kb,i.b,active)))return Status::UndefinedInput;
+        Mask predicate=0;
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Mask x=wide?ReadWideOperand(s,i.a,av,lane):
+                              Mask{ReadOperand(s,ka,i.a,lane)};
+            const unsigned frac_bits=wide?52u:23u;
+            const Mask exp_mask=wide?0x7ffu:0xffu;
+            const bool neg=(x>>(wide?63u:31u))!=0;
+            const Mask exp=(x>>frac_bits)&exp_mask,frac=x&((Mask{1}<<frac_bits)-1);
+            const unsigned cls=exp==exp_mask?
+                (frac?((frac&(Mask{1}<<(frac_bits-1)))?1u:0u):(neg?2u:9u)):
+                exp?(neg?3u:8u):frac?(neg?4u:7u):(neg?5u:6u);
+            if(ReadOperand(s,kb,i.b,lane)&(1u<<cls))predicate|=LaneBit(lane);
+        }
+        s.vcc=predicate;s.vcc_defined=3;
+        if(update)s.exec=predicate;
         return next();
     }
     case Op::RelativeMove: {

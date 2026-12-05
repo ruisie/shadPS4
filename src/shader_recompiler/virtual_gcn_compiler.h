@@ -1136,6 +1136,32 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (Mask{*fp64_mode} << 7)};
             break;
         }
+        case Opcode::V_CMP_CLASS_F32:
+        case Opcode::V_CMPX_CLASS_F32:
+        case Opcode::V_CMP_CLASS_F64:
+        case Opcode::V_CMPX_CLASS_F64: {
+            const bool wide=inst.opcode==Opcode::V_CMP_CLASS_F64||
+                            inst.opcode==Opcode::V_CMPX_CLASS_F64;
+            const bool update=inst.opcode==Opcode::V_CMPX_CLASS_F32||
+                              inst.opcode==Opcode::V_CMPX_CLASS_F64;
+            const auto rhs=EncodeOperand(b,true);
+            if(!rhs||inst.dst[1].field!=F::VccLo||inst.encoding!=Gcn::InstEncoding::VOPC)
+                return bad();
+            if(wide){
+                const auto lhs=EncodeWideOperand(a,false);
+                if(!lhs)return bad();
+                op={Op::FloatClass,0,lhs->token,rhs->value,
+                    1u|(Word(update)<<1)|(Word(lhs->vector)<<2)|
+                    (static_cast<Word>(rhs->kind)<<4)};
+            }else{
+                const auto lhs=EncodeOperand(a,true);
+                if(!lhs)return bad();
+                op={Op::FloatClass,0,lhs->value,rhs->value,
+                    (Word(update)<<1)|(static_cast<Word>(lhs->kind)<<2)|
+                    (static_cast<Word>(rhs->kind)<<4)};
+            }
+            break;
+        }
         case Opcode::V_CMP_F_I64:
         case Opcode::V_CMP_LT_I64:
         case Opcode::V_CMP_EQ_I64:

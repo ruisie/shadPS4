@@ -44,7 +44,7 @@ const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
 const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u, FLOAT64_DIVIDE = 69u;
-const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u;
+const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u, FLOAT_CLASS = 74u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1904,6 +1904,31 @@ uint step_wave(uint w) {
         }
         break;
     }
+    case FLOAT_CLASS: {
+        bool wide=(imm.x&1u)!=0u,update=(imm.x&2u)!=0u,av=(imm.x&4u)!=0u;
+        uint ka=(imm.x>>2u)&3u,kb=(imm.x>>4u)&3u;
+        if(dst!=0u||imm.y!=0u||imm.x>=64u||(wide&&(imm.x&8u)!=0u)||
+           (wide?(a>=256u||!wide_valid(a,av)):!valid_operand(ka,a,true))||
+           !valid_operand(kb,b,true))return INVALID;
+        if(!empty_mask(exec_mask)&&
+           ((wide?!wide_defined(base,a,av,exec_mask):!defined_operand(base,ka,a,exec_mask))||
+            !defined_operand(base,kb,b,exec_mask)))return UNDEFINED_INPUT;
+        uvec2 predicate=uvec2(0u);
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uvec2 x=wide?wide_read(base,a,av,lane):uvec2(0u,read_operand(base,ka,a,lane,exec_mask));
+            uint frac_bits=wide?20u:23u,exp_mask=wide?0x7ffu:0xffu;
+            bool neg=(x.y>>31u)!=0u;
+            uint exp=(x.y>>frac_bits)&exp_mask,frac=x.y&((1u<<frac_bits)-1u);
+            bool has_frac=frac!=0u||x.x!=0u;
+            uint cls=exp==exp_mask?(has_frac?((frac&(1u<<(frac_bits-1u)))!=0u?1u:0u):
+                (neg?2u:9u)):exp!=0u?(neg?3u:8u):has_frac?(neg?4u:7u):(neg?5u:6u);
+            if((read_operand(base,kb,b,lane,exec_mask)&(1u<<cls))!=0u)
+                predicate[lane>>5u]|=1u<<(lane&31u);
+        }
+        put_mask(base+VCC,predicate);words[base+VCC_DEFINED]=3u;
+        if(update)put_mask(base+EXEC,predicate);
+        break;
+    }
     case RELATIVE_MOVE: {
         bool vector=(imm.x&1u)!=0u,source=(imm.x&2u)!=0u,
              dest=(imm.x&4u)!=0u,pair=(imm.x&8u)!=0u;
@@ -2948,7 +2973,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 63u || buffer_count > 32u ||
+    if (params.version != 64u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

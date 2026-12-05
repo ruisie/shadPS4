@@ -301,7 +301,7 @@ V_CMP_NE_I32,VOPC,133,VectorALU,,src/shader_recompiler/frontend/translate/vector
 V_CMP_GE_I32,VOPC,134,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_TRU_I32,VOPC,135,VectorALU,V_CMP_T_I32,,yes,
 V_CMP_T_I32,VOPC,135,VectorALU,V_CMP_TRU_I32,,yes,
-V_CMP_CLASS_F32,VOPC,136,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
+V_CMP_CLASS_F32,VOPC,136,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CMP_LT_I16,VOPC,137,VectorALU,,,,
 V_CMP_EQ_I16,VOPC,138,VectorALU,,,,
 V_CMP_LE_I16,VOPC,139,VectorALU,,,,
@@ -318,7 +318,7 @@ V_CMPX_NE_I32,VOPC,149,VectorALU,V_CMPX_LG_I32,src/shader_recompiler/frontend/tr
 V_CMPX_GE_I32,VOPC,150,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMPX_TRU_I32,VOPC,151,VectorALU,V_CMPX_T_I32,,yes,
 V_CMPX_T_I32,VOPC,151,VectorALU,V_CMPX_TRU_I32,,yes,
-V_CMPX_CLASS_F32,VOPC,152,VectorALU,,,,
+V_CMPX_CLASS_F32,VOPC,152,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 V_CMP_F_I64,VOPC,160,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_LT_I64,VOPC,161,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CMP_EQ_I64,VOPC,162,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
@@ -329,7 +329,7 @@ V_CMP_NE_I64,VOPC,165,VectorALU,V_CMP_LG_I64,src/shader_recompiler/frontend/tran
 V_CMP_GE_I64,VOPC,166,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_TRU_I64,VOPC,167,VectorALU,V_CMP_T_I64,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_T_I64,VOPC,167,VectorALU,V_CMP_TRU_I64,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_CMP_CLASS_F64,VOPC,168,VectorALU,,,,
+V_CMP_CLASS_F64,VOPC,168,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 V_CMP_LT_U16,VOPC,169,,,,,
 V_CMP_EQ_U16,VOPC,170,VectorALU,,,,
 V_CMP_LE_U16,VOPC,171,VectorALU,,,,
@@ -346,7 +346,7 @@ V_CMPX_NE_I64,VOPC,181,VectorALU,V_CMPX_LG_I64,,yes,
 V_CMPX_GE_I64,VOPC,182,VectorALU,,,yes,
 V_CMPX_TRU_I64,VOPC,183,VectorALU,V_CMPX_T_I64,,yes,
 V_CMPX_T_I64,VOPC,183,VectorALU,V_CMPX_TRU_I64,,yes,
-V_CMPX_CLASS_F64,VOPC,184,VectorALU,,,,
+V_CMPX_CLASS_F64,VOPC,184,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 V_CMP_F_U32,VOPC,192,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_LT_U32,VOPC,193,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_EQ_U32,VOPC,194,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
