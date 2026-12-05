@@ -391,6 +391,37 @@ static void TestMerger(Device& device, Vulkan::VirtualFragmentMerger& gpu) {
         assert(actual[i].depth == initial[i].depth && actual[i].stencil == initial[i].stencil);
         assert(actual[i].colors == initial[i].colors);
     }
+    // Compare expanded color formats, partial component writes, and blend
+    // operations using identical raw component storage on both backends.
+    F::MergerState formats;
+    const F::ColorFormat kinds[] = {F::ColorFormat::Unorm16,F::ColorFormat::Float16,
+        F::ColorFormat::Unorm1010102,F::ColorFormat::Snorm8,F::ColorFormat::Snorm16};
+    for (Word t=0;t<5;++t) {
+        formats.targets[t].format = kinds[t];
+        formats.targets[t].write_mask = 13;
+        formats.targets[t].blend = true;
+        formats.targets[t].rgb = {F::BlendFactor::SrcAlpha,F::BlendFactor::OneMinusSrcAlpha,
+                                  F::BlendOp::Add};
+    }
+    std::vector<F::SampleState> format_initial(257);
+    std::vector<F::OrderedSampleEvent> format_events;
+    for (Word i=0;i<format_initial.size();++i) {
+        F::ShaderResult output;
+        for (Word t=0;t<5;++t) {
+            for (Word c=0;c<4;++c)
+                format_initial[i].colors[t][c] =
+                    F::EncodeColor(kinds[t], float((i+c)%17)/16.f,c);
+            output.written[t] = 15;
+            output.colors[t] = {float(i%17)/16.f-0.5f,0.25f,0.75f,0.5f};
+        }
+        format_events.push_back({i,i,{0.f,true,true},output});
+    }
+    auto format_cpu = format_initial, format_gpu = format_initial;
+    assert(F::MergeLateBatch(formats,format_cpu,format_events).status == F::MergeStatus::Success);
+    assert(MergeGpu(device,gpu,formats,format_gpu,format_events).status == F::MergeStatus::Success);
+    for (Word i=0;i<format_cpu.size();++i)
+        assert(format_cpu[i].colors == format_gpu[i].colors);
+
     std::uint64_t comparisons = 0;
     F::MergerState logic;
     logic.targets[0].format = F::ColorFormat::Unorm8;

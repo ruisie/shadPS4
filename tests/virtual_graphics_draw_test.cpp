@@ -426,6 +426,49 @@ int main() {
                .status == R::DrawStatus::Success);
     for (const auto& sample : packed_frame)
         assert(sample.colors[0] == expected);
+    const Instruction normalized_fs[] = {
+        {Op::VImm,0,0,0,0x80004000u}, {Op::VImm,1,0,0,0xffffc000u},
+        {Op::Export,0,5,1,0x00010000u}, {Op::Halt}};
+    auto normalized_stage = packed_stage;
+    normalized_stage.code = normalized_fs;
+    normalized_stage.exports.packed_fp16_targets = 0;
+    normalized_stage.exports.packed_unorm16_targets = 1;
+    auto normalized_merge = merger;
+    normalized_merge.targets[0].format = F::ColorFormat::Unorm16;
+    normalized_merge.depth_test = normalized_merge.depth_write = false;
+    assert(R::ExecuteTriangleDraw(plan,vertex,normalized_stage,raster,normalized_merge,
+                                  packed_frame,backend).status == R::DrawStatus::Success);
+    for (const auto& sample : packed_frame)
+        assert(sample.colors[0] == (F::RawColor{0x4000,0x8000,0xc000,0xffff}));
+    normalized_stage.exports.packed_unorm16_targets = 0;
+    normalized_stage.exports.packed_snorm16_targets = 1;
+    normalized_merge.targets[0].format = F::ColorFormat::Snorm16;
+    assert(R::ExecuteTriangleDraw(plan,vertex,normalized_stage,raster,normalized_merge,
+                                  packed_frame,backend).status == R::DrawStatus::Success);
+    for (const auto& sample : packed_frame)
+        assert(sample.colors[0] == (F::RawColor{0x4000,0x8001,0xc000,0xffff}));
+
+    const Instruction dual_fs[] = {
+        {Op::VImm,0,0,0,bits(1.f)}, {Op::VImm,1,0,0,bits(0.25f)},
+        {Op::Export,0,15,0,0}, {Op::Export,1,15,1,0x01010101u}, {Op::Halt}};
+    const R::FragmentStage dual_stage{dual_fs,{},{},{},{},0,{false,false,0,0,true}};
+    auto dual_merge = normalized_merge;
+    dual_merge.targets[0].format = F::ColorFormat::Float32;
+    dual_merge.targets[0].blend = true;
+    dual_merge.targets[0].rgb = {F::BlendFactor::Src1Alpha,F::BlendFactor::Zero,F::BlendOp::Add};
+    assert(R::ExecuteTriangleDraw(plan,vertex,dual_stage,raster,dual_merge,
+                                  packed_frame,backend).status == R::DrawStatus::Success);
+    for (const auto& sample : packed_frame) {
+        assert(sample.colors[0] == (F::RawColor{bits(0.25f),bits(0.25f),bits(0.25f),bits(0.25f)}));
+        assert(sample.colors[1] == F::RawColor{});
+    }
+    auto missing_dual = dual_stage;
+    missing_dual.code = std::span{dual_fs}.first(3);
+    const auto saved_dual = packed_frame;
+    assert(R::ExecuteTriangleDraw(plan,vertex,missing_dual,raster,dual_merge,
+                                  packed_frame,backend).status != R::DrawStatus::Success);
+    for (std::size_t i=0; i<packed_frame.size(); ++i)
+        assert(packed_frame[i].colors == saved_dual[i].colors);
     // Distinct stencil test and replacement references must not collapse
     // to Vulkan's single dynamic reference value.
     auto stencil_merger = merger;

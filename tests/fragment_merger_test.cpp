@@ -69,19 +69,19 @@ int main() {
         profile.inclusive[lane] = 15;
     }
     assert(profile.Valid());
-    AlphaCoverageState alpha{true, profile.dither, &profile};
-    assert(AlphaCoverageMask(alpha, 4, 0, 0.f) == 0u);
-    assert(AlphaCoverageMask(alpha, 4, 0, 1.f) == 15u);
-    assert(AlphaCoverageMask(alpha, 4, 0, 0.4f) == 3u);
-    assert(AlphaCoverageMask(alpha, 4, 1, 0.4f) == 9u);
+    AlphaCoverageState alpha_coverage{true, profile.dither, &profile};
+    assert(AlphaCoverageMask(alpha_coverage, 4, 0, 0.f) == 0u);
+    assert(AlphaCoverageMask(alpha_coverage, 4, 0, 1.f) == 15u);
+    assert(AlphaCoverageMask(alpha_coverage, 4, 0, 0.4f) == 3u);
+    assert(AlphaCoverageMask(alpha_coverage, 4, 1, 0.4f) == 9u);
     profile.inclusive[0] = 0;
-    assert(AlphaCoverageMask(alpha, 4, 0, 0.4f) == 1u);
-    assert(!AlphaCoverageMask(alpha, 8, 0, 0.4f));
-    alpha.profile = nullptr;
-    assert(!AlphaCoverageMask(alpha, 4, 0, 0.4f));
-    assert(AlphaCoverageMask(alpha, 4, 3, 1.f) == 15u);
-    assert(!AlphaCoverageMask(alpha, 4, 4, 1.f));
-    assert(!AlphaCoverageMask(alpha, 4, 0, std::numeric_limits<float>::quiet_NaN()));
+    assert(AlphaCoverageMask(alpha_coverage, 4, 0, 0.4f) == 1u);
+    assert(!AlphaCoverageMask(alpha_coverage, 8, 0, 0.4f));
+    alpha_coverage.profile = nullptr;
+    assert(!AlphaCoverageMask(alpha_coverage, 4, 0, 0.4f));
+    assert(AlphaCoverageMask(alpha_coverage, 4, 3, 1.f) == 15u);
+    assert(!AlphaCoverageMask(alpha_coverage, 4, 4, 1.f));
+    assert(!AlphaCoverageMask(alpha_coverage, 4, 0, std::numeric_limits<float>::quiet_NaN()));
 
     std::uint64_t checks = 0;
     // Check sparse guest factor mapping without relying on enum ordinal equality.
@@ -146,6 +146,31 @@ int main() {
                 ++checks;
             }
         }
+    }
+    for (Raw raw = 0; raw < 65536; ++raw) {
+        assert(EncodeColor(ColorFormat::Unorm16, DecodeColor(ColorFormat::Unorm16, raw, 0), 0) == raw);
+        const Raw snorm = raw == 0x8000u ? 0x8001u : raw;
+        assert(EncodeColor(ColorFormat::Snorm16, DecodeColor(ColorFormat::Snorm16, raw, 0), 0) == snorm);
+        if ((raw & 0x7c00u) != 0x7c00u)
+            assert(EncodeHalf(DecodeHalf(raw)) == raw);
+        ++checks;
+    }
+    for (Raw raw = 0; raw < 256; ++raw)
+        assert(EncodeColor(ColorFormat::Snorm8, DecodeColor(ColorFormat::Snorm8, raw, 0), 0) ==
+               (raw == 128 ? 129u : raw));
+    for (Raw c = 0; c < 4; ++c)
+        for (Raw raw = 0; raw <= ColorComponentMask(ColorFormat::Unorm1010102,c); ++raw)
+            assert(EncodeColor(ColorFormat::Unorm1010102,
+                       DecodeColor(ColorFormat::Unorm1010102,raw,c),c) == raw);
+    assert(EncodeHalf(1.f + 1.f/2048) == 0x3c00);
+    assert(EncodeHalf(1.f + 3.f/2048) == 0x3c02);
+    assert(EncodeHalf(std::ldexp(1.f,-25)) == 0);
+    assert(EncodeHalf(std::ldexp(3.f,-25)) == 2);
+    assert(EncodeHalf(65520.f) == 0x7c00);
+    assert(EncodeHalf(-0.f) == 0x8000);
+    for (Raw code = 15; code <= 18; ++code) {
+        assert(!DecodeGuestBlendFactor(code,false));
+        assert(DecodeGuestBlendFactor(code,true) == static_cast<BlendFactor>(code-2));
     }
     for (Raw z = 0; z < 65536; ++z) {
         assert(EncodeDepth(DepthFormat::Unorm16, DecodeDepth(DepthFormat::Unorm16, z)) == z);
