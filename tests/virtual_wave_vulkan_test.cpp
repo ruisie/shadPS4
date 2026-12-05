@@ -1759,6 +1759,38 @@ int main(int argc, char** argv) {
         assert(wave.vgpr[4][32] == 0xffffffffu && wave.vgpr[8][31] == 0x43000000u);
         assert(wave.vgpr[1][1] == 123u && wave.vcc == 0x12345678u);
     }
+    for (Word mode = 0; mode < 16; ++mode) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = ~LaneBit(1);
+        const Word inputs[] = {0x3f801000u, 0xbf801000u, 0x33000000u, 0x80000000u,
+                               0x00000001u, 0x807fffffu, 0x477fe000u, 0xff7fffffu,
+                               0x7f800000u, 0xffa00000u, 0x7f800001u, 0x3f800000u};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (lane == 1)
+                continue;
+            wave.SetVector(0, lane, inputs[lane % std::size(inputs)]);
+            wave.SetVector(1, lane, inputs[(lane + 11) % std::size(inputs)]);
+            wave.SetVector(3, lane, 0xabcd0000u | ((lane * 33713u) & 0xffffu));
+        }
+        wave.SetVector(3, 32, 0xabcd8001u);
+        wave.SetVector(3, 33, 0xabcd7c01u);
+        wave.SetVector(2, 1, 0xdeadbeefu);
+        const Instruction code[] = {
+            {Op::FloatAlu, 2, 0, 0,
+             static_cast<Mask>(Float32::Function::F32ToF16) | (2u << 8) | (Mask{mode} << 12)},
+            {Op::FloatAlu, 3, 3, 0, static_cast<Mask>(Float32::Function::F16ToF32) | (2u << 8)},
+            {Op::FloatAlu, 0, 0, 1,
+             static_cast<Mask>(Float32::Function::PackF16Rtz) | (2u << 8) | (2u << 10) |
+                 (Mask{mode} << 12)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        assert(wave.vgpr[2][0] == ((mode & 3u) == 1 ? 0x3c01u : 0x3c00u));
+        assert(wave.vgpr[2][1] == 0xdeadbeefu && wave.vgpr[2][10] == 0x7e00u);
+        assert(wave.vgpr[3][32] == 0xb3800000u && wave.vgpr[3][33] == 0x7fc02000u);
+        assert(wave.vgpr[0][0] == 0x3c003c00u && wave.vgpr[0][3] == 0x00008000u);
+    }
     // Reject nonfinite inputs before mutating any destination lane.
     {
         WorkgroupState group(64,0);

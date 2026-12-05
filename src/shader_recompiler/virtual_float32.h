@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <utility>
+#include "shader_recompiler/virtual_float16.h"
 #include "shader_recompiler/virtual_integer_conversion.h"
 
 namespace Shader::Virtual::Float32 {
@@ -27,12 +28,18 @@ enum class Function : Word {
     Byte1ToF32,
     Byte2ToF32,
     Byte3ToF32,
+    F32ToF16,
+    F16ToF32,
+    PackF16Rtz,
 };
 static_assert(static_cast<Word>(Function::I32ToF32) == 7);
 static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
+static_assert(static_cast<Word>(Function::F32ToF16) == 15);
+static_assert(static_cast<Word>(Function::F16ToF32) == 16);
+static_assert(static_cast<Word>(Function::PackF16Rtz) == 17);
 
 constexpr bool IsConversion(Function f) {
-    return f >= Function::I32ToF32 && f <= Function::Byte3ToF32;
+    return f >= Function::I32ToF32 && f <= Function::PackF16Rtz;
 }
 static_assert(static_cast<Word>(Function::Trunc) == 3);
 static_assert(static_cast<Word>(Function::Ceil) == 4);
@@ -226,6 +233,18 @@ constexpr Word RoundIntegral(Function f, Word value) {
 }
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
+    // GCN 1.0/1.1 preserves half denormals in these conversions. The
+    // single-value narrowing conversion takes the FP32 rounding direction.
+    if (f == Function::F32ToF16)
+        return Float16::FromFloatBits(a, static_cast<Float16::Rounding>(mode & 3u));
+    if (f == Function::F16ToF32) {
+        const Word bits = Float16::ToFloatBits(a);
+        return (bits & ~Sign) > Infinity ? bits | 0x400000u : bits;
+    }
+    if (f == Function::PackF16Rtz) {
+        return Float16::FromFloatBits(a, Float16::Rounding::TowardZero) |
+               (Float16::FromFloatBits(b, Float16::Rounding::TowardZero) << 16);
+    }
     if (f == Function::I32ToF32 || f == Function::U32ToF32)
         return IntegerConversion::ToFloat(a, f == Function::I32ToF32, mode);
     if (f == Function::F32ToI32 || f == Function::F32ToU32)

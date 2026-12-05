@@ -1664,6 +1664,27 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(*fp32_mode) << 12)};
             break;
         }
+        case Opcode::V_CVT_F16_F32:
+        case Opcode::V_CVT_F32_F16:
+        case Opcode::V_CVT_PKRTZ_F16_F32: {
+            using Fn = Float32::Function;
+            const bool narrow = inst.opcode == Opcode::V_CVT_F16_F32;
+            const bool widen = inst.opcode == Opcode::V_CVT_F32_F16;
+            const auto lhs = EncodeOperand(a, true);
+            const auto rhs = narrow || widen
+                                 ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
+                                 : EncodeOperand(b, true);
+            if (!Vector(dst) || !lhs || !rhs || (narrow && (!fp32_mode || *fp32_mode > 15)) ||
+                (widen && lhs->kind == OperandKind::Immediate && a.field != F::LiteralConst)) {
+                return bad();
+            }
+            const auto fn = narrow ? Fn::F32ToF16 : widen ? Fn::F16ToF32 : Fn::PackF16Rtz;
+            const Word rounding = narrow ? (*fp32_mode & 3u) : 0;
+            op = {Op::FloatAlu, dst.code, lhs->value, rhs->value,
+                  static_cast<Mask>(fn) | (static_cast<Mask>(lhs->kind) << 8) |
+                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{rounding} << 12)};
+            break;
+        }
         case Opcode::V_TRUNC_F32:
         case Opcode::V_CEIL_F32:
         case Opcode::V_FLOOR_F32:
