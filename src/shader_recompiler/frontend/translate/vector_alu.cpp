@@ -1000,18 +1000,41 @@ void Translator::V_CVT_F16_F32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_F32_F16(const GcnInst& inst) {
-    const IR::U32 src0 = GetSrc(inst.src[0]);
-
-    IR::F32 src0l;
-    if (profile.support_float16) {
-        const IR::U16 converted = ir.UConvert(16, src0);
-        src0l = ir.FPConvert(32, ir.BitCast<IR::F16>(converted));
+    auto source = inst.src[0];
+    source.input_modifier = {};
+    const IR::U32 bits = GetSrc(source);
+    IR::U32 result;
+    if (bits.IsImmediate()) {
+        result = ir.Imm32(Virtual::Float16::ToQuietFloatBits(bits.U32()));
     } else {
-        const IR::Value unpacked = ir.Unpack2x16(AmdGpu::NumberFormat::Float, src0);
-        src0l = IR::F32{ir.CompositeExtract(unpacked, 0)};
-    }
+        const auto sign =
+            ir.ShiftLeftLogical(ir.BitwiseAnd(bits, ir.Imm32(0x8000u)), ir.Imm32(16u));
+        const auto exponent = ir.BitFieldExtract(bits, ir.Imm32(10u), ir.Imm32(5u));
+        const auto fraction = ir.BitwiseAnd(bits, ir.Imm32(0x3ffu));
+        const auto zero_fraction = ir.IEqual(fraction, ir.Imm32(0u));
+        const auto wide_fraction = ir.ShiftLeftLogical(fraction, ir.Imm32(13u));
+        const auto normal_exponent =
+            ir.ShiftLeftLogical(ir.IAdd(exponent, ir.Imm32(112u)), ir.Imm32(23u));
+        const auto normal = ir.BitwiseOr(normal_exponent, wide_fraction);
 
-    SetDst(inst.dst[0], src0l);
+        const auto top = ir.FindUMsb(ir.BitwiseOr(fraction, ir.Imm32(1u)));
+        const auto subnormal_exponent =
+            ir.ShiftLeftLogical(ir.IAdd(top, ir.Imm32(103u)), ir.Imm32(23u));
+        const auto subnormal_bits = ir.ShiftLeftLogical(fraction, ir.ISub(ir.Imm32(23u), top));
+        const auto subnormal =
+            ir.BitwiseOr(subnormal_exponent, ir.BitwiseAnd(subnormal_bits, ir.Imm32(0x7fffffu)));
+        const auto small = ir.Select(zero_fraction, ir.Imm32(0u), subnormal);
+        const auto nonfinite = ir.Select(zero_fraction, ir.Imm32(0x7f800000u),
+                                         ir.BitwiseOr(ir.Imm32(0x7fc00000u), wide_fraction));
+        const auto finite = ir.Select(ir.IEqual(exponent, ir.Imm32(0u)), small, normal);
+        const IR::U32 magnitude{ir.Select(ir.IEqual(exponent, ir.Imm32(31u)), nonfinite, finite)};
+        result = ir.BitwiseOr(sign, magnitude);
+    }
+    if (inst.src[0].input_modifier.abs)
+        result = ir.BitwiseAnd(result, ir.Imm32(0x7fffffffu));
+    if (inst.src[0].input_modifier.neg)
+        result = ir.BitwiseXor(result, ir.Imm32(0x80000000u));
+    SetDst(inst.dst[0], ir.BitCast<IR::F32>(result));
 }
 
 void Translator::V_CVT_RPI_I32_F32(const GcnInst& inst) {

@@ -237,10 +237,8 @@ constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
     // single-value narrowing conversion takes the FP32 rounding direction.
     if (f == Function::F32ToF16)
         return Float16::FromFloatBits(a, static_cast<Float16::Rounding>(mode & 3u));
-    if (f == Function::F16ToF32) {
-        const Word bits = Float16::ToFloatBits(a);
-        return (bits & ~Sign) > Infinity ? bits | 0x400000u : bits;
-    }
+    if (f == Function::F16ToF32)
+        return Float16::ToQuietFloatBits(a);
     if (f == Function::PackF16Rtz) {
         return Float16::FromFloatBits(a, Float16::Rounding::TowardZero) |
                (Float16::FromFloatBits(b, Float16::Rounding::TowardZero) << 16);

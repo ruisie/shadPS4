@@ -873,6 +873,37 @@ TEST_F(GcnTest, narrow_half_uses_guest_rounding_direction) {
     }
 }
 
+TEST_F(GcnTest, widen_half_preserves_subnormals_and_applies_sign_modifiers) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto widen = VOP1(OpcodeVOP1::V_CVT_F32_F16, VOperand8::V0, SOperand9::V0).Get();
+    const auto spirv = TranslateToSpirv(widen);
+    const std::array cases{
+        std::array{0x12348001u, 0xb3800000u},
+        std::array{0x432103ffu, 0x387fc000u},
+        std::array{0x12348000u, 0x80000000u},
+        std::array{0x43217c00u, 0x7f800000u},
+        std::array{0xfffffc01u, 0xffc02000u},
+    };
+    for (const auto& [bits, expected] : cases) {
+        const auto result = runner->run<u32>(spirv, std::array{bits, 0u, 0u, 0u});
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, expected);
+    }
+
+    auto absolute =
+        VOP3A(OpcodeVOP3::V_CVT_F32_F16, VOperand8::V0, SOperand9::V0, SOperand9::S0);
+    absolute.SetAbs({true, false, false});
+    auto negative = absolute;
+    negative.SetNeg({true, false, false});
+    const std::array input{0xbc00u, 0u, 0u, 0u};
+    const auto positive_result = runner->run<u32>(TranslateToSpirv(absolute.Get()), input);
+    const auto negative_result = runner->run<u32>(TranslateToSpirv(negative.Get()), input);
+    ASSERT_TRUE(positive_result.has_value());
+    ASSERT_TRUE(negative_result.has_value());
+    EXPECT_EQ(*positive_result, 0x3f800000u);
+    EXPECT_EQ(*negative_result, 0xbf800000u);
+}
+
 TEST_F(GcnTest, pack_integer_saturates_each_operand) {
     auto runner = gcn_test::Runner::instance().value();
     const auto pack = [](OpcodeVOP2 opcode) {

@@ -28,6 +28,11 @@ constexpr Word ToFloatBits(Word half) {
     return sign | ((top + 103) << 23) | ((fraction << (23 - top)) & 0x7fffffu);
 }
 
+constexpr Word ToQuietFloatBits(Word half) {
+    const Word bits = ToFloatBits(half);
+    return (bits & 0x7fffffffu) > 0x7f800000u ? bits | 0x400000u : bits;
+}
+
 constexpr Word FromFloatBits(Word bits, Rounding rounding) {
     const Word sign = (bits >> 16) & 0x8000u;
     const Word exponent = (bits >> 23) & 255u;
