@@ -178,20 +178,24 @@ and competing lanes. PS4 arbitration remains a hardware comparison requirement.
 
 ### Experimental renderer entry point
 
-#### Single-record indirect draws
+#### Indirect draw batches
 
-The bounded adapter accepts indexed and non-indexed indirect draws with a maximum draw count of one
-and the VS-only hardware stage configuration. It snapshots the optional count and the command from
-GPU-visible buffer storage under the mapped-range lock. Alignment, command size, draw limits, index
-range and VS user-data slots are checked before any attachment commit. Count zero, an empty record
-and rejected configurations continue through the existing native indirect path.
+The adapter accepts packed indexed and non-indexed batches in the VS-only hardware stage
+configuration. It clamps the optional GPU count to the command maximum, snapshots the selected
+records, and skips records with zero vertices or instances. It retains the original record ordinal
+for the remaining draw identities. The argument, count and index ranges must describe readable
+buffers outside attachment and texture aliases.
 
 Shaders admitted by the virtual compiler have no fetch routine. The native indirect prologue in
 this configuration initializes relative vertex and instance VGPRs and writes the base offsets into
-the requested VS user-data SGPRs. Replay uses the same stage register mapping on a private copy of
-user data. The indexed first-index field offsets the index-buffer snapshot and the signed base
-vertex payload is copied to its SGPR as raw bits. The command never changes the live draw registers.
-Multi-record execution needs a transaction covering every subdraw before this adapter can admit it.
+the requested VS user-data SGPRs. Each record has its own user data and vertex resource snapshot.
+The indexed first-index field selects the snapshot range and the signed base vertex is preserved as
+raw bits. Vertex, primitive, quad, sample-event and snapshot budgets are shared across the batch.
+
+Replay evaluates every subdraw before merging, assigns monotonically increasing event ordinals
+across records, and merges once into private framebuffer storage. The renderer uploads attachments
+only on success. A rejected batch reaches the native indirect path with the original command and
+attachments. Geometry and tessellation stages continue to use the native indirect path.
 
 #### Independent texel filters
 

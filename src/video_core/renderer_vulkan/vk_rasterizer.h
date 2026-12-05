@@ -126,6 +126,7 @@ private:
         VAddr address;
         VAddr count_address;
         u32 stride;
+        u32 max_count;
         u16 vertex_sgpr_offset;
         u16 instance_sgpr_offset;
     };

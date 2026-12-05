@@ -276,10 +276,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
 
-    if (max_count == 1 && arg_address &&
-        offset <= std::numeric_limits<VAddr>::max() - arg_address) {
-        const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
-                                           vertex_sgpr_offset, instance_sgpr_offset};
+    if (max_count && arg_address && offset <= std::numeric_limits<VAddr>::max() - arg_address) {
+        const VirtualIndirectDraw indirect{
+            arg_address + offset, count_address,       stride, max_count,
+            vertex_sgpr_offset,   instance_sgpr_offset};
         if (TryVirtualGraphics(is_indexed, 0, &indirect)) {
             return;
         }
@@ -1027,8 +1027,111 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         scheduler.Finish();
     };
-    auto vertex_data = vertex_program.user_data;
-    auto vertex_user = std::span{vertex_data}.first(vertex_program.settings.num_user_regs);
+    const R::DrawLimits bounds{4096, 4096, 8192, 32768, 262144, 4096};
+    const auto overlaps = [](VAddr a, u64 as, VAddr b, u64 bs) {
+        return a <= b ? b - a < as : a - b < bs;
+    };
+    const auto plane_address = [](const Plane& p) {
+        return p.target == F::TargetCount + 1 ? p.expected.stencil_addr : p.expected.guest_address;
+    };
+    const auto plane_size = [](const Plane& p) {
+        return p.target == F::TargetCount + 1 ? p.expected.stencil_size : p.expected.guest_size;
+    };
+    // Include the stencil plane in alias checks even if stencil tests are disabled.
+    const auto plane_overlaps = [&](VAddr address, u64 size, const Plane& p) {
+        return overlaps(address, size, p.expected.guest_address, p.expected.guest_size) ||
+               (p.expected.stencil_addr && p.expected.stencil_size &&
+                overlaps(address, size, p.expected.stencil_addr, p.expected.stencil_size));
+    };
+    const auto indirect_buffer_is_readable = [&](VAddr address, u64 size) {
+        if (!IsMapped(address, size) || texture_cache.IsMeta(address) ||
+            std::ranges::any_of(
+                planes, [&](const auto& plane) { return plane_overlaps(address, size, plane); })) {
+            return false;
+        }
+        bool image_alias = false;
+        texture_cache.ForEachImageInRegion(address, size, [&](auto, auto&) {
+            image_alias = true;
+            return true;
+        });
+        return !image_alias;
+    };
+
+    const auto read_indices = [&](R::TriangleDrawInput& input, u32 first_index,
+                                  std::vector<u32>& indices) {
+        if (!is_indexed)
+            return true;
+        const bool index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+        const u32 index_size = index16 ? 2 : 4;
+        const VAddr base = regs.index_base_address.Address<VAddr>();
+        const u64 offset = u64{first_index} * index_size;
+        const u64 bytes = u64{input.vertex_count} * index_size;
+        if ((!index16 && regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32) ||
+            regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
+            input.vertex_count > regs.max_index_size || !base ||
+            offset > std::numeric_limits<VAddr>::max() - base) {
+            return false;
+        }
+        const VAddr address = base + offset;
+        if (address % index_size || address > std::numeric_limits<VAddr>::max() - 3 ||
+            bytes > std::numeric_limits<VAddr>::max() - address - 3)
+            return false;
+        const VAddr aligned = address & ~VAddr{3};
+        const u32 prefix = static_cast<u32>(address - aligned);
+        const u64 copy_bytes = (prefix + bytes + 3) & ~u64{3};
+        if (indirect ? !indirect_buffer_is_readable(aligned, copy_bytes)
+                     : !IsMapped(aligned, copy_bytes))
+            return false;
+        GraphicsStaging read{pool,
+                             pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
+        if (!read.ref.mapped)
+            return false;
+        const auto [source, source_offset] =
+            buffer_cache.ObtainBuffer(aligned, static_cast<u32>(copy_bytes),
+                                      VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+        const vk::BufferCopy copy{
+            .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = copy_bytes};
+        scheduler.EndRendering();
+        runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
+        host_read();
+        read.ref.Invalidate();
+        indices.resize(input.vertex_count);
+        if (index16) {
+            for (u32 i = 0; i < input.vertex_count; ++i) {
+                u16 index;
+                std::memcpy(&index, read.ref.mapped + prefix + i * 2, sizeof(index));
+                indices[i] = index;
+            }
+            if (input.restart)
+                *input.restart &= 0xffffu;
+        } else {
+            std::memcpy(indices.data(), read.ref.mapped + prefix, bytes);
+        }
+        input.indices = indices;
+        return true;
+    };
+
+    struct Snapshot {
+        std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
+        std::vector<u32> storage;
+    };
+    struct IndirectSubdraw {
+        R::TriangleDrawPlan plan;
+        AmdGpu::UserData user_data;
+        Snapshot buffers;
+    };
+    const auto vertex_user =
+        std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs);
+    R::VertexStage vertex{vs.code,
+                          vertex_user,
+                          geometry ? std::span<const u32>{es_parameters}
+                                   : std::span<const u32>{parameters},
+                          vertex_program.settings.vgpr_comp_cnt,
+                          regs.vgt_instance_step_rate_0,
+                          regs.vgt_instance_step_rate_1};
+    std::vector<IndirectSubdraw> subdraws;
+    R::TriangleDrawPlan plan;
+    R::PatchDrawPlan patch_plan;
     if (indirect) {
         const auto base_vertex_reg =
             Shader::IndirectUserDataRegister(indirect->vertex_sgpr_offset, Shader::HwStage::Vertex);
@@ -1042,7 +1145,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         const auto read_words = [&](VAddr address, std::span<u32> words) {
             const auto bytes = static_cast<u32>(words.size_bytes());
-            if (address % sizeof(u32) || !IsMapped(address, bytes))
+            if (address % sizeof(u32) || bytes > std::numeric_limits<VAddr>::max() - address ||
+                !indirect_buffer_is_readable(address, bytes))
                 return false;
             GraphicsStaging read{pool,
                                  pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
@@ -1059,119 +1163,82 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             std::memcpy(words.data(), read.ref.mapped, bytes);
             return true;
         };
-        u32 count = 1;
-        if (indirect->count_address &&
-            (!read_words(indirect->count_address, std::span{&count, 1}) || count == 0)) {
-            return false;
+        u32 count = indirect->max_count;
+        if (indirect->count_address) {
+            u32 actual_count;
+            if (!read_words(indirect->count_address, std::span{&actual_count, 1}))
+                return false;
+            count = std::min(count, actual_count);
         }
-        std::array<u32, 5> data{};
-        const auto words = std::span{data}.first(indirect_words);
-        if (!read_words(indirect->address, words))
+        if (count > bounds.vertices)
             return false;
-        const auto args = R::DecodeIndirectDraw(words, is_indexed);
-        if (!args || !args->vertex_count || args->vertex_count > 4096 || !args->instance_count ||
-            args->instance_count > 16 ||
-            (is_indexed && !R::IndirectIndexRangeFits(*args, regs.max_index_size))) {
+        std::vector<u32> commands(count * indirect_words);
+        if (count && !read_words(indirect->address, commands))
             return false;
+
+        auto available = bounds;
+        u64 raw_vertices_remaining = u64{bounds.primitives} * 3 + bounds.vertices;
+        for (u32 i = 0; i < count; ++i) {
+            const auto words = std::span{commands}.subspan(i * indirect_words, indirect_words);
+            const auto args = R::DecodeIndirectDraw(words, is_indexed);
+            if (!args)
+                return false;
+            if (!args->vertex_count || !args->instance_count)
+                continue;
+            if (args->vertex_count > bounds.vertices || args->instance_count > 16 ||
+                (is_indexed && !R::IndirectIndexRangeFits(*args, regs.max_index_size)))
+                return false;
+            const u64 raw_vertices = u64{args->vertex_count} * args->instance_count;
+            if (raw_vertices > raw_vertices_remaining)
+                return false;
+            raw_vertices_remaining -= raw_vertices;
+
+            auto input = draw;
+            input.draw = i;
+            // The admitted shaders have no fetch shader. The native indirect
+            // prologue supplies relative VGPR IDs and separate base SGPRs.
+            R::SetRelativeIndirectDrawIds(input, *args);
+            std::vector<u32> indices;
+            if (!read_indices(input, args->first_index, indices))
+                return false;
+            auto subplan = R::BuildTriangleDraw(input, available);
+            if (subplan.status != R::DrawStatus::Success)
+                return false;
+            available.vertices -= subplan.vertices.size();
+            available.primitives -= subplan.primitives.size();
+
+            auto user_data = vertex_program.user_data;
+            if (base_vertex_reg)
+                user_data[*base_vertex_reg] = args->base_vertex;
+            if (base_instance_reg)
+                user_data[*base_instance_reg] = args->base_instance;
+            subdraws.push_back({std::move(subplan), user_data, {}});
         }
-        if (base_vertex_reg)
-            vertex_user[*base_vertex_reg] = args->base_vertex;
-        if (base_instance_reg)
-            vertex_user[*base_instance_reg] = args->base_instance;
-        // The admitted shaders have no fetch shader. The native indirect
-        // prologue supplies relative VGPR IDs and separate base SGPRs.
-        R::SetRelativeIndirectDrawIds(draw, *args);
-        index_offset = args->first_index;
-    }
-    R::VertexStage vertex{vs.code,
-                          vertex_user,
-                          geometry ? std::span<const u32>{es_parameters}
-                                   : std::span<const u32>{parameters},
-                          vertex_program.settings.vgpr_comp_cnt,
-                          regs.vgt_instance_step_rate_0,
-                          regs.vgt_instance_step_rate_1};
-    std::vector<u32> indices;
-    if (is_indexed) {
-        const bool index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
-        const u32 index_size = index16 ? 2 : 4;
-        const VAddr base = regs.index_base_address.Address<VAddr>();
-        const u64 offset = u64{index_offset} * index_size;
-        const u64 bytes = u64{draw.vertex_count} * index_size;
-        if ((!index16 && regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32) ||
-            regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
-            draw.vertex_count > regs.max_index_size || !base ||
-            offset > std::numeric_limits<VAddr>::max() - base) {
-            return false;
+        if (subdraws.empty()) {
+            DebugState.IncDrawCall();
+            return true;
         }
-        const VAddr address = base + offset;
-        if (address % index_size || address > std::numeric_limits<VAddr>::max() - 3 ||
-            bytes > std::numeric_limits<VAddr>::max() - address - 3)
-            return false;
-        const VAddr aligned = address & ~VAddr{3};
-        const u32 prefix = static_cast<u32>(address - aligned);
-        const u64 copy_bytes = (prefix + bytes + 3) & ~u64{3};
-        if (!IsMapped(aligned, copy_bytes))
-            return false;
-        GraphicsStaging read{pool,
-                             pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
-        if (!read.ref.mapped) {
-            return false;
-        }
-        const auto [source, source_offset] =
-            buffer_cache.ObtainBuffer(aligned, static_cast<u32>(copy_bytes),
-                                      VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-        const vk::BufferCopy copy{
-            .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = copy_bytes};
-        scheduler.EndRendering();
-        runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
-        host_read();
-        read.ref.Invalidate();
-        indices.resize(draw.vertex_count);
-        if (index16) {
-            for (u32 i = 0; i < draw.vertex_count; ++i) {
-                u16 index;
-                std::memcpy(&index, read.ref.mapped + prefix + i * 2, sizeof(index));
-                indices[i] = index;
-            }
-            if (draw.restart)
-                *draw.restart &= 0xffffu;
-        } else {
-            std::memcpy(indices.data(), read.ref.mapped + prefix, bytes);
-        }
-        draw.indices = indices;
-    }
-    const R::DrawLimits bounds{4096, 4096, 8192, 32768, 262144, 4096};
-    R::TriangleDrawPlan plan;
-    R::PatchDrawPlan patch_plan;
-    if (tessellated) {
-        patch_plan = R::BuildPatchDraw(draw, regs.ls_hs_config.hs_input_control_points, bounds);
-        if (patch_plan.status != R::DrawStatus::Success || patch_plan.patches.size() > 128)
-            return false;
     } else {
-        plan = R::BuildTriangleDraw(draw, bounds);
-        if (plan.status != R::DrawStatus::Success)
+        auto input = draw;
+        std::vector<u32> indices;
+        if (!read_indices(input, index_offset, indices))
             return false;
+        if (tessellated) {
+            patch_plan =
+                R::BuildPatchDraw(input, regs.ls_hs_config.hs_input_control_points, bounds);
+            if (patch_plan.status != R::DrawStatus::Success || patch_plan.patches.size() > 128)
+                return false;
+        } else {
+            plan = R::BuildTriangleDraw(input, bounds);
+            if (plan.status != R::DrawStatus::Success)
+                return false;
+        }
     }
     const auto width = planes.front().expected.size.width;
     const auto height = planes.front().expected.size.height;
     const u64 pixels = u64{width} * height;
     if (!pixels || pixels > bounds.samples)
         return false;
-    const auto overlaps = [](VAddr a, u64 as, VAddr b, u64 bs) {
-        return a <= b ? b - a < as : a - b < bs;
-    };
-    const auto plane_address = [](const Plane& p) {
-        return p.target == F::TargetCount + 1 ? p.expected.stencil_addr : p.expected.guest_address;
-    };
-    const auto plane_size = [](const Plane& p) {
-        return p.target == F::TargetCount + 1 ? p.expected.stencil_size : p.expected.guest_size;
-    };
-    // Include the stencil plane in alias checks even if stencil tests are disabled.
-    const auto plane_overlaps = [&](VAddr address, u64 size, const Plane& p) {
-        return overlaps(address, size, p.expected.guest_address, p.expected.guest_size) ||
-               (p.expected.stencil_addr && p.expected.stencil_size &&
-                overlaps(address, size, p.expected.stencil_addr, p.expected.stencil_size));
-    };
     u64 attachment_bytes = 0;
     for (u32 i = 0; i < planes.size(); ++i) {
         auto& plane = planes[i];
@@ -1205,14 +1272,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     // Capture buffer contents through the cache, after all prior GPU writes.
     // Read-only aliases within a stage are harmless. Reject image/metadata
     // aliases and attachment feedback instead of reading a stale linear copy.
-    struct Snapshot {
-        std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
-        std::vector<u32> storage;
-    };
     Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers, geometry_buffers;
+    constexpr u64 max_snapshot_bytes = 4 * 1024 * 1024;
     const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
-                              Snapshot& result) {
-        constexpr u64 max_bytes = 4 * 1024 * 1024;
+                              Snapshot& result, u64 max_bytes) {
         for (u32 slot = 0; slot < 32; ++slot) {
             if (!(program.buffer_mask & (1u << slot)))
                 continue;
@@ -1474,17 +1537,32 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         return true;
     };
-    if (!snapshot(vs, vertex.user_data, vertex_buffers) ||
-        !snapshot(fs, fragment.user_data, fragment_buffers)) {
+    if (!snapshot(fs, fragment.user_data, fragment_buffers, max_snapshot_bytes))
         return false;
+    std::vector<R::TriangleDrawSubmission> submissions;
+    if (indirect) {
+        u64 remaining = max_snapshot_bytes;
+        submissions.reserve(subdraws.size());
+        for (auto& draw : subdraws) {
+            auto stage = vertex;
+            stage.user_data = std::span{draw.user_data}.first(vertex_user.size());
+            if (!snapshot(vs, stage.user_data, draw.buffers, remaining))
+                return false;
+            remaining -= draw.buffers.storage.size() * sizeof(u32);
+            stage.resources = {draw.buffers.bindings, draw.buffers.storage};
+            submissions.push_back({draw.plan, stage});
+        }
+    } else {
+        if (!snapshot(vs, vertex.user_data, vertex_buffers, max_snapshot_bytes))
+            return false;
+        vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
     }
-    vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
     fragment.resources = {fragment_buffers.bindings, fragment_buffers.storage};
     R::GeometryStage geometry_stage{};
     if (geometry) {
         const auto user =
             std::span{regs.gs_program.user_data}.first(regs.gs_program.settings.num_user_regs);
-        if (!snapshot(gs, user, geometry_buffers))
+        if (!snapshot(gs, user, geometry_buffers, max_snapshot_bytes))
             return false;
         geometry_stage = {gs.code,
                           user,
@@ -1503,7 +1581,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             std::span{regs.ls_program.user_data}.first(regs.ls_program.settings.num_user_regs);
         const auto hs_user =
             std::span{regs.hs_program.user_data}.first(regs.hs_program.settings.num_user_regs);
-        if (!snapshot(ls, ls_user, local_buffers) || !snapshot(hs, hs_user, hull_buffers))
+        if (!snapshot(ls, ls_user, local_buffers, max_snapshot_bytes) ||
+            !snapshot(hs, hs_user, hull_buffers, max_snapshot_bytes))
             return false;
         local_inputs.reserve(patch_plan.patches.size());
         hull_inputs.reserve(patch_plan.patches.size());
@@ -1662,7 +1741,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     const auto result =
-        tessellated
+        indirect ? R::ExecuteTriangleDrawBatch(submissions, fragment, raster, merge, framebuffer,
+                                               backend, bounds)
+        : tessellated
             ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters, vertex.resources,
                                           fragment, raster, merge, framebuffer, backend, false,
                                           bounds, geometry ? &geometry_stage : nullptr,

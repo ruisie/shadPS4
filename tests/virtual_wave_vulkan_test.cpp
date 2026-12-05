@@ -595,6 +595,48 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for(Word i=0;i<replay_fb.size();++i) {
         assert(replay_fb[i].colors==framebuffer[i].colors&&replay_fb[i].depth==framebuffer[i].depth);
     }
+    const Word batch_indices[] = {0, 1, 2, 1, 3, 2};
+    R::TriangleDrawInput batch_input;
+    batch_input.indices = batch_indices;
+    batch_input.strict = false;
+    const auto first_plan = R::BuildTriangleDraw(batch_input);
+    batch_input.draw = 1;
+    const auto second_plan = R::BuildTriangleDraw(batch_input);
+    constexpr Word fp_one = 0x3f800000u;
+    constexpr auto vi = OperandKind::Vector, ii = OperandKind::Immediate;
+    const Instruction batch_vs[] = {
+        {Op::VectorAlu, 1, 0, 1, AluControl(AluFunction::And, vi, ii)},
+        {Op::VectorCompare, 0, 1, 0, CompareControl(5, false, false, vi, ii)},
+        {Op::VectorAlu, 4, 0, fp_one, AluControl(AluFunction::Select, ii, ii)},
+        {Op::VectorAlu, 1, 0, 2, AluControl(AluFunction::And, vi, ii)},
+        {Op::VectorCompare, 0, 1, 0, CompareControl(5, false, false, vi, ii)},
+        {Op::VectorAlu, 5, 0, fp_one, AluControl(AluFunction::Select, ii, ii)},
+        {Op::VImm, 6, 0, 0, 0x3f000000u},
+        {Op::VImm, 7, 0, 0, fp_one},
+        {Op::Export, 12, 15, 0, 0x07060504u},
+        {Op::VMove, 8, 0, 1},
+        {Op::VImm, 9, 0, 0, 0},
+        {Op::Export, 33, 15, 1, 0x07090908u},
+        {Op::Halt},
+    };
+    const Word batch_param[] = {33};
+    const Word first_user[] = {0x3e800000u};
+    const Word second_user[] = {0x3f400000u};
+    const R::TriangleDrawSubmission draws[] = {
+        {first_plan, {batch_vs, first_user, batch_param, 0}},
+        {second_plan, {batch_vs, second_user, batch_param, 0}},
+    };
+    auto batch_fb = replay_fb;
+    for (auto& sample : batch_fb)
+        sample.depth = fp_one;
+    auto batch_merger = merger;
+    batch_merger.depth_compare = F::Compare::LessEqual;
+    const auto batch = R::ExecuteTriangleDrawBatch(draws, fragment, draw_raster, batch_merger,
+                                                  batch_fb, backend);
+    assert(batch.status == R::DrawStatus::Success && batch.passed == 2 * size * size);
+    for (const auto& sample : batch_fb)
+        assert(sample.colors[0] == (F::RawColor{191, 0, 0, 255}));
+
     // Exercise the shared prepared-TES draw orchestration rather than
     // manually assembling its intermediate state in the test.
     std::vector<R::TesContext> contexts(plan.waves.size(), {input.patch, 19, {}});
