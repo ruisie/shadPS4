@@ -165,6 +165,36 @@ int main() {
     for (std::size_t i = 0; i < sample_frame.size(); ++i)
         assert(sample_frame[i].colors == before_sample_failure[i].colors);
 
+    const R::BuiltinInput sample_position[] = {
+        {0, R::FragmentBuiltin::PositionX, R::SampleLocation::Sample},
+        {1, R::FragmentBuiltin::PositionY, R::SampleLocation::Sample}};
+    const R::FragmentStage position_fragment{sample_fs, {}, {}, {}, sample_position, 0};
+    std::vector<F::SampleState> position_frame(8 * 8 * 4);
+    const auto position_result = R::ExecuteTriangleDraw(plan, vertex, position_fragment,
+        sample_raster, sample_merger, position_frame, backend);
+    assert(position_result.status == R::DrawStatus::Success && position_result.passed == 256);
+    for (Word y = 0; y < 8; ++y) {
+        for (Word x = 0; x < 8; ++x) {
+            for (Word s = 0; s < 4; ++s) {
+                const auto& c = position_frame[(y * 8 + x) * 4 + s].colors[0];
+                assert(c[0] == bits(float(x) + float(samples[s].x) / F::Subpixel));
+                assert(c[1] == bits(float(y) + float(samples[s].y) / F::Subpixel));
+            }
+        }
+    }
+    const R::BuiltinInput ulc_position[] = {
+        {0, R::FragmentBuiltin::PositionX, R::SampleLocation::Center, true},
+        {1, R::FragmentBuiltin::PositionY, R::SampleLocation::Center, true}};
+    auto ulc_fragment = position_fragment;
+    ulc_fragment.builtins = ulc_position;
+    const auto ulc_result = R::ExecuteTriangleDraw(plan, vertex, ulc_fragment, raster,
+        sample_merger, position_frame, backend);
+    assert(ulc_result.status == R::DrawStatus::Success && ulc_result.passed == 256);
+    for (Word i = 0; i < position_frame.size(); ++i) {
+        assert(position_frame[i].colors[0][0] == bits(float((i / 4) % 8)));
+        assert(position_frame[i].colors[0][1] == bits(float(i / 32)));
+    }
+
     auto next_vs = std::to_array(vs);
     next_vs[9] = {Op::VMove, 8, 0, 1};
     const Word next_user[] = {bits(1.f)};
