@@ -1012,32 +1012,54 @@ uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm
     return ADVANCED;
 }
 
+uvec2 shift_left_pair(uvec2 value, uint count) {
+    if (count == 0u) return value;
+    if (count < 32u)
+        return uvec2(value.x << count, (value.y << count) | (value.x >> (32u - count)));
+    return uvec2(0u, value.x << (count - 32u));
+}
+
+uvec2 shift_right_pair(uvec2 value, uint count, bool arithmetic) {
+    if (count == 0u) return value;
+    if (count < 32u) {
+        uint high = arithmetic ? uint(int(value.y) >> count) : value.y >> count;
+        return uvec2((value.x >> count) | (value.y << (32u - count)), high);
+    }
+    uint low = arithmetic ? uint(int(value.y) >> (count - 32u)) : value.y >> (count - 32u);
+    return uvec2(low, arithmetic ? uint(int(value.y) >> 31u) : 0u);
+}
+
 uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
     uint f=imm.x&255u, kind=(imm.x>>8u)&3u;
     bool shift=f<3u;
-    bool writes_pair=shift || f==8u;
-    if(imm.y!=0u || imm.x>=1024u || f>8u || !mask_source_valid(a) ||
+    bool extract=f==9u || f==10u;
+    bool binary=shift || extract;
+    bool writes_pair=binary || f==8u;
+    if(imm.y!=0u || imm.x>=1024u || f>10u || !mask_source_valid(a) ||
        (writes_pair ? !(dst<127u || dst==128u || dst==129u) : dst>=128u) ||
-       (shift && (kind==2u || (kind==3u && b>=4u) || !valid_operand(kind,b,false)))) return INVALID;
-    if(!mask_source_defined(base,a) || (shift && !defined_operand(base,kind,b,mask)))
+       (binary && !valid_operand(kind,b,false)) ||
+       (shift && kind==3u && b>=4u)) return INVALID;
+    if(!mask_source_defined(base,a) || (binary && !defined_operand(base,kind,b,mask)))
         return UNDEFINED_INPUT;
     uvec2 v=read_mask_source(base,a,mask);
     if(writes_pair) {
-        uint n=shift ? read_operand(base,kind,b,0u,mask)&63u : 0u;
-        uvec2 value=shift ? v : bitfieldReverse(v.yx);
-        if(n!=0u) {
-            if(f==0u) {
-                value=n<32u?uvec2(v.x<<n,(v.y<<n)|(v.x>>(32u-n))):uvec2(0u,v.x<<(n-32u));
-            } else {
-                uint sign=f==2u?uint(int(v.y)>>31):0u;
-                if(n<32u) value=uvec2((v.x>>n)|(v.y<<(32u-n)),f==2u?uint(int(v.y)>>n):v.y>>n);
-                else value=uvec2(f==2u?uint(int(v.y)>>(n-32u)):v.y>>(n-32u),sign);
-            }
+        uvec2 value;
+        if (extract) {
+            uint control = read_operand(base,kind,b,0u,mask);
+            uint offset = control & 63u;
+            uint width = min((control >> 16u) & 127u, 64u - offset);
+            value = width == 0u ? uvec2(0) :
+                shift_right_pair(shift_left_pair(v, 64u - offset - width), 64u - width, f == 10u);
+        } else if (shift) {
+            uint n = read_operand(base,kind,b,0u,mask) & 63u;
+            value = f == 0u ? shift_left_pair(v, n) : shift_right_pair(v, n, f == 2u);
+        } else {
+            value = bitfieldReverse(v.yx);
         }
         if(dst==128u) {put_mask(base+VCC,value);words[base+VCC_DEFINED]=3u;}
         else if(dst==129u) {value&=valid;put_mask(base+EXEC,value);}
         else {write_s(base,dst,value.x);write_s(base,dst+1u,value.y);}
-        if(shift){words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;}
+        if(binary){words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;}
     } else {
         if(f==6u || f==7u) v=~v;
         bool count=f==3u || f==6u;
@@ -2105,7 +2127,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 34u || buffer_count > 32u ||
+    if (params.version != 35u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

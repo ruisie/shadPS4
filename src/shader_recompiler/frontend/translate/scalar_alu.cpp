@@ -94,6 +94,10 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_BFE(inst, true);
         case Opcode::S_BFE_U32:
             return S_BFE(inst, false);
+        case Opcode::S_BFE_I64:
+            return S_BFE64(inst, true);
+        case Opcode::S_BFE_U64:
+            return S_BFE64(inst, false);
         case Opcode::S_ABSDIFF_I32:
             return S_ABSDIFF_I32(inst);
 
@@ -476,10 +480,29 @@ void Translator::S_BFE(const GcnInst& inst, bool is_signed) {
     const IR::U32 src0{GetSrc(inst.src[0])};
     const IR::U32 src1{GetSrc(inst.src[1])};
     const IR::U32 offset{ir.BitwiseAnd(src1, ir.Imm32(0x1F))};
-    const IR::U32 count{ir.BitFieldExtract(src1, ir.Imm32(16), ir.Imm32(7))};
+    const auto width = ir.BitFieldExtract(src1, ir.Imm32(16), ir.Imm32(7));
+    const auto count = ir.IMin(width, IR::U32{ir.ISub(ir.Imm32(32), offset)}, false);
     const IR::U32 result{ir.BitFieldExtract(src0, offset, count, is_signed)};
     SetDst(inst.dst[0], result);
     ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
+}
+
+void Translator::S_BFE64(const GcnInst& inst, bool is_signed) {
+    const auto source = GetSrc64(inst.src[0]);
+    const auto control = GetSrc(inst.src[1]);
+    const IR::U32 offset{ir.BitwiseAnd(control, ir.Imm32(63))};
+    const auto width = ir.BitFieldExtract(control, ir.Imm32(16), ir.Imm32(7));
+    const auto count = ir.IMin(width, IR::U32{ir.ISub(ir.Imm32(64), offset)}, false);
+    const IR::U32 high_shift{
+        ir.BitwiseAnd(ir.ISub(ir.Imm32(64), ir.IAdd(offset, count)), ir.Imm32(63))};
+    const IR::U32 low_shift{ir.BitwiseAnd(ir.ISub(ir.Imm32(64), count), ir.Imm32(63))};
+    const auto aligned = ir.ShiftLeftLogical(source, high_shift);
+    const IR::U64 extracted{is_signed ? ir.ShiftRightArithmetic(aligned, low_shift)
+                                      : ir.ShiftRightLogical(aligned, low_shift)};
+    const auto zero = ir.Imm64(u64{0});
+    const IR::U64 result{ir.Select(ir.IEqual(count, ir.Imm32(0)), zero, extracted)};
+    SetDst64(inst.dst[0], result);
+    ir.SetScc(ir.INotEqual(result, zero));
 }
 
 void Translator::S_ABSDIFF_I32(const GcnInst& inst) {

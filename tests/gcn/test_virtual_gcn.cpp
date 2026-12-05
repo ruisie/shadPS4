@@ -459,3 +459,29 @@ TEST(VirtualGcn, DecodesScalarBitReverse64WithAliasedDestination) {
     EXPECT_FALSE(wave.scc_defined);
     EXPECT_EQ(wave.exec, 0u);
 }
+
+TEST(VirtualGcn, DecodesScalarExtract64WithDwordControl) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0x94940c0au, 0x950a0c0au, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const GcnInst decoded[] = {decoder.decodeInstruction(slice), decoder.decodeInstruction(slice),
+                               decoder.decodeInstruction(slice)};
+    ASSERT_EQ(decoded[0].opcode, Opcode::S_BFE_U64);
+    ASSERT_EQ(decoded[1].opcode, Opcode::S_BFE_I64);
+    ASSERT_EQ(decoded[0].src[1].type, ScalarType::Uint32);
+    ASSERT_EQ(decoded[1].src[1].type, ScalarType::Uint32);
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    wave.exec = 0;
+    wave.SetScalar(10, 0x80000000u);
+    wave.SetScalar(11, 0x80000001u);
+    wave.SetScalar(12, (37u << 16) | 30u);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 3), Status::Halted);
+    EXPECT_EQ(wave.sgpr[20], 6u);
+    EXPECT_EQ(wave.sgpr[21], 2u);
+    EXPECT_EQ(wave.sgpr[10], 6u);
+    EXPECT_EQ(wave.sgpr[11], 0xfffffffeu);
+    EXPECT_TRUE(wave.scc_defined && wave.scc);
+}

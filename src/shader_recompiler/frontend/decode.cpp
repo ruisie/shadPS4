@@ -310,6 +310,10 @@ void GcnDecodeContext::repairOperandType() {
     // but it's a hard work.
     // We fix them here.
     switch (m_instruction.opcode) {
+    case Opcode::S_BFE_I64:
+    case Opcode::S_BFE_U64:
+        m_instruction.src[1].type = ScalarType::Uint32;
+        break;
     case Opcode::V_MAD_U64_U32:
         m_instruction.src[2].type = ScalarType::Uint64;
         break;

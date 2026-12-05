@@ -646,6 +646,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_LSHR_B64:
         case Opcode::S_ASHR_I64:
         case Opcode::S_BREV_B64:
+        case Opcode::S_BFE_I64:
+        case Opcode::S_BFE_U64:
         case Opcode::S_BCNT0_I32_B64:
         case Opcode::S_BCNT1_I32_B64:
         case Opcode::S_FF0_I32_B64:
@@ -665,6 +667,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::S_BREV_B64:
                 function = PairFunction::ReverseBits;
                 break;
+            case Opcode::S_BFE_I64:
+                function = PairFunction::ExtractS;
+                break;
+            case Opcode::S_BFE_U64:
+                function = PairFunction::ExtractU;
+                break;
             case Opcode::S_BCNT0_I32_B64:
                 function = PairFunction::PopZero;
                 break;
@@ -683,14 +691,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             default:
                 return bad();
             }
-            const bool shift = function <= PairFunction::Sar;
-            const bool writes_pair = shift || function == PairFunction::ReverseBits;
+            const bool extract =
+                function == PairFunction::ExtractS || function == PairFunction::ExtractU;
+            const bool binary = function <= PairFunction::Sar || extract;
+            const bool writes_pair = binary || function == PairFunction::ReverseBits;
             const auto lhs = MaskSource(a);
             const auto dest = writes_pair   ? MaskSource(dst, true)
                               : Scalar(dst) ? std::optional<Word>{dst.code}
                                             : std::nullopt;
-            const auto rhs = shift ? EncodeOperand(b, false)
-                                   : std::optional{EncodedOperand{OperandKind::Immediate, 0}};
+            const auto rhs = binary ? EncodeOperand(b, false)
+                                    : std::optional{EncodedOperand{OperandKind::Immediate, 0}};
             if (!lhs || !dest || !rhs)
                 return bad();
             op = {Op::PairAlu, *dest, *lhs, rhs->value,

@@ -247,6 +247,20 @@ TEST_F(GcnTest, add_nan) {
     EXPECT_TRUE(std::isnan(*result));
 }
 
+TEST_F(GcnTest, scalar_bitfield_extract_preserves_dword_boundaries) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto unsigned_high = TranslateToSpirv(std::array<u64, 2>{0x94840200u, 0x7e000205u});
+    const auto signed_high = TranslateToSpirv(std::array<u64, 2>{0x95040200u, 0x7e000205u});
+    const auto signed_dword = TranslateToSpirv(std::array<u64, 2>{0x94040200u, 0x7e000204u});
+
+    const auto cross_dword = std::array{0x80000000u, 0x80000001u, (37u << 16) | 30u, 0u};
+    EXPECT_EQ(runner->run<u32>(unsigned_high, cross_dword), 2u);
+    EXPECT_EQ(runner->run<u32>(signed_high, cross_dword), 0xfffffffeu);
+    EXPECT_EQ(runner->run<u32>(signed_high, std::array{0xffffffffu, 0xffffffffu, 63u, 0u}), 0u);
+    EXPECT_EQ(runner->run<u32>(signed_dword, std::array{0x80000000u, 0u, (32u << 16) | 31u, 0u}),
+              0xffffffffu);
+}
+
 using half = half_float::half;
 
 struct F16x2 {

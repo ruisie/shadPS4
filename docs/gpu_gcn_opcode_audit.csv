@@ -38,8 +38,8 @@ S_BFM_B64,SOP2,37,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu
 S_MUL_I32,SOP2,38,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_BFE_U32,SOP2,39,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_BFE_I32,SOP2,40,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-S_BFE_U64,SOP2,41,ScalarALU,,,,
-S_BFE_I64,SOP2,42,ScalarALU,,,,
+S_BFE_U64,SOP2,41,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+S_BFE_I64,SOP2,42,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_CBRANCH_G_FORK,SOP2,43,FlowControl,,,,
 S_ABSDIFF_I32,SOP2,44,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
 S_MOVK_I32,SOPK,0,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,

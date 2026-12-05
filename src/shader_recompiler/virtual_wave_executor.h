@@ -181,10 +181,24 @@ static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
 static_assert(static_cast<Word>(AluFunction::PopZero) == 39);
 static_assert(static_cast<Word>(AluFunction::Ff0) == 40);
-enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit, PopZero, Ff0, ReverseBits };
+enum class PairFunction : unsigned {
+    Shl,
+    Shr,
+    Sar,
+    Pop,
+    Ff1,
+    Flbit,
+    PopZero,
+    Ff0,
+    ReverseBits,
+    ExtractU,
+    ExtractS
+};
 static_assert(static_cast<Word>(PairFunction::PopZero) == 6);
 static_assert(static_cast<Word>(PairFunction::Ff0) == 7);
 static_assert(static_cast<Word>(PairFunction::ReverseBits) == 8);
+static_assert(static_cast<Word>(PairFunction::ExtractU) == 9);
+static_assert(static_cast<Word>(PairFunction::ExtractS) == 10);
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
 enum class TernaryFunction : unsigned {
     Mad24U,
@@ -897,22 +911,22 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     }
     case Op::PairAlu: {
-        // a is a register pair, VCC, EXEC, zero or all ones; b is
-        // an immediate shift or a scalar/mask-word source.
+        // Pair operands can name a register pair, VCC, EXEC, zero or all ones.
         const auto f = static_cast<PairFunction>(i.imm & 255u);
         const auto kind = static_cast<OperandKind>((i.imm >> 8) & 3u);
         const bool shift = f <= PairFunction::Sar;
-        const bool writes_pair = shift || f == PairFunction::ReverseBits;
-        if (i.imm >= 1024 || f > PairFunction::ReverseBits ||
+        const bool extract = f == PairFunction::ExtractU || f == PairFunction::ExtractS;
+        const bool binary = shift || extract;
+        const bool writes_pair = binary || f == PairFunction::ReverseBits;
+        if (i.imm >= 1024 || f > PairFunction::ExtractS ||
             !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
             (writes_pair ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
-            (shift && (kind == OperandKind::Vector || (kind == OperandKind::Scalar && !sr(i.b)) ||
-                       (kind == OperandKind::MaskWord && i.b >= 4)))) {
+            (binary && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
+            (shift && kind == OperandKind::MaskWord && i.b >= 4)) {
             return Status::InvalidProgram;
         }
         if ((i.a < 128 && (!sd(i.a) || !sd(i.a + 1))) || (i.a == 128 && s.vcc_defined != 3) ||
-            (shift && kind == OperandKind::Scalar && !sd(i.b)) ||
-            (shift && kind == OperandKind::MaskWord && i.b < 2 && !(s.vcc_defined & (1u << i.b)))) {
+            (binary && !OperandDefined(s, kind, i.b, active))) {
             return Status::UndefinedInput;
         }
         const Mask a = i.a < 128    ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)
@@ -922,13 +936,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                                     : ~Mask{0};
         if (writes_pair) {
             Mask value;
-            if (shift) {
-                const Word b =
-                    kind == OperandKind::Immediate ? i.b
-                    : kind == OperandKind::Scalar
-                        ? s.sgpr[i.b]
-                        : static_cast<Word>((i.b < 2 ? s.vcc : active) >> ((i.b & 1u) * 32));
-                const unsigned count = b & 63u;
+            if (extract) {
+                const Word control = ReadOperand(s, kind, i.b, 0);
+                value = Bitfield::ScalarExtract64(a, control, f == PairFunction::ExtractS);
+            } else if (shift) {
+                const unsigned count = ReadOperand(s, kind, i.b, 0) & 63u;
                 value = f == PairFunction::Shl ? a << count
                         : f == PairFunction::Shr
                             ? a >> count
@@ -947,7 +959,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 s.SetScalar(i.dst, static_cast<Word>(value));
                 s.SetScalar(i.dst + 1, static_cast<Word>(value >> 32));
             }
-            if (shift) {
+            if (binary) {
                 s.scc = value != 0;
                 s.scc_defined = true;
             }

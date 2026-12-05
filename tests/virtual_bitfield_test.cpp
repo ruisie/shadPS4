@@ -8,15 +8,17 @@
 
 using namespace Shader::Virtual::Bitfield;
 
-// Independent bit-by-bit oracle; never use host signed right shift.
-static Word Reference(Word value, Word offset, Word width, bool sign_extend) {
-    offset %= 32;
-    Word result = 0, i = 0;
-    for (; i < width && offset + i < 32; ++i)
+template <typename UInt>
+static UInt Reference(UInt value, Word offset, Word width, bool sign_extend) {
+    constexpr Word bits = std::numeric_limits<UInt>::digits;
+    offset %= bits;
+    UInt result = 0;
+    Word i = 0;
+    for (; i < width && offset + i < bits; ++i)
         result |= ((value >> (offset + i)) & 1u) << i;
     if (sign_extend && i && ((result >> (i - 1)) & 1u))
-        for (; i < 32; ++i)
-            result |= Word{1} << i;
+        for (; i < bits; ++i)
+            result |= UInt{1} << i;
     return result;
 }
 
@@ -49,6 +51,20 @@ int main() {
             for (Word c : {0u, 1u, 0xffffffffu, 0x80000000u}) {
                 assert(Sad(value, other, c) == static_cast<Word>((a > b ? a - b : b - a) + c));
                 ++checks;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const std::uint64_t value = (std::uint64_t{values[i]} << 32) |
+                                    values[values.size() - 1 - i];
+        for (Word offset = 0; offset < 64; ++offset) {
+            for (Word width = 0; width < 128; ++width) {
+                for (bool sign : {false, true}) {
+                    const Word control = (width << 16) | offset | 0xff80ff80u;
+                    assert(ScalarExtract64(value, control, sign) ==
+                           Reference(value, offset, width, sign));
+                    ++checks;
+                }
             }
         }
     }

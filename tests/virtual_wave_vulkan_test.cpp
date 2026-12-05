@@ -1468,6 +1468,29 @@ int main(int argc, char** argv) {
         assert(wave.vcc_defined == 3 && wave.vcc == 0x4000000180000006ull);
         assert(wave.scc_defined && !wave.scc && wave.exec == 1);
     }
+    {
+        using P = PairFunction;
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.SetScalar(10, 0x80000000u);
+        wave.SetScalar(11, 0x80000001u);
+        wave.SetScalar(12, (37u << 16) | 30u);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::PairAlu, 0, 10, 12, static_cast<Mask>(P::ExtractU) | (1u << 8)},
+            {Op::PairAlu, 2, 10, 12, static_cast<Mask>(P::ExtractS) | (1u << 8)},
+            {Op::PairAlu, 4, 10, 64u << 16, static_cast<Mask>(P::ExtractU)},
+            {Op::PairAlu, 6, 10, (127u << 16) | 63u, static_cast<Mask>(P::ExtractS)},
+            {Op::PairAlu, 10, 10, 63u, static_cast<Mask>(P::ExtractS)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        assert(wave.sgpr[0] == 6u && wave.sgpr[1] == 2u);
+        assert(wave.sgpr[2] == 6u && wave.sgpr[3] == 0xfffffffeu);
+        assert(wave.sgpr[4] == 0x80000000u && wave.sgpr[5] == 0x80000001u);
+        assert(wave.sgpr[6] == 0xffffffffu && wave.sgpr[7] == 0xffffffffu);
+        assert(wave.sgpr[10] == 0 && wave.sgpr[11] == 0 && wave.scc_defined && !wave.scc);
+    }
     // All three-source integer functions and aliasing of the third source.
     {
         using K = OperandKind;
