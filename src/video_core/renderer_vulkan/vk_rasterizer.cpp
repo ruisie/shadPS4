@@ -52,6 +52,7 @@ namespace Vulkan {
 struct VirtualComputeCache {
     u64 hash{};
     u32 fp32_mode{}, fp64_mode{};
+    Shader::Virtual::RelativeRegisterLimits relative_limits;
     std::vector<u32> guest_words;
     Shader::Virtual::CompileResult program;
     std::vector<u32> packed;
@@ -957,7 +958,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                         fragment, fragment ? packed_targets : 0, factor, {},
                                         ring, {},
                                         static_cast<u32>(pgm.settings.fp_round_mode64) |
-                                            (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2));
+                                            (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2),
+                                        V::RelativeRegisterLimits::FromProgram(
+                                            pgm.settings.num_sgprs, pgm.settings.num_vgprs));
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
@@ -2233,9 +2236,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                           (static_cast<u32>(cs.settings.fp_denorm_mode32) << 2);
     const u32 fp64_mode = static_cast<u32>(cs.settings.fp_round_mode64) |
                           (static_cast<u32>(cs.settings.fp_denorm_mode64) << 2);
-    // Cache decoding by instruction words and guest arithmetic mode, not hash alone.
+    const auto relative_limits =
+        V::RelativeRegisterLimits::FromProgram(cs.settings.num_sgprs, cs.settings.num_vgprs);
     if (!virtual_compute_code || virtual_compute_code->hash != params.hash ||
         virtual_compute_code->fp32_mode != fp32_mode || virtual_compute_code->fp64_mode != fp64_mode ||
+        virtual_compute_code->relative_limits != relative_limits ||
         !std::ranges::equal(virtual_compute_code->guest_words, params.code)) {
         Shader::Gcn::GcnCodeSlice slice(params.code.data(),
                                         params.code.data() + params.code.size());
@@ -2248,8 +2253,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         cache->hash = params.hash;
         cache->fp32_mode = fp32_mode;
         cache->fp64_mode = fp64_mode;
+        cache->relative_limits = relative_limits;
         cache->guest_words.assign(params.code.begin(), params.code.end());
-        cache->program = V::CompileVirtualProgram(decoded, fp32_mode, false, 0, {}, {}, {}, {}, fp64_mode);
+        cache->program = V::CompileVirtualProgram(decoded, fp32_mode, false, 0, {}, {}, {}, {},
+                                                  fp64_mode, relative_limits);
         if (cache->program) {
             cache->packed = G::PackProgram(cache->program.code);
         }

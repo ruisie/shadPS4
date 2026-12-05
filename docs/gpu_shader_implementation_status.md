@@ -308,3 +308,12 @@ handling are rejected before any lane writes. The GCN instruction is an
 [approximation](https://github-wiki-see.page/m/CLRX/CLRX-mirror/wiki/GcnInstrsVop1#v_sqrt_f64).
 Compare all modes against PS4 Base and Neo before using the numerical candidate
 for automatic draw or dispatch routing.
+
+## Allocation bounds for relative moves
+
+ABI 66 carries the stage's ordinary-register limit in each relative move
+compiled for Vulkan replay. The limit comes from the guest program's register
+allocation and participates in the virtual compute cache key. Scalar moves
+exclude the two allocation-relative VCC aliases. Out-of-allocation addresses
+reject before any writes. Diagnostic programs can still use the full register
+file. PS4 behavior for invalid offsets and special-register aliases remains open.

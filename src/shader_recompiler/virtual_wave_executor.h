@@ -22,6 +22,7 @@ using Mask = std::uint64_t;
 constexpr unsigned Width = 64;
 constexpr unsigned VectorRegisters = 256;
 constexpr unsigned ScalarRegisters = 128;
+constexpr unsigned OrdinaryScalarRegisters = 104;
 constexpr unsigned ExportTargets = 64;
 constexpr unsigned ExportComponents = ExportTargets * 4;
 constexpr unsigned InterpComponents = 32 * 4;
@@ -1314,8 +1315,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::RelativeMove: {
         const bool vector=(i.imm&1u)!=0,source=(i.imm&2u)!=0,
                    dest=(i.imm&4u)!=0,pair=(i.imm&8u)!=0;
-        const Word limit=vector?256u:104u, width=pair?2u:1u;
-        if(i.imm>=16u||i.b||(!source&&!dest)||(vector&&pair)||
+        const Word capacity = vector ? VectorRegisters : OrdinaryScalarRegisters;
+        const Word limit = i.b ? i.b : capacity;
+        const Word width = pair ? 2u : 1u;
+        if(i.imm>=16u||limit>capacity||limit<width||(!source&&!dest)||(vector&&pair)||
            (!vector&&source&&dest)||i.dst>limit-width||i.a>limit-width||
            (pair&&((i.a|i.dst)&1u)))return Status::InvalidProgram;
         if(vector&&!active)return next();

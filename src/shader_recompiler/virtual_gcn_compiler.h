@@ -281,6 +281,20 @@ struct OffchipPatchTarget {
     bool writable{};
 };
 
+struct RelativeRegisterLimits {
+    Word scalar = OrdinaryScalarRegisters;
+    Word vector = VectorRegisters;
+
+    static constexpr RelativeRegisterLimits FromProgram(Word encoded_sgprs, Word encoded_vgprs) {
+        const Word allocated_sgprs = (encoded_sgprs + 1) * 8;
+        // VCC aliases the last two allocated SGPRs. Relative accesses to that alias reject.
+        return {allocated_sgprs <= OrdinaryScalarRegisters ? allocated_sgprs - 2 : 0,
+                (encoded_vgprs + 1) * 4};
+    }
+
+    bool operator==(const RelativeRegisterLimits&) const = default;
+};
+
 // Wide sources retain the raw pair or inline-constant identity. Integer
 // constants are sign-extended, floating constants use their binary64 bits.
 struct EncodedWideOperand { Word token{}; bool vector{}; };
@@ -343,7 +357,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<Word> geometry_stream = {},
                                            std::optional<GeometryRingLayout> geometry_ring = {},
                                            std::optional<OffchipPatchTarget> offchip = {},
-                                           std::optional<Word> fp64_mode = std::nullopt) {
+                                           std::optional<Word> fp64_mode = std::nullopt,
+                                           RelativeRegisterLimits relative_limits = {}) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -492,17 +507,24 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_MOVRELD_B64: {
             const bool pair=inst.opcode==Opcode::S_MOVRELS_B64||inst.opcode==Opcode::S_MOVRELD_B64;
             const bool source=inst.opcode==Opcode::S_MOVRELS_B32||inst.opcode==Opcode::S_MOVRELS_B64;
-            if(pair?(!Pair(dst)||!Pair(a)):(!Scalar(dst)||!Scalar(a)))return bad();
-            op={Op::RelativeMove,dst.code,a.code,0,Word(source?2:4)|(pair?8u:0u)};
+            const Word width = pair ? 2u : 1u;
+            if ((pair ? (!Pair(dst) || !Pair(a)) : (!Scalar(dst) || !Scalar(a))) ||
+                relative_limits.scalar > OrdinaryScalarRegisters ||
+                dst.code + width > relative_limits.scalar || a.code + width > relative_limits.scalar)
+                return bad();
+            op = {Op::RelativeMove, dst.code, a.code, relative_limits.scalar,
+                  Word(source ? 2 : 4) | (pair ? 8u : 0u)};
             break;
         }
         case Opcode::V_MOVRELS_B32:
         case Opcode::V_MOVRELD_B32:
         case Opcode::V_MOVRELSD_B32: {
-            if(!Vector(dst)||!Vector(a))return bad();
+            if (!Vector(dst) || !Vector(a) || relative_limits.vector > VectorRegisters ||
+                dst.code >= relative_limits.vector || a.code >= relative_limits.vector)
+                return bad();
             const Word flags=inst.opcode==Opcode::V_MOVRELS_B32?3u:
                 inst.opcode==Opcode::V_MOVRELD_B32?5u:7u;
-            op={Op::RelativeMove,dst.code,a.code,0,flags};
+            op = {Op::RelativeMove, dst.code, a.code, relative_limits.vector, flags};
             break;
         }
         case Opcode::S_MOV_B32: {

@@ -1968,8 +1968,10 @@ uint step_wave(uint w) {
     case RELATIVE_MOVE: {
         bool vector=(imm.x&1u)!=0u,source=(imm.x&2u)!=0u,
              dest=(imm.x&4u)!=0u,pair=(imm.x&8u)!=0u;
-        uint limit=vector?256u:104u,width=pair?2u:1u;
-        if(imm.y!=0u||imm.x>=16u||b!=0u||(!source&&!dest)||(vector&&pair)||
+        uint capacity = vector ? 256u : 104u;
+        uint limit = b != 0u ? b : capacity;
+        uint width = pair ? 2u : 1u;
+        if(imm.y!=0u||imm.x>=16u||limit>capacity||limit<width||(!source&&!dest)||(vector&&pair)||
            (!vector&&source&&dest)||dst>limit-width||a>limit-width||
            (pair&&((a|dst)&1u)!=0u))return INVALID;
         if(vector&&empty_mask(exec_mask))break;
@@ -3009,7 +3011,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 65u || buffer_count > 32u ||
+    if (params.version != 66u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
