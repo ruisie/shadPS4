@@ -8,7 +8,12 @@
 
 #include "common/types.h"
 
+namespace AmdGpu {
+enum class FpRoundMode : u32;
+}
+
 std::vector<u32> TranslateToSpirv(u64 raw_gcn_inst);
+std::vector<u32> TranslateToSpirv(u64 raw_gcn_inst, AmdGpu::FpRoundMode rounding);
 std::vector<u32> TranslateToSpirv(std::span<const u64> raw_gcn_insts);
 std::vector<u32> TranslateLdsToSpirv(std::span<const u64> raw_gcn_insts);
 std::vector<u32> TranslateFragmentFrontFaceToSpirv(bool front_face_all_bits);

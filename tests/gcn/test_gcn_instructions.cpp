@@ -12,6 +12,7 @@
 #include "gcn_test_runner.hpp"
 #include "instructions.hpp"
 #include "translator.hpp"
+#include "video_core/amdgpu/regs_shader.h"
 
 class GcnTest : public ::testing::Test {
 protected:
@@ -840,6 +841,35 @@ TEST_F(GcnTest, pack_half_uses_fixed_round_toward_zero) {
         const auto result = runner->run<u32>(spirv, std::array{low, high, 0u, 0u});
         ASSERT_TRUE(result.has_value());
         EXPECT_EQ(*result, expected);
+    }
+}
+
+TEST_F(GcnTest, narrow_half_uses_guest_rounding_direction) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto narrow = VOP1(OpcodeVOP1::V_CVT_F16_F32, VOperand8::V0, SOperand9::V0).Get();
+    struct HalfCase {
+        u32 bits;
+        std::array<u32, 4> expected;
+    };
+    constexpr std::array cases{
+        HalfCase{0x3f801000u, {0x3c00u, 0x3c01u, 0x3c00u, 0x3c00u}},
+        HalfCase{0xbf801000u, {0xbc00u, 0xbc00u, 0xbc01u, 0xbc00u}},
+        HalfCase{0x477ff000u, {0x7c00u, 0x7c00u, 0x7bffu, 0x7bffu}},
+        HalfCase{0xff7fffffu, {0xfc00u, 0xfbffu, 0xfc00u, 0xfbffu}},
+        HalfCase{0x387fffffu, {0x0400u, 0x0400u, 0x03ffu, 0x03ffu}},
+        HalfCase{0x00000001u, {0u, 1u, 0u, 0u}},
+        HalfCase{0x80000000u, {0x8000u, 0x8000u, 0x8000u, 0x8000u}},
+        HalfCase{0x7f800001u, {0x7e00u, 0x7e00u, 0x7e00u, 0x7e00u}},
+    };
+    for (u32 mode = 0; mode < 4; ++mode) {
+        const auto spirv = TranslateToSpirv(narrow, static_cast<AmdGpu::FpRoundMode>(mode));
+        for (const auto& [bits, expected] : cases) {
+            SCOPED_TRACE(mode);
+            SCOPED_TRACE(bits);
+            const auto result = runner->run<u32>(spirv, std::array{bits, 0u, 0u, 0u});
+            ASSERT_TRUE(result.has_value());
+            EXPECT_EQ(*result, expected[mode]);
+        }
     }
 }
 

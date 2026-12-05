@@ -850,34 +850,61 @@ void Translator::V_CVT_PKNORM_I16_F32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Snorm, vec_f32));
 }
 
-void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
-    const auto narrow = [&](const IR::U32& bits) -> IR::U32 {
-        if (bits.IsImmediate()) {
-            return ir.Imm32(Virtual::Float16::FromFloatBits(
-                bits.U32(), Virtual::Float16::Rounding::TowardZero));
+static IR::U32 ConvertToHalfBits(IR::IREmitter& ir, const IR::U32& bits, AmdGpu::FpRoundMode mode) {
+    using Mode = AmdGpu::FpRoundMode;
+    if (bits.IsImmediate()) {
+        const auto rounding = static_cast<Virtual::Float16::Rounding>(static_cast<u32>(mode));
+        return ir.Imm32(Virtual::Float16::FromFloatBits(bits.U32(), rounding));
+    }
+    const auto sign = ir.BitFieldExtract(bits, ir.Imm32(31u), ir.Imm32(1u));
+    const auto magnitude = ir.BitwiseAnd(bits, ir.Imm32(0x7fffffffu));
+    const auto exponent = ir.ShiftRightLogical(magnitude, ir.Imm32(23u));
+    const auto fraction = ir.BitwiseAnd(magnitude, ir.Imm32(0x7fffffu));
+    const auto significand = ir.BitwiseOr(fraction, ir.Imm32(0x800000u));
+    const auto normal_range = ir.IGreaterThanEqual(exponent, ir.Imm32(113u), false);
+    const auto subnormal_shift = ir.UMin(ir.ISub(ir.Imm32(126u), exponent), ir.Imm32(31u));
+    const auto subnormal = ir.ShiftRightLogical(significand, subnormal_shift);
+    const auto normal =
+        ir.ShiftRightLogical(ir.ISub(magnitude, ir.Imm32(0x38000000u)), ir.Imm32(13u));
+    IR::U32 finite{ir.Select(normal_range, normal, subnormal)};
+    IR::U32 finite_overflow = ir.Imm32(0x7bffu);
+
+    if (mode != Mode::ToZero) {
+        const IR::U32 shift{ir.Select(normal_range, ir.Imm32(13u), subnormal_shift)};
+        const auto mask = ir.ISub(ir.ShiftLeftLogical(ir.Imm32(1u), shift), ir.Imm32(1u));
+        const auto remainder = ir.BitwiseAnd(significand, mask);
+        IR::U1 round_up;
+        if (mode == Mode::NearestEven) {
+            const auto halfway = ir.ShiftRightLogical(ir.IAdd(mask, ir.Imm32(1u)), ir.Imm32(1u));
+            const auto odd = ir.INotEqual(ir.BitwiseAnd(finite, ir.Imm32(1u)), ir.Imm32(0u));
+            round_up = ir.LogicalOr(ir.IGreaterThan(remainder, halfway, false),
+                                    ir.LogicalAnd(ir.IEqual(remainder, halfway), odd));
+            finite_overflow = ir.Imm32(0x7c00u);
+        } else {
+            const auto away = ir.IEqual(sign, ir.Imm32(u32{mode == Mode::MinInf}));
+            const auto inexact = ir.LogicalAnd(ir.INotEqual(magnitude, ir.Imm32(0u)),
+                                               ir.INotEqual(remainder, ir.Imm32(0u)));
+            round_up = ir.LogicalAnd(away, inexact);
+            finite_overflow = IR::U32{ir.Select(away, ir.Imm32(0x7c00u), finite_overflow)};
         }
-        const auto sign = ir.BitFieldExtract(bits, ir.Imm32(31u), ir.Imm32(1u));
-        const auto magnitude = ir.BitwiseAnd(bits, ir.Imm32(0x7fffffffu));
-        const auto exponent = ir.ShiftRightLogical(magnitude, ir.Imm32(23u));
-        const auto fraction = ir.BitwiseAnd(magnitude, ir.Imm32(0x7fffffu));
-        const auto significand = ir.BitwiseOr(fraction, ir.Imm32(0x800000u));
-        const auto subnormal_shift = ir.UMin(ir.ISub(ir.Imm32(126u), exponent), ir.Imm32(31u));
-        const auto subnormal = ir.ShiftRightLogical(significand, subnormal_shift);
-        const auto normal =
-            ir.ShiftRightLogical(ir.ISub(magnitude, ir.Imm32(0x38000000u)), ir.Imm32(13u));
-        const auto finite =
-            ir.Select(ir.IGreaterThanEqual(exponent, ir.Imm32(113u), false), normal, subnormal);
-        const auto nan =
-            ir.BitwiseOr(ir.Imm32(0x7e00u), ir.ShiftRightLogical(fraction, ir.Imm32(13u)));
-        const auto nonfinite = ir.Select(ir.IEqual(fraction, ir.Imm32(0u)), ir.Imm32(0x7c00u), nan);
-        const auto overflow =
-            ir.Select(ir.IEqual(exponent, ir.Imm32(255u)), nonfinite, ir.Imm32(0x7bffu));
-        const IR::U32 half{
-            ir.Select(ir.IGreaterThan(exponent, ir.Imm32(142u), false), overflow, finite)};
-        return IR::U32{ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(15u)), half)};
-    };
-    const auto low = narrow(ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0])));
-    const auto high = narrow(ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[1])));
+        const IR::U32 increment{ir.Select(round_up, ir.Imm32(1u), ir.Imm32(0u))};
+        finite = ir.IAdd(finite, increment);
+    }
+
+    const auto nan = ir.BitwiseOr(ir.Imm32(0x7e00u), ir.ShiftRightLogical(fraction, ir.Imm32(13u)));
+    const auto nonfinite = ir.Select(ir.IEqual(fraction, ir.Imm32(0u)), ir.Imm32(0x7c00u), nan);
+    const auto overflow =
+        ir.Select(ir.IEqual(exponent, ir.Imm32(255u)), nonfinite, finite_overflow);
+    const IR::U32 half{
+        ir.Select(ir.IGreaterThan(exponent, ir.Imm32(142u), false), overflow, finite)};
+    return IR::U32{ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(15u)), half)};
+}
+
+void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
+    const auto low = ConvertToHalfBits(ir, ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0])),
+                                       AmdGpu::FpRoundMode::ToZero);
+    const auto high = ConvertToHalfBits(ir, ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[1])),
+                                        AmdGpu::FpRoundMode::ToZero);
     SetDst(inst.dst[0], ir.BitwiseOr(low, ir.ShiftLeftLogical(high, ir.Imm32(16u))));
 }
 
@@ -968,19 +995,8 @@ void Translator::V_CVT_I32_F32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_F16_F32(const GcnInst& inst) {
-    const IR::F32 src0 = GetSrc<IR::F32>(inst.src[0]);
-
-    IR::U32 src0fp16;
-    if (profile.support_float16) {
-        const IR::F16 converted = ir.FPConvert(16, src0);
-        src0fp16 = ir.UConvert(32, ir.BitCast<IR::U16>(converted));
-    } else {
-        const IR::U32 packed =
-            ir.Pack2x16(AmdGpu::NumberFormat::Float, ir.CompositeConstruct(src0, ir.Imm32(0.f)));
-        src0fp16 = ir.BitFieldExtract(packed, ir.Imm32(0U), ir.Imm32(16U));
-    }
-
-    SetDst(inst.dst[0], src0fp16);
+    const auto bits = ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0]));
+    SetDst(inst.dst[0], ConvertToHalfBits(ir, bits, runtime_info.props.fp_round_mode32));
 }
 
 void Translator::V_CVT_F32_F16(const GcnInst& inst) {
