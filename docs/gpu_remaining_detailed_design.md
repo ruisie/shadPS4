@@ -253,9 +253,25 @@ the shader color, applies the operation to the stored destination bits, and hono
 write mask. Copy continues to use the existing blend and format rules. Brush-dependent tables,
 other formats, and simultaneous logic and blending use the existing native draw path.
 
+#### Multisample RGBA8 color
+
+The experimental adapter accepts resident, uncompressed RGBA8 UNORM attachments with two,
+four or eight samples when coverage, exposed sample and stored-fragment counts agree. It
+decodes the signed sample offsets from PA_SC_AA_SAMPLE_LOCS. All four pixel parities must
+use the same positions and enable every sample. Fragment shading runs once per pixel.
+Per-sample and centroid interpolation, depth/stencil, EQAA and alpha-to-coverage keep their
+existing native path.
+
+The Vulkan device must support multisample storage images at the requested sample count.
+A compute transfer reads each sample to an RGBA8 word and restores each word to its
+corresponding sample. Staging is indexed by pixel then sample. All views, descriptors and
+pipelines are created before rendering, and no image writes start until the full ordered
+fragment merge succeeds. This preserves uncovered samples without a resolve or a sample-zero
+copy. [AMD CIK 3D register reference](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf#page=46)
+
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into bounded triangle draw replay. It executes the
 admitted shader stages and late merger on Vulkan compute, with CPU primitive assembly, clipping
-and raster coverage. The adapter accepts 16- and 32-bit index streams and eligible single-sample
-color and depth/stencil attachments. It snapshots attachment contents before execution and
+and raster coverage. The adapter accepts 16- and 32-bit index streams, the eligible multisample
+color profile above, and single-sample color and depth/stencil attachments. It snapshots attachment contents before execution and
 uploads results after every private stage succeeds. Rejected draws use the native path. PS4
 topology and performance still require hardware comparisons.

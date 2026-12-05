@@ -28,6 +28,26 @@ struct Point {
     std::int64_t y{};
 };
 
+constexpr std::optional<std::array<Point, 16>> DecodeUniformSamplePositions(
+    const std::array<std::array<Word, 4>, 4>& packed, Word samples) {
+    if (!samples || samples > 16 || (samples & (samples - 1)))
+        return std::nullopt;
+    std::array<Point, 16> positions{};
+    for (Word i = 0; i < samples; ++i) {
+        const Word shift = (i % 4) * 8;
+        const Word xy = (packed[0][i / 4] >> shift) & 255u;
+        for (Word pixel = 1; pixel < packed.size(); ++pixel)
+            if (((packed[pixel][i / 4] >> shift) & 255u) != xy)
+                return std::nullopt;
+        const auto center = [](Word nibble) {
+            const auto offset = static_cast<int>(nibble ^ 8u) - 8;
+            return Subpixel / 2 + offset * (Subpixel / 16);
+        };
+        positions[i] = {center(xy & 15u), center(xy >> 4)};
+    }
+    return positions;
+}
+
 struct Vertex {
     Point position;
     double reciprocal_w = 1.0;

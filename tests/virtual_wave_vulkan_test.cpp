@@ -644,6 +644,37 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for (const auto& sample : batch_fb)
         assert(sample.colors[0] == (F::RawColor{191, 0, 0, 255}));
 
+    std::array<std::array<Word, 4>, 4> packed_locations{};
+    for (auto& pixel : packed_locations)
+        pixel[0] = 0x44c44cccu;
+    const auto msaa_locations = F::DecodeUniformSamplePositions(packed_locations, 4);
+    assert(msaa_locations);
+    auto msaa_raster = draw_raster;
+    msaa_raster.samples = std::span{*msaa_locations}.first(4);
+    msaa_raster.sample_mask = 15;
+    const Instruction msaa_fs[] = {
+        {Op::VImm, 0, 0, 0, 0xau},
+        {Op::Export, 8, 4, 0, 0},
+        {Op::VImm, 1, 0, 0, fp_one},
+        {Op::Export, 0, 15, 1, 0x01010101u},
+        {Op::Halt},
+    };
+    const R::FragmentStage msaa_fragment{msaa_fs, {}, {}, {}, {}, 0, {false, true, 2}};
+    F::MergerState color_merger;
+    color_merger.targets[0].format = F::ColorFormat::Unorm8;
+    std::vector<F::SampleState> msaa_fb(4 * size * size);
+    const F::RawColor original_color{7, 13, 27, 42};
+    for (auto& sample : msaa_fb)
+        sample.colors[0] = original_color;
+    const auto masked_msaa = R::ExecuteTriangleDrawBatch(std::span{draws}.first(1), msaa_fragment,
+                                                        msaa_raster, color_merger, msaa_fb,
+                                                        backend);
+    assert(masked_msaa.status == R::DrawStatus::Success && masked_msaa.passed == 2 * size * size);
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        assert(msaa_fb[i].colors[0] ==
+               (i & 1 ? F::RawColor{255, 255, 255, 255} : original_color));
+    }
+
     // Exercise the shared prepared-TES draw orchestration rather than
     // manually assembling its intermediate state in the test.
     std::vector<R::TesContext> contexts(plan.waves.size(), {input.patch, 19, {}});

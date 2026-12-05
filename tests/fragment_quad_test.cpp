@@ -11,6 +11,24 @@ static Vertex V(int x, int y, double rw = 1.0) {
 
 int main() {
     std::size_t checks = 0;
+    std::array<std::array<Word, 4>, 4> packed{};
+    for (auto& pixel : packed)
+        pixel[0] = 0x7f0834f1u;
+    const auto msaa = DecodeUniformSamplePositions(packed, 4);
+    assert(msaa);
+    const Point expected_positions[] = {{144, 112}, {192, 176}, {0, 128}, {112, 240}};
+    for (Word i = 0; i < 4; ++i) {
+        assert((*msaa)[i].x == expected_positions[i].x);
+        assert((*msaa)[i].y == expected_positions[i].y);
+        ++checks;
+    }
+    packed[3][0] ^= 1u << 16;
+    assert(!DecodeUniformSamplePositions(packed, 4));
+    assert(DecodeUniformSamplePositions(packed, 2));
+    assert(!DecodeUniformSamplePositions(packed, 3));
+    assert(!DecodeUniformSamplePositions(packed, 0));
+    assert(!DecodeUniformSamplePositions(packed, 32));
+
     const Point samples[] = {{128, 128}, {64, 64}, {192, 64}, {64, 192}, {192, 192}};
     for (int size = 2; size <= 32; size += 2) {
         for (int offset : {-4, 0, 4}) {

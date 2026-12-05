@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
@@ -151,7 +152,8 @@ union Regs {
         StreamOutBufferConfig vgt_strmout_buffer_config;
         INSERT_PADDING_WORDS(17);
         AaConfig aa_config;
-        INSERT_PADDING_WORDS(21);
+        INSERT_PADDING_WORDS(5);
+        std::array<std::array<u32, 4>, 4> aa_sample_locations;
         AaSampleMask aa_mask;
         INSERT_PADDING_WORDS(8);
         ColorBuffer color_buffers[NUM_COLOR_BUFFERS];
@@ -219,6 +221,9 @@ union Regs {
 
     void SetDefaults();
 };
+
+static_assert(offsetof(Regs, aa_sample_locations) == 0xA2FE * sizeof(u32));
+static_assert(offsetof(Regs, aa_mask) == 0xA30E * sizeof(u32));
 
 #undef DO_CONCAT2
 #undef CONCAT2
