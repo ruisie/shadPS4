@@ -443,6 +443,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_MUL_I32:
         case Opcode::S_BFE_U32:
         case Opcode::S_BFE_I32:
+        case Opcode::S_SEXT_I32_I8:
+        case Opcode::S_SEXT_I32_I16:
         case Opcode::S_CSELECT_B32:
         case Opcode::S_NOT_B32:
         case Opcode::S_BREV_B32:
@@ -525,6 +527,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::S_BFE_I32:
                 function = AluFunction::ExtractS;
                 break;
+            case Opcode::S_SEXT_I32_I8:
+                function = AluFunction::SignExtend8;
+                break;
+            case Opcode::S_SEXT_I32_I16:
+                function = AluFunction::SignExtend16;
+                break;
             case Opcode::S_CSELECT_B32:
                 function = AluFunction::Select;
                 break;
@@ -556,7 +564,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool unary = function == AluFunction::Not || function == AluFunction::Pop ||
                                function == AluFunction::PopZero || function == AluFunction::Ff1 ||
                                function == AluFunction::Ff0 || function == AluFunction::Flbit ||
-                               function == AluFunction::ReverseBits;
+                               function == AluFunction::ReverseBits ||
+                               function == AluFunction::SignExtend8 ||
+                               function == AluFunction::SignExtend16;
             const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
                                    : EncodeOperand(b, false);
             if (!Scalar(dst) || !lhs || !rhs)

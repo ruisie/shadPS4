@@ -548,6 +548,31 @@ TEST(VirtualGcn, LowersBitfieldExtractAndSad) {
     }
 }
 
+TEST(VirtualGcn, ScalarSignExtensionPreservesConditionFlagAndIgnoresExec) {
+    using namespace Shader::Gcn;
+    for (const auto& [opcode, expected] :
+         {std::pair{25u, 0xffffff80u}, std::pair{26u, 0xffff8080u}}) {
+        const u32 raw[] = {0xbe800000u | (opcode << 8), 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        for (const bool scc : {false, true}) {
+            WorkgroupState group(1, 0);
+            auto& wave = group.Waves()[0];
+            wave.exec = 0;
+            wave.scc = scc;
+            wave.scc_defined = true;
+            wave.SetScalar(0, 0x12348080u);
+            ASSERT_EQ(group.Run(program.code, 4), Status::Halted);
+            EXPECT_EQ(wave.sgpr[0], expected);
+            EXPECT_EQ(wave.scc, scc);
+            EXPECT_TRUE(wave.scc_defined);
+        }
+    }
+}
+
 TEST(VirtualGcn, DecodesScalarZeroBitOperationsAndReverse) {
     using namespace Shader::Gcn;
     const u32 raw[] = {

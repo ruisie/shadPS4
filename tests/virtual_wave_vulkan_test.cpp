@@ -1823,6 +1823,24 @@ int main(int argc, char** argv) {
         }
         assert(wave.vgpr[0][1] == 123u && wave.vector_defined[1] == wave.exec);
     }
+    for (const bool scc : {false, true}) {
+        using A = AluFunction;
+        using K = OperandKind;
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        wave.scc = scc;
+        wave.scc_defined = true;
+        wave.SetScalar(0, 0x12348080u);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::ScalarAlu, 1, 0, 0, AluControl(A::SignExtend8, K::Scalar, K::Immediate)},
+            {Op::ScalarAlu, 0, 0, 0, AluControl(A::SignExtend16, K::Scalar, K::Immediate)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 1, code, group, short_budget, Status::Halted);
+        assert(wave.sgpr[0] == 0xffff8080u && wave.sgpr[1] == 0xffffff80u);
+        assert(wave.scc_defined && wave.scc == scc && wave.exec == 0);
+    }
     {
         using A = AluFunction;
         using K = OperandKind;

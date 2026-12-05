@@ -130,6 +130,13 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_FLBIT_I32_B32(inst);
         case Opcode::S_FLBIT_I32_B64:
             return S_FLBIT_I32_B64(inst);
+        case Opcode::S_SEXT_I32_I8:
+        case Opcode::S_SEXT_I32_I16: {
+            const u32 width = inst.opcode == Opcode::S_SEXT_I32_I8 ? 8 : 16;
+            SetDst(inst.dst[0],
+                   ir.BitFieldExtract(GetSrc(inst.src[0]), ir.Imm32(0), ir.Imm32(width), true));
+            return;
+        }
         case Opcode::S_BITSET0_B32:
             return S_BITSET_B32(inst, 0);
         case Opcode::S_BITSET1_B32:

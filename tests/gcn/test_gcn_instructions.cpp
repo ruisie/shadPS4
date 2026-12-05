@@ -987,6 +987,25 @@ static u64 EncodeDs(OpcodeDS opcode, u32 data = 0, u32 dst = 0, u32 offset = 8) 
            (u64{address_vgpr} << 32) | (u64{data} << 40) | (u64{dst} << 56);
 }
 
+TEST_F(GcnTest, scalar_sign_extension_uses_the_low_byte_or_halfword) {
+    auto runner = gcn_test::Runner::instance().value();
+    constexpr OpcodeSOP1 opcodes[] = {OpcodeSOP1::S_SEXT_I32_I8, OpcodeSOP1::S_SEXT_I32_I16};
+    const auto test = [&](OpcodeSOP1 opcode, u32 input, u32 expected) {
+        const std::array<u64, 2> instructions{
+            SOP1(opcode, SOperand7::S0, SOperand8::S0).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        };
+        const auto actual = runner->run<u32>(TranslateToSpirv(instructions),
+                                             std::array{input, 0u, 0u, 0u});
+        ASSERT_TRUE(actual.has_value());
+        EXPECT_EQ(*actual, expected);
+    };
+    test(opcodes[0], 0x12348080u, 0xffffff80u);
+    test(opcodes[0], 0x1234807fu, 0x7fu);
+    test(opcodes[1], 0x12348080u, 0xffff8080u);
+    test(opcodes[1], 0xffff7fffu, 0x7fffu);
+}
+
 TEST_F(GcnTest, image_atomic_subtract_uses_one_atomic_add_with_negated_operand) {
     using namespace Shader;
     const u32 raw[] = {0xf0483100u, 0x00000200u};
