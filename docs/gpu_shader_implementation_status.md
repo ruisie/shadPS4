@@ -28,6 +28,8 @@ The zero-bit tests cover scalar execution with empty EXEC, SCC updates for count
 
 The full local GCC Debug CTest run passed 597 tests and skipped eight. The single excluded test, `NetLib.UnixDatagramSockets`, failed in the unfiltered run because the execution environment rejects `socket(AF_UNIX, SOCK_DGRAM)` with `EPERM`. The local Linux emulator binary linked and its CLI help ran.
 
+GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows SDL build, and the virtual-wave differential workflow at `55f8466`. The Windows logs confirm that `shadps4_virtual_wave_executor_test` passed. The Linux and macOS release builds were still running when this status was recorded.
+
 ## Remaining implementation and verification
 
 | Design requirement | Current implementation | Open work |
@@ -38,6 +40,6 @@ The full local GCC Debug CTest run passed 597 tests and skipped eight. The singl
 | Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. Expand admitted stage I/O, effects and synchronization. |
 | Fragment coverage and output | `fragment_quad.h`, `fragment_merger.h`, `virtual_fragment_raster.comp`, `virtual_fragment_merger.comp` | Verify helper lanes, WQM, discard and output ordering. Extend point/line, MSAA/EQAA, depth/stencil, target formats, feedback and indirect draws. |
 | Draw and dispatch selection | `vk_rasterizer.cpp`, `vk_pipeline_cache.cpp` | Extend exact native and virtual plan selection. The virtual graphics route currently requires `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1`. |
-| Build, hardware and performance | [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47474038293), [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47474038253) | Verify the latest full platform builds and Windows tests. Compare on GTX 1660 Ti and a Wave64 GPU, compare against PS4 captures, run game regression and measure performance. |
+| Build, hardware and performance | [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47474038293), [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47474038253) | Verify the Linux and macOS release builds. Compare on GTX 1660 Ti and a Wave64 GPU, compare against PS4 captures, run game regression and measure performance. |
 
 The coverage and pass/fail records apply to the listed revisions. Virtual graphics tests exercise the software Vulkan implementation. Real GPU execution and guest topology remain separate validation requirements.
