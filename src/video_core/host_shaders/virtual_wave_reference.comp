@@ -44,6 +44,7 @@ const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
+const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -486,6 +487,9 @@ uint extract_field(uint value,uint offset,uint width,bool sign_extend) {
     uint sign_bit=1u<<(width-1u);
     return sign_extend?(field^sign_bit)-sign_bit:field;
 }
+bool valid_vector_alu(uint f) {
+    return f <= 36u || f == ALU_PACK_U16 || f == ALU_PACK_S16;
+}
 uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     uint result = 0u;
     switch (f) {
@@ -543,6 +547,13 @@ uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     case 38u: result=extract_field(a,b&31u,(b>>16u)&127u,f==38u);break;
     case 39u: result = uint(bitCount(~a)); break;
     case 40u: return uvec3(uint(findLSB(~a)), 0u, 0u);
+    case ALU_PACK_U16:
+        return uvec3(min(a, 0xffffu) | (min(b, 0xffffu) << 16u), 0u, 0u);
+    case ALU_PACK_S16: {
+        uint low = uint(clamp(int(a), -32768, 32767));
+        uint high = uint(clamp(int(b), -32768, 32767));
+        return uvec3((low & 0xffffu) | (high << 16u), 0u, 0u);
+    }
     case 35u:
     case 36u: {
         uint count=f==35u?min(lane,32u):(lane<32u?0u:lane-32u);
@@ -976,7 +987,8 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > (fp_compare ? 31u : PACK_F16_RTZ) : (!compare && f > (vector ? 36u : 40u))) ||
+        (floating ? f > (fp_compare ? 31u : PACK_F16_RTZ)
+                  : (!compare && (vector ? !valid_vector_alu(f) : f > 40u))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (!compare && dst >= (vector ? 256u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
@@ -2013,7 +2025,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     bool floating = op == FLOAT_ALU;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > PACK_F16_RTZ : (!cmp && f > 36u)) ||
+        (floating ? f > PACK_F16_RTZ : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
@@ -2225,7 +2237,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 39u || buffer_count > 32u ||
+    if (params.version != 40u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

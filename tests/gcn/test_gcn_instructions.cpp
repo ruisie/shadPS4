@@ -843,6 +843,30 @@ TEST_F(GcnTest, pack_half_uses_fixed_round_toward_zero) {
     }
 }
 
+TEST_F(GcnTest, pack_integer_saturates_each_operand) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto pack = [](OpcodeVOP2 opcode) {
+        return TranslateToSpirv(VOP2(opcode, VOperand8::V0, SOperand9::V0, VOperand8::V1).Get());
+    };
+    const auto unsigned_spirv = pack(OpcodeVOP2::V_CVT_PK_U16_U32);
+    const auto signed_spirv = pack(OpcodeVOP2::V_CVT_PK_I16_I32);
+    const std::array cases{
+        std::array{0x10000u, 0x1234u, 0x1234ffffu, 0x12347fffu},
+        std::array{0xffff7fffu, 0x8000u, 0x8000ffffu, 0x7fff8000u},
+        std::array{0x7fffu, 0xffffffffu, 0xffff7fffu, 0xffff7fffu},
+        std::array{0u, 0xffffu, 0xffff0000u, 0x7fff0000u},
+    };
+    for (const auto& [low, high, unsigned_expected, signed_expected] : cases) {
+        const std::array input{low, high, 0u, 0u};
+        const auto packed_unsigned = runner->run<u32>(unsigned_spirv, input);
+        const auto packed_signed = runner->run<u32>(signed_spirv, input);
+        ASSERT_TRUE(packed_unsigned.has_value());
+        ASSERT_TRUE(packed_signed.has_value());
+        EXPECT_EQ(*packed_unsigned, unsigned_expected);
+        EXPECT_EQ(*packed_signed, signed_expected);
+    }
+}
+
 TEST_F(GcnTest, floor_f64_literal_is_high_dword) {
     auto runner = gcn_test::Runner::instance().value();
     if (!runner->supports_float64()) {

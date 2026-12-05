@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -176,11 +177,15 @@ enum class AluFunction : unsigned {
     ExtractS,
     PopZero,
     Ff0,
+    PackU16,
+    PackS16,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
 static_assert(static_cast<Word>(AluFunction::PopZero) == 39);
 static_assert(static_cast<Word>(AluFunction::Ff0) == 40);
+static_assert(static_cast<Word>(AluFunction::PackU16) == 41);
+static_assert(static_cast<Word>(AluFunction::PackS16) == 42);
 enum class PairFunction : unsigned {
     Shl,
     Shr,
@@ -400,6 +405,13 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {sa > sb ? a : b, sa >= sb, !vector};
     case AluFunction::Mul:
         return {a * b, false, false};
+    case AluFunction::PackU16:
+        return {std::min(a, 0xffffu) | (std::min(b, 0xffffu) << 16), false, false};
+    case AluFunction::PackS16: {
+        const Word low = static_cast<Word>(std::clamp<std::int32_t>(sa, -32768, 32767));
+        const Word high = static_cast<Word>(std::clamp<std::int32_t>(sb, -32768, 32767));
+        return {(low & 0xffffu) | (high << 16), false, false};
+    }
     case AluFunction::Select:
         return {vector ? (condition ? b : a) : (condition ? a : b), false, false};
     case AluFunction::Not:
@@ -763,14 +775,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool vector = floating || i.op == Op::VectorAlu || i.op == Op::VectorCompare;
         const bool compare = fp_compare || i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
         const auto function = static_cast<AluFunction>(i.imm & 255u);
+        const bool valid_alu =
+            function <= (vector ? AluFunction::MaskCountHi : AluFunction::Ff0) ||
+            (vector && (function == AluFunction::PackU16 || function == AluFunction::PackS16));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
-            (floating
-                 ? static_cast<unsigned>(function) >
-                       (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackF16Rtz))
-                 : (!compare && static_cast<unsigned>(function) >
-                                    (vector ? 36u : static_cast<unsigned>(AluFunction::Ff0)))) ||
+            (floating ? static_cast<unsigned>(function) >
+                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackF16Rtz))
+                      : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;

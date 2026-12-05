@@ -1791,6 +1791,32 @@ int main(int argc, char** argv) {
         assert(wave.vgpr[3][32] == 0xb3800000u && wave.vgpr[3][33] == 0x7fc02000u);
         assert(wave.vgpr[0][0] == 0x3c003c00u && wave.vgpr[0][3] == 0x00008000u);
     }
+    {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(31) | LaneBit(32) | LaneBit(63);
+        wave.SetVector(0, 31, 0x10000u);
+        wave.SetVector(1, 31, 1u);
+        wave.SetVector(0, 32, 0xffff7fffu);
+        wave.SetVector(1, 32, 0x8000u);
+        wave.SetVector(0, 63, 0x7fffu);
+        wave.SetVector(1, 63, 0xffffffffu);
+        wave.SetVector(2, 0, 0xdeadbeefu);
+        wave.vcc = 0x12345678u;
+        wave.vcc_defined = 3;
+        const Instruction code[] = {
+            {Op::VectorAlu, 2, 0, 1,
+             AluControl(AluFunction::PackU16, OperandKind::Vector, OperandKind::Vector)},
+            {Op::VectorAlu, 0, 0, 1,
+             AluControl(AluFunction::PackS16, OperandKind::Vector, OperandKind::Vector)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        assert(wave.vgpr[2][31] == 0x0001ffffu && wave.vgpr[0][31] == 0x00017fffu);
+        assert(wave.vgpr[2][32] == 0x8000ffffu && wave.vgpr[0][32] == 0x7fff8000u);
+        assert(wave.vgpr[2][63] == 0xffff7fffu && wave.vgpr[0][63] == 0xffff7fffu);
+        assert(wave.vgpr[2][0] == 0xdeadbeefu && wave.vcc == 0x12345678u);
+    }
     // Reject nonfinite inputs before mutating any destination lane.
     {
         WorkgroupState group(64,0);

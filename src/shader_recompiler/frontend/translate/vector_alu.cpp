@@ -1562,16 +1562,18 @@ void Translator::V_SAD_U32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_PK_U16_U32(const GcnInst& inst) {
+    const auto low = ir.UMin(GetSrc<IR::U32>(inst.src[0]), ir.Imm32(0xffffu));
+    const auto high = ir.UMin(GetSrc<IR::U32>(inst.src[1]), ir.Imm32(0xffffu));
     const IR::Value vec_u32 =
-        ir.CompositeConstruct(ir.BitCast<IR::F32>(GetSrc<IR::U32>(inst.src[0])),
-                              ir.BitCast<IR::F32>(GetSrc<IR::U32>(inst.src[1])));
+        ir.CompositeConstruct(ir.BitCast<IR::F32>(low), ir.BitCast<IR::F32>(high));
     SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Uint, vec_u32));
 }
 
 void Translator::V_CVT_PK_I16_I32(const GcnInst& inst) {
+    const auto low = ir.SClamp(GetSrc<IR::U32>(inst.src[0]), ir.Imm32(-32768), ir.Imm32(32767));
+    const auto high = ir.SClamp(GetSrc<IR::U32>(inst.src[1]), ir.Imm32(-32768), ir.Imm32(32767));
     const IR::Value vec_u32 =
-        ir.CompositeConstruct(ir.BitCast<IR::F32>(GetSrc<IR::U32>(inst.src[0])),
-                              ir.BitCast<IR::F32>(GetSrc<IR::U32>(inst.src[1])));
+        ir.CompositeConstruct(ir.BitCast<IR::F32>(low), ir.BitCast<IR::F32>(high));
     SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Sint, vec_u32));
 }
 

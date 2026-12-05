@@ -590,3 +590,35 @@ TEST(VirtualGcn, DecodesHalfConversionsAndPackedOperandOrder) {
     decoded[1].src[0].op_sel.op_sel = true;
     EXPECT_EQ(CompileVirtualProgram(decoded, 1).status, CompileStatus::UnsupportedOperand);
 }
+
+TEST(VirtualGcn, DecodesSaturatingIntegerPack) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {
+        0x6000170au, // v_cvt_pk_u16_u32 v0, v10, v11
+        0x6214170au, // v_cvt_pk_i16_i32 v10, v10, v11
+        0xbf810000u,
+    };
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    EXPECT_EQ(decoded[0].opcode, Opcode::V_CVT_PK_U16_U32);
+    EXPECT_EQ(decoded[1].opcode, Opcode::V_CVT_PK_I16_I32);
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+
+    WaveState wave(64);
+    wave.exec = LaneBit(31) | LaneBit(32);
+    wave.SetVector(10, 31, 0x10000u);
+    wave.SetVector(11, 31, 1u);
+    wave.SetVector(10, 32, 0xffff7fffu);
+    wave.SetVector(11, 32, 0x8000u);
+    wave.SetVector(0, 63, 0x12345678u);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 3), Status::Halted);
+    EXPECT_EQ(wave.vgpr[0][31], 0x0001ffffu);
+    EXPECT_EQ(wave.vgpr[10][31], 0x00017fffu);
+    EXPECT_EQ(wave.vgpr[0][32], 0x8000ffffu);
+    EXPECT_EQ(wave.vgpr[10][32], 0x7fff8000u);
+    EXPECT_EQ(wave.vgpr[0][63], 0x12345678u);
+}

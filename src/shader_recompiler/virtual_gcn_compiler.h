@@ -1754,10 +1754,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MUL_U32_U24:
         case Opcode::V_MUL_I32_I24:
         case Opcode::V_BFM_B32:
+        case Opcode::V_CVT_PK_U16_U32:
+        case Opcode::V_CVT_PK_I16_I32:
         case Opcode::V_MBCNT_LO_U32_B32:
         case Opcode::V_MBCNT_HI_U32_B32: {
             AluFunction function{};
             switch (inst.opcode) {
+            case Opcode::V_CVT_PK_U16_U32:
+                function = AluFunction::PackU16;
+                break;
+            case Opcode::V_CVT_PK_I16_I32:
+                function = AluFunction::PackS16;
+                break;
             case Opcode::V_ADD_I32:
                 function = AluFunction::AddU;
                 break;

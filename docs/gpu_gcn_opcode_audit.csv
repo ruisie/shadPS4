@@ -441,8 +441,8 @@ V_CVT_PKACCUM_U8_F32,VOP2,44,VectorALU,,,,
 V_CVT_PKNORM_I16_F32,VOP2,45,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_CVT_PKNORM_U16_F32,VOP2,46,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_CVT_PKRTZ_F16_F32,VOP2,47,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_CVT_PK_U16_U32,VOP2,48,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
-V_CVT_PK_I16_I32,VOP2,49,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
+V_CVT_PK_U16_U32,VOP2,48,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+V_CVT_PK_I16_I32,VOP2,49,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_ADD_F16,VOP2,50,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_SUB_F16,VOP2,51,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_SUBREV_F16,VOP2,52,,,,,
