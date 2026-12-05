@@ -255,6 +255,24 @@ filter-weight and mip rules apply. Custom colors, half-border and mirror-once mo
 compressed images, and cube and volume border sampling require separate support.
 [Mesa GCN sampler mapping](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/tags/gitlab/mesa-22.3.6/src/gallium/drivers/radeonsi/si_state.c)
 
+#### Gather and comparison sampling
+
+The first gather profile is `IMAGE_GATHER4_LZ` for normalized 2D and 2D-array color views.
+Require a single DMASK bit to select one post-swizzle component. The destination always spans
+four VGPRs. At mip zero, derive the same 2×2 footprint as linear filtering, apply the existing
+address modes to each tap and return the selected components in the Vulkan native path's order
+`(x0,y1)`, `(x1,y1)`, `(x1,y0)`, `(x0,y0)`. Do not blend the four values. Preserve the array
+layer for every tap and read every address register before writing an aliased destination.
+Test distinguishable values for each texel, component, layer and mip, including border taps.
+The implicit, bias and explicit mip variants require separate mip-selection verification.
+[Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
+
+Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference
+value. Evaluate the sampler's comparison for each depth tap before filtering. Gather returns
+four comparison results, while the PCF variant combines the results at the admitted weights.
+Check comparison direction and precision against native depth sampling and PS4 output. Admit
+point comparisons first while linear PCF precision and depth-format conversions are measured.
+
 #### Color logic operations
 
 The single-sample virtual graphics adapter admits the two-input ROP3 truth tables on RGBA8
