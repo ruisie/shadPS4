@@ -182,6 +182,10 @@ enum class AluFunction : unsigned {
     PackS16,
     SignExtend8,
     SignExtend16,
+    AbsS,
+    AbsDiffS,
+    BitClear,
+    BitSet,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
@@ -191,6 +195,7 @@ static_assert(static_cast<Word>(AluFunction::PackU16) == 41);
 static_assert(static_cast<Word>(AluFunction::PackS16) == 42);
 static_assert(static_cast<Word>(AluFunction::SignExtend8) == 43);
 static_assert(static_cast<Word>(AluFunction::SignExtend16) == 44);
+static_assert(static_cast<Word>(AluFunction::BitSet) == 48);
 enum class PairFunction : unsigned {
     Shl,
     Shr,
@@ -425,6 +430,16 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {Bitfield::VectorExtract(a, 0, 8, true), false, false};
     case AluFunction::SignExtend16:
         return {Bitfield::VectorExtract(a, 0, 16, true), false, false};
+    case AluFunction::AbsS:
+    case AluFunction::AbsDiffS: {
+        const Word input = f == AluFunction::AbsS ? a : a - b;
+        result = input & 0x80000000u ? 0u - input : input;
+        return {result, result != 0};
+    }
+    case AluFunction::BitClear:
+        return {a & ~(1u << (b & 31u)), false, false};
+    case AluFunction::BitSet:
+        return {a | (1u << (b & 31u)), false, false};
     case AluFunction::PackU16:
         return {std::min(a, 0xffffu) | (std::min(b, 0xffffu) << 16), false, false};
     case AluFunction::PackS16: {
@@ -818,7 +833,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             function <= (vector ? AluFunction::MaskCountHi : AluFunction::Ff0) ||
             (vector
                  ? (function == AluFunction::PackU16 || function == AluFunction::PackS16)
-                 : (function == AluFunction::SignExtend8 || function == AluFunction::SignExtend16));
+                 : (function >= AluFunction::SignExtend8 && function <= AluFunction::BitSet));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||

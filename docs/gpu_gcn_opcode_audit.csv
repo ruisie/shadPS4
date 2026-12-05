@@ -41,7 +41,7 @@ S_BFE_I32,SOP2,40,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu
 S_BFE_U64,SOP2,41,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_BFE_I64,SOP2,42,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_CBRANCH_G_FORK,SOP2,43,FlowControl,,,,
-S_ABSDIFF_I32,SOP2,44,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
+S_ABSDIFF_I32,SOP2,44,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_MOVK_I32,SOPK,0,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_CMOVK_I32,SOPK,2,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
 S_CMPK_EQ_I32,SOPK,3,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
@@ -87,9 +87,9 @@ S_FLBIT_I32,SOP1,23,ScalarALU,,,,
 S_FLBIT_I32_I64,SOP1,24,ScalarALU,,,,
 S_SEXT_I32_I8,SOP1,25,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_SEXT_I32_I16,SOP1,26,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
-S_BITSET0_B32,SOP1,27,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
+S_BITSET0_B32,SOP1,27,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_BITSET0_B64,SOP1,28,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
-S_BITSET1_B32,SOP1,29,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
+S_BITSET1_B32,SOP1,29,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_BITSET1_B64,SOP1,30,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
 S_GETPC_B64,SOP1,31,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
 S_SETPC_B64,SOP1,32,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
@@ -111,7 +111,7 @@ S_MOVRELD_B32,SOP1,48,ScalarALU,,,,
 S_MOVRELD_B64,SOP1,49,ScalarALU,,,,
 S_CBRANCH_JOIN,SOP1,50,FlowControl,,,,
 S_MOV_REGRD_B32,SOP1,51,,,,,
-S_ABS_I32,SOP1,52,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
+S_ABS_I32,SOP1,52,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_MOV_FED_B32,SOP1,53,Undefined,,,,
 S_CMP_EQ_I32,SOPC,0,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_CMP_LG_I32,SOPC,1,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
@@ -450,7 +450,7 @@ V_MUL_F16,VOP2,53,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu
 V_MAX_F16,VOP2,57,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_MIN_F16,VOP2,58,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_LDEXP_F16,VOP2,59,,,,,
-V_NOP,VOP1,0,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
+V_NOP,VOP1,0,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MOV_B32,VOP1,1,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_READFIRSTLANE_B32,VOP1,2,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CVT_I32_F64,VOP1,3,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,

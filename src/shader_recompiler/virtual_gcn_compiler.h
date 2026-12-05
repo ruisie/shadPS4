@@ -336,6 +336,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         Instruction op{};
         switch (inst.opcode) {
         case Opcode::DS_NOP:
+        case Opcode::V_NOP:
         case Opcode::S_NOP:
         case Opcode::S_WAITCNT:
             // All operations admitted here complete synchronously.
@@ -445,6 +446,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_BFE_I32:
         case Opcode::S_SEXT_I32_I8:
         case Opcode::S_SEXT_I32_I16:
+        case Opcode::S_ABS_I32:
+        case Opcode::S_ABSDIFF_I32:
         case Opcode::S_CSELECT_B32:
         case Opcode::S_NOT_B32:
         case Opcode::S_BREV_B32:
@@ -536,6 +539,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::S_SEXT_I32_I16:
                 function = AluFunction::SignExtend16;
                 break;
+            case Opcode::S_ABS_I32:
+                function = AluFunction::AbsS;
+                break;
+            case Opcode::S_ABSDIFF_I32:
+                function = AluFunction::AbsDiffS;
+                break;
             case Opcode::S_CSELECT_B32:
                 function = AluFunction::Select;
                 break;
@@ -569,7 +578,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                function == AluFunction::Ff0 || function == AluFunction::Flbit ||
                                function == AluFunction::ReverseBits ||
                                function == AluFunction::SignExtend8 ||
-                               function == AluFunction::SignExtend16;
+                               function == AluFunction::SignExtend16 ||
+                               function == AluFunction::AbsS;
             const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
                                    : EncodeOperand(b, false);
             if (!Scalar(dst) || !lhs || !rhs)
@@ -783,6 +793,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::ScalarCompare, 0, lhs->value, immediate,
                   CompareControl(predicates[offset], signed_compare, false, lhs->kind,
                                  OperandKind::Immediate)};
+            break;
+        }
+        case Opcode::S_BITSET0_B32:
+        case Opcode::S_BITSET1_B32: {
+            const auto index = EncodeOperand(a, false);
+            if (!Scalar(dst) || !index)
+                return bad();
+            const auto function = inst.opcode == Opcode::S_BITSET0_B32 ?
+                AluFunction::BitClear : AluFunction::BitSet;
+            op = {Op::ScalarAlu, dst.code, dst.code, index->value,
+                  AluControl(function, OperandKind::Scalar, index->kind)};
             break;
         }
         case Opcode::S_BITCMP0_B32:

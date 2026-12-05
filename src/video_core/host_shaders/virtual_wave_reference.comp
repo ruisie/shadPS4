@@ -498,7 +498,7 @@ bool valid_vector_alu(uint f) {
     return f <= 36u || f == ALU_PACK_U16 || f == ALU_PACK_S16;
 }
 bool valid_scalar_alu(uint f) {
-    return f <= 40u || f == ALU_SIGN_EXTEND_8 || f == ALU_SIGN_EXTEND_16;
+    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= 48u);
 }
 uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     uint result = 0u;
@@ -559,6 +559,14 @@ uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     case 40u: return uvec3(uint(findLSB(~a)), 0u, 0u);
     case ALU_SIGN_EXTEND_8: return uvec3(extract_field(a, 0u, 8u, true), 0u, 0u);
     case ALU_SIGN_EXTEND_16: return uvec3(extract_field(a, 0u, 16u, true), 0u, 0u);
+    case 45u:
+    case 46u: {
+        uint input_value = f == 45u ? a : a - b;
+        result = (input_value & 0x80000000u) != 0u ? 0u - input_value : input_value;
+        return uvec3(result, uint(result != 0u), 1u);
+    }
+    case 47u: return uvec3(a & ~(1u << (b & 31u)), 0u, 0u);
+    case 48u: return uvec3(a | (1u << (b & 31u)), 0u, 0u);
     case ALU_PACK_U16:
         return uvec3(min(a, 0xffffu) | (min(b, 0xffffu) << 16u), 0u, 0u);
     case ALU_PACK_S16: {
@@ -2346,7 +2354,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 51u || buffer_count > 32u ||
+    if (params.version != 52u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

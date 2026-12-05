@@ -596,6 +596,38 @@ TEST(VirtualGcn, ScalarSignExtensionPreservesConditionFlagAndIgnoresExec) {
     }
 }
 
+TEST(VirtualGcn, ScalarAbsoluteAndBitSetInstructionsWithEmptyExec) {
+    using namespace Shader::Gcn;
+    struct Case { u32 raw; Opcode opcode; Word a, b, expected; bool scc; };
+    const Case cases[] = {
+        {0xbe803400u, Opcode::S_ABS_I32, 0x80000000u, 0, 0x80000000u, true},
+        {0xbe803400u, Opcode::S_ABS_I32, 0, 0, 0, false},
+        {0x96000100u, Opcode::S_ABSDIFF_I32, 1, 4, 3, true},
+        {0x96000100u, Opcode::S_ABSDIFF_I32, 4, 4, 0, false},
+        {0xbe801b01u, Opcode::S_BITSET0_B32, 0xffffffffu, 63, 0x7fffffffu, true},
+        {0xbe801d01u, Opcode::S_BITSET1_B32, 0, 63, 0x80000000u, true},
+    };
+    for (const auto& c : cases) {
+        const u32 raw[] = {c.raw,0xbf810000u};
+        GcnCodeSlice slice(raw,raw+std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode,c.opcode);
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        WorkgroupState group(1,0);
+        auto& wave = group.Waves()[0];
+        wave.exec = 0;
+        wave.scc = wave.scc_defined = true;
+        wave.SetScalar(0,c.a);
+        wave.SetScalar(1,c.b);
+        ASSERT_EQ(group.Run(program.code,4),Status::Halted);
+        EXPECT_EQ(wave.sgpr[0],c.expected);
+        EXPECT_TRUE(wave.scc_defined);
+        EXPECT_EQ(wave.scc,c.scc);
+    }
+}
+
 TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
     using namespace Shader::Gcn;
     for (const bool wide : {false, true}) {
