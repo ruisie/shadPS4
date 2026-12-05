@@ -2503,6 +2503,52 @@ int main(int argc, char** argv) {
         assert(wave.sgpr[3] == 0x80000000u && wave.sgpr[4] == 3u);
         assert(wave.scc_defined && wave.scc && wave.exec == 0);
     }
+    for (Word predicate : {0u,1u,2u,4u,8u,15u,17u,18u,20u,24u,31u}) {
+        for (Word mode : {0u,12u}) {
+            WorkgroupState group(64,0);
+            auto& wave=group.Waves()[0];
+            wave.exec=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+            const Mask active=wave.exec;
+            const Mask lhs[]={0x8000000000000000ull,0xfff0000000000000ull,
+                              0x7ff8000000000001ull,1ull};
+            const Mask rhs[]={0ull,0xbff0000000000000ull,0x3ff0000000000000ull,0ull};
+            const Word lanes[]={0,31,32,63};
+            for(Word i=0;i<4;++i) {
+                wave.SetVector(0,lanes[i],static_cast<Word>(lhs[i]));
+                wave.SetVector(1,lanes[i],static_cast<Word>(lhs[i]>>32));
+                wave.SetVector(2,lanes[i],static_cast<Word>(rhs[i]));
+                wave.SetVector(3,lanes[i],static_cast<Word>(rhs[i]>>32));
+            }
+            const Instruction code[]={{Op::Float64Compare,0,0,2,
+                Mask{predicate|96u|(mode<<7)}},{Op::Halt}};
+            checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+            Mask expected=0;
+            if(predicate&2u)expected|=LaneBit(0);
+            if(predicate&1u)expected|=LaneBit(31);
+            if(predicate&8u)expected|=LaneBit(32);
+            if(predicate&(mode&4u?4u:2u))expected|=LaneBit(63);
+            assert(wave.vcc==expected && wave.exec==((predicate&16u)?expected:active));
+        }
+    }
+    {
+        using P=PairFunction;
+        using K=OperandKind;
+        WorkgroupState group(1,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=0;
+        wave.scc=wave.scc_defined=true;
+        wave.SetScalar(0,0xffffffffu);
+        wave.SetScalar(1,0xffffffffu);
+        const Instruction code[]={
+            {Op::PairAlu,0,0,63,static_cast<Mask>(P::BitClear)},
+            {Op::PairAlu,0,0,96,static_cast<Mask>(P::BitSet)},
+            {Op::PairAlu,2,0,0,static_cast<Mask>(P::SignedFlbit)},
+            {Op::ScalarAlu,3,0xfffffffeu,0,AluControl(AluFunction::SignedFlbit,K::Immediate,K::Immediate)},
+            {Op::Halt}};
+        checks+=Compare(device,vm,1,code,group,short_budget,Status::Halted);
+        assert(wave.sgpr[0]==0xffffffffu && wave.sgpr[1]==0x7fffffffu);
+        assert(wave.sgpr[2]==1u && wave.sgpr[3]==31u && wave.scc && wave.exec==0);
+    }
     for (const bool wide : {false, true}) {
         for (const bool expected : {false, true}) {
             using K = OperandKind;
