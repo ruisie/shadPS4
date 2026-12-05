@@ -51,6 +51,34 @@ struct TriangleDrawInput {
     Word draw{};
     bool strict = true;
 };
+
+struct IndirectDrawArguments {
+    Word vertex_count;
+    Word instance_count;
+    Word first_index;
+    Word base_vertex;
+    Word base_instance;
+};
+
+inline std::optional<IndirectDrawArguments> DecodeIndirectDraw(std::span<const Word> words,
+                                                               bool indexed) {
+    if (words.size() != (indexed ? 5u : 4u))
+        return std::nullopt;
+    return indexed ? IndirectDrawArguments{words[0], words[1], words[2], words[3], words[4]}
+                   : IndirectDrawArguments{words[0], words[1], 0, words[2], words[3]};
+}
+
+constexpr bool IndirectIndexRangeFits(const IndirectDrawArguments& args, Word max_indices) {
+    return args.first_index <= max_indices && args.vertex_count <= max_indices - args.first_index;
+}
+
+inline void SetRelativeIndirectDrawIds(TriangleDrawInput& draw, const IndirectDrawArguments& args) {
+    draw.vertex_count = args.vertex_count;
+    draw.instance_count = args.instance_count;
+    draw.base_vertex = 0;
+    draw.base_instance = 0;
+}
+
 inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLimits limits = {}) {
     if (input.strict)
         return {DrawStatus::UnverifiedTopology, {}, {}};

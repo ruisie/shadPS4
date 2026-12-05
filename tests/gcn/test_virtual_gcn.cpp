@@ -3,10 +3,24 @@
 
 #include <gtest/gtest.h>
 #include "shader_recompiler/frontend/decode.h"
+#include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/virtual_gcn_compiler.h"
 #include "shader_recompiler/virtual_wave_gpu_abi.h"
 
 using namespace Shader::Virtual;
+
+TEST(VirtualGcn, ResolvesIndirectBaseValueRegistersByHardwareStage) {
+    using Shader::HwStage;
+    using Shader::IndirectUserDataRegister;
+    EXPECT_EQ(IndirectUserDataRegister(0x4c, HwStage::Vertex), 0u);
+    EXPECT_EQ(IndirectUserDataRegister(0x5b, HwStage::Vertex), 15u);
+    EXPECT_FALSE(IndirectUserDataRegister(0, HwStage::Vertex));
+    EXPECT_FALSE(IndirectUserDataRegister(0x4b, HwStage::Vertex));
+    EXPECT_FALSE(IndirectUserDataRegister(0x5c, HwStage::Vertex));
+    EXPECT_EQ(IndirectUserDataRegister(0xd0, HwStage::Export), 4u);
+    EXPECT_EQ(IndirectUserDataRegister(0x150, HwStage::Local), 4u);
+    EXPECT_FALSE(IndirectUserDataRegister(0x150, HwStage::Compute));
+}
 
 TEST(VirtualGcn, DecodesScalarBranchAndVectorMove) {
     const u32 raw[] = {

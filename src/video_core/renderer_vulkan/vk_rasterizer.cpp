@@ -276,6 +276,15 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
 
+    if (max_count == 1 && arg_address &&
+        offset <= std::numeric_limits<VAddr>::max() - arg_address) {
+        const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
+                                           vertex_sgpr_offset, instance_sgpr_offset};
+        if (TryVirtualGraphics(is_indexed, 0, &indirect)) {
+            return;
+        }
+    }
+
     const DrawIndirectParams params = {
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
@@ -496,7 +505,8 @@ struct VirtualGraphicsBackend {
 };
 } // namespace
 
-bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
+bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
+                                    const VirtualIndirectDraw* indirect) {
     namespace V = Shader::Virtual;
     namespace R = Shader::Replay;
     namespace F = Shader::Fragment;
@@ -505,6 +515,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         return false;
     }
     const auto& regs = liverpool->regs;
+    const u32 indirect_words = is_indexed ? 5 : 4;
+    if (indirect && (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs ||
+                     indirect->stride != indirect_words * sizeof(u32))) {
+        return false;
+    }
     const auto& pc = regs.polygon_control;
     const auto& cc = regs.clipper_control;
     const auto& out = regs.vs_output_control;
@@ -518,8 +533,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     // Candidate adapter: bounded single-sample attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
-        regs.vgt_strmout_config.raw || !regs.num_indices || regs.num_indices > 4096 ||
-        regs.num_instances.NumInstances() > 16 ||
+        regs.vgt_strmout_config.raw ||
+        (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
+                       regs.num_instances.NumInstances() > 16)) ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
         regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy ||
         regs.color_control.degamma_enable || db.depth_bounds_enable || ds.kill_enable ||
@@ -987,13 +1003,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             if (gs_input_mask & (1u << t))
                 es_parameters.push_back(t + 32);
     }
-    R::VertexStage vertex{
-        vs.code,
-        std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs),
-        geometry ? std::span<const u32>{es_parameters} : std::span<const u32>{parameters},
-        vertex_program.settings.vgpr_comp_cnt,
-        regs.vgt_instance_step_rate_0,
-        regs.vgt_instance_step_rate_1};
     R::FragmentStage fragment{
         fs.code,
         std::span{regs.ps_program.user_data}.first(regs.ps_program.settings.num_user_regs),
@@ -1014,16 +1023,79 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         scheduler.Finish();
     };
+    auto vertex_data = vertex_program.user_data;
+    auto vertex_user = std::span{vertex_data}.first(vertex_program.settings.num_user_regs);
+    if (indirect) {
+        const auto base_vertex_reg =
+            Shader::IndirectUserDataRegister(indirect->vertex_sgpr_offset, Shader::HwStage::Vertex);
+        const auto base_instance_reg = Shader::IndirectUserDataRegister(
+            indirect->instance_sgpr_offset, Shader::HwStage::Vertex);
+        if ((indirect->vertex_sgpr_offset &&
+             (!base_vertex_reg || *base_vertex_reg >= vertex_user.size())) ||
+            (indirect->instance_sgpr_offset &&
+             (!base_instance_reg || *base_instance_reg >= vertex_user.size()))) {
+            return false;
+        }
+        const auto read_words = [&](VAddr address, std::span<u32> words) {
+            const auto bytes = static_cast<u32>(words.size_bytes());
+            if (address % sizeof(u32) || !IsMapped(address, bytes))
+                return false;
+            GraphicsStaging read{pool,
+                                 pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
+            if (!read.ref.mapped)
+                return false;
+            const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                address, bytes, VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+            const vk::BufferCopy copy{
+                .srcOffset = offset, .dstOffset = read.ref.offset, .size = bytes};
+            scheduler.EndRendering();
+            runtime.CopyBuffer(buffer, read.ref.buffer, std::span{&copy, 1});
+            host_read();
+            read.ref.Invalidate();
+            std::memcpy(words.data(), read.ref.mapped, bytes);
+            return true;
+        };
+        u32 count = 1;
+        if (indirect->count_address &&
+            (!read_words(indirect->count_address, std::span{&count, 1}) || count == 0)) {
+            return false;
+        }
+        std::array<u32, 5> data{};
+        const auto words = std::span{data}.first(indirect_words);
+        if (!read_words(indirect->address, words))
+            return false;
+        const auto args = R::DecodeIndirectDraw(words, is_indexed);
+        if (!args || !args->vertex_count || args->vertex_count > 4096 || !args->instance_count ||
+            args->instance_count > 16 ||
+            (is_indexed && !R::IndirectIndexRangeFits(*args, regs.max_index_size))) {
+            return false;
+        }
+        if (base_vertex_reg)
+            vertex_user[*base_vertex_reg] = args->base_vertex;
+        if (base_instance_reg)
+            vertex_user[*base_instance_reg] = args->base_instance;
+        // The admitted shaders have no fetch shader. The native indirect
+        // prologue supplies relative VGPR IDs and separate base SGPRs.
+        R::SetRelativeIndirectDrawIds(draw, *args);
+        index_offset = args->first_index;
+    }
+    R::VertexStage vertex{vs.code,
+                          vertex_user,
+                          geometry ? std::span<const u32>{es_parameters}
+                                   : std::span<const u32>{parameters},
+                          vertex_program.settings.vgpr_comp_cnt,
+                          regs.vgt_instance_step_rate_0,
+                          regs.vgt_instance_step_rate_1};
     std::vector<u32> indices;
     if (is_indexed) {
         const bool index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
         const u32 index_size = index16 ? 2 : 4;
         const VAddr base = regs.index_base_address.Address<VAddr>();
         const u64 offset = u64{index_offset} * index_size;
-        const u64 bytes = u64{regs.num_indices} * index_size;
+        const u64 bytes = u64{draw.vertex_count} * index_size;
         if ((!index16 && regs.index_buffer_type.index_type != AmdGpu::IndexType::Index32) ||
             regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
-            regs.num_indices > regs.max_index_size || !base ||
+            draw.vertex_count > regs.max_index_size || !base ||
             offset > std::numeric_limits<VAddr>::max() - base) {
             return false;
         }
@@ -1050,9 +1122,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
         host_read();
         read.ref.Invalidate();
-        indices.resize(regs.num_indices);
+        indices.resize(draw.vertex_count);
         if (index16) {
-            for (u32 i = 0; i < regs.num_indices; ++i) {
+            for (u32 i = 0; i < draw.vertex_count; ++i) {
                 u16 index;
                 std::memcpy(&index, read.ref.mapped + prefix + i * 2, sizeof(index));
                 indices[i] = index;

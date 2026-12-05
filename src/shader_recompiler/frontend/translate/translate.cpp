@@ -64,13 +64,9 @@ static IR::VectorReg IterateBarycentrics(const RuntimeInfo& runtime_info, auto&&
 }
 
 static s8 UdRegFromShOffset(u16 sgpr_offset, HwStage hw_stage) {
-    static constexpr std::array indirect_sgpr_offsets{0u, 0x4cu, 0u, 0xccu, 0u, 0x14cu};
-    if (sgpr_offset) {
-        const u32 ud_reg = sgpr_offset - indirect_sgpr_offsets[u32(hw_stage)];
-        ASSERT_MSG(ud_reg < 16, "Out of bounds indirect SGPR copy");
-        return ud_reg;
-    }
-    return -1;
+    const auto reg = IndirectUserDataRegister(sgpr_offset, hw_stage);
+    ASSERT_MSG(sgpr_offset == 0 || reg.has_value(), "Out of bounds indirect SGPR copy");
+    return reg ? static_cast<s8>(*reg) : -1;
 }
 
 Translator::Translator(Info& info_, const RuntimeInfo& runtime_info_, const Profile& profile_)

@@ -9,7 +9,45 @@ namespace R = Shader::Replay;
 namespace F = Shader::Fragment;
 using namespace Shader::Virtual;
 
+static void CheckIndirectDrawArguments() {
+    const Word non_indexed[] = {3, 2, 37, 11};
+    const auto direct_vertex_args = R::DecodeIndirectDraw(non_indexed, false);
+    assert(direct_vertex_args && direct_vertex_args->first_index == 0 &&
+           direct_vertex_args->base_vertex == 37 && direct_vertex_args->base_instance == 11);
+    assert(!R::DecodeIndirectDraw(non_indexed, true));
+
+    const Word indexed[] = {3, 2, 15, 0xfffffffdu, 11};
+    const auto indexed_args = R::DecodeIndirectDraw(indexed, true);
+    assert(indexed_args && indexed_args->first_index == 15 &&
+           indexed_args->base_vertex == 0xfffffffdu && indexed_args->base_instance == 11);
+    assert(!R::DecodeIndirectDraw(indexed, false));
+    assert(R::IndirectIndexRangeFits(*indexed_args, 18));
+    assert(!R::IndirectIndexRangeFits(*indexed_args, 17));
+    auto wrapping = *indexed_args;
+    wrapping.first_index = 0xffffffffu;
+    assert(!R::IndirectIndexRangeFits(wrapping, 0xffffffffu));
+
+    R::TriangleDrawInput input;
+    input.strict = false;
+    input.base_vertex = 10;
+    input.base_instance = 10;
+    R::SetRelativeIndirectDrawIds(input, *direct_vertex_args);
+    const auto relative_plan = R::BuildTriangleDraw(input);
+    assert(relative_plan.status == R::DrawStatus::Success && relative_plan.vertices.size() == 6);
+    assert(relative_plan.vertices[0].vertex == 0 && relative_plan.vertices[0].instance == 0);
+    assert(relative_plan.vertices[5].vertex == 2 && relative_plan.vertices[5].instance == 1);
+
+    const Word fetched_indices[] = {4, 0, 2};
+    input.indices = fetched_indices;
+    R::SetRelativeIndirectDrawIds(input, *indexed_args);
+    const auto indexed_plan = R::BuildTriangleDraw(input);
+    assert(indexed_plan.status == R::DrawStatus::Success && indexed_plan.vertices.size() == 6);
+    assert(indexed_plan.vertices[0].vertex == 4 && indexed_plan.vertices[0].instance == 0);
+    assert(indexed_plan.vertices[5].vertex == 2 && indexed_plan.vertices[5].instance == 1);
+}
+
 int main() {
+    CheckIndirectDrawArguments();
     namespace Tex = Shader::Virtual::Texture;
     Tex::Block decoded{};
     // Red endpoint, green endpoint, and all four color selectors.

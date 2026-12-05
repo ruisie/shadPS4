@@ -157,4 +157,19 @@ When implementation is authorized: (I) registry/phase/provenance/capability + te
 
 ### Experimental renderer entry point
 
+#### Single-record indirect draws
+
+The bounded adapter accepts indexed and non-indexed indirect draws with a maximum draw count of one
+and the VS-only hardware stage configuration. It snapshots the optional count and the command from
+GPU-visible buffer storage under the mapped-range lock. Alignment, command size, draw limits, index
+range and VS user-data slots are checked before any attachment commit. Count zero, an empty record
+and rejected configurations continue through the existing native indirect path.
+
+Shaders admitted by the virtual compiler have no fetch routine. The native indirect prologue in
+this configuration initializes relative vertex and instance VGPRs and writes the base offsets into
+the requested VS user-data SGPRs. Replay uses the same stage register mapping on a private copy of
+user data. The indexed first-index field offsets the index-buffer snapshot and the signed base
+vertex payload is copied to its SGPR as raw bits. The command never changes the live draw registers.
+Multi-record execution needs a transaction covering every subdraw before this adapter can admit it.
+
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into the bounded direct triangle draw adapter. It executes the admitted vertex/fragment bytecode and late merger on Vulkan compute, with CPU primitive assembly, clipping and raster coverage. The initial adapter admits a single uncompressed RGBA8 attachment, single sampling, no depth/stencil, no blending, and no shader resource effects; indexed draws currently require 32-bit indices. The current guest-visible attachment is snapshotted before execution, and uploaded only after all private stages succeed. Rejected draws remain on the native path. This is a diagnostic compatibility candidate, not a proven PS4 topology or a performance path. Do not enable it by default without hardware differential evidence.

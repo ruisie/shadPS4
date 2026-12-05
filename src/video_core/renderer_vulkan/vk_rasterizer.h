@@ -122,7 +122,15 @@ private:
 
     bool FilterDraw();
     bool TryVirtualCompute(VAddr indirect_address = 0);
-    bool TryVirtualGraphics(bool is_indexed, u32 index_offset);
+    struct VirtualIndirectDraw {
+        VAddr address;
+        VAddr count_address;
+        u32 stride;
+        u16 vertex_sgpr_offset;
+        u16 instance_sgpr_offset;
+    };
+    bool TryVirtualGraphics(bool is_indexed, u32 index_offset,
+                            const VirtualIndirectDraw* indirect = nullptr);
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);

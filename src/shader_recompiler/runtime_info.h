@@ -4,6 +4,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <span>
 #include "common/types.h"
 #include "shader_recompiler/frontend/tessellation.h"
@@ -22,6 +24,15 @@ enum class HwStage : u32 {
     Local,
     Compute,
 };
+
+constexpr std::optional<u32> IndirectUserDataRegister(u16 offset, HwStage stage) {
+    constexpr std::array bases{0u, 0x4cu, 0u, 0xccu, 0u, 0x14cu};
+    const auto index = static_cast<u32>(stage);
+    if (offset == 0 || index >= bases.size())
+        return std::nullopt;
+    const u32 reg = offset - bases[index];
+    return reg < 16 ? std::optional{reg} : std::nullopt;
+}
 
 // Vertex intentionally comes after TCS/TES due to order of compilation
 enum class SwStage : u32 {
