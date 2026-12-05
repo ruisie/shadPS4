@@ -254,9 +254,9 @@ inline bool AppendOffchip(std::vector<Gpu::RawBinding>& bindings, std::vector<Wo
     const Word first = static_cast<Word>(storage.size());
     storage.insert(storage.end(), words.begin(), words.end());
     storage[first] = binding.scalar_base;
-    bindings.push_back({binding.descriptor, first, static_cast<Word>(words.size()), binding.sgpr,
-                        writable ? Virtual::ResourceKind::PatchMemory
-                                 : Virtual::ResourceKind::PatchMemoryRead});
+    bindings.push_back(
+        {binding.descriptor, first, static_cast<Word>(words.size()), binding.sgpr,
+         writable ? Virtual::ResourceKind::PatchMemory : Virtual::ResourceKind::PatchMemoryRead});
     return ReadOnlyBufferSet{bindings, storage}.Valid();
 }
 
@@ -1068,9 +1068,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         }
     }
     auto result = geometry
-                      ? ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs,
-                                                    raster, merger, framebuffer, backend, false,
-                                                    limits)
+                      ? ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs, raster,
+                                                    merger, framebuffer, backend, false, limits)
                       : ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
                                                  framebuffer, backend, limits);
     result.vertex_waves = static_cast<Word>(plan.waves.size());
@@ -1096,8 +1095,8 @@ inline std::optional<std::vector<PatchRegister>> BuildLocalInputs(const PatchInv
                                                                   std::span<const Word> user_data,
                                                                   Word input_vgprs,
                                                                   Word relative_patch = 0) {
-    if (relative_patch > 127 || patch.vertices.empty() || patch.vertices.size() > 32 || input_vgprs > 3 ||
-        user_data.size() > Virtual::ScalarRegisters)
+    if (relative_patch > 127 || patch.vertices.empty() || patch.vertices.size() > 32 ||
+        input_vgprs > 3 || user_data.size() > Virtual::ScalarRegisters)
         return std::nullopt;
     std::vector<PatchRegister> inputs;
     for (Word reg = 0; reg < user_data.size(); ++reg)
@@ -1116,7 +1115,8 @@ inline std::optional<std::vector<PatchRegister>> BuildHullInputs(const PatchInvo
                                                                  std::span<const Word> user_data,
                                                                  Word threads, Word factor_offset,
                                                                  Word relative_patch = 0) {
-    if (relative_patch > 127 || !threads || threads > 16 || user_data.size() >= Virtual::ScalarRegisters)
+    if (relative_patch > 127 || !threads || threads > 16 ||
+        user_data.size() >= Virtual::ScalarRegisters)
         return std::nullopt;
     std::vector<PatchRegister> inputs;
     for (Word reg = 0; reg < user_data.size(); ++reg)
@@ -1282,8 +1282,9 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
     auto hull_resources = patch.hull.resources;
     if (patch.factor_surface) {
         const auto& surface = *patch.factor_surface;
-        if (!surface.count || surface.count > 128 * 6 || surface.sgpr > Virtual::ScalarRegisters - 4 ||
-            surface.sgpr % 4 || !hull_resources.Valid() ||
+        if (!surface.count || surface.count > 128 * 6 ||
+            surface.sgpr > Virtual::ScalarRegisters - 4 || surface.sgpr % 4 ||
+            !hull_resources.Valid() ||
             hull_resources.storage.size() > 1024 * 1024 - (2 + 2 * surface.count))
             return fail(DrawStatus::InvalidInput);
         hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
@@ -1309,8 +1310,8 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         if (patch.offchip->local) {
             local_bindings.assign(local_resources.bindings.begin(), local_resources.bindings.end());
             local_storage.assign(local_resources.storage.begin(), local_resources.storage.end());
-            if (!AppendOffchip(local_bindings, local_storage, *patch.offchip->local,
-                               offchip_words, true))
+            if (!AppendOffchip(local_bindings, local_storage, *patch.offchip->local, offchip_words,
+                               true))
                 return fail(DrawStatus::InvalidInput);
             local_output.resize(offchip_words.size());
             local_resources = {local_bindings, local_storage};
@@ -1321,7 +1322,8 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
     auto local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
     if (!local)
         return fail(DrawStatus::InvalidInput);
-    const auto ls = backend.Execute(*local, patch.local.code, budget, local_resources, local_output);
+    const auto ls =
+        backend.Execute(*local, patch.local.code, budget, local_resources, local_output);
     if (!ls)
         return fail(DrawStatus::ShaderFailed);
     if (!local_output.empty())
@@ -1333,8 +1335,7 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
             hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
             hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
         }
-        if (!AppendOffchip(hull_bindings, hull_storage, *patch.offchip->hull,
-                           offchip_words, true))
+        if (!AppendOffchip(hull_bindings, hull_storage, *patch.offchip->hull, offchip_words, true))
             return fail(DrawStatus::InvalidInput);
         hull_output.resize(factor_count + offchip_words.size());
         hull_resources = {hull_bindings, hull_storage};
@@ -1379,8 +1380,8 @@ std::optional<std::vector<PatchEvaluation>> EvaluatePatchResidency(
         return std::vector<PatchEvaluation>{std::move(result)};
     }
     const auto& first = patches.front();
-    if (!first.factor_surface || !first.factor_surface->count ||
-        first.factor_surface->count > 6 || !first.initial_lds.empty())
+    if (!first.factor_surface || !first.factor_surface->count || first.factor_surface->count > 6 ||
+        !first.initial_lds.empty())
         return std::nullopt;
     const auto same_stage = [](const PatchStage& a, const PatchStage& b) {
         return a.code.data() == b.code.data() && a.code.size() == b.code.size() &&
@@ -1421,13 +1422,14 @@ std::optional<std::vector<PatchEvaluation>> EvaluatePatchResidency(
     for (Word i = 0; i < patches.size(); ++i) {
         const auto& patch = patches[i];
         if (patch.relative_patch != i || patch.mode.patch.instance != first.mode.patch.instance ||
-            !patch.factor_surface || patch.factor_surface->descriptor != first.factor_surface->descriptor ||
+            !patch.factor_surface ||
+            patch.factor_surface->descriptor != first.factor_surface->descriptor ||
             patch.factor_surface->sgpr != first.factor_surface->sgpr ||
             patch.factor_surface->scalar_offset != first.factor_surface->scalar_offset ||
             patch.factor_surface->count != first.factor_surface->count ||
             patch.lds_words != first.lds_words || patch.offchip != first.offchip ||
-            !patch.initial_lds.empty() ||
-            !same_stage(first.local, patch.local) || !same_stage(first.hull, patch.hull) ||
+            !patch.initial_lds.empty() || !same_stage(first.local, patch.local) ||
+            !same_stage(first.hull, patch.hull) ||
             !append(patch.local, ls_count, ls_scalar, ls_inputs, i == 0) ||
             !append(patch.hull, hs_count, hs_scalar, hs_inputs, i == 0))
             return std::nullopt;
@@ -1467,20 +1469,17 @@ std::optional<std::vector<PatchEvaluation>> EvaluatePatchResidency(
 // Entire candidate LS -> HS -> tessellator -> TES -> FS transaction.
 // Bounds apply to aggregate mesh, retained LDS and replay allocation.
 template <typename Backend>
-DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
-                                    std::span<const Virtual::Instruction> tes_code,
-                                    std::span<const Word> parameters,
-                                    ReadOnlyBufferSet tes_resources, const FragmentStage& fragment,
-                                    const DrawRasterState& raster,
-                                    const Fragment::MergerState& merger,
-                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
-                                    bool strict, DrawLimits limits = {},
-                                    const GeometryStage* geometry = nullptr,
-                                    Word patches_per_residency = 1) {
+DrawResult ExecutePatchTriangleDraw(
+    std::span<const PatchWork> patches, std::span<const Virtual::Instruction> tes_code,
+    std::span<const Word> parameters, ReadOnlyBufferSet tes_resources,
+    const FragmentStage& fragment, const DrawRasterState& raster,
+    const Fragment::MergerState& merger, std::span<Fragment::SampleState> framebuffer,
+    Backend& backend, bool strict, DrawLimits limits = {}, const GeometryStage* geometry = nullptr,
+    Word patches_per_residency = 1) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
-    if (patches.empty() || patches.size() > limits.primitives ||
-        !patches_per_residency || patches_per_residency > 128)
+    if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
+        patches_per_residency > 128)
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes_code, false, {}, true, LocalMemoryAccess::Read) ||
         !ReadOnlyBuffersAdmissible(tes_code, tes_resources, true) ||
@@ -1505,14 +1504,15 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
         while (count < patches_per_residency && first + count < patches.size() &&
                patches[first + count].mode.patch.instance == patches[first].mode.patch.instance)
             ++count;
-        auto residency = EvaluatePatchResidency(patches.subspan(first, count), backend,
-                                                limits.instructions);
+        auto residency =
+            EvaluatePatchResidency(patches.subspan(first, count), backend, limits.instructions);
         if (!residency || residency->size() != count)
             return {DrawStatus::ShaderFailed};
         for (auto& evaluation : *residency) {
             const auto& patch = patches[first++];
-            if (std::ranges::any_of(evaluations,
-                                    [&](const auto& p) { return p.factors.patch == patch.mode.patch; }))
+            if (std::ranges::any_of(evaluations, [&](const auto& p) {
+                    return p.factors.patch == patch.mode.patch;
+                }))
                 return {DrawStatus::InvalidInput};
             if (evaluation.status != DrawStatus::Success)
                 return {evaluation.status};
@@ -1530,7 +1530,8 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
                 return {mesh.status == Tessellation::GeometryStatus::CapacityExceeded
                             ? DrawStatus::CapacityExceeded
                             : DrawStatus::ShaderFailed};
-            if (mesh.points.size() > remaining_points || mesh.primitives.size() > remaining_primitives)
+            if (mesh.points.size() > remaining_points ||
+                mesh.primitives.size() > remaining_primitives)
                 return {DrawStatus::CapacityExceeded};
             remaining_points -= static_cast<Word>(mesh.points.size());
             remaining_primitives -= static_cast<Word>(mesh.primitives.size());
@@ -1559,8 +1560,8 @@ DrawResult ExecutePatchTriangleDraw(std::span<const PatchWork> patches,
         TesContext context{wave.patch, found->relative_patch, found->tes_user_data,
                            evaluations[index].lds};
         if (found->offchip && found->offchip->tes)
-            context.offchip = OffchipContext{*found->offchip->tes,
-                                            evaluations[index].offchip_words};
+            context.offchip =
+                OffchipContext{*found->offchip->tes, evaluations[index].offchip_words};
         contexts.push_back(context);
     }
     const TessellationStage stage{tes_code, parameters, contexts, tes_resources};

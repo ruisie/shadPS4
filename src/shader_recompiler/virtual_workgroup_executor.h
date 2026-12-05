@@ -107,7 +107,10 @@ enum class ResourceKind : Word {
     GeometryInput,
     GeometryStream,
     ImageWriteLow,
-    ImageWriteHigh, PatchMemory, PatchMemoryRead};
+    ImageWriteHigh,
+    PatchMemory,
+    PatchMemoryRead
+};
 
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
@@ -471,9 +474,8 @@ private:
         const Word count = 1 + ((inst.imm >> 12) & 3u);
         const bool store = (inst.imm & 16384u) != 0;
         const Word soffset = (inst.imm >> 15) & 255u;
-        if (inst.imm >= (1u << 23) || soffset > ScalarRegisters ||
-            inst.b > ScalarRegisters - 4 || inst.b % 4 || inst.a >= VectorRegisters ||
-            inst.dst > VectorRegisters - count)
+        if (inst.imm >= (1u << 23) || soffset > ScalarRegisters || inst.b > ScalarRegisters - 4 ||
+            inst.b % 4 || inst.a >= VectorRegisters || inst.dst > VectorRegisters - count)
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
@@ -578,8 +580,8 @@ private:
             return Status::MemoryFault;
         auto data = binding->data;
         constexpr Word max_factors = 128 * 6;
-        if (data.size() < 2 || data[0] != wave.sgpr[soffset] || !data[1] ||
-            data[1] > max_factors || data.size() != 2 + 2 * data[1])
+        if (data.size() < 2 || data[0] != wave.sgpr[soffset] || !data[1] || data[1] > max_factors ||
+            data.size() != 2 + 2 * data[1])
             return Status::MemoryFault;
         // Validate every active write before publishing any values. A surface
         // can contain multiple patches, and lane addresses are explicit.
@@ -653,7 +655,7 @@ private:
     }
 
     static std::optional<std::int32_t> QuadLodQ8(const WaveState& wave, Word reg, Word lane,
-                                                Word width, Word height, Word depth = 0) {
+                                                 Word width, Word height, Word depth = 0) {
         const Word first = lane & ~3u;
         const Mask quad = Mask{15} << first;
         if ((wave.valid & quad) != quad || (wave.vector_defined[reg] & quad) != quad ||
@@ -679,12 +681,10 @@ private:
             return static_cast<Word>(a >= b ? a - b : b - a);
         };
         const Word row = lane & 2u, col = lane & 1u;
-        const auto horizontal = GradientLodQ8(delta(x[row], x[row + 1]),
-                                             delta(y[row], y[row + 1]),
-                                             delta(z[row], z[row + 1]));
-        const auto vertical = GradientLodQ8(delta(x[col], x[col + 2]),
-                                           delta(y[col], y[col + 2]),
-                                           delta(z[col], z[col + 2]));
+        const auto horizontal = GradientLodQ8(delta(x[row], x[row + 1]), delta(y[row], y[row + 1]),
+                                              delta(z[row], z[row + 1]));
+        const auto vertical = GradientLodQ8(delta(x[col], x[col + 2]), delta(y[col], y[col + 2]),
+                                            delta(z[col], z[col + 2]));
         return std::max(horizontal, vertical);
     }
 
@@ -811,14 +811,13 @@ private:
         const bool array_view = (inst.imm & 262144u) != 0;
         const Word sampler = (inst.imm >> 8) & 127u;
         if (!dmask || inst.imm >= 524288 || (explicit_mip && sampled) ||
-            (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) |
-                                       (query ? 131072u : 0u) | (array_view ? 262144u : 0u))) ||
+            (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
+                                      (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             ((explicit_lod || implicit_lod) && (!sampled || level_zero || unnormalized)) ||
             (explicit_lod && implicit_lod) ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
-            inst.a >= VectorRegisters ||
-            inst.b > ScalarRegisters - 8 || inst.b % 4 ||
+            inst.a >= VectorRegisters || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             inst.dst > VectorRegisters - std::popcount(dmask))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -855,8 +854,8 @@ private:
         const Word base_width = data[0] & 0x7fffffffu, base_height = data[1];
         const Word slices = extended ? data[2] : 1, kind = extended ? data[3] : 0;
         const bool array = kind == 1, volume = kind == 2, cube = kind == 3;
-        if (!base_width || !base_height || base_width > 16384 || base_height > 16384 ||
-            !slices || slices > 16384 || (extended && !array && !volume && !cube) ||
+        if (!base_width || !base_height || base_width > 16384 || base_height > 16384 || !slices ||
+            slices > 16384 || (extended && !array && !volume && !cube) ||
             (!cube && array_view != array) ||
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
@@ -875,12 +874,12 @@ private:
         std::array<Word, 15> mip_offsets{};
         Word levels = 0;
         Mask cursor = extended ? 4 : 2;
-        const Word max_levels = std::bit_width(std::max({base_width, base_height, volume ? slices : 1u}));
+        const Word max_levels =
+            std::bit_width(std::max({base_width, base_height, volume ? slices : 1u}));
         while (cursor < data.size() && levels < max_levels) {
             mip_offsets[levels] = static_cast<Word>(cursor);
-            cursor +=
-                Mask{std::max(1u, base_width >> levels)} * std::max(1u, base_height >> levels) *
-                depth_at(levels) * 4;
+            cursor += Mask{std::max(1u, base_width >> levels)} *
+                      std::max(1u, base_height >> levels) * depth_at(levels) * 4;
             ++levels;
         }
         if (!levels || cursor != data.size() ||
@@ -904,9 +903,9 @@ private:
             // Same min/mag filter: avoid unverified minification boundary rules.
             if (clamp_x > 2 || clamp_y > 2 || (volume && clamp_z > 2) ||
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
-                ((s0 >> 15) & 1u) != Word(unnormalized) || (!explicit_lod && !implicit_lod && min_lod) ||
-                min_lod > max_lod || (s2 & 0x300fffffu) || mag != min || mag > 1 ||
-                ((s2 >> 26) & 3u) > 2)
+                ((s0 >> 15) & 1u) != Word(unnormalized) ||
+                (!explicit_lod && !implicit_lod && min_lod) || min_lod > max_lod ||
+                (s2 & 0x300fffffu) || mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
@@ -919,8 +918,8 @@ private:
             if (query) {
                 if (x >= levels)
                     return Status::MemoryFault;
-                values[lane] = {std::max(1u, base_width >> x),
-                                std::max(1u, base_height >> x), extended ? depth_at(x) : 0, levels};
+                values[lane] = {std::max(1u, base_width >> x), std::max(1u, base_height >> x),
+                                extended ? depth_at(x) : 0, levels};
                 continue;
             }
             Word y = wave.vgpr[inst.a + 1][lane];
@@ -947,8 +946,7 @@ private:
             if (cube && implicit_lod && levels > 1 && mip_filter) {
                 const Word first = lane & ~3u;
                 const Mask quad = Mask{15} << first;
-                if ((wave.valid & quad) != quad ||
-                    (wave.vector_defined[inst.a] & quad) != quad ||
+                if ((wave.valid & quad) != quad || (wave.vector_defined[inst.a] & quad) != quad ||
                     (wave.vector_defined[inst.a + 1] & quad) != quad ||
                     (wave.vector_defined[inst.a + 2] & quad) != quad)
                     return Status::UndefinedInput;
@@ -962,11 +960,11 @@ private:
             Word lo_mip = mip, hi_mip = mip, blend = 0;
             if (explicit_lod || implicit_lod) {
                 const auto lod = explicit_lod
-                    ? TextureCoordinate(wave.vgpr[inst.a + coords][lane], 1)
-                    : (levels == 1 || !mip_filter
-                        ? std::optional<std::int32_t>{0}
-                        : QuadLodQ8(wave, inst.a, lane, base_width, base_height,
-                                    volume ? slices : 0));
+                                     ? TextureCoordinate(wave.vgpr[inst.a + coords][lane], 1)
+                                     : (levels == 1 || !mip_filter
+                                            ? std::optional<std::int32_t>{0}
+                                            : QuadLodQ8(wave, inst.a, lane, base_width, base_height,
+                                                        volume ? slices : 0));
                 if (!lod)
                     return Status::UndefinedInput;
                 const Word q =
@@ -996,8 +994,8 @@ private:
                     const auto qz = TextureCoordinate(z, 1);
                     if (!qz)
                         return std::nullopt;
-                    layer0 = layer1 = static_cast<Word>(std::clamp(
-                        FloorQ8(*qz + 128), 0, static_cast<std::int32_t>(depth - 1)));
+                    layer0 = layer1 = static_cast<Word>(
+                        std::clamp(FloorQ8(*qz + 128), 0, static_cast<std::int32_t>(depth - 1)));
                 } else if (volume) {
                     const auto qz = TextureCoordinate(z, unnormalized ? 1 : depth);
                     if (!qz)
@@ -1010,7 +1008,7 @@ private:
                 if (seamless_cube) {
                     const auto fetch = [&](CubeTexture::TexelTap tap) {
                         return data[mip_offsets[level] +
-                            ((Mask{tap.layer} * h + tap.y) * w + tap.x) * 4 + component];
+                                    ((Mask{tap.layer} * h + tap.y) * w + tap.x) * 4 + component];
                     };
                     const auto average = [](Word a, Word b, Word c) -> std::optional<Word> {
                         if (!Float32::Finite(a) || !Float32::Finite(b) || !Float32::Finite(c))
@@ -1018,9 +1016,12 @@ private:
                         if (a == b && b == c)
                             return a;
                         constexpr Word third = 0x3eaaaaabu;
-                        const Word v = Float32::Fma(c, third,
+                        const Word v = Float32::Fma(
+                            c, third,
                             Float32::Fma(b, third,
-                                Float32::Evaluate(Float32::Function::Mul, a, third, 12), 12), 12);
+                                         Float32::Evaluate(Float32::Function::Mul, a, third, 12),
+                                         12),
+                            12);
                         return Float32::Finite(v) ? std::optional<Word>{v} : std::nullopt;
                     };
                     return CubeTexture::SampleSeamless(layer0, w, *qx, *qy, linear, fetch,

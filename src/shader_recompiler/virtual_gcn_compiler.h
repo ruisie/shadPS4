@@ -293,10 +293,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
-    if (offchip && (offchip->descriptor_sgpr > ScalarRegisters - 4 ||
-                    offchip->descriptor_sgpr % 4 ||
-                    (offchip->offset_sgpr && *offchip->offset_sgpr >= ScalarRegisters) ||
-                    (factor && factor->descriptor_sgpr == offchip->descriptor_sgpr)))
+    if (offchip &&
+        (offchip->descriptor_sgpr > ScalarRegisters - 4 || offchip->descriptor_sgpr % 4 ||
+         (offchip->offset_sgpr && *offchip->offset_sgpr >= ScalarRegisters) ||
+         (factor && factor->descriptor_sgpr == offchip->descriptor_sgpr)))
         return {CompileStatus::UnsupportedOperand, 0, {}};
     if (geometry_ring) {
         const auto& ring = *geometry_ring;
@@ -1801,9 +1801,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
                                inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
             if (offchip && sharp == offchip->descriptor_sgpr) {
-                const bool scalar_ok = offchip->offset_sgpr
-                    ? Scalar(inst.src[3]) && inst.src[3].code == *offchip->offset_sgpr
-                    : soffset && *soffset == 0;
+                const bool scalar_ok =
+                    offchip->offset_sgpr
+                        ? Scalar(inst.src[3]) && inst.src[3].code == *offchip->offset_sgpr
+                        : soffset && *soffset == 0;
                 if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen || !buf.offen ||
                     buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) ||
                     !Vector(b) || !Scalar(inst.src[2]) || !scalar_ok ||
@@ -1933,8 +1934,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
-                a.code >= VectorRegisters - (image.da ? 2u : 1u) -
-                              Word(explicit_mip || explicit_lod) ||
+                a.code >=
+                    VectorRegisters - (image.da ? 2u : 1u) - Word(explicit_mip || explicit_lod) ||
                 !image.dmask || dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
                 image.r128 || image.tfe || image.lwe || image.glc || image.slc)
                 return bad();
@@ -1948,7 +1949,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) |
                       (explicit_lod ? 32768u : 0u) |
                       (allow_interpolation && inst.opcode == Opcode::IMAGE_SAMPLE && !image.unrm
-                           ? 65536u : 0u) | (image.da ? 262144u : 0u) | (Mask{sampler} << 8)};
+                           ? 65536u
+                           : 0u) |
+                      (image.da ? 262144u : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:
@@ -1975,9 +1978,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
             if (offchip && sharp == offchip->descriptor_sgpr) {
                 const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORD;
-                const bool scalar_ok = offchip->offset_sgpr
-                    ? Scalar(inst.src[3]) && inst.src[3].code == *offchip->offset_sgpr
-                    : soffset && *soffset == 0;
+                const bool scalar_ok =
+                    offchip->offset_sgpr
+                        ? Scalar(inst.src[3]) && inst.src[3].code == *offchip->offset_sgpr
+                        : soffset && *soffset == 0;
                 if (atomic || inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen ||
                     !buf.offen || buf.addr64 || buf.lds || buf.tfe || buf.glc || buf.slc ||
                     !Vector(a) || !Vector(b) || !Scalar(inst.src[2]) || !scalar_ok ||
@@ -2210,8 +2214,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     // Binding slots cannot be reinterpreted across image and buffer kinds.
     const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;
     const Word offchip_mask = result.offchip_sgpr ? 1u << (*result.offchip_sgpr / 4) : 0;
-    if (offchip_mask & (factor_mask | result.buffer_mask | result.image_mask |
-                        (result.image_mask << 1)))
+    if (offchip_mask &
+        (factor_mask | result.buffer_mask | result.image_mask | (result.image_mask << 1)))
         return {CompileStatus::UnsupportedOperand, 0, {}};
     const Word ring_read = result.geometry_read_sgpr ? 1u << (*result.geometry_read_sgpr / 4) : 0;
     const Word ring_write =

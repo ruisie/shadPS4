@@ -512,7 +512,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
     const auto& ds = regs.depth_shader_control;
     const auto& vp = regs.viewport_control;
     const bool tess_geometry = regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHsEsGs;
-    const bool tessellated = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
+    const bool tessellated =
+        tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
     // Candidate adapter: bounded single-sample attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
@@ -1200,13 +1201,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             const bool extended = layered || volume;
             const u32 slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
             if (!sharp.Valid() || !sharp.Address() ||
-                (type != AmdGpu::ImageType::Color2D && !extended) ||
-                !slices || slices > 16384 || sharp.base_level || sharp.base_array ||
+                (type != AmdGpu::ImageType::Color2D && !extended) || !slices || slices > 16384 ||
+                sharp.base_level || sharp.base_array ||
                 (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
-                             sharp.width + 1, sharp.height + 1, slices))) ||
-                (array ? sharp.last_array + 1 != slices
-                       : cube ? sharp.NumViewLayers(true) != slices
-                              : sharp.last_array || sharp.NumLayers() != 1) ||
+                                               sharp.width + 1, sharp.height + 1, slices))) ||
+                (array  ? sharp.last_array + 1 != slices
+                 : cube ? sharp.NumViewLayers(true) != slices
+                        : sharp.last_array || sharp.NumLayers() != 1) ||
                 sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
                 sharp.interlaced || sharp.color_transform ||
                 sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
@@ -1214,8 +1215,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 return false;
             for (const auto& inst : program.code) {
                 if (inst.op == V::Op::ImageLoad2D && inst.b == sgpr &&
-                    ((!cube && bool(inst.imm & 262144u) != array) ||
-                     (cube && (inst.imm & 32u))))
+                    ((!cube && bool(inst.imm & 262144u) != array) || (cube && (inst.imm & 32u))))
                     return false;
             }
             ImageDesc desc(sharp, Shader::ImageResource{.is_array = layered});
@@ -1229,8 +1229,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             };
             u64 count = 0;
             for (u32 mip = 0; mip < levels; ++mip)
-                count += u64{std::max(1u, width >> mip)} * std::max(1u, height >> mip) *
-                         depth_at(mip);
+                count +=
+                    u64{std::max(1u, width >> mip)} * std::max(1u, height >> mip) * depth_at(mip);
             const u64 needed = (extended ? 4 : 2) + count * 4;
             const u64 remaining = max_bytes / 4 - result.storage.size();
             if (needed > remaining || !expected.guest_size ||
@@ -1322,8 +1322,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             if (!image.backing || image.info.guest_address != expected.guest_address ||
                 image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
                 image.info.resources.layers != (layered ? slices : 1u) ||
-                image.info.resources.levels != levels ||
-                image.info.num_samples != 1 || image.backing->num_samples != 1 ||
+                image.info.resources.levels != levels || image.info.num_samples != 1 ||
+                image.backing->num_samples != 1 ||
                 image.backing->image.image_ci.format != expected.pixel_format ||
                 image.info.pixel_format != expected.pixel_format)
                 return false;
@@ -1360,15 +1360,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 const auto* src = read.ref.mapped + copy.bufferOffset - read.ref.offset;
                 const u64 texel_count = u64{copy.imageExtent.width} * copy.imageExtent.height;
                 const u32 layers = copy.imageSubresource.layerCount * copy.imageExtent.depth;
-                const u64 layer_bytes = transfer_size(copy.imageExtent.width, copy.imageExtent.height);
+                const u64 layer_bytes =
+                    transfer_size(copy.imageExtent.width, copy.imageExtent.height);
                 for (u32 layer = 0; layer < layers; ++layer) {
                     const auto* layer_src = src + layer_bytes * layer;
                     if (compressed) {
-                        if (!Tex::DecodeImage(*compressed, copy.imageExtent.width,
-                                              copy.imageExtent.height,
-                                              std::span<const u8>{layer_src,
-                                                                  static_cast<size_t>(layer_bytes)},
-                                              std::span{result.storage}.subspan(dest, texel_count * 4)))
+                        if (!Tex::DecodeImage(
+                                *compressed, copy.imageExtent.width, copy.imageExtent.height,
+                                std::span<const u8>{layer_src, static_cast<size_t>(layer_bytes)},
+                                std::span{result.storage}.subspan(dest, texel_count * 4)))
                             return false;
                     } else if (bpp == 16) {
                         std::memcpy(result.storage.data() + dest, layer_src, texel_count * bpp);
@@ -1431,8 +1431,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             const u32 relative = patch.identity.patch % regs.ls_hs_config.num_patches;
             auto local = R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt,
                                              relative);
-            auto hull = R::BuildHullInputs(patch, hs_user, regs.ls_hs_config.hs_output_control_points,
-                                            0, relative);
+            auto hull = R::BuildHullInputs(patch, hs_user,
+                                           regs.ls_hs_config.hs_output_control_points, 0, relative);
             if (!local || !hull)
                 return false;
             local_inputs.push_back(std::move(*local));
@@ -1581,15 +1581,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
         }
     }
     const auto result =
-        tessellated ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters,
-                                                  vertex.resources, fragment, raster, merge,
-                                                  framebuffer, backend, false, bounds,
-                                                  geometry ? &geometry_stage : nullptr,
-                                                  regs.ls_hs_config.num_patches)
-        : geometry  ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
-                                                   merge, framebuffer, backend, bounds)
-                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
-                                             backend, bounds);
+        tessellated
+            ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters, vertex.resources,
+                                          fragment, raster, merge, framebuffer, backend, false,
+                                          bounds, geometry ? &geometry_stage : nullptr,
+                                          regs.ls_hs_config.num_patches)
+        : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
+                                                  merge, framebuffer, backend, bounds)
+                   : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
+                                            backend, bounds);
     if (result.status != R::DrawStatus::Success) {
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;

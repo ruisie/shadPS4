@@ -11,12 +11,12 @@ using Word = std::uint32_t;
 // Match the existing SPIR-V cube-as-2D-array path. This candidate profile
 // admits normalized face-local coordinates and integral guest face IDs only.
 constexpr bool ValidLayout(Word width, Word height, Word slices) {
-    return width != 0 && width <= 16384 && width == height && slices != 0 &&
-           slices <= 16384 && slices % 6 == 0;
+    return width != 0 && width <= 16384 && width == height && slices != 0 && slices <= 16384 &&
+           slices % 6 == 0;
 }
 constexpr bool FixCoordinates(Word& x, Word& y, Word& z, Word slices) {
-    if (!slices || slices > 16384 || slices % 6 || x < 0x3f800000u ||
-        x > 0x40000000u || y < 0x3f800000u || y > 0x40000000u || z > 0x47000000u)
+    if (!slices || slices > 16384 || slices % 6 || x < 0x3f800000u || x > 0x40000000u ||
+        y < 0x3f800000u || y > 0x40000000u || z > 0x47000000u)
         return false;
     const float face = std::bit_cast<float>(z);
     const Word encoded = static_cast<Word>(face);

@@ -19,15 +19,17 @@ struct EdgeFootprint {
     Word count{};
 };
 // Signed axis encodings (X=1, Y=2, Z=3). +X,-X,+Y,-Y,+Z,-Z.
-constexpr std::array<int, 6> Normal{1,-1,2,-2,3,-3};
-constexpr std::array<int, 6> AxisS{-3,3,1,1,1,-1};
-constexpr std::array<int, 6> AxisT{-2,-2,3,-3,-2,-2};
+constexpr std::array<int, 6> Normal{1, -1, 2, -2, 3, -3};
+constexpr std::array<int, 6> AxisS{-3, 3, 1, 1, 1, -1};
+constexpr std::array<int, 6> AxisT{-2, -2, 3, -3, -2, -2};
 constexpr Word Face(int normal) {
     return static_cast<Word>(2 * ((normal < 0 ? -normal : normal) - 1) + (normal < 0));
 }
 constexpr Word ProjectAxis(int axis, int source_normal, int tangent, Word at, Word size) {
-    if (axis == source_normal) return size - 1;
-    if (axis == -source_normal) return 0;
+    if (axis == source_normal)
+        return size - 1;
+    if (axis == -source_normal)
+        return 0;
     return axis == tangent ? at : size - 1 - at;
 }
 constexpr TexelTap AcrossEdge(Word layer, bool horizontal, bool high, Word at, Word size) {
@@ -41,55 +43,69 @@ constexpr TexelTap AcrossEdge(Word layer, bool horizontal, bool high, Word at, W
 }
 // The bilinear footprint can extend at most one texel beyond each edge.
 constexpr EdgeFootprint ResolveTap(Word layer, int x, int y, Word size) {
-    if (!size || size > 16384 || layer >= 16384 || x < -1 || y < -1 ||
-        x > static_cast<int>(size) || y > static_cast<int>(size)) return {};
+    if (!size || size > 16384 || layer >= 16384 || x < -1 || y < -1 || x > static_cast<int>(size) ||
+        y > static_cast<int>(size))
+        return {};
     const bool ox = x < 0 || x == static_cast<int>(size);
     const bool oy = y < 0 || y == static_cast<int>(size);
     const Word sx = x < 0 ? 0 : x >= static_cast<int>(size) ? size - 1 : static_cast<Word>(x);
     const Word sy = y < 0 ? 0 : y >= static_cast<int>(size) ? size - 1 : static_cast<Word>(y);
-    if (!ox && !oy) return {{{{layer,sx,sy},{},{}}},1};
-    if (ox && !oy) return {{{AcrossEdge(layer,true,x>=0,sy,size),{},{}}},1};
-    if (!ox && oy) return {{{AcrossEdge(layer,false,y>=0,sx,size),{},{}}},1};
-    EdgeFootprint out{{{{layer,sx,sy},AcrossEdge(layer,true,x>=0,sy,size),
-                        AcrossEdge(layer,false,y>=0,sx,size)}},3};
+    if (!ox && !oy)
+        return {{{{layer, sx, sy}, {}, {}}}, 1};
+    if (ox && !oy)
+        return {{{AcrossEdge(layer, true, x >= 0, sy, size), {}, {}}}, 1};
+    if (!ox && oy)
+        return {{{AcrossEdge(layer, false, y >= 0, sx, size), {}, {}}}, 1};
+    EdgeFootprint out{{{{layer, sx, sy},
+                        AcrossEdge(layer, true, x >= 0, sy, size),
+                        AcrossEdge(layer, false, y >= 0, sx, size)}},
+                      3};
     // Stable ordering makes a physical corner independent of the chosen face.
-    for (Word i=0;i<3;++i) for (Word j=i+1;j<3;++j) {
-        if (out.taps[j].layer < out.taps[i].layer) {
-            const auto tmp=out.taps[i]; out.taps[i]=out.taps[j]; out.taps[j]=tmp;
+    for (Word i = 0; i < 3; ++i)
+        for (Word j = i + 1; j < 3; ++j) {
+            if (out.taps[j].layer < out.taps[i].layer) {
+                const auto tmp = out.taps[i];
+                out.taps[i] = out.taps[j];
+                out.taps[j] = tmp;
+            }
         }
-    }
     return out;
 }
 // Q8 face coordinates are already normalized and scaled to the mip extent.
 // Callers supply their deterministic interpolation and corner reduction.
 template <typename Fetch, typename Lerp, typename Average>
-std::optional<Word> SampleSeamless(Word layer, Word size, int qx, int qy, bool linear,
-                                   Fetch fetch, Lerp lerp, Average average) {
-    if (!size || size > 16384 || layer >= 16384 || qx < 0 || qy < 0 ||
-        qx > int(size)*256 || qy > int(size)*256) return std::nullopt;
+std::optional<Word> SampleSeamless(Word layer, Word size, int qx, int qy, bool linear, Fetch fetch,
+                                   Lerp lerp, Average average) {
+    if (!size || size > 16384 || layer >= 16384 || qx < 0 || qy < 0 || qx > int(size) * 256 ||
+        qy > int(size) * 256)
+        return std::nullopt;
     if (!linear) {
-        const Word x = qx == int(size)*256 ? size-1 : Word(qx/256);
-        const Word y = qy == int(size)*256 ? size-1 : Word(qy/256);
-        return fetch(TexelTap{layer,x,y});
+        const Word x = qx == int(size) * 256 ? size - 1 : Word(qx / 256);
+        const Word y = qy == int(size) * 256 ? size - 1 : Word(qy / 256);
+        return fetch(TexelTap{layer, x, y});
     }
-    const auto floor_q8=[](int v) { return v>=0?v/256:-((-v+255)/256); };
-    const int ix=floor_q8(qx-128), iy=floor_q8(qy-128);
-    const Word fx=Word(qx-128-ix*256), fy=Word(qy-128-iy*256);
-    const auto tap=[&](int x,int y)->std::optional<Word> {
-        const auto f=ResolveTap(layer,x,y,size);
-        if(f.count==1) return fetch(f.taps[0]);
-        if(f.count!=3) return std::nullopt;
-        return average(fetch(f.taps[0]),fetch(f.taps[1]),fetch(f.taps[2]));
+    const auto floor_q8 = [](int v) { return v >= 0 ? v / 256 : -((-v + 255) / 256); };
+    const int ix = floor_q8(qx - 128), iy = floor_q8(qy - 128);
+    const Word fx = Word(qx - 128 - ix * 256), fy = Word(qy - 128 - iy * 256);
+    const auto tap = [&](int x, int y) -> std::optional<Word> {
+        const auto f = ResolveTap(layer, x, y, size);
+        if (f.count == 1)
+            return fetch(f.taps[0]);
+        if (f.count != 3)
+            return std::nullopt;
+        return average(fetch(f.taps[0]), fetch(f.taps[1]), fetch(f.taps[2]));
     };
-    const auto row=[&](int y)->std::optional<Word> {
-        auto a=tap(ix,y);
-        if(!a || !fx) return a;
-        auto b=tap(ix+1,y);
-        return b ? lerp(*a,*b,fx) : std::nullopt;
+    const auto row = [&](int y) -> std::optional<Word> {
+        auto a = tap(ix, y);
+        if (!a || !fx)
+            return a;
+        auto b = tap(ix + 1, y);
+        return b ? lerp(*a, *b, fx) : std::nullopt;
     };
-    auto top=row(iy);
-    if(!top || !fy) return top;
-    auto bottom=row(iy+1);
-    return bottom ? lerp(*top,*bottom,fy) : std::nullopt;
+    auto top = row(iy);
+    if (!top || !fy)
+        return top;
+    auto bottom = row(iy + 1);
+    return bottom ? lerp(*top, *bottom, fy) : std::nullopt;
 }
 } // namespace Shader::Virtual::CubeTexture
