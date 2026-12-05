@@ -30,7 +30,12 @@ void main() {
             texelFetch(depth_image, position, int(sample_index)).x;
 #else
         float value = texelFetch(depth_image, position, int(sample_index)).x;
+#ifdef DEPTH_UNORM16
+        values[pixel * params.samples + sample_index] =
+            uint(round(clamp(value, 0.0, 1.0) * 65535.0));
+#else
         values[pixel * params.samples + sample_index] = floatBitsToUint(value);
+#endif
 #endif
     }
 }

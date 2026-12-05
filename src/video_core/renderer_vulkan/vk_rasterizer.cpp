@@ -21,6 +21,8 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/virtual_color_samples_comp.h"
+#include "video_core/host_shaders/virtual_depth16_samples_comp.h"
+#include "video_core/host_shaders/virtual_depth16_write_frag.h"
 #include "video_core/host_shaders/virtual_depth_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth_write_frag.h"
 #include "video_core/host_shaders/virtual_stencil_samples_comp.h"
@@ -704,17 +706,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         ImageDesc desc(depth, view, db, 0, liverpool->last_db_extent);
         if (multisampled &&
-            ((desc.info.pixel_format != vk::Format::eD32Sfloat &&
-              desc.info.pixel_format != vk::Format::eD32SfloatS8Uint) ||
-             !instance.IsFormatSupported(desc.info.pixel_format,
-                                         vk::FormatFeatureFlagBits2::eSampledImage)))
+            !instance.IsFormatSupported(desc.info.pixel_format,
+                                        vk::FormatFeatureFlagBits2::eSampledImage))
             return false;
         u32 bytes_per_pixel;
         switch (desc.info.pixel_format) {
         case vk::Format::eD16Unorm:
         case vk::Format::eD16UnormS8Uint:
             merge.depth_format = F::DepthFormat::Unorm16;
-            bytes_per_pixel = 2;
+            bytes_per_pixel = multisampled ? 4u : 2u;
             break;
         case vk::Format::eD32Sfloat:
         case vk::Format::eD32SfloatS8Uint:
@@ -1816,6 +1816,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         for (const auto& plane : planes) {
             const bool depth = plane.aspect == vk::ImageAspectFlagBits::eDepth;
             const bool stencil = plane.aspect == vk::ImageAspectFlagBits::eStencil;
+            const bool depth16 = depth && merge.depth_format == F::DepthFormat::Unorm16;
             const vk::ImageViewUsageCreateInfo usage{.usage =
                                                          (depth || stencil) ? vk::ImageUsageFlagBits::eSampled
                                                                : vk::ImageUsageFlagBits::eStorage};
@@ -1830,6 +1831,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             auto kernel = std::make_unique<VirtualAttachmentSamples>();
             const auto module = stencil ? std::span<const u32>{VIRTUAL_STENCIL_SAMPLES_COMP}
+                                : depth16 ? std::span<const u32>{VIRTUAL_DEPTH16_SAMPLES_COMP}
                                 : depth ? std::span<const u32>{VIRTUAL_DEPTH_SAMPLES_COMP}
                                         : std::span<const u32>{VIRTUAL_COLOR_SAMPLES_COMP};
             if (kernel->Initialize(dev, get, limits, module, depth || stencil) != VK_SUCCESS ||
@@ -1842,7 +1844,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (writes_ms_depth(plane) || writes_ms_stencil(plane)) {
                 auto& writeback = stencil ? stencil_writeback : depth_writeback;
                 const auto write_module = stencil ? std::span<const u32>{VIRTUAL_STENCIL_WRITE_FRAG}
-                                                  : std::span<const u32>{VIRTUAL_DEPTH_WRITE_FRAG};
+                                          : depth16 ? std::span<const u32>{VIRTUAL_DEPTH16_WRITE_FRAG}
+                                                    : std::span<const u32>{VIRTUAL_DEPTH_WRITE_FRAG};
                 const vk::ImageViewUsageCreateInfo depth_usage{
                     .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment};
                 auto depth_view_info = view_info;
@@ -1957,7 +1960,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (writes_ms_depth(plane)) {
                 u32 previous;
                 std::memcpy(&previous, dst, sizeof(previous));
-                const auto depth = VirtualDepthWriteback::EncodeSample(previous, sample.depth);
+                const auto depth = VirtualDepthWriteback::EncodeSample(
+                    previous, sample.depth, merge.depth_format == F::DepthFormat::Unorm16);
                 if (!depth)
                     return false;
                 changed_ms_depth |= *depth != VirtualDepthWriteback::PreserveSample;

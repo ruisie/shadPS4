@@ -18,10 +18,13 @@ public:
     static constexpr std::uint32_t PreserveSample = 0xffffffffu;
 
     static constexpr std::optional<std::uint32_t> EncodeSample(std::uint32_t previous,
-                                                               std::uint32_t next) {
+                                                               std::uint32_t next,
+                                                               bool unorm16 = false) {
+        if (unorm16 && (previous > 0xffffu || next > 0xffffu))
+            return std::nullopt;
         if (next == previous)
             return PreserveSample;
-        if (next == 0 || (next >= 0x00800000u && next <= 0x3f800000u))
+        if (unorm16 || next == 0 || (next >= 0x00800000u && next <= 0x3f800000u))
             return next;
         return std::nullopt;
     }
@@ -53,8 +56,10 @@ public:
             size.height > limits.maxViewportDimensions[1] ||
             (samples != VK_SAMPLE_COUNT_2_BIT && samples != VK_SAMPLE_COUNT_4_BIT &&
              samples != VK_SAMPLE_COUNT_8_BIT) ||
-            (format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_D32_SFLOAT_S8_UINT) ||
-            (stencil_only && format != VK_FORMAT_D32_SFLOAT_S8_UINT) ||
+            (format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+             format != VK_FORMAT_D16_UNORM && format != VK_FORMAT_D16_UNORM_S8_UINT) ||
+            (stencil_only && format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+             format != VK_FORMAT_D16_UNORM_S8_UINT) ||
             !((stencil_only ? limits.framebufferStencilSampleCounts
                             : limits.framebufferDepthSampleCounts) & samples))
             return VK_ERROR_INITIALIZATION_FAILED;
