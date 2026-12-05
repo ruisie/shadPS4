@@ -7,13 +7,14 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include "shader_recompiler/virtual_texture_bptc.h"
 
 namespace Shader::Virtual::Texture {
 
 // Candidate normalized BC decoding. Endpoints and selectors are interpreted
 // in byte order, not host struct layout. Exact PS4 interpolation precision
 // remains an evidence gate; no host texture filter is used here.
-enum class BlockFormat { BC1Rgb, BC1Rgba, BC2, BC3, BC4U, BC4S, BC5U, BC5S };
+enum class BlockFormat { BC1Rgb, BC1Rgba, BC2, BC3, BC4U, BC4S, BC5U, BC5S, BC6U, BC6S, BC7 };
 using Texel = std::array<float, 4>;
 using Block = std::array<Texel, 16>;
 
@@ -89,6 +90,11 @@ inline bool DecodeBlock(BlockFormat format, std::span<const std::uint8_t> bytes,
     if (bytes.size() != BlockBytes(format))
         return false;
     switch (format) {
+    case BlockFormat::BC6U:
+    case BlockFormat::BC6S:
+        return Bptc::DecodeBC6H(bytes.first<16>(), out, format == BlockFormat::BC6S);
+    case BlockFormat::BC7:
+        return Bptc::DecodeBC7(bytes.first<16>(), out);
     case BlockFormat::BC1Rgb:
     case BlockFormat::BC1Rgba:
         DecodeColor(bytes, out, false, format == BlockFormat::BC1Rgba);

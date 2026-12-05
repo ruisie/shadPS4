@@ -1282,6 +1282,18 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
             case vk::Format::eBc5SnormBlock:
                 compressed = Tex::BlockFormat::BC5S;
                 break;
+            case vk::Format::eBc6HUfloatBlock:
+                compressed = Tex::BlockFormat::BC6U;
+                break;
+            case vk::Format::eBc6HSfloatBlock:
+                compressed = Tex::BlockFormat::BC6S;
+                break;
+            case vk::Format::eBc7SrgbBlock:
+                srgb = true;
+                [[fallthrough]];
+            case vk::Format::eBc7UnormBlock:
+                compressed = Tex::BlockFormat::BC7;
+                break;
             default:
                 return false;
             }
