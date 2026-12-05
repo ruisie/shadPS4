@@ -1472,7 +1472,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MED3_U32:
         case Opcode::V_MIN3_I32:
         case Opcode::V_MAX3_I32:
-        case Opcode::V_MED3_I32: {
+        case Opcode::V_MED3_I32:
+        case Opcode::V_CUBEID_F32:
+        case Opcode::V_CUBESC_F32:
+        case Opcode::V_CUBETC_F32:
+        case Opcode::V_CUBEMA_F32: {
             TernaryFunction fn{};
             switch (inst.opcode) {
             case Opcode::V_MAD_U32_U24:
@@ -1507,6 +1511,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_MED3_I32:
                 fn = TernaryFunction::MedS;
+                break;
+            case Opcode::V_CUBEID_F32:
+                fn = TernaryFunction::CubeFace;
+                break;
+            case Opcode::V_CUBESC_F32:
+                fn = TernaryFunction::CubeS;
+                break;
+            case Opcode::V_CUBETC_F32:
+                fn = TernaryFunction::CubeT;
+                break;
+            case Opcode::V_CUBEMA_F32:
+                fn = TernaryFunction::CubeMajor;
                 break;
             default:
                 return bad();

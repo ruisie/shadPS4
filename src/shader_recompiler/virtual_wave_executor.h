@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include "shader_recompiler/virtual_cube.h"
 #include "shader_recompiler/virtual_float32.h"
 
 namespace Shader::Virtual {
@@ -185,7 +186,20 @@ enum class TernaryFunction : unsigned {
     MinS,
     MaxS,
     MedS,
+    CubeFace,
+    CubeS,
+    CubeT,
+    CubeMajor,
 };
+static_assert(static_cast<Word>(TernaryFunction::CubeFace) == 11);
+static_assert(static_cast<Word>(TernaryFunction::CubeMajor) == 14);
+constexpr bool IsCubeFunction(TernaryFunction fn) {
+    return fn >= TernaryFunction::CubeFace && fn <= TernaryFunction::CubeMajor;
+}
+constexpr Cube::Function ToCubeFunction(TernaryFunction fn) {
+    return static_cast<Cube::Function>(static_cast<Word>(fn) -
+                                       static_cast<Word>(TernaryFunction::CubeFace));
+}
 constexpr Mask TernaryControl(TernaryFunction fn, OperandKind a, OperandKind b, OperandKind c,
                               Word value) {
     const Word control = static_cast<Word>(a) | (static_cast<Word>(b) << 2) |
@@ -193,6 +207,8 @@ constexpr Mask TernaryControl(TernaryFunction fn, OperandKind a, OperandKind b, 
     return Mask{value} | (Mask{control} << 32);
 }
 inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
+    if (IsCubeFunction(fn))
+        return Cube::Evaluate(ToCubeFunction(fn), a, b, c);
     const auto less = [fn](Word x, Word y) {
         return fn >= TernaryFunction::MinS
                    ? std::bit_cast<std::int32_t>(x) < std::bit_cast<std::int32_t>(y)
@@ -586,7 +602,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const auto fn = static_cast<TernaryFunction>(control >> 6);
-        if (!vr(i.dst) || fn > TernaryFunction::MedS || !OperandValid(ka, i.a) ||
+        if (!vr(i.dst) || fn > TernaryFunction::CubeMajor || !OperandValid(ka, i.a) ||
             !OperandValid(kb, i.b) || !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -594,6 +610,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (!OperandDefined(s, ka, i.a, active) || !OperandDefined(s, kb, i.b, active) ||
             !OperandDefined(s, kc, c, active))
             return Status::UndefinedInput;
+        // Validate the whole active wave before changing even one destination lane.
+        if (IsCubeFunction(fn)) {
+            for (Word lane = 0; lane < Width; ++lane) {
+                if ((active & LaneBit(lane)) &&
+                    !Cube::Valid(ToCubeFunction(fn), ReadOperand(s, ka, i.a, lane),
+                                 ReadOperand(s, kb, i.b, lane), ReadOperand(s, kc, c, lane)))
+                    return Status::UndefinedInput;
+            }
+        }
         for (Word lane = 0; lane < Width; ++lane) {
             if (active & LaneBit(lane)) {
                 s.SetVector(i.dst, lane,

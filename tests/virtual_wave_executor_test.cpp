@@ -54,5 +54,24 @@ int main() {
     const Instruction scalar_code[] = {{Op::SImm, 0, 0, 0, 0xffffffffu}, {Op::SImm, 1, 0, 0, 1},
         {Op::SAdd, 0, 0, 1}, {Op::BranchScc, 0, 0, 0, 5}, {Op::SImm, 0, 0, 0, 9}, {Op::Halt}};
     assert(Run(scalar, scalar_code, 10) == Status::Halted && scalar.sgpr[0] == 0 && scalar.scc);
+    // A bad active lane must not partially commit an aliased destination.
+    using K = OperandKind;
+    using T = TernaryFunction;
+    WaveState cube(64);
+    cube.exec = LaneBit(0) | LaneBit(63);
+    cube.SetVector(0, 0, 0x40000000u);
+    cube.SetVector(0, 63, 0xc0000000u);
+    cube.SetVector(1, 0, 0x3f800000u);
+    cube.SetVector(1, 63, 0x3f800000u);
+    cube.SetVector(2, 0, 0x3f000000u);
+    cube.SetVector(2, 63, 0x7fc00000u);
+    const Instruction face[] = {{Op::VectorTernary, 0, 0, 1,
+        TernaryControl(T::CubeFace, K::Vector, K::Vector, K::Vector, 2)}};
+    assert(Step(cube, face) == Status::UndefinedInput && cube.pc == 0);
+    assert(cube.vgpr[0][0] == 0x40000000u && cube.vgpr[0][63] == 0xc0000000u);
+    cube.SetVector(2, 63, 0x3f000000u);
+    assert(Step(cube, face) == Status::Advanced && cube.pc == 1);
+    assert(cube.vgpr[0][0] == 0 && cube.vgpr[0][63] == 0x3f800000u);
+    assert(cube.vector_defined[0] == cube.exec);
     std::cout << "virtual wave lane-state checks: " << checked << '\n';
 }

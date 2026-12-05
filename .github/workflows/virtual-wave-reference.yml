@@ -65,7 +65,7 @@ jobs:
           spirv-val --target-env vulkan1.1 virtual-merger.spv
       - name: CPU reference tests
         run: |
-          for test in workgroup_convergence virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger virtual_float32 fragment_clip_replay virtual_graphics_draw virtual_texture_srgb virtual_texture_bptc; do
+          for test in workgroup_convergence virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger virtual_float32 fragment_clip_replay virtual_graphics_draw virtual_texture_srgb virtual_texture_bptc virtual_cube; do
             g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/${test}_test.cpp -o "$test"
             "./$test"
           done

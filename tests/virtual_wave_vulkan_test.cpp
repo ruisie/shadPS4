@@ -1328,6 +1328,42 @@ int main(int argc, char** argv) {
         }
         assert(wave.vector_defined[2] == 0x8000000000000001ull);
     }
+    for (bool invalid : {false, true}) {
+        using K = OperandKind;
+        using T = TernaryFunction;
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        for (Word lane : {0u, 63u}) {
+            wave.SetVector(0, lane, lane == 0 ? 0x40000000u : 0xc0000000u);
+            wave.SetVector(1, lane, 0x3f800000u);
+            wave.SetVector(2, lane, invalid && lane == 63 ? 0x7fc00000u : 0x3f000000u);
+            wave.SetVector(3, lane, 0x12345678u);
+        }
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0x8000000000000001ull},
+            {Op::VectorTernary, 3, 0, 1,
+             TernaryControl(T::CubeFace, K::Vector, K::Vector, K::Vector, 2)},
+            {Op::VectorTernary, 4, 0, 1,
+             TernaryControl(T::CubeS, K::Vector, K::Vector, K::Vector, 2)},
+            {Op::VectorTernary, 5, 0, 1,
+             TernaryControl(T::CubeT, K::Vector, K::Vector, K::Vector, 2)},
+            {Op::VectorTernary, 0, 0, 1,
+             TernaryControl(T::CubeMajor, K::Vector, K::Vector, K::Vector, 2)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets,
+                          invalid ? Status::UndefinedInput : Status::Halted);
+        if (invalid) {
+            assert(wave.vgpr[3][0] == 0x12345678u && wave.vgpr[3][63] == 0x12345678u);
+            assert(wave.vector_defined[4] == 0);
+        } else {
+            assert(wave.vgpr[3][0] == 0 && wave.vgpr[3][63] == 0x3f800000u);
+            assert(wave.vgpr[4][0] == 0xbf000000u && wave.vgpr[4][63] == 0x3f000000u);
+            assert(wave.vgpr[5][0] == 0xbf800000u && wave.vgpr[5][63] == 0xbf800000u);
+            assert(wave.vgpr[0][0] == 0x40800000u && wave.vgpr[0][63] == 0xc0800000u);
+            assert(wave.vector_defined[3] == 0x8000000000000001ull);
+        }
+    }
     // Two descriptors overlap in guest memory. A write/atomic through one
     // must be visible to reads through the other descriptor.
     {
