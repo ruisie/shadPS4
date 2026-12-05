@@ -867,6 +867,30 @@ TEST_F(GcnTest, pack_integer_saturates_each_operand) {
     }
 }
 
+TEST_F(GcnTest, scalar_immediate_compare_extends_by_signedness) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto compare = [](OpcodeSOPK opcode) {
+        const std::array<u64, 3> instructions{
+            SOPK(opcode, SOperand7::S0, 0xffffu).Get(),
+            SOP2(OpcodeSOP2::S_CSELECT_B32, SOperand7::S1, SOperand8::Const1, SOperand8::Const0)
+                .Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S1).Get(),
+        };
+        return TranslateToSpirv(instructions);
+    };
+    const auto signed_spirv = compare(OpcodeSOPK::S_CMPK_EQ_I32);
+    const auto unsigned_spirv = compare(OpcodeSOPK::S_CMPK_EQ_U32);
+    for (u32 input : {0xffffu, 0xffffffffu}) {
+        const auto result_signed = runner->run<u32>(signed_spirv, std::array{input, 0u, 0u, 0u});
+        const auto result_unsigned =
+            runner->run<u32>(unsigned_spirv, std::array{input, 0u, 0u, 0u});
+        ASSERT_TRUE(result_signed.has_value());
+        ASSERT_TRUE(result_unsigned.has_value());
+        EXPECT_EQ(*result_signed, u32{input == 0xffffffffu});
+        EXPECT_EQ(*result_unsigned, u32{input == 0xffffu});
+    }
+}
+
 TEST_F(GcnTest, floor_f64_literal_is_high_dword) {
     auto runner = gcn_test::Runner::instance().value();
     if (!runner->supports_float64()) {

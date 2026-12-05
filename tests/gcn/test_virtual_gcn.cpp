@@ -622,3 +622,50 @@ TEST(VirtualGcn, DecodesSaturatingIntegerPack) {
     EXPECT_EQ(wave.vgpr[10][32], 0x7fff8000u);
     EXPECT_EQ(wave.vgpr[0][63], 0x12345678u);
 }
+
+TEST(VirtualGcn, DecodesScalarImmediateMoveAddAndCompare) {
+    using namespace Shader::Gcn;
+    const auto sopk = [](OpcodeSOPK op, u32 reg, u16 value) {
+        return 0xb0000000u | (static_cast<u32>(op) << 23) | (reg << 16) | value;
+    };
+    const auto compile = [](std::span<const u32> raw) {
+        GcnCodeSlice slice(raw.data(), raw.data() + raw.size());
+        GcnDecodeContext decoder;
+        std::vector<GcnInst> decoded;
+        while (!slice.atEnd())
+            decoded.push_back(decoder.decodeInstruction(slice));
+        return CompileVirtualProgram(decoded);
+    };
+    const auto move_add = compile(std::array{
+        sopk(OpcodeSOPK::S_MOVK_I32, 0, 0xffffu),
+        sopk(OpcodeSOPK::S_ADDK_I32, 1, 1u),
+        0xbf810000u,
+    });
+    ASSERT_TRUE(move_add);
+    WaveState wave(64);
+    wave.exec = 0;
+    wave.SetScalar(1, 0x7fffffffu);
+    ASSERT_EQ(Shader::Virtual::Run(wave, move_add.code, 3), Status::Halted);
+    EXPECT_EQ(wave.sgpr[0], 0xffffffffu);
+    EXPECT_EQ(wave.sgpr[1], 0x80000000u);
+    EXPECT_TRUE(wave.scc);
+
+    const std::array opcodes{
+        OpcodeSOPK::S_CMPK_EQ_I32, OpcodeSOPK::S_CMPK_LG_I32, OpcodeSOPK::S_CMPK_GT_I32,
+        OpcodeSOPK::S_CMPK_GE_I32, OpcodeSOPK::S_CMPK_LT_I32, OpcodeSOPK::S_CMPK_LE_I32,
+        OpcodeSOPK::S_CMPK_EQ_U32, OpcodeSOPK::S_CMPK_LG_U32, OpcodeSOPK::S_CMPK_GT_U32,
+        OpcodeSOPK::S_CMPK_GE_U32, OpcodeSOPK::S_CMPK_LT_U32, OpcodeSOPK::S_CMPK_LE_U32,
+    };
+    constexpr std::array expected{true,  false, false, true, false, true,
+                                  false, true,  true,  true, false, false};
+    for (std::size_t i = 0; i < opcodes.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto compare = compile(std::array{sopk(opcodes[i], 0, 0xffffu), 0xbf810000u});
+        ASSERT_TRUE(compare);
+        wave.pc = 0;
+        wave.halted = false;
+        ASSERT_EQ(Shader::Virtual::Run(wave, compare.code, 2), Status::Halted);
+        EXPECT_EQ(wave.scc, expected[i]);
+        EXPECT_EQ(wave.sgpr[0], 0xffffffffu);
+    }
+}

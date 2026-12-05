@@ -362,6 +362,19 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_BARRIER:
             op.op = Op::Barrier;
             break;
+        case Opcode::S_MOVK_I32:
+        case Opcode::S_ADDK_I32: {
+            if (!Scalar(dst))
+                return bad();
+            const auto immediate = static_cast<Word>(inst.control.sopk.simm);
+            if (inst.opcode == Opcode::S_MOVK_I32) {
+                op = {Op::SImm, dst.code, 0, 0, immediate};
+            } else {
+                op = {Op::ScalarAlu, dst.code, dst.code, immediate,
+                      AluControl(AluFunction::AddS, OperandKind::Scalar, OperandKind::Immediate)};
+            }
+            break;
+        }
         case Opcode::S_MOV_B32: {
             const auto imm = Immediate(a);
             const auto source_special = MaskWord(a), dest_special = MaskWord(dst);
@@ -722,6 +735,33 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             }
             break;
+        case Opcode::S_CMPK_EQ_I32:
+        case Opcode::S_CMPK_LG_I32:
+        case Opcode::S_CMPK_GT_I32:
+        case Opcode::S_CMPK_GE_I32:
+        case Opcode::S_CMPK_LT_I32:
+        case Opcode::S_CMPK_LE_I32:
+        case Opcode::S_CMPK_EQ_U32:
+        case Opcode::S_CMPK_LG_U32:
+        case Opcode::S_CMPK_GT_U32:
+        case Opcode::S_CMPK_GE_U32:
+        case Opcode::S_CMPK_LT_U32:
+        case Opcode::S_CMPK_LE_U32: {
+            const auto lhs = EncodeOperand(dst, false);
+            if (!lhs)
+                return bad();
+            const bool signed_compare = inst.opcode <= Opcode::S_CMPK_LE_I32;
+            const auto first = signed_compare ? Opcode::S_CMPK_EQ_I32 : Opcode::S_CMPK_EQ_U32;
+            const auto offset = static_cast<Word>(inst.opcode) - static_cast<Word>(first);
+            constexpr std::array<Word, 6> predicates{2, 5, 4, 6, 1, 3};
+            const auto immediate = signed_compare
+                                       ? static_cast<Word>(inst.control.sopk.simm)
+                                       : static_cast<std::uint16_t>(inst.control.sopk.simm);
+            op = {Op::ScalarCompare, 0, lhs->value, immediate,
+                  CompareControl(predicates[offset], signed_compare, false, lhs->kind,
+                                 OperandKind::Immediate)};
+            break;
+        }
         case Opcode::S_CMP_LT_I32:
         case Opcode::S_CMP_EQ_I32:
         case Opcode::S_CMP_LE_I32:
