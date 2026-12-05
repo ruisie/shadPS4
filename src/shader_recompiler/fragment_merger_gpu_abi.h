@@ -7,7 +7,7 @@
 
 namespace Shader::Fragment::GpuMerge {
 
-constexpr Raw AbiVersion = 1;
+constexpr Raw AbiVersion = 2;
 constexpr Raw ConfigWords = 137;
 constexpr Raw SampleWords = 36;
 constexpr Raw EventWords = 49;

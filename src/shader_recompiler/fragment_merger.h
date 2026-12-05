@@ -139,7 +139,67 @@ constexpr std::uint8_t ApplyStencil(StencilOp op, std::uint8_t old, const Stenci
 }
 
 enum class DepthFormat : std::uint8_t { None, Unorm16, Float32 };
-enum class ColorFormat : std::uint8_t { None, Unorm8, Srgb8, Float32 };
+enum class ColorFormat : std::uint8_t {
+    None, Unorm8, Srgb8, Float32, Unorm16, Float16, Unorm1010102, Snorm8, Snorm16
+};
+
+constexpr Raw ColorComponentMask(ColorFormat f, unsigned c) {
+    switch (f) {
+    case ColorFormat::None: return 0;
+    case ColorFormat::Unorm8:
+    case ColorFormat::Srgb8:
+    case ColorFormat::Snorm8: return 255;
+    case ColorFormat::Unorm16:
+    case ColorFormat::Float16:
+    case ColorFormat::Snorm16: return 65535;
+    case ColorFormat::Unorm1010102: return c == 3 ? 3u : 1023u;
+    case ColorFormat::Float32: return 0xffffffffu;
+    }
+    return 0;
+}
+
+constexpr bool ValidColorFormat(ColorFormat f) {
+    return static_cast<unsigned>(f) <= static_cast<unsigned>(ColorFormat::Snorm16);
+}
+
+// Integer binary32 -> binary16, round-to-nearest-even, with defined
+// subnormal, signed-zero and overflow behavior independent of host FP16.
+constexpr Raw RoundShiftEven(Raw v, unsigned shift) {
+    const Raw q = v >> shift;
+    const Raw rem = v & ((1u << shift) - 1u), half = 1u << (shift - 1);
+    return q + Raw(rem > half || (rem == half && (q & 1u)));
+}
+constexpr Raw EncodeHalf(float value) {
+    const Raw bits = std::bit_cast<Raw>(value);
+    const Raw sign = (bits >> 16) & 0x8000u;
+    const Raw exp = (bits >> 23) & 255u, frac = bits & 0x7fffffu;
+    if (exp == 255)
+        return sign | (frac ? 0x7e00u : 0x7c00u);
+    if (exp < 102)
+        return sign;
+    if (exp < 113)
+        return sign | RoundShiftEven(frac | 0x800000u, 126 - exp);
+    if (exp > 142)
+        return sign | 0x7c00u;
+    return sign | (((exp - 112u) << 10) + RoundShiftEven(frac, 13));
+}
+constexpr float DecodeHalf(Raw bits) {
+    const Raw sign = (bits & 0x8000u) << 16;
+    const Raw exp = (bits >> 10) & 31u;
+    Raw frac = bits & 1023u;
+    if (exp == 31)
+        return std::bit_cast<float>(sign | 0x7f800000u | (frac << 13));
+    if (exp)
+        return std::bit_cast<float>(sign | ((exp + 112u) << 23) | (frac << 13));
+    if (!frac)
+        return std::bit_cast<float>(sign);
+    Raw e = 113;
+    while (!(frac & 1024u)) {
+        frac <<= 1;
+        --e;
+    }
+    return std::bit_cast<float>(sign | (e << 23) | ((frac & 1023u) << 13));
+}
 enum class BlendFactor : std::uint8_t {
     Zero,
     One,
@@ -184,7 +244,8 @@ struct ColorTarget {
 
 constexpr bool SupportsGuestColorLogic(Raw rop3, ColorFormat format, bool blend,
                                        bool rop3_disabled) {
-    return rop3 == 0xccu || (format == ColorFormat::Unorm8 && !blend && !rop3_disabled &&
+    return rop3 == 0xccu || ((format == ColorFormat::Unorm8 || format == ColorFormat::Unorm16 ||
+                              format == ColorFormat::Unorm1010102) && !blend && !rop3_disabled &&
                              rop3 <= 0xffu && (rop3 >> 4) == (rop3 & 15u));
 }
 
@@ -363,7 +424,7 @@ inline bool ValidState(const MergerState& s) {
         return false;
     }
     for (const auto& t : s.targets) {
-        if (static_cast<unsigned>(t.format) > static_cast<unsigned>(ColorFormat::Float32) ||
+        if (!ValidColorFormat(t.format) ||
             (t.write_mask & ~15u) || !ValidEquation(t.rgb) || !ValidEquation(t.alpha) ||
             (t.blend && t.logic)) {
             return false;
@@ -394,11 +455,10 @@ inline bool ValidSample(const MergerState& s, const SampleState& sample) {
     }
     for (unsigned t = 0; t < TargetCount; ++t) {
         const auto f = s.targets[t].format;
-        if (f == ColorFormat::Unorm8 || f == ColorFormat::Srgb8) {
-            for (Raw v : sample.colors[t]) {
-                if (v > 255)
+        if (f != ColorFormat::None) {
+            for (unsigned c = 0; c < 4; ++c)
+                if (sample.colors[t][c] > ColorComponentMask(f, c))
                     return false;
-            }
         }
     }
     return true;
@@ -407,7 +467,17 @@ inline bool ValidSample(const MergerState& s, const SampleState& sample) {
 inline float DecodeColor(ColorFormat f, Raw v, unsigned c) {
     if (f == ColorFormat::Float32)
         return std::bit_cast<float>(v);
-    const float x = static_cast<float>(v) / 255.f;
+    if (f == ColorFormat::Float16)
+        return DecodeHalf(v);
+    const Raw mask = ColorComponentMask(f, c);
+    if (!mask)
+        return 0.f;
+    if (f == ColorFormat::Snorm8 || f == ColorFormat::Snorm16) {
+        const auto sign = (mask + 1u) >> 1;
+        const auto signed_value = static_cast<std::int32_t>(v ^ sign) - static_cast<std::int32_t>(sign);
+        return std::max(-1.f, static_cast<float>(signed_value) / float(sign - 1u));
+    }
+    const float x = static_cast<float>(v) / float(mask);
     if (f != ColorFormat::Srgb8 || c == 3)
         return x;
     return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
@@ -416,11 +486,20 @@ inline float DecodeColor(ColorFormat f, Raw v, unsigned c) {
 inline Raw EncodeColor(ColorFormat f, float x, unsigned c) {
     if (f == ColorFormat::Float32)
         return std::bit_cast<Raw>(x);
+    if (f == ColorFormat::Float16)
+        return EncodeHalf(x);
+    const Raw mask = ColorComponentMask(f, c);
+    if (f == ColorFormat::Snorm8 || f == ColorFormat::Snorm16) {
+        const float magnitude = std::floor(std::abs(std::clamp(x, -1.f, 1.f)) *
+                                           float(mask >> 1) + 0.5f);
+        const auto signed_value = static_cast<std::int32_t>(std::signbit(x) ? -magnitude : magnitude);
+        return static_cast<Raw>(signed_value) & mask;
+    }
     x = std::clamp(x, 0.f, 1.f);
     if (f == ColorFormat::Srgb8 && c != 3) {
         x = x <= 0.0031308f ? x * 12.92f : 1.055f * std::pow(x, 1.f / 2.4f) - 0.055f;
     }
-    return static_cast<Raw>(std::floor(std::clamp(x, 0.f, 1.f) * 255.f + 0.5f));
+    return static_cast<Raw>(std::floor(std::clamp(x, 0.f, 1.f) * float(mask) + 0.5f));
 }
 
 // ROP3 index is (brush << 2) | (source << 1) | destination.
@@ -642,8 +721,7 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
             Raw raw = EncodeColor(target.format, *value, c);
             if (target.logic) {
                 raw = Logic(target.rop3, raw, sample.colors[t][c], target.brush[c]);
-                if (target.format != ColorFormat::Float32)
-                    raw &= 255;
+                raw &= ColorComponentMask(target.format, c);
             }
             next.colors[t][c] = raw;
         }

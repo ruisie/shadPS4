@@ -67,19 +67,66 @@ uint encode_depth(uint format, float z) {
 float decode_depth(uint format, uint z) {
     return format == 1u ? float(z) / 65535.0 : uintBitsToFloat(z);
 }
+uint component_mask(uint format, uint c) {
+    if (format == 3u) return 0xffffffffu;
+    if (format == 4u || format == 5u || format == 8u) return 65535u;
+    if (format == 6u) return c == 3u ? 3u : 1023u;
+    if (format == 1u || format == 2u || format == 7u) return 255u;
+    return 0u;
+}
+uint round_shift_even(uint v, uint shift) {
+    uint q = v >> shift;
+    uint rem = v & ((1u << shift) - 1u), halfway = 1u << (shift - 1u);
+    return q + uint(rem > halfway || (rem == halfway && (q & 1u) != 0u));
+}
+uint encode_half(float value) {
+    uint bits = floatBitsToUint(value), sign_bit = (bits >> 16u) & 0x8000u;
+    uint exp = (bits >> 23u) & 255u, frac = bits & 0x7fffffu;
+    if (exp == 255u) return sign_bit | (frac != 0u ? 0x7e00u : 0x7c00u);
+    if (exp < 102u) return sign_bit;
+    if (exp < 113u) return sign_bit | round_shift_even(frac | 0x800000u, 126u - exp);
+    if (exp > 142u) return sign_bit | 0x7c00u;
+    return sign_bit | (((exp - 112u) << 10u) + round_shift_even(frac, 13u));
+}
+float decode_half(uint bits) {
+    uint sign_bit = (bits & 0x8000u) << 16u;
+    uint exp = (bits >> 10u) & 31u, frac = bits & 1023u;
+    if (exp == 31u) return uintBitsToFloat(sign_bit | 0x7f800000u | (frac << 13u));
+    if (exp != 0u) return uintBitsToFloat(sign_bit | ((exp + 112u) << 23u) | (frac << 13u));
+    if (frac == 0u) return uintBitsToFloat(sign_bit);
+    uint e = 113u;
+    while ((frac & 1024u) == 0u) { frac <<= 1u; --e; }
+    return uintBitsToFloat(sign_bit | (e << 23u) | ((frac & 1023u) << 13u));
+}
 float decode_color(uint format, uint bits, uint c) {
     if (format == 3u) return uintBitsToFloat(bits);
-    float x = float(bits) / 255.0;
+    if (format == 5u) return decode_half(bits);
+    uint mask = component_mask(format, c);
+    if (mask == 0u) return 0.0;
+    if (format == 7u || format == 8u) {
+        uint sign_bit = (mask + 1u) >> 1u;
+        int value = int(bits ^ sign_bit) - int(sign_bit);
+        return max(-1.0, float(value) / float(sign_bit - 1u));
+    }
+    float x = float(bits) / float(mask);
     if (format != 2u || c == 3u) return x;
     return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
 }
 uint encode_color(uint format, float x, uint c) {
     if (format == 3u) return floatBitsToUint(x);
+    if (format == 5u) return encode_half(x);
+    uint mask = component_mask(format, c);
+    if (format == 7u || format == 8u) {
+        precise float scaled = abs(clamp(x, -1.0, 1.0)) * float(mask >> 1u);
+        int magnitude = int(floor(scaled + 0.5));
+        return uint(x < 0.0 ? -magnitude : magnitude) & mask;
+    }
     x = clamp(x, 0.0, 1.0);
     if (format == 2u && c != 3u) {
         x = x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
     }
-    return uint(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5));
+    precise float scaled = clamp(x, 0.0, 1.0) * float(mask);
+    return uint(floor(scaled + 0.5));
 }
 uint logic_op(uint rop, uint src, uint dst, uint brush) {
     uint value = 0u;
@@ -197,7 +244,7 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
             uint bits = encode_color(color_format, value, c);
             if (flag(data[target + 1u], 3u)) {
                 bits = logic_op(data[target + 3u], bits, colors[t][c], data[target + 4u + c]);
-                if (color_format != 3u) bits &= 255u;
+                bits &= component_mask(color_format, c);
             }
             colors[t][c] = bits;
         }
@@ -211,7 +258,7 @@ void main() {
     uint dest = index * OUTPUT_WORDS;
     output_words[dest] = INVALID_STATE;
     uint length = uint(data.length());
-    if (params.version != 1u || params.reserved0 != 0u || params.reserved1 != 0u ||
+    if (params.version != 2u || params.reserved0 != 0u || params.reserved1 != 0u ||
         params.reserved2 != 0u || length < CONFIG_WORDS ||
         params.samples > (length - CONFIG_WORDS) / SAMPLE_WORDS) return;
     uint event_base = CONFIG_WORDS + params.samples * SAMPLE_WORDS;

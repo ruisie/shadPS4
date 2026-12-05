@@ -102,7 +102,7 @@ struct EqaaPixel {
     // cannot silently become fragment zero.
     std::optional<RawColor> Resolve(ColorFormat format) const {
         if (!Valid() || format == ColorFormat::None ||
-            static_cast<unsigned>(format) > static_cast<unsigned>(ColorFormat::Float32))
+            !ValidColorFormat(format))
             return std::nullopt;
         std::array<double, 4> total{};
         for (Raw c = 0; c < layout.coverage; ++c) {
@@ -110,8 +110,7 @@ struct EqaaPixel {
             if (!color)
                 return std::nullopt;
             for (Raw k = 0; k < 4; ++k) {
-                if ((format == ColorFormat::Unorm8 || format == ColorFormat::Srgb8) &&
-                    (*color)[k] > 255)
+                if ((*color)[k] > ColorComponentMask(format, k))
                     return std::nullopt;
                 const float value = DecodeColor(format, (*color)[k], k);
                 if (!std::isfinite(value))
