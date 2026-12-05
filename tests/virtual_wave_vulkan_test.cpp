@@ -972,6 +972,53 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for (std::size_t i = 0; i < base_fb.size(); ++i)
         assert(integrated_fb[i].colors[0] == base_fb[i].colors[0]);
 
+    const auto check_filter = [&](Word lod_flags, bool linear_mag, float lod, float dx,
+                                  Word lod_range, Word bias, bool expected_linear) {
+        WorkgroupState group(4, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[9] = lod_range;
+        user[10] = (linear_mag ? (1u << 20) : (1u << 22)) | bias;
+        for (Word sgpr = 0; sgpr < user.size(); ++sgpr)
+            wave.SetScalar(sgpr, user[sgpr]);
+        for (Word lane = 0; lane < 4; ++lane) {
+            wave.SetVector(0, lane, std::bit_cast<Word>(0.5f + ((lane & 1u) ? dx : 0.f)));
+            wave.SetVector(1, lane, std::bit_cast<Word>(0.5f));
+            wave.SetVector(2, lane, std::bit_cast<Word>(lod));
+        }
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 4, 0, 0, 15u | 16u | lod_flags | (8u << 8)},
+            {Op::Export, 0, 15, 1, 0x07060504u},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {image_bindings, texels});
+        assert(result);
+        const auto expected = expected_linear ? std::array{0.125f, 0.25f, 0.375f, 0.5f}
+                                              : std::array{0.25f, 0.5f, 0.75f, 1.f};
+        const auto expected_bits = std::bit_cast<std::array<Word, 4>>(expected);
+        assert(R::ReadTarget(*result, 4, 0, 0)->values == expected_bits);
+        auto snapshot = std::to_array(texels);
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, snapshot, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, snapshot, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) == Status::Halted);
+        for (Word component = 0; component < 4; ++component)
+            assert(wave.vgpr[4 + component][0] == expected_bits[component]);
+    };
+    constexpr Word explicit_lod = 32768u, implicit_lod = 65536u, level_zero = 128u;
+    constexpr Word max_one = 256u << 12;
+    check_filter(explicit_lod, false, -0.5f, 0, max_one, 0, false);
+    check_filter(explicit_lod, false, 0.f, 0, max_one, 0, false);
+    check_filter(explicit_lod, false, 0.5f, 0, max_one, 0, true);
+    check_filter(explicit_lod, false, 0.5f, 0, max_one, 0x4000u - 128u, false);
+    check_filter(explicit_lod, false, -0.5f, 0, max_one | 1u, 0, true);
+    check_filter(explicit_lod, false, 0.5f, 0, 0, 0, false);
+    check_filter(explicit_lod, true, 0.5f, 0, max_one, 0, false);
+    check_filter(level_zero, true, 1.f, 0, 0, 0, true);
+    check_filter(implicit_lod, false, 0.f, 0.25f, max_one, 0, false);
+    check_filter(implicit_lod, false, 0.f, 0.75f, max_one, 0, true);
+
     sampled_user[10]=1u<<26;
     for(auto& pixel:integrated_fb)pixel.depth=std::bit_cast<Word>(1.f);
     assert(R::ExecuteTessellatedTriangleDraw(plan,stage,lod_stage,draw_raster,merger,

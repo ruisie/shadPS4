@@ -172,4 +172,15 @@ user data. The indexed first-index field offsets the index-buffer snapshot and t
 vertex payload is copied to its SGPR as raw bits. The command never changes the live draw registers.
 Multi-record execution needs a transaction covering every subdraw before this adapter can admit it.
 
+#### Independent texel filters
+
+The normalized sampling adapter decodes the Sea Islands magnification and minification filter fields
+independently. Following Vulkan's texel filtering rule, it uses magnification for a sampler-clamped
+LOD of zero and minification for a positive one. The signed bias and sampler clamp precede this
+decision. The image's final mip index is clamped separately, so a single-level texture can still use
+its minification filter. A forced level-zero sample uses magnification. Implicit sampling computes
+quad gradients whenever filter selection needs them, even when mip selection is fixed. Cross-face
+cube gradients and unequal filters with unnormalized coordinates remain outside the admitted profile.
+The Q8 LOD boundary and the PS4 filtering rule still require hardware measurement.
+
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into the bounded direct triangle draw adapter. It executes the admitted vertex/fragment bytecode and late merger on Vulkan compute, with CPU primitive assembly, clipping and raster coverage. The initial adapter admits a single uncompressed RGBA8 attachment, single sampling, no depth/stencil, no blending, and no shader resource effects; indexed draws currently require 32-bit indices. The current guest-visible attachment is snapshotted before execution, and uploaded only after all private stages succeed. Rejected draws remain on the native path. This is a diagnostic compatibility candidate, not a proven PS4 topology or a performance path. Do not enable it by default without hardware differential evidence.

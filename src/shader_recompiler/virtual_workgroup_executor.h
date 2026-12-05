@@ -887,7 +887,7 @@ private:
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         std::int32_t lod_bias = 0;
-        bool linear = false, seamless_cube = false;
+        bool linear_mag = false, linear_min = false, seamless_cube = false;
         if (sampled) {
             for (Word k = 0; k < 4; ++k)
                 if (!wave.scalar_defined[sampler + k])
@@ -902,16 +902,20 @@ private:
             max_lod = (s1 >> 12) & 4095u;
             mip_filter = (s2 >> 26) & 3u;
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
-            // Same min/mag filter: avoid unverified minification boundary rules.
             if (clamp_x > 2 || clamp_y > 2 || (volume && clamp_z > 2) ||
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) ||
                 (!explicit_lod && !implicit_lod && (min_lod || lod_bias)) || min_lod > max_lod ||
-                (s2 & 0x300fc000u) || mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
+                (s2 & 0x300fc000u) || mag > 1 || min > 1 || (unnormalized && mag != min) ||
+                mip_filter > 2)
                 return Status::InvalidProgram;
-            linear = mag == 1;
+            linear_mag = mag == 1;
+            linear_min = min == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
         }
+        const bool select_texel_filter = linear_mag != linear_min && !min_lod && max_lod != 0;
+        const bool needs_implicit_lod =
+            implicit_lod && ((levels > 1 && mip_filter) || select_texel_filter);
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
@@ -945,7 +949,7 @@ private:
             // With a fixed face, subtracting 1 from each S/T coordinate
             // cancels in the Q8 gradient. Across faces the guest gradient
             // semantics are not certified; do not guess a mip level.
-            if (cube && implicit_lod && levels > 1 && mip_filter) {
+            if (cube && needs_implicit_lod) {
                 const Word first = lane & ~3u;
                 const Mask quad = Mask{15} << first;
                 if ((wave.valid & quad) != quad || (wave.vector_defined[inst.a] & quad) != quad ||
@@ -960,18 +964,19 @@ private:
                 }
             }
             Word lo_mip = mip, hi_mip = mip, blend = 0;
+            bool linear = linear_mag;
             if (explicit_lod || implicit_lod) {
-                const auto lod = explicit_lod
-                                     ? TextureCoordinate(wave.vgpr[inst.a + coords][lane], 1)
-                                     : (levels == 1 || !mip_filter
-                                            ? std::optional<std::int32_t>{0}
-                                            : QuadLodQ8(wave, inst.a, lane, base_width, base_height,
-                                                        volume ? slices : 0));
+                std::optional<std::int32_t> lod{0};
+                if (explicit_lod)
+                    lod = TextureCoordinate(wave.vgpr[inst.a + coords][lane], 1);
+                else if (needs_implicit_lod)
+                    lod = QuadLodQ8(wave, inst.a, lane, base_width, base_height, volume ? slices : 0);
                 if (!lod)
                     return Status::UndefinedInput;
                 const auto biased_lod =
                     std::clamp(*lod + lod_bias, static_cast<std::int32_t>(min_lod),
                                static_cast<std::int32_t>(max_lod));
+                linear = biased_lod > 0 ? linear_min : linear_mag;
                 const Word q = std::min(static_cast<Word>(biased_lod), (levels - 1) * 256);
                 if (mip_filter == 1)
                     lo_mip = hi_mip = std::min((q + 128) / 256, levels - 1);
