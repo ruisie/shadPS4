@@ -29,7 +29,7 @@ enum class Error {
     ShaderCreationFailed,
     BufferAllocationFailed,
     CommandSubmissionFailed,
-    PushConstantTooLarge,
+    UserDataTooLarge,
     OutputTooLarge,
     ExecutionFailed,
 };
@@ -46,23 +46,23 @@ public:
 
     std::expected<void, ErrorInfo> run_raw(
         std::span<const std::uint32_t> spirv,
-        std::span<const std::byte> push_constants,
+        std::span<const std::byte> user_data,
         std::span<std::byte> output,
         DispatchSize dispatch = {}
     );
 
-    template <typename OutputT, typename PushT>
+    template <typename OutputT, typename InputT>
     std::expected<OutputT, ErrorInfo> run(
         std::span<const std::uint32_t> spirv,
-        const PushT& push,
+        const InputT& input,
         DispatchSize dispatch = {}
     ) {
-        static_assert(std::is_trivially_copyable_v<PushT>);
+        static_assert(std::is_trivially_copyable_v<InputT>);
         static_assert(std::is_trivially_copyable_v<OutputT>);
         OutputT result{};
         auto r = run_raw(
             spirv,
-            {reinterpret_cast<const std::byte*>(&push), sizeof(PushT)},
+            {reinterpret_cast<const std::byte*>(&input), sizeof(InputT)},
             {reinterpret_cast<std::byte*>(&result), sizeof(OutputT)},
             dispatch
         );
