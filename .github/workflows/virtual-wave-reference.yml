@@ -67,6 +67,10 @@ jobs:
           spirv-val --target-env vulkan1.1 virtual-color-samples.spv
           glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_depth_samples.comp -o virtual-depth-samples.spv
           spirv-val --target-env vulkan1.1 virtual-depth-samples.spv
+          glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/fs_tri.vert -o fullscreen.vert.spv
+          spirv-val --target-env vulkan1.1 fullscreen.vert.spv
+          glslangValidator -V --target-env vulkan1.1 src/video_core/host_shaders/virtual_depth_write.frag -o virtual-depth-write.spv
+          spirv-val --target-env vulkan1.1 virtual-depth-write.spv
       - name: CPU reference tests
         run: |
           for test in workgroup_convergence virtual_wave_executor virtual_workgroup_executor virtual_wave_gpu_abi tessellation_replay fragment_quad fragment_merger virtual_float32 fragment_clip_replay virtual_graphics_draw virtual_texture_srgb virtual_texture_bptc virtual_cube virtual_cube_texture virtual_cube_edges virtual_bitfield virtual_integer_conversion virtual_float16; do
@@ -83,5 +87,5 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc -Iexternals/mesa_tessellator_reference tests/virtual_wave_vulkan_test.cpp src/shader_recompiler/tessellation_geometry.cpp tessellator.o -lvulkan -o virtual-wave-test
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
-          ./virtual-wave-test virtual-wave.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv
-          ./virtual-wave-test virtual-cooperative.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv
+          ./virtual-wave-test virtual-wave.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv fullscreen.vert.spv virtual-depth-write.spv
+          ./virtual-wave-test virtual-cooperative.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv fullscreen.vert.spv virtual-depth-write.spv

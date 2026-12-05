@@ -12,6 +12,7 @@
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_stage_replay.h"
 #include "video_core/renderer_vulkan/vk_virtual_attachment_samples.h"
+#include "video_core/renderer_vulkan/vk_virtual_depth_writeback.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
@@ -37,10 +38,14 @@ struct Device {
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     VkBool32 storage_msaa{};
+    bool depth_upload{};
 
     Device() {
+        std::uint32_t loader_version{};
+        Check(vkEnumerateInstanceVersion(&loader_version));
+        const auto api_version = std::min(loader_version, VK_API_VERSION_1_3);
         const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "virtual-wave-test",
-                                    1, nullptr, 0, VK_API_VERSION_1_1};
+                                    1, nullptr, 0, api_version};
         const VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app,
                                       0, nullptr, 0, nullptr};
         Check(vkCreateInstance(&ci, nullptr, &instance));
@@ -50,6 +55,7 @@ struct Device {
         std::vector<VkPhysicalDevice> devices(count);
         Check(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
         uint32_t family = 0;
+        bool graphics_queue = false;
         for (auto candidate : devices) {
             vkGetPhysicalDeviceProperties(candidate, &props);
             if (props.apiVersion < VK_API_VERSION_1_1) continue;
@@ -61,6 +67,7 @@ struct Device {
                 if (queues[f].queueCount && (queues[f].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
                     physical = candidate;
                     family = f;
+                    graphics_queue = (queues[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
                     break;
                 }
             }
@@ -77,7 +84,19 @@ struct Device {
         storage_msaa = supported.shaderStorageImageMultisample;
         VkPhysicalDeviceFeatures enabled{};
         enabled.shaderStorageImageMultisample = storage_msaa;
-        const VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci,
+        VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
+        dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        if (graphics_queue && api_version >= VK_API_VERSION_1_3 &&
+            props.apiVersion >= VK_API_VERSION_1_3 && supported.sampleRateShading) {
+            VkPhysicalDeviceFeatures2 extension_features{};
+            extension_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            extension_features.pNext = &dynamic;
+            vkGetPhysicalDeviceFeatures2(physical, &extension_features);
+            depth_upload = dynamic.dynamicRendering != 0;
+        }
+        enabled.sampleRateShading = depth_upload;
+        const VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                                     depth_upload ? &dynamic : nullptr, 0, 1, &qci,
                                      0, nullptr, 0, nullptr, &enabled};
         Check(vkCreateDevice(physical, &dci, nullptr, &device));
         vkGetDeviceQueue(device, family, 0, &queue);
@@ -1648,10 +1667,73 @@ static std::vector<Word> ReadSpirv(const char* path) {
     return spirv;
 }
 
-static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, bool depth) {
+static void TestDepthWriteback(Device& device, VkImage image, VkImageView view,
+                               VkImageSubresourceRange region, VkExtent2D extent,
+                               VkSampleCountFlagBits samples, std::span<const Word> vertex,
+                               std::span<const Word> fragment,
+                               Vulkan::VirtualAttachmentSamples& download, Buffer& readback) {
+    using Vulkan::VirtualDepthWriteback;
+    VirtualDepthWriteback upload;
+    Check(upload.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
+                            vertex, fragment, extent, samples));
+    const Word count = extent.width * extent.height * samples;
+    std::vector<Word> expected(count);
+    for (Word i = 0; i < count; ++i)
+        expected[i] = std::bit_cast<Word>(static_cast<float>(i + 1) / 512.f);
+    Buffer input(device, expected);
+    assert(!upload.BindBuffer({input.buffer, 0, sizeof(Word)}));
+    assert(upload.BindBuffer(input.Descriptor()));
+    const auto record = [&](VkCommandBuffer cmd) {
+        const auto depth_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        const VkImageMemoryBarrier to_depth{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, region};
+        const VkMemoryBarrier host_upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                          VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             depth_stage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 1, &host_upload, 0, nullptr, 1, &to_depth);
+        if (!upload.Record(cmd, view))
+            return false;
+        const VkImageMemoryBarrier to_read{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, region};
+        vkCmdPipelineBarrier(cmd, depth_stage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_read);
+        return download.Record(cmd, {extent.width, extent.height, samples, 0});
+    };
+    device.ExecuteKernel(record);
+    assert(std::equal(expected.begin(), expected.end(), readback.mapped));
+
+    for (Word i = 0; i < count; ++i) {
+        if ((i / samples + i % samples) % 3 == 0) {
+            expected[i] = std::bit_cast<Word>(1.f - static_cast<float>(i + 1) / 512.f);
+            input.mapped[i] = expected[i];
+        } else {
+            input.mapped[i] = VirtualDepthWriteback::PreserveSample;
+        }
+    }
+    device.ExecuteKernel(record);
+    assert(std::equal(expected.begin(), expected.end(), readback.mapped));
+    std::cout << "Multisample D32 writeback comparisons: " << 2 * count << '\n';
+}
+
+static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, bool depth,
+                                  std::span<const Word> vertex = {},
+                                  std::span<const Word> fragment = {}) {
     const auto format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
-    const VkImageUsageFlags usage = depth ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                                         : VK_IMAGE_USAGE_STORAGE_BIT;
+    const bool writeback = depth && !vertex.empty() && !fragment.empty() && device.depth_upload;
+    const VkImageUsageFlags usage =
+        depth ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    (writeback ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0)
+              : VK_IMAGE_USAGE_STORAGE_BIT;
     constexpr auto samples = VK_SAMPLE_COUNT_4_BIT;
     VkImageFormatProperties supported{};
     if ((!depth && !device.storage_msaa) ||
@@ -1727,6 +1809,11 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
         assert(std::equal(colors.begin(), colors.end(), buffer.mapped));
         std::cout << (depth ? "Multisample D32" : "Multisample RGBA8")
                   << " transfer comparisons: " << colors.size() << '\n';
+        if (writeback)
+            TestDepthWriteback(device, image, view, region, {width, height}, samples, vertex,
+                               fragment, transfer, buffer);
+        else if (!vertex.empty())
+            std::cout << "Multisample D32 writeback unavailable\n";
     }
     vkDestroyImageView(device.device, view, nullptr);
     vkDestroyImage(device.device, image, nullptr);
@@ -1734,7 +1821,7 @@ static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, b
 }
 
 int main(int argc, char** argv) {
-    assert(argc >= 4 && argc <= 6);
+    assert((argc >= 4 && argc <= 6) || argc == 8);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
     const auto merger_spirv = ReadSpirv(argv[3]);
@@ -1743,6 +1830,8 @@ int main(int argc, char** argv) {
         TestAttachmentSamples(device, ReadSpirv(argv[4]), false);
     if (argc == 6)
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true);
+    if (argc == 8)
+        TestAttachmentSamples(device, ReadSpirv(argv[5]), true, ReadSpirv(argv[6]), ReadSpirv(argv[7]));
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;
