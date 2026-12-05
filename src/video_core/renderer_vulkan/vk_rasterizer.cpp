@@ -1210,8 +1210,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                         : sharp.last_array || sharp.NumLayers() != 1) ||
                 sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
                 sharp.interlaced || sharp.color_transform ||
-                sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
                 sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
+                return false;
+            const auto swizzle = sharp.LoadSwizzle();
+            if (!V::Texture::CanSwizzleRgba32f(swizzle.raw))
                 return false;
             for (const auto& inst : program.code) {
                 if (inst.op == V::Op::ImageLoad2D && inst.b == sgpr &&
@@ -1364,11 +1366,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                     transfer_size(copy.imageExtent.width, copy.imageExtent.height);
                 for (u32 layer = 0; layer < layers; ++layer) {
                     const auto* layer_src = src + layer_bytes * layer;
+                    const auto rgba = std::span{result.storage}.subspan(dest, texel_count * 4);
                     if (compressed) {
                         if (!Tex::DecodeImage(
                                 *compressed, copy.imageExtent.width, copy.imageExtent.height,
                                 std::span<const u8>{layer_src, static_cast<size_t>(layer_bytes)},
-                                std::span{result.storage}.subspan(dest, texel_count * 4)))
+                                rgba))
                             return false;
                     } else if (bpp == 16) {
                         std::memcpy(result.storage.data() + dest, layer_src, texel_count * bpp);
@@ -1377,8 +1380,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                             result.storage[dest + i] =
                                 std::bit_cast<u32>(static_cast<float>(layer_src[i]) / 255.f);
                     }
-                    if (srgb && !Tex::LinearizeSrgbImage(
-                                    std::span{result.storage}.subspan(dest, texel_count * 4)))
+                    if ((srgb && !Tex::LinearizeSrgbImage(rgba)) ||
+                        !Tex::SwizzleRgba32f(rgba, swizzle.raw))
                         return false;
                     dest += texel_count * 4;
                 }

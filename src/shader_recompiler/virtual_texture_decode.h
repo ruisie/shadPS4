@@ -18,6 +18,39 @@ enum class BlockFormat { BC1Rgb, BC1Rgba, BC2, BC3, BC4U, BC4S, BC5U, BC5S, BC6U
 using Texel = std::array<float, 4>;
 using Block = std::array<Texel, 16>;
 
+// The normalized image component mapping uses one selector nibble per channel.
+constexpr bool CanSwizzleRgba32f(std::uint16_t mapping) {
+    for (unsigned component = 0; component < 4; ++component) {
+        const unsigned selector = (mapping >> (component * 4)) & 15u;
+        if (selector > 7 || selector == 2 || selector == 3)
+            return false;
+    }
+    return true;
+}
+
+inline bool SwizzleRgba32f(std::span<std::uint32_t> rgba, std::uint16_t mapping) {
+    if (rgba.size() % 4 != 0 || !CanSwizzleRgba32f(mapping))
+        return false;
+    if (mapping == 0x7654u)
+        return true;
+    std::array<unsigned, 4> selectors{};
+    for (unsigned component = 0; component < 4; ++component)
+        selectors[component] = (mapping >> (component * 4)) & 15u;
+    for (std::size_t offset = 0; offset < rgba.size(); offset += 4) {
+        const std::array<std::uint32_t, 8> source{0,
+                                                  std::bit_cast<std::uint32_t>(1.0f),
+                                                  0,
+                                                  0,
+                                                  rgba[offset],
+                                                  rgba[offset + 1],
+                                                  rgba[offset + 2],
+                                                  rgba[offset + 3]};
+        for (unsigned component = 0; component < 4; ++component)
+            rgba[offset + component] = source[selectors[component]];
+    }
+    return true;
+}
+
 constexpr unsigned BlockBytes(BlockFormat format) {
     switch (format) {
     case BlockFormat::BC1Rgb:
