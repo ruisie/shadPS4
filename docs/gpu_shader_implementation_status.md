@@ -4,7 +4,7 @@ Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 385 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 387 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 435 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
@@ -35,7 +35,7 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 | Design requirement | Current implementation | Open work |
 | --- | --- | --- |
 | Guest opcode semantics and lowering | `frontend/translate`, `virtual_gcn_compiler.h`, `virtual_wave_executor.h`, `virtual_wave_reference.comp` | Extend scalar 64-bit operations and vector rounding, conversion, FP16/FP64 coverage. Audit modifiers, SDWA/DPP, valid encodings and native fallbacks from the per-instruction ledger. |
-| Virtual texture sampling | `virtual_texture_decode.h`, `virtual_cube_texture.h`, `virtual_graphics_draw.h` | Verify cube derivative LOD and the minification boundary on PS4. Extend gather, comparison, custom and half-border modes, partial views, and cube gradients and offsets. Storage-image write and atomic mapping still require review. |
+| Virtual texture sampling | `virtual_texture_decode.h`, `virtual_cube_texture.h`, `virtual_graphics_draw.h` | Verify cube derivative LOD and the minification boundary on PS4. Extend gather beyond the admitted level-zero variants, comparison, custom and half-border modes, partial views, and cube gradients and offsets. Storage-image write and atomic mapping still require review. |
 | Memory and synchronization | `virtual_workgroup_executor.h`, `virtual_compute_inputs.h`, `emit_spirv_atomic.cpp` | Extend dynamic SRT, address resolution, GDS, alias and ordering rules, workgroup communication, 64-bit atomic fallbacks and off-chip LDS. Check each atomic against its guest operand and result contract. |
 | Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. Expand admitted stage I/O, effects and synchronization. |
 | Fragment coverage and output | `fragment_quad.h`, `fragment_merger.h`, `virtual_fragment_raster.comp`, `virtual_fragment_merger.comp` | Verify helper lanes, WQM, discard and output ordering. Extend point/line, multisample depth writes and stencil, sample shading, EQAA, target formats and feedback. |
@@ -128,6 +128,7 @@ failure. The execution environment denied creation of the Unix datagram socket u
 | Use the appropriate MSAA sample positions for each pixel in a quad | [089484ac](https://github.com/ruisie/shadPS4/commit/089484acc7dcca6bf2ff34f982677da530b1fba8) | Tests distinguish all four pixel positions and verify covered sample IDs along a triangle edge. Both Vulkan modes passed 862 full-state comparisons and the [differential workflow](https://github.com/ruisie/shadPS4/actions/runs/47524458510) passed. |
 | Compile both scalar bitfield mask operations for virtual waves | [96b9cb74](https://github.com/ruisie/shadPS4/commit/96b9cb74e0abf056e7d5dd6a2daad58178ea1502) | All 104 focused GCN tests passed. The bitfield and SAD suite passed 13,377,936 checks under ASan and UBSan with leak detection disabled in the sandbox. Both Vulkan modes passed 865 full-state comparisons, including cross-dword fields, operand masking, empty EXEC and preserved SCC. ABI version 49. |
 | Test read-only multisample D32 depth during virtual draws | [25294304](https://github.com/ruisie/shadPS4/commit/25294304194f25f75b8623a22c56f55766fadca0) | Four-sample Vulkan depth reads preserved all 308 expected values. Synthetic draw replay compared each sample against its own depth, updated only passing color samples and preserved depth. Both Vulkan execution modes passed 868 full-state comparisons. |
+| Gather one component from four level-zero texels, with optional offsets | [9864a1c0](https://github.com/ruisie/shadPS4/commit/9864a1c0cc0a116de3fa5793056c093080f83e0f) | Verified raw GCN decode, one-bit DMASK, four VGPR results with aliased coordinates, 2D array layers, tap order, signed offsets and fixed border substitution. Both Vulkan modes passed 871 full-state comparisons with Vulkan validation enabled. ABI version 50. |
 
 At `25294304`, the relinked Linux executable ran `shadps4 --help`. The local CTest run rebuilt
 the affected GPU binaries and recorded 623 passes, eight skips and one failure out of 632.
@@ -137,5 +138,11 @@ validation passed. The sequential Vulkan test also passed with `VK_LAYER_KHRONOS
 enabled. The [Virtual Wave Reference workflow](https://github.com/ruisie/shadPS4/actions/runs/47525467152)
 passed. The associated [Build and Release run](https://github.com/ruisie/shadPS4/actions/runs/47525467199)
 tracks the Linux, Windows and macOS build and test jobs for this revision.
+
+At `9864a1c0`, all 105 focused GCN tests passed. The relinked Linux executable ran CLI help.
+The local CTest rerun passed 624 cases and skipped eight with `NetLib.UnixDatagramSockets`
+excluded for the socket restriction above. The [Vulkan reference run](https://github.com/ruisie/shadPS4/actions/runs/47526490439)
+and the [cross-platform run](https://github.com/ruisie/shadPS4/actions/runs/47526490415)
+track GitHub verification of this code revision.
 
 The profiles and fallback conditions are described in the [detailed design](gpu_remaining_detailed_design.md#experimental-renderer-entry-point). Software Vulkan exercises the private draw stages, coverage, ordering and sample transfers. PM4 capture replay on PS4 and graphics results and performance on GTX 1660 Ti still require hardware access. EQAA in particular needs a verified mapping from coverage samples to stored fragments, including FMASK and the guest sample order. Exact guest wave assignment, texture precision and game regressions remain open.
