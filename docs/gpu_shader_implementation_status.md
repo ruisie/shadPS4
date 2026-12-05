@@ -4,7 +4,7 @@ Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 341 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 369 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 431 declared IR opcodes. Seven 64-bit buffer atomic operations added after the 424-opcode baseline now appear in both ledgers. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
@@ -48,9 +48,14 @@ The coverage and pass/fail records apply to the listed revisions. Virtual graphi
 
 Added virtual `V_CVT_F32_I32`, `V_CVT_F32_U32`, `V_CVT_I32_F32`, `V_CVT_U32_F32` and `V_CVT_F32_UBYTE0..3` through the existing FloatAlu path. Integer inputs bypass FP denormal flushing and finite checks; FP-to-integer conversion handles NaN, infinities, signed zero and saturation without undefined native casts. Integer-to-float uses the selected FP32 rounding mode. Signed saturation follows the candidate INT32_MIN/INT32_MAX profile; real PS4 exceptional-value behavior is not certified. ABI version 38. The eight added cases bring the virtual declaration count to 349 (from 341). The standalone integer conversion test passed 13,890,976 checks with GCC, Clang and ASan/UBSan. Decoder, CPU/Vulkan differential and complete emulator build tests remain to be confirmed on the new revision. Source reference: AMD Sea Islands ISA (2013), VOP1 conversion instructions, and CLRX GCN instruction reference. No claim of physical PS4 equivalence.
 
-At `8688e44a`, [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47483855976)
-and [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47483855960) completed
-successfully. The Sea Islands ISA describes negative signed overflow as `-max_int`, including for
+At `8688e44a`, the Linux, macOS and Windows build and test jobs in
+[Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47483855976), and the
+[Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47483855960) passed. The
+non-blocking [clang-format job](https://github.com/ruisie/shadPS4/actions/runs/47483855976/job/145560821269)
+failed. The repository check reproduced a clang-format 23 mismatch in the integer conversion helper,
+corrected by `8a2dcdd5`.
+
+The Sea Islands ISA describes negative signed overflow as `-max_int`, including for
 negative infinity. CLRX describes the lower saturation bound as `INT32_MIN`. A PS4 hardware
 comparison around `-2^31` is needed to resolve the discrepancy.
 
@@ -61,6 +66,8 @@ comparison around `-2^31` is needed to resolve the discrepancy.
 | Share binary16 widening with the BC6H decoder and add portable narrowing | `ac59d0c0` | 1,479,798 independent comparisons with GCC, Clang and GCC ASan/UBSan. Widening covers every binary16 bit pattern. Narrowing covers both signs, adjacent midpoints and four rounding directions. BC6H and BC7 regressions passed. |
 | Execute the three GCN half conversions in CPU and Vulkan virtual waves | `9c7c9edf` | Raw VOP1/VOP2/VOP3 tests and 789 CPU/Vulkan full-state comparisons per execution mode on lavapipe. The raster and merger SPIR-V modules and both wave variants passed `spirv-val`. ABI version 39. |
 | Lower native `V_CVT_PKRTZ_F16_F32` to integer operations | `eaacb0c2` | 85 GCN tests passed on lavapipe, including fixed RTZ packing with subnormals, overflow, signed zero and a NaN payload. |
+| Lower native `V_CVT_F16_F32` with the guest rounding mode | `9ba3392b` | Native Vulkan checks cover all four rounding modes, including ties, overflow, subnormal boundaries, signed zero and NaN. |
+| Widen native `V_CVT_F32_F16` without a Vulkan Float16 dependency | `f33f8b89` | Native Vulkan checks cover low-half selection, subnormals, signed zero, infinity, quieting a NaN, and VOP3 source sign modifiers. |
 
 The virtual path preserves half denormals and uses FP32 MODE rounding for `V_CVT_F16_F32`,
 following the GCN 1.0/1.1 candidate described in the
@@ -70,3 +77,21 @@ specifies fixed RTZ packing with SRC0 in the low half and SRC1 in the high half.
 are still needed to verify rounding control, NaN payloads and exception behavior. The virtual path
 accepts unmodified operands and requires register or explicit literal sources for half widening.
 SDWA, DPP, operand selection and other FP16 arithmetic remain open.
+
+## Integer packing, scalar immediates and data share (2026-12-05)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Saturate signed and unsigned 32-to-16-bit packs in native and virtual execution | `4d082d4a` | Native Vulkan, decoded GCN, and both virtual Vulkan modes cover saturation, operand order and aliasing. Both virtual modes passed 791 full-state comparisons on lavapipe. The serial run passed on retry after a cold software-GPU fence timeout. ABI version 40. |
+| Admit `S_MOVK_I32`, `S_ADDK_I32` and all twelve `S_CMPK` variants | `f90da14f` | Decoded GCN cases verify execution with empty EXEC, signed overflow into SCC, and all immediate predicates. Native Vulkan tests verify zero extension for unsigned comparisons and sign extension for signed comparisons. |
+| Decode and execute `DS_NOP` in both paths | `66522446` | Native Vulkan without allocated LDS and virtual execution with an undefined address VGPR passed. |
+
+The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 369 explicit
+virtual compiler cases still require individual operand and execution review. The remaining
+renderer coverage and host/guest verification requirements are listed above.
+
+The local Linux Release emulator built with Clang 19 and completed `shadps4 --help`.
+The full native and virtual GCN suite passed all 93 tests. CTest passed 612 tests and skipped
+eight with `NetLib.UnixDatagramSockets` excluded. That test fails in this environment, where
+`socket(AF_UNIX, SOCK_DGRAM)` returns `EPERM`. The repository's clang-format 23 check passed.
+No GTX 1660 Ti, PS4 hardware or game regression measurements were available for this revision.
