@@ -1149,6 +1149,73 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     assert(clamped_biases && R::ReadTarget(*clamped_biases, 4, 2, 0)->values == green);
     assert(!check_shader_bias(0, 1, false));
 
+    const auto check_texel_offset = [&](std::span<const Word> pixels, Word flags,
+                                       std::span<const Word> vaddr, Word sampler_flags,
+                                       std::optional<std::array<Word, 4>> expected,
+                                       Word address_modes = 0) {
+        const auto count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[8] = address_modes;
+        user[9] = 512u << 12;
+        user[10] = sampler_flags;
+        for (Word sgpr = 0; sgpr < user.size(); ++sgpr)
+            wave.SetScalar(sgpr, user[sgpr]);
+        for (Word reg = 0; reg < vaddr.size(); ++reg)
+            wave.SetVector(reg, 0, vaddr[reg]);
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 12, 0, 0, 15u | 16u | ImageTexelOffset | flags | (8u << 8)},
+            {Op::Export, 0, 15, 1, 0x0f0e0d0cu},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        assert(result.has_value() == expected.has_value());
+        if (expected)
+            assert(R::ReadTarget(*result, 1, 0, 0)->values == *expected);
+    };
+    constexpr Word quarter = 0x3e800000u, eighth = 0x3e000000u;
+    const std::array<Word, 4> white{one, one, one, one};
+    std::vector<Word> offset_pixels{2, 2};
+    for (const auto& color : {red, green, blue, white})
+        offset_pixels.insert(offset_pixels.end(), color.begin(), color.end());
+    const Word positive_x[] = {0xc0c0c001u, quarter, quarter};
+    const Word negative_y[] = {0x3f00, quarter, quarter};
+    const Word extreme_xy[] = {0x1f20, quarter, quarter};
+    check_texel_offset(offset_pixels, level_zero, positive_x, 0, green);
+    check_texel_offset(offset_pixels, level_zero, negative_y, 0, blue);
+    check_texel_offset(offset_pixels, level_zero, negative_y, 0, red, 2u << 3);
+    check_texel_offset(offset_pixels, level_zero, extreme_xy, 0, blue);
+    const Word linear_x[] = {1, half, quarter};
+    check_texel_offset(offset_pixels, level_zero, linear_x, (1u << 20) | (1u << 22),
+                       std::array{half, half, 0u, one});
+    check_texel_offset(offset_pixels, level_zero, std::span{positive_x}.first(2), 0, std::nullopt);
+
+    offset_pixels = {4, 1};
+    for (const auto& color : {red, green, blue, white, green, blue, white})
+        offset_pixels.insert(offset_pixels.end(), color.begin(), color.end());
+    const Word mip_offset[] = {1, eighth, half, half};
+    check_texel_offset(offset_pixels, explicit_lod, mip_offset, 2u << 26,
+                       std::array{0u, half, half, one});
+    const Word gradient_offset[] = {1, half, 0, 0, 0, eighth, half};
+    check_texel_offset(offset_pixels, ImageExplicitGradients, gradient_offset, 1u << 26, blue);
+
+    offset_pixels = {0x80000001u, 1, 2, 1};
+    for (const auto& color : {red, green})
+        offset_pixels.insert(offset_pixels.end(), color.begin(), color.end());
+    const Word positive_z[] = {1u << 16, half, half, quarter};
+    check_texel_offset(offset_pixels, level_zero | 262144u, positive_z, 0, red);
+    offset_pixels[3] = 2;
+    check_texel_offset(offset_pixels, level_zero, positive_z, 0, green);
+    offset_pixels[2] = 6;
+    offset_pixels[3] = 3;
+    offset_pixels.resize(4 + 6 * 4, 0);
+    check_texel_offset(offset_pixels, level_zero, positive_z, 0, std::nullopt);
+
     // Array layers remain constant across mips; volume depth shrinks.
     // Test integer loads, layer selection, dimension query, and Z interpolation.
     const auto check_extended = [&](Word kind) {

@@ -2123,17 +2123,32 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_SAMPLE_D:
         case Opcode::IMAGE_SAMPLE_L:
         case Opcode::IMAGE_SAMPLE_B:
-        case Opcode::IMAGE_SAMPLE_LZ: {
-            const bool explicit_mip = inst.opcode == Opcode::IMAGE_LOAD_MIP;
-            const bool explicit_lod = inst.opcode == Opcode::IMAGE_SAMPLE_L;
-            const bool explicit_gradients = inst.opcode == Opcode::IMAGE_SAMPLE_D;
-            const bool sample_bias = inst.opcode == Opcode::IMAGE_SAMPLE_B;
-            const bool sampled = inst.opcode != Opcode::IMAGE_LOAD && !explicit_mip;
+        case Opcode::IMAGE_SAMPLE_LZ:
+        case Opcode::IMAGE_SAMPLE_O:
+        case Opcode::IMAGE_SAMPLE_D_O:
+        case Opcode::IMAGE_SAMPLE_L_O:
+        case Opcode::IMAGE_SAMPLE_B_O:
+        case Opcode::IMAGE_SAMPLE_LZ_O: {
+            const auto opcode = inst.opcode;
+            const bool explicit_mip = opcode == Opcode::IMAGE_LOAD_MIP;
+            const bool explicit_lod =
+                opcode == Opcode::IMAGE_SAMPLE_L || opcode == Opcode::IMAGE_SAMPLE_L_O;
+            const bool explicit_gradients =
+                opcode == Opcode::IMAGE_SAMPLE_D || opcode == Opcode::IMAGE_SAMPLE_D_O;
+            const bool sample_bias =
+                opcode == Opcode::IMAGE_SAMPLE_B || opcode == Opcode::IMAGE_SAMPLE_B_O;
+            const bool level_zero =
+                opcode == Opcode::IMAGE_SAMPLE_LZ || opcode == Opcode::IMAGE_SAMPLE_LZ_O;
+            const bool offset =
+                opcode == Opcode::IMAGE_SAMPLE_O || opcode == Opcode::IMAGE_SAMPLE_D_O ||
+                opcode == Opcode::IMAGE_SAMPLE_L_O || opcode == Opcode::IMAGE_SAMPLE_B_O ||
+                opcode == Opcode::IMAGE_SAMPLE_LZ_O;
+            const bool sampled = opcode != Opcode::IMAGE_LOAD && !explicit_mip;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (image.da ? 3u : 2u) -
-                             Word(explicit_mip || explicit_lod || sample_bias) -
+                             Word(explicit_mip || explicit_lod || sample_bias) - Word(offset) -
                              (explicit_gradients ? 4u : 0u) ||
                 (explicit_gradients && image.unrm) ||
                 (sample_bias && (!allow_interpolation || image.unrm)) || !image.dmask ||
@@ -2146,16 +2161,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.image_mask |= 1u << (sharp / 4);
             op = {Op::ImageLoad2D, dst.code, a.code, sharp,
                   Mask(image.dmask) | (sampled ? 16u : 0u) | (sampled && image.unrm ? 32u : 0u) |
-                      (explicit_mip ? 64u : 0u) |
-                      (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) |
+                      (explicit_mip ? 64u : 0u) | (level_zero ? 128u : 0u) |
                       (explicit_lod ? 32768u : 0u) |
                       (allow_interpolation &&
-                               (inst.opcode == Opcode::IMAGE_SAMPLE || sample_bias) && !image.unrm
+                               (opcode == Opcode::IMAGE_SAMPLE ||
+                                opcode == Opcode::IMAGE_SAMPLE_O || sample_bias) &&
+                               !image.unrm
                            ? 65536u
                            : 0u) |
                       (image.da ? 262144u : 0u) |
                       (explicit_gradients ? ImageExplicitGradients : 0u) |
-                      (sample_bias ? ImageShaderLodBias : 0u) | (Mask{sampler} << 8)};
+                      (sample_bias ? ImageShaderLodBias : 0u) | (offset ? ImageTexelOffset : 0u) |
+                      (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

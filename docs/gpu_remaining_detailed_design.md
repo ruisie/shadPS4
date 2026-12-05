@@ -220,4 +220,15 @@ helper lanes and cubemap faces apply to the shifted coordinate registers. Nonfin
 biases reject the draw before attachment writes. Normalized fragment sampling is admitted. Other
 stages retain the existing native behavior.
 
+#### Packed texel offsets
+
+`IMAGE_SAMPLE_O`, `IMAGE_SAMPLE_D_O`, `IMAGE_SAMPLE_L_O`, `IMAGE_SAMPLE_B_O` and
+`IMAGE_SAMPLE_LZ_O` read the packed offset in the first VADDR register. The three signed six-bit
+fields start at bits 0, 8 and 16. Bias, explicit gradients and coordinates retain their order after
+that register. Each selected mip level scales the coordinates by its own dimensions and applies
+the same integer texel offset before address modes and filtering. Implicit gradients use the
+original sample coordinates. The Z offset affects 3D views, and array layer selection uses the
+original layer coordinate. Cubemap offset variants use the native path pending face-edge
+comparisons. [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
+
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into the bounded direct triangle draw adapter. It executes the admitted vertex/fragment bytecode and late merger on Vulkan compute, with CPU primitive assembly, clipping and raster coverage. The initial adapter admits a single uncompressed RGBA8 attachment, single sampling, no depth/stencil, no blending, and no shader resource effects; indexed draws currently require 32-bit indices. The current guest-visible attachment is snapshotted before execution, and uploaded only after all private stages succeed. Rejected draws remain on the native path. This is a diagnostic compatibility candidate, not a proven PS4 topology or a performance path. Do not enable it by default without hardware differential evidence.

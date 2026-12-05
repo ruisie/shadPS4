@@ -1290,7 +1290,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             for (const auto& inst : program.code) {
                 if (inst.op == V::Op::ImageLoad2D && inst.b == sgpr &&
                     ((!cube && bool(inst.imm & 262144u) != array) ||
-                     (cube && (inst.imm & (32u | V::ImageExplicitGradients)))))
+                     (cube &&
+                      (inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)))))
                     return false;
             }
             ImageDesc desc(sharp, Shader::ImageResource{.is_array = layered});

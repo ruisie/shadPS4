@@ -283,6 +283,49 @@ TEST(VirtualGcn, DecodesFragmentTextureBiasBeforeCoordinates) {
     EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
 }
 
+TEST(VirtualGcn, DecodesPackedTexelOffsetBeforeOtherTextureOperands) {
+    using namespace Shader::Gcn;
+    constexpr std::pair<Word, Word> cases[] = {
+        {48, 65536u},
+        {50, ImageExplicitGradients},
+        {52, 32768u},
+        {53, 65536u | ImageShaderLodBias},
+        {55, 128u},
+    };
+    for (const auto& [encoding, flags] : cases) {
+        SCOPED_TRACE(encoding);
+        const u32 raw[] = {0xf0000100u | (encoding << 18), 0x00400800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        const auto program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.code[0].op, Op::ImageLoad2D);
+        EXPECT_EQ(program.code[0].imm, 1u | 16u | ImageTexelOffset | flags | (8u << 8));
+        if (encoding != 55)
+            continue;
+
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < 12; ++sgpr)
+            wave.SetScalar(sgpr, sgpr < 8 ? sgpr + 1 : 0);
+        wave.SetVector(0, 0, 0x00003f01u);
+        wave.SetVector(1, 0, 0x3e800000u);
+        wave.SetVector(2, 0, 0x3f400000u);
+        Word data[] = {2, 2, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0};
+        RawBufferView bindings[] = {
+            {{1, 2, 3, 4}, data, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, data, 4, ResourceKind::ImageHigh},
+        };
+        ASSERT_EQ(group.Run(program.code, 4, std::span{bindings}), Status::Halted);
+        EXPECT_EQ(wave.vgpr[8][0], 20u);
+        decoded[0].src[0].code = 254;
+        EXPECT_FALSE(CompileVirtualProgram(decoded));
+        decoded[0].src[0].code = 253;
+        EXPECT_TRUE(CompileVirtualProgram(decoded));
+    }
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.

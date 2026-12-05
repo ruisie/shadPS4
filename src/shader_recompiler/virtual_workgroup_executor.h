@@ -836,9 +836,10 @@ private:
         const bool array_view = (inst.imm & 262144u) != 0;
         const bool explicit_gradients = (inst.imm & ImageExplicitGradients) != 0;
         const bool sample_bias = (inst.imm & ImageShaderLodBias) != 0;
+        const bool has_offset = (inst.imm & ImageTexelOffset) != 0;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= ImageShaderLodBias * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= ImageTexelOffset * 2u || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
@@ -888,11 +889,12 @@ private:
             (!cube && array_view != array) ||
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
-        if (cube && (unnormalized || explicit_gradients))
+        if (cube && (unnormalized || explicit_gradients || has_offset))
             return Status::InvalidProgram;
         const Word coords = query ? 1 : (extended ? 3 : 2);
         const Word derivative_count = explicit_gradients ? (volume ? 6u : 4u) : 0u;
-        const Word prefix = derivative_count + Word(sample_bias);
+        const Word modifiers = inst.a + Word(has_offset);
+        const Word prefix = derivative_count + Word(sample_bias) + Word(has_offset);
         const Word coordinate_reg = inst.a + prefix;
         const Word operands = prefix + coords + Word(explicit_mip || explicit_lod);
         if (inst.a > VectorRegisters - operands)
@@ -1002,7 +1004,7 @@ private:
                 if (explicit_lod)
                     lod = TextureCoordinate(wave.vgpr[coordinate_reg + coords][lane], 1);
                 else if (explicit_gradients)
-                    lod = ExplicitLodQ8(wave, inst.a, lane, base_width, base_height,
+                    lod = ExplicitLodQ8(wave, modifiers, lane, base_width, base_height,
                                         volume ? slices : 0);
                 else if (needs_implicit_lod)
                     lod = QuadLodQ8(wave, coordinate_reg, lane, base_width, base_height,
@@ -1010,7 +1012,7 @@ private:
                 if (!lod)
                     return Status::UndefinedInput;
                 if (sample_bias) {
-                    const auto bias = TextureCoordinate(wave.vgpr[inst.a][lane], 1);
+                    const auto bias = TextureCoordinate(wave.vgpr[modifiers][lane], 1);
                     if (!bias)
                         return Status::UndefinedInput;
                     *lod += *bias;
@@ -1028,13 +1030,20 @@ private:
                     blend = q % 256;
                 }
             }
+            const Word packed_offset = has_offset ? wave.vgpr[inst.a][lane] : 0;
+            const auto offset_q8 = [&](Word axis) {
+                const auto bits = static_cast<std::int32_t>((packed_offset >> (axis * 8)) & 63u);
+                return ((bits ^ 32) - 32) * 256;
+            };
             const auto sample_level = [&](Word level, Word component) -> std::optional<Word> {
                 const Word w = std::max(1u, base_width >> level);
                 const Word h = std::max(1u, base_height >> level);
-                const auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
-                const auto qy = TextureCoordinate(y, unnormalized ? 1 : h);
+                auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
+                auto qy = TextureCoordinate(y, unnormalized ? 1 : h);
                 if (!qx || !qy)
                     return std::nullopt;
+                *qx += offset_q8(0);
+                *qy += offset_q8(1);
                 const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
                 const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
                 const Word depth = depth_at(level);
@@ -1046,9 +1055,10 @@ private:
                     layer0 = layer1 = static_cast<Word>(
                         std::clamp(FloorQ8(*qz + 128), 0, static_cast<std::int32_t>(depth - 1)));
                 } else if (volume) {
-                    const auto qz = TextureCoordinate(z, unnormalized ? 1 : depth);
+                    auto qz = TextureCoordinate(z, unnormalized ? 1 : depth);
                     if (!qz)
                         return std::nullopt;
+                    *qz += offset_q8(2);
                     const auto iz = FloorQ8(*qz - (linear ? 128 : 0));
                     layer0 = AddressTexel(iz, depth, clamp_z);
                     layer1 = linear ? AddressTexel(iz + 1, depth, clamp_z) : layer0;
