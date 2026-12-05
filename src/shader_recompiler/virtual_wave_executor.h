@@ -708,6 +708,38 @@ constexpr Word SdwaWrite(Word old,Word value,Word sel,Word unused){
         result|=~LowMask(width+offset);
     return result;
 }
+constexpr bool WideInlineValid(Word code){
+    return (code>=128&&code<=208)||(code>=240&&code<=247);
+}
+constexpr Mask WideInline(Word code) {
+    if(code==128)return 0;
+    if(code<=192)return code-128;
+    if(code<=208)return Mask{0}-Mask{code-192};
+    constexpr Mask constants[]={0x3fe0000000000000ull,0xbfe0000000000000ull,
+        0x3ff0000000000000ull,0xbff0000000000000ull,0x4000000000000000ull,
+        0xc000000000000000ull,0x4010000000000000ull,0xc010000000000000ull};
+    return constants[code-240];
+}
+constexpr bool WideOperandValid(Word token,bool vector,bool float_modifiers=true) {
+    if(token>=(float_modifiers?1024u:256u))return false;
+    const Word reg=token&255u;
+    return vector?reg<VectorRegisters-1:reg<ScalarRegisters-1||WideInlineValid(reg);
+}
+inline bool WideOperandDefined(const WaveState& s,Word token,bool vector,Mask active) {
+    const Word reg=token&255u;
+    return vector?(s.vector_defined[reg]&active)==active&&
+                  (s.vector_defined[reg+1]&active)==active:
+           reg>=128|| (s.scalar_defined[reg]&&s.scalar_defined[reg+1]);
+}
+inline Mask ReadWideOperand(const WaveState& s,Word token,bool vector,Word lane) {
+    const Word reg=token&255u;
+    Mask value=vector?Mask{s.vgpr[reg][lane]}|(Mask{s.vgpr[reg+1][lane]}<<32):
+        reg>=128?WideInline(reg):Mask{s.sgpr[reg]}|(Mask{s.sgpr[reg+1]}<<32);
+    if(token&256u)value&=~Float64::Sign;
+    if(token&512u)value^=Float64::Sign;
+    return value;
+}
+
 inline constexpr Word ImageExplicitGradients = 1u << 19;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
@@ -1159,9 +1191,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const Word third=Word(i.imm),control=Word(i.imm>>32);
         const auto fn=static_cast<Fn>(control>>7);
         const bool av=(control&1u)!=0,bv=(control&2u)!=0,cv=(control&4u)!=0;
-        const auto valid_pair=[&](Word reg,bool vector){
-            return vector?reg<VectorRegisters-1:sp(reg);
-        };
+        const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
         if((division?fn>Fn::Fixup:control>=128u)||i.dst>=VectorRegisters-1||
            !valid_pair(i.a,av)||!valid_pair(i.b,bv)||!valid_pair(third,cv))
             return Status::InvalidProgram;
@@ -1169,15 +1199,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             if(division&&fn==Fn::Scale){s.vcc=0;s.vcc_defined=3;}
             return next();
         }
-        const auto defined=[&](Word reg,bool vector){
-            return vector?vd(reg,active)&&vd(reg+1,active):sd(reg)&&sd(reg+1);
-        };
+        const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
         if(!defined(i.a,av)||!defined(i.b,bv)||!defined(third,cv)||
            (division&&fn==Fn::Fmas&&s.vcc_defined!=3))return Status::UndefinedInput;
-        const auto read=[&](Word reg,bool vector,Word lane)->Mask{
-            return vector?Mask{s.vgpr[reg][lane]}|(Mask{s.vgpr[reg+1][lane]}<<32)
-                         :read_mask_source(reg);
-        };
+        const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
             if(division?!Float64::DivisionAdmissible(fn,x,y,z):
@@ -1204,14 +1229,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool wide=Float64::WideSource(fn),out=Float64::WideResult(fn);
         const bool vector=kind==OperandKind::Vector;
         if(i.b||i.imm>=8192u||fn>F::F64ToF32||!vr(i.dst)||(out&&i.dst>=VectorRegisters-1)||
-           !OperandValid(kind,i.a)||(wide&&!(vector?i.a<VectorRegisters-1:
-                         kind==OperandKind::Scalar&&sp(i.a))))return Status::InvalidProgram;
+           (wide?(!(vector||kind==OperandKind::Scalar)||!WideOperandValid(i.a,vector)):
+                  !OperandValid(kind,i.a)))return Status::InvalidProgram;
         if(!active)return next();
-        if(!OperandDefined(s,kind,i.a,active)||(wide&&!OperandDefined(s,kind,i.a+1,active)))
+        if(wide?!WideOperandDefined(s,i.a,vector,active):!OperandDefined(s,kind,i.a,active))
             return Status::UndefinedInput;
         const auto read=[&](Word lane)->Mask {
-            const Mask lo=ReadOperand(s,kind,i.a,lane);
-            return wide?lo|(Mask{ReadOperand(s,kind,i.a+1,lane)}<<32):lo;
+            return wide?ReadWideOperand(s,i.a,vector,lane):ReadOperand(s,kind,i.a,lane);
         };
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(lane);
@@ -1228,21 +1252,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::Float64Alu: {
         const auto fn=static_cast<Float64::Function>(i.imm&7u);
         const bool binary=fn<=Float64::Function::Mul,av=(i.imm&8u)!=0,bv=(i.imm&16u)!=0;
-        const auto valid_pair=[&](Word reg,bool vector){
-            return vector?reg<VectorRegisters-1:sp(reg);
-        };
+        const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
         if(i.imm>=512u||fn>Float64::Function::Reciprocal||i.dst>=VectorRegisters-1||
            !valid_pair(i.a,av)||(binary?!valid_pair(i.b,bv):(i.b||bv)))
             return Status::InvalidProgram;
         if(!active)return next();
-        const auto defined=[&](Word reg,bool vector){
-            return vector?vd(reg,active)&&vd(reg+1,active):sd(reg)&&sd(reg+1);
-        };
+        const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
         if(!defined(i.a,av)||(binary&&!defined(i.b,bv)))return Status::UndefinedInput;
-        const auto read=[&](Word reg,bool vector,Word lane)->Mask{
-            return vector?Mask{s.vgpr[reg][lane]}|(Mask{s.vgpr[reg+1][lane]}<<32)
-                         :read_mask_source(reg);
-        };
+        const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane))
             if(!Float64::Finite(read(i.a,av,lane))||
                (binary&&!Float64::Finite(read(i.b,bv,lane)))||
@@ -1258,21 +1275,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     }
     case Op::Float64Compare: {
         const bool av = (i.imm & 32u) != 0, bv = (i.imm & 64u) != 0;
-        const auto valid_pair = [&](Word reg, bool vector) {
-            return vector ? reg < VectorRegisters - 1 : sp(reg);
-        };
+        const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
         if (i.dst || i.imm >= 2048u || !valid_pair(i.a, av) || !valid_pair(i.b, bv))
             return Status::InvalidProgram;
-        const auto defined = [&](Word reg, bool vector) {
-            return vector ? vd(reg, active) && vd(reg + 1, active)
-                          : sd(reg) && sd(reg + 1);
-        };
+        const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
         if (active && (!defined(i.a, av) || !defined(i.b, bv)))
             return Status::UndefinedInput;
-        const auto read = [&](Word reg, bool vector, Word lane) -> Mask {
-            return vector ? Mask{s.vgpr[reg][lane]} | (Mask{s.vgpr[reg+1][lane]} << 32)
-                          : read_mask_source(reg);
-        };
+        const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         Mask predicate = 0;
         for (Word lane = 0; lane < Width; ++lane)
             if ((active & LaneBit(lane)) &&

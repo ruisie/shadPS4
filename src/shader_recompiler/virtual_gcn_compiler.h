@@ -281,6 +281,29 @@ struct OffchipPatchTarget {
     bool writable{};
 };
 
+// Wide sources retain the raw pair or inline-constant identity. Integer
+// constants are sign-extended, floating constants use their binary64 bits.
+struct EncodedWideOperand { Word token{}; bool vector{}; };
+inline std::optional<EncodedWideOperand> EncodeWideOperand(Gcn::InstOperand src,
+                                                           bool float_modifiers=true) {
+    using namespace Detail;
+    using F=Gcn::OperandField;
+    const Word modifier=(Word(src.input_modifier.abs)<<8)|(Word(src.input_modifier.neg)<<9);
+    if(!float_modifiers&&modifier)return std::nullopt;
+    src.input_modifier.abs=false;src.input_modifier.neg=false;
+    if(Vector(src)&&src.code<VectorRegisters-1)
+        return EncodedWideOperand{src.code|modifier,true};
+    if(Pair(src))return EncodedWideOperand{src.code|modifier,false};
+    if(!Plain(src))return std::nullopt;
+    if(src.field==F::ConstZero)return EncodedWideOperand{128u|modifier,false};
+    if(src.field==F::SignedConstIntPos||src.field==F::SignedConstIntNeg||
+       (src.field>=F::ConstFloatPos_0_5&&src.field<=F::ConstFloatNeg_4_0)) {
+        if(WideInlineValid(src.code))return EncodedWideOperand{src.code|modifier,false};
+    }
+    // The arbitrary 32-bit literal form needs a separate operand kind.
+    return std::nullopt;
+}
+
 // Shared selection for DPP and SDWA. Arithmetic with condition-code
 // side effects is not silently treated as a flag-free operation.
 inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode) {
@@ -1083,23 +1106,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_CMPX_NEQ_F64:
         case Opcode::V_CMPX_NLT_F64:
         case Opcode::V_CMPX_TRU_F64: {
-            // Plain register pairs only; inline FP64 constants and modifiers
-            // require width-aware decoding.
-            const auto pair_kind = [](const Gcn::InstOperand& src) -> std::optional<Word> {
-                if (Vector(src) && src.code < VectorRegisters - 1)
-                    return 1u;
-                if (Pair(src))
-                    return 0u;
-                return std::nullopt;
-            };
-            const auto lhs = pair_kind(a), rhs = pair_kind(b);
+            const auto lhs=EncodeWideOperand(a),rhs=EncodeWideOperand(b);
             if (!fp64_mode || *fp64_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC ||
                 !lhs || !rhs || inst.dst[1].field != F::VccLo)
                 return bad();
             const Word predicate =
                 static_cast<Word>(inst.opcode) - static_cast<Word>(Opcode::V_CMP_F_F64);
-            op = {Op::Float64Compare, 0, a.code, b.code,
-                  Mask{predicate} | (Mask{*lhs} << 5) | (Mask{*rhs} << 6) |
+            op = {Op::Float64Compare, 0, lhs->token, rhs->token,
+                  Mask{predicate} | (Mask{lhs->vector} << 5) | (Mask{rhs->vector} << 6) |
                       (Mask{*fp64_mode} << 7)};
             break;
         }
@@ -1887,33 +1901,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             using Fn=Float64::DivisionFunction;
             const auto fn=inst.opcode==Opcode::V_DIV_SCALE_F64?Fn::Scale:
                           inst.opcode==Opcode::V_DIV_FMAS_F64?Fn::Fmas:Fn::Fixup;
-            const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
-                if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
-                if(Pair(src))return 0u;
-                return std::nullopt;
-            };
-            const auto lhs=pair_kind(a),rhs=pair_kind(b),third=pair_kind(inst.src[2]);
+            const auto lhs=EncodeWideOperand(a),rhs=EncodeWideOperand(b),third=EncodeWideOperand(inst.src[2]);
             if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
                !lhs||!rhs||!third||
                (fn==Fn::Scale&&inst.dst[1].field!=F::VccLo))return bad();
-            const Word control=*lhs|(*rhs<<1)|(*third<<2)|(*fp64_mode<<3)|
+            const Word control=Word(lhs->vector)|(Word(rhs->vector)<<1)|(Word(third->vector)<<2)|(*fp64_mode<<3)|
                                (static_cast<Word>(fn)<<7);
-            op={Op::Float64Divide,dst.code,a.code,b.code,
-                Mask{inst.src[2].code}|(Mask{control}<<32)};
+            op={Op::Float64Divide,dst.code,lhs->token,rhs->token,
+                Mask{third->token}|(Mask{control}<<32)};
             break;
         }
         case Opcode::V_FMA_F64: {
-            const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
-                if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
-                if(Pair(src))return 0u;
-                return std::nullopt;
-            };
-            const auto lhs=pair_kind(a),rhs=pair_kind(b),third=pair_kind(inst.src[2]);
+            const auto lhs=EncodeWideOperand(a),rhs=EncodeWideOperand(b),third=EncodeWideOperand(inst.src[2]);
             if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
                !lhs||!rhs||!third)return bad();
-            const Word control=*lhs|(*rhs<<1)|(*third<<2)|(*fp64_mode<<3);
-            op={Op::Float64Fma,dst.code,a.code,b.code,
-                Mask{inst.src[2].code}|(Mask{control}<<32)};
+            const Word control=Word(lhs->vector)|(Word(rhs->vector)<<1)|(Word(third->vector)<<2)|(*fp64_mode<<3);
+            op={Op::Float64Fma,dst.code,lhs->token,rhs->token,
+                Mask{third->token}|(Mask{control}<<32)};
             break;
         }
         case Opcode::V_FMA_F32: {
@@ -1956,10 +1960,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           inst.opcode==Opcode::V_CVT_U32_F64?Fn::F64ToU32:Fn::F64ToF32;
             if(!fp32_mode||*fp32_mode>15||!fp64_mode||*fp64_mode>15||!Vector(dst)||
                (Float64::WideResult(fn)&&dst.code>=VectorRegisters-1))return bad();
-            auto src=EncodeOperand(a,true);
+            std::optional<EncodedOperand> src;
+            if(Float64::WideSource(fn)){
+                const auto wide=EncodeWideOperand(a);
+                if(wide)src=EncodedOperand{wide->vector?OperandKind::Vector:OperandKind::Scalar,
+                                           wide->token};
+            }else src=EncodeOperand(a,true);
             if(!src)return bad();
-            if(Float64::WideSource(fn)&&
-               !((Vector(a)&&a.code<VectorRegisters-1)||Pair(a)))return bad();
             op={Op::Float64Convert,dst.code,src->value,0,
                 static_cast<Mask>(fn)|(static_cast<Mask>(src->kind)<<3)|
                 (Mask{*fp32_mode}<<5)|(Mask{*fp64_mode}<<9)};
@@ -2063,17 +2070,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           inst.opcode==Opcode::V_CEIL_F64?Fn::Ceil:
                           inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:
                           inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:Fn::RoundEven;
-            const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
-                if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
-                if(Pair(src))return 0u;
-                return std::nullopt;
-            };
             const bool binary=fn<=Fn::Mul;
-            const auto lhs=pair_kind(a),rhs=binary?pair_kind(b):std::optional<Word>{0};
+            const auto lhs=EncodeWideOperand(a),rhs=binary?EncodeWideOperand(b):
+                std::optional{EncodedWideOperand{}};
             if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
                !lhs||!rhs)return bad();
-            op={Op::Float64Alu,dst.code,a.code,binary?b.code:0u,
-                static_cast<Mask>(fn)|(Mask{*lhs}<<3)|(Mask{*rhs}<<4)|(Mask{*fp64_mode}<<5)};
+            op={Op::Float64Alu,dst.code,lhs->token,rhs->token,
+                static_cast<Mask>(fn)|(Mask{lhs->vector}<<3)|(Mask{rhs->vector}<<4)|(Mask{*fp64_mode}<<5)};
             break;
         }
         case Opcode::V_ADD_F32:
