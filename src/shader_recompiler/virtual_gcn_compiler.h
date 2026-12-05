@@ -47,7 +47,7 @@ inline bool Plain(const Gcn::InstOperand& op) {
            !op.input_modifier.sext && !op.output_modifier.clamp &&
            op.output_modifier.multiplier == 0.f && !op.op_sel.op_sel && !op.op_sel.op_sel_hi &&
            op.sdwa_dst == Gcn::SdwaDstUnused::Invalid &&
-           op.sdwa_sel == Gcn::SdwaSelector::Invalid && !op.dpp;
+           op.sdwa_sel == Gcn::SdwaSelector::Invalid && !op.dpp && !op.sdwa;
 }
 
 inline bool Scalar(const Gcn::InstOperand& op) {
@@ -366,6 +366,36 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return CompileResult{CompileStatus::UnsupportedOperand, pcs[index], {}};
         };
         Instruction op{};
+        if(a.sdwa){
+            const auto fn=DecodeModifierFunction(inst.opcode);
+            if(!fn||ModifierFloat(*fn)||
+               (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
+                                  inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
+            const bool unary=ModifierUnary(*fn);
+            auto x=a,y=b,z=dst;
+            const Word s0=static_cast<Word>(x.sdwa_sel),
+                s1=unary?6u:static_cast<Word>(y.sdwa_sel),
+                ds=static_cast<Word>(z.sdwa_sel),unused=static_cast<Word>(z.sdwa_dst);
+            if(s0>6||s1>6||ds>6||unused>2)return bad();
+            const bool sx=x.input_modifier.sext,sy=!unary&&y.input_modifier.sext;
+            const auto clear=[](Gcn::InstOperand& src){
+                src.sdwa=false;
+                src.sdwa_sel=Gcn::SdwaSelector::Invalid;
+                src.sdwa_dst=Gcn::SdwaDstUnused::Invalid;
+                src.input_modifier.sext=false;
+            };
+            clear(x);clear(y);clear(z);
+            const auto lhs=EncodeOperand(x,true);
+            const auto rhs=unary?std::optional{EncodedOperand{OperandKind::Immediate,0}}:
+                                 EncodeOperand(y,true);
+            if(!Vector(z)||!lhs||!rhs)return bad();
+            op={Op::SdwaAlu,z.code,lhs->value,rhs->value,
+                static_cast<Mask>(*fn)|(static_cast<Mask>(lhs->kind)<<5)|
+                (static_cast<Mask>(rhs->kind)<<7)|(Mask{s0}<<9)|(Mask{s1}<<12)|
+                (Mask{ds}<<15)|(Mask{sx}<<18)|(Mask{sy}<<19)|(Mask{unused}<<20)};
+            result.code.push_back(op);
+            continue;
+        }
         if(a.dpp){
             const auto fn=DecodeModifierFunction(inst.opcode);
             const auto& dp=*a.dpp;

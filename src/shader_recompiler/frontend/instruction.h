@@ -90,6 +90,7 @@ struct InstOperand {
     SdwaSelector sdwa_sel = SdwaSelector::Invalid;
     std::optional<DppOperation> dpp = {};
     u32 code = 0xFFFFFFFF;
+    bool sdwa = false;
 };
 
 struct Operand {

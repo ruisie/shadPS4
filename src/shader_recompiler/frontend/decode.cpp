@@ -440,6 +440,7 @@ void GcnDecodeContext::decodeLiteralConstant(InstEncoding encoding, GcnCodeSlice
 void GcnDecodeContext::decodeSubDwordAddressing(InstEncoding encoding, GcnCodeSlice& code) {
     // Find if the instruction contains SDWA (it's legal only as src0)
     if (m_instruction.src[0].field == OperandField::Sdwa) {
+        m_instruction.src[0].sdwa = true;
         m_instruction.src[0].code = code.readu32();
         m_instruction.length += sizeof(u32);
 

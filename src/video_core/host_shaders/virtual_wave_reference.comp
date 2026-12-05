@@ -43,7 +43,7 @@ const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
-const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u;
+const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1521,6 +1521,22 @@ uint modifier_eval(uint f,uint x,uint y,uint mode){
     }
     return 0u;
 }
+uint sdwa_width(uint sel){return sel<4u?8u:sel<6u?16u:32u;}
+uint sdwa_offset(uint sel){return sel<4u?sel*8u:sel<6u?(sel-4u)*16u:0u;}
+uint sdwa_low_mask(uint width){return width==32u?0xffffffffu:(1u<<width)-1u;}
+uint sdwa_read(uint value,uint sel,bool sext){
+    uint width=sdwa_width(sel),m=sdwa_low_mask(width);
+    uint v=(value>>sdwa_offset(sel))&m;
+    return sext&&(v&(1u<<(width-1u)))!=0u?v|~m:v;
+}
+uint sdwa_write(uint old_value,uint value,uint sel,uint unused){
+    uint width=sdwa_width(sel),offset=sdwa_offset(sel),low=sdwa_low_mask(width);
+    uint m=low<<offset,v=value&low,result=v<<offset;
+    if(unused==2u)return (old_value&~m)|result;
+    if(unused==1u&&(v&(1u<<(width-1u)))!=0u&&width+offset<32u)
+        result|=~sdwa_low_mask(width+offset);
+    return result;
+}
 uint fp64_relation(uvec2 a,uvec2 b,uint mode) {
     const uint sign_bit=0x80000000u, inf=0x7ff00000u;
     if ((mode&4u)==0u) {
@@ -1699,6 +1715,27 @@ uint step_wave(uint w) {
     case V_COMPARE: {
         uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
+        break;
+    }
+    case SDWA_ALU: {
+        uint f=imm.x&31u,ka=(imm.x>>5u)&3u,kb=(imm.x>>7u)&3u,
+             s0=(imm.x>>9u)&7u,s1=(imm.x>>12u)&7u,ds=(imm.x>>15u)&7u,
+             unused=(imm.x>>20u)&3u;
+        bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
+             unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
+        if(imm.y!=0u||imm.x>=(1u<<22u)||f>20u||modifier_float(f)||dst>=256u||
+           s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
+           !valid_operand(kb,b,true)||(unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!defined_operand(base,ka,a,exec_mask)||
+           (!unary&&!defined_operand(base,kb,b,exec_mask))||
+           (preserve&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uint x=sdwa_read(read_operand(base,ka,a,lane,exec_mask),s0,sx);
+            uint y=unary?0u:sdwa_read(read_operand(base,kb,b,lane,exec_mask),s1,sy);
+            uint old_value=preserve?read_v(base,dst,lane):0u;
+            write_v(base,dst,lane,sdwa_write(old_value,modifier_eval(f,x,y,0u),ds,unused));
+        }
         break;
     }
     case DPP_ALU: {
@@ -2772,7 +2809,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 58u || buffer_count > 32u ||
+    if (params.version != 59u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

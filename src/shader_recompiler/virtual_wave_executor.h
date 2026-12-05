@@ -141,6 +141,7 @@ enum class Op : std::uint8_t {
     Float64Convert,
     Float64Fma,
     DppAlu,
+    SdwaAlu,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -687,6 +688,25 @@ inline Word ModifierInput(Word bits,Word mod) {
     return bits;
 }
 
+// Sub-dword selection operates on raw integer bits. Sign extension fills
+// the selected source's upper bits; destination SEXT pads lower bits with zero.
+constexpr Word SdwaWidth(Word sel){return sel<4?8u:sel<6?16u:32u;}
+constexpr Word SdwaOffset(Word sel){return sel<4?sel*8u:sel<6?(sel-4)*16u:0u;}
+constexpr Word LowMask(Word width){return width==32?~Word{0}:(1u<<width)-1u;}
+constexpr Word SdwaRead(Word value,Word sel,bool sext){
+    const Word width=SdwaWidth(sel),mask=LowMask(width);
+    const Word selected=(value>>SdwaOffset(sel))&mask;
+    return sext&&(selected&(1u<<(width-1)))?selected|~mask:selected;
+}
+constexpr Word SdwaWrite(Word old,Word value,Word sel,Word unused){
+    const Word width=SdwaWidth(sel),offset=SdwaOffset(sel),low=LowMask(width);
+    const Word mask=low<<offset,selected=value&low;
+    Word result=selected<<offset;
+    if(unused==2)return (old&~mask)|result;
+    if(unused==1&&(selected&(1u<<(width-1)))&&width+offset<32)
+        result|=~LowMask(width+offset);
+    return result;
+}
 inline constexpr Word ImageExplicitGradients = 1u << 19;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
@@ -1075,6 +1095,29 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         if (compare && (i.imm & 16u))
             s.exec = predicate;
+        return next();
+    }
+    case Op::SdwaAlu: {
+        const auto fn=static_cast<ModifierFunction>(i.imm&31u);
+        const auto ka=static_cast<OperandKind>((i.imm>>5)&3u),
+                   kb=static_cast<OperandKind>((i.imm>>7)&3u);
+        const Word s0=(i.imm>>9)&7u,s1=(i.imm>>12)&7u,
+                   ds=(i.imm>>15)&7u,unused=(i.imm>>20)&3u;
+        const bool sx=(i.imm&(1u<<18))!=0,sy=(i.imm&(1u<<19))!=0;
+        const bool unary=ModifierUnary(fn),preserve=unused==2&&ds!=6;
+        if(i.imm>=(Mask{1}<<22)||!ValidModifier(fn)||ModifierFloat(fn)||!vr(i.dst)||
+           s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
+           (unary&&(i.b||kb!=OperandKind::Immediate||s1!=6||sy)))return Status::InvalidProgram;
+        if(!active)return next();
+        if(!OperandDefined(s,ka,i.a,active)||
+           (!unary&&!OperandDefined(s,kb,i.b,active))||
+           (preserve&&!vd(i.dst,active)))return Status::UndefinedInput;
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Word x=SdwaRead(ReadOperand(s,ka,i.a,lane),s0,sx);
+            const Word y=unary?0:SdwaRead(ReadOperand(s,kb,i.b,lane),s1,sy);
+            const Word old=preserve?s.vgpr[i.dst][lane]:0;
+            s.SetVector(i.dst,lane,SdwaWrite(old,EvalModifier(fn,x,y,0),ds,unused));
+        }
         return next();
     }
     case Op::DppAlu: {
