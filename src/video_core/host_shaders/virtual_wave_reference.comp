@@ -178,6 +178,23 @@ uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     }
     return old;
 }
+uint atomic_buffer_word(uint address, uint fn, uint value, uint comparator) {
+    switch (fn) {
+    case 0u: return atomicExchange(words[address], value);
+    case 1u: return atomicCompSwap(words[address], comparator, value);
+    case 2u: return atomicAdd(words[address], value);
+    case 3u: return atomicAdd(words[address], 0u - value);
+    case 5u: return atomicMin(words[address], value);
+    case 7u: return atomicMax(words[address], value);
+    case 8u: return atomicAnd(words[address], value);
+    case 9u: return atomicOr(words[address], value);
+    case 10u: return atomicXor(words[address], value);
+    }
+    // Each step has exclusive access to the private resource snapshot.
+    uint old = atomicAdd(words[address], 0u);
+    atomicExchange(words[address], atomic_value(fn, old, value, comparator));
+    return old;
+}
 uvec2 add_pair(uvec2 a,uvec2 b) {
     uint lo=a.x+b.x;return uvec2(lo,a.y+b.y+uint(lo<a.x));
 }
@@ -397,11 +414,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
             for (uint lane = 0u; lane < 64u; ++lane) {
                 if (!lane_set(exec_mask, lane)) continue;
                 uint address = buffer_data + addresses[lane];
-                uint old = atomicAdd(words[address], 0u);
                 uint comparator = cmp ? comparisons[lane].x : 0u;
-                uint value = atomic_value(fn, old, values[lane].x, comparator);
-                // Only the elected worker can touch this private backing during the step.
-                atomicExchange(words[address], value);
+                uint old = atomic_buffer_word(address, fn, values[lane].x, comparator);
                 if (rtn) write_v(base, dst, lane, old);
             }
             return ADVANCED;
@@ -2901,12 +2915,13 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     return ADVANCED;
 }
 
-// Memory operations without atomic read-modify-write can execute in parallel.
-// Validate the entire logical instruction first; ordinary aliasing stores
-// are either identical (elect one writer) or explicitly rejected.
+// Validate and gather memory operands across workers before applying effects.
 uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uvec2 imm) {
     bool lds=op==LDS_READ||op==LDS_WRITE;
     bool read=op==LDS_READ||op==BUFFER_READ;
+    bool atom = op == BUFFER_ATOMIC;
+    uint fn = (imm.x >> 13u) & 15u;
+    bool cmp = atom && fn == 1u;
     uint data_reg=lds?(read?dst:b):dst;
     if(a>=256u||data_reg>=256u||imm.y!=0u)return INVALID;
     if(lds) {
@@ -2915,7 +2930,9 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
             return UNDEFINED_INPUT;
         return ADVANCED;
     }
-    if(params.buffer_words==0u||b>124u||imm.x>8191u)return INVALID;
+    if (params.buffer_words == 0u || b > 124u ||
+        (atom ? imm.x >= (1u << 18u) || fn > 12u : imm.x > 8191u) ||
+        (cmp && data_reg >= 255u)) return INVALID;
     if(empty_mask(mask))return ADVANCED;
     for(uint i=0u;i<4u;++i)if(!s_defined(base,b+i))return UNDEFINED_INPUT;
     uint selected=0xffffffffu;
@@ -2932,7 +2949,8 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     bool indexed=(imm.x&4096u)!=0u;
     if((indexed&&(stride==0u||(stride&3u)!=0u||(imm.x&4095u)+4u>stride))||
        (!indexed&&stride!=0u))return INVALID;
-    if(!defined_mask(base,a,mask)||(!read&&!defined_mask(base,data_reg,mask)))
+    if(!defined_mask(base,a,mask)||(!read&&!defined_mask(base,data_reg,mask)) ||
+       (cmp && !defined_mask(base, data_reg + 1u, mask)))
         return UNDEFINED_INPUT;
     memory_first=buffer_data+first;memory_count=count;memory_stride=indexed?stride:1u;
     return ADVANCED;
@@ -2942,6 +2960,10 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
     uint lane=gl_LocalInvocationID.x;
     bool lds=op==LDS_READ||op==LDS_WRITE;
     bool read=op==LDS_READ||op==BUFFER_READ;
+    bool atom = op == BUFFER_ATOMIC;
+    uint fn = (imm.x >> 13u) & 15u;
+    bool cmp = atom && fn == 1u;
+    bool rtn = atom && (imm.x & (1u << 17u)) != 0u;
     uint data_reg=lds?(read?dst:b):dst;
     if(lane==0u)cooperative_status=prepare_parallel_memory(base,mask,op,dst,a,b,imm);
     rendezvous();
@@ -2960,6 +2982,7 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
                 if(lds&&read&&words[lane_address[lane]+params.lds_words]!=15u)
                     lane_error[lane]=UNDEFINED_INPUT;
                 else if(!read)lane_value[lane]=read_v(base,data_reg,lane);
+                if (cmp) lane_predicate[lane] = read_v(base, data_reg + 1u, lane);
             }
         }
     }
@@ -2968,7 +2991,7 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
         for(uint i=0u;i<64u;++i) {
             if(lane_error[i]!=ADVANCED){cooperative_status=lane_error[i];break;}
         }
-        if(cooperative_status==ADVANCED&&!read) {
+        if(cooperative_status==ADVANCED&&!read&&!atom) {
             for(uint i=0u;i<64u;++i) {
                 if(!lane_set(mask,i))continue;
                 lane_writer[i]=1u;
@@ -2982,7 +3005,17 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
     }
     rendezvous();
     if(cooperative_status!=ADVANCED)return;
-    if(lane_set(mask,lane)) {
+    if (atom) {
+        if (lane == 0u) {
+            for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
+                if (!lane_set(mask, logical_lane)) continue;
+                uint comparator = cmp ? lane_predicate[logical_lane] : 0u;
+                uint old = atomic_buffer_word(lane_address[logical_lane], fn, lane_value[logical_lane],
+                                              comparator);
+                if (rtn) write_v(base, data_reg, logical_lane, old);
+            }
+        }
+    } else if(lane_set(mask,lane)) {
         if(read)words[base+VGPR+dst*64u+lane]=words[lane_address[lane]];
         else if(lane_writer[lane]!=0u) {
             words[lane_address[lane]]=lane_value[lane];
@@ -3013,7 +3046,7 @@ void cooperative_step(uint w) {
                        op == V_ADD || op == V_ADD_CARRY || op == V_CMP_EQ ||
                        op == V_SHIFT_LEFT || op == V_ALU || op == V_COMPARE || op == FLOAT_ALU;
     rendezvous();
-    if(op==LDS_READ||op==LDS_WRITE||op==BUFFER_READ||op==BUFFER_WRITE) {
+    if(op==LDS_READ||op==LDS_WRITE||op==BUFFER_READ||op==BUFFER_WRITE||op==BUFFER_ATOMIC) {
         uint offset=pc*6u;
         cooperative_memory(base,pc,mask,op,code[offset+1u],code[offset+2u],
                            code[offset+3u],uvec2(code[offset+4u],code[offset+5u]));
