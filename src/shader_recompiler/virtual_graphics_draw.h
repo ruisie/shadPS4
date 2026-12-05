@@ -393,6 +393,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
         case Op::BufferAtomic64:
+        case Op::ScalarMemoryRead:
             return false;
         case Op::LdsRead32:
             if (local == LocalMemoryAccess::None)
@@ -605,8 +606,8 @@ struct CpuDrawBackend {
         std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
         std::vector<Virtual::RawBufferView> views;
         for (const auto& b : resources.bindings)
-            views.push_back(
-                {b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr, b.kind});
+            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr,
+                             b.kind, b.scalar_readable});
         const auto status = state.Run(code, budget, std::span{views});
         if (status != Virtual::Status::Halted || !resources.AcceptOutput(storage, factors))
             return std::nullopt;

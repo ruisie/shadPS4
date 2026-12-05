@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -125,6 +126,8 @@ struct RawBufferView {
     std::span<Word> data;
     Word sgpr{};
     ResourceKind kind = ResourceKind::Buffer;
+    // The submission adapter proved this backing has no shader write aliases.
+    bool scalar_readable{};
 };
 
 struct BufferAddress {
@@ -317,6 +320,12 @@ public:
             }
             case Op::ImageLoad2D: {
                 const auto status = StepImageLoad(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
+            case Op::ScalarMemoryRead: {
+                const auto status = StepScalarMemoryRead(wave, inst, buffers);
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -1227,6 +1236,46 @@ private:
                     wave.SetVector(dest++, lane, values[lane][component]);
             }
         }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
+    static Status StepScalarMemoryRead(WaveState& wave, const Instruction& inst,
+                                       std::span<const RawBufferView> buffers) {
+        const Word width = inst.imm & 31u;
+        const bool reg_offset = inst.imm & 32u;
+        if (inst.imm >= 64 || !std::has_single_bit(width) || width > 16 ||
+            inst.dst > ScalarRegisters - width || (inst.a & 1) || inst.a >= ScalarRegisters - 1 ||
+            inst.b >= (reg_offset ? ScalarRegisters : 256u))
+            return Status::InvalidProgram;
+        if (!wave.scalar_defined[inst.a] || !wave.scalar_defined[inst.a + 1] ||
+            (reg_offset && !wave.scalar_defined[inst.b]))
+            return Status::UndefinedInput;
+        const Mask base = wave.sgpr[inst.a] | (Mask{wave.sgpr[inst.a + 1]} << 32);
+        const Word offset = reg_offset ? wave.sgpr[inst.b] : inst.b * 4;
+        constexpr Mask address_limit = Mask{1} << 40;
+        if (base >= address_limit || offset >= address_limit - base)
+            return Status::MemoryFault;
+        const Mask address = (base + offset) & ~Mask{3};
+        const Word* data = nullptr;
+        for (const auto& buffer : buffers) {
+            if (buffer.kind != ResourceKind::Buffer || !buffer.scalar_readable)
+                continue;
+            const Mask start = buffer.descriptor[0] | (Mask{buffer.descriptor[1] & 255u} << 32);
+            if ((start & 3) || address < start)
+                continue;
+            const Mask index = (address - start) / 4;
+            if (index > buffer.data.size() || width > buffer.data.size() - index)
+                continue;
+            const Word* candidate = buffer.data.data() + index;
+            if (data && candidate != data)
+                return Status::MemoryFault;
+            data = candidate;
+        }
+        if (!data || width * 4 > address_limit - address)
+            return Status::MemoryFault;
+        for (Word i = 0; i < width; ++i)
+            wave.SetScalar(inst.dst + i, data[i]);
         ++wave.pc;
         return Status::Advanced;
     }

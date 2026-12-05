@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -2440,6 +2441,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::VectorAlu, dst.code, lhs->value, rhs->value,
                   AluControl(function, lhs->kind, rhs->kind)};
+            break;
+        }
+        case Opcode::S_LOAD_DWORD:
+        case Opcode::S_LOAD_DWORDX2:
+        case Opcode::S_LOAD_DWORDX4:
+        case Opcode::S_LOAD_DWORDX8:
+        case Opcode::S_LOAD_DWORDX16: {
+            const auto& smrd = inst.control.smrd;
+            const Word base = a.code * 2;
+            const Word count = smrd.count;
+            if (inst.encoding != Gcn::InstEncoding::SMRD || !Scalar(a) ||
+                base >= Gcn::ScalarGPRMax || !Scalar(dst) || !std::has_single_bit(count) ||
+                count > 16 || dst.code + count > Gcn::ScalarGPRMax + 1 ||
+                (!smrd.imm && !Scalar(b)))
+                return bad();
+            op = {Op::ScalarMemoryRead, dst.code, base, smrd.imm ? Word{smrd.offset} : b.code,
+                  count | (smrd.imm ? 0u : 32u)};
             break;
         }
         case Opcode::S_BUFFER_LOAD_DWORD:

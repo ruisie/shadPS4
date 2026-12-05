@@ -371,3 +371,13 @@ Vulkan atomic capability requirement as the other U64 operations.
 On a host that can supply Wave64 without buffer Int64 atomics, an admitted X2
 dispatch can use virtual execution when its descriptors and effects meet the
 existing private snapshot contract.
+
+## Scalar reads by guest address
+
+ABI 70 admits the five `S_LOAD_DWORD*` widths in virtual Compute with
+an immediate dword offset or an SGPR byte offset. CPU, serial Vulkan, and
+cooperative Vulkan resolve the address against the same immutable buffer
+snapshot. The lookup reuses the merged backing for read-only aliases, and
+refuses unknown ranges or ranges touched by dispatch writes. Dynamic
+descriptor creation beyond the admitted bindings and Graphics stage admission
+remain open.

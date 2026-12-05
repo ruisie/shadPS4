@@ -2399,7 +2399,14 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             return false;
         resource.binding.first =
             static_cast<u32>((range->offset + resource.address - range->address) / 4);
+        resource.binding.scalar_readable = !range->written;
     }
+    if (std::ranges::any_of(compiled.code,
+                            [](const auto& inst) { return inst.op == V::Op::ScalarMemoryRead; }) &&
+        std::ranges::none_of(resources, [](const auto& resource) {
+            return resource.binding.scalar_readable;
+        }))
+        return false;
     // Canonical nonarray storage images. Keep raw-buffer and image
     // snapshots disjoint; the guest cache is committed only after all
     // workgroups complete. Larger image formats use the native path.

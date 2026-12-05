@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 69;
+constexpr Word AbiVersion = 70;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;
@@ -76,6 +76,7 @@ static_assert(static_cast<Word>(Op::Vector64Mad) == 72);
 static_assert(static_cast<Word>(Op::RelativeMove) == 73);
 static_assert(static_cast<Word>(Op::FloatClass) == 74);
 static_assert(static_cast<Word>(Op::BufferAtomic64) == 75);
+static_assert(static_cast<Word>(Op::ScalarMemoryRead) == 76);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 
 struct Dispatch {
@@ -228,6 +229,7 @@ struct RawBinding {
     Word count{};
     Word sgpr{};
     ResourceKind kind = ResourceKind::Buffer;
+    bool scalar_readable{};
 };
 
 inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBinding> bindings,
@@ -239,7 +241,9 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
     }
     Word seen = 0;
     for (const auto& b : bindings) {
-        if (b.kind > ResourceKind::PatchMemoryRead || b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
+        if (b.kind > ResourceKind::PatchMemoryRead ||
+            (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
+            b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
             (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
             b.count > storage.size() - b.first) {
             return false;
@@ -250,7 +254,8 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
         state.insert(state.end(), b.descriptor.begin(), b.descriptor.end());
         state.push_back(b.first);
         state.push_back(b.count);
-        state.push_back(b.sgpr | (static_cast<Word>(b.kind) << 8));
+        state.push_back(b.sgpr | (static_cast<Word>(b.kind) << 8) |
+                        (b.scalar_readable ? 1u << 16 : 0u));
     }
     state.insert(state.end(), storage.begin(), storage.end());
     return true;
@@ -260,7 +265,7 @@ inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffe
     if (buffer.data.size() > std::numeric_limits<Word>::max())
         return false;
     const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size()),
-                             buffer.sgpr, buffer.kind};
+                             buffer.sgpr, buffer.kind, buffer.scalar_readable};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }
 

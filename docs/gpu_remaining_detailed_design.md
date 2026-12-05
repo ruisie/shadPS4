@@ -527,5 +527,21 @@ SGPR and VGPR aliases, empty EXEC and lane 31/32/63 on PS4 Base/Neo.
 FP32/FP64 CLASS and CMPX_CLASS classify original IEEE bits into ten classes
 using the explicit mask operand; no denormal flush or native FP64 conversion
 is used. Capture NaN payload/signaling behavior, denorm modes, VCC and EXEC.
-The CPU and serial/cooperative Vulkan reference ABI is now 64. Build, CI,
-actual GPU and game validation remain unexecuted in this implementation phase.
+### Scalar guest address resolution
+
+ABI 70 implements the five SMRD `S_LOAD_DWORD*` widths using a 64-bit SGPR
+base. The 8-bit immediate supplies a dword offset and an SGPR supplies a byte
+offset. The executors align the sum down and resolve the complete read within
+the buffer snapshot, independently of EXEC. Addresses outside the emulator's
+40-bit buffer aperture, reads without a containing snapshot, conflicting
+backing, and undefined address operands fail before any destination changes.
+The literal form still requires a confirmed offset unit.
+
+Compute marks a snapshot readable through a guest address only when its
+entire merged range is free of dispatch writes. Existing image and raw-buffer
+alias checks also apply. A resolved address can load descriptor words, while
+their subsequent use still requires the admitted descriptor binding. Graphics
+and lookups beyond the admitted Compute bindings fall back to the existing
+path. The next step is to discover additional constant ranges at submission,
+preserve their coherence, and admit the descriptors they produce.
+See [Sea Islands SMRD sections 7.1 and 7.2](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=58).

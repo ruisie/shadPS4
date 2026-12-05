@@ -45,7 +45,8 @@ const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
 const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u, FLOAT64_DIVIDE = 69u;
 const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u, FLOAT_CLASS = 74u;
-const uint BUFFER_ATOMIC64 = 75u;
+const uint BUFFER_ATOMIC64 = 75u, SCALAR_MEMORY_READ = 76u;
+const uint SCALAR_READABLE = 1u << 16u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -424,7 +425,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     uint selected = 0xffffffffu;
     for (uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
-        bool equal_desc=words[at+6u]==b;
+        bool equal_desc=(words[at+6u] & ~SCALAR_READABLE)==b;
         for(uint i=0u;i<4u;++i) {
             if(words[base+SGPR+b+i]!=words[at+i]) equal_desc=false;
         }
@@ -506,6 +507,43 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     return ADVANCED;
 }
 
+uint step_scalar_memory_read(uint base, uint dst, uint a, uint b, uvec2 imm) {
+    uint width = imm.x & 31u;
+    bool reg_offset = (imm.x & 32u) != 0u;
+    if (imm.y != 0u || imm.x >= 64u || width == 0u || width > 16u ||
+        (width & (width - 1u)) != 0u || dst > 128u - width ||
+        (a & 1u) != 0u || a >= 127u || b >= (reg_offset ? 128u : 256u))
+        return INVALID;
+    if (!s_defined(base, a) || !s_defined(base, a + 1u) || (reg_offset && !s_defined(base, b)))
+        return UNDEFINED_INPUT;
+    uvec2 address = get_mask(base + SGPR + a);
+    if (address.y > 255u) return MEMORY_FAULT;
+    uint offset = reg_offset ? words[base + SGPR + b] : b * 4u;
+    address = add_pair(address, uvec2(offset, 0u));
+    address.x &= ~3u;
+    if (add_pair(address, uvec2(width * 4u - 1u, 0u)).y > 255u) return MEMORY_FAULT;
+
+    uint selected = 0xffffffffu;
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint at = buffer_base + r * 7u;
+        if ((words[at + 6u] & ~255u) != SCALAR_READABLE) continue;
+        uvec2 start = uvec2(words[at], words[at + 1u] & 255u);
+        if ((start.x & 3u) != 0u || less_pair(address, start, false)) continue;
+        uvec2 delta = sub_pair(address, start);
+        uint index = (delta.x >> 2u) | (delta.y << 30u);
+        uint first = words[at + 4u], count = words[at + 5u];
+        if (first > params.buffer_words || count > params.buffer_words - first) return INVALID;
+        if (delta.y > 3u || index > count || width > count - index) continue;
+        uint candidate = first + index;
+        if (selected != 0xffffffffu && selected != candidate) return MEMORY_FAULT;
+        selected = candidate;
+    }
+    if (selected == 0xffffffffu) return MEMORY_FAULT;
+    for (uint i = 0u; i < width; ++i)
+        write_s(base, dst + i, words[buffer_data + selected + i]);
+    return ADVANCED;
+}
+
 uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uvec2 imm) {
     bool scalar=op==SCALAR_BUFFER_READ,store=!scalar&&(imm.x&32768u)!=0u;
     uint width=scalar?imm.x&31u:1u+((imm.x>>13u)&3u);
@@ -519,7 +557,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
     uint selected=0xffffffffu;
     for(uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
-        bool equal_desc=words[at+6u]==b;
+        bool equal_desc=(words[at+6u] & ~SCALAR_READABLE)==b;
         for(uint k=0u;k<4u;++k)if(words[base+SGPR+b+k]!=words[at+k])equal_desc=false;
         if(equal_desc){selected=at;break;}
     }
@@ -2842,6 +2880,11 @@ uint step_wave(uint w) {
         }
         break;
     }
+    case SCALAR_MEMORY_READ: {
+        uint status = step_scalar_memory_read(base, dst, a, b, imm);
+        if (status != ADVANCED) return status;
+        break;
+    }
     case SCALAR_BUFFER_READ:
     case BUFFER_TRANSFER: {
         uint status=step_buffer_transfer(base,exec_mask,op,dst,a,b,imm);
@@ -2994,7 +3037,7 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     uint selected=0xffffffffu;
     for(uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
-        bool equal_desc=words[at+6u]==b;
+        bool equal_desc=(words[at+6u] & ~SCALAR_READABLE)==b;
         for(uint i=0u;i<4u;++i)if(words[base+SGPR+b+i]!=words[at+i])equal_desc=false;
         if(equal_desc){selected=at;break;}
     }
@@ -3269,7 +3312,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 69u || buffer_count > 32u ||
+    if (params.version != 70u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
