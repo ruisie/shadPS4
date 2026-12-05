@@ -669,3 +669,19 @@ TEST(VirtualGcn, DecodesScalarImmediateMoveAddAndCompare) {
         EXPECT_EQ(wave.sgpr[0], 0xffffffffu);
     }
 }
+
+TEST(VirtualGcn, DataShareNopDoesNotRequireLdsOrDefinedVectorOperands) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xd8500000u, 0x0000007fu, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    EXPECT_EQ(decoded[0].opcode, Opcode::DS_NOP);
+    EXPECT_EQ(decoded[0].src_count, 1u);
+    EXPECT_EQ(decoded[0].dst_count, 0u);
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 2), Status::Halted);
+    EXPECT_EQ(wave.vector_defined[127], 0u);
+}

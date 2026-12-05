@@ -10,6 +10,8 @@ namespace Shader::Gcn {
 void Translator::EmitDataShare(const GcnInst& inst) {
     switch (inst.opcode) {
         // DS
+    case Opcode::DS_NOP:
+        return;
     case Opcode::DS_ADD_U32:
         return DS_OP(inst, AtomicOp::Add, false);
     case Opcode::DS_ADD_U64:

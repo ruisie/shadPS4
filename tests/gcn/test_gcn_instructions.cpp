@@ -982,6 +982,14 @@ static u64 EncodeDs(OpcodeDS opcode, u32 data = 0, u32 dst = 0, u32 offset = 8) 
            (u64{address_vgpr} << 32) | (u64{data} << 40) | (u64{dst} << 56);
 }
 
+TEST_F(GcnTest, data_share_nop_leaves_registers_unmodified_without_lds) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto spirv = TranslateToSpirv(EncodeDs(OpcodeDS::DS_NOP, 0, 0, 0));
+    const auto result = runner->run<u32>(spirv, std::array{0x12345678u, 0u, 0u, 0u});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, 0x12345678u);
+}
+
 TEST_F(GcnTest, lds_wide_atomics_preserve_high_bits_and_return_old_value) {
     auto runner = gcn_test::Runner::instance().value();
     if (!runner->supports_shared_int64_atomics()) {

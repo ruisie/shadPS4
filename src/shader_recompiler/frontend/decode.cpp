@@ -1236,7 +1236,7 @@ void GcnDecodeContext::decodeInstructionDS(uint64_t hexInstruction) {
     m_instruction.src[2].code = data1;
     m_instruction.dst[0].field = OperandField::VectorGPR;
     m_instruction.dst[0].code = vdst;
-    m_instruction.dst_count = 1;
+    m_instruction.dst_count = op == OpcodeDS::DS_NOP ? 0 : 1;
 
     m_instruction.control.ds = *reinterpret_cast<InstControlDS*>(&hexInstruction);
 

@@ -3360,8 +3360,8 @@ constexpr std::array<InstFormat, 256> InstructionFormatDS = {{
     {InstClass::DsAtomicMinMax32, InstCategory::DataShare, 3, 1, ScalarType::Float32,
      ScalarType::Float32},
     // 20 = DS_NOP
-    {InstClass::DsDataShareMisc, InstCategory::DataShare, 3, 1, ScalarType::Undefined,
-     ScalarType::Undefined},
+    {InstClass::DsDataShareMisc, InstCategory::DataShare, 1, 0, ScalarType::Uint32,
+     ScalarType::Uint32},
     {},
     {},
     {},

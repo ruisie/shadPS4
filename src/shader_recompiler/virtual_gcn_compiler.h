@@ -336,6 +336,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         };
         Instruction op{};
         switch (inst.opcode) {
+        case Opcode::DS_NOP:
         case Opcode::S_NOP:
         case Opcode::S_WAITCNT:
             // All operations admitted here complete synchronously.

@@ -629,7 +629,7 @@ DS_CMPST_B32,DS,16,DataShare,,src/shader_recompiler/frontend/translate/data_shar
 DS_CMPST_F32,DS,17,DataShare,,,,
 DS_MIN_F32,DS,18,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,,
 DS_MAX_F32,DS,19,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,,
-DS_NOP,DS,20,DataShare,,,,
+DS_NOP,DS,20,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_GWS_SEMA_RELEASE_ALL,DS,24,DataShare,,,,
 DS_GWS_INIT,DS,25,DataShare,,,,
 DS_GWS_SEMA_V,DS,26,DataShare,,,,
