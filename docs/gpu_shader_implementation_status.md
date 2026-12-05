@@ -53,7 +53,7 @@ At `8688e44a`, the Linux, macOS and Windows build and test jobs in
 [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47483855960) passed. The
 non-blocking [clang-format job](https://github.com/ruisie/shadPS4/actions/runs/47483855976/job/145560821269)
 failed. The repository check reproduced a clang-format 23 mismatch in the integer conversion helper,
-corrected by `8a2dcdd5`.
+corrected by `1c69aacf`.
 
 The Sea Islands ISA describes negative signed overflow as `-max_int`, including for
 negative infinity. CLRX describes the lower saturation bound as `INT32_MIN`. A PS4 hardware
@@ -63,11 +63,11 @@ comparison around `-2^31` is needed to resolve the discrepancy.
 
 | Change | Commit | Evidence |
 | --- | --- | --- |
-| Share binary16 widening with the BC6H decoder and add portable narrowing | `ac59d0c0` | 1,479,798 independent comparisons with GCC, Clang and GCC ASan/UBSan. Widening covers every binary16 bit pattern. Narrowing covers both signs, adjacent midpoints and four rounding directions. BC6H and BC7 regressions passed. |
-| Execute the three GCN half conversions in CPU and Vulkan virtual waves | `9c7c9edf` | Raw VOP1/VOP2/VOP3 tests and 789 CPU/Vulkan full-state comparisons per execution mode on lavapipe. The raster and merger SPIR-V modules and both wave variants passed `spirv-val`. ABI version 39. |
-| Lower native `V_CVT_PKRTZ_F16_F32` to integer operations | `eaacb0c2` | 85 GCN tests passed on lavapipe, including fixed RTZ packing with subnormals, overflow, signed zero and a NaN payload. |
-| Lower native `V_CVT_F16_F32` with the guest rounding mode | `9ba3392b` | Native Vulkan checks cover all four rounding modes, including ties, overflow, subnormal boundaries, signed zero and NaN. |
-| Widen native `V_CVT_F32_F16` without a Vulkan Float16 dependency | `f33f8b89` | Native Vulkan checks cover low-half selection, subnormals, signed zero, infinity, quieting a NaN, and VOP3 source sign modifiers. |
+| Share binary16 widening with the BC6H decoder and add portable narrowing | `48798837` | 1,479,798 independent comparisons with GCC, Clang and GCC ASan/UBSan. Widening covers every binary16 bit pattern. Narrowing covers both signs, adjacent midpoints and four rounding directions. BC6H and BC7 regressions passed. |
+| Execute the three GCN half conversions in CPU and Vulkan virtual waves | `35b9b6ed` | Raw VOP1/VOP2/VOP3 tests and 789 CPU/Vulkan full-state comparisons per execution mode on lavapipe. The raster and merger SPIR-V modules and both wave variants passed `spirv-val`. ABI version 39. |
+| Lower native `V_CVT_PKRTZ_F16_F32` to integer operations | `eec6ee89` | 85 GCN tests passed on lavapipe, including fixed RTZ packing with subnormals, overflow, signed zero and a NaN payload. |
+| Lower native `V_CVT_F16_F32` with the guest rounding mode | `92809ff8` | Native Vulkan checks cover all four rounding modes, including ties, overflow, subnormal boundaries, signed zero and NaN. |
+| Widen native `V_CVT_F32_F16` without a Vulkan Float16 dependency | `12c4c245` | Native Vulkan checks cover low-half selection, subnormals, signed zero, infinity, quieting a NaN, and VOP3 source sign modifiers. |
 
 The virtual path preserves half denormals and uses FP32 MODE rounding for `V_CVT_F16_F32`,
 following the GCN 1.0/1.1 candidate described in the
@@ -82,9 +82,9 @@ SDWA, DPP, operand selection and other FP16 arithmetic remain open.
 
 | Change | Commit | Evidence |
 | --- | --- | --- |
-| Saturate signed and unsigned 32-to-16-bit packs in native and virtual execution | `4d082d4a` | Native Vulkan, decoded GCN, and both virtual Vulkan modes cover saturation, operand order and aliasing. Both virtual modes passed 791 full-state comparisons on lavapipe. The serial run passed on retry after a cold software-GPU fence timeout. ABI version 40. |
-| Admit `S_MOVK_I32`, `S_ADDK_I32` and all twelve `S_CMPK` variants | `f90da14f` | Decoded GCN cases verify execution with empty EXEC, signed overflow into SCC, and all immediate predicates. Native Vulkan tests verify zero extension for unsigned comparisons and sign extension for signed comparisons. |
-| Decode and execute `DS_NOP` in both paths | `66522446` | Native Vulkan without allocated LDS and virtual execution with an undefined address VGPR passed. |
+| Saturate signed and unsigned 32-to-16-bit packs in native and virtual execution | `3aeb36d8` | Native Vulkan, decoded GCN, and both virtual Vulkan modes cover saturation, operand order and aliasing. Both virtual modes passed 791 full-state comparisons on lavapipe. The serial run passed on retry after a cold software-GPU fence timeout. ABI version 40. |
+| Admit `S_MOVK_I32`, `S_ADDK_I32` and all twelve `S_CMPK` variants | `657c5efa` | Decoded GCN cases verify execution with empty EXEC, signed overflow into SCC, and all immediate predicates. Native Vulkan tests verify zero extension for unsigned comparisons and sign extension for signed comparisons. |
+| Decode and execute `DS_NOP` in both paths | `44ea267a` | Native Vulkan without allocated LDS and virtual execution with an undefined address VGPR passed. |
 
 The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 369 explicit
 virtual compiler cases still require individual operand and execution review. The remaining
