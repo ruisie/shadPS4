@@ -10,6 +10,7 @@
 #include "shader_recompiler/virtual_bitfield.h"
 #include "shader_recompiler/virtual_cube.h"
 #include "shader_recompiler/virtual_float32.h"
+#include "shader_recompiler/virtual_float64.h"
 
 namespace Shader::Virtual {
 
@@ -136,6 +137,7 @@ enum class Op : std::uint8_t {
     PatchMemoryTransfer,
     ScalarBitCompare,
     Float64Compare,
+    Float64Alu,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1001,6 +1003,35 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         if (compare && (i.imm & 16u))
             s.exec = predicate;
+        return next();
+    }
+    case Op::Float64Alu: {
+        const auto fn=static_cast<Float64::Function>(i.imm&7u);
+        const bool binary=fn<=Float64::Function::Mul,av=(i.imm&8u)!=0,bv=(i.imm&16u)!=0;
+        const auto valid_pair=[&](Word reg,bool vector){
+            return vector?reg<VectorRegisters-1:sp(reg);
+        };
+        if(i.imm>=512u||fn>Float64::Function::RoundEven||i.dst>=VectorRegisters-1||
+           !valid_pair(i.a,av)||(binary?!valid_pair(i.b,bv):(i.b||bv)))
+            return Status::InvalidProgram;
+        if(!active)return next();
+        const auto defined=[&](Word reg,bool vector){
+            return vector?vd(reg,active)&&vd(reg+1,active):sd(reg)&&sd(reg+1);
+        };
+        if(!defined(i.a,av)||(binary&&!defined(i.b,bv)))return Status::UndefinedInput;
+        const auto read=[&](Word reg,bool vector,Word lane)->Mask{
+            return vector?Mask{s.vgpr[reg][lane]}|(Mask{s.vgpr[reg+1][lane]}<<32)
+                         :read_mask_source(reg);
+        };
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane))
+            if(!Float64::Finite(read(i.a,av,lane))||
+               (binary&&!Float64::Finite(read(i.b,bv,lane))))return Status::UndefinedInput;
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Mask value=Float64::Eval(fn,read(i.a,av,lane),
+                binary?read(i.b,bv,lane):0,static_cast<Word>(i.imm>>5));
+            s.SetVector(i.dst,lane,static_cast<Word>(value));
+            s.SetVector(i.dst+1,lane,static_cast<Word>(value>>32));
+        }
         return next();
     }
     case Op::Float64Compare: {

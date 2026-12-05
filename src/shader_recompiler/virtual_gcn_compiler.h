@@ -1907,6 +1907,31 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(*fp32_mode) << 12)};
             break;
         }
+        case Opcode::V_ADD_F64:
+        case Opcode::V_MUL_F64:
+        case Opcode::V_TRUNC_F64:
+        case Opcode::V_CEIL_F64:
+        case Opcode::V_FLOOR_F64:
+        case Opcode::V_RNDNE_F64: {
+            using Fn=Float64::Function;
+            const auto fn=inst.opcode==Opcode::V_ADD_F64?Fn::Add:
+                          inst.opcode==Opcode::V_MUL_F64?Fn::Mul:
+                          inst.opcode==Opcode::V_TRUNC_F64?Fn::Trunc:
+                          inst.opcode==Opcode::V_CEIL_F64?Fn::Ceil:
+                          inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:Fn::RoundEven;
+            const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
+                if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
+                if(Pair(src))return 0u;
+                return std::nullopt;
+            };
+            const bool binary=fn<=Fn::Mul;
+            const auto lhs=pair_kind(a),rhs=binary?pair_kind(b):std::optional<Word>{0};
+            if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
+               !lhs||!rhs)return bad();
+            op={Op::Float64Alu,dst.code,a.code,binary?b.code:0u,
+                static_cast<Mask>(fn)|(Mask{*lhs}<<3)|(Mask{*rhs}<<4)|(Mask{*fp64_mode}<<5)};
+            break;
+        }
         case Opcode::V_ADD_F32:
         case Opcode::V_SUB_F32:
         case Opcode::V_SUBREV_F32:
