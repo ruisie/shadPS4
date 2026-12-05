@@ -11,7 +11,7 @@
 namespace Shader::Virtual::Float64 {
 using Word=std::uint32_t;
 using Bits=std::uint64_t;
-enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal };
+enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal, Sqrt };
 constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
                Infinity=Bits{0x7ff}<<52;
 constexpr bool Finite(Bits x) { return (x&Infinity)!=Infinity; }
@@ -111,11 +111,13 @@ constexpr Bits Integral(Function f,Bits x) {
     return sign|(base+(up?unit:0));
 }
 constexpr Bits Divide(Bits a,Bits b,Word mode);
+constexpr Bits Sqrt(Bits input, Word mode);
 constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     a=Flush(a,mode);b=Flush(b,mode);
     if(f==Function::Add)return Add(a,b,mode);
     if(f==Function::Mul)return Mul(a,b,mode);
     if(f==Function::Reciprocal)return Divide(Bits{1023}<<52,a,mode);
+    if (f == Function::Sqrt) return Sqrt(a, mode);
     return Integral(f,a);
 }
 // Preserve the exact 106-bit product through alignment and cancellation.
@@ -171,6 +173,35 @@ constexpr void Normalize(Bits x,Bits& sig,int& exp) {
     exp=int((x>>52)&2047u);sig=(x&Fraction)|(exp?Hidden:0);
     if(!exp)exp=1;
     if(sig)while(sig<Hidden){sig<<=1;--exp;}
+}
+constexpr bool SqrtAdmissible(Bits input, Word mode) {
+    input = Flush(input, mode);
+    return input == Sign || input == Infinity || (Finite(input) && !(input & Sign));
+}
+constexpr Bits Sqrt(Bits input, Word mode) {
+    if (!(input & ~Sign) || input == Infinity) return input;
+
+    Bits significand;
+    int biased_exponent;
+    Normalize(input, significand, biased_exponent);
+    const int exponent = biased_exponent - 1023;
+    const auto odd = static_cast<unsigned>(exponent) & 1u;
+    // Read the 112-bit radicand from its high end, two bits per root bit.
+    Bits radicand = significand << (10 + odd);
+    Bits remainder = 0;
+    Bits root = 0;
+    for (unsigned bit = 0; bit < 56; ++bit) {
+        remainder = (remainder << 2) | (radicand >> 62);
+        radicand <<= 2;
+        const Bits trial = (root << 2) | 1;
+        root <<= 1;
+        if (remainder >= trial) {
+            remainder -= trial;
+            root |= 1;
+        }
+    }
+    return RoundPack(0, (exponent - static_cast<int>(odd)) / 2 + 1023,
+                     root | Bits{remainder != 0}, mode);
 }
 constexpr bool Normal(Bits x) {return (x&Infinity)!=0&&Finite(x);}
 constexpr int Exponent(Bits x) {return int((x>>52)&2047u);}

@@ -1345,11 +1345,13 @@ uvec2 fp64_integral(uint f,uvec2 x){
     value.y|=sign_bit;return value;
 }
 uvec2 fp64_divide(uvec2 a,uvec2 b,uint mode);
+uvec2 fp64_sqrt(uvec2 input_value, uint mode);
 uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
     a=fp64_flush(a,mode);b=fp64_flush(b,mode);
     if(f==0u)return fp64_add(a,b,mode);
     if(f==1u)return fp64_mul(a,b,mode);
     if(f==6u)return fp64_divide(uvec2(0u,0x3ff00000u),a,mode);
+    if (f == 7u) return fp64_sqrt(a, mode);
     return fp64_integral(f,a);
 }
 bool fp64_zero128(uvec4 x){return all(equal(x,uvec4(0u)));}
@@ -1399,6 +1401,37 @@ void fp64_normalize(uvec2 x,out uvec2 sig,out int exp){
     sig=uvec2(x.x,(x.y&0xfffffu)|(exp!=0?0x100000u:0u));
     exp=max(exp,1);
     if(!empty_mask(sig))while(sig.y<0x100000u){sig=fp_shl64(sig,1u);--exp;}
+}
+bool fp64_sqrt_admissible(uvec2 input_value, uint mode) {
+    input_value = fp64_flush(input_value, mode);
+    return all(equal(input_value, uvec2(0u, 0x80000000u))) ||
+           all(equal(input_value, uvec2(0u, 0x7ff00000u))) ||
+           (fp64_finite(input_value) && (input_value.y & 0x80000000u) == 0u);
+}
+uvec2 fp64_sqrt(uvec2 input_value, uint mode) {
+    if (input_value.x == 0u && ((input_value.y & 0x7fffffffu) == 0u ||
+                                input_value.y == 0x7ff00000u)) return input_value;
+
+    uvec2 significand;
+    int biased_exponent;
+    fp64_normalize(input_value, significand, biased_exponent);
+    int exponent = biased_exponent - 1023;
+    uint odd = uint(exponent) & 1u;
+    uvec2 radicand = fp_shl64(significand, 10u + odd);
+    uvec2 remainder = uvec2(0u);
+    uvec2 root = uvec2(0u);
+    for (uint bit = 0u; bit < 56u; ++bit) {
+        remainder = fp_shl64(remainder, 2u) | uvec2(radicand.y >> 30u, 0u);
+        radicand = fp_shl64(radicand, 2u);
+        uvec2 trial = fp_shl64(root, 2u) | uvec2(1u, 0u);
+        root = fp_shl64(root, 1u);
+        if (!less_pair(remainder, trial, false)) {
+            remainder = sub_pair(remainder, trial);
+            root.x |= 1u;
+        }
+    }
+    root.x |= uint(!empty_mask(remainder));
+    return fp64_round(0u, (exponent - int(odd)) / 2 + 1023, root, mode);
 }
 bool fp64_normal(uvec2 x){return (x.y&0x7ff00000u)!=0u&&fp64_finite(x);}
 int fp64_exponent(uvec2 x){return int((x.y>>20u)&2047u);}
@@ -1885,21 +1918,24 @@ uint step_wave(uint w) {
     }
     case FLOAT64_ALU: {
         uint f=imm.x&7u;bool binary=f<=1u,av=(imm.x&8u)!=0u,bv=(imm.x&16u)!=0u;
-        if(imm.y!=0u||imm.x>=512u||f>6u||dst>=255u||!wide_valid(a,av)||
+        if(imm.y!=0u||imm.x>=512u||dst>=255u||!wide_valid(a,av)||
            (binary?!wide_valid(b,bv):(b!=0u||bv)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!wide_defined(base,a,av,exec_mask))return UNDEFINED_INPUT;
         if(binary&&(!wide_defined(base,b,bv,exec_mask)))return UNDEFINED_INPUT;
+        uint mode = imm.x >> 5u;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 lhs=wide_read(base,a,av,lane);
             uvec2 rhs=!binary?uvec2(0u):wide_read(base,b,bv,lane);
-            if(!fp64_finite(lhs)||!fp64_finite(rhs)||(f==6u&&!fp64_rcp_admissible(lhs)))
-                return UNDEFINED_INPUT;
+            bool admissible = f == 7u ? fp64_sqrt_admissible(lhs, mode)
+                            : f == 6u ? fp64_rcp_admissible(lhs)
+                                      : fp64_finite(lhs) && fp64_finite(rhs);
+            if (!admissible) return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 lhs=wide_read(base,a,av,lane);
             uvec2 rhs=!binary?uvec2(0u):wide_read(base,b,bv,lane);
-            uvec2 value=fp64_eval(f,lhs,rhs,imm.x>>5u);
+            uvec2 value=fp64_eval(f,lhs,rhs,mode);
             write_v(base,dst,lane,value.x);write_v(base,dst+1u,lane,value.y);
         }
         break;
@@ -2973,7 +3009,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 64u || buffer_count > 32u ||
+    if (params.version != 65u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

@@ -4,7 +4,7 @@ Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 391 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 509 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 435 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
@@ -297,3 +297,14 @@ square root and other FP64 operations, flag-writing DPP/SDWA and FI, arbitrary
 wide literals, allocation-specific relative register boundaries, dynamic resource
 descriptors and memory operations, normal routing and real-game validation remain
 open. See the detailed design for the capture requirements.
+
+## Binary64 square root candidate
+
+ABI 65 adds `V_SQRT_F64` to the CPU and both Vulkan reference execution modes.
+The integer square root retains guard, round and sticky bits and applies the
+selected FP64 rounding and denorm modes. It accepts nonnegative finite input,
+signed zero and positive infinity. NaNs and negative nonzero values after denorm
+handling are rejected before any lane writes. The GCN instruction is an
+[approximation](https://github-wiki-see.page/m/CLRX/CLRX-mirror/wiki/GcnInstrsVop1#v_sqrt_f64).
+Compare all modes against PS4 Base and Neo before using the numerical candidate
+for automatic draw or dispatch routing.

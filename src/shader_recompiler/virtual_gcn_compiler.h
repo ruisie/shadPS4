@@ -2179,6 +2179,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_CEIL_F64:
         case Opcode::V_FLOOR_F64:
         case Opcode::V_RCP_F64:
+        case Opcode::V_SQRT_F64:
         case Opcode::V_RNDNE_F64: {
             using Fn=Float64::Function;
             const auto fn=inst.opcode==Opcode::V_ADD_F64?Fn::Add:
@@ -2186,6 +2187,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           inst.opcode==Opcode::V_TRUNC_F64?Fn::Trunc:
                           inst.opcode==Opcode::V_CEIL_F64?Fn::Ceil:
                           inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:
+                          inst.opcode==Opcode::V_SQRT_F64?Fn::Sqrt:
                           inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:Fn::RoundEven;
             const bool binary=fn<=Fn::Mul;
             const auto lhs=EncodeWideOperand(a),rhs=binary?EncodeWideOperand(b):
