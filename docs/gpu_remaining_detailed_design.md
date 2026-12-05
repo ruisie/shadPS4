@@ -272,8 +272,8 @@ decodes the signed sample offsets from PA_SC_AA_SAMPLE_LOCS. All four pixel pari
 enable every sample. Sample positions are selected by the pixel's x/y parity within the aligned
 2×2 quad. Coverage, interpolation and depth evaluation use the corresponding position while
 the attachment sample index stays the same. Fragment shading runs once per pixel.
-Per-sample and centroid interpolation, depth/stencil, EQAA and alpha-to-coverage keep their
-existing native path.
+Per-sample and centroid interpolation, depth writes, stencil, EQAA and alpha-to-coverage use
+the existing native path. The adapter can also test a read-only multisample depth attachment.
 
 The Vulkan device must support multisample storage images at the requested sample count.
 A compute transfer reads each sample to an RGBA8 word and restores each word to its
@@ -285,6 +285,40 @@ copy. [AMD CIK 3D register reference](https://www.amd.com/content/dam/amd/en/doc
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into bounded triangle draw replay. It executes the
 admitted shader stages and late merger on Vulkan compute, with CPU primitive assembly, clipping
 and raster coverage. The adapter accepts 16- and 32-bit index streams, the eligible multisample
-color profile above, and single-sample color and depth/stencil attachments. It snapshots attachment contents before execution and
-uploads results after every private stage succeeds. Rejected draws use the native path. PS4
+color and read-only depth profiles, and single-sample color and depth/stencil attachments. It
+snapshots attachment contents before execution and uploads results after every private stage
+succeeds. Rejected draws use the native path. PS4
 topology and performance still require hardware comparisons.
+
+### Depth and stencil with multiple samples
+
+The adapter accepts equal-sample, late depth testing on a resident, uncompressed D32 float
+attachment with guest depth writes and stencil disabled. A depth-aspect multisample view provides
+integer pixel/sample fetches into the same pixel-major sample layout as color. The merger compares
+each covered sample with its own depth value and leaves the depth attachment read-only. The color
+upload still waits for the full private merge.
+
+Guest depth writes require an attachment-only fullscreen upload after the private merge. Reuse
+the existing `color_to_ms_depth.frag` and `BlitHelper` for up to four samples after resource
+preflight. A sample-rate shader indexes scratch with `SampleId`; a one-bit pipeline sample mask
+can select a destination sample explicitly. Use always-pass depth testing and depth writes with
+stencil and color disabled. Reject depth values that the upload cannot preserve. Test distinct
+depth values, overlapping primitives and uncovered samples. Combined depth/stencil needs independent
+aspect selection and writeback that preserves every unmodified stencil byte. [Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
+
+### Enhanced quality antialiasing
+
+Decode scan coverage, depth anchors, exposed coverage, pixel-shader iteration, export-mask width
+and stored color fragments as separate quantities. Keep coverage bits in raster order and carry
+the per-pixel coverage-to-fragment map with the color storage. An entry can reference a stored
+fragment or represent an undefined sample. The map is part of the attachment state and must be
+snapshotted, validated and committed with color. A pixel-ordered set of blend events updates mapped
+fragments and coverage together. Resolve, texture reads and depth-anchor tests consume the same
+map instead of treating coverage IDs as Vulkan attachment sample IDs.
+
+The first PS4 comparison needs identical overlapping triangle draws with 8 coverage samples,
+4 depth anchors and 4 stored color fragments. Capture the AA registers, per-sample coverage exported
+by the shader, color, FMASK and resolved output before and after each draw. Repeat with sample
+locations permuted, depth enabled and partially covered pixels that previously shared a color
+fragment. Those results determine reassignment order, undefined-sample behavior and depth-anchor
+selection. The adapter requires a verified profile before admitting unequal sample counts. [Mesa GCN EQAA register and FMASK notes](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/heads/upstream/main/src/gallium/drivers/radeonsi/si_state.c)

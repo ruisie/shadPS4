@@ -7,7 +7,7 @@
 
 namespace Vulkan {
 
-class VirtualColorSamples {
+class VirtualAttachmentSamples {
     static constexpr std::uint32_t LocalSize = 64;
 
 public:
@@ -16,21 +16,25 @@ public:
     };
 
     VkResult Initialize(VkDevice device, PFN_vkGetDeviceProcAddr get, VkPhysicalDeviceLimits caps,
-                        std::span<const std::uint32_t> module) {
+                        std::span<const std::uint32_t> module, bool depth = false) {
         if (caps.maxComputeWorkGroupInvocations < LocalSize ||
             caps.maxComputeWorkGroupSize[0] < LocalSize)
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        return kernel.Initialize(device, get, caps, module, sizeof(Dispatch),
-                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        const auto result = kernel.Initialize(device, get, caps, module, sizeof(Dispatch),
+                                              depth ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                                    : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        if (result == VK_SUCCESS)
+            read_only = depth;
+        return result;
     }
 
     bool BindImage(VkImageView image, VkDescriptorBufferInfo buffer) {
-        return kernel.BindStorageImage({{}, image, VK_IMAGE_LAYOUT_GENERAL}, buffer);
+        return kernel.BindImage({{}, image, VK_IMAGE_LAYOUT_GENERAL}, buffer);
     }
 
     bool Record(VkCommandBuffer cmd, Dispatch info) const {
         const std::uint64_t pixels = std::uint64_t{info.width} * info.height;
-        if (!pixels || pixels > 0xffffffffu || info.upload > 1 ||
+        if (!pixels || pixels > 0xffffffffu || info.upload > 1 || (read_only && info.upload) ||
             (info.samples != 2 && info.samples != 4 && info.samples != 8 && info.samples != 16) ||
             pixels * info.samples * 4 > kernel.OutputBytes()) {
             return false;
@@ -41,6 +45,7 @@ public:
 
 private:
     StorageComputeKernel kernel;
+    bool read_only{};
 };
 
 } // namespace Vulkan

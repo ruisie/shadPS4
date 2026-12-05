@@ -11,7 +11,7 @@
 #include "shader_recompiler/tessellation_geometry.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_stage_replay.h"
-#include "video_core/renderer_vulkan/vk_virtual_color_samples.h"
+#include "video_core/renderer_vulkan/vk_virtual_attachment_samples.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
@@ -699,6 +699,24 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                        (changed ? F::RawColor{255, 255, 255, 255} : original_color));
             }
         }
+    }
+
+    auto depth_merger = color_merger;
+    depth_merger.depth_test = true;
+    depth_merger.depth_format = F::DepthFormat::Float32;
+    depth_merger.depth_compare = F::Compare::Less;
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        msaa_fb[i].colors[0] = original_color;
+        msaa_fb[i].depth = std::bit_cast<Word>(i % 4 == 3 ? 0.75f : 0.25f);
+    }
+    const auto sample_depth = R::ExecuteTriangleDrawBatch(std::span{draws}.first(1), msaa_fragment,
+                                                           msaa_raster, depth_merger, msaa_fb,
+                                                           backend);
+    assert(sample_depth.status == R::DrawStatus::Success && sample_depth.passed == size * size);
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        assert(msaa_fb[i].colors[0] ==
+               (i % 4 == 3 ? F::RawColor{255, 255, 255, 255} : original_color));
+        assert(msaa_fb[i].depth == std::bit_cast<Word>(i % 4 == 3 ? 0.75f : 0.25f));
     }
 
     // Exercise the shared prepared-TES draw orchestration rather than
@@ -1582,17 +1600,19 @@ static std::vector<Word> ReadSpirv(const char* path) {
     return spirv;
 }
 
-static void TestColorSamples(Device& device, std::span<const Word> spirv) {
-    constexpr auto format = VK_FORMAT_R8G8B8A8_UNORM;
-    constexpr auto usage = VK_IMAGE_USAGE_STORAGE_BIT;
+static void TestAttachmentSamples(Device& device, std::span<const Word> spirv, bool depth) {
+    const auto format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    const VkImageUsageFlags usage = depth ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                         : VK_IMAGE_USAGE_STORAGE_BIT;
     constexpr auto samples = VK_SAMPLE_COUNT_4_BIT;
     VkImageFormatProperties supported{};
-    if (!device.storage_msaa ||
+    if ((!depth && !device.storage_msaa) ||
         vkGetPhysicalDeviceImageFormatProperties(device.physical, format, VK_IMAGE_TYPE_2D,
                                                  VK_IMAGE_TILING_OPTIMAL, usage, 0,
                                                  &supported) != VK_SUCCESS ||
         !(supported.sampleCounts & samples)) {
-        std::cout << "RGBA8 multisample storage image unavailable\n";
+        std::cout << (depth ? "D32 multisample sampled image" : "RGBA8 multisample storage image")
+                  << " unavailable\n";
         return;
     }
     constexpr Word width = 11, height = 7;
@@ -1613,25 +1633,43 @@ static void TestColorSamples(Device& device, std::span<const Word> spirv) {
                                             std::countr_zero(requirements.memoryTypeBits))};
     Check(vkAllocateMemory(device.device, &allocate, nullptr, &memory));
     Check(vkBindImageMemory(device.device, image, memory, 0));
-    const VkImageSubresourceRange region{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkImageSubresourceRange region{depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                                          0, 1, 0, 1};
     const VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr,
                                           0, image, VK_IMAGE_VIEW_TYPE_2D, format, {}, region};
     Check(vkCreateImageView(device.device, &view_info, nullptr, &view));
     {
-        Vulkan::VirtualColorSamples transfer;
-        Check(transfer.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
+        Vulkan::VirtualAttachmentSamples transfer;
+        Check(transfer.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv,
+                                  depth));
         std::vector<Word> colors(width * height * samples);
+        constexpr float clear_depth = 0.625f;
         for (Word i = 0; i < colors.size(); ++i)
-            colors[i] = 0x07131f53u * (i + 1);
+            colors[i] = depth ? std::bit_cast<Word>(clear_depth) : 0x07131f53u * (i + 1);
         Buffer buffer(device, colors);
         assert(transfer.BindImage(view, buffer.Descriptor()));
         device.ExecuteKernel([&](VkCommandBuffer cmd) {
             const VkImageMemoryBarrier init{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
-                VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                depth ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, region};
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                                 depth ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                                       : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr,
                                  1, &init);
+            if (depth) {
+                assert(!transfer.Record(cmd, {width, height, samples, 1}));
+                const VkClearDepthStencilValue clear{clear_depth, 0};
+                vkCmdClearDepthStencilImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &region);
+                const VkMemoryBarrier cleared{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                                              VK_ACCESS_SHADER_READ_BIT};
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cleared,
+                                     0, nullptr, 0, nullptr);
+                return true;
+            }
             return transfer.Record(cmd, {width, height, samples, 1});
         });
         std::fill_n(buffer.mapped, colors.size(), 0);
@@ -1639,7 +1677,8 @@ static void TestColorSamples(Device& device, std::span<const Word> spirv) {
             return transfer.Record(cmd, {width, height, samples, 0});
         });
         assert(std::equal(colors.begin(), colors.end(), buffer.mapped));
-        std::cout << "Multisample RGBA8 transfer comparisons: " << colors.size() << '\n';
+        std::cout << (depth ? "Multisample D32" : "Multisample RGBA8")
+                  << " transfer comparisons: " << colors.size() << '\n';
     }
     vkDestroyImageView(device.device, view, nullptr);
     vkDestroyImage(device.device, image, nullptr);
@@ -1647,13 +1686,15 @@ static void TestColorSamples(Device& device, std::span<const Word> spirv) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 4 || argc == 5);
+    assert(argc >= 4 && argc <= 6);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
     const auto merger_spirv = ReadSpirv(argv[3]);
     Device device;
-    if (argc == 5)
-        TestColorSamples(device, ReadSpirv(argv[4]));
+    if (argc >= 5)
+        TestAttachmentSamples(device, ReadSpirv(argv[4]), false);
+    if (argc == 6)
+        TestAttachmentSamples(device, ReadSpirv(argv[5]), true);
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
     Vulkan::VirtualFragmentRaster raster;

@@ -20,6 +20,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/host_shaders/virtual_color_samples_comp.h"
+#include "video_core/host_shaders/virtual_depth_samples_comp.h"
 #include "video_core/host_shaders/virtual_fragment_merger_comp.h"
 #include "video_core/host_shaders/virtual_wave_cooperative_comp.h"
 #include "video_core/host_shaders/virtual_wave_reference_comp.h"
@@ -30,7 +31,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
-#include "video_core/renderer_vulkan/vk_virtual_color_samples.h"
+#include "video_core/renderer_vulkan/vk_virtual_attachment_samples.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/texture_cache/image_view.h"
@@ -534,14 +535,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 sample_count = 1u << sample_log2;
     const u32 full_sample_mask = (1u << sample_count) - 1;
     const bool multisampled = sample_count != 1;
-    if (multisampled && (!instance.IsMultisampleStorageImageSupported() ||
-                         !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
-                                                     vk::FormatFeatureFlagBits2::eStorageImage) ||
-                         db.depth_enable || db.stencil_enable || regs.depth_eqaa.ps_iter_samples ||
-                         regs.depth_eqaa.max_anchor_samples != sample_log2 ||
-                         regs.aa_config.msaa_exposed_samples != sample_log2 ||
-                         regs.depth_eqaa.overrasterization_amount ||
-                         regs.depth_eqaa.enable_postz_overrasterization)) {
+    if (multisampled &&
+        (!instance.IsMultisampleStorageImageSupported() ||
+         !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
+                                     vk::FormatFeatureFlagBits2::eStorageImage) ||
+         db.depth_write_enable || db.stencil_enable || ds.z_export_enable ||
+         regs.depth_eqaa.ps_iter_samples || regs.depth_eqaa.max_anchor_samples != sample_log2 ||
+         regs.aa_config.msaa_exposed_samples != sample_log2 ||
+         regs.depth_eqaa.overrasterization_amount ||
+         regs.depth_eqaa.enable_postz_overrasterization)) {
         return false;
     }
     std::array<F::Point, 64> samples{};
@@ -675,18 +677,24 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!depth.DepthValid() || (db.stencil_enable && !depth.StencilValid()) ||
             (depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid &&
              !depth.StencilValid()) ||
-            depth.NumSamples() != 1 || depth.z_info.tile_surface_enable || view.slice_start ||
-            view.NumSlices() != 1 || render.depth_clear_enable || render.stencil_clear_enable ||
-            render.depth_copy || render.stencil_copy || render.resummarize_enable ||
-            render.decompress_enable || override.force_shader_z_order ||
-            override.force_color_kill || override.force_z_read || override.force_z_dirty ||
-            override.force_z_valid || ds.z_order != AmdGpu::ZOrder::LateZ ||
-            ds.depth_before_shader || ds.conservative_z_export != AmdGpu::ConservativeDepth::Any ||
+            depth.NumSamples() != sample_count || depth.z_info.tile_surface_enable ||
+            view.slice_start || view.NumSlices() != 1 || render.depth_clear_enable ||
+            render.stencil_clear_enable || render.depth_copy || render.stencil_copy ||
+            render.resummarize_enable || render.decompress_enable ||
+            override.force_shader_z_order || override.force_color_kill || override.force_z_read ||
+            override.force_z_dirty || override.force_z_valid ||
+            ds.z_order != AmdGpu::ZOrder::LateZ || ds.depth_before_shader ||
+            ds.conservative_z_export != AmdGpu::ConservativeDepth::Any ||
             (db.depth_write_enable && (view.z_read_only || !depth.DepthWriteValid() ||
                                        depth.DepthWriteAddress() != depth.DepthAddress()))) {
             return false;
         }
         ImageDesc desc(depth, view, db, 0, liverpool->last_db_extent);
+        if (multisampled &&
+            (desc.info.pixel_format != vk::Format::eD32Sfloat ||
+             !instance.IsFormatSupported(desc.info.pixel_format,
+                                         vk::FormatFeatureFlagBits2::eSampledImage)))
+            return false;
         u32 bytes_per_pixel;
         switch (desc.info.pixel_format) {
         case vk::Format::eD16Unorm:
@@ -1693,6 +1701,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     for (const auto& plane : planes) {
         const auto& image = texture_cache.GetImage(plane.id);
         const auto& expected = plane.expected;
+        const auto sample_image_usage = plane.aspect == vk::ImageAspectFlagBits::eDepth
+                                            ? vk::ImageUsageFlagBits::eSampled
+                                            : vk::ImageUsageFlagBits::eStorage;
         if (image.info.guest_address != expected.guest_address ||
             image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
             image.info.type != AmdGpu::ImageType::Color2D || image.info.resources.layers != 1 ||
@@ -1705,8 +1716,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             image.info.stencil_addr != expected.stencil_addr ||
             image.info.stencil_size != expected.stencil_size ||
             ((expected.props.has_stencil || multisampled) && !image.HasGpuValidData()) ||
-            (multisampled &&
-             !(image.backing->image.image_ci.usage & vk::ImageUsageFlagBits::eStorage)))
+            (multisampled && !(image.backing->image.image_ci.usage & sample_image_usage)))
             return false;
     }
     auto sc = regs.GetCombinedScissor();
@@ -1759,17 +1769,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                    .imageSubresource = {plane.aspect, 0, 0, 1},
                                    .imageExtent = {width, height, 1}};
     };
-    struct ColorSampleTransfer {
+    struct SampleTransfer {
         vk::UniqueImageView view;
-        std::unique_ptr<VirtualColorSamples> kernel;
+        std::unique_ptr<VirtualAttachmentSamples> kernel;
     };
-    std::vector<ColorSampleTransfer> transfers;
+    std::vector<SampleTransfer> transfers;
     if (multisampled) {
         if ((pixels + 63) / 64 > limits.maxComputeWorkGroupCount[0])
             return false;
         transfers.reserve(planes.size());
         for (const auto& plane : planes) {
-            const vk::ImageViewUsageCreateInfo usage{.usage = vk::ImageUsageFlagBits::eStorage};
+            const bool depth = plane.aspect == vk::ImageAspectFlagBits::eDepth;
+            const vk::ImageViewUsageCreateInfo usage{.usage =
+                                                         depth ? vk::ImageUsageFlagBits::eSampled
+                                                               : vk::ImageUsageFlagBits::eStorage};
             const vk::ImageViewCreateInfo view_info{.pNext = &usage,
                                                     .image =
                                                         texture_cache.GetImage(plane.id).GetImage(),
@@ -1779,8 +1792,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             auto [status, view] = instance.GetDevice().createImageViewUnique(view_info);
             if (status != vk::Result::eSuccess)
                 return false;
-            auto kernel = std::make_unique<VirtualColorSamples>();
-            if (kernel->Initialize(dev, get, limits, VIRTUAL_COLOR_SAMPLES_COMP) != VK_SUCCESS ||
+            auto kernel = std::make_unique<VirtualAttachmentSamples>();
+            const auto module = depth ? std::span<const u32>{VIRTUAL_DEPTH_SAMPLES_COMP}
+                                      : std::span<const u32>{VIRTUAL_COLOR_SAMPLES_COMP};
+            if (kernel->Initialize(dev, get, limits, module, depth) != VK_SUCCESS ||
                 !kernel->BindImage(static_cast<VkImageView>(*view),
                                    {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
                                     attachment.ref.offset + plane.offset,

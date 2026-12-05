@@ -39,8 +39,10 @@ public:
                         std::span<const std::uint32_t> spirv, std::uint32_t push_size,
                         VkDescriptorType source_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
         const bool storage_image = source_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        const bool sampled_image = source_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        const bool image_input = storage_image || sampled_image;
         if (device || !dev || !get || spirv.empty() || !push_size || push_size % 4 ||
-            (!storage_image && source_type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
+            (!image_input && source_type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         device = dev;
@@ -75,12 +77,14 @@ public:
             !load(push_constants, "vkCmdPushConstants") || !load(dispatch, "vkCmdDispatch")) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const std::uint32_t storage_buffers = storage_image ? 1 : 2;
+        const std::uint32_t storage_buffers = image_input ? 1 : 2;
         if (limits.maxPushConstantsSize < push_bytes ||
             limits.maxPerStageDescriptorStorageBuffers < storage_buffers ||
             limits.maxDescriptorSetStorageBuffers < storage_buffers ||
             (storage_image && (!limits.maxPerStageDescriptorStorageImages ||
-                               !limits.maxDescriptorSetStorageImages))) {
+                               !limits.maxDescriptorSetStorageImages)) ||
+            (sampled_image && (!limits.maxPerStageDescriptorSampledImages ||
+                               !limits.maxDescriptorSetSampledImages))) {
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         const VkDescriptorSetLayoutBinding bindings[] = {
@@ -124,13 +128,13 @@ public:
         }
         const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_buffers},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+            {input_type, 1},
         };
         const VkDescriptorPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                                  nullptr,
                                                  0,
                                                  1,
-                                                 storage_image ? 2u : 1u,
+                                                 image_input ? 2u : 1u,
                                                  sizes};
         result = create_pool(device, &pool_ci, nullptr, &pool);
         if (result != VK_SUCCESS) {
@@ -161,14 +165,14 @@ public:
         return true;
     }
 
-    bool BindStorageImage(VkDescriptorImageInfo image, VkDescriptorBufferInfo state) {
-        if (!set || input_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || !image.imageView ||
+    bool BindImage(VkDescriptorImageInfo image, VkDescriptorBufferInfo state) {
+        if (!set || input_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || !image.imageView ||
             image.imageLayout != VK_IMAGE_LAYOUT_GENERAL || !state.buffer || !ValidRange(state)) {
             return false;
         }
         const VkWriteDescriptorSet writes[] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
-             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &image, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, input_type, &image,
+             nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &state, nullptr},
         };
