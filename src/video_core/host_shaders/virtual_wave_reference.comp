@@ -179,23 +179,6 @@ uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     }
     return old;
 }
-uint atomic_word(uint address, uint fn, uint value, uint comparator) {
-    switch (fn) {
-    case 0u: return atomicExchange(words[address], value);
-    case 1u: return atomicCompSwap(words[address], comparator, value);
-    case 2u: return atomicAdd(words[address], value);
-    case 3u: return atomicAdd(words[address], 0u - value);
-    case 5u: return atomicMin(words[address], value);
-    case 7u: return atomicMax(words[address], value);
-    case 8u: return atomicAnd(words[address], value);
-    case 9u: return atomicOr(words[address], value);
-    case 10u: return atomicXor(words[address], value);
-    }
-    // Each step has exclusive access to the private resource snapshot.
-    uint old = atomicAdd(words[address], 0u);
-    atomicExchange(words[address], atomic_value(fn, old, value, comparator));
-    return old;
-}
 uvec2 add_pair(uvec2 a,uvec2 b) {
     uint lo=a.x+b.x;return uvec2(lo,a.y+b.y+uint(lo<a.x));
 }
@@ -467,32 +450,26 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         }
     }
     if (atom) {
-        if (!wide) {
-            for (uint lane = 0u; lane < 64u; ++lane) {
-                if (!lane_set(exec_mask, lane)) continue;
-                uint address = buffer_data + addresses[lane];
-                uint comparator = cmp ? comparisons[lane].x : 0u;
-                uint old = atomic_word(address, fn, values[lane].x, comparator);
-                if (rtn) write_v(base, dst, lane, old);
-            }
-            return ADVANCED;
-        }
+        // One workgroup owns this snapshot. Carry the old value in lane order
+        // and publish each address once, including bounded 32-bit operations.
         uvec2 pending = exec_mask;
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(pending, lane)) continue;
             uint address = buffer_data + addresses[lane];
-            uvec2 value = uvec2(words[address], words[address + 1u]);
+            uvec2 value = uvec2(words[address], wide ? words[address + 1u] : 0u);
             for (uint next = lane; next < 64u; ++next) {
                 if (!lane_set(pending, next) || addresses[next] != addresses[lane]) continue;
                 pending[next >> 5u] &= ~(1u << (next & 31u));
                 if (rtn) {
                     write_v(base, dst, next, value.x);
-                    write_v(base, dst + 1u, next, value.y);
+                    if (wide) write_v(base, dst + 1u, next, value.y);
                 }
-                value = atomic_pair(fn, value, values[next], cmp ? comparisons[next] : uvec2(0u));
+                uvec2 comparator = cmp ? comparisons[next] : uvec2(0u);
+                if (wide) value = atomic_pair(fn, value, values[next], comparator);
+                else value.x = atomic_value(fn, value.x, values[next].x, comparator.x);
             }
             words[address] = value.x;
-            words[address + 1u] = value.y;
+            if (wide) words[address + 1u] = value.y;
         }
         return ADVANCED;
     }
@@ -3133,12 +3110,18 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
     if(cooperative_status!=ADVANCED)return;
     if (atom) {
         if (lane == 0u) {
+            uvec2 pending = mask;
             for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
-                if (!lane_set(mask, logical_lane)) continue;
-                uint comparator = cmp ? lane_predicate[logical_lane] : 0u;
-                uint old = atomic_word(lane_address[logical_lane], fn, lane_value[logical_lane],
-                                       comparator);
-                if (rtn) write_v(base, data_reg, logical_lane, old);
+                if (!lane_set(pending, logical_lane)) continue;
+                uint address = lane_address[logical_lane];
+                uint value = words[address];
+                for (uint next = logical_lane; next < 64u; ++next) {
+                    if (!lane_set(pending, next) || lane_address[next] != address) continue;
+                    pending[next >> 5u] &= ~(1u << (next & 31u));
+                    if (rtn) write_v(base, data_reg, next, value);
+                    value = atomic_value(fn, value, lane_value[next], cmp ? lane_predicate[next] : 0u);
+                }
+                words[address] = value;
             }
         }
     } else if(lane_set(mask,lane)) {
@@ -3208,24 +3191,22 @@ void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, ui
             for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
                 if (!lane_set(pending, logical_lane)) continue;
                 uint address = lane_address[logical_lane];
-                if (width == 1u) {
-                    uint old = atomic_word(address, fn, lane_lds_value[logical_lane].x,
-                                           lane_lds_compare[logical_lane].x);
-                    if (rtn) write_v(base, dst, logical_lane, old);
-                } else {
-                    uvec2 value = uvec2(words[address], words[address + 1u]);
-                    for (uint next = logical_lane; next < 64u; ++next) {
-                        if (!lane_set(pending, next) || lane_address[next] != address) continue;
-                        pending[next >> 5u] &= ~(1u << (next & 31u));
-                        if (rtn) {
-                            write_v(base, dst, next, value.x);
-                            write_v(base, dst + 1u, next, value.y);
-                        }
-                        value = atomic_pair(fn, value, lane_lds_value[next], lane_lds_compare[next]);
+                uvec2 value = uvec2(words[address], width == 2u ? words[address + 1u] : 0u);
+                for (uint next = logical_lane; next < 64u; ++next) {
+                    if (!lane_set(pending, next) || lane_address[next] != address) continue;
+                    pending[next >> 5u] &= ~(1u << (next & 31u));
+                    if (rtn) {
+                        write_v(base, dst, next, value.x);
+                        if (width == 2u) write_v(base, dst + 1u, next, value.y);
                     }
-                    words[address] = value.x;
-                    words[address + 1u] = value.y;
+                    if (width == 2u)
+                        value = atomic_pair(fn, value, lane_lds_value[next], lane_lds_compare[next]);
+                    else
+                        value.x = atomic_value(fn, value.x, lane_lds_value[next].x,
+                                               lane_lds_compare[next].x);
                 }
+                words[address] = value.x;
+                if (width == 2u) words[address + 1u] = value.y;
             }
             words[base + PC] = pc + 1u;
         }
