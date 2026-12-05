@@ -381,3 +381,11 @@ snapshot. The lookup reuses the merged backing for read-only aliases, and
 refuses unknown ranges or ranges touched by dispatch writes. Dynamic
 descriptor creation beyond the admitted bindings and Graphics stage admission
 remain open.
+
+## Signed FP64 division fixup results
+
+ABI 71 extends `V_DIV_FIXUP_F64` to the documented signed zero and infinity
+results. CPU and Vulkan use the operand signs and leave the destination
+unchanged if any active lane requires unimplemented handling. NaN payloads,
+denormal handling, exceptional scale selection and guest exception status
+remain open.

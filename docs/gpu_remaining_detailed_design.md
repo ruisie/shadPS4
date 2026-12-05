@@ -481,11 +481,16 @@ The diagnostic CPU and GLSL reference paths now accept finite width conversions
 and fused binary64 multiply-add using a 106-bit exact product aligned in 128-bit
 limbs. The product is not rounded before the addition. The reference quotient
 uses integer long division. V_RCP_F64 is a numerical candidate, not an
-assertion about the guest approximation table. DIV_SCALE and DIV_FIXUP are
-limited to the ordinary range where no exceptional scaling is required.
-DIV_FMAS models VCC-dependent exponent adjustment before final rounding.
-Nonfinite inputs and unsupported scale/fixup cases reject the private replay.
-The numerical oracle and CPU/Vulkan comparison cases are authored, not executed.
+assertion about the guest approximation table. DIV_SCALE remains limited to
+the ordinary range where no exceptional scaling is required. DIV_FMAS models
+VCC-dependent exponent adjustment before final rounding.
+ABI 71 implements the signed zero and infinity results of DIV_FIXUP for
+exactly zero or infinite operands. The sign comes from the denominator and
+numerator, and each active lane is validated before results are published.
+NaN inputs, NaN-producing pairs, denormal inputs and the remaining
+overflow/underflow rules still reject private replay. Verify the exception
+status and trap behavior on guest hardware before exposing those effects.
+See the [Vega DIV_FIXUP operand and result rules](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=169).
 
 Capture PS4 Base/Neo RCP results near significand boundaries, division macro
 sequences including VCC, scale selection, zero/subnormal/overflow cases,

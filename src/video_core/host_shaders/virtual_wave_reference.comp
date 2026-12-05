@@ -1630,12 +1630,33 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
     if (f == 7u) return fp64_sqrt_admissible(a, mode);
     return true;
 }
-bool fp64_div_admissible(uint f,uvec2 a,uvec2 b,uvec2 c){
-    if(f==1u)return fp64_finite(a)&&fp64_finite(b)&&fp64_finite(c);
-    int d=fp64_exponent(b),n=fp64_exponent(c);
-    if(!fp64_normal(b)||!fp64_normal(c)||d<2||d>2044||n<=53||
-       n-d>=768||n-d<=-768)return false;
-    return f==0u?(all(equal(a,b))||all(equal(a,c))):fp64_normal(a);
+bool fp64_div_ordinary(uvec2 denominator, uvec2 numerator) {
+    int d = fp64_exponent(denominator), n = fp64_exponent(numerator);
+    return fp64_normal(denominator) && fp64_normal(numerator) && d >= 2 && d <= 2044 &&
+           n > 53 && n - d < 768 && n - d > -768;
+}
+bool fp64_div_admissible(uint f, uvec2 a, uvec2 b, uvec2 c) {
+    if (f == 1u) return fp64_finite(a) && fp64_finite(b) && fp64_finite(c);
+    return f == 0u && fp64_div_ordinary(b, c) && (all(equal(a, b)) || all(equal(a, c)));
+}
+bool fp64_div_fixup(uvec2 quotient, uvec2 denominator, uvec2 numerator, out uvec2 result) {
+    uint sign_bit = (denominator.y ^ numerator.y) & 0x80000000u;
+    result = uvec2(0u, sign_bit);
+    if (fp64_div_ordinary(denominator, numerator) && fp64_normal(quotient)) {
+        result = uvec2(quotient.x, (quotient.y & 0x7fffffffu) | sign_bit);
+        return true;
+    }
+    bool dz = fp64_zero(denominator), nz = fp64_zero(numerator);
+    bool di = fp64_infinity(denominator), ni = fp64_infinity(numerator);
+    if (fp64_nan(quotient) || fp64_nan(denominator) || fp64_nan(numerator) ||
+        (dz && nz) || (di && ni) ||
+        (fp64_exponent(denominator) == 0 && !dz) || (fp64_exponent(numerator) == 0 && !nz))
+        return false;
+    if (dz || ni) {
+        result.y |= 0x7ff00000u;
+        return true;
+    }
+    return di || nz;
 }
 bool fp64_fma_admissible(uvec2 a, uvec2 b, uvec2 c, uint mode) {
     a = fp64_flush(a, mode);
@@ -2068,21 +2089,23 @@ uint step_wave(uint w) {
         if(!wide_defined(base,b,bv,exec_mask))return UNDEFINED_INPUT;
         if(!wide_defined(base,c,cv,exec_mask))return UNDEFINED_INPUT;
         uint mode = (control >> 3u) & 15u;
+        uvec2 values[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 x=wide_read(base,a,av,lane);
             uvec2 y=wide_read(base,b,bv,lane);
             uvec2 z=wide_read(base,c,cv,lane);
+            if (division && f == 2u) {
+                if (!fp64_div_fixup(x, y, z, values[lane])) return UNDEFINED_INPUT;
+                continue;
+            }
             if (division ? !fp64_div_admissible(f, x, y, z)
                          : !fp64_fma_admissible(x, y, z, mode)) return UNDEFINED_INPUT;
+            values[lane] = !division ? fp64_fma(x, y, z, mode) : f == 0u ? x :
+                fp64_fma_scaled(x, y, z, mode | 4u, lane_set(get_mask(base + VCC), lane) ? 64 : 0);
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
-            uvec2 x=wide_read(base,a,av,lane);
-            uvec2 y=wide_read(base,b,bv,lane);
-            uvec2 z=wide_read(base,c,cv,lane);
-            uvec2 v=!division?fp64_fma(x,y,z,mode):f==0u?x:
-                f==2u?uvec2(x.x,(x.y&0x7fffffffu)|((y.y^z.y)&0x80000000u)):
-                fp64_fma_scaled(x,y,z,mode|4u,lane_set(get_mask(base+VCC),lane)?64:0);
-            write_v(base,dst,lane,v.x);write_v(base,dst+1u,lane,v.y);
+            write_v(base, dst, lane, values[lane].x);
+            write_v(base, dst + 1u, lane, values[lane].y);
         }
         if(division&&f==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
         break;
@@ -3312,7 +3335,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 70u || buffer_count > 32u ||
+    if (params.version != 71u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

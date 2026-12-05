@@ -1212,20 +1212,26 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
            (division&&fn==Fn::Fmas&&s.vcc_defined!=3))return Status::UndefinedInput;
         const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         const Word mode = (control >> 3) & 15u;
+        std::array<Mask, Width> values{};
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
+            if (division && fn == Fn::Fixup) {
+                const auto result = Float64::DivisionFixup(x, y, z);
+                if (!result)
+                    return Status::UndefinedInput;
+                values[lane] = *result;
+                continue;
+            }
             if (division ? !Float64::DivisionAdmissible(fn, x, y, z)
                          : !Float64::FmaAdmissible(x, y, z, mode))
                 return Status::UndefinedInput;
+            values[lane] = !division ? Float64::Fma(x, y, z, mode)
+                           : fn == Fn::Scale ? x
+                           : Float64::Fma(x, y, z, mode | 4u, (s.vcc & LaneBit(lane)) ? 64 : 0);
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
-            const Mask value=!division?Float64::Fma(x,y,z,mode):
-                fn==Fn::Scale?x:
-                fn==Fn::Fixup?(x&~Float64::Sign)|((y^z)&Float64::Sign):
-                Float64::Fma(x,y,z,mode|4u,(s.vcc&LaneBit(lane))?64:0);
-            s.SetVector(i.dst,lane,Word(value));
-            s.SetVector(i.dst+1,lane,Word(value>>32));
+            s.SetVector(i.dst, lane, Word(values[lane]));
+            s.SetVector(i.dst + 1, lane, Word(values[lane] >> 32));
         }
         if(division&&fn==Fn::Scale){s.vcc=0;s.vcc_defined=3;}
         return next();

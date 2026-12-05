@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include "shader_recompiler/virtual_float32.h"
 
@@ -268,9 +269,24 @@ constexpr bool DivisionOrdinary(Bits denominator,Bits numerator) {
 enum class DivisionFunction : Word { Scale, Fmas, Fixup };
 constexpr bool DivisionAdmissible(DivisionFunction f,Bits a,Bits b,Bits c) {
     if(f==DivisionFunction::Fmas)return Finite(a)&&Finite(b)&&Finite(c);
-    if(!DivisionOrdinary(b,c))return false;
-    if(f==DivisionFunction::Scale)return a==b||a==c;
-    return Normal(a);
+    return f == DivisionFunction::Scale && DivisionOrdinary(b, c) && (a == b || a == c);
+}
+
+constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bits numerator) {
+    const Bits sign = (denominator ^ numerator) & Sign;
+    if (DivisionOrdinary(denominator, numerator) && Normal(quotient))
+        return (quotient & ~Sign) | sign;
+    const bool dz = IsZero(denominator), nz = IsZero(numerator);
+    const bool di = IsInfinity(denominator), ni = IsInfinity(numerator);
+    // Denormal handling and NaN generation are outside the reference contract.
+    if (IsNaN(quotient) || IsNaN(denominator) || IsNaN(numerator) || (dz && nz) || (di && ni) ||
+        (Exponent(denominator) == 0 && !dz) || (Exponent(numerator) == 0 && !nz))
+        return std::nullopt;
+    if (dz || ni)
+        return sign | Infinity;
+    if (di || nz)
+        return sign;
+    return std::nullopt;
 }
 constexpr bool FmaAdmissible(Bits a, Bits b, Bits c, Word mode) {
     a = Flush(a, mode);
