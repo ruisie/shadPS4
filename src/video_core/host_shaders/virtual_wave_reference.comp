@@ -392,24 +392,39 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
             }
         }
     }
-    for(uint lane=0u;lane<64u;++lane) {
-        if(!lane_set(exec_mask,lane)) continue;
-        uint address=buffer_data+addresses[lane];
-        if(read) write_v(base,dst,lane,words[address]);
-        else if (wide) {
-            uvec2 old = uvec2(words[address], words[address + 1u]);
-            uvec2 value = atomic_pair(fn, old, values[lane], cmp ? comparisons[lane] : uvec2(0u));
-            words[address] = value.x;
-            words[address + 1u] = value.y;
+    uvec2 commit_mask = exec_mask;
+    if (atom) {
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(exec_mask, lane)) continue;
+            uint address = buffer_data + addresses[lane];
+            uvec2 old = uvec2(words[address], wide ? words[address + 1u] : 0u);
+            // Forward the previous logical lane's update before committing the wave.
+            for (uint prior = lane; prior != 0u;) {
+                --prior;
+                if (lane_set(exec_mask, prior) && addresses[prior] == addresses[lane]) {
+                    old = values[prior];
+                    commit_mask[prior >> 5u] &= ~(1u << (prior & 31u));
+                    break;
+                }
+            }
+            uvec2 comparator = cmp ? comparisons[lane] : uvec2(0u);
+            values[lane] = wide ? atomic_pair(fn, old, values[lane], comparator)
+                                : uvec2(atomic_value(fn, old.x, values[lane].x, comparator.x), 0u);
             if (rtn) {
                 write_v(base, dst, lane, old.x);
-                write_v(base, dst + 1u, lane, old.y);
+                if (wide) write_v(base, dst + 1u, lane, old.y);
             }
-        } else if(atom) {
-            uint old=words[address];
-            words[address]=atomic_value(fn,old,values[lane].x,cmp ? comparisons[lane].x : 0u);
-            if(rtn) write_v(base,dst,lane,old);
-        } else words[address]=values[lane].x;
+        }
+    }
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(commit_mask, lane)) continue;
+        uint address = buffer_data + addresses[lane];
+        if (read) {
+            write_v(base, dst, lane, words[address]);
+        } else {
+            words[address] = values[lane].x;
+            if (wide) words[address + 1u] = values[lane].y;
+        }
     }
     return ADVANCED;
 }
