@@ -1422,6 +1422,32 @@ int main(int argc, char** argv) {
         }
         assert(wave.vgpr[0][1] == 123u && wave.vector_defined[1] == wave.exec);
     }
+    {
+        using A = AluFunction;
+        using K = OperandKind;
+        using P = PairFunction;
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.SetScalar(10, 0xffffffffu);
+        wave.SetScalar(11, 0x7fffffffu);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::ScalarAlu, 0, 0, 0, AluControl(A::PopZero, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 1, 0xffffffffu, 0, AluControl(A::Ff0, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 2, 0x80000006u, 0,
+             AluControl(A::ReverseBits, K::Immediate, K::Immediate)},
+            {Op::PairAlu, 3, 10, 0, static_cast<Mask>(P::PopZero)},
+            {Op::PairAlu, 11, 10, 0, static_cast<Mask>(P::Ff0)},
+            {Op::PairAlu, 4, 131, 0, static_cast<Mask>(P::PopZero)},
+            {Op::PairAlu, 5, 131, 0, static_cast<Mask>(P::Ff0)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        assert(wave.sgpr[0] == 32u && wave.sgpr[1] == 0xffffffffu && wave.sgpr[2] == 0x60000001u);
+        assert(wave.sgpr[3] == 1u && wave.sgpr[11] == 63u);
+        assert(wave.sgpr[4] == 0u && wave.sgpr[5] == 0xffffffffu);
+        assert(wave.scc_defined && !wave.scc && wave.exec == 0);
+    }
     // All three-source integer functions and aliasing of the third source.
     {
         using K = OperandKind;

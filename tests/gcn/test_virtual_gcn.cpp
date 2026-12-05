@@ -398,3 +398,44 @@ TEST(VirtualGcn, LowersBitfieldExtractAndSad) {
         EXPECT_EQ(wave.vgpr[4][lane], 0x80000000u);
     }
 }
+
+TEST(VirtualGcn, DecodesScalarZeroBitOperationsAndReverse) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {
+        0xbe800d0au, // s_bcnt0_i32_b32 s0, s10
+        0xbe81110au, // s_ff0_i32_b32 s1, s10
+        0xbe820b0cu, // s_brev_b32 s2, s12
+        0xbe8b120au, // s_ff0_i32_b64 s11, s[10:11]
+        0xbe830e0eu, // s_bcnt0_i32_b64 s3, s[14:15]
+        0xbf810000u, // s_endpgm
+    };
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd()) {
+        decoded.push_back(decoder.decodeInstruction(slice));
+    }
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    wave.exec = 0;
+    wave.scc_defined = wave.scc = true;
+    wave.SetScalar(10, 0xffffffffu);
+    wave.SetScalar(11, 0x7fffffffu);
+    wave.SetScalar(12, 0x80000006u);
+    wave.SetScalar(14, 0);
+    wave.SetScalar(15, 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        ASSERT_EQ(Step(wave, program.code), Status::Advanced);
+        EXPECT_TRUE(wave.scc_defined);
+        EXPECT_FALSE(wave.scc);
+    }
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 2), Status::Halted);
+    EXPECT_EQ(wave.sgpr[0], 0u);
+    EXPECT_EQ(wave.sgpr[1], 0xffffffffu);
+    EXPECT_EQ(wave.sgpr[2], 0x60000001u);
+    EXPECT_EQ(wave.sgpr[11], 63u);
+    EXPECT_EQ(wave.sgpr[3], 64u);
+    EXPECT_TRUE(wave.scc);
+    EXPECT_EQ(wave.exec, 0u);
+}

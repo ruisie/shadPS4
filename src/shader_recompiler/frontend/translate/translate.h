@@ -127,10 +127,10 @@ public:
     void S_MOV_B64(const GcnInst& inst);
     void S_NOT_B64(const GcnInst& inst);
     void S_BREV_B32(const GcnInst& inst);
-    void S_BCNT1_I32_B32(const GcnInst& inst);
-    void S_BCNT1_I32_B64(const GcnInst& inst);
-    void S_FF1_I32_B32(const GcnInst& inst);
-    void S_FF1_I32_B64(const GcnInst& inst);
+    void S_BCNT_I32_B32(const GcnInst& inst, bool zeros);
+    void S_BCNT_I32_B64(const GcnInst& inst, bool zeros);
+    void S_FF_I32_B32(const GcnInst& inst, bool zeros);
+    void S_FF_I32_B64(const GcnInst& inst, bool zeros);
     void S_FLBIT_I32_B32(const GcnInst& inst);
     void S_FLBIT_I32_B64(const GcnInst& inst);
     void S_BITSET_B32(const GcnInst& inst, u32 bit_value);

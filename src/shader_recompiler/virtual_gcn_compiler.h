@@ -431,7 +431,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_BFE_I32:
         case Opcode::S_CSELECT_B32:
         case Opcode::S_NOT_B32:
+        case Opcode::S_BREV_B32:
+        case Opcode::S_BCNT0_I32_B32:
         case Opcode::S_BCNT1_I32_B32:
+        case Opcode::S_FF0_I32_B32:
         case Opcode::S_FF1_I32_B32:
         case Opcode::S_FLBIT_I32_B32: {
             AluFunction function{};
@@ -514,8 +517,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::S_NOT_B32:
                 function = AluFunction::Not;
                 break;
+            case Opcode::S_BREV_B32:
+                function = AluFunction::ReverseBits;
+                break;
+            case Opcode::S_BCNT0_I32_B32:
+                function = AluFunction::PopZero;
+                break;
             case Opcode::S_BCNT1_I32_B32:
                 function = AluFunction::Pop;
+                break;
+            case Opcode::S_FF0_I32_B32:
+                function = AluFunction::Ff0;
                 break;
             case Opcode::S_FF1_I32_B32:
                 function = AluFunction::Ff1;
@@ -528,7 +540,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             const auto lhs = EncodeOperand(a, false);
             const bool unary = function == AluFunction::Not || function == AluFunction::Pop ||
-                               function == AluFunction::Ff1 || function == AluFunction::Flbit;
+                               function == AluFunction::PopZero || function == AluFunction::Ff1 ||
+                               function == AluFunction::Ff0 || function == AluFunction::Flbit ||
+                               function == AluFunction::ReverseBits;
             const auto rhs = unary ? std::optional{EncodedOperand{OperandKind::Immediate, 0}}
                                    : EncodeOperand(b, false);
             if (!Scalar(dst) || !lhs || !rhs)
@@ -631,7 +645,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_LSHL_B64:
         case Opcode::S_LSHR_B64:
         case Opcode::S_ASHR_I64:
+        case Opcode::S_BCNT0_I32_B64:
         case Opcode::S_BCNT1_I32_B64:
+        case Opcode::S_FF0_I32_B64:
         case Opcode::S_FF1_I32_B64:
         case Opcode::S_FLBIT_I32_B64: {
             PairFunction function{};
@@ -645,8 +661,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::S_ASHR_I64:
                 function = PairFunction::Sar;
                 break;
+            case Opcode::S_BCNT0_I32_B64:
+                function = PairFunction::PopZero;
+                break;
             case Opcode::S_BCNT1_I32_B64:
                 function = PairFunction::Pop;
+                break;
+            case Opcode::S_FF0_I32_B64:
+                function = PairFunction::Ff0;
                 break;
             case Opcode::S_FF1_I32_B64:
                 function = PairFunction::Ff1;

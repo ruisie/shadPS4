@@ -174,10 +174,16 @@ enum class AluFunction : unsigned {
     MaskCountHi,
     ExtractU,
     ExtractS,
+    PopZero,
+    Ff0,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
-enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit };
+static_assert(static_cast<Word>(AluFunction::PopZero) == 39);
+static_assert(static_cast<Word>(AluFunction::Ff0) == 40);
+enum class PairFunction : unsigned { Shl, Shr, Sar, Pop, Ff1, Flbit, PopZero, Ff0 };
+static_assert(static_cast<Word>(PairFunction::PopZero) == 6);
+static_assert(static_cast<Word>(PairFunction::Ff0) == 7);
 enum class OperandKind : unsigned { Immediate, Scalar, Vector, MaskWord };
 enum class TernaryFunction : unsigned {
     Mad24U,
@@ -375,9 +381,15 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
     case AluFunction::Not:
         result = ~a;
         break;
+    case AluFunction::PopZero:
+        a = ~a;
+        [[fallthrough]];
     case AluFunction::Pop:
         result = static_cast<Word>(std::popcount(a));
         break;
+    case AluFunction::Ff0:
+        a = ~a;
+        [[fallthrough]];
     case AluFunction::Ff1:
         return {a ? static_cast<Word>(std::countr_zero(a)) : ~Word{0}, false, false};
     case AluFunction::Flbit:
@@ -734,8 +746,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
-            (floating ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
-                      : (!compare && static_cast<unsigned>(function) > (vector ? 36u : 38u))) ||
+            (floating
+                 ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
+                 : (!compare && static_cast<unsigned>(function) >
+                                    (vector ? 36u : static_cast<unsigned>(AluFunction::Ff0)))) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
             return Status::InvalidProgram;
@@ -882,8 +896,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto f = static_cast<PairFunction>(i.imm & 255u);
         const auto kind = static_cast<OperandKind>((i.imm >> 8) & 3u);
         const bool shift = static_cast<unsigned>(f) < 3;
-        if (i.imm >= 1024 || static_cast<unsigned>(f) > 5 ||
-            !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
+        if (i.imm >= 1024 || f > PairFunction::Ff0 || !(sp(i.a) || (i.a >= 128 && i.a <= 131)) ||
             (shift ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
             (shift && (kind == OperandKind::Vector || (kind == OperandKind::Scalar && !sr(i.b)) ||
                        (kind == OperandKind::MaskWord && i.b >= 4)))) {
@@ -922,12 +935,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.scc = value != 0;
             s.scc_defined = true;
         } else {
-            const Word value = f == PairFunction::Pop   ? static_cast<Word>(std::popcount(a))
-                               : !a                     ? ~Word{0}
-                               : f == PairFunction::Ff1 ? static_cast<Word>(std::countr_zero(a))
-                                                        : static_cast<Word>(std::countl_zero(a));
+            const bool count = f == PairFunction::Pop || f == PairFunction::PopZero;
+            const Mask bits = f == PairFunction::PopZero || f == PairFunction::Ff0 ? ~a : a;
+            const Word value = count   ? static_cast<Word>(std::popcount(bits))
+                               : !bits ? ~Word{0}
+                               : f == PairFunction::Flbit
+                                   ? static_cast<Word>(std::countl_zero(bits))
+                                   : static_cast<Word>(std::countr_zero(bits));
             s.SetScalar(i.dst, value);
-            if (f == PairFunction::Pop) {
+            if (count) {
                 s.scc = value != 0;
                 s.scc_defined = true;
             }

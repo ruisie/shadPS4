@@ -108,14 +108,18 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             break;
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
+        case Opcode::S_BCNT0_I32_B32:
         case Opcode::S_BCNT1_I32_B32:
-            return S_BCNT1_I32_B32(inst);
+            return S_BCNT_I32_B32(inst, inst.opcode == Opcode::S_BCNT0_I32_B32);
+        case Opcode::S_BCNT0_I32_B64:
         case Opcode::S_BCNT1_I32_B64:
-            return S_BCNT1_I32_B64(inst);
+            return S_BCNT_I32_B64(inst, inst.opcode == Opcode::S_BCNT0_I32_B64);
+        case Opcode::S_FF0_I32_B32:
         case Opcode::S_FF1_I32_B32:
-            return S_FF1_I32_B32(inst);
+            return S_FF_I32_B32(inst, inst.opcode == Opcode::S_FF0_I32_B32);
+        case Opcode::S_FF0_I32_B64:
         case Opcode::S_FF1_I32_B64:
-            return S_FF1_I32_B64(inst);
+            return S_FF_I32_B64(inst, inst.opcode == Opcode::S_FF0_I32_B64);
         case Opcode::S_FLBIT_I32_B32:
             return S_FLBIT_I32_B32(inst);
         case Opcode::S_FLBIT_I32_B64:
@@ -563,27 +567,32 @@ void Translator::S_BREV_B32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.BitReverse(GetSrc(inst.src[0])));
 }
 
-void Translator::S_BCNT1_I32_B32(const GcnInst& inst) {
-    const IR::U32 result = ir.BitCount(GetSrc(inst.src[0]));
+void Translator::S_BCNT_I32_B32(const GcnInst& inst, bool zeros) {
+    const IR::U32U64 input = GetSrc(inst.src[0]);
+    const auto src = zeros ? ir.BitwiseNot(input) : input;
+    const IR::U32 result = ir.BitCount(src);
     SetDst(inst.dst[0], result);
     ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
 }
 
-void Translator::S_BCNT1_I32_B64(const GcnInst& inst) {
-    const IR::U32 result = ir.BitCount(GetSrc64(inst.src[0]));
+void Translator::S_BCNT_I32_B64(const GcnInst& inst, bool zeros) {
+    const IR::U32U64 input = GetSrc64(inst.src[0]);
+    const auto src = zeros ? ir.BitwiseNot(input) : input;
+    const IR::U32 result = ir.BitCount(src);
     SetDst(inst.dst[0], result);
     ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
 }
 
-void Translator::S_FF1_I32_B32(const GcnInst& inst) {
-    const IR::U32 src0{GetSrc(inst.src[0])};
-    const IR::U32 result{ir.FindILsb(src0)};
-    SetDst(inst.dst[0], result);
+void Translator::S_FF_I32_B32(const GcnInst& inst, bool zeros) {
+    const IR::U32U64 input = GetSrc(inst.src[0]);
+    const auto src = zeros ? ir.BitwiseNot(input) : input;
+    SetDst(inst.dst[0], ir.FindILsb(src));
 }
 
-void Translator::S_FF1_I32_B64(const GcnInst& inst) {
-    const IR::U64 src0{GetSrc64(inst.src[0])};
-    SetDst(inst.dst[0], ir.FindILsb(src0));
+void Translator::S_FF_I32_B64(const GcnInst& inst, bool zeros) {
+    const IR::U32U64 input = GetSrc64(inst.src[0]);
+    const auto src = zeros ? ir.BitwiseNot(input) : input;
+    SetDst(inst.dst[0], ir.FindILsb(src));
 }
 
 void Translator::S_FLBIT_I32_B32(const GcnInst& inst) {
