@@ -346,10 +346,9 @@ Descriptor validation and private writeback apply to these dispatches. The
 automatic selector hands FP64 reciprocal and square-root instructions to the
 existing native path until the guest approximations are measured.
 
-The differential runner exercises standalone wave and stage cases with both
-kernels. Integrated graphics draws use the serial kernel bound by the
-experimental renderer. Resource-backed draws using the cooperative kernel
-still need a separate correctness investigation.
+The differential runner exercises standalone wave, stage, and integrated
+graphics cases with each Vulkan kernel. The experimental renderer uses the
+serial graphics kernel.
 
 ## Raw buffer addressing
 
@@ -388,10 +387,16 @@ Virtual buffer atomics carry the old value in guest lane order and publish
 one final value per address. The cooperative LDS kernel uses the same rule.
 The buffer atomic instruction dispatch has a separate control-flow path
 because the full Vulkan kernel previously produced incorrect XOR and bounded
-increment/decrement results on Mesa 25.2.8 with LLVM 20. A reduced-opcode
-kernel did not expose the discrepancy. The full Vulkan tests cover both
-serial and cooperative wave execution, with integrated draws running on the
-serial kernel used by the renderer.
+increment/decrement results on Mesa 25.2.8 with LLVM 20. The discrepancy
+appeared only when testing the full kernel.
+
+## Sampled images in cooperative draw replay
+
+The Vulkan interpreter dispatches image reads and sampling through a
+dedicated handler. On Mesa 25.2.8 with LLVM 20, the previous opcode switch
+rejected a covered fragment wave with valid bilinear sampling operands.
+The differential workflow now runs the texture-backed draw cases directly
+on each kernel.
 
 ## Signed FP64 division fixup results
 

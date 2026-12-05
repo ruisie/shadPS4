@@ -1833,6 +1833,191 @@ uint fp64_relation(uvec2 a,uvec2 b,uint mode) {
     return ka.y<kb.y || (ka.y==kb.y && ka.x<kb.x)?1u:4u;
 }
 
+uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
+    uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
+    bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
+    bool explicit_mip=(imm.x&64u)!=0u,level_zero=(imm.x&128u)!=0u;
+    bool explicit_lod=(imm.x&32768u)!=0u,implicit_lod=(imm.x&65536u)!=0u;
+    bool query=(imm.x&131072u)!=0u,array_view=(imm.x&262144u)!=0u;
+    bool explicit_gradients=(imm.x&524288u)!=0u;
+    bool sample_bias=(imm.x&1048576u)!=0u;
+    bool has_offset=(imm.x&2097152u)!=0u;
+    bool gather=(imm.x&IMAGE_GATHER)!=0u;
+    uint output_mask=gather?15u:dmask;
+    bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
+    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_GATHER*2u||(explicit_mip&&sampled)||
+       (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
+       (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
+       (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
+       (gather&&(!level_zero||unnormalized||bitCount(dmask)!=1))||
+       uint(explicit_lod)+uint(implicit_lod)+uint(explicit_gradients)>1u||
+       (sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
+       a>=256u||b>120u||(b&3u)!=0u||
+       dst>256u-uint(bitCount(output_mask)))return INVALID;
+    if (empty_mask(exec_mask)) return ADVANCED;
+    for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
+    uint low=0xffffffffu,high=0xffffffffu;
+    for(uint r=0u;r<buffer_count;++r) {
+        uint at=buffer_base+r*7u;
+        bool lo=words[at+6u]==(b|256u)||words[at+6u]==(b|1536u);
+        bool hi=words[at+6u]==((b+4u)|512u)||words[at+6u]==((b+4u)|1792u);
+        for(uint k=0u;k<4u;++k) {
+            lo=lo&&words[at+k]==words[base+SGPR+b+k];
+            hi=hi&&words[at+k]==words[base+SGPR+b+4u+k];
+        }
+        if(lo)low=at;
+        if(hi)high=at;
+    }
+    if(low==0xffffffffu||high==0xffffffffu||
+       words[high+6u]-words[low+6u]!=260u)return MEMORY_FAULT;
+    uint first=words[low+4u],count=words[low+5u];
+    if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
+       first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
+    uint start=buffer_data+first,bw=words[start]&0x3fffffffu,bh=words[start+1u];
+    bool extended=(words[start]&0x80000000u)!=0u;
+    if(extended&&count<4u)return MEMORY_FAULT;
+    uint slices=extended?words[start+2u]:1u,kind=extended?words[start+3u]:0u;
+    bool volume=kind==2u,cube=kind==3u;
+    if(bw==0u||bh==0u||bw>16384u||bh>16384u||slices==0u||slices>16384u||
+       (extended&&kind!=1u&&kind!=2u&&!cube)||(!cube&&array_view!=(kind==1u))||
+       (cube&&(bw!=bh||slices%6u!=0u)))return MEMORY_FAULT;
+    if(cube&&(unnormalized||explicit_gradients||has_offset))return INVALID;
+    if(gather&&(cube||volume))return INVALID;
+    uint coords=query?1u:(extended?3u:2u);
+    uint derivative_count=explicit_gradients?(volume?6u:4u):0u;
+    uint modifiers=a+uint(has_offset);
+    uint prefix=derivative_count+uint(sample_bias)+uint(has_offset);
+    uint coordinate_reg=a+prefix;
+    uint operands=prefix+coords+uint(explicit_mip||explicit_lod);
+    if(a>256u-operands)return INVALID;
+    for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
+    uint mip_offsets[15],levels=0u,cursor=extended?4u:2u;
+    uint max_levels=uint(findMSB(max(max(bw,bh),volume?slices:1u)))+1u;
+    while(cursor<count&&levels<max_levels) {
+        mip_offsets[levels]=cursor;
+        uint plane=max(1u,bw>>levels)*max(1u,bh>>levels)*4u;
+        uint d=volume?max(1u,slices>>levels):slices;
+        if(d>(count-cursor)/plane)return MEMORY_FAULT;
+        cursor+=plane*d;++levels;
+    }
+    if(levels==0u||cursor!=count||(sampled&&!level_zero&&!select_lod&&levels!=1u))return MEMORY_FAULT;
+    uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
+    uint border_ones=0u;
+    int lod_bias=0;
+    bool linear_mag=false,linear_min=false,seamless_cube=false;
+    if(sampled) {
+        for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
+        uint s0=words[base+SGPR+sampler_sgpr],s1=words[base+SGPR+sampler_sgpr+1u];
+        uint s2=words[base+SGPR+sampler_sgpr+2u];
+        uint border=words[base+SGPR+sampler_sgpr+3u]>>30u;
+        cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
+        bool fixed_border=(words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u&&
+                          !cube&&!volume&&!unnormalized&&border!=3u;
+        uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
+        min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
+        lod_bias=int((s2&0x3fffu)^0x2000u)-0x2000;
+        if((cx>2u&&!(fixed_border&&cx==6u))||(cy>2u&&!(fixed_border&&cy==6u))||
+           (volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x6ff80e00u)!=0u||
+           ((s0>>15u)&1u)!=uint(unnormalized)||
+           (!select_lod&&(min_lod!=0u||lod_bias!=0))||min_lod>max_lod||
+           (s2&0x300fc000u)!=0u||mag>1u||min_filter>1u||(unnormalized&&mag!=min_filter)||
+           mip_filter>2u)
+            return INVALID;
+        border_ones=border==2u?15u:(border==1u?8u:0u);
+        linear_mag=mag==1u;
+        linear_min=min_filter==1u;
+        seamless_cube=cube&&(s0&(1u<<28u))==0u;
+    }
+    bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
+    bool needs_implicit_lod=implicit_lod&&((levels>1u&&mip_filter!=0u)||select_texel_filter);
+    uvec4 values[64];
+    for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+        uint x=read_v(base,coordinate_reg,lane);
+        if(query) {
+            if(x>=levels)return MEMORY_FAULT;
+            values[lane]=uvec4(max(1u,bw>>x),max(1u,bh>>x),
+                extended?(volume?max(1u,slices>>x):slices):0u,levels);
+            continue;
+        }
+        uint y=read_v(base,coordinate_reg+1u,lane),z=extended?read_v(base,coordinate_reg+2u,lane):0u;
+        uint mip=explicit_mip?read_v(base,coordinate_reg+coords,lane):0u;
+        if(mip>=levels)return MEMORY_FAULT;
+        uint w=max(1u,bw>>mip),h=max(1u,bh>>mip);
+        uint mip_start=start+mip_offsets[mip];
+        if(!sampled) {
+            if(x>=w||y>=h||z>=(volume?max(1u,slices>>mip):slices))return MEMORY_FAULT;
+            uint offset=mip_start+((z*h+y)*w+x)*4u;
+            for(uint component=0u;component<4u;++component)
+                values[lane][component]=words[offset+component];
+            continue;
+        }
+        if(cube&&!fix_cube_coordinates(x,y,z,slices))return UNDEFINED_INPUT;
+        if(cube&&needs_implicit_lod) {
+            uint first_lane=lane&~3u;
+            uvec2 quad=first_lane<32u?uvec2(15u<<first_lane,0u):uvec2(0u,15u<<(first_lane-32u));
+            if(!empty_mask(quad&~valid)||!defined_mask(base,coordinate_reg,quad)||
+               !defined_mask(base,coordinate_reg+1u,quad)||
+               !defined_mask(base,coordinate_reg+2u,quad))return UNDEFINED_INPUT;
+            for(uint i=first_lane;i<first_lane+4u;++i) {
+                uint qx=read_v(base,coordinate_reg,i),qy=read_v(base,coordinate_reg+1u,i);
+                uint qz=read_v(base,coordinate_reg+2u,i);
+                if(!fix_cube_coordinates(qx,qy,qz,slices)||qz!=z)return UNDEFINED_INPUT;
+            }
+        }
+        uint lo=mip,hi=mip,blend=0u;
+        bool linear=gather||linear_mag;
+        if(select_lod) {
+            int lod=0;
+            if(explicit_lod) {
+                if(!texture_coordinate(read_v(base,coordinate_reg+coords,lane),1u,lod))return UNDEFINED_INPUT;
+            } else if(explicit_gradients) {
+                if(!explicit_lod_q8(base,modifiers,lane,bw,bh,volume?slices:0u,lod))
+                    return UNDEFINED_INPUT;
+            } else if(needs_implicit_lod) {
+                if(!quad_lod_q8(base,coordinate_reg,lane,bw,bh,volume?slices:0u,valid,lod))
+                    return UNDEFINED_INPUT;
+            }
+            if(sample_bias) {
+                int bias;
+                if(!texture_coordinate(read_v(base,modifiers,lane),1u,bias))return UNDEFINED_INPUT;
+                lod+=bias;
+            }
+            int biased_lod=clamp(lod+lod_bias,int(min_lod),int(max_lod));
+            linear=biased_lod>0?linear_min:linear_mag;
+            uint q=min(uint(biased_lod),(levels-1u)*256u);
+            if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
+            else if(mip_filter==2u){lo=q/256u;hi=min(lo+1u,levels-1u);blend=q%256u;}
+        }
+        int packed_offset=has_offset?int(read_v(base,a,lane)):0;
+        ivec3 offset_q8=ivec3(bitfieldExtract(packed_offset,0,6),bitfieldExtract(packed_offset,8,6),
+                              bitfieldExtract(packed_offset,16,6))*256;
+        for(uint out_index=0u;out_index<4u;++out_index) {
+            if((output_mask&(1u<<out_index))==0u)continue;
+            uint component=gather?uint(findLSB(dmask)):out_index;
+            uint gather_tap=gather?out_index:4u;
+            uint first_value,second_value,result;
+            uint border=(border_ones&(1u<<component))!=0u?0x3f800000u:0u;
+            if(!sample_volume(start+mip_offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
+                              volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,offset_q8,
+                              unnormalized,linear,seamless_cube,component,border,gather_tap,first_value))
+                return UNDEFINED_INPUT;
+            if(blend==0u||lo==hi){values[lane][out_index]=first_value;continue;}
+            if(!sample_volume(start+mip_offsets[hi],max(1u,bw>>hi),max(1u,bh>>hi),
+                              volume?max(1u,slices>>hi):slices,kind,x,y,z,cx,cy,cz,offset_q8,
+                              unnormalized,linear,seamless_cube,component,border,gather_tap,second_value)||
+               !texture_lerp(first_value,second_value,blend,result))return UNDEFINED_INPUT;
+            values[lane][out_index]=result;
+        }
+    }
+    for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+        uint dest=dst;
+        for(uint component=0u;component<4u;++component)
+            if((output_mask&(1u<<component))!=0u)
+                write_v(base,dest++,lane,values[lane][component]);
+    }
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -1843,6 +2028,11 @@ uint step_wave(uint w) {
     uint op = code[offset], dst = code[offset + 1u], a = code[offset + 2u], b = code[offset + 3u];
     uvec2 imm = uvec2(code[offset + 4u], code[offset + 5u]);
     // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
+    if (op == IMAGE_LOAD_2D) {
+        uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
+        if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
     if (op == BUFFER_ATOMIC || op == BUFFER_ATOMIC64) {
         uint status = step_buffer(base, exec_mask, op, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
@@ -2695,190 +2885,6 @@ uint step_wave(uint w) {
                 words[offset]=atomic_value(fn,old,values[lane][0],values[lane][1]);
                 if(rtn)write_v(base,dst,lane,old);
             } else for(uint k=0u;k<n;++k)words[offset+k]=values[lane][k];
-        }
-        break;
-    }
-    case IMAGE_LOAD_2D: {
-        uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
-        bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
-        bool explicit_mip=(imm.x&64u)!=0u,level_zero=(imm.x&128u)!=0u;
-        bool explicit_lod=(imm.x&32768u)!=0u,implicit_lod=(imm.x&65536u)!=0u;
-        bool query=(imm.x&131072u)!=0u,array_view=(imm.x&262144u)!=0u;
-        bool explicit_gradients=(imm.x&524288u)!=0u;
-        bool sample_bias=(imm.x&1048576u)!=0u;
-        bool has_offset=(imm.x&2097152u)!=0u;
-        bool gather=(imm.x&IMAGE_GATHER)!=0u;
-        uint output_mask=gather?15u:dmask;
-        bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-        if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_GATHER*2u||(explicit_mip&&sampled)||
-           (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
-           (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
-           (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
-           (gather&&(!level_zero||unnormalized||bitCount(dmask)!=1))||
-           uint(explicit_lod)+uint(implicit_lod)+uint(explicit_gradients)>1u||
-           (sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
-           a>=256u||b>120u||(b&3u)!=0u||
-           dst>256u-uint(bitCount(output_mask)))return INVALID;
-        if(empty_mask(exec_mask))break;
-        for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
-        uint low=0xffffffffu,high=0xffffffffu;
-        for(uint r=0u;r<buffer_count;++r) {
-            uint at=buffer_base+r*7u;
-            bool lo=words[at+6u]==(b|256u)||words[at+6u]==(b|1536u);
-            bool hi=words[at+6u]==((b+4u)|512u)||words[at+6u]==((b+4u)|1792u);
-            for(uint k=0u;k<4u;++k) {
-                lo=lo&&words[at+k]==words[base+SGPR+b+k];
-                hi=hi&&words[at+k]==words[base+SGPR+b+4u+k];
-            }
-            if(lo)low=at;
-            if(hi)high=at;
-        }
-        if(low==0xffffffffu||high==0xffffffffu||
-           words[high+6u]-words[low+6u]!=260u)return MEMORY_FAULT;
-        uint first=words[low+4u],count=words[low+5u];
-        if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
-           first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
-        uint start=buffer_data+first,bw=words[start]&0x3fffffffu,bh=words[start+1u];
-        bool extended=(words[start]&0x80000000u)!=0u;
-        if(extended&&count<4u)return MEMORY_FAULT;
-        uint slices=extended?words[start+2u]:1u,kind=extended?words[start+3u]:0u;
-        bool volume=kind==2u,cube=kind==3u;
-        if(bw==0u||bh==0u||bw>16384u||bh>16384u||slices==0u||slices>16384u||
-           (extended&&kind!=1u&&kind!=2u&&!cube)||(!cube&&array_view!=(kind==1u))||
-           (cube&&(bw!=bh||slices%6u!=0u)))return MEMORY_FAULT;
-        if(cube&&(unnormalized||explicit_gradients||has_offset))return INVALID;
-        if(gather&&(cube||volume))return INVALID;
-        uint coords=query?1u:(extended?3u:2u);
-        uint derivative_count=explicit_gradients?(volume?6u:4u):0u;
-        uint modifiers=a+uint(has_offset);
-        uint prefix=derivative_count+uint(sample_bias)+uint(has_offset);
-        uint coordinate_reg=a+prefix;
-        uint operands=prefix+coords+uint(explicit_mip||explicit_lod);
-        if(a>256u-operands)return INVALID;
-        for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
-        uint mip_offsets[15],levels=0u,cursor=extended?4u:2u;
-        uint max_levels=uint(findMSB(max(max(bw,bh),volume?slices:1u)))+1u;
-        while(cursor<count&&levels<max_levels) {
-            mip_offsets[levels]=cursor;
-            uint plane=max(1u,bw>>levels)*max(1u,bh>>levels)*4u;
-            uint d=volume?max(1u,slices>>levels):slices;
-            if(d>(count-cursor)/plane)return MEMORY_FAULT;
-            cursor+=plane*d;++levels;
-        }
-        if(levels==0u||cursor!=count||(sampled&&!level_zero&&!select_lod&&levels!=1u))return MEMORY_FAULT;
-        uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
-        uint border_ones=0u;
-        int lod_bias=0;
-        bool linear_mag=false,linear_min=false,seamless_cube=false;
-        if(sampled) {
-            for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
-            uint s0=words[base+SGPR+sampler_sgpr],s1=words[base+SGPR+sampler_sgpr+1u];
-            uint s2=words[base+SGPR+sampler_sgpr+2u];
-            uint border=words[base+SGPR+sampler_sgpr+3u]>>30u;
-            cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
-            bool fixed_border=(words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u&&
-                              !cube&&!volume&&!unnormalized&&border!=3u;
-            uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
-            min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
-            lod_bias=int((s2&0x3fffu)^0x2000u)-0x2000;
-            if((cx>2u&&!(fixed_border&&cx==6u))||(cy>2u&&!(fixed_border&&cy==6u))||
-               (volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x6ff80e00u)!=0u||
-               ((s0>>15u)&1u)!=uint(unnormalized)||
-               (!select_lod&&(min_lod!=0u||lod_bias!=0))||min_lod>max_lod||
-               (s2&0x300fc000u)!=0u||mag>1u||min_filter>1u||(unnormalized&&mag!=min_filter)||
-               mip_filter>2u)
-                return INVALID;
-            border_ones=border==2u?15u:(border==1u?8u:0u);
-            linear_mag=mag==1u;
-            linear_min=min_filter==1u;
-            seamless_cube=cube&&(s0&(1u<<28u))==0u;
-        }
-        bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
-        bool needs_implicit_lod=implicit_lod&&((levels>1u&&mip_filter!=0u)||select_texel_filter);
-        uvec4 values[64];
-        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
-            uint x=read_v(base,coordinate_reg,lane);
-            if(query) {
-                if(x>=levels)return MEMORY_FAULT;
-                values[lane]=uvec4(max(1u,bw>>x),max(1u,bh>>x),
-                    extended?(volume?max(1u,slices>>x):slices):0u,levels);
-                continue;
-            }
-            uint y=read_v(base,coordinate_reg+1u,lane),z=extended?read_v(base,coordinate_reg+2u,lane):0u;
-            uint mip=explicit_mip?read_v(base,coordinate_reg+coords,lane):0u;
-            if(mip>=levels)return MEMORY_FAULT;
-            uint w=max(1u,bw>>mip),h=max(1u,bh>>mip);
-            uint mip_start=start+mip_offsets[mip];
-            if(!sampled) {
-                if(x>=w||y>=h||z>=(volume?max(1u,slices>>mip):slices))return MEMORY_FAULT;
-                uint offset=mip_start+((z*h+y)*w+x)*4u;
-                for(uint component=0u;component<4u;++component)
-                    values[lane][component]=words[offset+component];
-                continue;
-            }
-            if(cube&&!fix_cube_coordinates(x,y,z,slices))return UNDEFINED_INPUT;
-            if(cube&&needs_implicit_lod) {
-                uint first_lane=lane&~3u;
-                uvec2 quad=first_lane<32u?uvec2(15u<<first_lane,0u):uvec2(0u,15u<<(first_lane-32u));
-                if(!empty_mask(quad&~valid)||!defined_mask(base,coordinate_reg,quad)||
-                   !defined_mask(base,coordinate_reg+1u,quad)||
-                   !defined_mask(base,coordinate_reg+2u,quad))return UNDEFINED_INPUT;
-                for(uint i=first_lane;i<first_lane+4u;++i) {
-                    uint qx=read_v(base,coordinate_reg,i),qy=read_v(base,coordinate_reg+1u,i);
-                    uint qz=read_v(base,coordinate_reg+2u,i);
-                    if(!fix_cube_coordinates(qx,qy,qz,slices)||qz!=z)return UNDEFINED_INPUT;
-                }
-            }
-            uint lo=mip,hi=mip,blend=0u;
-            bool linear=gather||linear_mag;
-            if(select_lod) {
-                int lod=0;
-                if(explicit_lod) {
-                    if(!texture_coordinate(read_v(base,coordinate_reg+coords,lane),1u,lod))return UNDEFINED_INPUT;
-                } else if(explicit_gradients) {
-                    if(!explicit_lod_q8(base,modifiers,lane,bw,bh,volume?slices:0u,lod))
-                        return UNDEFINED_INPUT;
-                } else if(needs_implicit_lod) {
-                    if(!quad_lod_q8(base,coordinate_reg,lane,bw,bh,volume?slices:0u,valid,lod))
-                        return UNDEFINED_INPUT;
-                }
-                if(sample_bias) {
-                    int bias;
-                    if(!texture_coordinate(read_v(base,modifiers,lane),1u,bias))return UNDEFINED_INPUT;
-                    lod+=bias;
-                }
-                int biased_lod=clamp(lod+lod_bias,int(min_lod),int(max_lod));
-                linear=biased_lod>0?linear_min:linear_mag;
-                uint q=min(uint(biased_lod),(levels-1u)*256u);
-                if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
-                else if(mip_filter==2u){lo=q/256u;hi=min(lo+1u,levels-1u);blend=q%256u;}
-            }
-            int packed_offset=has_offset?int(read_v(base,a,lane)):0;
-            ivec3 offset_q8=ivec3(bitfieldExtract(packed_offset,0,6),bitfieldExtract(packed_offset,8,6),
-                                  bitfieldExtract(packed_offset,16,6))*256;
-            for(uint out_index=0u;out_index<4u;++out_index) {
-                if((output_mask&(1u<<out_index))==0u)continue;
-                uint component=gather?uint(findLSB(dmask)):out_index;
-                uint gather_tap=gather?out_index:4u;
-                uint first_value,second_value,result;
-                uint border=(border_ones&(1u<<component))!=0u?0x3f800000u:0u;
-                if(!sample_volume(start+mip_offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
-                                  volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,offset_q8,
-                                  unnormalized,linear,seamless_cube,component,border,gather_tap,first_value))
-                    return UNDEFINED_INPUT;
-                if(blend==0u||lo==hi){values[lane][out_index]=first_value;continue;}
-                if(!sample_volume(start+mip_offsets[hi],max(1u,bw>>hi),max(1u,bh>>hi),
-                                  volume?max(1u,slices>>hi):slices,kind,x,y,z,cx,cy,cz,offset_q8,
-                                  unnormalized,linear,seamless_cube,component,border,gather_tap,second_value)||
-                   !texture_lerp(first_value,second_value,blend,result))return UNDEFINED_INPUT;
-                values[lane][out_index]=result;
-            }
-        }
-        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
-            uint dest=dst;
-            for(uint component=0u;component<4u;++component)
-                if((output_mask&(1u<<component))!=0u)
-                    write_v(base,dest++,lane,values[lane][component]);
         }
         break;
     }
