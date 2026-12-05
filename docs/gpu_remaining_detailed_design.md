@@ -183,4 +183,19 @@ quad gradients whenever filter selection needs them, even when mip selection is 
 cube gradients and unequal filters with unnormalized coordinates remain outside the admitted profile.
 The Q8 LOD boundary and the PS4 filtering rule still require hardware measurement.
 
+#### Shader-provided texture gradients
+
+`IMAGE_SAMPLE_D` consumes the horizontal gradients, vertical gradients and sample coordinates in
+Sea Islands VADDR order. Normalized 2D and 2D array views use two gradients per direction. The array
+layer follows the coordinates and does not affect LOD. A 3D view uses three gradients per direction,
+scaled by its base width, height and depth. The CPU interpreter and Vulkan reference both quantize
+gradient magnitudes to Q8 texel units and use the greater of the two isotropic gradient lengths.
+The resulting LOD enters the shared sampler-bias, texel-filter and mip-selection logic.
+
+Each active lane must supply its own finite, representable operands. A sampled lane need not have
+valid neighboring lanes. The renderer sends cubemap gradients through the existing native
+path because their face-dependent transformation still needs hardware comparisons. The deterministic
+virtual mip calculation is a candidate profile pending PS4 measurements.
+[AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
+
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into the bounded direct triangle draw adapter. It executes the admitted vertex/fragment bytecode and late merger on Vulkan compute, with CPU primitive assembly, clipping and raster coverage. The initial adapter admits a single uncompressed RGBA8 attachment, single sampling, no depth/stencil, no blending, and no shader resource effects; indexed draws currently require 32-bit indices. The current guest-visible attachment is snapshotted before execution, and uploaded only after all private stages succeed. Rejected draws remain on the native path. This is a diagnostic compatibility candidate, not a proven PS4 topology or a performance path. Do not enable it by default without hardware differential evidence.

@@ -1060,6 +1060,59 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(R::ReadTarget(*gradient_result,4,lane,1)->values==
                (std::array<Word,4>{2,2,0,3}));
     }
+    const auto check_explicit_gradient = [&](std::span<const Word> data, Word kind,
+                                             std::span<const Word> vaddr,
+                                             std::optional<std::array<Word, 4>> expected) {
+        const auto count = static_cast<Word>(data.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 10, 0, 0,
+             15u | 16u | ImageExplicitGradients | (8u << 8) | (kind == 1 ? 262144u : 0u)},
+            {Op::Export, 0, 15, 1, 0x0d0c0b0au},
+            {Op::Halt},
+        };
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < sampled_user.size(); ++sgpr)
+            wave.SetScalar(sgpr, sampled_user[sgpr]);
+        for (Word reg = 0; reg < vaddr.size(); ++reg)
+            wave.SetVector(reg, 0, vaddr[reg]);
+        const auto result = backend.Execute(group, code, 32, {bindings, data});
+        assert(result.has_value() == expected.has_value());
+        if (expected)
+            assert(R::ReadTarget(*result, 1, 0, 0)->values == *expected);
+    };
+    constexpr Word negative_half = 0xbf000000u;
+    const Word horizontal[] = {negative_half, 0, 0, 0, 0, 0};
+    const Word vertical[] = {0, 0, 0, half, 0, 0};
+    const Word nan_gradient[] = {0, 0, 0, 0x7fc00000u, 0, 0};
+    const std::array<Word, 4> green{0, one, 0, one}, blue{0, 0, one, one};
+    check_explicit_gradient(gradient_texels, 0, horizontal, green);
+    check_explicit_gradient(gradient_texels, 0, vertical, green);
+    check_explicit_gradient(gradient_texels, 0, nan_gradient, std::nullopt);
+    check_explicit_gradient(gradient_texels, 0, std::span{vertical}.first(5), std::nullopt);
+
+    std::vector<Word> gradient_layers{0x80000002u, 1, 2, 1};
+    const std::array<Word, 4> red{one, 0, 0, one};
+    for (Word texel = 0; texel < 4; ++texel)
+        gradient_layers.insert(gradient_layers.end(), red.begin(), red.end());
+    gradient_layers.insert(gradient_layers.end(), green.begin(), green.end());
+    gradient_layers.insert(gradient_layers.end(), blue.begin(), blue.end());
+    const Word layer_vaddr[] = {one, 0, 0, 0, 0, 0, one};
+    check_explicit_gradient(gradient_layers, 1, layer_vaddr, blue);
+    gradient_layers[3] = 2;
+    gradient_layers.resize(gradient_layers.size() - green.size());
+    std::copy(blue.begin(), blue.end(), gradient_layers.end() - blue.size());
+    const Word volume_vaddr[] = {0, 0, 0, 0, 0, one, 0, 0, half};
+    check_explicit_gradient(gradient_layers, 2, volume_vaddr, blue);
+    const Word volume_magnify[] = {0, 0, 0, 0, 0, 0, 0, 0, half};
+    check_explicit_gradient(gradient_layers, 2, volume_magnify, red);
+    const Word large_gradient[] = {two, 0, 0, 0, 0, 0};
+    check_explicit_gradient(gradient_texels, 0, large_gradient, blue);
+
     // Array layers remain constant across mips; volume depth shrinks.
     // Test integer loads, layer selection, dimension query, and Z interpolation.
     const auto check_extended = [&](Word kind) {

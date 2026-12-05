@@ -654,6 +654,26 @@ private:
         return static_cast<std::int32_t>((e * 256 + fraction) / 2 + shift * 256) - 2048;
     }
 
+    static std::optional<std::int32_t> ExplicitLodQ8(const WaveState& wave, Word reg, Word lane,
+                                                     Word width, Word height, Word depth) {
+        // VADDR holds the horizontal derivatives followed by the vertical derivatives.
+        const std::array scales{width, height, depth};
+        const Word dimensions = depth ? 3 : 2;
+        std::array<std::int32_t, 2> lods{};
+        for (auto& lod : lods) {
+            std::array<Word, 3> gradient{};
+            for (Word axis = 0; axis < dimensions; ++axis) {
+                const auto scaled =
+                    TextureCoordinate(wave.vgpr[reg++][lane] & 0x7fffffffu, scales[axis]);
+                if (!scaled)
+                    return std::nullopt;
+                gradient[axis] = static_cast<Word>(*scaled);
+            }
+            lod = GradientLodQ8(gradient[0], gradient[1], gradient[2]);
+        }
+        return std::max(lods[0], lods[1]);
+    }
+
     static std::optional<std::int32_t> QuadLodQ8(const WaveState& wave, Word reg, Word lane,
                                                  Word width, Word height, Word depth = 0) {
         const Word first = lane & ~3u;
@@ -809,13 +829,15 @@ private:
         const bool implicit_lod = (inst.imm & 65536u) != 0;
         const bool query = (inst.imm & 131072u) != 0;
         const bool array_view = (inst.imm & 262144u) != 0;
+        const bool explicit_gradients = (inst.imm & ImageExplicitGradients) != 0;
+        const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= 524288 || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= ImageExplicitGradients * 2u || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
-            ((explicit_lod || implicit_lod) && (!sampled || level_zero || unnormalized)) ||
-            (explicit_lod && implicit_lod) ||
+            (select_lod && (!sampled || level_zero || unnormalized)) ||
+            Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
             inst.a >= VectorRegisters || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             inst.dst > VectorRegisters - std::popcount(dmask))
@@ -859,10 +881,12 @@ private:
             (!cube && array_view != array) ||
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
-        if (cube && unnormalized)
+        if (cube && (unnormalized || explicit_gradients))
             return Status::InvalidProgram;
         const Word coords = query ? 1 : (extended ? 3 : 2);
-        const Word operands = coords + Word(explicit_mip || explicit_lod);
+        const Word derivative_count = explicit_gradients ? (volume ? 6u : 4u) : 0u;
+        const Word coordinate_reg = inst.a + derivative_count;
+        const Word operands = derivative_count + coords + Word(explicit_mip || explicit_lod);
         if (inst.a > VectorRegisters - operands)
             return Status::InvalidProgram;
         for (Word k = 0; k < operands; ++k)
@@ -883,7 +907,7 @@ private:
             ++levels;
         }
         if (!levels || cursor != data.size() ||
-            (sampled && !level_zero && !explicit_lod && !implicit_lod && levels != 1))
+            (sampled && !level_zero && !select_lod && levels != 1))
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         std::int32_t lod_bias = 0;
@@ -904,10 +928,9 @@ private:
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
             if (clamp_x > 2 || clamp_y > 2 || (volume && clamp_z > 2) ||
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
-                ((s0 >> 15) & 1u) != Word(unnormalized) ||
-                (!explicit_lod && !implicit_lod && (min_lod || lod_bias)) || min_lod > max_lod ||
-                (s2 & 0x300fc000u) || mag > 1 || min > 1 || (unnormalized && mag != min) ||
-                mip_filter > 2)
+                ((s0 >> 15) & 1u) != Word(unnormalized) || (!select_lod && (min_lod || lod_bias)) ||
+                min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
+                (unnormalized && mag != min) || mip_filter > 2)
                 return Status::InvalidProgram;
             linear_mag = mag == 1;
             linear_min = min == 1;
@@ -920,7 +943,7 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            Word x = wave.vgpr[inst.a][lane];
+            Word x = wave.vgpr[coordinate_reg][lane];
             if (query) {
                 if (x >= levels)
                     return Status::MemoryFault;
@@ -928,9 +951,9 @@ private:
                                 extended ? depth_at(x) : 0, levels};
                 continue;
             }
-            Word y = wave.vgpr[inst.a + 1][lane];
-            Word z = extended ? wave.vgpr[inst.a + 2][lane] : 0;
-            const Word mip = explicit_mip ? wave.vgpr[inst.a + coords][lane] : 0;
+            Word y = wave.vgpr[coordinate_reg + 1][lane];
+            Word z = extended ? wave.vgpr[coordinate_reg + 2][lane] : 0;
+            const Word mip = explicit_mip ? wave.vgpr[coordinate_reg + coords][lane] : 0;
             if (mip >= levels)
                 return Status::MemoryFault;
             const Word width = std::max(1u, base_width >> mip);
@@ -965,12 +988,16 @@ private:
             }
             Word lo_mip = mip, hi_mip = mip, blend = 0;
             bool linear = linear_mag;
-            if (explicit_lod || implicit_lod) {
+            if (select_lod) {
                 std::optional<std::int32_t> lod{0};
                 if (explicit_lod)
-                    lod = TextureCoordinate(wave.vgpr[inst.a + coords][lane], 1);
+                    lod = TextureCoordinate(wave.vgpr[coordinate_reg + coords][lane], 1);
+                else if (explicit_gradients)
+                    lod = ExplicitLodQ8(wave, inst.a, lane, base_width, base_height,
+                                        volume ? slices : 0);
                 else if (needs_implicit_lod)
-                    lod = QuadLodQ8(wave, inst.a, lane, base_width, base_height, volume ? slices : 0);
+                    lod = QuadLodQ8(wave, coordinate_reg, lane, base_width, base_height,
+                                    volume ? slices : 0);
                 if (!lod)
                     return Status::UndefinedInput;
                 const auto biased_lod =

@@ -224,6 +224,48 @@ TEST(VirtualGcn, DecodesExplicitLevelZeroTextureSample) {
     EXPECT_EQ(program.code[0].imm,15u|16u|128u|(8u<<8));
 }
 
+TEST(VirtualGcn, DecodesExplicitTextureGradientsBeforeCoordinates) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xF0880F00u, 0x00400800u, 0xBF810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd())
+        decoded.push_back(decoder.decodeInstruction(slice));
+    ASSERT_EQ(decoded[0].opcode, Opcode::IMAGE_SAMPLE_D);
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].op, Op::ImageLoad2D);
+    EXPECT_EQ(program.code[0].imm, 15u | 16u | ImageExplicitGradients | (8u << 8));
+    EXPECT_EQ(program.code[0].a, 0u);
+
+    WorkgroupState group(1, 0);
+    auto& wave = group.Waves()[0];
+    for (Word i = 0; i < 8; ++i)
+        wave.SetScalar(i, i + 1);
+    wave.SetScalar(8, 0);
+    wave.SetScalar(9, 256u << 12);
+    wave.SetScalar(10, 1u << 26);
+    wave.SetScalar(11, 0);
+    // V2 is the vertical X derivative. A full image width per pixel selects mip 1.
+    for (Word reg = 0; reg < 6; ++reg)
+        wave.SetVector(reg, 0, reg == 2 ? 0xbf800000u : 0);
+    Word data[] = {2, 1, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0};
+    RawBufferView bindings[] = {
+        {{1, 2, 3, 4}, data, 0, ResourceKind::ImageLow},
+        {{5, 6, 7, 8}, data, 4, ResourceKind::ImageHigh},
+    };
+    ASSERT_EQ(group.Run(program.code, 8, std::span{bindings}), Status::Halted);
+    EXPECT_EQ(wave.vgpr[8][0], 30u);
+
+    decoded[0].src[0].code = 251;
+    EXPECT_FALSE(CompileVirtualProgram(decoded));
+    decoded[0].src[0].code = 250;
+    EXPECT_TRUE(CompileVirtualProgram(decoded));
+    decoded[0].control.mimg.unrm = 1;
+    EXPECT_FALSE(CompileVirtualProgram(decoded));
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.

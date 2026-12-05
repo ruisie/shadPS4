@@ -557,6 +557,8 @@ inline bool EvalCompare(unsigned predicate, bool signed_compare, Word a, Word b)
     return false;
 }
 
+inline constexpr Word ImageExplicitGradients = 1u << 19;
+
 struct Instruction {
     Op op;
     unsigned dst{};

@@ -842,7 +842,7 @@ IMAGE_ATOMIC_FMIN,MIMG,30,VectorMemory,,src/shader_recompiler/frontend/translate
 IMAGE_ATOMIC_FMAX,MIMG,31,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,,
 IMAGE_SAMPLE,MIMG,32,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_SAMPLE_CL,MIMG,33,VectorMemory,,,,
-IMAGE_SAMPLE_D,MIMG,34,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,,
+IMAGE_SAMPLE_D,MIMG,34,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 IMAGE_SAMPLE_D_CL,MIMG,35,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,,
 IMAGE_SAMPLE_L,MIMG,36,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_SAMPLE_B,MIMG,37,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,,
