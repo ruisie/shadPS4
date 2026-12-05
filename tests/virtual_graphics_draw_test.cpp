@@ -46,8 +46,72 @@ static void CheckIndirectDrawArguments() {
     assert(indexed_plan.vertices[5].vertex == 2 && indexed_plan.vertices[5].instance == 1);
 }
 
+static void CheckPointLineReplay() {
+    const Word indices[] = {0,1,2,0xffffffffu,3,4};
+    R::TriangleDrawInput input;
+    input.strict = false;
+    input.indices = indices;
+    input.restart = 0xffffffffu;
+    input.topology = R::Topology::LineStrip;
+    input.last_provoking = true;
+    const auto lines = R::BuildTriangleDraw(input);
+    assert(lines.status == R::DrawStatus::Success && lines.primitives.size() == 3);
+    assert(lines.primitives[0].corners == 2 && lines.primitives[0].provoking_slot == 1);
+    assert(lines.primitives[1].output_slots[0] == lines.primitives[0].output_slots[1]);
+    assert(lines.primitives[2].output_slots[0] == 3);
+    input.topology = R::Topology::PointList;
+    const auto points = R::BuildTriangleDraw(input);
+    assert(points.status == R::DrawStatus::Success && points.primitives.size() == 5);
+    input.topology = R::Topology::LineList;
+    const auto pairs = R::BuildTriangleDraw(input);
+    assert(pairs.status == R::DrawStatus::Success && pairs.primitives.size() == 2);
+
+    const auto bits = [](float v) { return std::bit_cast<Word>(v); };
+    std::vector<R::VertexOutput> vertices(2);
+    vertices[0].position = {bits(-0.625f),bits(-0.625f),bits(0.25f),bits(1.f)};
+    vertices[1].position = {bits(0.375f),bits(-0.625f),bits(0.75f),bits(1.f)};
+    const Shader::Tessellation::ReplayPrimitive line{{},0,2,{0,1,0},1};
+    const Shader::Tessellation::ReplayPrimitive point{{},0,1,{0,0,0},0};
+    const Instruction fs[] = {{Op::VImm,0,0,0,bits(1.f)},
+        {Op::Export,0,15,1,0},{Op::Halt}};
+    const R::FragmentStage fragment{fs,{},{},{},{},0};
+    const F::Point center[] = {{128,128}};
+    R::DrawRasterState raster{{4,4,1,4,4,0},{},{0,0,8,8},center,1,8,8};
+    raster.unit_point_line = true;
+    F::MergerState merger;
+    merger.targets[0].format = F::ColorFormat::Unorm8;
+    merger.depth_format = F::DepthFormat::Float32;
+    merger.depth_test = merger.depth_write = true;
+    R::CpuDrawBackend backend;
+    std::vector<F::SampleState> frame(64);
+    const auto result = R::ExecuteTriangleFragments(vertices,std::span{&line,1},fragment,
+        raster,merger,frame,backend);
+    assert(result.status == R::DrawStatus::Success && result.passed == 4);
+    for (Word i=0;i<64;++i) {
+        const Word x = i%8, y=i/8;
+        if (y==1 && x>=1 && x<=4) {
+            assert(frame[i].colors[0] == (F::RawColor{255,255,255,255}));
+            assert(frame[i].depth == bits(0.25f+float(x-1)*0.125f));
+        } else {
+            assert(frame[i].colors[0] == F::RawColor{});
+        }
+    }
+    frame.assign(64,{});
+    const auto point_result = R::ExecuteTriangleFragments(vertices,std::span{&point,1},
+        fragment,raster,merger,frame,backend);
+    assert(point_result.status == R::DrawStatus::Success && point_result.passed == 1);
+    assert(frame[9].depth == bits(0.25f));
+    auto saved = frame;
+    vertices[1].position[1] = bits(0.375f);
+    assert(R::ExecuteTriangleFragments(vertices,std::span{&line,1},fragment,
+        raster,merger,frame,backend).status == R::DrawStatus::RasterFailed);
+    for (Word i=0;i<64;++i)
+        assert(frame[i].colors == saved[i].colors && frame[i].depth == saved[i].depth);
+}
+
 int main() {
     CheckIndirectDrawArguments();
+    CheckPointLineReplay();
     namespace Tex = Shader::Virtual::Texture;
     Tex::Block decoded{};
     // Red endpoint, green endpoint, and all four color selectors.

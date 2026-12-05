@@ -17,6 +17,47 @@ static R::VertexOutput V(float x,float y,float z,float w,Word tag) {
 
 int main() {
     const R::Viewport vp{4,4,1,4,4,0};
+    const std::array<R::VertexOutput,3> line{
+        V(-0.625f,-0.625f,0.25f,1,17),
+        V(0.375f,-0.625f,0.75f,1,29),
+        V(-0.625f,-0.625f,0.25f,1,17)};
+    const F::Point mid_sample[] = {{128,128}};
+    for (bool last : {false, true}) {
+        const auto setup = R::SetupPointOrLine(line, 2, 1, vp, {}, last);
+        assert(setup.status == F::RasterStatus::Success && setup.triangles.size() == 1);
+        const auto& tri = setup.triangles[0];
+        assert(tri.rectangle);
+        Word hits = 0;
+        for (int y=0;y<8;y+=2) for(int x=0;x<8;x+=2) {
+            const auto q = F::RasterizeQuad(tri.raster, {}, x, y, {0,0,8,8}, mid_sample,
+                1, {}, F::AllQuadSamples, nullptr, false, &*tri.rectangle);
+            assert(q.status != F::RasterStatus::InvalidInput);
+            for (const auto& lane : q.quad.lanes) {
+                if (!lane.coverage) continue;
+                assert(lane.y == 1 && lane.x >= 1 && lane.x <= (last ? 5 : 4));
+                const F::Point p{lane.x*256+128,lane.y*256+128};
+                const auto weights = R::OriginalWeights(tri, p, F::Interpolation::Linear);
+                assert(weights && (*weights)[1] == double(lane.x - 1)/4);
+                assert(R::ReadInterpolant(line,tri,{0,32,1,F::Interpolation::Flat},p)==29);
+                ++hits;
+            }
+        }
+        assert(hits == (last ? 5u : 4u));
+    }
+    auto reverse = line;
+    std::swap(reverse[0], reverse[1]);
+    reverse[2] = reverse[0];
+    const auto rev = R::SetupPointOrLine(reverse, 2, 0, vp, {}, false);
+    assert(rev.status == F::RasterStatus::Success);
+    assert(rev.triangles[0].rectangle->min.x == 2 * 256);
+    const auto point = R::SetupPointOrLine(line, 1, 0, vp, {}, false);
+    assert(point.status == F::RasterStatus::Success);
+    assert(point.triangles[0].rectangle->Contains({384,384}));
+    assert(!point.triangles[0].rectangle->Contains({640,384}));
+    auto diagonal = line;
+    diagonal[1] = V(0.375f,0.375f,0.75f,1,29);
+    assert(R::SetupPointOrLine(diagonal, 2, 0, vp, {}, false).status ==
+           F::RasterStatus::UnverifiedTopology);
     const auto a=V(-1,-1,0.5f,1,17),b=V(2,-1,0.5f,1,29);
     const auto c=V(2,1,0.5f,1,43),d=V(-1,1,0.5f,1,59);
     const std::array<R::VertexOutput,3> originals[]={{a,b,c},{a,c,d}};
