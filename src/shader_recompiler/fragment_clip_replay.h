@@ -234,7 +234,11 @@ inline std::optional<Fragment::Point> InterpolationPoint(const Fragment::QuadLan
     } else if (input.location == SampleLocation::Centroid) {
         // Explicit candidate centroid rule: first covered sample; uncovered
         // helper lanes use center. Real PS4 centroid priority needs evidence.
-        if (lane.coverage) {
+        if (lane.centroid_sample && *lane.centroid_sample != 16u) {
+            if (*lane.centroid_sample >= samples.size())
+                return std::nullopt;
+            offset = samples[*lane.centroid_sample];
+        } else if (!lane.centroid_sample && lane.coverage) {
             const auto index = static_cast<Word>(std::countr_zero(lane.coverage));
             if (index >= samples.size())
                 return std::nullopt;

@@ -216,11 +216,30 @@ struct QuadContext {
     bool operator==(const QuadContext&) const = default;
 };
 
+using CentroidPriority = std::array<Word, 16>;
+
+inline std::optional<CentroidPriority> DecodeCentroidPriority(std::uint64_t packed, Word samples) {
+    if (!samples || samples > 16 || (samples & (samples - 1)))
+        return std::nullopt;
+    CentroidPriority result{};
+    Word seen = 0;
+    for (Word i = 0; i < samples; ++i) {
+        const Word id = (packed >> (4 * i)) & 15u;
+        if (id >= samples || (seen & (1u << id)))
+            return std::nullopt;
+        result[i] = id;
+        seen |= 1u << id;
+    }
+    return result;
+}
+
 struct QuadLane {
     std::int32_t x{};
     std::int32_t y{};
     Word coverage{};
     std::array<double, 3> center_weights{};
+    // 16 denotes center; absent retains the legacy synthetic test rule.
+    std::optional<Word> centroid_sample{};
 };
 
 struct QuadRecord {
@@ -249,7 +268,9 @@ struct QuadResult {
 inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, std::int32_t x,
                                 std::int32_t y, Scissor scissor, std::span<const Point> samples,
                                 Word sample_mask, std::span<const Point> per_lane = {},
-                                const QuadSampleMasks& lane_masks = AllQuadSamples) {
+                                const QuadSampleMasks& lane_masks = AllQuadSamples,
+                                const CentroidPriority* centroid_priority = nullptr,
+                                bool centroid_before_mask = false) {
     QuadResult result;
     result.quad.context = context;
     if ((x % 2) != 0 || (y % 2) != 0 || !ValidSamplePositions(samples, per_lane) ||
@@ -273,15 +294,29 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
         dest.x = static_cast<std::int32_t>(px);
         dest.y = static_cast<std::int32_t>(py);
         dest.center_weights = *weights;
+        Word geometric_coverage = 0;
         if (scissor.Contains(px, py)) {
             const auto lane_samples = SamplePositionsForLane(samples, per_lane, lane);
             const Word enabled_samples = sample_mask & lane_masks[lane];
             for (Word s = 0; s < lane_samples.size(); ++s) {
-                if ((enabled_samples & (1u << s)) &&
-                    Covered(triangle,
+                if (Covered(triangle,
                             {origin.x + lane_samples[s].x, origin.y + lane_samples[s].y})) {
-                    dest.coverage |= 1u << s;
+                    geometric_coverage |= 1u << s;
                 }
+            }
+            dest.coverage = geometric_coverage & enabled_samples;
+        }
+        if (centroid_priority) {
+            const Word eligible = centroid_before_mask ? geometric_coverage : dest.coverage;
+            dest.centroid_sample = 16u;
+            Word seen = 0;
+            for (Word i = 0; i < samples.size(); ++i) {
+                const Word id = (*centroid_priority)[i];
+                if (id >= samples.size() || (seen & (1u << id)))
+                    return result;
+                seen |= 1u << id;
+                if (*dest.centroid_sample == 16u && (eligible & (1u << id)))
+                    dest.centroid_sample = id;
             }
         }
         if (dest.coverage != 0) {

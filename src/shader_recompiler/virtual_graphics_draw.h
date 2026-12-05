@@ -329,6 +329,8 @@ struct DrawRasterState {
     Word width{}, height{};
     std::span<const Fragment::Point> per_lane_samples{};
     Fragment::QuadSampleMasks per_lane_masks = Fragment::AllQuadSamples;
+    std::optional<Fragment::CentroidPriority> centroid_priority{};
+    bool centroid_before_mask{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -658,7 +660,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     ++quad_count;
                     const auto q = Fragment::RasterizeQuad(
                         triangle.raster, context, x, y, scissor, raster.samples, raster.sample_mask,
-                        raster.per_lane_samples, raster.per_lane_masks);
+                        raster.per_lane_samples, raster.per_lane_masks,
+                        raster.centroid_priority ? &*raster.centroid_priority : nullptr,
+                        raster.centroid_before_mask);
                     if (q.status == Fragment::RasterStatus::Success)
                         quads.push_back(q.quad);
                     else if (q.status != Fragment::RasterStatus::Empty)

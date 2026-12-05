@@ -1025,9 +1025,16 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& addr = regs.ps_input_addr;
     if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
         addr.pos_fixed_pt_ena ||
-        (multisampled && (addr.persp_sample_ena || addr.linear_sample_ena ||
-                          addr.persp_centroid_ena || addr.linear_centroid_ena))) {
+        (multisampled && (addr.persp_sample_ena || addr.linear_sample_ena))) {
         return false;
+    }
+    std::optional<F::CentroidPriority> centroid_priority;
+    if (multisampled && (addr.persp_centroid_ena || addr.linear_centroid_ena)) {
+        // PA_SC_CENTROID_PRIORITY_0/1, CIK register DWORD indices.
+        const u64 packed = u64{regs.reg_array[0xA2F5]} | (u64{regs.reg_array[0xA2F6]} << 32);
+        centroid_priority = F::DecodeCentroidPriority(packed, sample_count);
+        if (!centroid_priority)
+            return false;
     }
     std::vector<R::BarycentricInput> barycentrics;
     std::vector<R::BuiltinInput> builtins;
@@ -1778,7 +1785,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         height,
         multisampled ? std::span<const F::Point>{samples}.first(4 * sample_count)
                      : std::span<const F::Point>{},
-        sample_masks};
+        sample_masks,
+        centroid_priority,
+        bool(regs.aa_config.aa_mask_centroid_dtmn)};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
