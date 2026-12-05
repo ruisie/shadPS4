@@ -161,22 +161,20 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
 }
 
 uint atomic_value(uint fn, uint old, uint value, uint cmp) {
-    switch (fn) {
-    case 0u: return value;
-    case 1u: return old == cmp ? value : old;
-    case 2u: return old + value;
-    case 3u: return old - value;
-    case 13u: return value - old;
-    case 4u: return uint(min(int(old), int(value)));
-    case 5u: return min(old, value);
-    case 6u: return uint(max(int(old), int(value)));
-    case 7u: return max(old, value);
-    case 8u: return old & value;
-    case 9u: return old | value;
-    case 10u: return old ^ value;
-    case 11u: return old >= value ? 0u : old + 1u;
-    case 12u: return old == 0u || old > value ? value : old - 1u;
-    }
+    if (fn == 0u) return value;
+    if (fn == 1u) return old == cmp ? value : old;
+    if (fn == 2u) return old + value;
+    if (fn == 3u) return old - value;
+    if (fn == 13u) return value - old;
+    if (fn == 4u) return uint(min(int(old), int(value)));
+    if (fn == 5u) return min(old, value);
+    if (fn == 6u) return uint(max(int(old), int(value)));
+    if (fn == 7u) return max(old, value);
+    if (fn == 8u) return old & value;
+    if (fn == 9u) return old | value;
+    if (fn == 10u) return old ^ value;
+    if (fn == 11u) return old >= value ? 0u : old + 1u;
+    if (fn == 12u) return old == 0u || old > value ? value : old - 1u;
     return old;
 }
 uvec2 add_pair(uvec2 a,uvec2 b) {
@@ -190,22 +188,20 @@ bool less_pair(uvec2 a,uvec2 b,bool sign) {
     return sign?int(a.y)<int(b.y):a.y<b.y;
 }
 uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
-    switch(fn) {
-    case 0u:return value;
-    case 1u:return all(equal(old,cmp))?value:old;
-    case 2u:return add_pair(old,value);
-    case 3u:return sub_pair(old,value);
-    case 13u:return sub_pair(value,old);
-    case 4u:return less_pair(old,value,true)?old:value;
-    case 5u:return less_pair(old,value,false)?old:value;
-    case 6u:return less_pair(old,value,true)?value:old;
-    case 7u:return less_pair(old,value,false)?value:old;
-    case 8u:return old&value;
-    case 9u:return old|value;
-    case 10u:return old^value;
-    case 11u:return !less_pair(old,value,false)?uvec2(0u):add_pair(old,uvec2(1u,0u));
-    case 12u:return empty_mask(old)||less_pair(value,old,false)?value:sub_pair(old,uvec2(1u,0u));
-    }
+    if (fn == 0u) return value;
+    if (fn == 1u) return all(equal(old,cmp))?value:old;
+    if (fn == 2u) return add_pair(old,value);
+    if (fn == 3u) return sub_pair(old,value);
+    if (fn == 13u) return sub_pair(value,old);
+    if (fn == 4u) return less_pair(old,value,true)?old:value;
+    if (fn == 5u) return less_pair(old,value,false)?old:value;
+    if (fn == 6u) return less_pair(old,value,true)?value:old;
+    if (fn == 7u) return less_pair(old,value,false)?value:old;
+    if (fn == 8u) return old&value;
+    if (fn == 9u) return old|value;
+    if (fn == 10u) return old^value;
+    if (fn == 11u) return !less_pair(old,value,false)?uvec2(0u):add_pair(old,uvec2(1u,0u));
+    if (fn == 12u) return empty_mask(old)||less_pair(value,old,false)?value:sub_pair(old,uvec2(1u,0u));
     return old;
 }
 uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
@@ -1846,6 +1842,12 @@ uint step_wave(uint w) {
     uint offset = pc * 6u;
     uint op = code[offset], dst = code[offset + 1u], a = code[offset + 2u], b = code[offset + 3u];
     uvec2 imm = uvec2(code[offset + 4u], code[offset + 5u]);
+    // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
+    if (op == BUFFER_ATOMIC || op == BUFFER_ATOMIC64) {
+        uint status = step_buffer(base, exec_mask, op, dst, a, b, imm);
+        if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
     switch (op) {
     case S_IMM:
         if (dst >= 128u) return INVALID;
@@ -2892,9 +2894,7 @@ uint step_wave(uint w) {
         break;
     }
     case BUFFER_READ:
-    case BUFFER_WRITE:
-    case BUFFER_ATOMIC:
-    case BUFFER_ATOMIC64: {
+    case BUFFER_WRITE: {
         uint status = step_buffer(base, exec_mask, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
         break;

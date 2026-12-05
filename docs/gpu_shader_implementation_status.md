@@ -382,6 +382,17 @@ refuses unknown ranges or ranges touched by dispatch writes. Dynamic
 descriptor creation beyond the admitted bindings and Graphics stage admission
 remain open.
 
+## Virtual atomic ordering in the full Vulkan kernel
+
+Virtual buffer atomics carry the old value in guest lane order and publish
+one final value per address. The cooperative LDS kernel uses the same rule.
+The buffer atomic instruction dispatch has a separate control-flow path
+because the full Vulkan kernel previously produced incorrect XOR and bounded
+increment/decrement results on Mesa 25.2.8 with LLVM 20. A reduced-opcode
+kernel did not expose the discrepancy. The full Vulkan tests cover both
+serial and cooperative wave execution, with integrated draws running on the
+serial kernel used by the renderer.
+
 ## Signed FP64 division fixup results
 
 ABI 71 extends `V_DIV_FIXUP_F64` to the documented signed zero and infinity
