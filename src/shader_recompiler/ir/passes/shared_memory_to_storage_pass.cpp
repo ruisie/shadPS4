@@ -20,6 +20,7 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::WriteSharedU64:
     case IR::Opcode::SharedAtomicIAdd32:
     case IR::Opcode::SharedAtomicISub32:
+    case IR::Opcode::SharedAtomicIRSub32:
     case IR::Opcode::SharedAtomicSMin32:
     case IR::Opcode::SharedAtomicUMin32:
     case IR::Opcode::SharedAtomicSMax32:
@@ -33,6 +34,7 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicXor32:
     case IR::Opcode::SharedAtomicIAdd64:
     case IR::Opcode::SharedAtomicISub64:
+    case IR::Opcode::SharedAtomicIRSub64:
     case IR::Opcode::SharedAtomicSMin64:
     case IR::Opcode::SharedAtomicUMin64:
     case IR::Opcode::SharedAtomicSMax64:
@@ -66,6 +68,7 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program) {
             case IR::Opcode::WriteSharedU32:
             case IR::Opcode::SharedAtomicIAdd32:
             case IR::Opcode::SharedAtomicISub32:
+            case IR::Opcode::SharedAtomicIRSub32:
             case IR::Opcode::SharedAtomicSMin32:
             case IR::Opcode::SharedAtomicUMin32:
             case IR::Opcode::SharedAtomicSMax32:
@@ -86,6 +89,7 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program) {
             case IR::Opcode::WriteSharedU64:
             case IR::Opcode::SharedAtomicIAdd64:
             case IR::Opcode::SharedAtomicISub64:
+            case IR::Opcode::SharedAtomicIRSub64:
             case IR::Opcode::SharedAtomicSMin64:
             case IR::Opcode::SharedAtomicUMin64:
             case IR::Opcode::SharedAtomicSMax64:
@@ -175,6 +179,11 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             case IR::Opcode::SharedAtomicISub64:
                 inst.ReplaceUsesWithAndRemove(
                     ir.BufferAtomicISub(handle, address, inst.Arg(1), {}));
+                continue;
+            case IR::Opcode::SharedAtomicIRSub32:
+            case IR::Opcode::SharedAtomicIRSub64:
+                inst.ReplaceUsesWithAndRemove(
+                    ir.BufferAtomicIRSub(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicSMin32:
             case IR::Opcode::SharedAtomicUMin32:

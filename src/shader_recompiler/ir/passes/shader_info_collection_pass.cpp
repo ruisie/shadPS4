@@ -78,6 +78,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::WriteSharedU32:
     case IR::Opcode::SharedAtomicIAdd32:
     case IR::Opcode::SharedAtomicISub32:
+    case IR::Opcode::SharedAtomicIRSub32:
     case IR::Opcode::SharedAtomicSMin32:
     case IR::Opcode::SharedAtomicUMin32:
     case IR::Opcode::SharedAtomicSMax32:
@@ -92,6 +93,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
         break;
     case IR::Opcode::SharedAtomicIAdd64:
     case IR::Opcode::SharedAtomicISub64:
+    case IR::Opcode::SharedAtomicIRSub64:
     case IR::Opcode::SharedAtomicSMin64:
     case IR::Opcode::SharedAtomicUMin64:
     case IR::Opcode::SharedAtomicSMax64:
@@ -206,6 +208,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     }
     case IR::Opcode::BufferAtomicIAdd64:
     case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicIRSub64:
     case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicAnd64:

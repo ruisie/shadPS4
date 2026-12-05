@@ -31,6 +31,7 @@ enum class AtomicFunction : Word {
     Xor,
     Inc,
     Dec,
+    RSub,
 };
 
 inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
@@ -43,6 +44,8 @@ inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
         return old + value;
     case AtomicFunction::Sub:
         return old - value;
+    case AtomicFunction::RSub:
+        return value - old;
     case AtomicFunction::MinS:
         return std::bit_cast<std::int32_t>(old) < std::bit_cast<std::int32_t>(value) ? old : value;
     case AtomicFunction::MaxS:
@@ -75,6 +78,8 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
         return old + value;
     case AtomicFunction::Sub:
         return old - value;
+    case AtomicFunction::RSub:
+        return value - old;
     case AtomicFunction::MinS:
         return std::bit_cast<std::int64_t>(old) < std::bit_cast<std::int64_t>(value) ? old : value;
     case AtomicFunction::MaxS:
@@ -1430,7 +1435,7 @@ private:
         const bool cmp = atom && fn == AtomicFunction::CmpSwap;
         const Word compare_reg = flags >> 24;
         if (inst.imm > std::numeric_limits<Word>::max() || kind > 2 ||
-            (atom ? static_cast<Word>(fn) > 12 : ((flags >> 19) != 0)) || (!cmp && compare_reg) ||
+            (atom ? fn > AtomicFunction::RSub : ((flags >> 19) != 0)) || (!cmp && compare_reg) ||
             inst.a >= VectorRegisters || ((!read) && inst.b > VectorRegisters - width) ||
             ((read || rtn) && inst.dst > VectorRegisters - width) ||
             (cmp && compare_reg > VectorRegisters - width))

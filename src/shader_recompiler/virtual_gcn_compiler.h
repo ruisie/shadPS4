@@ -1223,7 +1223,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_WRITE_B64:
         case Opcode::DS_ADD_U32:
         case Opcode::DS_SUB_U32:
+        case Opcode::DS_RSUB_U32:
         case Opcode::DS_SUB_RTN_U32:
+        case Opcode::DS_RSUB_RTN_U32:
         case Opcode::DS_INC_U32:
         case Opcode::DS_INC_RTN_U32:
         case Opcode::DS_DEC_U32:
@@ -1247,7 +1249,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_ADD_U64:
         case Opcode::DS_ADD_RTN_U64:
         case Opcode::DS_SUB_U64:
+        case Opcode::DS_RSUB_U64:
         case Opcode::DS_SUB_RTN_U64:
+        case Opcode::DS_RSUB_RTN_U64:
         case Opcode::DS_INC_U64:
         case Opcode::DS_INC_RTN_U64:
         case Opcode::DS_DEC_U64:
@@ -1292,10 +1296,20 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 rtn = false;
                 fn = AtomicFunction::Sub;
                 break;
+            case Opcode::DS_RSUB_U32:
+                wide = false;
+                rtn = false;
+                fn = AtomicFunction::RSub;
+                break;
             case Opcode::DS_SUB_RTN_U32:
                 wide = false;
                 rtn = true;
                 fn = AtomicFunction::Sub;
+                break;
+            case Opcode::DS_RSUB_RTN_U32:
+                wide = false;
+                rtn = true;
+                fn = AtomicFunction::RSub;
                 break;
             case Opcode::DS_INC_U32:
                 wide = false;
@@ -1412,10 +1426,20 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 rtn = false;
                 fn = AtomicFunction::Sub;
                 break;
+            case Opcode::DS_RSUB_U64:
+                wide = true;
+                rtn = false;
+                fn = AtomicFunction::RSub;
+                break;
             case Opcode::DS_SUB_RTN_U64:
                 wide = true;
                 rtn = true;
                 fn = AtomicFunction::Sub;
+                break;
+            case Opcode::DS_RSUB_RTN_U64:
+                wide = true;
+                rtn = true;
+                fn = AtomicFunction::RSub;
                 break;
             case Opcode::DS_INC_U64:
                 wide = true;

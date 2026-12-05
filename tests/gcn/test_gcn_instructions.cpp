@@ -1005,6 +1005,7 @@ TEST_F(GcnTest, lds_wide_atomics_preserve_high_bits_and_return_old_value) {
     constexpr std::array cases{
         AtomicCase{OpcodeDS::DS_ADD_RTN_U64, 0xffffffffu, 3u, 0x100000002ull},
         AtomicCase{OpcodeDS::DS_SUB_RTN_U64, 0x100000000ull, 2u, 0xfffffffeu},
+        AtomicCase{OpcodeDS::DS_RSUB_RTN_U64, 0x100000001ull, 2u, 0xffffffff00000001ull},
         AtomicCase{OpcodeDS::DS_INC_RTN_U64, 0x100000000ull, 0x100000000ull, 0u},
         AtomicCase{OpcodeDS::DS_DEC_RTN_U64, 0u, 0x100000004ull, 0x100000004ull},
         AtomicCase{OpcodeDS::DS_MIN_RTN_I64, 3u, 0x8000000000000004ull, 0x8000000000000004ull},
@@ -1045,4 +1046,21 @@ TEST_F(GcnTest, lds_returning_dword_atomics) {
         TranslateLdsToSpirv(instructions), std::array{1u, 0x80000000u, 7u, 9u});
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(*result, (std::array{1u, 0x80000000u, 7u, 0u}));
+}
+
+TEST_F(GcnTest, lds_reverse_subtract_dword_with_and_without_return) {
+    auto runner = gcn_test::Runner::instance().value();
+    const std::array<u64, 7> instructions{
+        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::Const0).Get(),
+        EncodeDs(OpcodeDS::DS_WRITE_B32, 0),
+        EncodeDs(OpcodeDS::DS_RSUB_RTN_U32, 1, 8),
+        EncodeDs(OpcodeDS::DS_READ_B32, 0, 9),
+        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V10, SOperand9::V3).Get(),
+        EncodeDs(OpcodeDS::DS_RSUB_U32, 2, 10),
+        EncodeDs(OpcodeDS::DS_READ_B32, 0, 11),
+    };
+    const auto result = runner->run<std::array<u32, 4>>(
+        TranslateLdsToSpirv(instructions), std::array{5u, 2u, 3u, 123u});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, (std::array{5u, 0xfffffffdu, 123u, 6u}));
 }

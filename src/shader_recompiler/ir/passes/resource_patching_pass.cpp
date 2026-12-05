@@ -29,6 +29,7 @@ IR::Type BufferDataType(const IR::Inst& inst, const Profile& profile) {
     case IR::Opcode::StoreBufferU64:
     case IR::Opcode::BufferAtomicIAdd64:
     case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicIRSub64:
     case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicAnd64:
@@ -64,6 +65,7 @@ u32 BufferAddressShift(const IR::Inst& inst, AmdGpu::DataFormat data_format) {
     case IR::Opcode::StoreBufferU64:
     case IR::Opcode::BufferAtomicIAdd64:
     case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicIRSub64:
     case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicAnd64:
@@ -505,6 +507,11 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::SharedAtomicISub32:
     case IR::Opcode::SharedAtomicISub64:
         inst.ReplaceUsesWithAndRemove(ir.BufferAtomicISub(handle, atomic_address, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicIRSub32:
+    case IR::Opcode::SharedAtomicIRSub64:
+        inst.ReplaceUsesWithAndRemove(
+            ir.BufferAtomicIRSub(handle, atomic_address, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicSMin32:
     case IR::Opcode::SharedAtomicUMin32:

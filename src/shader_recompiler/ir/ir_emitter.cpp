@@ -437,6 +437,17 @@ U32U64 IREmitter::SharedAtomicISub(const U32& address, const U32U64& data, bool 
     }
 }
 
+U32U64 IREmitter::SharedAtomicIRSub(const U32& address, const U32U64& data, bool is_gds) {
+    switch (data.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicIRSub32, Flags{is_gds}, address, data);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicIRSub64, Flags{is_gds}, address, data);
+    default:
+        ThrowInvalidType(data.Type());
+    }
+}
+
 U32U64 IREmitter::SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                       const U32U64& cmp_value, bool is_gds) {
     switch (value.Type()) {
@@ -604,6 +615,18 @@ Value IREmitter::BufferAtomicISub(const Value& handle, const Value& address, con
         return Inst(Opcode::BufferAtomicISub32, Flags{info}, handle, address, value);
     case Type::U64:
         return Inst(Opcode::BufferAtomicISub64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+Value IREmitter::BufferAtomicIRSub(const Value& handle, const Value& address, const Value& value,
+                                   BufferInstInfo info) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicIRSub32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicIRSub64, Flags{info}, handle, address, value);
     default:
         ThrowInvalidType(value.Type());
     }

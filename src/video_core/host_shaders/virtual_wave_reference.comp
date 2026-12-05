@@ -158,6 +158,7 @@ uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     case 1u: return old == cmp ? value : old;
     case 2u: return old + value;
     case 3u: return old - value;
+    case 13u: return value - old;
     case 4u: return uint(min(int(old), int(value)));
     case 5u: return min(old, value);
     case 6u: return uint(max(int(old), int(value)));
@@ -186,6 +187,7 @@ uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
     case 1u:return all(equal(old,cmp))?value:old;
     case 2u:return add_pair(old,value);
     case 3u:return sub_pair(old,value);
+    case 13u:return sub_pair(value,old);
     case 4u:return less_pair(old,value,true)?old:value;
     case 5u:return less_pair(old,value,false)?old:value;
     case 6u:return less_pair(old,value,true)?value:old;
@@ -273,7 +275,7 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
     bool cmp=atom&&fn==1u;
-    if(imm.y!=0u||kind>2u||(atom?fn>12u:(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
+    if(imm.y!=0u||kind>2u||(atom?fn>13u:(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
     if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
@@ -2270,7 +2272,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 42u || buffer_count > 32u ||
+    if (params.version != 43u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

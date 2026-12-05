@@ -86,6 +86,12 @@ static Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id sema
     });
 }
 
+static Id ReverseSubtractAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
+                                Id value) {
+    return AtomicTransform(ctx, type, pointer, scope, semantics,
+                           [&](Id old) { return ctx.OpISub(type, value, old); });
+}
+
 static Id GetImageAtomicPointer(EmitContext& ctx, u32 handle, Id coords, bool is_float) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id spv_pointer_type = is_float ? ctx.image_f32 : ctx.image_u32;
@@ -248,6 +254,18 @@ Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicISub);
 }
 
+Id EmitSharedAtomicIRSub32(EmitContext& ctx, Id offset, Id value) {
+    const Id pointer{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return ReverseSubtractAtomic(ctx, ctx.U32[1], pointer, scope, semantics, value);
+}
+
+Id EmitSharedAtomicIRSub64(EmitContext& ctx, Id offset, Id value) {
+    const Id pointer{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return ReverseSubtractAtomic(ctx, ctx.U64, pointer, scope, semantics, value);
+}
+
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value) {
     return SharedAtomicU32CmpSwap(ctx, offset, value, cmp_value);
 }
@@ -298,6 +316,18 @@ Id EmitBufferAtomicISub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
 
 Id EmitBufferAtomicISub64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU64(ctx, handle, address, value, &Sirit::Module::OpAtomicISub);
+}
+
+Id EmitBufferAtomicIRSub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+    const Id pointer{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return ReverseSubtractAtomic(ctx, ctx.U32[1], pointer, scope, semantics, value);
+}
+
+Id EmitBufferAtomicIRSub64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+    const Id pointer{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return ReverseSubtractAtomic(ctx, ctx.U64, pointer, scope, semantics, value);
 }
 
 Id EmitBufferAtomicSMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {

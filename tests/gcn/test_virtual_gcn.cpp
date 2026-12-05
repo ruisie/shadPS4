@@ -741,3 +741,33 @@ TEST(VirtualGcn, DataShareNopDoesNotRequireLdsOrDefinedVectorOperands) {
     ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 2), Status::Halted);
     EXPECT_EQ(wave.vector_defined[127], 0u);
 }
+
+TEST(VirtualGcn, DecodesReverseSubtractLdsWithAndWithoutReturn) {
+    using namespace Shader::Gcn;
+    for (const bool wide : {false, true}) {
+        for (const bool returns : {false, true}) {
+            // DS_RSUB uses byte offsets and the RTN forms return both old dwords at width 64.
+            const Word opcode = 2 + (wide ? 64 : 0) + (returns ? 32 : 0);
+            const u32 raw[] = {0xd8000008u | (opcode << 18), 0x06000200u, 0xbf810000u};
+            GcnCodeSlice slice(raw, raw + std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            const auto program = CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program) << opcode;
+            WorkgroupState group(1, 16);
+            auto& wave = group.Waves()[0];
+            ASSERT_TRUE(group.InitializeLds(8, 5));
+            ASSERT_TRUE(group.InitializeLds(12, 1));
+            wave.SetVector(0, 0, 0);
+            wave.SetVector(2, 0, 2);
+            wave.SetVector(3, 0, 0);
+            wave.SetVector(6, 0, 123);
+            wave.SetVector(7, 0, 456);
+            ASSERT_EQ(group.Run(program.code, 8), Status::Halted);
+            EXPECT_EQ(group.LdsValue(2), 0xfffffffdu);
+            EXPECT_EQ(group.LdsValue(3), wide ? 0xfffffffeu : 1u);
+            EXPECT_EQ(wave.vgpr[6][0], returns ? 5u : 123u);
+            EXPECT_EQ(wave.vgpr[7][0], returns && wide ? 1u : 456u);
+        }
+    }
+}

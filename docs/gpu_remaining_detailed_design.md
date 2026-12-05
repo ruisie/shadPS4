@@ -155,6 +155,18 @@ When implementation is authorized: (I) registry/phase/provenance/capability + te
 - [Operation contracts](gpu_ir_operation_contracts.csv): 424/424 unique IR declarations have individual operation formulas/state/resource contracts and proposed native/explicit lowering. Not a complete decoded ISA semantic audit. Origins requiring special variants are mandatory lift-time distinctions. Checked AMD Sea Islands Rev 1.3 PDF pages 104,169,247 (printed 12-7,12-72,12-150), https://docs.amd.com/api/khub/documents/YO8RUh~LIQ5Cx3M_Kq9qkg/content . Scalar shifts normalize count to 5/6 low bits and set SCC on nonzero result; scalar_alu.cpp:409-449 already handles 64-bit cases. V_WRITELANE ignores EXEC; data_share.cpp:116-122 retains old destination, emit_spirv_warp.cpp:47-49 returns zero, only a confirmed source gap not proof of game reachability. CIK BUFFER_ATOMIC_INC/DEC are bounded by source, but vector_memory.cpp:415-418 drops source operand in current lift; add explicit bounded atomic IR variants and matching CAS path, or proven all-ones wrap optimization. FCMPSWAP uses float comparison, baseline emit_spirv_atomic.cpp:309-315 uses raw-bit compare; distinguish numerical predicate from bitwise CAS, preserve origin-specific NaN/denorm behavior and GLC return. Shared and image bounded forms need individual origin review, not inferred from buffer table. No production fixes applied. 
 - [Virtual fragment renderer](gpu_virtual_fragment_renderer_design.md): explicit clip/setup, stable bins, all-overlap rasterization, quad/helper inputs, logical64, depth scheduling and ordered per-sample attachment merge; chosen candidate initial 16x16 tile, primitive-isolated packing of 16 quads, separate guest topology profile; exact guest rules unknown. General path designed, not validated as arbitrary FS solution. ReZ combinations, nontriangle rules, EQAA, texture/attachment formats, resource feedback/progress and guest profile still have per-feature admission and verification obligations. No silent approximation in strict rendering. Synthetic tests 4096 limb pairs with 786432 shift comparisons, 512 coverage configurations, 1024 derivative cases, 1024 simple ordered resolve cases, 3 negative/counterexample checks. No full shader or GPU execution. Earlier GATE validation remains open; design and implementation may proceed on explicit candidate/reference contracts when authorized, strict product support only once verified.
 
+### LDS reverse subtraction
+
+`DS_RSUB_U32`, `DS_RSUB_U64` and their returning forms replace the addressed LDS value with
+`source - old` modulo the operand width. The returning forms write the pre-update value to the
+destination. Native lowering uses a width-matched atomic compare-and-exchange loop. The replacement
+is recomputed from the observed value after a competing write. Shared memory uses workgroup scope.
+The existing GDS and LDS storage-buffer lowering use the storage atomic with device scope and the
+corresponding element index. The virtual implementation serializes active lanes using its existing
+LDS ordering and preserves both dwords at width 64. Tests check wraparound, return suppression and
+two active lanes targeting the same address. Storage fallback execution and PS4 arbitration still
+need separate comparisons.
+
 ### Experimental renderer entry point
 
 #### Single-record indirect draws

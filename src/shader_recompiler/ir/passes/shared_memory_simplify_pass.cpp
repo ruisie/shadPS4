@@ -16,6 +16,7 @@ static bool Requires64BitSharedAtomic(const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::SharedAtomicIAdd64:
     case IR::Opcode::SharedAtomicISub64:
+    case IR::Opcode::SharedAtomicIRSub64:
     case IR::Opcode::SharedAtomicSMin64:
     case IR::Opcode::SharedAtomicUMin64:
     case IR::Opcode::SharedAtomicSMax64:

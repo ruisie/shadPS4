@@ -36,6 +36,7 @@ enum class AtomicOp : u32 {
     CmpSwap,
     Add,
     Sub,
+    Rsub,
     Smin,
     Umin,
     Smax,

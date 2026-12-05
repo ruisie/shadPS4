@@ -64,6 +64,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::BufferAtomicIAdd32:
     case Opcode::BufferAtomicIAdd64:
     case Opcode::BufferAtomicISub64:
+    case Opcode::BufferAtomicIRSub64:
     case Opcode::BufferAtomicInc64:
     case Opcode::BufferAtomicDec64:
     case Opcode::BufferAtomicAnd64:
@@ -71,6 +72,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::BufferAtomicXor64:
     case Opcode::BufferAtomicCmpSwap64:
     case Opcode::BufferAtomicISub32:
+    case Opcode::BufferAtomicIRSub32:
     case Opcode::BufferAtomicSMin32:
     case Opcode::BufferAtomicSMin64:
     case Opcode::BufferAtomicUMin32:
@@ -94,6 +96,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::WriteSharedU64:
     case Opcode::SharedAtomicIAdd32:
     case Opcode::SharedAtomicISub32:
+    case Opcode::SharedAtomicIRSub32:
     case Opcode::SharedAtomicSMin32:
     case Opcode::SharedAtomicUMin32:
     case Opcode::SharedAtomicFMin32:
@@ -107,6 +110,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::SharedAtomicXor32:
     case Opcode::SharedAtomicIAdd64:
     case Opcode::SharedAtomicISub64:
+    case Opcode::SharedAtomicIRSub64:
     case Opcode::SharedAtomicSMin64:
     case Opcode::SharedAtomicUMin64:
     case Opcode::SharedAtomicSMax64:

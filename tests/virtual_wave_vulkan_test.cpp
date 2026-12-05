@@ -1950,7 +1950,7 @@ int main(int argc, char** argv) {
     // Wide LDS transactions exercise every integer atomic function and both
     // return/no-return variants without native GPU int64 atomic features.
     for (Word width : {1u,2u}) {
-        for (Word fn=0;fn<=12;++fn) {
+        for (Word fn = 0; fn <= static_cast<Word>(AtomicFunction::RSub); ++fn) {
             for (Word rtn : {0u,1u}) {
                 WorkgroupState group(64,8);
                 assert(group.InitializeLds(0,0xffffffffu));
@@ -1971,6 +1971,15 @@ int main(int argc, char** argv) {
                 if(fn==static_cast<Word>(AtomicFunction::Add)) {
                     assert(group.LdsValue(0)==3u);
                     if(width==2)assert(group.LdsValue(1)==0x80000001u);
+                }
+                if (fn == static_cast<Word>(AtomicFunction::RSub)) {
+                    assert(group.LdsValue(0) == 0xffffffffu);
+                    if (width == 2)
+                        assert(group.LdsValue(1) == 0x80000000u);
+                    if (rtn)
+                        assert(wave.vgpr[5][63] == 3u);
+                    if (rtn && width == 2)
+                        assert(wave.vgpr[6][63] == 0x7fffffffu);
                 }
             }
         }

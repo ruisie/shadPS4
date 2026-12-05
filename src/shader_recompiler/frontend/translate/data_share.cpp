@@ -18,8 +18,12 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Add, false);
     case Opcode::DS_SUB_U32:
         return DS_OP(inst, AtomicOp::Sub, false);
+    case Opcode::DS_RSUB_U32:
+        return DS_OP(inst, AtomicOp::Rsub, false);
     case Opcode::DS_SUB_U64:
         return DS_OP<IR::U64>(inst, AtomicOp::Sub, false);
+    case Opcode::DS_RSUB_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Rsub, false);
     case Opcode::DS_INC_U32:
         return DS_OP(inst, AtomicOp::Inc, false);
     case Opcode::DS_INC_U64:
@@ -72,8 +76,12 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Add, true);
     case Opcode::DS_SUB_RTN_U32:
         return DS_OP(inst, AtomicOp::Sub, true);
+    case Opcode::DS_RSUB_RTN_U32:
+        return DS_OP(inst, AtomicOp::Rsub, true);
     case Opcode::DS_SUB_RTN_U64:
         return DS_OP<IR::U64>(inst, AtomicOp::Sub, true);
+    case Opcode::DS_RSUB_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Rsub, true);
     case Opcode::DS_INC_RTN_U32:
         return DS_OP(inst, AtomicOp::Inc, true);
     case Opcode::DS_INC_RTN_U64:
@@ -218,6 +226,8 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
             return ir.SharedAtomicXor(addr_offset, data, is_gds);
         case AtomicOp::Sub:
             return ir.SharedAtomicISub(addr_offset, data, is_gds);
+        case AtomicOp::Rsub:
+            return ir.SharedAtomicIRSub(addr_offset, data, is_gds);
         case AtomicOp::Inc:
             return ir.SharedAtomicInc<T>(addr_offset, data, is_gds);
         case AtomicOp::Dec:
