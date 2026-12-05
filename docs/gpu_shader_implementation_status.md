@@ -271,3 +271,29 @@ and Vulkan differential arithmetic cases are included. Build and CI execution co
 PS4 Base/Neo traces, GTX 1660 Ti and actual-game validation remain deferred. The existing IR
 opcode set is unchanged. FP64 FMA/div/sqrt/reciprocal, width conversion, nonfinite arithmetic,
 modifiers, DPP/SDWA and dynamic resource/memory semantics are not complete.
+
+## Software FP64, lane modifiers and dynamic register operations (2026-12-06)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| FP64/I32/U32/FP32 conversions | `19f89bc` | Explicit input/output modes and finite-only execution. |
+| Finite binary64 fused multiply-add | `308725d` | 106-bit product, limb alignment, cancellation and one rounding. |
+| DPP cross-lane ALU | `f47e5d4` | Selected flag-free operations, row/bank masks and source snapshot. |
+| SDWA integer ALU | `3c35d27` | Selected flag-free integer operations, extraction, extension and destination preservation. |
+| Binary64 RCP and ordinary-range division sequence | `4862be9` | Software quotient, fused scaling and restricted scale/fixup admission; not certified as hardware-exact. |
+| FP64 and modifier tests | `d65b934` | Independent numerical oracle and raw decode / Vulkan differential cases authored. |
+| Wide inline constants and FP64 sign modifiers | `377ab30` | Explicit operand token and raw bits. |
+| Wide integer compare, shift and multiply-add | `6bb0459` | Signed/unsigned predicate masks, masked shifts, carry/overflow. |
+| Bounded M0-relative register moves | `f3e1f2a` | Seven scalar/vector opcodes, preflight checks and no writes on rejection. |
+| Wide integer and M0 regression tests | `da1b7ba` | Raw decode, lane 31/32/63 and rejection coverage. |
+| FP32/FP64 classification | `6f43476` | Raw ten-class masks including NaNs, denormals and signed zeros. |
+
+Virtual wave ABI 64. These are reference-path implementation candidates, not a full
+production graphics/compute compatibility claim. The existing typed IR opcode set is
+unchanged. Full builds, CI execution, differential results, GTX 1660 Ti execution and
+PS4 Base/Neo captures remain deferred by request. RCP approximation, division
+scale/fixup outside the admitted range, nonfinite arithmetic and conversion behavior,
+square root and other FP64 operations, flag-writing DPP/SDWA and FI, arbitrary
+wide literals, allocation-specific relative register boundaries, dynamic resource
+descriptors and memory operations, normal routing and real-game validation remain
+open. See the detailed design for the capture requirements.

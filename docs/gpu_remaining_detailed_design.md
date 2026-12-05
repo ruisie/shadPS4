@@ -473,3 +473,59 @@ Capture actual PS4 Base/Neo modes, signed scan all-sign-bit cases, pair aliasing
 subnormal/overflow/tie behavior, NaN classification and VCC/EXEC across lane 31/32. Differential
 CPU/Vulkan tests are authored. FMA, reciprocal/divide/sqrt, width conversions, general source
 modifiers and exception state still need implementation and verification.
+
+### FP64 conversions, fused operations and restricted division
+
+The diagnostic CPU and GLSL reference paths now accept finite width conversions
+(I32/U32/FP32 with FP64 in either direction), explicit FP32/FP64 mode fields,
+and fused binary64 multiply-add using a 106-bit exact product aligned in 128-bit
+limbs. The product is not rounded before the addition. The reference quotient
+uses integer long division. V_RCP_F64 is a numerical candidate, not an
+assertion about the guest approximation table. DIV_SCALE and DIV_FIXUP are
+limited to the ordinary range where no exceptional scaling is required.
+DIV_FMAS models VCC-dependent exponent adjustment before final rounding.
+Nonfinite inputs and unsupported scale/fixup cases reject the private replay.
+The numerical oracle and CPU/Vulkan comparison cases are authored, not executed.
+
+Capture PS4 Base/Neo RCP results near significand boundaries, division macro
+sequences including VCC, scale selection, zero/subnormal/overflow cases,
+conversion saturation, NaN policy and all rounding/denorm modes. Compare exact
+bits and masks with the GTX 1660 Ti reference backend. Do not broaden normal
+routing on the basis of the mathematical RCP candidate alone.
+
+### DPP and SDWA
+
+The DPP adapter retains the raw control and FI in the decoder. Supported
+flag-free VOP1/VOP2 operations use a logical 64-lane source snapshot, quad/row/
+wave permutations and row/bank masks. Inactive, out-of-range and bound-control
+behavior are explicit; FI and flag-writing operations are rejected. SDWA
+extracts byte/word fields, applies supported sign extension, and implements
+PAD, SEXT and PRESERVE for selected flag-free integer operations.
+Unsupported modifiers, float/flag-writing forms and unknown encodings reject
+rather than silently execute a plain instruction.
+
+Capture all DPP controls on sparse EXEC and partial waves, especially lanes
+31/32 and 63, bound-control behavior, inactive sources, row/bank masking and
+aliased registers; capture SDWA signed extraction and destination merge.
+Extend the profile only after the hardware contract is verified.
+
+### Wide integer and dynamic register semantics
+
+Inline 64-bit constants retain raw bit identity and FP64 sign modifiers use
+explicit operand token bits. Wide integer comparisons cover signed/unsigned
+relations and CMPX EXEC updates; shifts mask the count to six bits and MAD
+models unsigned carry or signed overflow in VCC. No new typed IR opcode was
+introduced. The relative-move micro-op resolves M0 once per wave; ordinary
+SGPR/VGPR indices are checked before addition and writes. Scalar pairs require
+even base/offset, scalar moves ignore EXEC, vector moves preserve inactive
+lanes. Undefined M0/source and out-of-range dynamic indices reject; special
+register and immediate forms are outside this candidate. Actual per-shader
+allocation-specific limits and dynamic resource descriptor resolution remain
+open. Compare M0 overflow, pair alignment, allocation boundary behavior,
+SGPR and VGPR aliases, empty EXEC and lane 31/32/63 on PS4 Base/Neo.
+
+FP32/FP64 CLASS and CMPX_CLASS classify original IEEE bits into ten classes
+using the explicit mask operand; no denormal flush or native FP64 conversion
+is used. Capture NaN payload/signaling behavior, denorm modes, VCC and EXEC.
+The CPU and serial/cooperative Vulkan reference ABI is now 64. Build, CI,
+actual GPU and game validation remain unexecuted in this implementation phase.
