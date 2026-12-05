@@ -86,10 +86,20 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         // Buffer atomic operations
     case Opcode::BUFFER_ATOMIC_ADD:
         return BUFFER_ATOMIC(AtomicOp::Add, inst);
+    case Opcode::BUFFER_ATOMIC_ADD_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Add, inst);
+    case Opcode::BUFFER_ATOMIC_SUB:
+        return BUFFER_ATOMIC(AtomicOp::Sub, inst);
+    case Opcode::BUFFER_ATOMIC_SUB_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Sub, inst);
     case Opcode::BUFFER_ATOMIC_SWAP:
         return BUFFER_ATOMIC(AtomicOp::Swap, inst);
+    case Opcode::BUFFER_ATOMIC_SWAP_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Swap, inst);
     case Opcode::BUFFER_ATOMIC_CMPSWAP:
         return BUFFER_ATOMIC(AtomicOp::CmpSwap, inst);
+    case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::CmpSwap, inst);
     case Opcode::BUFFER_ATOMIC_SMIN:
         return BUFFER_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::BUFFER_ATOMIC_SMIN_X2:
@@ -108,14 +118,24 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return BUFFER_ATOMIC<IR::U64>(AtomicOp::Umax, inst);
     case Opcode::BUFFER_ATOMIC_AND:
         return BUFFER_ATOMIC(AtomicOp::And, inst);
+    case Opcode::BUFFER_ATOMIC_AND_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::And, inst);
     case Opcode::BUFFER_ATOMIC_OR:
         return BUFFER_ATOMIC(AtomicOp::Or, inst);
+    case Opcode::BUFFER_ATOMIC_OR_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Or, inst);
     case Opcode::BUFFER_ATOMIC_XOR:
         return BUFFER_ATOMIC(AtomicOp::Xor, inst);
+    case Opcode::BUFFER_ATOMIC_XOR_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Xor, inst);
     case Opcode::BUFFER_ATOMIC_INC:
         return BUFFER_ATOMIC(AtomicOp::Inc, inst);
+    case Opcode::BUFFER_ATOMIC_INC_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Inc, inst);
     case Opcode::BUFFER_ATOMIC_DEC:
         return BUFFER_ATOMIC(AtomicOp::Dec, inst);
+    case Opcode::BUFFER_ATOMIC_DEC_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Dec, inst);
     case Opcode::BUFFER_ATOMIC_FMIN:
         return BUFFER_ATOMIC<IR::F32>(AtomicOp::Fmin, inst);
     case Opcode::BUFFER_ATOMIC_FMAX:
@@ -352,6 +372,17 @@ void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer
 template <typename T>
 void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mubuf = inst.control.mubuf;
+    constexpr bool wide = std::is_same_v<T, IR::U64>;
+    if constexpr (wide) {
+        const u32 data_count = op == AtomicOp::CmpSwap ? 4 : 2;
+        if (mubuf.addr64 || mubuf.lds || mubuf.tfe || inst.src[1].code + data_count > 256 ||
+            (mubuf.idxen && mubuf.offen && inst.src[0].code == 255)) {
+            LOG_ERROR(Render_Recompiler, "Unsupported 64-bit buffer atomic operands at PC {}",
+                      pc);
+            info.translation_failed = true;
+            return;
+        }
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::VectorReg vdata{inst.src[1].code};
     const IR::ScalarReg srsrc{inst.src[2].code * 4};
@@ -369,19 +400,15 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     buffer_info.system_coherent.Assign(mubuf.slc);
     buffer_info.pc.Assign(pc);
 
-    IR::Value vdata_val = [&] {
-        if constexpr (std::is_same_v<T, IR::U32>) {
-            return ir.GetVectorReg<Shader::IR::U32>(vdata);
-        } else if constexpr (std::is_same_v<T, IR::F32>) {
-            return ir.GetVectorReg<Shader::IR::F32>(vdata);
-        } else if constexpr (std::is_same_v<T, IR::U64>) {
+    const auto read_data = [&](IR::VectorReg first) -> IR::Value {
+        if constexpr (wide) {
             return ir.PackUint2x32(
-                ir.CompositeConstruct(ir.GetVectorReg<Shader::IR::U32>(vdata),
-                                      ir.GetVectorReg<Shader::IR::U32>(vdata + 1)));
+                ir.CompositeConstruct(ir.GetVectorReg(first), ir.GetVectorReg(first + 1)));
         } else {
-            static_assert(false, "buffer_atomic: type not supported");
+            return ir.GetVectorReg<T>(first);
         }
-    }();
+    };
+    const IR::Value vdata_val = read_data(vdata);
     const IR::Value handle =
         ir.CompositeConstruct(ir.GetScalarReg(srsrc), ir.GetScalarReg(srsrc + 1),
                               ir.GetScalarReg(srsrc + 2), ir.GetScalarReg(srsrc + 3));
@@ -391,7 +418,7 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         case AtomicOp::Swap:
             return ir.BufferAtomicSwap(handle, address, vdata_val, buffer_info);
         case AtomicOp::CmpSwap: {
-            const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
+            const IR::Value cmp_val = read_data(vdata + (wide ? 2 : 1));
             return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
         }
         case AtomicOp::FCmpSwap: {
@@ -400,6 +427,8 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         }
         case AtomicOp::Add:
             return ir.BufferAtomicIAdd(handle, address, vdata_val, buffer_info);
+        case AtomicOp::Sub:
+            return ir.BufferAtomicISub(handle, address, vdata_val, buffer_info);
         case AtomicOp::Smin:
             return ir.BufferAtomicIMin(handle, address, vdata_val, true, buffer_info);
         case AtomicOp::Umin:
@@ -428,8 +457,10 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     }();
 
     if (mubuf.glc) {
-        if constexpr (std::is_same_v<T, IR::U64>) {
-            UNREACHABLE();
+        if constexpr (wide) {
+            const auto pair = ir.UnpackUint2x32(IR::U64{original_val});
+            ir.SetVectorReg(vdata, IR::U32{ir.CompositeExtract(pair, 0)});
+            ir.SetVectorReg(vdata + 1, IR::U32{ir.CompositeExtract(pair, 1)});
         } else {
             ir.SetVectorReg(vdata, T{original_val});
         }

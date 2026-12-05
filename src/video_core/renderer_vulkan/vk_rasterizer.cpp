@@ -2215,8 +2215,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     // Keep the native fast path, patched shader behavior, and collection mode.
     // The admitted resource contract is bounded: ordinary workgroups and
     // a bounded raw buffer table, no other observable side effects.
-    if (instance.SubgroupSize() == V::Width ||
-        (instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute) ||
+    const bool native_wave64 =
+        instance.SubgroupSize() == V::Width ||
+        bool(instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute);
+    if ((native_wave64 && instance.IsBufferInt64AtomicsSupported()) ||
         EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
         !cs.Address<u32*>() || (!indirect_address && (!cs.dim_x || !cs.dim_y || !cs.dim_z)) ||
         cs.start_x || cs.start_y || cs.start_z || cs.dispatch_initiator != 1 ||
@@ -2267,6 +2269,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         (!compiled.buffer_mask && !compiled.image_mask) ||
         (compiled.buffer_mask && !compiled.raw_buffer_sgpr) ||
         ((compiled.buffer_mask | compiled.image_mask | (compiled.image_mask << 1)) & ~15u)) {
+        return false;
+    }
+    if (native_wave64 && std::ranges::none_of(compiled.code, [](const auto& inst) {
+            return inst.op == V::Op::BufferAtomic64;
+        })) {
         return false;
     }
     const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {

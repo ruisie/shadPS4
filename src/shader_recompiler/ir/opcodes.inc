@@ -168,6 +168,7 @@ OPCODE(BufferAtomicOr64,                                    U64,            Opaq
 OPCODE(BufferAtomicXor32,                                   U32,            Opaque,         Opaque,         U32,                                            )
 OPCODE(BufferAtomicXor64,                                   U64,            Opaque,         Opaque,         U64,                                            )
 OPCODE(BufferAtomicSwap32,                                  U32,            Opaque,         Opaque,         U32,                                            )
+OPCODE(BufferAtomicSwap64,                                  U64,            Opaque,         Opaque,         U64,                                            )
 OPCODE(BufferAtomicCmpSwap32,                               U32,            Opaque,         Opaque,         U32,            U32,                            )
 OPCODE(BufferAtomicCmpSwap64,                               U64,            Opaque,         Opaque,         U64,            U64,                            )
 OPCODE(BufferAtomicFCmpSwap32,                              F32,            Opaque,         Opaque,         F32,            F32,                            )

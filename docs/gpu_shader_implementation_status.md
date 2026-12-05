@@ -6,7 +6,7 @@ Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
 
 - [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 522 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
-- The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 435 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
+- The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 436 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
 
 ## Implemented and tested on this branch
@@ -360,3 +360,14 @@ check the record and the final byte address before applying any lane effects.
 The normal dispatch keeps its snapshot and writeback rules. Unaligned accesses,
 record crossings, out-of-snapshot accesses and ADDR64 still require fallback.
 See [Sea Islands buffer addressing, section 8.1.5](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=66).
+
+## Native 64-bit buffer atomics
+
+The typed SSA path now lifts all 13 integer MUBUF X2 atomics. Compare-and-swap
+reads the compare operand from the second VGPR pair, and GLC writes the old
+value into both destination VGPRs. Exchange has a U64 IR operation and U64
+SPIR-V pointer, with resource tracking, side-effect retention and the same
+Vulkan atomic capability requirement as the other U64 operations.
+On a host that can supply Wave64 without buffer Int64 atomics, an admitted X2
+dispatch can use virtual execution when its descriptors and effects meet the
+existing private snapshot contract.
