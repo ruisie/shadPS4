@@ -182,3 +182,19 @@ depth and stencil, and covered sample IDs. Repeat with fail/depth-fail/pass oper
 write masks, depth-only writes, stencil-only writes, and shader discard/sample-mask export.
 Compare the same capture on GTX 1660 Ti, including fallback for ineligible compressed/aliased
 attachments; measure writeback pass and synchronization costs. No such captures are available.
+
+## Multisample UNORM16 depth (2026-12-06)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Admit D16/D16S8 sample transfer and depth writeback through the experimental renderer | `79d2316` | Integer staging, format-dependent shader variants and validated range. Full build and actual GPU test pending. |
+| Add D16 exhaustive roundtrip and combined D16S8 aspect-preservation differential tests | `f097562` | Test and CI integration authored; execution results pending. |
+
+Independent local arithmetic checks: all 65536 UNORM16 values survived a float32 normalization
+and rounded reconstruction, and all 65536 old/new stencil-byte pairs were reconstructed using
+masked bit inversion. These are mathematical checks only, not Vulkan execution or emulator tests.
+For PS4 Base/Neo and GTX 1660 Ti, collect raw D16/D16S8 samples before and after depth tests
+and writes around integer quantization boundaries, endpoints, partial coverage, and shader depth
+exports. Compare depth/stencil and color updates and identify host-format support or fallback.
+The next open raster work remains sample-rate invocation, centroid selection and interpolation;
+precise guest centroid priority, coverage and wave packing need capture evidence.

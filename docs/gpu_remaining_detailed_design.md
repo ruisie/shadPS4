@@ -334,8 +334,16 @@ stencil write mask. This takes at most eight passes, does not require shader ste
 preserves untouched samples. Depth-only and stencil-only rendering bind their respective aspect
 and load existing contents. Combined D32S8 depth writes use the actual attachment format.
 The implementation and differential tests are present; compilation, Vulkan validation, actual
-renderer capture replay, and performance are not yet verified on these revisions. D16 MSAA,
-compression, HTILE, unequal sample counts and unverified guest behavior remain outside admission.
+renderer capture replay, and performance are not yet verified on these revisions. D16 and
+D16S8 use a separate UNORM16 depth sample variant: reconstruct the integer with rounded
+normalized value times 65535, retain the raw 16-bit value in a U32 staging slot, validate its
+range, and write it as value divided by 65535. The same stencil bit-mask writeback applies to
+D16S8 where the format and sample count are supported. The D16 differential test enumerates all
+65536 stored values at 4x MSAA and checks a selective update; the combined-format test checks
+preservation of the other aspect. The arithmetic roundtrip and stencil XOR identity passed
+independent CPU calculations, but Vulkan execution and the guest quantization rule are still
+unverified. Compression, HTILE, unequal sample counts and unverified guest behavior remain
+outside admission.
 [Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
 
 ### Enhanced quality antialiasing
