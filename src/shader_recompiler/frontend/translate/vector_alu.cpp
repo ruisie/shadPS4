@@ -6,6 +6,7 @@
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/virtual_float16.h"
 
 namespace Shader::Gcn {
 
@@ -850,9 +851,34 @@ void Translator::V_CVT_PKNORM_I16_F32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
-    const IR::Value vec_f32 =
-        ir.CompositeConstruct(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1]));
-    SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Float, vec_f32));
+    const auto narrow = [&](const IR::U32& bits) -> IR::U32 {
+        if (bits.IsImmediate()) {
+            return ir.Imm32(Virtual::Float16::FromFloatBits(
+                bits.U32(), Virtual::Float16::Rounding::TowardZero));
+        }
+        const auto sign = ir.BitFieldExtract(bits, ir.Imm32(31u), ir.Imm32(1u));
+        const auto magnitude = ir.BitwiseAnd(bits, ir.Imm32(0x7fffffffu));
+        const auto exponent = ir.ShiftRightLogical(magnitude, ir.Imm32(23u));
+        const auto fraction = ir.BitwiseAnd(magnitude, ir.Imm32(0x7fffffu));
+        const auto significand = ir.BitwiseOr(fraction, ir.Imm32(0x800000u));
+        const auto subnormal_shift = ir.UMin(ir.ISub(ir.Imm32(126u), exponent), ir.Imm32(31u));
+        const auto subnormal = ir.ShiftRightLogical(significand, subnormal_shift);
+        const auto normal =
+            ir.ShiftRightLogical(ir.ISub(magnitude, ir.Imm32(0x38000000u)), ir.Imm32(13u));
+        const auto finite =
+            ir.Select(ir.IGreaterThanEqual(exponent, ir.Imm32(113u), false), normal, subnormal);
+        const auto nan =
+            ir.BitwiseOr(ir.Imm32(0x7e00u), ir.ShiftRightLogical(fraction, ir.Imm32(13u)));
+        const auto nonfinite = ir.Select(ir.IEqual(fraction, ir.Imm32(0u)), ir.Imm32(0x7c00u), nan);
+        const auto overflow =
+            ir.Select(ir.IEqual(exponent, ir.Imm32(255u)), nonfinite, ir.Imm32(0x7bffu));
+        const IR::U32 half{
+            ir.Select(ir.IGreaterThan(exponent, ir.Imm32(142u), false), overflow, finite)};
+        return IR::U32{ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(15u)), half)};
+    };
+    const auto low = narrow(ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0])));
+    const auto high = narrow(ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[1])));
+    SetDst(inst.dst[0], ir.BitwiseOr(low, ir.ShiftLeftLogical(high, ir.Imm32(16u))));
 }
 
 void Translator::V_ADD_F16(const GcnInst& inst) {

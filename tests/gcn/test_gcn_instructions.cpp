@@ -824,6 +824,25 @@ TEST_F(GcnTest, addc_u32_result_uses_scc) {
     EXPECT_EQ(*no_overflow, 7U);
 }
 
+TEST_F(GcnTest, pack_half_uses_fixed_round_toward_zero) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto pack =
+        VOP2(OpcodeVOP2::V_CVT_PKRTZ_F16_F32, VOperand8::V0, SOperand9::V0, VOperand8::V1).Get();
+    const auto spirv = TranslateToSpirv(pack);
+    const std::array cases{
+        std::array{0x3f801fffu, 0xbf801fffu, 0xbc003c00u},
+        std::array{0x7f7fffffu, 0xff800000u, 0xfc007bffu},
+        std::array{0x7f800001u, 0x33800000u, 0x00017e00u},
+        std::array{0x80000000u, 0x337fffffu, 0x00008000u},
+        std::array{0x387fffffu, 0x38800000u, 0x040003ffu},
+    };
+    for (const auto& [low, high, expected] : cases) {
+        const auto result = runner->run<u32>(spirv, std::array{low, high, 0u, 0u});
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, expected);
+    }
+}
+
 TEST_F(GcnTest, floor_f64_literal_is_high_dword) {
     auto runner = gcn_test::Runner::instance().value();
     if (!runner->supports_float64()) {
