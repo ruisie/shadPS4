@@ -620,6 +620,32 @@ TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
     }
 }
 
+TEST(VirtualGcn, DecodesScalarBitCompareAtDwordAndPairBoundaries) {
+    using namespace Shader::Gcn;
+    constexpr std::array opcodes{Opcode::S_BITCMP0_B32, Opcode::S_BITCMP1_B32,
+                                 Opcode::S_BITCMP0_B64, Opcode::S_BITCMP1_B64};
+    constexpr std::array expected{true, false, false, true};
+    for (Word i = 0; i < opcodes.size(); ++i) {
+        const u32 raw[] = {0xbf000200u | ((12u + i) << 16), 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode, opcodes[i]);
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program);
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = 0;
+        wave.SetScalar(0, 0);
+        wave.SetScalar(1, 0x80000000u);
+        wave.SetScalar(2, 0xffffffffu);
+        ASSERT_EQ(group.Run(program.code, 4), Status::Halted);
+        EXPECT_TRUE(wave.scc_defined);
+        EXPECT_EQ(wave.scc, expected[i]);
+        EXPECT_EQ(wave.exec, 0);
+    }
+}
+
 TEST(VirtualGcn, DecodesScalarZeroBitOperationsAndReverse) {
     using namespace Shader::Gcn;
     const u32 raw[] = {

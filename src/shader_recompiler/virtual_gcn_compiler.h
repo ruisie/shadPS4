@@ -785,6 +785,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                  OperandKind::Immediate)};
             break;
         }
+        case Opcode::S_BITCMP0_B32:
+        case Opcode::S_BITCMP1_B32:
+        case Opcode::S_BITCMP0_B64:
+        case Opcode::S_BITCMP1_B64: {
+            const bool wide =
+                inst.opcode == Opcode::S_BITCMP0_B64 || inst.opcode == Opcode::S_BITCMP1_B64;
+            const bool expected =
+                inst.opcode == Opcode::S_BITCMP1_B32 || inst.opcode == Opcode::S_BITCMP1_B64;
+            auto lhs = EncodeOperand(a, false);
+            if (wide) {
+                const auto pair = MaskSource(a);
+                if (!pair)
+                    return bad();
+                lhs = EncodedOperand{OperandKind::Immediate, *pair};
+            }
+            const auto rhs = EncodeOperand(b, false);
+            if (!lhs || !rhs)
+                return bad();
+            op = {Op::ScalarBitCompare, 0, lhs->value, rhs->value,
+                  BitCompareControl(expected, wide, lhs->kind, rhs->kind)};
+            break;
+        }
         case Opcode::S_CMP_LT_I32:
         case Opcode::S_CMP_EQ_I32:
         case Opcode::S_CMP_LE_I32:

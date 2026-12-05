@@ -134,6 +134,7 @@ enum class Op : std::uint8_t {
     ImageStore2D,
     ImageAtomic2D,
     PatchMemoryTransfer,
+    ScalarBitCompare,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -328,6 +329,10 @@ constexpr Word AluControl(AluFunction f, OperandKind a, OperandKind b) {
 constexpr Word PairBitMaskControl(OperandKind width, OperandKind offset) {
     return static_cast<Word>(PairFunction::BitMask) | (static_cast<Word>(offset) << 8) |
            (static_cast<Word>(width) << 10);
+}
+constexpr Word BitCompareControl(bool expected, bool wide, OperandKind source, OperandKind index) {
+    return Word{expected} | (Word{wide} << 1) | (static_cast<Word>(source) << 8) |
+           (static_cast<Word>(index) << 10);
 }
 constexpr Word CompareControl(unsigned predicate, bool signed_compare, bool update_exec,
                               OperandKind a, OperandKind b) {
@@ -615,6 +620,20 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return Status::Advanced;
     };
     const Mask active = s.exec;
+    // Encoded mask sources are an SGPR pair, VCC, EXEC, zero, or all ones.
+    const auto mask_source_valid = [&](Word reg) { return sp(reg) || (reg >= 128 && reg <= 131); };
+    const auto mask_source_defined = [&](Word reg) {
+        return reg < 128 ? sd(reg) && sd(reg + 1) : reg != 128 || s.vcc_defined == 3;
+    };
+    const auto read_mask_source = [&](Word reg) -> Mask {
+        if (reg < 128)
+            return Mask{s.sgpr[reg]} | (Mask{s.sgpr[reg + 1]} << 32);
+        if (reg == 128)
+            return s.vcc;
+        if (reg == 129)
+            return active;
+        return reg == 130 ? 0 : ~Mask{0};
+    };
     switch (i.op) {
     case Op::SImm:
         if (!sr(i.dst))
@@ -948,6 +967,25 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.exec = predicate;
         return next();
     }
+    case Op::ScalarBitCompare: {
+        const bool wide = (i.imm & 2) != 0;
+        const auto source = static_cast<OperandKind>((i.imm >> 8) & 3u);
+        const auto index = static_cast<OperandKind>((i.imm >> 10) & 3u);
+        const bool source_valid = wide ? source == OperandKind::Immediate && mask_source_valid(i.a)
+                                       : source != OperandKind::Vector && OperandValid(source, i.a);
+        if (i.dst || (i.imm & ~Mask{0xf03}) || !source_valid || index == OperandKind::Vector ||
+            !OperandValid(index, i.b))
+            return Status::InvalidProgram;
+        const bool source_defined =
+            wide ? mask_source_defined(i.a) : OperandDefined(s, source, i.a, active);
+        if (!source_defined || !OperandDefined(s, index, i.b, active))
+            return Status::UndefinedInput;
+        const Word bit = ReadOperand(s, index, i.b, 0) & (wide ? 63u : 31u);
+        const Mask value = wide ? read_mask_source(i.a) : ReadOperand(s, source, i.a, 0);
+        s.scc = ((value >> bit) & 1) == (i.imm & 1);
+        s.scc_defined = true;
+        return next();
+    }
     case Op::PairAlu: {
         const auto f = static_cast<PairFunction>(i.imm & 255u);
         const auto kind = static_cast<OperandKind>((i.imm >> 8) & 3u);
@@ -959,25 +997,19 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool writes_pair = binary || make_mask || f == PairFunction::ReverseBits;
         const bool lhs_valid =
             make_mask ? width_kind != OperandKind::Vector && OperandValid(width_kind, i.a)
-                      : (sp(i.a) || (i.a >= 128 && i.a <= 131));
+                      : mask_source_valid(i.a);
         if (i.imm >= (make_mask ? 4096u : 1024u) || f > PairFunction::BitMask || !lhs_valid ||
             (writes_pair ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
             ((binary || make_mask) && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
             (shift && kind == OperandKind::MaskWord && i.b >= 4)) {
             return Status::InvalidProgram;
         }
-        const bool lhs_defined = make_mask   ? OperandDefined(s, width_kind, i.a, active)
-                                 : i.a < 128 ? sd(i.a) && sd(i.a + 1)
-                                             : i.a != 128 || s.vcc_defined == 3;
+        const bool lhs_defined =
+            make_mask ? OperandDefined(s, width_kind, i.a, active) : mask_source_defined(i.a);
         if (!lhs_defined || ((binary || make_mask) && !OperandDefined(s, kind, i.b, active))) {
             return Status::UndefinedInput;
         }
-        const Mask a = make_mask    ? ReadOperand(s, width_kind, i.a, 0)
-                       : i.a < 128  ? Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)
-                       : i.a == 128 ? s.vcc
-                       : i.a == 129 ? active
-                       : i.a == 130 ? 0
-                                    : ~Mask{0};
+        const Mask a = make_mask ? ReadOperand(s, width_kind, i.a, 0) : read_mask_source(i.a);
         if (writes_pair) {
             Mask value;
             if (make_mask) {
@@ -1027,29 +1059,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     }
     case Op::MaskAlu: {
-        // Pair register or VCC(128), EXEC(129), zero(130), ones(131).
         const auto f = static_cast<MaskFunction>(i.imm);
         const bool save = i.imm >= 12;
-        const auto valid_source = [&](Word reg) { return sp(reg) || (reg >= 128 && reg <= 131); };
-        if (i.imm > 19 || !valid_source(i.a) || !valid_source(i.b) ||
+        if (i.imm > 19 || !mask_source_valid(i.a) || !mask_source_valid(i.b) ||
             (save ? !sp(i.dst) : !(sp(i.dst) || i.dst == 128 || i.dst == 129))) {
             return Status::InvalidProgram;
         }
-        const auto defined = [&](Word reg) {
-            return reg < 128 ? sd(reg) && sd(reg + 1) : reg != 128 || s.vcc_defined == 3;
-        };
-        const auto read = [&](Word reg) -> Mask {
-            if (reg < 128)
-                return Mask{s.sgpr[reg]} | (Mask{s.sgpr[reg + 1]} << 32);
-            if (reg == 128)
-                return s.vcc;
-            if (reg == 129)
-                return active;
-            return reg == 130 ? 0 : ~Mask{0};
-        };
-        if (!defined(i.a) || !defined(i.b) || (f == MaskFunction::Select && !s.scc_defined))
+        if (!mask_source_defined(i.a) || !mask_source_defined(i.b) ||
+            (f == MaskFunction::Select && !s.scc_defined))
             return Status::UndefinedInput;
-        const Mask a = read(i.a), b = save ? active : read(i.b);
+        const Mask a = read_mask_source(i.a), b = save ? active : read_mask_source(i.b);
         Mask value{};
         switch (f) {
         case MaskFunction::Move:

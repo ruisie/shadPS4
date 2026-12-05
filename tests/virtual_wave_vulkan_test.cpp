@@ -2192,6 +2192,23 @@ int main(int argc, char** argv) {
         assert(wave.sgpr[6] == 0 && wave.sgpr[7] == 0x80000000u);
         assert(wave.scc_defined && wave.scc && wave.exec == 0);
     }
+    for (const bool wide : {false, true}) {
+        for (const bool expected : {false, true}) {
+            using K = OperandKind;
+            WorkgroupState group(1, 0);
+            auto& wave = group.Waves()[0];
+            wave.SetScalar(0, 0);
+            wave.SetScalar(1, 0x80000000u);
+            const Instruction code[] = {
+                {Op::SetExec, 0, 0, 0, 0},
+                {Op::ScalarBitCompare, 0, 0, 0xffffffffu,
+                 BitCompareControl(expected, wide, wide ? K::Immediate : K::Scalar, K::Immediate)},
+                {Op::Halt},
+            };
+            checks += Compare(device, vm, 1, code, group, short_budget, Status::Halted);
+            assert(wave.scc_defined && wave.scc == (expected == wide) && wave.exec == 0);
+        }
+    }
     {
         using A = AluFunction;
         using K = OperandKind;

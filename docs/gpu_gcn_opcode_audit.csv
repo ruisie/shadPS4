@@ -125,10 +125,10 @@ S_CMP_GT_U32,SOPC,8,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_a
 S_CMP_GE_U32,SOPC,9,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_CMP_LT_U32,SOPC,10,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
 S_CMP_LE_U32,SOPC,11,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,
-S_BITCMP0_B32,SOPC,12,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
-S_BITCMP1_B32,SOPC,13,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
-S_BITCMP0_B64,SOPC,14,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
-S_BITCMP1_B64,SOPC,15,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,,
+S_BITCMP0_B32,SOPC,12,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+S_BITCMP1_B32,SOPC,13,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+S_BITCMP0_B64,SOPC,14,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+S_BITCMP1_B64,SOPC,15,ScalarALU,,src/shader_recompiler/frontend/translate/scalar_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_SETVSKIP,SOPC,16,FlowControl,,,,
 S_NOP,SOPP,0,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_ENDPGM,SOPP,1,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,tests/gcn/test_virtual_gcn.cpp

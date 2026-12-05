@@ -43,6 +43,7 @@ const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
+const uint SCALAR_BIT_COMPARE = 62u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1400,6 +1401,20 @@ uint step_wave(uint w) {
         if (status != ADVANCED) return status;
         break;
     }
+    case SCALAR_BIT_COMPARE: {
+        bool wide=(imm.x&2u)!=0u;
+        uint source=(imm.x>>8u)&3u,index=(imm.x>>10u)&3u;
+        bool lhs_valid=wide?(source==0u&&mask_source_valid(a)):valid_operand(source,a,false);
+        if(dst!=0u||imm.y!=0u||(imm.x&~0xf03u)!=0u||!lhs_valid||!valid_operand(index,b,false))
+            return INVALID;
+        bool lhs_defined=wide?mask_source_defined(base,a):defined_operand(base,source,a,exec_mask);
+        if(!lhs_defined||!defined_operand(base,index,b,exec_mask))return UNDEFINED_INPUT;
+        uint bit=read_operand(base,index,b,0u,exec_mask)&(wide?63u:31u);
+        uint value=wide?read_mask_source(base,a,exec_mask)[bit>>5u]:read_operand(base,source,a,0u,exec_mask);
+        words[base+SCC]=uint(((value>>(bit&31u))&1u)==(imm.x&1u));
+        words[base+SCC_DEFINED]=1u;
+        break;
+    }
     case PAIR_ALU: {
         uint status = step_pair(base, exec_mask, valid, dst, a, b, imm);
         if (status != ADVANCED) return status;
@@ -2331,7 +2346,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 50u || buffer_count > 32u ||
+    if (params.version != 51u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
