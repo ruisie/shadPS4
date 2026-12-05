@@ -943,6 +943,35 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
            R::DrawStatus::Success);
     for(const auto& pixel:integrated_fb)
         assert(pixel.colors[0]==(F::RawColor{159,64,96,255}));
+    sampled_user[10] = (2u << 26) | 128u;
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan, stage, lod_stage, draw_raster, merger,
+                                             integrated_fb, backend, false).status ==
+           R::DrawStatus::Success);
+    for (const auto& pixel : integrated_fb)
+        assert(pixel.colors[0] == (F::RawColor{255, 0, 0, 255}));
+
+    sampled_user[10] = (2u << 26) | (0x4000u - 128u);
+    for (auto& pixel : integrated_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan, stage, lod_stage, draw_raster, merger,
+                                             integrated_fb, backend, false).status ==
+           R::DrawStatus::Success);
+    auto zero_lod = std::to_array(lod_code);
+    zero_lod[2].imm = 0;
+    auto zero_lod_stage = lod_stage;
+    zero_lod_stage.code = zero_lod;
+    sampled_user[10] = 2u << 26;
+    auto base_fb = integrated_fb;
+    for (auto& pixel : base_fb)
+        pixel.depth = std::bit_cast<Word>(1.f);
+    assert(R::ExecuteTessellatedTriangleDraw(plan, stage, zero_lod_stage, draw_raster, merger,
+                                             base_fb, backend, false).status ==
+           R::DrawStatus::Success);
+    for (std::size_t i = 0; i < base_fb.size(); ++i)
+        assert(integrated_fb[i].colors[0] == base_fb[i].colors[0]);
+
     sampled_user[10]=1u<<26;
     for(auto& pixel:integrated_fb)pixel.depth=std::bit_cast<Word>(1.f);
     assert(R::ExecuteTessellatedTriangleDraw(plan,stage,lod_stage,draw_raster,merger,

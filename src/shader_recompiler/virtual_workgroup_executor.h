@@ -886,6 +886,7 @@ private:
             (sampled && !level_zero && !explicit_lod && !implicit_lod && levels != 1))
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
+        std::int32_t lod_bias = 0;
         bool linear = false, seamless_cube = false;
         if (sampled) {
             for (Word k = 0; k < 4; ++k)
@@ -900,12 +901,13 @@ private:
             min_lod = s1 & 4095u;
             max_lod = (s1 >> 12) & 4095u;
             mip_filter = (s2 >> 26) & 3u;
+            lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
             // Same min/mag filter: avoid unverified minification boundary rules.
             if (clamp_x > 2 || clamp_y > 2 || (volume && clamp_z > 2) ||
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) ||
-                (!explicit_lod && !implicit_lod && min_lod) || min_lod > max_lod ||
-                (s2 & 0x300fffffu) || mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
+                (!explicit_lod && !implicit_lod && (min_lod || lod_bias)) || min_lod > max_lod ||
+                (s2 & 0x300fc000u) || mag != min || mag > 1 || ((s2 >> 26) & 3u) > 2)
                 return Status::InvalidProgram;
             linear = mag == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
@@ -967,10 +969,10 @@ private:
                                                         volume ? slices : 0));
                 if (!lod)
                     return Status::UndefinedInput;
-                const Word q =
-                    std::min(static_cast<Word>(std::clamp(*lod, static_cast<std::int32_t>(min_lod),
-                                                          static_cast<std::int32_t>(max_lod))),
-                             (levels - 1) * 256);
+                const auto biased_lod =
+                    std::clamp(*lod + lod_bias, static_cast<std::int32_t>(min_lod),
+                               static_cast<std::int32_t>(max_lod));
+                const Word q = std::min(static_cast<Word>(biased_lod), (levels - 1) * 256);
                 if (mip_filter == 1)
                     lo_mip = hi_mip = std::min((q + 128) / 256, levels - 1);
                 else if (mip_filter == 2) {

@@ -1745,6 +1745,7 @@ uint step_wave(uint w) {
         }
         if(levels==0u||cursor!=count||(sampled&&!level_zero&&!explicit_lod&&!implicit_lod&&levels!=1u))return MEMORY_FAULT;
         uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
+        int lod_bias=0;
         bool linear=false,seamless_cube=false;
         if(sampled) {
             for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
@@ -1753,9 +1754,11 @@ uint step_wave(uint w) {
             cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
             uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
             min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
+            lod_bias=int((s2&0x3fffu)^0x2000u)-0x2000;
             if(cx>2u||cy>2u||(volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x6ff80e00u)!=0u||
-               ((s0>>15u)&1u)!=uint(unnormalized)||(!explicit_lod&&!implicit_lod&&min_lod!=0u)||min_lod>max_lod||
-               (s2&0x300fffffu)!=0u||mag!=min_filter||mag>1u||((s2>>26u)&3u)>2u)
+               ((s0>>15u)&1u)!=uint(unnormalized)||
+               (!explicit_lod&&!implicit_lod&&(min_lod!=0u||lod_bias!=0))||min_lod>max_lod||
+               (s2&0x300fc000u)!=0u||mag!=min_filter||mag>1u||((s2>>26u)&3u)>2u)
                 return INVALID;
             linear=mag==1u;
             seamless_cube=cube&&(s0&(1u<<28u))==0u;
@@ -1800,7 +1803,7 @@ uint step_wave(uint w) {
                 } else if(levels>1u&&mip_filter!=0u) {
                     if(!quad_lod_q8(base,a,lane,bw,bh,volume?slices:0u,valid,lod))return UNDEFINED_INPUT;
                 }
-                uint q=min(uint(clamp(lod,int(min_lod),int(max_lod))),(levels-1u)*256u);
+                uint q=min(uint(clamp(lod+lod_bias,int(min_lod),int(max_lod))),(levels-1u)*256u);
                 if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
                 else if(mip_filter==2u){lo=q/256u;hi=min(lo+1u,levels-1u);blend=q%256u;}
             }
@@ -2148,7 +2151,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 36u || buffer_count > 32u ||
+    if (params.version != 37u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
