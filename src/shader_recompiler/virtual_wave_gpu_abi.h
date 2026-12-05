@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 67;
+constexpr Word AbiVersion = 68;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;

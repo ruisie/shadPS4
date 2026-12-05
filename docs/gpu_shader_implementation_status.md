@@ -328,3 +328,12 @@ and atomic operation as the existing 64-bit LDS path. The Vulkan dispatcher
 serializes access to this backing across waves and workgroups before committing
 results through the buffer cache. Floating-point atomics and unsupported descriptors
 retain the existing rejection behavior.
+
+## Binary64 signed infinity handling
+
+ABI 68 admits a signed infinity result or input where the operation determines
+the result bits: addition, multiplication, fused multiply-add, integral rounding,
+reciprocal of zero or infinity, and FP32/FP64 width conversion. CPU and both Vulkan
+modes admit the same operands and reject before updating any lane when an input is
+NaN or the operation would produce NaN. Division scale/fixup, FP64-to-integer
+infinity conversion and NaN payload/exception handling retain their existing gates.

@@ -15,6 +15,9 @@ enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal
 constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
                Infinity=Bits{0x7ff}<<52;
 constexpr bool Finite(Bits x) { return (x&Infinity)!=Infinity; }
+constexpr bool IsInfinity(Bits x) { return (x & ~Sign) == Infinity; }
+constexpr bool IsNaN(Bits x) { return !Finite(x) && !IsInfinity(x); }
+constexpr bool IsZero(Bits x) { return !(x & ~Sign); }
 constexpr Bits Flush(Bits x,Word mode) {
     return !(mode&4u) && !(x&Infinity) ? x&Sign : x;
 }
@@ -114,9 +117,20 @@ constexpr Bits Divide(Bits a,Bits b,Word mode);
 constexpr Bits Sqrt(Bits input, Word mode);
 constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     a=Flush(a,mode);b=Flush(b,mode);
-    if(f==Function::Add)return Add(a,b,mode);
-    if(f==Function::Mul)return Mul(a,b,mode);
-    if(f==Function::Reciprocal)return Divide(Bits{1023}<<52,a,mode);
+    if (f == Function::Add) {
+        if (IsInfinity(a)) return a;
+        if (IsInfinity(b)) return b;
+        return Add(a, b, mode);
+    }
+    if (f == Function::Mul) {
+        if (IsInfinity(a) || IsInfinity(b)) return ((a ^ b) & Sign) | Infinity;
+        return Mul(a, b, mode);
+    }
+    if (f == Function::Reciprocal) {
+        if (IsInfinity(a)) return a & Sign;
+        if (IsZero(a)) return a | Infinity;
+        return Divide(Bits{1023} << 52, a, mode);
+    }
     if (f == Function::Sqrt) return Sqrt(a, mode);
     return Integral(f,a);
 }
@@ -229,6 +243,23 @@ constexpr Bits Divide(Bits a,Bits b,Word mode) {
 constexpr bool ReciprocalAdmissible(Bits x) {
     return Normal(x)&&Exponent(x)>=2&&Exponent(x)<=2044;
 }
+constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
+    a = Flush(a, mode);
+    b = Flush(b, mode);
+    if (IsNaN(a) || IsNaN(b)) return false;
+    switch (f) {
+    case Function::Add:
+        return !IsInfinity(a) || !IsInfinity(b) || a == b;
+    case Function::Mul:
+        return !(IsInfinity(a) && IsZero(b)) && !(IsInfinity(b) && IsZero(a));
+    case Function::Reciprocal:
+        return IsZero(a) || IsInfinity(a) || ReciprocalAdmissible(a);
+    case Function::Sqrt:
+        return SqrtAdmissible(a, mode);
+    default:
+        return true;
+    }
+}
 constexpr bool DivisionOrdinary(Bits denominator,Bits numerator) {
     const int d=Exponent(denominator),n=Exponent(numerator);
     return Normal(denominator)&&Normal(numerator)&&d>=2&&d<=2044&&
@@ -241,8 +272,17 @@ constexpr bool DivisionAdmissible(DivisionFunction f,Bits a,Bits b,Bits c) {
     if(f==DivisionFunction::Scale)return a==b||a==c;
     return Normal(a);
 }
+constexpr bool FmaAdmissible(Bits a, Bits b, Bits c, Word mode) {
+    a = Flush(a, mode);
+    b = Flush(b, mode);
+    if (IsNaN(a) || IsNaN(b) || IsNaN(c)) return false;
+    if (!(IsInfinity(a) || IsInfinity(b))) return true;
+    return !IsZero(a) && !IsZero(b) && (!IsInfinity(c) || !((a ^ b ^ c) & Sign));
+}
 constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode,int scale=0) {
     a=Flush(a,mode);b=Flush(b,mode);c=Flush(c,mode);
+    if (IsInfinity(a) || IsInfinity(b)) return ((a ^ b) & Sign) | Infinity;
+    if (IsInfinity(c)) return c;
     Bits sa,sb,sc;int ea,eb,ec;
     Normalize(a,sa,ea);Normalize(b,sb,eb);Normalize(c,sc,ec);
     Bits sign=(a^b)&Sign,cs=c&Sign;
@@ -275,6 +315,11 @@ constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode,int scale=0) {
 enum class Conversion : Word { I32ToF64, U32ToF64, F32ToF64, F64ToI32, F64ToU32, F64ToF32 };
 constexpr bool WideSource(Conversion f) { return f>=Conversion::F64ToI32; }
 constexpr bool WideResult(Conversion f) { return !WideSource(f); }
+constexpr bool ConversionAdmissible(Conversion f, Bits input) {
+    if (f == Conversion::F32ToF64)
+        return Float32::Finite(Word(input)) || (Word(input) & ~Float32::Sign) == 0x7f800000u;
+    return !WideSource(f) || Finite(input) || (f == Conversion::F64ToF32 && IsInfinity(input));
+}
 constexpr Bits FromInteger(Word input,bool signed_input) {
     const Bits sign=signed_input&&(input>>31)?Sign:0;
     const Word magnitude=sign?0u-input:input;
@@ -286,6 +331,7 @@ constexpr Bits FromF32(Word input,Word mode32) {
     input=Float32::FlushInput(input,mode32);
     const Bits sign=Bits(input&Float32::Sign)<<32;
     int exponent=int((input>>23)&255u);
+    if (exponent == 255) return sign | Infinity;
     Word sig=(input&Float32::Fraction)|(exponent?0x800000u:0u);
     if(!sig)return sign;
     if(!exponent)exponent=1;
@@ -295,6 +341,7 @@ constexpr Bits FromF32(Word input,Word mode32) {
 constexpr Word ToF32(Bits input,Word mode64,Word mode32) {
     input=Flush(input,mode64);
     const Word sign=Word(input>>32)&Float32::Sign;
+    if (IsInfinity(input)) return sign | 0x7f800000u;
     int exp=int((input>>52)&2047u);
     Bits sig=(input&Fraction)|(exp?Hidden:0);
     if(!sig)return sign;

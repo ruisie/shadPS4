@@ -1210,15 +1210,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if(!defined(i.a,av)||!defined(i.b,bv)||!defined(third,cv)||
            (division&&fn==Fn::Fmas&&s.vcc_defined!=3))return Status::UndefinedInput;
         const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
+        const Word mode = (control >> 3) & 15u;
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
-            if(division?!Float64::DivisionAdmissible(fn,x,y,z):
-               (!Float64::Finite(x)||!Float64::Finite(y)||!Float64::Finite(z)))
+            if (division ? !Float64::DivisionAdmissible(fn, x, y, z)
+                         : !Float64::FmaAdmissible(x, y, z, mode))
                 return Status::UndefinedInput;
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
-            const Word mode=(control>>3)&15u;
             const Mask value=!division?Float64::Fma(x,y,z,mode):
                 fn==Fn::Scale?x:
                 fn==Fn::Fixup?(x&~Float64::Sign)|((y^z)&Float64::Sign):
@@ -1246,7 +1246,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         };
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(lane);
-            if((wide&&!Float64::Finite(x))||(fn==F::F32ToF64&&!Float32::Finite(Word(x))))
+            if (!Float64::ConversionAdmissible(fn, x))
                 return Status::UndefinedInput;
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
@@ -1272,11 +1272,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             if (!(active & LaneBit(lane))) continue;
             const Mask lhs = read(i.a, av, lane);
             const Mask rhs = binary ? read(i.b, bv, lane) : 0;
-            using Fn = Float64::Function;
-            const bool admissible = fn == Fn::Sqrt ? Float64::SqrtAdmissible(lhs, mode)
-                                  : fn == Fn::Reciprocal ? Float64::ReciprocalAdmissible(lhs)
-                                                        : Float64::Finite(lhs) && Float64::Finite(rhs);
-            if (!admissible)
+            if (!Float64::AluAdmissible(fn, lhs, rhs, mode))
                 return Status::UndefinedInput;
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
