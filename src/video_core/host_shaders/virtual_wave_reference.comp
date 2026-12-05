@@ -44,6 +44,7 @@ const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
 const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u, FLOAT64_DIVIDE = 69u;
+const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1903,6 +1904,59 @@ uint step_wave(uint w) {
         }
         break;
     }
+    case VECTOR64_SHIFT: {
+        uint f=imm.x&3u,kind=(imm.x>>3u)&3u;bool vector=(imm.x&4u)!=0u;
+        if(imm.y!=0u||imm.x>=32u||f>2u||dst>=255u||a>=256u||
+           !wide_valid(a,vector)||!valid_operand(kind,b,true))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!wide_defined(base,a,vector,exec_mask)||!defined_operand(base,kind,b,exec_mask))
+            return UNDEFINED_INPUT;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uvec2 x=wide_read(base,a,vector,lane);
+            uint n=read_operand(base,kind,b,lane,exec_mask)&63u;
+            uvec2 v=f==0u?shift_left_pair(x,n):shift_right_pair(x,n,f==2u);
+            write_v(base,dst,lane,v.x);write_v(base,dst+1u,lane,v.y);
+        }
+        break;
+    }
+    case VECTOR64_MAD: {
+        uint c=imm.x,control=imm.y,ka=control&3u,kb=(control>>2u)&3u;
+        bool cv=(control&16u)!=0u,sign=(control&32u)!=0u;
+        if(control>=64u||dst>=255u||c>=256u||!wide_valid(c,cv)||
+           !valid_operand(ka,a,true)||!valid_operand(kb,b,true))return INVALID;
+        if(!empty_mask(exec_mask)&&(!defined_operand(base,ka,a,exec_mask)||
+           !defined_operand(base,kb,b,exec_mask)||!wide_defined(base,c,cv,exec_mask)))
+            return UNDEFINED_INPUT;
+        uvec2 carry=uvec2(0u);
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uint x=read_operand(base,ka,a,lane,exec_mask),y=read_operand(base,kb,b,lane,exec_mask);
+            uint hi,lo;
+            if(sign){int h,l;imulExtended(int(x),int(y),h,l);hi=uint(h);lo=uint(l);}
+            else umulExtended(x,y,hi,lo);
+            uvec2 p=uvec2(lo,hi),z=wide_read(base,c,cv,lane),v=add_pair(p,z);
+            bool overflow=sign?((~(p.y^z.y)&(p.y^v.y))>>31u)!=0u:less_pair(v,p,false);
+            if(overflow)carry[lane>>5u]|=1u<<(lane&31u);
+            write_v(base,dst,lane,v.x);write_v(base,dst+1u,lane,v.y);
+        }
+        put_mask(base+VCC,carry);words[base+VCC_DEFINED]=3u;
+        break;
+    }
+    case INT64_COMPARE: {
+        bool av=(imm.x&32u)!=0u,bv=(imm.x&64u)!=0u,sign=(imm.x&8u)!=0u;
+        if(dst!=0u||imm.y!=0u||imm.x>=128u||a>=256u||b>=256u||
+           !wide_valid(a,av)||!wide_valid(b,bv))return INVALID;
+        if(!empty_mask(exec_mask)&&(!wide_defined(base,a,av,exec_mask)||
+           !wide_defined(base,b,bv,exec_mask)))return UNDEFINED_INPUT;
+        uvec2 predicate=uvec2(0u);
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uvec2 x=wide_read(base,a,av,lane),y=wide_read(base,b,bv,lane);
+            uint relation=all(equal(x,y))?2u:less_pair(x,y,sign)?1u:4u;
+            if((imm.x&relation)!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
+        }
+        put_mask(base+VCC,predicate);words[base+VCC_DEFINED]=3u;
+        if((imm.x&16u)!=0u)put_mask(base+EXEC,predicate);
+        break;
+    }
     case FLOAT64_COMPARE: {
         bool av=(imm.x&32u)!=0u,bv=(imm.x&64u)!=0u;
         if(dst!=0u||imm.y!=0u||imm.x>=2048u||
@@ -2869,7 +2923,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 61u || buffer_count > 32u ||
+    if (params.version != 62u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

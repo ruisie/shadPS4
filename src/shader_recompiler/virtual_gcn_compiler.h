@@ -1117,6 +1117,52 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (Mask{*fp64_mode} << 7)};
             break;
         }
+        case Opcode::V_CMP_F_I64:
+        case Opcode::V_CMP_LT_I64:
+        case Opcode::V_CMP_EQ_I64:
+        case Opcode::V_CMP_LE_I64:
+        case Opcode::V_CMP_GT_I64:
+        case Opcode::V_CMP_NE_I64:
+        case Opcode::V_CMP_GE_I64:
+        case Opcode::V_CMP_TRU_I64:
+        case Opcode::V_CMPX_F_I64:
+        case Opcode::V_CMPX_LT_I64:
+        case Opcode::V_CMPX_EQ_I64:
+        case Opcode::V_CMPX_LE_I64:
+        case Opcode::V_CMPX_GT_I64:
+        case Opcode::V_CMPX_NE_I64:
+        case Opcode::V_CMPX_GE_I64:
+        case Opcode::V_CMPX_TRU_I64:
+        case Opcode::V_CMP_F_U64:
+        case Opcode::V_CMP_LT_U64:
+        case Opcode::V_CMP_EQ_U64:
+        case Opcode::V_CMP_LE_U64:
+        case Opcode::V_CMP_GT_U64:
+        case Opcode::V_CMP_NE_U64:
+        case Opcode::V_CMP_GE_U64:
+        case Opcode::V_CMP_TRU_U64:
+        case Opcode::V_CMPX_F_U64:
+        case Opcode::V_CMPX_LT_U64:
+        case Opcode::V_CMPX_EQ_U64:
+        case Opcode::V_CMPX_LE_U64:
+        case Opcode::V_CMPX_GT_U64:
+        case Opcode::V_CMPX_NE_U64:
+        case Opcode::V_CMPX_GE_U64:
+        case Opcode::V_CMPX_TRU_U64: {
+            const auto lhs=EncodeWideOperand(a,false),rhs=EncodeWideOperand(b,false);
+            const Word opcode=static_cast<Word>(inst.opcode);
+            const Word first=static_cast<Word>(Opcode::V_CMP_F_I64);
+            const bool signed_compare=opcode>=first&&opcode<=first+23;
+            const Word pred=opcode-static_cast<Word>(signed_compare?Opcode::V_CMP_F_I64:
+                                                                   Opcode::V_CMP_F_U64);
+            if(!lhs||!rhs||inst.dst[1].field!=F::VccLo||
+               (inst.encoding!=Gcn::InstEncoding::VOPC&&inst.encoding!=Gcn::InstEncoding::VOP3))
+                return bad();
+            op={Op::Int64Compare,0,lhs->token,rhs->token,
+                Mask{pred&23u}|(Mask{signed_compare}<<3)|(Mask{lhs->vector}<<5)|
+                (Mask{rhs->vector}<<6)};
+            break;
+        }
         case Opcode::V_CMP_F_I32:
         case Opcode::V_CMP_LT_I32:
         case Opcode::V_CMP_EQ_I32:
@@ -2054,6 +2100,32 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::FloatAlu, dst.code, src->value, 0,
                   static_cast<Mask>(f) | (static_cast<Mask>(src->kind) << 8) |
                       (static_cast<Mask>(*fp32_mode) << 12)};
+            break;
+        }
+        case Opcode::V_LSHL_B64:
+        case Opcode::V_LSHR_B64:
+        case Opcode::V_ASHR_I64: {
+            const auto lhs=EncodeWideOperand(a,false);
+            const auto count=EncodeOperand(b,true);
+            if(!lhs||!count||!Vector(dst)||dst.code>=VectorRegisters-1)return bad();
+            const Word fn=inst.opcode==Opcode::V_LSHL_B64?0u:
+                          inst.opcode==Opcode::V_LSHR_B64?1u:2u;
+            op={Op::Vector64Shift,dst.code,lhs->token,count->value,
+                Mask{fn}|(Mask{lhs->vector}<<2)|(static_cast<Mask>(count->kind)<<3)};
+            break;
+        }
+        case Opcode::V_MAD_U64_U32:
+        case Opcode::V_MAD_I64_I32: {
+            const auto lhs=EncodeOperand(a,true),rhs=EncodeOperand(b,true);
+            const auto third=EncodeWideOperand(inst.src[2],false);
+            if(!lhs||!rhs||!third||!Vector(dst)||dst.code>=VectorRegisters-1||
+               inst.dst[1].field!=F::VccLo)return bad();
+            const Word control=static_cast<Word>(lhs->kind)|
+                               (static_cast<Word>(rhs->kind)<<2)|
+                               (Word(third->vector)<<4)|
+                               (Word(inst.opcode==Opcode::V_MAD_I64_I32)<<5);
+            op={Op::Vector64Mad,dst.code,lhs->value,rhs->value,
+                Mask{third->token}|(Mask{control}<<32)};
             break;
         }
         case Opcode::V_ADD_F64:

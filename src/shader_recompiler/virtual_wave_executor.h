@@ -143,6 +143,9 @@ enum class Op : std::uint8_t {
     DppAlu,
     SdwaAlu,
     Float64Divide,
+    Int64Compare,
+    Vector64Shift,
+    Vector64Mad,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1271,6 +1274,68 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetVector(i.dst,lane,static_cast<Word>(value));
             s.SetVector(i.dst+1,lane,static_cast<Word>(value>>32));
         }
+        return next();
+    }
+    case Op::Vector64Shift: {
+        const Word fn=i.imm&3u;
+        const bool vector=(i.imm&4u)!=0;
+        const auto kind=static_cast<OperandKind>((i.imm>>3)&3u);
+        if(i.imm>=32u||fn>2||i.dst>=VectorRegisters-1||
+           !WideOperandValid(i.a,vector,false)||!OperandValid(kind,i.b))
+            return Status::InvalidProgram;
+        if(!active)return next();
+        if(!WideOperandDefined(s,i.a,vector,active)||!OperandDefined(s,kind,i.b,active))
+            return Status::UndefinedInput;
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Mask x=ReadWideOperand(s,i.a,vector,lane);
+            const Word n=ReadOperand(s,kind,i.b,lane)&63u;
+            const Mask value=fn==0?x<<n:fn==1?x>>n:
+                std::bit_cast<Mask>(std::bit_cast<std::int64_t>(x)>>n);
+            s.SetVector(i.dst,lane,Word(value));
+            s.SetVector(i.dst+1,lane,Word(value>>32));
+        }
+        return next();
+    }
+    case Op::Vector64Mad: {
+        const Word third=Word(i.imm),control=Word(i.imm>>32);
+        const auto ka=static_cast<OperandKind>(control&3u),
+                   kb=static_cast<OperandKind>((control>>2)&3u);
+        const bool cv=(control&16u)!=0,sign=(control&32u)!=0;
+        if(control>=64u||i.dst>=VectorRegisters-1||
+           !OperandValid(ka,i.a)||!OperandValid(kb,i.b)||!WideOperandValid(third,cv,false))
+            return Status::InvalidProgram;
+        if(active&&(!OperandDefined(s,ka,i.a,active)||!OperandDefined(s,kb,i.b,active)||
+                    !WideOperandDefined(s,third,cv,active)))return Status::UndefinedInput;
+        Mask carry=0;
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Word x=ReadOperand(s,ka,i.a,lane),y=ReadOperand(s,kb,i.b,lane);
+            const Mask p=sign?std::bit_cast<Mask>(std::int64_t(std::bit_cast<std::int32_t>(x))*
+                                                std::int64_t(std::bit_cast<std::int32_t>(y))):
+                              Mask{x}*y;
+            const Mask z=ReadWideOperand(s,third,cv,lane),value=p+z;
+            const bool overflow=sign?((~(p^z)&(p^value))>>63)!=0:value<p;
+            if(overflow)carry|=LaneBit(lane);
+            s.SetVector(i.dst,lane,Word(value));
+            s.SetVector(i.dst+1,lane,Word(value>>32));
+        }
+        s.vcc=carry;s.vcc_defined=3;
+        return next();
+    }
+    case Op::Int64Compare: {
+        const bool av=(i.imm&32u)!=0,bv=(i.imm&64u)!=0,sign=(i.imm&8u)!=0;
+        if(i.dst||i.imm>=128u||!WideOperandValid(i.a,av,false)||!WideOperandValid(i.b,bv,false))
+            return Status::InvalidProgram;
+        if(active&&(!WideOperandDefined(s,i.a,av,active)||!WideOperandDefined(s,i.b,bv,active)))
+            return Status::UndefinedInput;
+        Mask predicate=0;
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            Mask x=ReadWideOperand(s,i.a,av,lane),y=ReadWideOperand(s,i.b,bv,lane);
+            if(sign){x^=Mask{1}<<63;y^=Mask{1}<<63;}
+            const Word relation=x<y?1u:x==y?2u:4u;
+            if(i.imm&relation)predicate|=LaneBit(lane);
+        }
+        s.vcc=predicate;s.vcc_defined=3;
+        if(i.imm&16u)s.exec=predicate;
         return next();
     }
     case Op::Float64Compare: {
