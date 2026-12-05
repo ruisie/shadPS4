@@ -543,6 +543,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 full_sample_mask = (1u << sample_count) - 1;
     const bool multisampled = sample_count != 1;
     const bool sample_rate = multisampled && regs.depth_eqaa.ps_iter_samples == sample_log2;
+    const bool alpha_coverage = regs.alpha_to_mask.enable && !ds.alpha_to_mask_disable;
+    if (alpha_coverage && (!multisampled || sample_rate ||
+                           regs.depth_eqaa.alpha_to_mask_num_samples != sample_log2))
+        return false;
     auto sample_masks = F::AllQuadSamples;
     if (std::ranges::any_of(regs.aa_mask.pixel, [full_sample_mask](u16 mask) {
             return (mask & full_sample_mask) != full_sample_mask;
@@ -589,7 +593,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         regs.color_control.degamma_enable || db.depth_bounds_enable || ds.kill_enable ||
         ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
-        (ds.z_export_enable && !db.depth_enable) || regs.alpha_to_mask.enable ||
+        (ds.z_export_enable && !db.depth_enable) ||
         bool(regs.mode_control.msaa_enable) != multisampled ||
         regs.mode_control.line_stripple_enable || cc.clip_disable || cc.user_clip_plane_enable ||
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
@@ -1811,7 +1815,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         sample_masks,
         centroid_priority,
         bool(regs.aa_config.aa_mask_centroid_dtmn),
-        sample_rate};
+        sample_rate,
+        {alpha_coverage, {regs.alpha_to_mask.Offset(0), regs.alpha_to_mask.Offset(1),
+                          regs.alpha_to_mask.Offset(2), regs.alpha_to_mask.Offset(3)}}};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

@@ -334,6 +334,7 @@ struct DrawRasterState {
     std::optional<Fragment::CentroidPriority> centroid_priority{};
     bool centroid_before_mask{};
     bool sample_rate{};
+    Fragment::AlphaCoverageState alpha_coverage{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -629,7 +630,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         framebuffer_size > limits.samples || !Fragment::ValidState(merger) ||
         raster.scissor.left > raster.scissor.right || raster.scissor.top > raster.scissor.bottom)
         return {DrawStatus::InvalidInput};
-    if (raster.sample_rate && samples == 1)
+    if ((raster.sample_rate && samples == 1) ||
+        (raster.alpha_coverage.enabled && (samples == 1 || raster.sample_rate)))
         return {DrawStatus::InvalidInput};
     if (outputs.size() > limits.vertices || primitives.size() > limits.primitives)
         return {DrawStatus::CapacityExceeded};
@@ -738,11 +740,21 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         for (Word sample = 0; sample < samples; ++sample) {
                             if (!(pixel.coverage & (1u << sample)))
                                 continue;
-                            const auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
+                            auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
                                                                   fs.exports, sample);
                             if (!shader || (samples > 1 && shader->depth &&
                                             (*shader->depth < 0.0f || *shader->depth > 1.0f)))
                                 return {DrawStatus::ShaderFailed};
+                            if (raster.alpha_coverage.enabled && shader->sample_enabled) {
+                                if (!(shader->written[0] & 8u))
+                                    return {DrawStatus::ShaderFailed};
+                                const auto alpha_mask = Fragment::AlphaCoverageMask(
+                                    raster.alpha_coverage, static_cast<Word>(samples),
+                                    lane % 4, shader->colors[0][3]);
+                                if (!alpha_mask)
+                                    return {DrawStatus::UnsupportedStage};
+                                shader->sample_enabled = (*alpha_mask & (1u << sample)) != 0;
+                            }
                             if (events.size() >= limits.events)
                                 return {DrawStatus::CapacityExceeded};
                             const Fragment::Point p{

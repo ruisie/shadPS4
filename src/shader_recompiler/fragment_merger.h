@@ -245,6 +245,65 @@ struct MergerState {
     std::array<ColorTarget, TargetCount> targets{};
 };
 
+// A measured profile describes one register configuration, including the
+// actual per-parity sample-bit thresholds. Do not infer thresholds from sample
+// count or dither offsets: their guest mapping is hardware-specific.
+struct AlphaCoverageProfile {
+    Raw samples{};
+    std::array<Raw, 4> dither{};
+    std::array<std::array<float, 16>, 4> threshold{};
+    std::array<Raw, 4> inclusive{};
+
+    bool Valid() const {
+        if (!samples || samples > 16 || (samples & (samples - 1)))
+            return false;
+        const Raw all = (1u << samples) - 1;
+        for (Raw lane = 0; lane < 4; ++lane) {
+            if (dither[lane] > 7 || (inclusive[lane] & ~all))
+                return false;
+            for (Raw s = 0; s < samples; ++s) {
+                const float t = threshold[lane][s];
+                if (!std::isfinite(t) || t <= 0.f || t >= 1.f)
+                    return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct AlphaCoverageState {
+    bool enabled{};
+    std::array<Raw, 4> dither{};
+    const AlphaCoverageProfile* profile{};
+};
+
+inline std::optional<Raw> AlphaCoverageMask(const AlphaCoverageState& state, Raw samples,
+                                            Raw lane, float alpha) {
+    if (!samples || samples > 16 || (samples & (samples - 1)) || lane >= 4)
+        return std::nullopt;
+    const Raw all = (1u << samples) - 1;
+    if (!state.enabled)
+        return all;
+    if (!std::isfinite(alpha) ||
+        !std::ranges::all_of(state.dither, [](Raw d) { return d <= 7; }))
+        return std::nullopt;
+    if (alpha <= 0.f)
+        return 0u;
+    if (alpha >= 1.f)
+        return all;
+    if (!state.profile || !state.profile->Valid() || state.profile->samples != samples ||
+        state.profile->dither != state.dither)
+        return std::nullopt;
+    Raw mask = 0;
+    for (Raw s = 0; s < samples; ++s) {
+        const float threshold = state.profile->threshold[lane][s];
+        if (alpha > threshold ||
+            (alpha == threshold && (state.profile->inclusive[lane] & (1u << s))))
+            mask |= 1u << s;
+    }
+    return mask;
+}
+
 struct SampleState {
     Raw depth{};
     std::uint8_t stencil{};
