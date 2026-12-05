@@ -345,3 +345,8 @@ subgroups when the admitted shader uses GCN's low or high masked bit count.
 Descriptor validation and private writeback apply to these dispatches. The
 automatic selector hands FP64 reciprocal and square-root instructions to the
 existing native path until the guest approximations are measured.
+
+The differential runner exercises standalone wave and stage cases with both
+kernels. Integrated graphics draws use the serial kernel bound by the
+experimental renderer. Resource-backed draws using the cooperative kernel
+still need a separate correctness investigation.

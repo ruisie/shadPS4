@@ -98,4 +98,4 @@ jobs:
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
           ./virtual-wave-test virtual-wave.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv fullscreen.vert.spv virtual-depth-write.spv virtual-stencil-samples.spv virtual-stencil-write.spv virtual-depth16-samples.spv virtual-depth16-write.spv
-          ./virtual-wave-test virtual-cooperative.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv fullscreen.vert.spv virtual-depth-write.spv virtual-stencil-samples.spv virtual-stencil-write.spv virtual-depth16-samples.spv virtual-depth16-write.spv
+          ./virtual-wave-test virtual-cooperative.spv virtual-raster.spv virtual-merger.spv virtual-color-samples.spv virtual-depth-samples.spv fullscreen.vert.spv virtual-depth-write.spv virtual-stencil-samples.spv virtual-stencil-write.spv virtual-depth16-samples.spv virtual-depth16-write.spv virtual-wave.spv

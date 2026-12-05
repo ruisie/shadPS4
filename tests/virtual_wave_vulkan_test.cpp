@@ -507,6 +507,7 @@ struct VulkanDrawBackend {
 };
 
 static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
+                           Vulkan::VirtualWaveReference& draw_vm,
                            Vulkan::VirtualFragmentRaster& raster,
                            Vulkan::VirtualFragmentMerger& gpu_merger) {
     namespace T = Shader::Tessellation;
@@ -647,7 +648,7 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     const R::DrawRasterState draw_raster{viewport,{},{0,0,size,size},samples,1,size,size};
     std::vector<F::SampleState> replay_fb(size*size);
     for(auto& pixel:replay_fb)pixel.depth=std::bit_cast<Word>(1.f);
-    VulkanDrawBackend backend{device,vm,gpu_merger};
+    VulkanDrawBackend backend{device,draw_vm,gpu_merger};
     const auto replay=R::ExecuteTriangleFragments(*vertices,plan.primitives,fragment,
                                                   draw_raster,merger,replay_fb,backend);
     assert(replay.status==R::DrawStatus::Success&&replay.passed==size*size);
@@ -2172,21 +2173,24 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
 }
 
 int main(int argc, char** argv) {
-    assert((argc >= 4 && argc <= 6) || argc == 8 || argc == 10 || argc == 12);
+    const bool dedicated_draw_kernel = argc == 13;
+    const int attachment_argc = dedicated_draw_kernel ? 12 : argc;
+    assert((attachment_argc >= 4 && attachment_argc <= 6) || attachment_argc == 8 ||
+           attachment_argc == 10 || attachment_argc == 12);
     const auto spirv = ReadSpirv(argv[1]);
     const auto raster_spirv = ReadSpirv(argv[2]);
     const auto merger_spirv = ReadSpirv(argv[3]);
     Device device;
-    if (argc >= 5)
+    if (attachment_argc >= 5)
         TestAttachmentSamples(device, ReadSpirv(argv[4]), false);
-    if (argc == 6)
+    if (attachment_argc == 6)
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true);
-    if (argc >= 8)
+    if (attachment_argc >= 8)
         TestAttachmentSamples(device, ReadSpirv(argv[5]), true, ReadSpirv(argv[6]), ReadSpirv(argv[7]));
-    if (argc >= 10)
+    if (attachment_argc >= 10)
         TestStencilWriteback(device, ReadSpirv(argv[8]), ReadSpirv(argv[5]), ReadSpirv(argv[6]),
                              ReadSpirv(argv[9]), ReadSpirv(argv[7]));
-    if (argc == 12) {
+    if (attachment_argc == 12) {
         TestAttachmentSamples(device, ReadSpirv(argv[10]), true, ReadSpirv(argv[6]),
                               ReadSpirv(argv[11]), true);
         TestStencilWriteback(device, ReadSpirv(argv[8]), ReadSpirv(argv[10]), ReadSpirv(argv[6]),
@@ -3356,6 +3360,11 @@ int main(int argc, char** argv) {
     const Instruction loop[] = {{Op::Branch, 0, 0, 0, 0}};
     WorkgroupState bounded(64, 0);
     checks += Compare(device, vm, 64, loop, bounded, short_budget, Status::BudgetExhausted);
-    checks += ReplayDraw(device, vm, raster, gpu_merger);
+    Vulkan::VirtualWaveReference draw_vm;
+    if (dedicated_draw_kernel) {
+        Check(draw_vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
+                                 ReadSpirv(argv[12])));
+    }
+    checks += ReplayDraw(device, vm, dedicated_draw_kernel ? draw_vm : vm, raster, gpu_merger);
     std::cout << "CPU/GPU full-state comparisons: " << checks << '\n';
 }
