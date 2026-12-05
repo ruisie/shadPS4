@@ -11,7 +11,7 @@
 namespace Shader::Virtual::Float64 {
 using Word=std::uint32_t;
 using Bits=std::uint64_t;
-enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven };
+enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal };
 constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
                Infinity=Bits{0x7ff}<<52;
 constexpr bool Finite(Bits x) { return (x&Infinity)!=Infinity; }
@@ -76,7 +76,7 @@ constexpr std::array<Word,4> Product(Bits a,Bits b) {
     }
     return p;
 }
-constexpr Bits Mul(Bits a,Bits b,Word mode) {
+constexpr Bits Mul(Bits a,Bits b,Word mode,int scale=0) {
     const Bits sign=(a^b)&Sign;
     int ea=int((a>>52)&2047u),eb=int((b>>52)&2047u);
     Bits sa=(a&Fraction)|(ea?Hidden:0),sb=(b&Fraction)|(eb?Hidden:0);
@@ -92,7 +92,7 @@ constexpr Bits Mul(Bits a,Bits b,Word mode) {
     const Word hi=(p[2]>>k)|(p[3]<<(32-k));
     const Bits sig=Bits(lo)|(Bits(hi)<<32)|
                    Bits{p[0]!=0||(p[1]&((1u<<k)-1))!=0};
-    return RoundPack(sign,ea+eb-1023+int(high),sig,mode);
+    return RoundPack(sign,ea+eb-1023+int(high)+scale,sig,mode);
 }
 constexpr Bits Integral(Function f,Bits x) {
     const Bits sign=x&Sign,mag=x&~Sign;
@@ -110,10 +110,12 @@ constexpr Bits Integral(Function f,Bits x) {
                   (f==Function::RoundEven&&(rem>unit/2||(rem==unit/2&&(base&unit))));
     return sign|(base+(up?unit:0));
 }
+constexpr Bits Divide(Bits a,Bits b,Word mode);
 constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     a=Flush(a,mode);b=Flush(b,mode);
     if(f==Function::Add)return Add(a,b,mode);
     if(f==Function::Mul)return Mul(a,b,mode);
+    if(f==Function::Reciprocal)return Divide(Bits{1023}<<52,a,mode);
     return Integral(f,a);
 }
 // Preserve the exact 106-bit product through alignment and cancellation.
@@ -170,13 +172,51 @@ constexpr void Normalize(Bits x,Bits& sig,int& exp) {
     if(!exp)exp=1;
     if(sig)while(sig<Hidden){sig<<=1;--exp;}
 }
-constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode) {
+constexpr bool Normal(Bits x) {return (x&Infinity)!=0&&Finite(x);}
+constexpr int Exponent(Bits x) {return int((x>>52)&2047u);}
+// Normalized long division with 53 significand bits and three GRS bits.
+constexpr Bits Divide(Bits a,Bits b,Word mode) {
+    a=Flush(a,mode);b=Flush(b,mode);
+    Bits sa,sb;int ea,eb;
+    Normalize(a,sa,ea);Normalize(b,sb,eb);
+    const Bits sign=(a^b)&Sign;
+    if(!sb)return sign|Infinity; // callers gate division-by-zero exception cases
+    if(!sa)return sign;
+    int exp=ea-eb+1023;
+    if(sa<sb){sa<<=1;--exp;}
+    Bits q=0;
+    for(unsigned i=0;i<56;++i){
+        q<<=1;
+        if(sa>=sb){sa-=sb;q|=1;}
+        if(i!=55)sa<<=1;
+    }
+    q|=Bits(sa!=0);
+    return RoundPack(sign,exp,q,mode);
+}
+// RCP is an approximate guest instruction. This is an explicit numerical
+// candidate, limited to normal operands and a normal mathematical result.
+constexpr bool ReciprocalAdmissible(Bits x) {
+    return Normal(x)&&Exponent(x)>=2&&Exponent(x)<=2044;
+}
+constexpr bool DivisionOrdinary(Bits denominator,Bits numerator) {
+    const int d=Exponent(denominator),n=Exponent(numerator);
+    return Normal(denominator)&&Normal(numerator)&&d>=2&&d<=2044&&
+           n>53&&n-d<768&&n-d>-768;
+}
+enum class DivisionFunction : Word { Scale, Fmas, Fixup };
+constexpr bool DivisionAdmissible(DivisionFunction f,Bits a,Bits b,Bits c) {
+    if(f==DivisionFunction::Fmas)return Finite(a)&&Finite(b)&&Finite(c);
+    if(!DivisionOrdinary(b,c))return false;
+    if(f==DivisionFunction::Scale)return a==b||a==c;
+    return Normal(a);
+}
+constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode,int scale=0) {
     a=Flush(a,mode);b=Flush(b,mode);c=Flush(c,mode);
     Bits sa,sb,sc;int ea,eb,ec;
     Normalize(a,sa,ea);Normalize(b,sb,eb);Normalize(c,sc,ec);
     Bits sign=(a^b)&Sign,cs=c&Sign;
-    if(!sa||!sb)return Add(sign,c,mode);
-    if(!sc)return Mul(a,b,mode);
+    if(!sa||!sb)return !sc?Add(sign,c,mode):RoundPack(cs,ec+scale,sc<<3,mode);
+    if(!sc)return Mul(a,b,mode,scale);
     Wide p=Product(sa,sb);
     const bool high=(p[3]&512u)!=0;
     int ep=ea+eb-1023+int(high);
@@ -196,7 +236,7 @@ constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode) {
         while(!(result[3]&0x40000000u)){result=Shl(result,1);--ep;}
     }
     const auto sig=ShrJam(result,71);
-    return RoundPack(sign,ep,Bits(sig[0])|(Bits(sig[1])<<32),mode);
+    return RoundPack(sign,ep+scale,Bits(sig[0])|(Bits(sig[1])<<32),mode);
 }
 
 // Width-aware conversion. Use explicit source/destination modes; the finite

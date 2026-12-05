@@ -1881,6 +1881,27 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   TernaryControl(fn, lhs->kind, rhs->kind, third->kind, third->value)};
             break;
         }
+        case Opcode::V_DIV_SCALE_F64:
+        case Opcode::V_DIV_FMAS_F64:
+        case Opcode::V_DIV_FIXUP_F64: {
+            using Fn=Float64::DivisionFunction;
+            const auto fn=inst.opcode==Opcode::V_DIV_SCALE_F64?Fn::Scale:
+                          inst.opcode==Opcode::V_DIV_FMAS_F64?Fn::Fmas:Fn::Fixup;
+            const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
+                if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
+                if(Pair(src))return 0u;
+                return std::nullopt;
+            };
+            const auto lhs=pair_kind(a),rhs=pair_kind(b),third=pair_kind(inst.src[2]);
+            if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
+               !lhs||!rhs||!third||
+               (fn==Fn::Scale&&inst.dst[1].field!=F::VccLo))return bad();
+            const Word control=*lhs|(*rhs<<1)|(*third<<2)|(*fp64_mode<<3)|
+                               (static_cast<Word>(fn)<<7);
+            op={Op::Float64Divide,dst.code,a.code,b.code,
+                Mask{inst.src[2].code}|(Mask{control}<<32)};
+            break;
+        }
         case Opcode::V_FMA_F64: {
             const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
                 if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
@@ -2033,13 +2054,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_TRUNC_F64:
         case Opcode::V_CEIL_F64:
         case Opcode::V_FLOOR_F64:
+        case Opcode::V_RCP_F64:
         case Opcode::V_RNDNE_F64: {
             using Fn=Float64::Function;
             const auto fn=inst.opcode==Opcode::V_ADD_F64?Fn::Add:
                           inst.opcode==Opcode::V_MUL_F64?Fn::Mul:
                           inst.opcode==Opcode::V_TRUNC_F64?Fn::Trunc:
                           inst.opcode==Opcode::V_CEIL_F64?Fn::Ceil:
-                          inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:Fn::RoundEven;
+                          inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:
+                          inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:Fn::RoundEven;
             const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
                 if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
                 if(Pair(src))return 0u;

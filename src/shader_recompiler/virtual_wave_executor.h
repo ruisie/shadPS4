@@ -142,6 +142,7 @@ enum class Op : std::uint8_t {
     Float64Fma,
     DppAlu,
     SdwaAlu,
+    Float64Divide,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1151,34 +1152,49 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetVector(i.dst,lane,values[lane]);
         return next();
     }
+    case Op::Float64Divide:
     case Op::Float64Fma: {
+        const bool division=i.op==Op::Float64Divide;
+        using Fn=Float64::DivisionFunction;
         const Word third=Word(i.imm),control=Word(i.imm>>32);
+        const auto fn=static_cast<Fn>(control>>7);
         const bool av=(control&1u)!=0,bv=(control&2u)!=0,cv=(control&4u)!=0;
         const auto valid_pair=[&](Word reg,bool vector){
             return vector?reg<VectorRegisters-1:sp(reg);
         };
-        if(control>=128u||i.dst>=VectorRegisters-1||
+        if((division?fn>Fn::Fixup:control>=128u)||i.dst>=VectorRegisters-1||
            !valid_pair(i.a,av)||!valid_pair(i.b,bv)||!valid_pair(third,cv))
             return Status::InvalidProgram;
-        if(!active)return next();
+        if(!active){
+            if(division&&fn==Fn::Scale){s.vcc=0;s.vcc_defined=3;}
+            return next();
+        }
         const auto defined=[&](Word reg,bool vector){
             return vector?vd(reg,active)&&vd(reg+1,active):sd(reg)&&sd(reg+1);
         };
-        if(!defined(i.a,av)||!defined(i.b,bv)||!defined(third,cv))
-            return Status::UndefinedInput;
+        if(!defined(i.a,av)||!defined(i.b,bv)||!defined(third,cv)||
+           (division&&fn==Fn::Fmas&&s.vcc_defined!=3))return Status::UndefinedInput;
         const auto read=[&](Word reg,bool vector,Word lane)->Mask{
             return vector?Mask{s.vgpr[reg][lane]}|(Mask{s.vgpr[reg+1][lane]}<<32)
                          :read_mask_source(reg);
         };
-        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane))
-            if(!Float64::Finite(read(i.a,av,lane))||!Float64::Finite(read(i.b,bv,lane))||
-               !Float64::Finite(read(third,cv,lane)))return Status::UndefinedInput;
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Mask value=Float64::Fma(read(i.a,av,lane),read(i.b,bv,lane),
-                                         read(third,cv,lane),control>>3);
+            const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
+            if(division?!Float64::DivisionAdmissible(fn,x,y,z):
+               (!Float64::Finite(x)||!Float64::Finite(y)||!Float64::Finite(z)))
+                return Status::UndefinedInput;
+        }
+        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
+            const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
+            const Word mode=(control>>3)&15u;
+            const Mask value=!division?Float64::Fma(x,y,z,mode):
+                fn==Fn::Scale?x:
+                fn==Fn::Fixup?(x&~Float64::Sign)|((y^z)&Float64::Sign):
+                Float64::Fma(x,y,z,mode|4u,(s.vcc&LaneBit(lane))?64:0);
             s.SetVector(i.dst,lane,Word(value));
             s.SetVector(i.dst+1,lane,Word(value>>32));
         }
+        if(division&&fn==Fn::Scale){s.vcc=0;s.vcc_defined=3;}
         return next();
     }
     case Op::Float64Convert: {
@@ -1215,7 +1231,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto valid_pair=[&](Word reg,bool vector){
             return vector?reg<VectorRegisters-1:sp(reg);
         };
-        if(i.imm>=512u||fn>Float64::Function::RoundEven||i.dst>=VectorRegisters-1||
+        if(i.imm>=512u||fn>Float64::Function::Reciprocal||i.dst>=VectorRegisters-1||
            !valid_pair(i.a,av)||(binary?!valid_pair(i.b,bv):(i.b||bv)))
             return Status::InvalidProgram;
         if(!active)return next();
@@ -1229,7 +1245,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         };
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane))
             if(!Float64::Finite(read(i.a,av,lane))||
-               (binary&&!Float64::Finite(read(i.b,bv,lane))))return Status::UndefinedInput;
+               (binary&&!Float64::Finite(read(i.b,bv,lane)))||
+               (fn==Float64::Function::Reciprocal&&!Float64::ReciprocalAdmissible(read(i.a,av,lane))))
+                return Status::UndefinedInput;
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask value=Float64::Eval(fn,read(i.a,av,lane),
                 binary?read(i.b,bv,lane):0,static_cast<Word>(i.imm>>5));

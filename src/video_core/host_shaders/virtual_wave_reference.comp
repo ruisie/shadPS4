@@ -43,7 +43,7 @@ const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
-const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u;
+const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u, FLOAT64_DIVIDE = 69u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1308,7 +1308,7 @@ uvec4 fp64_product(uvec2 a,uvec2 b){
     }
     return p;
 }
-uvec2 fp64_mul(uvec2 a,uvec2 b,uint mode){
+uvec2 fp64_mul_scaled(uvec2 a,uvec2 b,uint mode,int scale){
     uint sign_bit=(a.y^b.y)&0x80000000u;
     int ea=int((a.y>>20u)&2047u),eb=int((b.y>>20u)&2047u);
     uvec2 sa=uvec2(a.x,(a.y&0xfffffu)|(ea!=0?0x100000u:0u));
@@ -1321,8 +1321,9 @@ uvec2 fp64_mul(uvec2 a,uvec2 b,uint mode){
     bool high=(p.w&512u)!=0u;uint k=high?18u:17u;
     uvec2 sig=uvec2((p.y>>k)|(p.z<<(32u-k)),(p.z>>k)|(p.w<<(32u-k)));
     sig.x|=uint(p.x!=0u||(p.y&((1u<<k)-1u))!=0u);
-    return fp64_round(sign_bit,ea+eb-1023+int(high),sig,mode);
+    return fp64_round(sign_bit,ea+eb-1023+int(high)+scale,sig,mode);
 }
+uvec2 fp64_mul(uvec2 a,uvec2 b,uint mode){return fp64_mul_scaled(a,b,mode,0);}
 uvec2 fp64_integral(uint f,uvec2 x){
     uint sign_bit=x.y&0x80000000u;uvec2 mag=uvec2(x.x,x.y&0x7fffffffu);
     if(empty_mask(mag))return x;
@@ -1342,10 +1343,12 @@ uvec2 fp64_integral(uint f,uvec2 x){
     uvec2 value=up?add_pair(base_value,unit):base_value;
     value.y|=sign_bit;return value;
 }
+uvec2 fp64_divide(uvec2 a,uvec2 b,uint mode);
 uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
     a=fp64_flush(a,mode);b=fp64_flush(b,mode);
     if(f==0u)return fp64_add(a,b,mode);
     if(f==1u)return fp64_mul(a,b,mode);
+    if(f==6u)return fp64_divide(uvec2(0u,0x3ff00000u),a,mode);
     return fp64_integral(f,a);
 }
 bool fp64_zero128(uvec4 x){return all(equal(x,uvec4(0u)));}
@@ -1396,13 +1399,42 @@ void fp64_normalize(uvec2 x,out uvec2 sig,out int exp){
     exp=max(exp,1);
     if(!empty_mask(sig))while(sig.y<0x100000u){sig=fp_shl64(sig,1u);--exp;}
 }
-uvec2 fp64_fma(uvec2 a,uvec2 b,uvec2 c,uint mode){
+bool fp64_normal(uvec2 x){return (x.y&0x7ff00000u)!=0u&&fp64_finite(x);}
+int fp64_exponent(uvec2 x){return int((x.y>>20u)&2047u);}
+uvec2 fp64_divide(uvec2 a,uvec2 b,uint mode){
+    a=fp64_flush(a,mode);b=fp64_flush(b,mode);
+    uvec2 sa,sb;int ea,eb;fp64_normalize(a,sa,ea);fp64_normalize(b,sb,eb);
+    uint sign_bit=(a.y^b.y)&0x80000000u;
+    if(empty_mask(sb))return uvec2(0u,sign_bit|0x7ff00000u);
+    if(empty_mask(sa))return uvec2(0u,sign_bit);
+    int exp=ea-eb+1023;
+    if(less_pair(sa,sb,false)){sa=fp_shl64(sa,1u);--exp;}
+    uvec2 q=uvec2(0u);
+    for(uint i=0u;i<56u;++i){
+        q=fp_shl64(q,1u);
+        if(!less_pair(sa,sb,false)){sa=sub_pair(sa,sb);q.x|=1u;}
+        if(i!=55u)sa=fp_shl64(sa,1u);
+    }
+    q.x|=uint(!empty_mask(sa));return fp64_round(sign_bit,exp,q,mode);
+}
+bool fp64_rcp_admissible(uvec2 x){
+    int e=fp64_exponent(x);return fp64_normal(x)&&e>=2&&e<=2044;
+}
+bool fp64_div_admissible(uint f,uvec2 a,uvec2 b,uvec2 c){
+    if(f==1u)return fp64_finite(a)&&fp64_finite(b)&&fp64_finite(c);
+    int d=fp64_exponent(b),n=fp64_exponent(c);
+    if(!fp64_normal(b)||!fp64_normal(c)||d<2||d>2044||n<=53||
+       n-d>=768||n-d<=-768)return false;
+    return f==0u?(all(equal(a,b))||all(equal(a,c))):fp64_normal(a);
+}
+uvec2 fp64_fma_scaled(uvec2 a,uvec2 b,uvec2 c,uint mode,int scale){
     a=fp64_flush(a,mode);b=fp64_flush(b,mode);c=fp64_flush(c,mode);
     uvec2 sa,sb,sc;int ea,eb,ec;
     fp64_normalize(a,sa,ea);fp64_normalize(b,sb,eb);fp64_normalize(c,sc,ec);
     uint sign_bit=(a.y^b.y)&0x80000000u,cs=c.y&0x80000000u;
-    if(empty_mask(sa)||empty_mask(sb))return fp64_add(uvec2(0u,sign_bit),c,mode);
-    if(empty_mask(sc))return fp64_mul(a,b,mode);
+    if(empty_mask(sa)||empty_mask(sb))return empty_mask(sc)?fp64_add(uvec2(0u,sign_bit),c,mode):
+        fp64_round(cs,ec+scale,fp_shl64(sc,3u),mode);
+    if(empty_mask(sc))return fp64_mul_scaled(a,b,mode,scale);
     uvec4 p=fp64_product(sa,sb);bool high=(p.w&512u)!=0u;
     int ep=ea+eb-1023+int(high);
     p=fp64_shl128(p,high?21u:22u);
@@ -1420,8 +1452,9 @@ uvec2 fp64_fma(uvec2 a,uvec2 b,uvec2 c,uint mode){
         if(fp64_zero128(v))return uvec2(0u,(mode&3u)==2u?0x80000000u:0u);
         while((v.w&0x40000000u)==0u){v=fp64_shl128(v,1u);--ep;}
     }
-    return fp64_round(sign_bit,ep,fp64_jam128(v,71u).xy,mode);
+    return fp64_round(sign_bit,ep+scale,fp64_jam128(v,71u).xy,mode);
 }
+uvec2 fp64_fma(uvec2 a,uvec2 b,uvec2 c,uint mode){return fp64_fma_scaled(a,b,c,mode,0);}
 uvec2 fp64_from_int(uint x,bool signed_input){
     uint sign_bit=signed_input&&(x&0x80000000u)!=0u?0x80000000u:0u;
     uint mag=sign_bit!=0u?0u-x:x;
@@ -1765,12 +1798,18 @@ uint step_wave(uint w) {
             write_v(base,dst,lane,values[lane]);
         break;
     }
+    case FLOAT64_DIVIDE:
     case FLOAT64_FMA: {
-        uint c=imm.x,control=imm.y;
+        bool division=op==FLOAT64_DIVIDE;
+        uint c=imm.x,control=imm.y,f=control>>7u;
         bool av=(control&1u)!=0u,bv=(control&2u)!=0u,cv=(control&4u)!=0u;
-        if(control>=128u||dst>=255u||a>=(av?255u:127u)||b>=(bv?255u:127u)||
+        if((division?f>2u:control>=128u)||dst>=255u||a>=(av?255u:127u)||b>=(bv?255u:127u)||
            c>=(cv?255u:127u))return INVALID;
-        if(empty_mask(exec_mask))break;
+        if(empty_mask(exec_mask)){
+            if(division&&f==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+            break;
+        }
+        if(division&&f==1u&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
         if(av?(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask)):
               (!s_defined(base,a)||!s_defined(base,a+1u)))return UNDEFINED_INPUT;
         if(bv?(!defined_mask(base,b,exec_mask)||!defined_mask(base,b+1u,exec_mask)):
@@ -1781,15 +1820,20 @@ uint step_wave(uint w) {
             uvec2 x=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):get_mask(base+SGPR+a);
             uvec2 y=bv?uvec2(read_v(base,b,lane),read_v(base,b+1u,lane)):get_mask(base+SGPR+b);
             uvec2 z=cv?uvec2(read_v(base,c,lane),read_v(base,c+1u,lane)):get_mask(base+SGPR+c);
-            if(!fp64_finite(x)||!fp64_finite(y)||!fp64_finite(z))return UNDEFINED_INPUT;
+            if(division?!fp64_div_admissible(f,x,y,z):
+               (!fp64_finite(x)||!fp64_finite(y)||!fp64_finite(z)))return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 x=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):get_mask(base+SGPR+a);
             uvec2 y=bv?uvec2(read_v(base,b,lane),read_v(base,b+1u,lane)):get_mask(base+SGPR+b);
             uvec2 z=cv?uvec2(read_v(base,c,lane),read_v(base,c+1u,lane)):get_mask(base+SGPR+c);
-            uvec2 v=fp64_fma(x,y,z,control>>3u);
+            uint mode=(control>>3u)&15u;
+            uvec2 v=!division?fp64_fma(x,y,z,mode):f==0u?x:
+                f==2u?uvec2(x.x,(x.y&0x7fffffffu)|((y.y^z.y)&0x80000000u)):
+                fp64_fma_scaled(x,y,z,mode|4u,lane_set(get_mask(base+VCC),lane)?64:0);
             write_v(base,dst,lane,v.x);write_v(base,dst+1u,lane,v.y);
         }
+        if(division&&f==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
         break;
     }
     case FLOAT64_CONVERT: {
@@ -1817,7 +1861,7 @@ uint step_wave(uint w) {
     }
     case FLOAT64_ALU: {
         uint f=imm.x&7u;bool binary=f<=1u,av=(imm.x&8u)!=0u,bv=(imm.x&16u)!=0u;
-        if(imm.y!=0u||imm.x>=512u||f>5u||dst>=255u||a>=(av?255u:127u)||
+        if(imm.y!=0u||imm.x>=512u||f>6u||dst>=255u||a>=(av?255u:127u)||
            (binary?b>=(bv?255u:127u):(b!=0u||bv)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(av?(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask)):
@@ -1828,7 +1872,8 @@ uint step_wave(uint w) {
             uvec2 lhs=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):get_mask(base+SGPR+a);
             uvec2 rhs=!binary?uvec2(0u):bv?uvec2(read_v(base,b,lane),read_v(base,b+1u,lane)):
                                           get_mask(base+SGPR+b);
-            if(!fp64_finite(lhs)||!fp64_finite(rhs))return UNDEFINED_INPUT;
+            if(!fp64_finite(lhs)||!fp64_finite(rhs)||(f==6u&&!fp64_rcp_admissible(lhs)))
+                return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 lhs=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):get_mask(base+SGPR+a);
@@ -2809,7 +2854,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 59u || buffer_count > 32u ||
+    if (params.version != 60u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
