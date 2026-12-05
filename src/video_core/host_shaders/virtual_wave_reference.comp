@@ -43,7 +43,7 @@ const uint SPECIAL_MOVE = 50u, FLOAT_COMPARE = 51u, FLOAT_FMA = 52u, INTERPOLATE
 const uint VECTOR_TERNARY = 54u, IMAGE_LOAD_2D = 55u, TESS_FACTOR_STORE = 56u;
 const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
-const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u;
+const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -1348,6 +1348,80 @@ uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
     if(f==1u)return fp64_mul(a,b,mode);
     return fp64_integral(f,a);
 }
+bool fp64_zero128(uvec4 x){return all(equal(x,uvec4(0u)));}
+bool fp64_less128(uvec4 a,uvec4 b){
+    for(int i=3;i>=0;--i)if(a[i]!=b[i])return a[i]<b[i];
+    return false;
+}
+uvec4 fp64_shl128(uvec4 a,uint n){
+    uvec4 v=uvec4(0u);if(n>=128u)return v;
+    uint w=n/32u,s=n%32u;
+    for(uint i=w;i<4u;++i){
+        v[i]=a[i-w]<<s;
+        if(s!=0u&&i>w)v[i]|=a[i-w-1u]>>(32u-s);
+    }
+    return v;
+}
+uvec4 fp64_jam128(uvec4 a,uint n){
+    if(n==0u)return a;
+    if(n>=128u)return uvec4(uint(!fp64_zero128(a)),0u,0u,0u);
+    uint w=n/32u,s=n%32u;bool sticky=false;uvec4 v=uvec4(0u);
+    for(uint i=0u;i<w;++i)sticky=sticky||a[i]!=0u;
+    if(s!=0u)sticky=sticky||(a[w]<<(32u-s))!=0u;
+    for(uint i=0u;i+w<4u;++i){
+        v[i]=a[i+w]>>s;
+        if(s!=0u&&i+w+1u<4u)v[i]|=a[i+w+1u]<<(32u-s);
+    }
+    v.x|=uint(sticky);return v;
+}
+uvec4 fp64_add128(uvec4 a,uvec4 b){
+    uvec4 v;uint carry=0u;
+    for(uint i=0u;i<4u;++i){
+        uint t=a[i]+b[i],c=uint(t<a[i]);v[i]=t+carry;
+        carry=c|uint(v[i]<t);
+    }
+    return v;
+}
+uvec4 fp64_sub128(uvec4 a,uvec4 b){
+    uvec4 v;uint borrow=0u;
+    for(uint i=0u;i<4u;++i){
+        uint t=a[i]-b[i],c=uint(a[i]<b[i]);v[i]=t-borrow;
+        borrow=c|uint(t<borrow);
+    }
+    return v;
+}
+void fp64_normalize(uvec2 x,out uvec2 sig,out int exp){
+    exp=int((x.y>>20u)&2047u);
+    sig=uvec2(x.x,(x.y&0xfffffu)|(exp!=0?0x100000u:0u));
+    exp=max(exp,1);
+    if(!empty_mask(sig))while(sig.y<0x100000u){sig=fp_shl64(sig,1u);--exp;}
+}
+uvec2 fp64_fma(uvec2 a,uvec2 b,uvec2 c,uint mode){
+    a=fp64_flush(a,mode);b=fp64_flush(b,mode);c=fp64_flush(c,mode);
+    uvec2 sa,sb,sc;int ea,eb,ec;
+    fp64_normalize(a,sa,ea);fp64_normalize(b,sb,eb);fp64_normalize(c,sc,ec);
+    uint sign_bit=(a.y^b.y)&0x80000000u,cs=c.y&0x80000000u;
+    if(empty_mask(sa)||empty_mask(sb))return fp64_add(uvec2(0u,sign_bit),c,mode);
+    if(empty_mask(sc))return fp64_mul(a,b,mode);
+    uvec4 p=fp64_product(sa,sb);bool high=(p.w&512u)!=0u;
+    int ep=ea+eb-1023+int(high);
+    p=fp64_shl128(p,high?21u:22u);
+    uvec4 q=fp64_shl128(uvec4(sc,0u,0u),74u);
+    if(ep<ec||(ep==ec&&fp64_less128(p,q))){
+        int t=ep;ep=ec;ec=t;uvec4 v=p;p=q;q=v;uint s=sign_bit;sign_bit=cs;cs=s;
+    }
+    q=fp64_jam128(q,uint(ep-ec));
+    uvec4 v;
+    if(sign_bit==cs){
+        v=fp64_add128(p,q);
+        if((v.w&0x80000000u)!=0u){v=fp64_jam128(v,1u);++ep;}
+    }else{
+        v=fp64_sub128(p,q);
+        if(fp64_zero128(v))return uvec2(0u,(mode&3u)==2u?0x80000000u:0u);
+        while((v.w&0x40000000u)==0u){v=fp64_shl128(v,1u);--ep;}
+    }
+    return fp64_round(sign_bit,ep,fp64_jam128(v,71u).xy,mode);
+}
 uvec2 fp64_from_int(uint x,bool signed_input){
     uint sign_bit=signed_input&&(x&0x80000000u)!=0u?0x80000000u:0u;
     uint mag=sign_bit!=0u?0u-x:x;
@@ -1571,6 +1645,33 @@ uint step_wave(uint w) {
     case V_COMPARE: {
         uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
+        break;
+    }
+    case FLOAT64_FMA: {
+        uint c=imm.x,control=imm.y;
+        bool av=(control&1u)!=0u,bv=(control&2u)!=0u,cv=(control&4u)!=0u;
+        if(control>=128u||dst>=255u||a>=(av?255u:127u)||b>=(bv?255u:127u)||
+           c>=(cv?255u:127u))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(av?(!defined_mask(base,a,exec_mask)||!defined_mask(base,a+1u,exec_mask)):
+              (!s_defined(base,a)||!s_defined(base,a+1u)))return UNDEFINED_INPUT;
+        if(bv?(!defined_mask(base,b,exec_mask)||!defined_mask(base,b+1u,exec_mask)):
+              (!s_defined(base,b)||!s_defined(base,b+1u)))return UNDEFINED_INPUT;
+        if(cv?(!defined_mask(base,c,exec_mask)||!defined_mask(base,c+1u,exec_mask)):
+              (!s_defined(base,c)||!s_defined(base,c+1u)))return UNDEFINED_INPUT;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uvec2 x=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):get_mask(base+SGPR+a);
+            uvec2 y=bv?uvec2(read_v(base,b,lane),read_v(base,b+1u,lane)):get_mask(base+SGPR+b);
+            uvec2 z=cv?uvec2(read_v(base,c,lane),read_v(base,c+1u,lane)):get_mask(base+SGPR+c);
+            if(!fp64_finite(x)||!fp64_finite(y)||!fp64_finite(z))return UNDEFINED_INPUT;
+        }
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
+            uvec2 x=av?uvec2(read_v(base,a,lane),read_v(base,a+1u,lane)):get_mask(base+SGPR+a);
+            uvec2 y=bv?uvec2(read_v(base,b,lane),read_v(base,b+1u,lane)):get_mask(base+SGPR+b);
+            uvec2 z=cv?uvec2(read_v(base,c,lane),read_v(base,c+1u,lane)):get_mask(base+SGPR+c);
+            uvec2 v=fp64_fma(x,y,z,control>>3u);
+            write_v(base,dst,lane,v.x);write_v(base,dst+1u,lane,v.y);
+        }
         break;
     }
     case FLOAT64_CONVERT: {
@@ -2590,7 +2691,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 56u || buffer_count > 32u ||
+    if (params.version != 57u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

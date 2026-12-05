@@ -116,6 +116,89 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     if(f==Function::Mul)return Mul(a,b,mode);
     return Integral(f,a);
 }
+// Preserve the exact 106-bit product through alignment and cancellation.
+// Bit 126 is the normalized leading bit; bit zero is sticky.
+using Wide=std::array<Word,4>;
+constexpr bool Zero(const Wide& x) { return !(x[0]|x[1]|x[2]|x[3]); }
+constexpr bool Less(const Wide& a,const Wide& b) {
+    for(int i=3;i>=0;--i)if(a[i]!=b[i])return a[i]<b[i];
+    return false;
+}
+constexpr Wide Shl(const Wide& a,unsigned shift) {
+    Wide result{};
+    if(shift>=128)return result;
+    const unsigned words=shift/32,bits=shift%32;
+    for(unsigned i=words;i<4;++i){
+        result[i]=a[i-words]<<bits;
+        if(bits&&i>words)result[i]|=a[i-words-1]>>(32-bits);
+    }
+    return result;
+}
+constexpr Wide ShrJam(const Wide& a,unsigned shift) {
+    if(!shift)return a;
+    if(shift>=128)return {Word(!Zero(a)),0,0,0};
+    Wide result{};
+    const unsigned words=shift/32,bits=shift%32;
+    bool sticky=false;
+    for(unsigned i=0;i<words;++i)sticky|=a[i]!=0;
+    if(bits)sticky|=(a[words]<<(32-bits))!=0;
+    for(unsigned i=0;i+words<4;++i){
+        result[i]=a[i+words]>>bits;
+        if(bits&&i+words+1<4)result[i]|=a[i+words+1]<<(32-bits);
+    }
+    result[0]|=Word(sticky);
+    return result;
+}
+constexpr Wide AddWide(const Wide& a,const Wide& b) {
+    Wide result{};Bits carry=0;
+    for(unsigned i=0;i<4;++i){
+        const Bits sum=Bits(a[i])+b[i]+carry;
+        result[i]=Word(sum);carry=sum>>32;
+    }
+    return result;
+}
+constexpr Wide SubWide(const Wide& a,const Wide& b) {
+    Wide result{};Bits borrow=0;
+    for(unsigned i=0;i<4;++i){
+        const Bits rhs=Bits(b[i])+borrow;
+        result[i]=Word(Bits(a[i])-rhs);borrow=Bits(a[i])<rhs;
+    }
+    return result;
+}
+constexpr void Normalize(Bits x,Bits& sig,int& exp) {
+    exp=int((x>>52)&2047u);sig=(x&Fraction)|(exp?Hidden:0);
+    if(!exp)exp=1;
+    if(sig)while(sig<Hidden){sig<<=1;--exp;}
+}
+constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode) {
+    a=Flush(a,mode);b=Flush(b,mode);c=Flush(c,mode);
+    Bits sa,sb,sc;int ea,eb,ec;
+    Normalize(a,sa,ea);Normalize(b,sb,eb);Normalize(c,sc,ec);
+    Bits sign=(a^b)&Sign,cs=c&Sign;
+    if(!sa||!sb)return Add(sign,c,mode);
+    if(!sc)return Mul(a,b,mode);
+    Wide p=Product(sa,sb);
+    const bool high=(p[3]&512u)!=0;
+    int ep=ea+eb-1023+int(high);
+    p=Shl(p,high?21:22);
+    Wide q=Shl({Word(sc),Word(sc>>32),0,0},74);
+    if(ep<ec||(ep==ec&&Less(p,q))){
+        std::swap(ep,ec);std::swap(p,q);std::swap(sign,cs);
+    }
+    q=ShrJam(q,unsigned(ep-ec));
+    Wide result;
+    if(sign==cs){
+        result=AddWide(p,q);
+        if(result[3]&0x80000000u){result=ShrJam(result,1);++ep;}
+    }else{
+        result=SubWide(p,q);
+        if(Zero(result))return (mode&3u)==2?Sign:0;
+        while(!(result[3]&0x40000000u)){result=Shl(result,1);--ep;}
+    }
+    const auto sig=ShrJam(result,71);
+    return RoundPack(sign,ep,Bits(sig[0])|(Bits(sig[1])<<32),mode);
+}
+
 // Width-aware conversion. Use explicit source/destination modes; the finite
 // profile never depends on native FP64 arithmetic or an overflowing cast.
 enum class Conversion : Word { I32ToF64, U32ToF64, F32ToF64, F64ToI32, F64ToU32, F64ToF32 };

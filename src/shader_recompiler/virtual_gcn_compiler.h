@@ -1797,6 +1797,20 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   TernaryControl(fn, lhs->kind, rhs->kind, third->kind, third->value)};
             break;
         }
+        case Opcode::V_FMA_F64: {
+            const auto pair_kind=[](const Gcn::InstOperand& src)->std::optional<Word>{
+                if(Vector(src)&&src.code<VectorRegisters-1)return 1u;
+                if(Pair(src))return 0u;
+                return std::nullopt;
+            };
+            const auto lhs=pair_kind(a),rhs=pair_kind(b),third=pair_kind(inst.src[2]);
+            if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
+               !lhs||!rhs||!third)return bad();
+            const Word control=*lhs|(*rhs<<1)|(*third<<2)|(*fp64_mode<<3);
+            op={Op::Float64Fma,dst.code,a.code,b.code,
+                Mask{inst.src[2].code}|(Mask{control}<<32)};
+            break;
+        }
         case Opcode::V_FMA_F32: {
             const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
             const auto third = EncodeOperand(inst.src[2], true);
