@@ -54,6 +54,7 @@ add_host_shader(virtual_color_samples.comp virtual_color_samples_comp)
 add_host_shader(virtual_depth_samples.comp virtual_depth_samples_comp)
 add_host_shader(virtual_depth_samples.comp virtual_stencil_samples_comp STENCIL_SAMPLES=1)
 add_host_shader(virtual_depth_write.frag virtual_depth_write_frag)
+add_host_shader(virtual_depth_write.frag virtual_stencil_write_frag STENCIL_WRITEBACK=1)
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)

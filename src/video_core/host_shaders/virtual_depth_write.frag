@@ -9,12 +9,21 @@ layout(set = 0, binding = 0, std430) readonly buffer DepthSamples {
 layout(push_constant) uniform Parameters {
     uint width;
     uint samples;
+#ifdef STENCIL_WRITEBACK
+    uint bit;
+#endif
 } params;
 
 void main() {
     uvec2 pixel = uvec2(gl_FragCoord.xy);
     uint depth = values[(pixel.y * params.width + pixel.x) * params.samples + uint(gl_SampleID)];
+#ifdef STENCIL_WRITEBACK
+    // The attachment pass inverts only this bit; unchanged samples are discarded.
+    if ((depth & params.bit) == 0u)
+        discard;
+#else
     if (depth == 0xffffffffu)
         discard;
     gl_FragDepth = uintBitsToFloat(depth);
+#endif
 }
