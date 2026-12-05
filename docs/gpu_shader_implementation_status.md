@@ -4,7 +4,7 @@ Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 509 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 522 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 435 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
@@ -317,3 +317,14 @@ allocation and participates in the virtual compute cache key. Scalar moves
 exclude the two allocation-relative VCC aliases. Out-of-allocation addresses
 reject before any writes. Diagnostic programs can still use the full register
 file. PS4 behavior for invalid offsets and special-register aliases remains open.
+
+## Integer 64-bit buffer atomics
+
+ABI 67 adds the integer MUBUF atomic X2 forms to virtual compute. Each operation
+updates an aligned 64-bit location in the private buffer snapshot. Compare-and-swap
+uses the second VGPR pair as its comparator, and GLC returns the original value to
+the first pair. CPU execution and both Vulkan variants use the same operand layout
+and atomic operation as the existing 64-bit LDS path. The Vulkan dispatcher
+serializes access to this backing across waves and workgroups before committing
+results through the buffer cache. Floating-point atomics and unsupported descriptors
+retain the existing rejection behavior.

@@ -149,6 +149,7 @@ enum class Op : std::uint8_t {
     Vector64Mad,
     RelativeMove,
     FloatClass,
+    BufferAtomic64,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1843,6 +1844,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::TessFactorStore:
     case Op::ImageLoad2D:
     case Op::BufferAtomic32:
+    case Op::BufferAtomic64:
     case Op::ScalarBufferRead:
     case Op::BufferTransfer:
     case Op::BufferRead32:

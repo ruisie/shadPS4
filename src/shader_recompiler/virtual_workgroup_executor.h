@@ -265,7 +265,8 @@ public:
             }
             case Op::BufferRead32:
             case Op::BufferWrite32:
-            case Op::BufferAtomic32: {
+            case Op::BufferAtomic32:
+            case Op::BufferAtomic64: {
                 if (buffers.empty())
                     return Status::InvalidProgram;
                 const auto status = StepBuffer(wave, inst, buffers);
@@ -1270,14 +1271,16 @@ private:
         // Offset bits 0..11, idxen bit 12, atomic function bits 13..16,
         // GLC old-value return bit 17. All operands are snapshotted.
         const bool read = inst.op == Op::BufferRead32;
-        const bool atomic = inst.op == Op::BufferAtomic32;
+        const bool wide = inst.op == Op::BufferAtomic64;
+        const bool atomic = inst.op == Op::BufferAtomic32 || wide;
         const auto fn = static_cast<AtomicFunction>((inst.imm >> 13) & 15);
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
         const bool rtn = atomic && (inst.imm & (1u << 17));
-        if (inst.dst >= VectorRegisters || inst.a >= VectorRegisters ||
+        const Word width = wide ? 2 : 1;
+        const Word operands = width * (cmp ? 2 : 1);
+        if (inst.dst > VectorRegisters - operands || inst.a >= VectorRegisters ||
             inst.b > ScalarRegisters - 4 || inst.imm >= (1u << 18) ||
-            (!atomic && inst.imm > 8191) || (atomic && static_cast<Word>(fn) > 12) ||
-            (cmp && inst.dst + 1 >= VectorRegisters)) {
+            (!atomic && inst.imm > 8191) || (atomic && fn > AtomicFunction::Dec)) {
             return Status::InvalidProgram;
         }
         const Mask active = wave.exec;
@@ -1300,29 +1303,37 @@ private:
         auto& buffer = *found;
         const bool indexed = (inst.imm & 4096u) != 0;
         const Word stride = (descriptor[1] >> 16) & 0x3fffu;
-        if ((indexed && (stride == 0 || stride % 4 || (inst.imm & 4095u) + 4 > stride)) ||
+        if ((indexed && (stride == 0 || stride % 4 || (inst.imm & 4095u) + width * 4 > stride)) ||
             (!indexed && stride != 0)) {
             return Status::InvalidProgram;
         }
-        if ((wave.vector_defined[inst.a] & active) != active ||
-            (!read && (wave.vector_defined[inst.dst] & active) != active) ||
-            (cmp && (wave.vector_defined[inst.dst + 1] & active) != active)) {
+        if (wide && descriptor[0] % 8)
+            return Status::MemoryFault;
+        if ((wave.vector_defined[inst.a] & active) != active) {
             return Status::UndefinedInput;
         }
+        if (!read)
+            for (Word k = 0; k < operands; ++k)
+                if ((wave.vector_defined[inst.dst + k] & active) != active)
+                    return Status::UndefinedInput;
+        const auto read_value = [&](Word reg, Word lane) -> Mask {
+            return Mask{wave.vgpr[reg][lane]} | (wide ? Mask{wave.vgpr[reg + 1][lane]} << 32 : 0);
+        };
         std::array<std::size_t, Width> addresses{};
-        std::array<Word, Width> values{}, comparisons{};
+        std::array<Mask, Width> values{}, comparisons{};
         for (unsigned lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
             const Mask offset =
                 Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) + (inst.imm & 4095u);
-            if (offset > 0xffffffffu || offset % 4 || offset / 4 >= buffer.data.size())
+            if (offset > 0xffffffffu || offset % (width * 4) || offset / 4 > buffer.data.size() ||
+                width > buffer.data.size() - offset / 4)
                 return Status::MemoryFault;
             addresses[lane] = static_cast<std::size_t>(offset / 4);
             if (!read)
-                values[lane] = wave.vgpr[inst.dst][lane];
+                values[lane] = read_value(inst.dst, lane);
             if (cmp)
-                comparisons[lane] = wave.vgpr[inst.dst + 1][lane];
+                comparisons[lane] = read_value(inst.dst + width, lane);
         }
         if (!read && !atomic) {
             for (unsigned lane = 0; lane < Width; ++lane) {
@@ -1341,13 +1352,24 @@ private:
             auto& word = buffer.data[addresses[lane]];
             if (read)
                 wave.SetVector(inst.dst, lane, word);
-            else if (atomic) {
+            else if (wide) {
+                auto& upper = buffer.data[addresses[lane] + 1];
+                const Mask old = word | (Mask{upper} << 32);
+                const Mask value = AtomicValue64(fn, old, values[lane], comparisons[lane]);
+                word = static_cast<Word>(value);
+                upper = static_cast<Word>(value >> 32);
+                if (rtn) {
+                    wave.SetVector(inst.dst, lane, static_cast<Word>(old));
+                    wave.SetVector(inst.dst + 1, lane, static_cast<Word>(old >> 32));
+                }
+            } else if (atomic) {
                 const Word old = word;
-                word = AtomicValue(fn, old, values[lane], comparisons[lane]);
+                word = AtomicValue(fn, old, static_cast<Word>(values[lane]),
+                                   static_cast<Word>(comparisons[lane]));
                 if (rtn)
                     wave.SetVector(inst.dst, lane, old);
             } else
-                word = values[lane];
+                word = static_cast<Word>(values[lane]);
         }
         ++wave.pc;
         return Status::Advanced;

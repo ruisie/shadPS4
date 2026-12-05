@@ -2651,7 +2651,20 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::BUFFER_ATOMIC_OR:
         case Opcode::BUFFER_ATOMIC_XOR:
         case Opcode::BUFFER_ATOMIC_INC:
-        case Opcode::BUFFER_ATOMIC_DEC: {
+        case Opcode::BUFFER_ATOMIC_DEC:
+        case Opcode::BUFFER_ATOMIC_SWAP_X2:
+        case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
+        case Opcode::BUFFER_ATOMIC_ADD_X2:
+        case Opcode::BUFFER_ATOMIC_SUB_X2:
+        case Opcode::BUFFER_ATOMIC_SMIN_X2:
+        case Opcode::BUFFER_ATOMIC_UMIN_X2:
+        case Opcode::BUFFER_ATOMIC_SMAX_X2:
+        case Opcode::BUFFER_ATOMIC_UMAX_X2:
+        case Opcode::BUFFER_ATOMIC_AND_X2:
+        case Opcode::BUFFER_ATOMIC_OR_X2:
+        case Opcode::BUFFER_ATOMIC_XOR_X2:
+        case Opcode::BUFFER_ATOMIC_INC_X2:
+        case Opcode::BUFFER_ATOMIC_DEC_X2: {
             const auto& buf = inst.control.mubuf;
             const auto soffset = Immediate(inst.src[3]);
             const Word sharp = inst.src[2].code * 4;
@@ -2659,6 +2672,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
             const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
+            const bool wide = inst.opcode >= Opcode::BUFFER_ATOMIC_SWAP_X2 &&
+                              inst.opcode <= Opcode::BUFFER_ATOMIC_DEC_X2;
             if (offchip && sharp == offchip->descriptor_sgpr) {
                 const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORD;
                 const bool scalar_ok =
@@ -2756,52 +2771,67 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (atomic) {
                 switch (inst.opcode) {
                 case Opcode::BUFFER_ATOMIC_SWAP:
+                case Opcode::BUFFER_ATOMIC_SWAP_X2:
                     fn = AtomicFunction::Swap;
                     break;
                 case Opcode::BUFFER_ATOMIC_CMPSWAP:
+                case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
                     fn = AtomicFunction::CmpSwap;
                     break;
                 case Opcode::BUFFER_ATOMIC_ADD:
+                case Opcode::BUFFER_ATOMIC_ADD_X2:
                     fn = AtomicFunction::Add;
                     break;
                 case Opcode::BUFFER_ATOMIC_SUB:
+                case Opcode::BUFFER_ATOMIC_SUB_X2:
                     fn = AtomicFunction::Sub;
                     break;
                 case Opcode::BUFFER_ATOMIC_SMIN:
+                case Opcode::BUFFER_ATOMIC_SMIN_X2:
                     fn = AtomicFunction::MinS;
                     break;
                 case Opcode::BUFFER_ATOMIC_UMIN:
+                case Opcode::BUFFER_ATOMIC_UMIN_X2:
                     fn = AtomicFunction::MinU;
                     break;
                 case Opcode::BUFFER_ATOMIC_SMAX:
+                case Opcode::BUFFER_ATOMIC_SMAX_X2:
                     fn = AtomicFunction::MaxS;
                     break;
                 case Opcode::BUFFER_ATOMIC_UMAX:
+                case Opcode::BUFFER_ATOMIC_UMAX_X2:
                     fn = AtomicFunction::MaxU;
                     break;
                 case Opcode::BUFFER_ATOMIC_AND:
+                case Opcode::BUFFER_ATOMIC_AND_X2:
                     fn = AtomicFunction::And;
                     break;
                 case Opcode::BUFFER_ATOMIC_OR:
+                case Opcode::BUFFER_ATOMIC_OR_X2:
                     fn = AtomicFunction::Or;
                     break;
                 case Opcode::BUFFER_ATOMIC_XOR:
+                case Opcode::BUFFER_ATOMIC_XOR_X2:
                     fn = AtomicFunction::Xor;
                     break;
                 case Opcode::BUFFER_ATOMIC_INC:
+                case Opcode::BUFFER_ATOMIC_INC_X2:
                     fn = AtomicFunction::Inc;
                     break;
                 case Opcode::BUFFER_ATOMIC_DEC:
+                case Opcode::BUFFER_ATOMIC_DEC_X2:
                     fn = AtomicFunction::Dec;
                     break;
                 default:
                     return bad();
                 }
-                if (fn == AtomicFunction::CmpSwap && b.code + 1 >= VectorRegisters)
+                const Word operands = (wide ? 2u : 1u) * (fn == AtomicFunction::CmpSwap ? 2u : 1u);
+                if (b.code > VectorRegisters - operands)
                     return bad();
                 flags |= (static_cast<Mask>(fn) << 13) | (buf.glc ? 1u << 17 : 0u);
             }
-            op = {atomic  ? Op::BufferAtomic32
+            op = {wide    ? Op::BufferAtomic64
+                  : atomic ? Op::BufferAtomic32
                   : write ? Op::BufferWrite32
                           : Op::BufferRead32,
                   b.code, a.code, sharp, flags};

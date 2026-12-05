@@ -392,6 +392,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::ImageAtomic2D:
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
+        case Op::BufferAtomic64:
             return false;
         case Op::LdsRead32:
             if (local == LocalMemoryAccess::None)

@@ -45,6 +45,7 @@ const uint GEOMETRY_READ = 57u, GEOMETRY_EMIT = 58u;
 const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 61u;
 const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u, FLOAT64_DIVIDE = 69u;
 const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u, FLOAT_CLASS = 74u;
+const uint BUFFER_ATOMIC64 = 75u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -329,12 +330,15 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
 }
 
 uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
-    bool read = op == BUFFER_READ, atom = op == BUFFER_ATOMIC;
+    bool wide = op == BUFFER_ATOMIC64;
+    bool read = op == BUFFER_READ, atom = op == BUFFER_ATOMIC || wide;
     uint fn = (imm.x >> 13u) & 15u;
     bool cmp = atom && fn == 1u, rtn = atom && (imm.x & (1u << 17u)) != 0u;
-    if (params.buffer_words == 0u || dst >= 256u || a >= 256u || b > 124u ||
+    uint width = wide ? 2u : 1u;
+    uint operands = width * (cmp ? 2u : 1u);
+    if (params.buffer_words == 0u || dst > 256u - operands || a >= 256u || b > 124u ||
         imm.y != 0u || imm.x >= (1u << 18u) || (!atom && imm.x > 8191u) ||
-        (atom && fn > 12u) || (cmp && dst >= 255u)) return INVALID;
+        (atom && fn > 12u)) return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
     uint selected = 0xffffffffu;
@@ -351,11 +355,15 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if(first>params.buffer_words || count>params.buffer_words-first) return INVALID;
     bool indexed=(imm.x&4096u)!=0u;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
-    if ((indexed && (stride==0u || (stride&3u)!=0u || (imm.x&4095u)+4u>stride)) ||
+    if ((indexed && (stride==0u || (stride&3u)!=0u || (imm.x&4095u)+width*4u>stride)) ||
         (!indexed && stride!=0u)) return INVALID;
-    if (!defined_mask(base,a,exec_mask) || (!read && !defined_mask(base,dst,exec_mask)) ||
-        (cmp && !defined_mask(base,dst+1u,exec_mask))) return UNDEFINED_INPUT;
-    uint addresses[64], values[64], comparisons[64];
+    if (wide && (words[selected] & 7u) != 0u) return MEMORY_FAULT;
+    if (!defined_mask(base,a,exec_mask)) return UNDEFINED_INPUT;
+    if (!read)
+        for (uint k = 0u; k < operands; ++k)
+            if (!defined_mask(base, dst + k, exec_mask)) return UNDEFINED_INPUT;
+    uint addresses[64];
+    uvec2 values[64], comparisons[64];
     uint offset=imm.x&4095u;
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(exec_mask,lane)) continue;
@@ -366,17 +374,21 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         }
         if(address>0xffffffffu-offset) return MEMORY_FAULT;
         address+=offset;
-        if((address&3u)!=0u || address/4u>=count) return MEMORY_FAULT;
+        if (address % (width * 4u) != 0u || address / 4u > count ||
+            width > count - address / 4u) return MEMORY_FAULT;
         addresses[lane]=first+address/4u;
-        if(!read) values[lane]=read_v(base,dst,lane);
-        comparisons[lane]=cmp?read_v(base,dst+1u,lane):0u;
+        if (!read)
+            values[lane] = uvec2(read_v(base, dst, lane), wide ? read_v(base, dst + 1u, lane) : 0u);
+        if (cmp)
+            comparisons[lane] = uvec2(read_v(base, dst + width, lane),
+                                      wide ? read_v(base, dst + width + 1u, lane) : 0u);
     }
     if(!read && !atom) {
         for(uint lane=0u;lane<64u;++lane) {
             if(!lane_set(exec_mask,lane)) continue;
             for(uint other=0u;other<lane;++other) {
                 if(lane_set(exec_mask,other) && addresses[other]==addresses[lane] &&
-                   values[other]!=values[lane]) return CONFLICTING_WRITES;
+                   values[other].x!=values[lane].x) return CONFLICTING_WRITES;
             }
         }
     }
@@ -384,11 +396,20 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         if(!lane_set(exec_mask,lane)) continue;
         uint address=buffer_data+addresses[lane];
         if(read) write_v(base,dst,lane,words[address]);
-        else if(atom) {
+        else if (wide) {
+            uvec2 old = uvec2(words[address], words[address + 1u]);
+            uvec2 value = atomic_pair(fn, old, values[lane], cmp ? comparisons[lane] : uvec2(0u));
+            words[address] = value.x;
+            words[address + 1u] = value.y;
+            if (rtn) {
+                write_v(base, dst, lane, old.x);
+                write_v(base, dst + 1u, lane, old.y);
+            }
+        } else if(atom) {
             uint old=words[address];
-            words[address]=atomic_value(fn,old,values[lane],comparisons[lane]);
+            words[address]=atomic_value(fn,old,values[lane].x,cmp ? comparisons[lane].x : 0u);
             if(rtn) write_v(base,dst,lane,old);
-        } else words[address]=values[lane];
+        } else words[address]=values[lane].x;
     }
     return ADVANCED;
 }
@@ -2698,7 +2719,8 @@ uint step_wave(uint w) {
     }
     case BUFFER_READ:
     case BUFFER_WRITE:
-    case BUFFER_ATOMIC: {
+    case BUFFER_ATOMIC:
+    case BUFFER_ATOMIC64: {
         uint status = step_buffer(base, exec_mask, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
         break;
@@ -3011,7 +3033,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 66u || buffer_count > 32u ||
+    if (params.version != 67u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

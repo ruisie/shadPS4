@@ -2276,6 +2276,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
                inst.op == V::Op::LdsWrite32 || inst.op == V::Op::LdsWideAccess ||
                inst.op == V::Op::LdsTransfer || inst.op == V::Op::BufferAtomic32 ||
+               inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
     });
     if (!wave_sensitive || std::ranges::any_of(compiled.code, [](const auto& inst) {
@@ -2335,12 +2336,16 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                         : sharp.stride != 0)
                     return false;
             }
-            if ((inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
-                 inst.op == V::Op::BufferAtomic32) &&
-                inst.b == sgpr &&
-                ((inst.imm & 4096u) ? sharp.stride == 0 || (inst.imm & 4095u) + 4 > sharp.stride
-                                    : sharp.stride != 0)) {
-                return false;
+            if (inst.b == sgpr &&
+                (inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
+                 inst.op == V::Op::BufferAtomic32 || inst.op == V::Op::BufferAtomic64)) {
+                const bool wide = inst.op == V::Op::BufferAtomic64;
+                const u32 width = wide ? 8 : 4;
+                if ((wide && sharp.base_address % 8) ||
+                    ((inst.imm & 4096u)
+                         ? sharp.stride == 0 || (inst.imm & 4095u) + width > sharp.stride
+                         : sharp.stride != 0))
+                    return false;
             }
         }
         const bool written = (compiled.write_buffer_mask & (1u << slot)) != 0;
