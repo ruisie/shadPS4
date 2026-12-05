@@ -2346,9 +2346,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                 return false;
             if (inst.op == V::Op::BufferTransfer && inst.b == sgpr) {
                 const u32 width = 1u + ((inst.imm >> 13) & 3u);
-                if ((inst.imm & 4096u)
-                        ? sharp.stride == 0 || (inst.imm & 4095u) + width * 4 > sharp.stride
-                        : sharp.stride != 0)
+                if (!V::BufferAddress{inst.imm}.ValidStride(sharp.stride, width * 4))
                     return false;
             }
             if (inst.b == sgpr &&
@@ -2357,9 +2355,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                 const bool wide = inst.op == V::Op::BufferAtomic64;
                 const u32 width = wide ? 8 : 4;
                 if ((wide && sharp.base_address % 8) ||
-                    ((inst.imm & 4096u)
-                         ? sharp.stride == 0 || (inst.imm & 4095u) + width > sharp.stride
-                         : sharp.stride != 0))
+                    !V::BufferAddress{inst.imm}.ValidStride(sharp.stride, width))
                     return false;
             }
         }

@@ -350,3 +350,13 @@ The differential runner exercises standalone wave and stage cases with both
 kernels. Integrated graphics draws use the serial kernel bound by the
 experimental renderer. Resource-backed draws using the cooperative kernel
 still need a separate correctness investigation.
+
+## Raw buffer addressing
+
+ABI 69 carries the MUBUF scalar byte offset from an inline constant, SGPR or M0.
+The admitted raw buffer loads, stores and integer atomics support combined index
+and vector offset, as well as an address with no vector operand. Both executors
+check the record and the final byte address before applying any lane effects.
+The normal dispatch keeps its snapshot and writeback rules. Unaligned accesses,
+record crossings, out-of-snapshot accesses and ADDR64 still require fallback.
+See [Sea Islands buffer addressing, section 8.1.5](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=66).

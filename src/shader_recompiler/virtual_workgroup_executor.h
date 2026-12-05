@@ -127,6 +127,71 @@ struct RawBufferView {
     ResourceKind kind = ResourceKind::Buffer;
 };
 
+struct BufferAddress {
+    static constexpr Word Indexed = 1u << 12;
+    static constexpr Word VectorOffset = 1u << 18;
+    static constexpr Word NoVector = 1u << 19;
+    static constexpr Word ScalarRegister = 1u << 20;
+    static constexpr Word OffsetM0 = 2u << 20;
+    static constexpr Word ControlLimit = 4u << 20;
+
+    explicit BufferAddress(Mask encoding)
+        : control{static_cast<Word>(encoding)}, scalar{static_cast<Word>(encoding >> 32)} {}
+
+    bool IsIndexed() const { return control & Indexed; }
+    bool HasVectorOffset() const { return control & VectorOffset; }
+    bool HasVector() const { return !(control & NoVector); }
+    Word Offset() const { return control & 4095u; }
+
+    bool Valid(Word reg) const {
+        const Word kind = control & (ScalarRegister | OffsetM0);
+        return control < ControlLimit && kind != (ScalarRegister | OffsetM0) &&
+               (kind != ScalarRegister || scalar < ScalarRegisters) &&
+               (kind != OffsetM0 || scalar == 0) &&
+               (HasVector() ? reg < VectorRegisters - Word(HasVectorOffset()) : reg == 0) &&
+               (!HasVectorOffset() || (HasVector() && IsIndexed())) &&
+               (!IsIndexed() || HasVector());
+    }
+
+    bool ValidStride(Word stride, Word bytes) const {
+        return IsIndexed() ? stride && !(stride % 4) && Offset() + bytes <= stride : !stride;
+    }
+
+    bool Defined(const WaveState& wave, Word reg, Mask active) const {
+        if ((control & ScalarRegister) && !wave.scalar_defined[scalar])
+            return false;
+        if ((control & OffsetM0) && !wave.m0_defined)
+            return false;
+        return (!HasVector() || (wave.vector_defined[reg] & active) == active) &&
+               (!HasVectorOffset() || (wave.vector_defined[reg + 1] & active) == active);
+    }
+
+    std::optional<Word> ByteOffset(const WaveState& wave, Word reg, Word lane, Word stride,
+                                   Word bytes, Word alignment = 4) const {
+        const Word base = (control & ScalarRegister) ? wave.sgpr[scalar]
+                          : (control & OffsetM0)     ? wave.m0
+                                                     : scalar;
+        Mask offset = Offset();
+        if (HasVectorOffset()) {
+            offset += wave.vgpr[reg + 1][lane];
+        } else if (HasVector() && !IsIndexed()) {
+            offset += wave.vgpr[reg][lane];
+        }
+        if (IsIndexed()) {
+            if (offset + bytes > stride)
+                return std::nullopt;
+            offset += Mask{wave.vgpr[reg][lane]} * stride;
+        }
+        offset += base;
+        if (offset > std::numeric_limits<Word>::max() || offset % alignment != 0)
+            return std::nullopt;
+        return static_cast<Word>(offset);
+    }
+
+    Word control;
+    Word scalar;
+};
+
 class WorkgroupState {
 public:
     static constexpr unsigned MaxInvocations = 1024;
@@ -1172,12 +1237,12 @@ private:
         const bool store = !scalar && (inst.imm & 32768u);
         const Word width = scalar ? inst.imm & 31u : 1u + ((inst.imm >> 13) & 3u);
         const bool reg_offset = scalar && (inst.imm & 32u);
-        const bool indexed = !scalar && (inst.imm & 4096u);
+        const BufferAddress address{inst.imm};
         if (inst.b > ScalarRegisters - 4 || buffers.empty() ||
             (scalar ? inst.imm >= 64 || !width || width > 16 || (width & (width - 1)) ||
                           inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
-                    : inst.imm >= 65536 || inst.a >= VectorRegisters ||
+                    : (address.control & (3u << 16)) || !address.Valid(inst.a) ||
                           inst.dst > VectorRegisters - width))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -1215,10 +1280,9 @@ private:
             ++wave.pc;
             return Status::Advanced;
         }
-        const Word offset = inst.imm & 4095u;
-        if (indexed ? stride == 0 || stride % 4 || offset + width * 4 > stride : stride != 0)
+        if (!address.ValidStride(stride, width * 4))
             return Status::InvalidProgram;
-        if ((wave.vector_defined[inst.a] & active) != active)
+        if (!address.Defined(wave, inst.a, active))
             return Status::UndefinedInput;
         if (store)
             for (Word k = 0; k < width; ++k)
@@ -1229,11 +1293,10 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Mask byte = Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) + offset;
-            if (byte > 0xffffffffu || byte % 4 || byte / 4 > data.size() ||
-                width > data.size() - byte / 4)
+            const auto byte = address.ByteOffset(wave, inst.a, lane, stride, width * 4);
+            if (!byte || *byte / 4 > data.size() || width > data.size() - *byte / 4)
                 return Status::MemoryFault;
-            addresses[lane] = static_cast<Word>(byte / 4);
+            addresses[lane] = *byte / 4;
             for (Word k = 0; k < width; ++k)
                 values[lane][k] = store ? wave.vgpr[inst.dst + k][lane] : data[addresses[lane] + k];
         }
@@ -1278,9 +1341,10 @@ private:
         const bool rtn = atomic && (inst.imm & (1u << 17));
         const Word width = wide ? 2 : 1;
         const Word operands = width * (cmp ? 2 : 1);
-        if (inst.dst > VectorRegisters - operands || inst.a >= VectorRegisters ||
-            inst.b > ScalarRegisters - 4 || inst.imm >= (1u << 18) ||
-            (!atomic && inst.imm > 8191) || (atomic && fn > AtomicFunction::Dec)) {
+        const BufferAddress address{inst.imm};
+        if (inst.dst > VectorRegisters - operands || !address.Valid(inst.a) ||
+            inst.b > ScalarRegisters - 4 || (!atomic && (address.control & (31u << 13))) ||
+            (atomic && fn > AtomicFunction::Dec)) {
             return Status::InvalidProgram;
         }
         const Mask active = wave.exec;
@@ -1301,15 +1365,13 @@ private:
         if (found == buffers.end())
             return Status::MemoryFault;
         auto& buffer = *found;
-        const bool indexed = (inst.imm & 4096u) != 0;
         const Word stride = (descriptor[1] >> 16) & 0x3fffu;
-        if ((indexed && (stride == 0 || stride % 4 || (inst.imm & 4095u) + width * 4 > stride)) ||
-            (!indexed && stride != 0)) {
+        if (!address.ValidStride(stride, width * 4)) {
             return Status::InvalidProgram;
         }
         if (wide && descriptor[0] % 8)
             return Status::MemoryFault;
-        if ((wave.vector_defined[inst.a] & active) != active) {
+        if (!address.Defined(wave, inst.a, active)) {
             return Status::UndefinedInput;
         }
         if (!read)
@@ -1324,12 +1386,10 @@ private:
         for (unsigned lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Mask offset =
-                Mask{wave.vgpr[inst.a][lane]} * (indexed ? stride : 1) + (inst.imm & 4095u);
-            if (offset > 0xffffffffu || offset % (width * 4) || offset / 4 > buffer.data.size() ||
-                width > buffer.data.size() - offset / 4)
+            const auto byte = address.ByteOffset(wave, inst.a, lane, stride, width * 4, width * 4);
+            if (!byte || *byte / 4 > buffer.data.size() || width > buffer.data.size() - *byte / 4)
                 return Status::MemoryFault;
-            addresses[lane] = static_cast<std::size_t>(offset / 4);
+            addresses[lane] = *byte / 4;
             if (!read)
                 values[lane] = read_value(inst.dst, lane);
             if (cmp)

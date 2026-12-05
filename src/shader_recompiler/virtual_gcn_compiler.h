@@ -135,6 +135,33 @@ struct EncodedOperand {
     Word value;
 };
 
+inline std::optional<Mask> EncodeBufferAddress(const Gcn::InstControlMUBUF& control,
+                                               const Gcn::InstOperand& vector,
+                                               const Gcn::InstOperand& scalar) {
+    const bool indexed = control.idxen;
+    const bool offset = control.offen;
+    if ((indexed || offset) && !Vector(vector))
+        return std::nullopt;
+    const Word reg = indexed || offset ? vector.code : 0;
+    Mask flags = control.offset | (indexed ? BufferAddress::Indexed : 0u);
+    if (indexed && offset)
+        flags |= BufferAddress::VectorOffset;
+    if (!indexed && !offset)
+        flags |= BufferAddress::NoVector;
+
+    if (Scalar(scalar)) {
+        flags |= BufferAddress::ScalarRegister | (Mask{scalar.code} << 32);
+    } else if (Plain(scalar) && scalar.field == Gcn::OperandField::M0) {
+        flags |= BufferAddress::OffsetM0;
+    } else if (auto immediate = Immediate(scalar);
+               immediate && scalar.field != Gcn::OperandField::LiteralConst) {
+        flags |= Mask{*immediate} << 32;
+    } else {
+        return std::nullopt;
+    }
+    return BufferAddress{flags}.Valid(reg) ? std::optional{flags} : std::nullopt;
+}
+
 inline std::optional<EncodedOperand> EncodeOperand(const Gcn::InstOperand& op, bool vector) {
     if (Scalar(op))
         return EncodedOperand{OperandKind::Scalar, op.code};
@@ -2477,9 +2504,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           (Mask{factor->offset_sgpr} << 14)};
                 break;
             }
-            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen || buf.addr64 ||
-                buf.lds || buf.tfe || buf.glc || buf.slc || !Vector(a) || !Vector(b) ||
-                !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 || !soffset || *soffset ||
+            const auto address = EncodeBufferAddress(buf, a, inst.src[3]);
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
+                buf.glc || buf.slc || !address || !Vector(b) ||
+                !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 ||
                 count < 2 || count > 4 || b.code + count > VectorRegisters)
                 return bad();
             if (!result.raw_buffer_sgpr)
@@ -2488,8 +2516,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.writes_buffer |= store;
             if (store)
                 result.write_buffer_mask |= 1u << (sharp / 4);
-            op = {Op::BufferTransfer, b.code, a.code, sharp,
-                  Word(buf.offset) | (buf.idxen ? 4096u : 0u) | ((count - 1) << 13) |
+            op = {Op::BufferTransfer, b.code, buf.idxen || buf.offen ? a.code : 0, sharp,
+                  *address | ((count - 1) << 13) |
                       (store ? 32768u : 0u)};
             break;
         }
@@ -2755,9 +2783,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       Mask{buf.offset} | (Mask{factor->offset_sgpr} << 14)};
                 break;
             }
-            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.idxen == buf.offen || buf.addr64 ||
-                buf.lds || buf.tfe || (!atomic && buf.glc) || buf.slc || !Vector(a) || !Vector(b) ||
-                !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 || !soffset || *soffset != 0)
+            const auto address = EncodeBufferAddress(buf, a, inst.src[3]);
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
+                (!atomic && buf.glc) || buf.slc || !address || !Vector(b) ||
+                !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4)
                 return bad();
             if (!result.raw_buffer_sgpr)
                 result.raw_buffer_sgpr = sharp;
@@ -2766,7 +2795,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.buffer_mask |= 1u << (sharp / 4);
             if (write)
                 result.write_buffer_mask |= 1u << (sharp / 4);
-            Mask flags = Mask{buf.offset} | (buf.idxen ? 4096u : 0u);
+            Mask flags = *address;
             AtomicFunction fn{};
             if (atomic) {
                 switch (inst.opcode) {
@@ -2834,7 +2863,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   : atomic ? Op::BufferAtomic32
                   : write ? Op::BufferWrite32
                           : Op::BufferRead32,
-                  b.code, a.code, sharp, flags};
+                  b.code, buf.idxen || buf.offen ? a.code : 0, sharp, flags};
             break;
         }
         case Opcode::EXP: {

@@ -356,6 +356,59 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     return ADVANCED;
 }
 
+const uint BUFFER_INDEXED = 1u << 12u;
+const uint BUFFER_VECTOR_OFFSET = 1u << 18u;
+const uint BUFFER_NO_VECTOR = 1u << 19u;
+
+bool buffer_address_valid(uvec2 imm, uint a) {
+    uint kind = (imm.x >> 20u) & 3u;
+    bool indexed = (imm.x & BUFFER_INDEXED) != 0u;
+    bool offset = (imm.x & BUFFER_VECTOR_OFFSET) != 0u;
+    bool vector_address = (imm.x & BUFFER_NO_VECTOR) == 0u;
+    return imm.x < (1u << 22u) && kind != 3u && (kind != 1u || imm.y < 128u) &&
+           (kind != 2u || imm.y == 0u) &&
+           (vector_address ? a < 256u - uint(offset) : a == 0u) &&
+           (!offset || (vector_address && indexed)) && (!indexed || vector_address);
+}
+
+bool buffer_stride_valid(uint control, uint stride, uint bytes) {
+    if ((control & BUFFER_INDEXED) == 0u) return stride == 0u;
+    return stride != 0u && (stride & 3u) == 0u && (control & 4095u) + bytes <= stride;
+}
+
+bool buffer_address_defined(uint base, uint a, uvec2 imm, uvec2 mask) {
+    uint kind = (imm.x >> 20u) & 3u;
+    if (kind == 1u && !s_defined(base, imm.y)) return false;
+    if (kind == 2u && words[base + M0_DEFINED] == 0u) return false;
+    return ((imm.x & BUFFER_NO_VECTOR) != 0u || defined_mask(base, a, mask)) &&
+           ((imm.x & BUFFER_VECTOR_OFFSET) == 0u || defined_mask(base, a + 1u, mask));
+}
+
+uint buffer_scalar_base(uint base, uvec2 imm) {
+    uint kind = (imm.x >> 20u) & 3u;
+    if (kind == 1u) return words[base + SGPR + imm.y];
+    if (kind == 2u) return words[base + M0];
+    return imm.y;
+}
+
+bool buffer_byte_address(uint base, uint a, uint lane, uint control, uint stride,
+                         uint scalar_base, uint bytes, out uint address) {
+    address = 0u;
+    bool indexed = (control & BUFFER_INDEXED) != 0u;
+    uint vector_value = (control & BUFFER_NO_VECTOR) == 0u ? read_v(base, a, lane) : 0u;
+    uint offset = control & 4095u;
+    uint extra = (control & BUFFER_VECTOR_OFFSET) != 0u ? read_v(base, a + 1u, lane)
+                 : indexed ? 0u : vector_value;
+    if (extra > 0xffffffffu - offset) return false;
+    offset += extra;
+    if (indexed && (offset > stride || bytes > stride - offset)) return false;
+    if (scalar_base > 0xffffffffu - offset) return false;
+    offset += scalar_base;
+    if (indexed && vector_value > (0xffffffffu - offset) / stride) return false;
+    address = indexed ? offset + vector_value * stride : offset;
+    return true;
+}
+
 uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool wide = op == BUFFER_ATOMIC64;
     bool read = op == BUFFER_READ, atom = op == BUFFER_ATOMIC || wide;
@@ -363,8 +416,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     bool cmp = atom && fn == 1u, rtn = atom && (imm.x & (1u << 17u)) != 0u;
     uint width = wide ? 2u : 1u;
     uint operands = width * (cmp ? 2u : 1u);
-    if (params.buffer_words == 0u || dst > 256u - operands || a >= 256u || b > 124u ||
-        imm.y != 0u || imm.x >= (1u << 18u) || (!atom && imm.x > 8191u) ||
+    if (params.buffer_words == 0u || dst > 256u - operands || b > 124u ||
+        !buffer_address_valid(imm, a) || (!atom && (imm.x & (31u << 13u)) != 0u) ||
         (atom && fn > 12u)) return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
@@ -380,28 +433,21 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if(selected==0xffffffffu) return MEMORY_FAULT;
     uint first=words[selected+4u], count=words[selected+5u];
     if(first>params.buffer_words || count>params.buffer_words-first) return INVALID;
-    bool indexed=(imm.x&4096u)!=0u;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
-    if ((indexed && (stride==0u || (stride&3u)!=0u || (imm.x&4095u)+width*4u>stride)) ||
-        (!indexed && stride!=0u)) return INVALID;
+    if (!buffer_stride_valid(imm.x, stride, width * 4u)) return INVALID;
     if (wide && (words[selected] & 7u) != 0u) return MEMORY_FAULT;
-    if (!defined_mask(base,a,exec_mask)) return UNDEFINED_INPUT;
+    if (!buffer_address_defined(base, a, imm, exec_mask)) return UNDEFINED_INPUT;
     if (!read)
         for (uint k = 0u; k < operands; ++k)
             if (!defined_mask(base, dst + k, exec_mask)) return UNDEFINED_INPUT;
     uint addresses[64];
     uvec2 values[64], comparisons[64];
-    uint offset=imm.x&4095u;
+    uint scalar_base = buffer_scalar_base(base, imm);
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(exec_mask,lane)) continue;
-        uint address=read_v(base,a,lane);
-        if(indexed) {
-            if(address>(0xffffffffu-offset)/stride) return MEMORY_FAULT;
-            address*=stride;
-        }
-        if(address>0xffffffffu-offset) return MEMORY_FAULT;
-        address+=offset;
-        if (address % (width * 4u) != 0u || address / 4u > count ||
+        uint address;
+        if (!buffer_byte_address(base, a, lane, imm.x, stride, scalar_base, width * 4u, address) ||
+            address % (width * 4u) != 0u || address / 4u > count ||
             width > count - address / 4u) return MEMORY_FAULT;
         addresses[lane]=first+address/4u;
         if (!read)
@@ -463,11 +509,11 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
 uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uvec2 imm) {
     bool scalar=op==SCALAR_BUFFER_READ,store=!scalar&&(imm.x&32768u)!=0u;
     uint width=scalar?imm.x&31u:1u+((imm.x>>13u)&3u);
-    bool reg_offset=scalar&&(imm.x&32u)!=0u,indexed=!scalar&&(imm.x&4096u)!=0u;
-    if(b>124u||params.buffer_words==0u||imm.y!=0u||
-       (scalar?(imm.x>=64u||width==0u||width>16u||(width&(width-1u))!=0u||
+    bool reg_offset=scalar&&(imm.x&32u)!=0u;
+    if(b>124u||params.buffer_words==0u||
+       (scalar?(imm.y!=0u||imm.x>=64u||width==0u||width>16u||(width&(width-1u))!=0u||
                 dst>128u-width||(reg_offset&&a>=128u)):
-               (imm.x>=65536u||a>=256u||dst>256u-width)))return INVALID;
+               ((imm.x&(3u<<16u))!=0u||!buffer_address_valid(imm,a)||dst>256u-width)))return INVALID;
     if(!scalar&&empty_mask(mask))return ADVANCED;
     for(uint k=0u;k<4u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
     uint selected=0xffffffffu;
@@ -491,19 +537,17 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         for(uint k=0u;k<width;++k)write_s(base,dst+k,words[buffer_data+first+offset+k]);
         return ADVANCED;
     }
-    uint offset=imm.x&4095u;
-    if(indexed?(stride==0u||(stride&3u)!=0u||offset+width*4u>stride):stride!=0u)
-        return INVALID;
-    if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
+    if (!buffer_stride_valid(imm.x, stride, width * 4u)) return INVALID;
+    if (!buffer_address_defined(base, a, imm, mask)) return UNDEFINED_INPUT;
     if(store)for(uint k=0u;k<width;++k)if(!defined_mask(base,dst+k,mask))return UNDEFINED_INPUT;
     uint addresses[64],values[256];
-    uint multiplier=indexed?stride:1u;
+    uint scalar_base = buffer_scalar_base(base, imm);
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(mask,lane))continue;
-        uint address=read_v(base,a,lane);
-        if(address>(0xffffffffu-offset)/multiplier)return MEMORY_FAULT;
-        address=address*multiplier+offset;
-        if((address&3u)!=0u||address/4u>count||width>count-address/4u)return MEMORY_FAULT;
+        uint address;
+        if (!buffer_byte_address(base, a, lane, imm.x, stride, scalar_base, width * 4u, address) ||
+            (address & 3u) != 0u || address / 4u > count || width > count - address / 4u)
+            return MEMORY_FAULT;
         addresses[lane]=first+address/4u;
         for(uint k=0u;k<width;++k)values[lane*4u+k]=store?read_v(base,dst+k,lane):
             words[buffer_data+addresses[lane]+k];
@@ -2878,7 +2922,7 @@ shared uint selected_wave;
 shared uint lane_predicate[64];
 shared uint lane_address[64], lane_value[64], lane_error[64], lane_writer[64];
 shared uvec2 lane_lds_value[64], lane_lds_compare[64];
-shared uint memory_first, memory_count, memory_stride;
+shared uint memory_first, memory_count, memory_stride, memory_scalar_base;
 
 void rendezvous() {
     memoryBarrierBuffer();
@@ -2934,15 +2978,16 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     uint fn = (imm.x >> 13u) & 15u;
     bool cmp = atom && fn == 1u;
     uint data_reg=lds?(read?dst:b):dst;
-    if(a>=256u||data_reg>=256u||imm.y!=0u)return INVALID;
+    if (data_reg >= 256u) return INVALID;
     if(lds) {
+        if (a >= 256u || imm.y != 0u) return INVALID;
         memory_first=lds_base;memory_count=params.lds_words;memory_stride=1u;
         if(!defined_mask(base,a,mask)||(!read&&!defined_mask(base,data_reg,mask)))
             return UNDEFINED_INPUT;
         return ADVANCED;
     }
-    if (params.buffer_words == 0u || b > 124u ||
-        (atom ? imm.x >= (1u << 18u) || fn > 12u : imm.x > 8191u) ||
+    if (params.buffer_words == 0u || b > 124u || !buffer_address_valid(imm, a) ||
+        (atom ? fn > 12u : (imm.x & (31u << 13u)) != 0u) ||
         (cmp && data_reg >= 255u)) return INVALID;
     if(empty_mask(mask))return ADVANCED;
     for(uint i=0u;i<4u;++i)if(!s_defined(base,b+i))return UNDEFINED_INPUT;
@@ -2957,13 +3002,12 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     uint first=words[selected+4u],count=words[selected+5u];
     if(first>params.buffer_words||count>params.buffer_words-first)return INVALID;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
-    bool indexed=(imm.x&4096u)!=0u;
-    if((indexed&&(stride==0u||(stride&3u)!=0u||(imm.x&4095u)+4u>stride))||
-       (!indexed&&stride!=0u))return INVALID;
-    if(!defined_mask(base,a,mask)||(!read&&!defined_mask(base,data_reg,mask)) ||
+    if (!buffer_stride_valid(imm.x, stride, 4u)) return INVALID;
+    if(!buffer_address_defined(base,a,imm,mask)||(!read&&!defined_mask(base,data_reg,mask)) ||
        (cmp && !defined_mask(base, data_reg + 1u, mask)))
         return UNDEFINED_INPUT;
-    memory_first=buffer_data+first;memory_count=count;memory_stride=indexed?stride:1u;
+    memory_first=buffer_data+first;memory_count=count;memory_stride=stride;
+    memory_scalar_base=buffer_scalar_base(base,imm);
     return ADVANCED;
 }
 
@@ -2982,19 +3026,24 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
     lane_error[lane]=ADVANCED;lane_writer[lane]=0u;
     lane_address[lane]=0u;lane_value[lane]=0u;
     if(lane_set(mask,lane)) {
-        uint address=read_v(base,a,lane);
-        uint offset=lds?imm.x:imm.x&4095u;
-        if(address>(0xffffffffu-offset)/memory_stride)lane_error[lane]=MEMORY_FAULT;
-        else {
-            address=address*memory_stride+offset;
-            if((address&3u)!=0u||address/4u>=memory_count)lane_error[lane]=MEMORY_FAULT;
-            else {
-                lane_address[lane]=memory_first+address/4u;
-                if(lds&&read&&words[lane_address[lane]+params.lds_words]!=15u)
-                    lane_error[lane]=UNDEFINED_INPUT;
-                else if(!read)lane_value[lane]=read_v(base,data_reg,lane);
-                if (cmp) lane_predicate[lane] = read_v(base, data_reg + 1u, lane);
-            }
+        uint address;
+        bool valid;
+        if (lds) {
+            uint lane_offset = read_v(base, a, lane);
+            valid = lane_offset <= 0xffffffffu - imm.x;
+            address = lane_offset + imm.x;
+        } else {
+            valid = buffer_byte_address(base, a, lane, imm.x, memory_stride,
+                                        memory_scalar_base, 4u, address);
+        }
+        if (!valid || (address & 3u) != 0u || address / 4u >= memory_count) {
+            lane_error[lane] = MEMORY_FAULT;
+        } else {
+            lane_address[lane] = memory_first + address / 4u;
+            if(lds&&read&&words[lane_address[lane]+params.lds_words]!=15u)
+                lane_error[lane]=UNDEFINED_INPUT;
+            else if(!read)lane_value[lane]=read_v(base,data_reg,lane);
+            if (cmp) lane_predicate[lane] = read_v(base, data_reg + 1u, lane);
         }
     }
     rendezvous();
@@ -3220,7 +3269,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 68u || buffer_count > 32u ||
+    if (params.version != 69u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
