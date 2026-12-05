@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vulkan/vulkan.h>
@@ -15,6 +16,15 @@ namespace Vulkan {
 class VirtualDepthWriteback {
 public:
     static constexpr std::uint32_t PreserveSample = 0xffffffffu;
+
+    static constexpr std::optional<std::uint32_t> EncodeSample(std::uint32_t previous,
+                                                               std::uint32_t next) {
+        if (next == previous)
+            return PreserveSample;
+        if (next == 0 || (next >= 0x00800000u && next <= 0x3f800000u))
+            return next;
+        return std::nullopt;
+    }
 
     VirtualDepthWriteback() = default;
     VirtualDepthWriteback(const VirtualDepthWriteback&) = delete;

@@ -19,8 +19,10 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/virtual_color_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth_samples_comp.h"
+#include "video_core/host_shaders/virtual_depth_write_frag.h"
 #include "video_core/host_shaders/virtual_fragment_merger_comp.h"
 #include "video_core/host_shaders/virtual_wave_cooperative_comp.h"
 #include "video_core/host_shaders/virtual_wave_reference_comp.h"
@@ -32,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_virtual_attachment_samples.h"
+#include "video_core/renderer_vulkan/vk_virtual_depth_writeback.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/texture_cache/image_view.h"
@@ -539,8 +542,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         (!instance.IsMultisampleStorageImageSupported() ||
          !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
                                      vk::FormatFeatureFlagBits2::eStorageImage) ||
-         db.depth_write_enable || db.stencil_enable || ds.z_export_enable ||
-         regs.depth_eqaa.ps_iter_samples || regs.depth_eqaa.max_anchor_samples != sample_log2 ||
+         (db.depth_write_enable && !instance.IsSampleRateShadingSupported()) || db.stencil_enable ||
+         ds.z_export_enable || regs.depth_eqaa.ps_iter_samples ||
+         regs.depth_eqaa.max_anchor_samples != sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
          regs.depth_eqaa.overrasterization_amount ||
          regs.depth_eqaa.enable_postz_overrasterization)) {
@@ -1699,6 +1703,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             texture_cache.UpdateImage(plane.id);
         }
     }
+    const auto writes_ms_depth = [multisampled](const Plane& plane) {
+        return multisampled && plane.write && plane.aspect == vk::ImageAspectFlagBits::eDepth;
+    };
     for (const auto& plane : planes) {
         const auto& image = texture_cache.GetImage(plane.id);
         const auto& expected = plane.expected;
@@ -1717,7 +1724,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             image.info.stencil_addr != expected.stencil_addr ||
             image.info.stencil_size != expected.stencil_size ||
             ((expected.props.has_stencil || multisampled) && !image.HasGpuValidData()) ||
-            (multisampled && !(image.backing->image.image_ci.usage & sample_image_usage)))
+            (multisampled && !(image.backing->image.image_ci.usage & sample_image_usage)) ||
+            (writes_ms_depth(plane) && !(image.backing->image.image_ci.usage &
+                                         vk::ImageUsageFlagBits::eDepthStencilAttachment)))
             return false;
     }
     auto sc = regs.GetCombinedScissor();
@@ -1775,6 +1784,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         std::unique_ptr<VirtualAttachmentSamples> kernel;
     };
     std::vector<SampleTransfer> transfers;
+    vk::UniqueImageView depth_target;
+    VirtualDepthWriteback depth_writeback;
     if (multisampled) {
         if ((pixels + 63) / 64 > limits.maxComputeWorkGroupCount[0])
             return false;
@@ -1803,6 +1814,24 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                     sample_slots * plane.bytes_per_pixel}))
                 return false;
             transfers.push_back({std::move(view), std::move(kernel)});
+            if (writes_ms_depth(plane)) {
+                const vk::ImageViewUsageCreateInfo depth_usage{
+                    .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment};
+                auto depth_view_info = view_info;
+                depth_view_info.pNext = &depth_usage;
+                auto [created, target] =
+                    instance.GetDevice().createImageViewUnique(depth_view_info);
+                if (created != vk::Result::eSuccess ||
+                    depth_writeback.Initialize(
+                        dev, get, limits, FS_TRI_VERT, VIRTUAL_DEPTH_WRITE_FRAG, {width, height},
+                        static_cast<VkSampleCountFlagBits>(sample_count)) != VK_SUCCESS ||
+                    !depth_writeback.BindBuffer(
+                        {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
+                         attachment.ref.offset + plane.offset,
+                         sample_slots * plane.bytes_per_pixel}))
+                    return false;
+                depth_target = std::move(target);
+            }
         }
     }
     const auto transfer_samples = [&](std::size_t index, bool upload) {
@@ -1879,7 +1908,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;
     }
-    // No failure-return path after attachment commit starts.
+    bool changed_ms_depth = false;
     for (const auto& plane : planes) {
         if (!plane.write)
             continue;
@@ -1887,7 +1916,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         for (u64 i = 0; i < sample_slots; ++i) {
             auto* dst = data + i * plane.bytes_per_pixel;
             const auto& sample = framebuffer[i];
-            if (plane.target == F::TargetCount + 1) {
+            if (writes_ms_depth(plane)) {
+                u32 previous;
+                std::memcpy(&previous, dst, sizeof(previous));
+                const auto depth = VirtualDepthWriteback::EncodeSample(previous, sample.depth);
+                if (!depth)
+                    return false;
+                changed_ms_depth |= *depth != VirtualDepthWriteback::PreserveSample;
+                std::memcpy(dst, &*depth, sizeof(*depth));
+            } else if (plane.target == F::TargetCount + 1) {
                 dst[0] = sample.stencil;
             } else if (plane.target == F::TargetCount) {
                 if (plane.bytes_per_pixel == 2) {
@@ -1904,20 +1941,49 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             }
         }
     }
+    // All resources and depth values have been validated before recording guest writes.
     attachment.ref.Flush();
-    const vk::MemoryBarrier2 upload{
-        .srcStageMask = vk::PipelineStageFlagBits2::eHost,
-        .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
-        .dstStageMask = multisampled ? vk::PipelineStageFlagBits2::eComputeShader
-                                     : vk::PipelineStageFlagBits2::eCopy,
-        .dstAccessMask =
-            multisampled ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlagBits2::eTransferRead};
+    vk::PipelineStageFlags2 upload_stage = multisampled ? vk::PipelineStageFlagBits2::eComputeShader
+                                                        : vk::PipelineStageFlagBits2::eCopy;
+    if (changed_ms_depth)
+        upload_stage |= vk::PipelineStageFlagBits2::eFragmentShader;
+    const vk::MemoryBarrier2 upload{.srcStageMask = vk::PipelineStageFlagBits2::eHost,
+                                    .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+                                    .dstStageMask = upload_stage,
+                                    .dstAccessMask = multisampled
+                                                         ? vk::AccessFlagBits2::eShaderRead
+                                                         : vk::AccessFlagBits2::eTransferRead};
     scheduler.CommandBuffer().pipelineBarrier2(
         {.memoryBarrierCount = 1, .pMemoryBarriers = &upload});
     for (std::size_t i = 0; i < planes.size(); ++i) {
         const auto& plane = planes[i];
         if (!plane.write)
             continue;
+        if (writes_ms_depth(plane)) {
+            if (!changed_ms_depth)
+                continue;
+            auto& image = texture_cache.GetImage(plane.id);
+            const u64 offset = attachment.ref.offset + plane.offset;
+            const u64 bytes = sample_slots * plane.bytes_per_pixel;
+            const auto depth_stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                      vk::PipelineStageFlagBits2::eLateFragmentTests;
+            const auto depth_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+            bool barriers = runtime.Transit(&image, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                            depth_stages, depth_access);
+            barriers |= runtime.IsBufferAccessed(attachment.ref.buffer, offset, bytes);
+            if (barriers)
+                runtime.FlushBarriers();
+            ASSERT(depth_writeback.Record(static_cast<VkCommandBuffer>(scheduler.CommandBuffer()),
+                                          static_cast<VkImageView>(*depth_target)));
+            runtime.AccessBuffer(attachment.ref.buffer, offset, bytes,
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
+                                 vk::AccessFlagBits2::eShaderRead);
+            scheduler.GetDynamicState().Invalidate();
+            image.usage.depth_target = 1;
+            image.InvalidateSubrects();
+            continue;
+        }
         if (plane.target >= F::TargetCount)
             (void)texture_cache.FindDepthTarget(plane.id, plane.desc);
         else

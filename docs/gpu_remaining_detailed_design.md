@@ -290,8 +290,9 @@ decodes the signed sample offsets from PA_SC_AA_SAMPLE_LOCS. All four pixel pari
 enable every sample. Sample positions are selected by the pixel's x/y parity within the aligned
 2×2 quad. Coverage, interpolation and depth evaluation use the corresponding position while
 the attachment sample index stays the same. Fragment shading runs once per pixel.
-Per-sample and centroid interpolation, depth writes, stencil, EQAA and alpha-to-coverage use
-the existing native path. The adapter can also test a read-only multisample depth attachment.
+Per-sample and centroid interpolation, stencil, EQAA and alpha-to-coverage use the existing
+native path. The adapter can also test multisample depth and write D32 depth on devices with
+sample-rate shading.
 
 The Vulkan device must support multisample storage images at the requested sample count.
 A compute transfer reads each sample to an RGBA8 word and restores each word to its
@@ -303,7 +304,7 @@ copy. [AMD CIK 3D register reference](https://www.amd.com/content/dam/amd/en/doc
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into bounded triangle draw replay. It executes the
 admitted shader stages and late merger on Vulkan compute, with CPU primitive assembly, clipping
 and raster coverage. The adapter accepts 16- and 32-bit index streams, the eligible multisample
-color and read-only depth profiles, and single-sample color and depth/stencil attachments. It
+color and D32 depth profiles, and single-sample color and depth/stencil attachments. It
 snapshots attachment contents before execution and uploads results after every private stage
 succeeds. Rejected draws use the native path. PS4
 topology and performance still require hardware comparisons.
@@ -311,18 +312,18 @@ topology and performance still require hardware comparisons.
 ### Depth and stencil with multiple samples
 
 The adapter accepts equal-sample, late depth testing on a resident, uncompressed D32 float
-attachment with guest depth writes and stencil disabled. A depth-aspect multisample view provides
-integer pixel/sample fetches into the same pixel-major sample layout as color. The merger compares
-each covered sample with its own depth value and leaves the depth attachment read-only. The color
-upload still waits for the full private merge.
+attachment with stencil and shader depth exports disabled. A depth-aspect multisample view
+provides integer pixel/sample fetches into the same pixel-major sample layout as color. The
+merger compares each covered sample with its own depth value and updates the private copy when
+guest depth writes are enabled. Color and depth upload wait for the full private merge.
 
-Guest depth writes require an attachment-only fullscreen upload after the private merge. Reuse
-the existing `color_to_ms_depth.frag` and `BlitHelper` for up to four samples after resource
-preflight. A sample-rate shader indexes scratch with `SampleId`; a one-bit pipeline sample mask
-can select a destination sample explicitly. Use always-pass depth testing and depth writes with
-stencil and color disabled. Reject depth values that the upload cannot preserve. Test distinct
-depth values, overlapping primitives and uncovered samples. Combined depth/stencil needs independent
-aspect selection and writeback that preserves every unmodified stencil byte. [Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
+For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
+with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
+unchanged samples. Validate backing usage, the writable depth view, the pipeline and descriptor
+before merging. After merging, reject changed depth values other than positive zero or normal
+numbers in [0, 1] before recording any color or depth updates. Combined depth/stencil still
+requires writeback for both aspects with preservation of every unmodified stencil byte.
+[Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
 
 ### Enhanced quality antialiasing
 

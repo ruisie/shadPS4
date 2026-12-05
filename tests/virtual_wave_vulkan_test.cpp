@@ -737,6 +737,18 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                (i % 4 == 3 ? F::RawColor{255, 255, 255, 255} : original_color));
         assert(msaa_fb[i].depth == std::bit_cast<Word>(i % 4 == 3 ? 0.75f : 0.25f));
     }
+    depth_merger.depth_write = true;
+    const auto sample_depth_write = R::ExecuteTriangleDrawBatch(
+        std::span{draws}.first(1), msaa_fragment, msaa_raster, depth_merger, msaa_fb, backend);
+    assert(sample_depth_write.status == R::DrawStatus::Success &&
+           sample_depth_write.passed == size * size);
+    for (std::size_t i = 0; i < msaa_fb.size(); ++i) {
+        const auto original = std::bit_cast<Word>(i % 4 == 3 ? 0.75f : 0.25f);
+        const auto encoded = Vulkan::VirtualDepthWriteback::EncodeSample(original, msaa_fb[i].depth);
+        const auto expected = i % 4 == 3 ? std::bit_cast<Word>(0.5f)
+                                         : Vulkan::VirtualDepthWriteback::PreserveSample;
+        assert(encoded == expected);
+    }
 
     // Exercise the shared prepared-TES draw orchestration rather than
     // manually assembling its intermediate state in the test.
@@ -1673,6 +1685,12 @@ static void TestDepthWriteback(Device& device, VkImage image, VkImageView view,
                                std::span<const Word> fragment,
                                Vulkan::VirtualAttachmentSamples& download, Buffer& readback) {
     using Vulkan::VirtualDepthWriteback;
+    assert(VirtualDepthWriteback::EncodeSample(0x3f800000u, 0u) == 0u);
+    assert(VirtualDepthWriteback::EncodeSample(0u, 0x3f800000u) == 0x3f800000u);
+    assert(VirtualDepthWriteback::EncodeSample(0x80000000u, 0x80000000u) ==
+           VirtualDepthWriteback::PreserveSample);
+    for (const Word bad : {0x00000001u, 0x80000000u, 0x3f800001u, 0x7f800000u, 0x7fc00000u})
+        assert(!VirtualDepthWriteback::EncodeSample(0u, bad));
     VirtualDepthWriteback upload;
     Check(upload.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits,
                             vertex, fragment, extent, samples));
