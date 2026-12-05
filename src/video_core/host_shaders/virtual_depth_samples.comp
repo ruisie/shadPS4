@@ -4,7 +4,11 @@
 #extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 64) in;
+#ifdef STENCIL_SAMPLES
+layout(set = 0, binding = 0) uniform utexture2DMS depth_image;
+#else
 layout(set = 0, binding = 0) uniform texture2DMS depth_image;
+#endif
 layout(set = 0, binding = 1, std430) writeonly buffer DepthSamples {
     uint values[];
 };
@@ -21,7 +25,12 @@ void main() {
         return;
     ivec2 position = ivec2(pixel % params.width, pixel / params.width);
     for (uint sample_index = 0; sample_index < params.samples; ++sample_index) {
+#ifdef STENCIL_SAMPLES
+        values[pixel * params.samples + sample_index] =
+            texelFetch(depth_image, position, int(sample_index)).x;
+#else
         float value = texelFetch(depth_image, position, int(sample_index)).x;
         values[pixel * params.samples + sample_index] = floatBitsToUint(value);
+#endif
     }
 }

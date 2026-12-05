@@ -23,6 +23,7 @@
 #include "video_core/host_shaders/virtual_color_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth_write_frag.h"
+#include "video_core/host_shaders/virtual_stencil_samples_comp.h"
 #include "video_core/host_shaders/virtual_fragment_merger_comp.h"
 #include "video_core/host_shaders/virtual_wave_cooperative_comp.h"
 #include "video_core/host_shaders/virtual_wave_reference_comp.h"
@@ -553,7 +554,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         (!instance.IsMultisampleStorageImageSupported() ||
          !instance.IsFormatSupported(vk::Format::eR8G8B8A8Unorm,
                                      vk::FormatFeatureFlagBits2::eStorageImage) ||
-         (db.depth_write_enable && !instance.IsSampleRateShadingSupported()) || db.stencil_enable ||
+         (db.depth_write_enable && !instance.IsSampleRateShadingSupported()) ||
          regs.depth_eqaa.ps_iter_samples || regs.depth_eqaa.max_anchor_samples != sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
          regs.depth_eqaa.overrasterization_amount ||
@@ -702,7 +703,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         ImageDesc desc(depth, view, db, 0, liverpool->last_db_extent);
         if (multisampled &&
-            (desc.info.pixel_format != vk::Format::eD32Sfloat ||
+            ((desc.info.pixel_format != vk::Format::eD32Sfloat &&
+              desc.info.pixel_format != vk::Format::eD32SfloatS8Uint) ||
+             (desc.info.props.has_stencil && db.depth_write_enable) ||
              !instance.IsFormatSupported(desc.info.pixel_format,
                                          vk::FormatFeatureFlagBits2::eSampledImage)))
             return false;
@@ -760,6 +763,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             };
             const bool write =
                 modifies(merge.front) || (merge.backface_stencil && modifies(merge.back));
+            if (multisampled && write)
+                return false;
             if (write && (view.stencil_read_only || !depth.StencilWriteValid() ||
                           depth.StencilWriteAddress() != depth.StencilAddress()))
                 return false;
@@ -767,7 +772,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                               desc.info,
                               {},
                               F::TargetCount + 1,
-                              1,
+                              multisampled ? 4u : 1u,
                               vk::ImageAspectFlagBits::eStencil,
                               write});
         }
@@ -1305,6 +1310,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     for (u32 i = 0; i < planes.size(); ++i) {
         auto& plane = planes[i];
         const auto& info = plane.expected;
+        if (multisampled &&
+            ((plane.aspect == vk::ImageAspectFlagBits::eDepth &&
+              !(limits.sampledImageDepthSampleCounts & sample_count)) ||
+             (plane.aspect == vk::ImageAspectFlagBits::eStencil &&
+              !(limits.sampledImageStencilSampleCounts & sample_count))))
+            return false;
         if (!plane_address(plane) || !plane_size(plane) ||
             !IsMapped(plane_address(plane), plane_size(plane)) || info.size.width != width ||
             info.size.height != height || info.size.depth != 1 || info.resources.layers != 1 ||
@@ -1716,7 +1727,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     for (const auto& plane : planes) {
         const auto& image = texture_cache.GetImage(plane.id);
         const auto& expected = plane.expected;
-        const auto sample_image_usage = plane.aspect == vk::ImageAspectFlagBits::eDepth
+        const auto sample_image_usage = plane.aspect != vk::ImageAspectFlagBits::eColor
                                             ? vk::ImageUsageFlagBits::eSampled
                                             : vk::ImageUsageFlagBits::eStorage;
         if (image.info.guest_address != expected.guest_address ||
@@ -1800,8 +1811,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         transfers.reserve(planes.size());
         for (const auto& plane : planes) {
             const bool depth = plane.aspect == vk::ImageAspectFlagBits::eDepth;
+            const bool stencil = plane.aspect == vk::ImageAspectFlagBits::eStencil;
             const vk::ImageViewUsageCreateInfo usage{.usage =
-                                                         depth ? vk::ImageUsageFlagBits::eSampled
+                                                         (depth || stencil) ? vk::ImageUsageFlagBits::eSampled
                                                                : vk::ImageUsageFlagBits::eStorage};
             const vk::ImageViewCreateInfo view_info{.pNext = &usage,
                                                     .image =
@@ -1813,9 +1825,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (status != vk::Result::eSuccess)
                 return false;
             auto kernel = std::make_unique<VirtualAttachmentSamples>();
-            const auto module = depth ? std::span<const u32>{VIRTUAL_DEPTH_SAMPLES_COMP}
-                                      : std::span<const u32>{VIRTUAL_COLOR_SAMPLES_COMP};
-            if (kernel->Initialize(dev, get, limits, module, depth) != VK_SUCCESS ||
+            const auto module = stencil ? std::span<const u32>{VIRTUAL_STENCIL_SAMPLES_COMP}
+                                : depth ? std::span<const u32>{VIRTUAL_DEPTH_SAMPLES_COMP}
+                                        : std::span<const u32>{VIRTUAL_COLOR_SAMPLES_COMP};
+            if (kernel->Initialize(dev, get, limits, module, depth || stencil) != VK_SUCCESS ||
                 !kernel->BindImage(static_cast<VkImageView>(*view),
                                    {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
                                     attachment.ref.offset + plane.offset,
@@ -1883,7 +1896,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             const auto* src = data + i * plane.bytes_per_pixel;
             auto& sample = framebuffer[i];
             if (plane.target == F::TargetCount + 1) {
-                sample.stencil = src[0];
+                if (multisampled) {
+                    u32 value;
+                    std::memcpy(&value, src, sizeof(value));
+                    if (value > 0xffu)
+                        return false;
+                    sample.stencil = static_cast<u8>(value);
+                } else {
+                    sample.stencil = src[0];
+                }
             } else if (plane.target == F::TargetCount) {
                 if (plane.bytes_per_pixel == 2) {
                     u16 value;

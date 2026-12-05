@@ -52,6 +52,7 @@ add_host_shader(virtual_fragment_raster.comp virtual_fragment_raster_comp)
 add_host_shader(virtual_fragment_merger.comp virtual_fragment_merger_comp)
 add_host_shader(virtual_color_samples.comp virtual_color_samples_comp)
 add_host_shader(virtual_depth_samples.comp virtual_depth_samples_comp)
+add_host_shader(virtual_depth_samples.comp virtual_stencil_samples_comp STENCIL_SAMPLES=1)
 add_host_shader(virtual_depth_write.frag virtual_depth_write_frag)
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
