@@ -2122,17 +2122,21 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_SAMPLE:
         case Opcode::IMAGE_SAMPLE_D:
         case Opcode::IMAGE_SAMPLE_L:
+        case Opcode::IMAGE_SAMPLE_B:
         case Opcode::IMAGE_SAMPLE_LZ: {
             const bool explicit_mip = inst.opcode == Opcode::IMAGE_LOAD_MIP;
             const bool explicit_lod = inst.opcode == Opcode::IMAGE_SAMPLE_L;
             const bool explicit_gradients = inst.opcode == Opcode::IMAGE_SAMPLE_D;
+            const bool sample_bias = inst.opcode == Opcode::IMAGE_SAMPLE_B;
             const bool sampled = inst.opcode != Opcode::IMAGE_LOAD && !explicit_mip;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (image.da ? 3u : 2u) -
-                             Word(explicit_mip || explicit_lod) - (explicit_gradients ? 4u : 0u) ||
-                (explicit_gradients && image.unrm) || !image.dmask ||
+                             Word(explicit_mip || explicit_lod || sample_bias) -
+                             (explicit_gradients ? 4u : 0u) ||
+                (explicit_gradients && image.unrm) ||
+                (sample_bias && (!allow_interpolation || image.unrm)) || !image.dmask ||
                 dst.code > VectorRegisters - std::popcount(Word(image.dmask)) || image.r128 ||
                 image.tfe || image.lwe || image.glc || image.slc)
                 return bad();
@@ -2145,11 +2149,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (explicit_mip ? 64u : 0u) |
                       (inst.opcode == Opcode::IMAGE_SAMPLE_LZ ? 128u : 0u) |
                       (explicit_lod ? 32768u : 0u) |
-                      (allow_interpolation && inst.opcode == Opcode::IMAGE_SAMPLE && !image.unrm
+                      (allow_interpolation &&
+                               (inst.opcode == Opcode::IMAGE_SAMPLE || sample_bias) && !image.unrm
                            ? 65536u
                            : 0u) |
                       (image.da ? 262144u : 0u) |
-                      (explicit_gradients ? ImageExplicitGradients : 0u) | (Mask{sampler} << 8)};
+                      (explicit_gradients ? ImageExplicitGradients : 0u) |
+                      (sample_bias ? ImageShaderLodBias : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

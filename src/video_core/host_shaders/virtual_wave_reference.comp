@@ -1802,11 +1802,12 @@ uint step_wave(uint w) {
         bool explicit_lod=(imm.x&32768u)!=0u,implicit_lod=(imm.x&65536u)!=0u;
         bool query=(imm.x&131072u)!=0u,array_view=(imm.x&262144u)!=0u;
         bool explicit_gradients=(imm.x&524288u)!=0u;
+        bool sample_bias=(imm.x&1048576u)!=0u;
         bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-        if(imm.y!=0u||dmask==0u||imm.x>=1048576u||(explicit_mip&&sampled)||
+        if(imm.y!=0u||dmask==0u||imm.x>=2097152u||(explicit_mip&&sampled)||
            (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
            (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
-           (select_lod&&(!sampled||level_zero||unnormalized))||
+           (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
            uint(explicit_lod)+uint(implicit_lod)+uint(explicit_gradients)>1u||
            (sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
            a>=256u||b>120u||(b&3u)!=0u||
@@ -1841,8 +1842,9 @@ uint step_wave(uint w) {
         if(cube&&(unnormalized||explicit_gradients))return INVALID;
         uint coords=query?1u:(extended?3u:2u);
         uint derivative_count=explicit_gradients?(volume?6u:4u):0u;
-        uint coordinate_reg=a+derivative_count;
-        uint operands=derivative_count+coords+uint(explicit_mip||explicit_lod);
+        uint prefix=derivative_count+uint(sample_bias);
+        uint coordinate_reg=a+prefix;
+        uint operands=prefix+coords+uint(explicit_mip||explicit_lod);
         if(a>256u-operands)return INVALID;
         for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
         uint mip_offsets[15],levels=0u,cursor=extended?4u:2u;
@@ -1903,10 +1905,12 @@ uint step_wave(uint w) {
             if(cube&&needs_implicit_lod) {
                 uint first_lane=lane&~3u;
                 uvec2 quad=first_lane<32u?uvec2(15u<<first_lane,0u):uvec2(0u,15u<<(first_lane-32u));
-                if(!empty_mask(quad&~valid)||!defined_mask(base,a,quad)||
-                   !defined_mask(base,a+1u,quad)||!defined_mask(base,a+2u,quad))return UNDEFINED_INPUT;
+                if(!empty_mask(quad&~valid)||!defined_mask(base,coordinate_reg,quad)||
+                   !defined_mask(base,coordinate_reg+1u,quad)||
+                   !defined_mask(base,coordinate_reg+2u,quad))return UNDEFINED_INPUT;
                 for(uint i=first_lane;i<first_lane+4u;++i) {
-                    uint qx=read_v(base,a,i),qy=read_v(base,a+1u,i),qz=read_v(base,a+2u,i);
+                    uint qx=read_v(base,coordinate_reg,i),qy=read_v(base,coordinate_reg+1u,i);
+                    uint qz=read_v(base,coordinate_reg+2u,i);
                     if(!fix_cube_coordinates(qx,qy,qz,slices)||qz!=z)return UNDEFINED_INPUT;
                 }
             }
@@ -1921,6 +1925,11 @@ uint step_wave(uint w) {
                 } else if(needs_implicit_lod) {
                     if(!quad_lod_q8(base,coordinate_reg,lane,bw,bh,volume?slices:0u,valid,lod))
                         return UNDEFINED_INPUT;
+                }
+                if(sample_bias) {
+                    int bias;
+                    if(!texture_coordinate(read_v(base,a,lane),1u,bias))return UNDEFINED_INPUT;
+                    lod+=bias;
                 }
                 int biased_lod=clamp(lod+lod_bias,int(min_lod),int(max_lod));
                 linear=biased_lod>0?linear_min:linear_mag;
@@ -2272,7 +2281,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 43u || buffer_count > 32u ||
+    if (params.version != 44u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

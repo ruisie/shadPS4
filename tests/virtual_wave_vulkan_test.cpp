@@ -1113,6 +1113,42 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     const Word large_gradient[] = {two, 0, 0, 0, 0, 0};
     check_explicit_gradient(gradient_texels, 0, large_gradient, blue);
 
+    const auto check_shader_bias = [&](Word sampler_bias, Word mip_filter, bool valid_bias,
+                                       Word max_lod = 512) {
+        WorkgroupState group(4, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[9] = max_lod << 12;
+        user[10] = (mip_filter << 26) | sampler_bias;
+        for (Word sgpr = 0; sgpr < user.size(); ++sgpr)
+            wave.SetScalar(sgpr, user[sgpr]);
+        const Word biases[] = {0xbf800000u, 0u, one, valid_bias ? 0u : 0x7fc00000u};
+        for (Word lane = 0; lane < 4; ++lane) {
+            wave.SetVector(0, lane, biases[lane]);
+            wave.SetVector(1, lane, (lane & 1u) ? half : 0u);
+            wave.SetVector(2, lane, (lane & 2u) ? half : 0u);
+        }
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 4, 0, 0, 15u | 16u | 65536u | ImageShaderLodBias | (8u << 8)},
+            {Op::Export, 0, 15, 1, 0x07060504u},
+            {Op::Halt},
+        };
+        return backend.Execute(group, code, 32, {gradient_bindings, gradient_texels});
+    };
+    const auto biased_mips = check_shader_bias(0, 1, true);
+    assert(biased_mips);
+    const std::array mip_colors{red, green, blue, green};
+    for (Word lane = 0; lane < 4; ++lane)
+        assert(R::ReadTarget(*biased_mips, 4, lane, 0)->values == mip_colors[lane]);
+    const auto blended_biases = check_shader_bias(128, 2, true);
+    assert(blended_biases);
+    assert(R::ReadTarget(*blended_biases, 4, 0, 0)->values == (std::array{half, half, 0u, one}));
+    assert(R::ReadTarget(*blended_biases, 4, 1, 0)->values == (std::array{0u, half, half, one}));
+    assert(R::ReadTarget(*blended_biases, 4, 2, 0)->values == blue);
+    const auto clamped_biases = check_shader_bias(128, 1, true, 256);
+    assert(clamped_biases && R::ReadTarget(*clamped_biases, 4, 2, 0)->values == green);
+    assert(!check_shader_bias(0, 1, false));
+
     // Array layers remain constant across mips; volume depth shrinks.
     // Test integer loads, layer selection, dimension query, and Z interpolation.
     const auto check_extended = [&](Word kind) {

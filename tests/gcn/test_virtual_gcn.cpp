@@ -266,6 +266,23 @@ TEST(VirtualGcn, DecodesExplicitTextureGradientsBeforeCoordinates) {
     EXPECT_FALSE(CompileVirtualProgram(decoded));
 }
 
+TEST(VirtualGcn, DecodesFragmentTextureBiasBeforeCoordinates) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xf0940100u, 0x00400800u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    ASSERT_EQ(decoded[0].opcode, Opcode::IMAGE_SAMPLE_B);
+    EXPECT_FALSE(CompileVirtualProgram(decoded));
+    const auto program = CompileVirtualProgram(decoded, 12, true);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].imm, 1u | 16u | 65536u | ImageShaderLodBias | (8u << 8));
+    decoded[0].src[0].code = 254;
+    EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+    decoded[0].src[0].code = 253;
+    EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.

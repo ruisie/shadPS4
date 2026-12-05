@@ -835,13 +835,15 @@ private:
         const bool query = (inst.imm & 131072u) != 0;
         const bool array_view = (inst.imm & 262144u) != 0;
         const bool explicit_gradients = (inst.imm & ImageExplicitGradients) != 0;
+        const bool sample_bias = (inst.imm & ImageShaderLodBias) != 0;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= ImageExplicitGradients * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= ImageShaderLodBias * 2u || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
+            (sample_bias && !implicit_lod) ||
             Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
             inst.a >= VectorRegisters || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
@@ -890,8 +892,9 @@ private:
             return Status::InvalidProgram;
         const Word coords = query ? 1 : (extended ? 3 : 2);
         const Word derivative_count = explicit_gradients ? (volume ? 6u : 4u) : 0u;
-        const Word coordinate_reg = inst.a + derivative_count;
-        const Word operands = derivative_count + coords + Word(explicit_mip || explicit_lod);
+        const Word prefix = derivative_count + Word(sample_bias);
+        const Word coordinate_reg = inst.a + prefix;
+        const Word operands = prefix + coords + Word(explicit_mip || explicit_lod);
         if (inst.a > VectorRegisters - operands)
             return Status::InvalidProgram;
         for (Word k = 0; k < operands; ++k)
@@ -980,13 +983,14 @@ private:
             if (cube && needs_implicit_lod) {
                 const Word first = lane & ~3u;
                 const Mask quad = Mask{15} << first;
-                if ((wave.valid & quad) != quad || (wave.vector_defined[inst.a] & quad) != quad ||
-                    (wave.vector_defined[inst.a + 1] & quad) != quad ||
-                    (wave.vector_defined[inst.a + 2] & quad) != quad)
+                if ((wave.valid & quad) != quad ||
+                    (wave.vector_defined[coordinate_reg] & quad) != quad ||
+                    (wave.vector_defined[coordinate_reg + 1] & quad) != quad ||
+                    (wave.vector_defined[coordinate_reg + 2] & quad) != quad)
                     return Status::UndefinedInput;
                 for (Word i = first; i < first + 4; ++i) {
-                    Word qx = wave.vgpr[inst.a][i], qy = wave.vgpr[inst.a + 1][i];
-                    Word qz = wave.vgpr[inst.a + 2][i];
+                    Word qx = wave.vgpr[coordinate_reg][i], qy = wave.vgpr[coordinate_reg + 1][i];
+                    Word qz = wave.vgpr[coordinate_reg + 2][i];
                     if (!CubeTexture::FixCoordinates(qx, qy, qz, slices) || qz != z)
                         return Status::UndefinedInput;
                 }
@@ -1005,6 +1009,12 @@ private:
                                     volume ? slices : 0);
                 if (!lod)
                     return Status::UndefinedInput;
+                if (sample_bias) {
+                    const auto bias = TextureCoordinate(wave.vgpr[inst.a][lane], 1);
+                    if (!bias)
+                        return Status::UndefinedInput;
+                    *lod += *bias;
+                }
                 const auto biased_lod =
                     std::clamp(*lod + lod_bias, static_cast<std::int32_t>(min_lod),
                                static_cast<std::int32_t>(max_lod));

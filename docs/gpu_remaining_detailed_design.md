@@ -210,4 +210,14 @@ path because their face-dependent transformation still needs hardware comparison
 virtual mip calculation is a candidate profile pending PS4 measurements.
 [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
 
+#### Shader-provided LOD bias
+
+`IMAGE_SAMPLE_B` uses the first VADDR register for each lane's signed FP32 bias. The coordinates
+start at the next register. Virtual fragment execution computes the implicit quad gradient from
+the coordinates and adds the per-lane Q8 bias and the sampler bias before applying the sampler LOD
+clamp. This shared LOD selects the texel filter and mip levels. The existing derivative rules for
+helper lanes and cubemap faces apply to the shifted coordinate registers. Nonfinite or unrepresentable
+biases reject the draw before attachment writes. Normalized fragment sampling is admitted. Other
+stages retain the existing native behavior.
+
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into the bounded direct triangle draw adapter. It executes the admitted vertex/fragment bytecode and late merger on Vulkan compute, with CPU primitive assembly, clipping and raster coverage. The initial adapter admits a single uncompressed RGBA8 attachment, single sampling, no depth/stencil, no blending, and no shader resource effects; indexed draws currently require 32-bit indices. The current guest-visible attachment is snapshotted before execution, and uploaded only after all private stages succeed. Rejected draws remain on the native path. This is a diagnostic compatibility candidate, not a proven PS4 topology or a performance path. Do not enable it by default without hardware differential evidence.
