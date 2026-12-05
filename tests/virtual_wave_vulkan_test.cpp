@@ -2482,6 +2482,27 @@ int main(int argc, char** argv) {
         assert(wave.sgpr[6] == 0 && wave.sgpr[7] == 0x80000000u);
         assert(wave.scc_defined && wave.scc && wave.exec == 0);
     }
+    for (const bool scc : {false, true}) {
+        using A = AluFunction;
+        using K = OperandKind;
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        wave.scc = scc;
+        wave.scc_defined = true;
+        wave.SetScalar(0, 0xffffffffu);
+        wave.SetScalar(1, 63u);
+        const Instruction code[] = {
+            {Op::SetExec, 0, 0, 0, 0},
+            {Op::ScalarAlu, 0, 0, 1, AluControl(A::BitClear, K::Scalar, K::Scalar)},
+            {Op::ScalarAlu, 2, 0, 1, AluControl(A::BitSet, K::Scalar, K::Scalar)},
+            {Op::ScalarAlu, 3, 0x80000000u, 0, AluControl(A::AbsS, K::Immediate, K::Immediate)},
+            {Op::ScalarAlu, 4, 1, 4, AluControl(A::AbsDiffS, K::Immediate, K::Immediate)},
+            {Op::Halt}};
+        checks += Compare(device, vm, 1, code, group, short_budget, Status::Halted);
+        assert(wave.sgpr[0] == 0x7fffffffu && wave.sgpr[2] == 0xffffffffu);
+        assert(wave.sgpr[3] == 0x80000000u && wave.sgpr[4] == 3u);
+        assert(wave.scc_defined && wave.scc && wave.exec == 0);
+    }
     for (const bool wide : {false, true}) {
         for (const bool expected : {false, true}) {
             using K = OperandKind;

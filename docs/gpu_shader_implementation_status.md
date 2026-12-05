@@ -236,3 +236,23 @@ Collect PS4 Base/Neo and GTX 1660 Ti samples for alpha thresholds, line/point en
 subpixel rules, wave grouping and EQAA allocation/FMASK mapping as specified in the detailed
 design. Unequal-sample production replay, arbitrary line/point coverage and measured alpha
 thresholds are still unfinished. The normal renderer is unchanged outside the explicit opt-in.
+
+## Additional color formats, dual-source blending and scalar ALU
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Add UNORM16, FLOAT16, RGB10A2 UNORM, SNORM8 and SNORM16 to CPU/GPU merger | `1d1708f` | Component masks, deterministic binary16 conversion and merger ABI 2. |
+| Connect resident single-sample color transfer | `8404f8d` | Raw U16 and packed 10:10:10:2 staging and format admission. |
+| Connect dual-source blending and blend bypass | `8f2dfeb` | MRT1 becomes source 1; other bound targets rejected. |
+| Decode compressed UNORM16/SNORM16 exports | `565216a` | Reuses existing packed EXP transport without new IR opcodes. |
+| Color quantization, packed exports and blend tests | `b38d1f4` | Exhaustive finite binary16 and normalized roundtrips, CPU/Vulkan differential test authored. |
+| Implement scalar abs/absdiff, 32-bit bit clear/set and V_NOP | `df29a5e` | GCN compiler, CPU executor, Vulkan serial/cooperative shader and raw instruction tests; Wave ABI 52. |
+
+Capture PS4 Base/Neo raw attachment data and shader exports for each newly admitted format,
+partial writes, negative SNORM endpoint, binary16 ties and exceptional values, dual-source
+factors, and blend bypass. Compare post-blend rounding and packed fields on GTX 1660 Ti.
+The GCN scalar candidates follow the existing native translator's wrapping subtraction,
+absolute-value and SCC conventions; PS4 boundary behavior remains to be verified.
+No full build, CI execution result, actual GPU validation or game regression was checked
+in this implementation phase, as requested. Additional MSAA formats, integer exports,
+compression/fast clear, unsupported scalar and vector opcodes, and normal routing remain open.

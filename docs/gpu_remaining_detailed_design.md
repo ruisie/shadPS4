@@ -282,6 +282,29 @@ the shader color, applies the operation to the stored destination bits, and hono
 write mask. Copy continues to use the existing blend and format rules. Brush-dependent tables,
 other formats, and simultaneous logic and blending use the existing native draw path.
 
+#### Additional color formats and dual source
+
+The resident, uncompressed single-sample attachment adapter also admits RGBA8 SNORM,
+RGBA16 UNORM/SNORM/FLOAT, and A2B10G10R10 UNORM. The private merger stores raw components
+in U32 slots; 16-bit attachments transfer four U16 values, and packed 10:10:10:2 splits
+and reassembles the original bit fields without overwriting unwritten components. The CPU
+and Vulkan merger use the same per-component masks, UNORM/SNORM quantization and explicit
+integer binary16 round-to-nearest-even conversion (including subnormals, signed zero and
+overflow). SNORM's redundant most-negative encoding decodes as -1; a newly written -1
+uses the canonical negative maximum. The exact Liverpool rounding, exceptional floating
+values and blend precision require guest evidence. Multisample color remains RGBA8 UNORM.
+
+The two-input ROP3 profile also accepts RGBA16 UNORM and RGB10A2 UNORM, masking each
+result to the stored component width. Other logic-format combinations remain excluded.
+The typed packed fragment export layout separates FP16, UNORM16 and SNORM16; all use
+the existing raw packed EXP pair transport and expand only at the fragment boundary.
+Dual-source blending uses MRT1 as source 1 for MRT0, in accordance with the native
+translator. Restrict admission to one bound color target and require all four source-1
+components; any unexpected MRT2-7 exports reject the draw. Blend bypass disables
+the blend equation. Integer color exports, missing channels, general channel swizzles,
+compressed attachments, and unsupported rounding/control modes remain out of scope.
+The CPU and GPU fragment merger ABI is version 2.
+
 #### Multisample RGBA8 color
 
 The experimental adapter accepts resident, uncompressed RGBA8 UNORM attachments with two,
