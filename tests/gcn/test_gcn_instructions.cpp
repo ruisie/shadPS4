@@ -261,6 +261,27 @@ TEST_F(GcnTest, scalar_bitfield_extract_preserves_dword_boundaries) {
               0xffffffffu);
 }
 
+TEST_F(GcnTest, vector_bitfield_extract_masks_immediates_and_bounds_fields) {
+    auto runner = gcn_test::Runner::instance().value();
+    const auto signed_field = TranslateToSpirv(
+        VOP3A(OpcodeVOP3::V_BFE_I32, VOperand8::V0, SOperand9::V0, SOperand9::V1, SOperand9::V2)
+            .Get());
+    const auto unsigned_field = TranslateToSpirv(
+        VOP3A(OpcodeVOP3::V_BFE_U32, VOperand8::V0, SOperand9::V0, SOperand9::V1, SOperand9::V2)
+            .Get());
+    const auto masked_width = TranslateToSpirv(
+        VOP3A(OpcodeVOP3::V_BFE_U32, VOperand8::V0, SOperand9::V0, SOperand9::Const31,
+              SOperand9::Const32).Get());
+    const auto masked_offset = TranslateToSpirv(
+        VOP3A(OpcodeVOP3::V_BFE_U32, VOperand8::V0, SOperand9::V0, SOperand9::Const32,
+              SOperand9::Const1).Get());
+    const auto operands = std::array{0x80000000u, 31u, 31u, 0u};
+    EXPECT_EQ(runner->run<u32>(signed_field, operands), 0xffffffffu);
+    EXPECT_EQ(runner->run<u32>(unsigned_field, operands), 1u);
+    EXPECT_EQ(runner->run<u32>(masked_width, operands), 0u);
+    EXPECT_EQ(runner->run<u32>(masked_offset, std::array{0x80000001u, 0u, 0u, 0u}), 1u);
+}
+
 using half = half_float::half;
 
 struct F16x2 {
