@@ -3,10 +3,63 @@
 #include <cassert>
 #include <iostream>
 #include "shader_recompiler/fragment_merger.h"
+#include "shader_recompiler/fragment_eqaa.h"
 
 using namespace Shader::Fragment;
 
+static void TestEqaaMapping() {
+    const auto layout = DecodeEqaaLayout(3,2,2,3,0,3,3);
+    assert(layout && layout->coverage == 8 && layout->anchors == 4 &&
+           layout->fragments == 4 && layout->iterations == 1);
+    assert(!DecodeEqaaLayout(1,2,1,1,0,1,1));
+    assert(!DecodeEqaaLayout(5,2,2,2,0,2,2));
+    const auto colors = DecodeEqaaMap(0xa500u, 8, 4, 2);
+    const auto depth = DecodeEqaaMap(0xe4e4u, 8, 4, 2);
+    assert(colors && depth);
+    assert(!DecodeEqaaMap(0xa500u, 8, 4, 1));
+    assert(!DecodeEqaaMap(0x4u, 1, 4, 3));
+    const auto undefined = DecodeEqaaMap(0x7u, 1, 4, 3, 7u);
+    assert(undefined && (*undefined)[0] == UndefinedEqaaSlot);
+    EqaaPixel pixel;
+    pixel.layout = *layout;
+    pixel.color_map = *colors;
+    pixel.depth_map = *depth;
+    pixel.fragments[0] = {0,0,0,255};
+    pixel.fragments[1] = {64,64,64,255};
+    pixel.fragments[2] = {128,128,128,255};
+    pixel.fragments[3] = {23,23,23,255};
+    pixel.anchors[0] = {1,2};
+    pixel.anchors[1] = {3,4};
+    assert(pixel.Valid());
+    assert(pixel.ColorAt(0) == pixel.ColorAt(3));
+    assert(pixel.DepthAt(0) == pixel.DepthAt(4));
+    assert(pixel.DepthAt(0) != pixel.DepthAt(1));
+    assert(pixel.Resolve(ColorFormat::Unorm8) == (RawColor{48,48,48,255}));
+    auto next_color = *colors;
+    next_color[0] = 3;
+    std::array<std::optional<RawColor>,16> color_writes{};
+    std::array<std::optional<EqaaAnchor>,16> depth_writes{};
+    color_writes[0] = RawColor{255,255,255,255};
+    const auto saved = pixel;
+    assert(!pixel.Commit(*colors,*depth,color_writes,depth_writes));
+    assert(pixel.fragments == saved.fragments && pixel.color_map == saved.color_map);
+    depth_writes[0] = EqaaAnchor{9,7};
+    assert(!pixel.Commit(next_color,*depth,color_writes,depth_writes));
+    assert(pixel.fragments == saved.fragments && pixel.color_map == saved.color_map &&
+           pixel.anchors == saved.anchors && pixel.depth_map == saved.depth_map);
+    depth_writes[4] = depth_writes[0];
+    assert(pixel.Commit(next_color,*depth,color_writes,depth_writes));
+    assert(pixel.ColorAt(0) == (RawColor{255,255,255,255}));
+    assert(pixel.ColorAt(1) == saved.ColorAt(1));
+    assert(pixel.DepthAt(0) == (EqaaAnchor{9,7}) && pixel.DepthAt(4) == pixel.DepthAt(0));
+    assert(pixel.Resolve(ColorFormat::Unorm8) == (RawColor{80,80,80,255}));
+    auto invalid = pixel;
+    invalid.color_map[7] = UndefinedEqaaSlot;
+    assert(invalid.Valid() && !invalid.ColorAt(7) && !invalid.Resolve(ColorFormat::Unorm8));
+}
+
 int main() {
+    TestEqaaMapping();
     AlphaCoverageProfile profile;
     profile.samples = 4;
     profile.dither = {0, 2, 4, 6};
