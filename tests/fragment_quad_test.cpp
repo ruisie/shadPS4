@@ -95,6 +95,28 @@ int main() {
     }
     assert(RasterizeQuad(*tri, {}, 0, 0, {0, 0, 2, 2}, std::span{by_lane}.first(2), 3,
                          std::span{by_lane}.first(7)).status == RasterStatus::InvalidInput);
+    const auto priority = DecodeCentroidPriority(0x01010101u, 2);
+    assert(priority && (*priority)[0] == 1 && (*priority)[1] == 0);
+    assert(!DecodeCentroidPriority(0x11, 2));
+    assert(!DecodeCentroidPriority(0x20, 2));
+    assert(!DecodeCentroidPriority(0, 3));
+    const auto centroid_after = RasterizeQuad(*tri, {}, 0, 0, {0, 0, 2, 2},
+        std::span{by_lane}.first(2), 1, by_lane, AllQuadSamples, &*priority, true);
+    const auto centroid_before = RasterizeQuad(*tri, {}, 0, 0, {0, 0, 2, 2},
+        std::span{by_lane}.first(2), 1, by_lane, AllQuadSamples, &*priority, false);
+    assert(centroid_after.status == RasterStatus::Success);
+    assert(centroid_before.status == RasterStatus::Success);
+    assert(centroid_after.quad.lanes[0].coverage == 1);
+    assert(centroid_after.quad.lanes[0].centroid_sample == 1);
+    assert(centroid_before.quad.lanes[0].centroid_sample == 0);
+    assert(centroid_before.quad.lanes[3].centroid_sample == 16);
+    const auto group0 = SelectSampleGroup(patterned.quad, 0);
+    const auto group1 = SelectSampleGroup(patterned.quad, 1);
+    assert(group0 && group1 && group0->covered == 3 && group1->covered == 5);
+    assert(group0->helpers == 12 && group1->helpers == 10);
+    assert(group1->context.sample_group == 1 && group1->lanes[0].centroid_sample == 0);
+    assert(!SelectSampleGroup(patterned.quad, 2));
+    assert(!SelectSampleGroup(patterned.quad, 16));
     for (Word mask = 0; mask < 16; ++mask) {
         const std::array<double, 4> values{2, 5, 7, 12};
         const auto dx = FineDerivative(values, mask, true);

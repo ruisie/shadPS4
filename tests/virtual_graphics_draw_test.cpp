@@ -126,6 +126,45 @@ int main() {
     assert(result.sample_events==256&&result.passed==256);
     const F::RawColor expected{64,191,128,255};
     for(const auto& pixel:framebuffer)assert(pixel.colors[0]==expected&&pixel.depth==bits(0.5f));
+    // Compare full sample-rate replay with independently dispatched pixel-rate
+    // draws that evaluate interpolation at each fixed sample position.
+    const Instruction sample_fs[] = {
+        {Op::VImm, 2, 0, 0, bits(0.f)}, {Op::VImm, 3, 0, 0, bits(1.f)},
+        {Op::Export, 0, 15, 1, 0x03020100u}, {Op::Halt}};
+    R::BarycentricInput sample_bary[] = {
+        {0, 1, F::Interpolation::Linear, R::SampleLocation::Sample, 0}};
+    const R::FragmentStage sample_fragment{sample_fs, {}, {}, sample_bary, {}, 0};
+    auto sample_merger = merger;
+    sample_merger.depth_test = sample_merger.depth_write = false;
+    sample_merger.targets[0].format = F::ColorFormat::Float32;
+    auto sample_raster = raster;
+    sample_raster.sample_rate = true;
+    std::vector<F::SampleState> sample_frame(8 * 8 * 4);
+    const auto sample_result = R::ExecuteTriangleDraw(plan, vertex, sample_fragment,
+        sample_raster, sample_merger, sample_frame, backend);
+    assert(sample_result.status == R::DrawStatus::Success && sample_result.passed == 256);
+    assert(sample_result.fragment_waves > result.fragment_waves);
+    bool distinct = false;
+    for (Word s = 0; s < 4; ++s) {
+        sample_bary[0].sample = s;
+        std::vector<F::SampleState> reference(8 * 8 * 4);
+        const auto fixed = R::ExecuteTriangleDraw(plan, vertex, sample_fragment, raster,
+            sample_merger, reference, backend);
+        assert(fixed.status == R::DrawStatus::Success && fixed.passed == 256);
+        for (std::size_t i = s; i < reference.size(); i += 4) {
+            assert(sample_frame[i].colors == reference[i].colors);
+            distinct |= sample_frame[i].colors != sample_frame[i - s].colors;
+        }
+    }
+    assert(distinct);
+    auto before_sample_failure = sample_frame;
+    R::DrawLimits sample_limits;
+    sample_limits.quads = 1;
+    assert(R::ExecuteTriangleDraw(plan, vertex, sample_fragment, sample_raster, sample_merger,
+        sample_frame, backend, sample_limits).status == R::DrawStatus::CapacityExceeded);
+    for (std::size_t i = 0; i < sample_frame.size(); ++i)
+        assert(sample_frame[i].colors == before_sample_failure[i].colors);
+
     auto next_vs = std::to_array(vs);
     next_vs[9] = {Op::VMove, 8, 0, 1};
     const Word next_user[] = {bits(1.f)};
