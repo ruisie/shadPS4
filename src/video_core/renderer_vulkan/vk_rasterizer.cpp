@@ -14,6 +14,7 @@
 #include "shader_recompiler/virtual_gcn_compiler.h"
 #include "shader_recompiler/virtual_graphics_draw.h"
 #include "shader_recompiler/virtual_texture_decode.h"
+#include "shader_recompiler/virtual_texture_srgb.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -1233,23 +1234,39 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                 return false;
             namespace Tex = V::Texture;
             std::optional<Tex::BlockFormat> compressed;
+            bool srgb = false;
             u32 bpp = 0;
             switch (expected.pixel_format) {
+            case vk::Format::eR8G8B8A8Srgb:
+                srgb = true;
+                [[fallthrough]];
             case vk::Format::eR8G8B8A8Unorm:
                 bpp = 4;
                 break;
             case vk::Format::eR32G32B32A32Sfloat:
                 bpp = 16;
                 break;
+            case vk::Format::eBc1RgbSrgbBlock:
+                srgb = true;
+                [[fallthrough]];
             case vk::Format::eBc1RgbUnormBlock:
                 compressed = Tex::BlockFormat::BC1Rgb;
                 break;
+            case vk::Format::eBc1RgbaSrgbBlock:
+                srgb = true;
+                [[fallthrough]];
             case vk::Format::eBc1RgbaUnormBlock:
                 compressed = Tex::BlockFormat::BC1Rgba;
                 break;
+            case vk::Format::eBc2SrgbBlock:
+                srgb = true;
+                [[fallthrough]];
             case vk::Format::eBc2UnormBlock:
                 compressed = Tex::BlockFormat::BC2;
                 break;
+            case vk::Format::eBc3SrgbBlock:
+                srgb = true;
+                [[fallthrough]];
             case vk::Format::eBc3UnormBlock:
                 compressed = Tex::BlockFormat::BC3;
                 break;
@@ -1341,6 +1358,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset) {
                             result.storage[dest + i] =
                                 std::bit_cast<u32>(static_cast<float>(layer_src[i]) / 255.f);
                     }
+                    if (srgb && !Tex::LinearizeSrgbImage(
+                                    std::span{result.storage}.subspan(dest, texel_count * 4)))
+                        return false;
                     dest += texel_count * 4;
                 }
             }
