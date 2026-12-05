@@ -337,3 +337,11 @@ reciprocal of zero or infinity, and FP32/FP64 width conversion. CPU and both Vul
 modes admit the same operands and reject before updating any lane when an input is
 NaN or the operation would produce NaN. Division scale/fixup, FP64-to-integer
 infinity conversion and NaN payload/exception handling retain their existing gates.
+
+## Compute dispatch selection
+
+Direct and indirect compute dispatches can select virtual Wave64 on smaller
+subgroups when the admitted shader uses GCN's low or high masked bit count.
+Descriptor validation and private writeback apply to these dispatches. The
+automatic selector hands FP64 reciprocal and square-root instructions to the
+existing native path until the guest approximations are measured.

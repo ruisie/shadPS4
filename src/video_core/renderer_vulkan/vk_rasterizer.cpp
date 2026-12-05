@@ -2269,8 +2269,23 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         ((compiled.buffer_mask | compiled.image_mask | (compiled.image_mask << 1)) & ~15u)) {
         return false;
     }
+    const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {
+        if (inst.op != V::Op::Float64Alu) {
+            return false;
+        }
+        using Fn = V::Float64::Function;
+        const auto fn = static_cast<Fn>(inst.imm & 7u);
+        return fn == Fn::Reciprocal || fn == Fn::Sqrt;
+    });
+    if (needs_guest_approximation) {
+        return false;
+    }
     // Do not route ordinary shaders through the slow reference interpreter.
     const bool wave_sensitive = std::ranges::any_of(compiled.code, [](const auto& inst) {
+        if (inst.op == V::Op::VectorAlu) {
+            const auto fn = static_cast<V::AluFunction>(inst.imm & 255u);
+            return fn == V::AluFunction::MaskCountLo || fn == V::AluFunction::MaskCountHi;
+        }
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::Swizzle ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
