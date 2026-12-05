@@ -27,9 +27,50 @@ static void TestBinary64() {
         assert(D::Eval(F::Floor,a,0,12)==std::bit_cast<D::Bits>(std::floor(x)));
         assert(D::Eval(F::RoundEven,a,0,12)==std::bit_cast<D::Bits>(std::nearbyint(x)));
         checks+=6;
+        if(y!=0.0) {
+            const volatile double quotient=x/y;
+            assert(D::Divide(a,b,12)==std::bit_cast<D::Bits>(static_cast<double>(quotient)));
+            ++checks;
+        }
+        const D::Bits c=rng();
+        if(D::Finite(c)) {
+            const double expected=std::fma(double(x),double(y),std::bit_cast<double>(c));
+            assert(D::Fma(a,b,c,12)==std::bit_cast<D::Bits>(expected));
+            ++checks;
+        }
+        const Word bits=Word(rng());
+        const auto signed_bits=std::bit_cast<std::int32_t>(bits);
+        assert(D::FromInteger(bits,true)==std::bit_cast<D::Bits>(double(signed_bits)));
+        assert(D::FromInteger(bits,false)==std::bit_cast<D::Bits>(double(bits)));
+        if(Finite(bits)) {
+            const float v=std::bit_cast<float>(bits);
+            assert(D::FromF32(bits,12)==std::bit_cast<D::Bits>(double(v)));
+            ++checks;
+        }
+        const volatile float narrow=static_cast<float>(x);
+        assert(D::ToF32(a,12,12)==std::bit_cast<Word>(static_cast<float>(narrow)));
+        if(x>=-2147483648.0&&x<2147483648.0){
+            assert(D::ToInteger(a,true,12)==std::bit_cast<Word>(std::int32_t(x)));
+            ++checks;
+        }
+        if(x>=0&&x<4294967296.0){
+            assert(D::ToInteger(a,false,12)==Word(x));
+            ++checks;
+        }
+        checks+=3;
     }
     constexpr D::Bits one=0x3ff0000000000000ull,half=0x3fe0000000000000ull,
         two=0x4000000000000000ull,half_ulp=0x3ca0000000000000ull,minimum=0x0010000000000000ull;
+    assert(D::Fma(one+1,one-2,D::Sign|one,12)==(D::Sign|(D::Bits(1023-104)<<52)));
+    assert(D::Fma(D::Infinity-1,two,D::Sign|(D::Infinity-1),12)==D::Infinity-1);
+    assert(D::Fma(one,two,one,12,64)==std::bit_cast<D::Bits>(std::ldexp(3.0,64)));
+    assert(D::Fma(0,two,one,12,64)==std::bit_cast<D::Bits>(std::ldexp(1.0,64)));
+    assert(D::Fma(one,two,0,12,64)==std::bit_cast<D::Bits>(std::ldexp(2.0,64)));
+    assert(D::Divide(one,two,12)==half);
+    assert(D::DivisionOrdinary(one,two));
+    assert(!D::DivisionOrdinary(1,two));
+    assert(D::ToInteger(D::Infinity-1,true,12)==0x7fffffffu);
+    assert(D::ToInteger(D::Sign|(D::Infinity-1),true,12)==0x80000000u);
     for(Word mode=0;mode<16;++mode) {
         assert(D::Eval(F::Add,one,half_ulp,mode)==one+D::Bits((mode&3u)==1u));
         assert(D::Eval(F::Add,one|D::Sign,half_ulp|D::Sign,mode)==

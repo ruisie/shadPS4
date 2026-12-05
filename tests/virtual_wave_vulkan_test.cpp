@@ -2503,6 +2503,84 @@ int main(int argc, char** argv) {
         assert(wave.sgpr[3] == 0x80000000u && wave.sgpr[4] == 3u);
         assert(wave.scc_defined && wave.scc && wave.exec == 0);
     }
+    // Cross the physical subgroup boundary and test masked destination preservation.
+    for(Word ctrl : {0xe4u,0x101u,0x111u,0x127u,0x130u,0x134u,0x138u,
+                     0x13cu,0x140u,0x141u,0x142u,0x143u})
+        for(bool bound:{false,true}){
+            WorkgroupState group(64,0);
+            auto& wave=group.Waves()[0];
+            wave.exec=~Mask{0}&~LaneBit(30);
+            for(Word lane=0;lane<64;++lane)wave.SetVector(0,lane,100+lane);
+            const Instruction code[]={{Op::DppAlu,0,0,0,
+                Mask{ctrl|(Word(bound)<<9)|(15u<<10)|(5u<<14)}},{Op::Halt}};
+            checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+            for(Word lane=0;lane<64;++lane){
+                Word expected=100+lane;
+                if((wave.exec&LaneBit(lane))&&(5u&(1u<<((lane%16)/4)))){
+                    const Word src=DppSource(ctrl,lane);
+                    if(src<64&&(wave.exec&LaneBit(src)))expected=100+src;
+                    else if(bound)expected=0;
+                }
+                assert(wave.vgpr[0][lane]==expected);
+            }
+        }
+    for(Word sel=0;sel<7;++sel)for(Word dst_sel=0;dst_sel<7;++dst_sel)
+        for(Word unused=0;unused<3;++unused){
+            WorkgroupState group(64,0);
+            auto& wave=group.Waves()[0];
+            wave.exec=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+            for(Word lane:{0u,31u,32u,63u}){
+                wave.SetVector(0,lane,0xdeadbeefu);
+                wave.SetVector(1,lane,0x80ff817fu);
+            }
+            const Mask control=(2u<<5)|(sel<<9)|(6u<<12)|(dst_sel<<15)|(1u<<18)|(unused<<20);
+            const Instruction code[]={{Op::SdwaAlu,0,1,0,control},{Op::Halt}};
+            checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+            for(Word lane:{0u,31u,32u,63u})
+                assert(wave.vgpr[0][lane]==SdwaWrite(0xdeadbeefu,
+                    SdwaRead(0x80ff817fu,sel,true),dst_sel,unused));
+        }
+    for(Word f=0;f<6;++f){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+        const Mask input=f<2u?0xffffffffu:f==2u?0x3fc00000u:0xbff8000000000000ull;
+        for(Word lane:{0u,31u,32u,63u}){
+            wave.SetVector(0,lane,Word(input));wave.SetVector(1,lane,Word(input>>32));
+        }
+        const Instruction code[]={{Op::Float64Convert,0,0,0,
+            Mask{f|(2u<<3)|(12u<<5)|(12u<<9)}},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        const auto fn=static_cast<Float64::Conversion>(f);
+        const Mask expected=Float64::Convert(fn,input,12,12);
+        for(Word lane:{0u,31u,32u,63u}){
+            assert(wave.vgpr[0][lane]==Word(expected));
+            if(Float64::WideResult(fn))assert(wave.vgpr[1][lane]==Word(expected>>32));
+        }
+    }
+    for(Word f=0;f<3;++f){
+        WorkgroupState group(64,0);auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+        wave.vcc=LaneBit(32)|LaneBit(63);wave.vcc_defined=3;
+        constexpr Mask one=0x3ff0000000000000ull,two=0x4000000000000000ull,
+                       neg=0xbff0000000000000ull;
+        for(Word lane:{0u,31u,32u,63u}){
+            const Mask values[]={f==0u?two:one,two,f==2u?neg:one};
+            for(Word i=0;i<3;++i){
+                wave.SetVector(i*2,lane,Word(values[i]));
+                wave.SetVector(i*2+1,lane,Word(values[i]>>32));
+            }
+        }
+        const Instruction code[]={{Op::Float64Divide,0,0,2,
+            Mask{4u}|(Mask{7u|(12u<<3)|(f<<7)}<<32)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,short_budget,Status::Halted);
+        for(Word lane:{0u,31u,32u,63u}){
+            const Mask actual=Mask{wave.vgpr[0][lane]}|(Mask{wave.vgpr[1][lane]}<<32);
+            const Mask expected=f==0u?two:f==2u?neg:
+                Float64::Fma(one,two,one,12,lane>=32?64:0);
+            assert(actual==expected);
+        }
+        if(f==0u)assert(wave.vcc==0);
+    }
     for(Word f=0;f<6;++f)for(Word mode:{0u,1u,2u,3u,4u,8u,12u,15u}) {
         WorkgroupState group(64,0);
         auto& wave=group.Waves()[0];

@@ -736,6 +736,82 @@ TEST(VirtualGcn, DecodesBinary64ArithmeticAndIntegralRounding) {
     }
 }
 
+TEST(VirtualGcn, DecodesBinary64Conversions) {
+    using namespace Shader::Gcn;
+    struct Case {Opcode opcode;Word raw;Mask input,expected;bool wide;};
+    const Case cases[]={
+        {Opcode::V_CVT_F64_I32,4u,0x80000000u,0xc1e0000000000000ull,true},
+        {Opcode::V_CVT_F64_U32,22u,0xffffffffu,0x41efffffffe00000ull,true},
+        {Opcode::V_CVT_F64_F32,16u,0x3fc00000u,0x3ff8000000000000ull,true},
+        {Opcode::V_CVT_I32_F64,3u,0xbff8000000000000ull,0xffffffffu,false},
+        {Opcode::V_CVT_U32_F64,21u,0x400e000000000000ull,3u,false},
+        {Opcode::V_CVT_F32_F64,15u,0x3ff8000000000000ull,0x3fc00000u,false},
+    };
+    for(const auto& c:cases){
+        const u32 raw[]={0x7e000100u|(c.raw<<9),0xbf810000u};
+        GcnCodeSlice slice(raw,raw+std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode,c.opcode);
+        const auto program=CompileVirtualProgram(decoded,12,false,0,{},{},{},{},12);
+        ASSERT_TRUE(program);
+        WaveState wave(64);
+        wave.exec=LaneBit(63);
+        wave.SetVector(0,63,Word(c.input));
+        wave.SetVector(1,63,Word(c.input>>32));
+        ASSERT_EQ(Shader::Virtual::Run(wave,program.code,4),Status::Halted);
+        EXPECT_EQ(wave.vgpr[0][63],Word(c.expected));
+        if(c.wide)EXPECT_EQ(wave.vgpr[1][63],Word(c.expected>>32));
+        else EXPECT_EQ(wave.vgpr[1][63],Word(c.input>>32));
+    }
+}
+TEST(VirtualGcn, DecodesDppAndSdwaWithoutLosingModifierBits) {
+    using namespace Shader::Gcn;
+    const auto decode=[](std::span<const u32> raw){
+        GcnCodeSlice slice(raw.data(),raw.data()+raw.size());
+        GcnDecodeContext decoder;
+        return std::array{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+    };
+    // v_mov_b32 v0,v0 wave_shr:1, all rows/banks; raw BC=0.
+    const auto dpp=decode(std::array{0x7e0002fau,0xff013800u,0xbf810000u});
+    ASSERT_EQ(dpp[0].opcode,Opcode::V_MOV_B32);
+    ASSERT_TRUE(dpp[0].src[0].dpp);
+    EXPECT_EQ(dpp[0].src[0].dpp->raw_control,0x138u);
+    EXPECT_EQ(dpp[0].length,8u);
+    const auto dpp_program=CompileVirtualProgram(dpp);
+    ASSERT_TRUE(dpp_program);
+    WaveState wave(64);
+    for(Word lane=0;lane<64;++lane)wave.SetVector(0,lane,lane+100);
+    ASSERT_EQ(Shader::Virtual::Run(wave,dpp_program.code,4),Status::Halted);
+    EXPECT_EQ(wave.vgpr[0][0],100u);
+    EXPECT_EQ(wave.vgpr[0][31],130u);
+    EXPECT_EQ(wave.vgpr[0][32],131u);
+    EXPECT_EQ(wave.vgpr[0][63],162u);
+    const auto rejected=decode(std::array{0x7e0002fau,0xff014400u,0xbf810000u});
+    EXPECT_FALSE(CompileVirtualProgram(rejected));
+
+    // v_mov_b32 v0,v1, byte2 -> byte1, preserve unselected destination.
+    const auto sdwa=decode(std::array{0x7e0002f9u,0x06021101u,0xbf810000u});
+    ASSERT_EQ(sdwa[0].opcode,Opcode::V_MOV_B32);
+    EXPECT_TRUE(sdwa[0].src[0].sdwa);
+    EXPECT_EQ(sdwa[0].src[0].sdwa_sel,SdwaSelector::Byte2);
+    EXPECT_EQ(sdwa[0].dst[0].sdwa_sel,SdwaSelector::Byte1);
+    EXPECT_EQ(sdwa[0].dst[0].sdwa_dst,SdwaDstUnused::Preserve);
+    const auto sdwa_program=CompileVirtualProgram(sdwa);
+    ASSERT_TRUE(sdwa_program);
+    WaveState subword(64);
+    subword.exec=LaneBit(32);
+    subword.SetVector(0,32,0xdeadbeefu);
+    subword.SetVector(1,32,0x12345678u);
+    ASSERT_EQ(Shader::Virtual::Run(subword,sdwa_program.code,4),Status::Halted);
+    EXPECT_EQ(subword.vgpr[0][32],0xdead34efu);
+    WaveState undefined(64);
+    undefined.exec=LaneBit(32);
+    undefined.SetVector(1,32,0x12345678u);
+    EXPECT_EQ(Shader::Virtual::Run(undefined,sdwa_program.code,4),Status::UndefinedInput);
+    EXPECT_EQ(undefined.vector_defined[0],0u);
+}
+
 TEST(VirtualGcn, DecodesScalarBitMasksWithDwordOperands) {
     using namespace Shader::Gcn;
     for (const bool wide : {false, true}) {
