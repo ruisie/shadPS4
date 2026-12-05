@@ -47,3 +47,26 @@ The coverage and pass/fail records apply to the listed revisions. Virtual graphi
 ## Integer conversion extension (2026-12-05)
 
 Added virtual `V_CVT_F32_I32`, `V_CVT_F32_U32`, `V_CVT_I32_F32`, `V_CVT_U32_F32` and `V_CVT_F32_UBYTE0..3` through the existing FloatAlu path. Integer inputs bypass FP denormal flushing and finite checks; FP-to-integer conversion handles NaN, infinities, signed zero and saturation without undefined native casts. Integer-to-float uses the selected FP32 rounding mode. Signed saturation follows the candidate INT32_MIN/INT32_MAX profile; real PS4 exceptional-value behavior is not certified. ABI version 38. The eight added cases bring the virtual declaration count to 349 (from 341). The standalone integer conversion test passed 13,890,976 checks with GCC, Clang and ASan/UBSan. Decoder, CPU/Vulkan differential and complete emulator build tests remain to be confirmed on the new revision. Source reference: AMD Sea Islands ISA (2013), VOP1 conversion instructions, and CLRX GCN instruction reference. No claim of physical PS4 equivalence.
+
+At `8688e44a`, [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47483855976)
+and [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47483855960) completed
+successfully. The Sea Islands ISA describes negative signed overflow as `-max_int`, including for
+negative infinity. CLRX describes the lower saturation bound as `INT32_MIN`. A PS4 hardware
+comparison around `-2^31` is needed to resolve the discrepancy.
+
+## Binary16 conversions (2026-12-05)
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Share binary16 widening with the BC6H decoder and add portable narrowing | `ac59d0c0` | 1,479,798 independent comparisons with GCC, Clang and GCC ASan/UBSan. Widening covers every binary16 bit pattern. Narrowing covers both signs, adjacent midpoints and four rounding directions. BC6H and BC7 regressions passed. |
+| Execute the three GCN half conversions in CPU and Vulkan virtual waves | `9c7c9edf` | Raw VOP1/VOP2/VOP3 tests and 789 CPU/Vulkan full-state comparisons per execution mode on lavapipe. The raster and merger SPIR-V modules and both wave variants passed `spirv-val`. ABI version 39. |
+| Lower native `V_CVT_PKRTZ_F16_F32` to integer operations | `eaacb0c2` | 85 GCN tests passed on lavapipe, including fixed RTZ packing with subnormals, overflow, signed zero and a NaN payload. |
+
+The virtual path preserves half denormals and uses FP32 MODE rounding for `V_CVT_F16_F32`,
+following the GCN 1.0/1.1 candidate described in the
+[CLRX VOP1 reference](https://github-wiki-see.page/m/CLRX/CLRX-mirror/wiki/GcnInstrsVop1).
+The [Sea Islands ISA](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf)
+specifies fixed RTZ packing with SRC0 in the low half and SRC1 in the high half. PS4 measurements
+are still needed to verify rounding control, NaN payloads and exception behavior. The virtual path
+accepts unmodified operands and requires register or explicit literal sources for half widening.
+SDWA, DPP, operand selection and other FP16 arithmetic remain open.
