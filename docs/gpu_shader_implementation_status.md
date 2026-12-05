@@ -4,7 +4,7 @@ Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 337 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 341 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 431 declared IR opcodes. Seven 64-bit buffer atomic operations added after the 424-opcode baseline now appear in both ledgers. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.

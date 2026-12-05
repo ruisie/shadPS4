@@ -21,6 +21,11 @@ int main() {
         assert(Evaluate(Function::Sub,a,b,12)==std::bit_cast<Word>(static_cast<float>(sub)));
         assert(Evaluate(Function::Mul,a,b,12)==std::bit_cast<Word>(static_cast<float>(mul)));
         checks += 3;
+        assert(Evaluate(Function::Trunc, a, 0, 12) == std::bit_cast<Word>(std::trunc(x)));
+        assert(Evaluate(Function::Ceil, a, 0, 12) == std::bit_cast<Word>(std::ceil(x)));
+        assert(Evaluate(Function::Floor, a, 0, 12) == std::bit_cast<Word>(std::floor(x)));
+        assert(Evaluate(Function::RoundEven, a, 0, 12) == std::bit_cast<Word>(std::nearbyint(x)));
+        checks += 4;
         const Word c = rng();
         if (Finite(c)) {
             const float fused = std::fma(static_cast<float>(x), static_cast<float>(y),
@@ -40,7 +45,12 @@ int main() {
         assert(Evaluate(Function::Add,1u,1u,mode)==((mode&12u)==12u?2u:0u));
         assert(Evaluate(Function::Mul,0x7f7fffffu,0x40000000u,mode)==
                ((mode&3u)<=1u?Infinity:Infinity-1));
-        checks+=6;
+        assert(Evaluate(Function::RoundEven, 0x3fc00000u, 0, mode) == 0x40000000u);
+        assert(Evaluate(Function::RoundEven, 0x40200000u, 0, mode) == 0x40000000u);
+        assert(Evaluate(Function::RoundEven, 0xbf000000u, 0, mode) == Sign);
+        assert(Evaluate(Function::Floor, Sign | 1u, 0, mode) == ((mode & 4u) ? Sign | one : Sign));
+        assert(Evaluate(Function::Ceil, 1u, 0, mode) == ((mode & 4u) ? one : 0u));
+        checks += 11;
     }
     std::cout << "Finite FP32 independent numerical checks: " << checks << '\n';
 }

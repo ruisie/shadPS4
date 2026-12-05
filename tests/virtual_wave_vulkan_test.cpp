@@ -1683,7 +1683,8 @@ int main(int argc, char** argv) {
         WorkgroupState group(64, 0);
         auto& wave = group.Waves()[0];
         const Word values[] = {0u, 0x80000000u, 1u, 0x007fffffu, 0x00800000u,
-            0x3f800000u, 0x33800000u, 0xbf800000u, 0x7f7fffffu, 0xff7fffffu, 0x40000000u};
+            0x3f800000u, 0x33800000u, 0xbf800000u, 0x7f7fffffu, 0xff7fffffu, 0x40000000u,
+            0x3fc00000u, 0x40200000u, 0xbfc00000u, 0xbf000000u, 0x80000001u};
         for (Word lane = 0; lane < 64; ++lane) {
             wave.SetVector(0, lane, values[lane % std::size(values)]);
             wave.SetVector(1, lane, values[(lane * 3 + 5) % std::size(values)]);
@@ -1693,8 +1694,16 @@ int main(int argc, char** argv) {
             code.push_back({Op::FloatAlu, f+2, 0, 1,
                             Mask{f}|(2u<<8)|(2u<<10)|(Mask{mode}<<12)});
         }
+        for (auto f : {Float32::Function::Trunc, Float32::Function::Ceil, Float32::Function::Floor,
+                       Float32::Function::RoundEven}) {
+            const Word function = static_cast<Word>(f);
+            code.push_back({Op::FloatAlu, function + 2, 0, 0,
+                            Mask{function} | (2u << 8) | (Mask{mode} << 12)});
+        }
         code.push_back({Op::Halt});
         checks += Compare(device,vm,64,code,group,budgets,Status::Halted);
+        assert(wave.vgpr[8][11] == 0x40000000u && wave.vgpr[8][12] == 0x40000000u);
+        assert(wave.vgpr[8][13] == 0xc0000000u && wave.vgpr[8][14] == 0x80000000u);
     }
     // Reject nonfinite inputs before mutating any destination lane.
     {

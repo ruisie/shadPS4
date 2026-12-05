@@ -10,7 +10,11 @@ namespace Shader::Virtual::Float32 {
 // Finite binary32 arithmetic. Rounding and denormal controls follow the
 // guest register encoding. Nonfinite inputs require separate certification.
 using Word = std::uint32_t;
-enum class Function : Word { Add, Sub, Mul };
+enum class Function : Word { Add, Sub, Mul, Trunc, Ceil, Floor, RoundEven };
+static_assert(static_cast<Word>(Function::Trunc) == 3);
+static_assert(static_cast<Word>(Function::Ceil) == 4);
+static_assert(static_cast<Word>(Function::Floor) == 5);
+static_assert(static_cast<Word>(Function::RoundEven) == 6);
 constexpr Word Sign = 0x80000000u;
 constexpr Word Fraction = 0x007fffffu;
 constexpr Word Infinity = 0x7f800000u;
@@ -177,8 +181,31 @@ constexpr Word Fma(Word a, Word b, Word c, Word mode) {
     return RoundPack(sign, ep, static_cast<Word>(ShiftJam64(x, 36)), mode);
 }
 
+constexpr Word RoundIntegral(Function f, Word value) {
+    const Word sign = value & Sign;
+    const Word magnitude = value & ~Sign;
+    const int exponent = static_cast<int>(magnitude >> 23) - 127;
+    if (magnitude == 0 || exponent >= 23)
+        return value;
+
+    const bool away = (f == Function::Ceil && !sign) || (f == Function::Floor && sign);
+    if (exponent < 0) {
+        const bool up = away || (f == Function::RoundEven && magnitude > 0x3f000000u);
+        return sign | (up ? 0x3f800000u : 0u);
+    }
+    const Word unit = Word{1} << (23 - exponent);
+    const Word remainder = magnitude & (unit - 1);
+    const Word halfway = unit >> 1;
+    const bool nearest = f == Function::RoundEven &&
+                         (remainder > halfway || (remainder == halfway && (magnitude & unit)));
+    const Word truncated = magnitude - remainder;
+    return sign | (truncated + (nearest || (away && remainder) ? unit : 0u));
+}
+
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
     a = FlushInput(a, mode);
+    if (f >= Function::Trunc)
+        return RoundIntegral(f, a);
     b = FlushInput(b, mode);
     return f == Function::Mul ? Mul(a, b, mode) : Add(a, f == Function::Sub ? b ^ Sign : b, mode);
 }

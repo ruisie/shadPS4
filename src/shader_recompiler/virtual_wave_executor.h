@@ -767,7 +767,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
             (floating
-                 ? static_cast<unsigned>(function) > (fp_compare ? 31u : 2u)
+                 ? static_cast<unsigned>(function) >
+                       (fp_compare ? 31u : static_cast<Word>(Float32::Function::RoundEven))
                  : (!compare && static_cast<unsigned>(function) >
                                     (vector ? 36u : static_cast<unsigned>(AluFunction::Ff0)))) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||

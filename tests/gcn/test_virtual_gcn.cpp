@@ -485,3 +485,27 @@ TEST(VirtualGcn, DecodesScalarExtract64WithDwordControl) {
     EXPECT_EQ(wave.sgpr[11], 0xfffffffeu);
     EXPECT_TRUE(wave.scc_defined && wave.scc);
 }
+
+TEST(VirtualGcn, DecodesFixedModeFp32Rounding) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0x7e00420au, 0x7e02440au, 0x7e04460au, 0x7e06480au, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::vector<GcnInst> decoded;
+    while (!slice.atEnd()) {
+        decoded.push_back(decoder.decodeInstruction(slice));
+    }
+    const auto program = CompileVirtualProgram(decoded, 15);
+    ASSERT_TRUE(program);
+    WaveState wave(64);
+    wave.exec = LaneBit(0) | LaneBit(63);
+    wave.SetScalar(10, 0xbfc00000u); // -1.5
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 5), Status::Halted);
+    for (Word lane : {0u, 63u}) {
+        EXPECT_EQ(wave.vgpr[0][lane], 0xbf800000u);
+        EXPECT_EQ(wave.vgpr[1][lane], 0xbf800000u);
+        EXPECT_EQ(wave.vgpr[2][lane], 0xc0000000u);
+        EXPECT_EQ(wave.vgpr[3][lane], 0xc0000000u);
+    }
+    EXPECT_EQ(wave.vector_defined[3], wave.exec);
+}
