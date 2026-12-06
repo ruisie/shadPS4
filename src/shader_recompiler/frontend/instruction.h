@@ -229,8 +229,8 @@ struct InstControlDS {
     u64 sign : 1;
     u64 relative : 1;
     u64 stride : 1;
-    u64 size : 4;
-    u64 : 38;
+    u64 size : 5;
+    u64 : 37;
 };
 
 struct InstControlVINTRP {

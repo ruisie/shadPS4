@@ -1533,6 +1533,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   write ? 0u : dst.code, a.code, read ? 0u : b.code, offset};
             break;
         }
+        case Opcode::DS_READ_B96:
+        case Opcode::DS_READ_B128:
+        case Opcode::DS_WRITE_B96:
+        case Opcode::DS_WRITE_B128: {
+            const bool store = inst.opcode == Opcode::DS_WRITE_B96 ||
+                               inst.opcode == Opcode::DS_WRITE_B128;
+            const Word regs = inst.control.ds.size / sizeof(Word);
+            const auto& tuple = store ? b : dst;
+            if (inst.control.ds.gds || !Vector(a) || !Vector(tuple) || regs < 3 || regs > 4 ||
+                tuple.code > VectorRegisters - regs)
+                return bad();
+            const Word offset = Word(inst.control.ds.offset0) | (Word(inst.control.ds.offset1) << 8);
+            const Word flags = offset | (Word{store} << 18) | ((regs - 2) << 22);
+            op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
+            break;
+        }
         case Opcode::DS_READ_I8:
         case Opcode::DS_READ_U8:
         case Opcode::DS_READ_I16:

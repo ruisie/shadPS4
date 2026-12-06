@@ -433,6 +433,16 @@ must have defined finite inputs before any destination writes. Admitted
 Compute shaders containing DPP or SDWA can select the virtual path through
 the normal Dispatch and DispatchIndirect entry points.
 
+## Wide workgroup LDS transfers
+
+ABI 78 decodes `DS_READ_B96`, `DS_READ_B128`, `DS_WRITE_B96` and
+`DS_WRITE_B128` and runs them through the virtual LDS transaction path.
+The admitted span starts at a 16-byte-aligned byte address and must fit
+both the workgroup allocation and M0. The executors check every active
+lane and all bytes before writing LDS or destination VGPRs. GDS, fragment
+LDS and native lowering of these four forms remain open.
+See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

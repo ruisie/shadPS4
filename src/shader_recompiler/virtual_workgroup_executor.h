@@ -1542,18 +1542,23 @@ private:
     }
 
     // Low 16 bits: byte offset or two encoded offsets; 16..17: log2(size).
-    // Bits 18/19/20/21: store, signed load, dual, stride64. Second data VGPR
-    // in bits 24..31. A transaction is checked before any register/LDS write.
+    // Bits 18/19/20/21: store, signed load, dual, stride64. Bits 22..23
+    // specify the extended single-address size (1 for 12 bytes, 2 for 16).
+    // Second data VGPR in bits 24..31. Check the full transaction before writing.
     Status StepLdsTransfer(WaveState& wave, const Instruction& inst) {
         const Word flags = static_cast<Word>(inst.imm);
-        const Word size = 1u << ((flags >> 16) & 3);
+        const Word log_size = (flags >> 16) & 3u;
+        const Word extended = (flags >> 22) & 3u;
+        const Word size = extended ? 4u * (2u + extended) : 1u << log_size;
+        const Word alignment = extended ? 16u : size;
         const bool store = (flags & (1u << 18)) != 0;
         const bool sign = (flags & (1u << 19)) != 0;
         const bool dual = (flags & (1u << 20)) != 0;
         const bool stride64 = (flags & (1u << 21)) != 0;
         const Word second = flags >> 24;
-        const Word count = dual ? 2 : 1, regs = size == 8 ? 2 : 1;
-        if (inst.imm > std::numeric_limits<Word>::max() || (flags & (3u << 22)) ||
+        const Word count = dual ? 2 : 1, regs = std::max(1u, size / 4u);
+        if (inst.imm > std::numeric_limits<Word>::max() ||
+            (extended && (extended > 2 || log_size || dual)) ||
             (sign && (store || size > 2)) || (dual && size < 4) || (!dual && stride64) ||
             ((!store || !dual) && second) || inst.a >= VectorRegisters ||
             (store ? inst.b > VectorRegisters - regs || (dual && second > VectorRegisters - regs)
@@ -1589,7 +1594,7 @@ private:
                     dual ? ((flags >> (part * 8)) & 255u) * size * (stride64 ? 64u : 1u)
                          : flags & 65535u;
                 const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
-                if (address % size || address + size > *byte_limit)
+                if (address % alignment || address + size > *byte_limit)
                     return Status::MemoryFault;
                 for (Word k = 0; k < size; ++k) {
                     const Word at = static_cast<Word>(address) + k;
