@@ -412,6 +412,18 @@ public:
                                                    const F32& dref, const F32& lod,
                                                    const Value& offset, TextureInstInfo info);
 
+    [[nodiscard]] Value ImageSampleImplicitLodMin(const Value& handle, const Value& coords,
+                                                  const F32& bias, const Value& offset,
+                                                  const F32& min_lod, TextureInstInfo info);
+    [[nodiscard]] Value ImageSampleDrefImplicitLodMin(const Value& handle, const Value& coords,
+                                                      const F32& dref, const F32& bias,
+                                                      const Value& offset, const F32& min_lod,
+                                                      TextureInstInfo info);
+    [[nodiscard]] Value ImageGradientDref(const Value& handle, const Value& coords,
+                                          const Value& dx, const Value& dy, const Value& offset,
+                                          const F32& lod_clamp, const F32& dref,
+                                          TextureInstInfo info);
+
     [[nodiscard]] Value ImageQueryDimension(const Value& handle, const U32& lod,
                                             const U1& skip_mips, TextureInstInfo info);
 
