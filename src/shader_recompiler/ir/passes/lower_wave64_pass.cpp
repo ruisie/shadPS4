@@ -164,6 +164,7 @@ static bool IsEntireProgramUniform(const IR::Program& program, bool single_guest
             case IR::Opcode::Ballot:
             case IR::Opcode::GroupAny:
             case IR::Opcode::ReadFirstLane:
+            case IR::Opcode::WaveId:
                 // These collectives are explicitly lowered across the entire
                 // logical wave; native subgroup reductions are not admitted
                 // by this proof when the host width is smaller than 64.
@@ -546,10 +547,19 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 }
             }
         }
-        if (divergent_exchange && !unsupported_barrier &&
+        // A guest barrier may be reached by different waves at different
+        // static sites. A resumable schedule is valid when control decisions
+        // are uniform inside each logical wave (not necessarily across the
+        // workgroup). Otherwise the original structured lowering cannot
+        // safely emulate the rendezvous.
+        const bool schedule_barriers = unsupported_barrier &&
+                                      IsEntireProgramUniform(program, true);
+        if ((divergent_exchange || schedule_barriers) &&
+            (!unsupported_barrier || schedule_barriers) &&
             u64{Common::AlignUp(guest_size, 4)} +
                 (ordered_count ? masked_scratch : scratch_size) <= profile.max_shared_memory_size) {
             program.masked_wave64 = true;
+            program.scheduled_wave64 = schedule_barriers;
             auto& scratch = program.info.shared_scratch_segment;
             scratch.SetMinSize(ordered_count ? masked_scratch : scratch_size);
             scratch.SetMinAlignment(4);
