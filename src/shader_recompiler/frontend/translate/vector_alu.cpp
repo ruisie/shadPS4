@@ -11,7 +11,7 @@
 
 namespace Shader::Gcn {
 
-bool Translator::TryEmitSdwaBitwise(const GcnInst& inst) {
+bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     const auto& dst = inst.dst[0];
     const auto& a = inst.src[0];
     const auto& b = inst.src[1];
@@ -44,6 +44,9 @@ bool Translator::TryEmitSdwaBitwise(const GcnInst& inst) {
         return IR::U32{ir.BitFieldExtract(bits, ir.Imm32(offset), ir.Imm32(width),
                                          source.input_modifier.sext)};
     };
+    const auto shift_count = [&](const InstOperand& source) -> IR::U32 {
+        return IR::U32{ir.BitwiseAnd(read(source), ir.Imm32(31u))};
+    };
     IR::U32 result;
     switch (inst.opcode) {
     case Opcode::V_MOV_B32:
@@ -63,6 +66,32 @@ bool Translator::TryEmitSdwaBitwise(const GcnInst& inst) {
         break;
     case Opcode::V_XOR_B32:
         result = IR::U32{ir.BitwiseXor(read(a), read(b))};
+        break;
+    case Opcode::V_LSHL_B32:
+        result = IR::U32{ir.ShiftLeftLogical(read(a), shift_count(b))};
+        break;
+    case Opcode::V_LSHLREV_B32:
+        result = IR::U32{ir.ShiftLeftLogical(read(b), shift_count(a))};
+        break;
+    case Opcode::V_LSHR_B32:
+        result = IR::U32{ir.ShiftRightLogical(read(a), shift_count(b))};
+        break;
+    case Opcode::V_LSHRREV_B32:
+        result = IR::U32{ir.ShiftRightLogical(read(b), shift_count(a))};
+        break;
+    case Opcode::V_ASHR_I32:
+        result = IR::U32{ir.ShiftRightArithmetic(read(a), shift_count(b))};
+        break;
+    case Opcode::V_ASHRREV_I32:
+        result = IR::U32{ir.ShiftRightArithmetic(read(b), shift_count(a))};
+        break;
+    case Opcode::V_MIN_I32:
+    case Opcode::V_MIN_U32:
+        result = ir.IMin(read(a), read(b), inst.opcode == Opcode::V_MIN_I32);
+        break;
+    case Opcode::V_MAX_I32:
+    case Opcode::V_MAX_U32:
+        result = ir.IMax(read(a), read(b), inst.opcode == Opcode::V_MAX_I32);
         break;
     default:
         return false;
@@ -85,7 +114,7 @@ bool Translator::TryEmitSdwaBitwise(const GcnInst& inst) {
 }
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
-    if (inst.src[0].sdwa && TryEmitSdwaBitwise(inst))
+    if (inst.src[0].sdwa && TryEmitSdwaInteger(inst))
         return;
     switch (inst.opcode) {
         // VOP2
