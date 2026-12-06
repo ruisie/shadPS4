@@ -25,7 +25,18 @@ Id EmitLaneId(EmitContext& ctx) {
 }
 
 Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index) {
-    return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, index);
+    // Index need not be dynamically uniform in the guest. Use four
+    // converged constant broadcasts and select the desired quad lane.
+    const auto scope = SubgroupScope(ctx);
+    const auto selector = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(3));
+    auto result = ctx.u32_zero_value;
+    for (u32 i = 0; i < 4; ++i) {
+        const auto candidate = ctx.OpGroupNonUniformQuadBroadcast(
+            ctx.U32[1], scope, value, ctx.ConstU32(i));
+        result = ctx.OpSelect(ctx.U32[1],
+            ctx.OpIEqual(ctx.U1[1], selector, ctx.ConstU32(i)), candidate, result);
+    }
+    return result;
 }
 
 Id EmitReadFirstLane(EmitContext& ctx, Id value, Id exec) {
