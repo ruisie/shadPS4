@@ -2283,6 +2283,28 @@ Value IREmitter::ImageSampleDrefExplicitLod(const Value& handle, const Value& co
     return Inst(Opcode::ImageSampleDrefExplicitLod, Flags{info}, handle, coords, dref, lod, offset);
 }
 
+Value IREmitter::ImageSampleImplicitLodMin(const Value& handle, const Value& coords,
+                                            const F32& bias, const Value& offset,
+                                            const F32& min_lod, TextureInstInfo info) {
+    return Inst(Opcode::ImageSampleImplicitLodMin, Flags{info}, handle, coords, bias, offset,
+                min_lod);
+}
+
+Value IREmitter::ImageSampleDrefImplicitLodMin(const Value& handle, const Value& coords,
+                                                const F32& dref, const F32& bias,
+                                                const Value& offset, const F32& min_lod,
+                                                TextureInstInfo info) {
+    return Inst(Opcode::ImageSampleDrefImplicitLodMin, Flags{info}, handle, coords, dref, bias,
+                offset, min_lod);
+}
+
+Value IREmitter::ImageGradientDref(const Value& handle, const Value& coords,
+                                  const Value& dx, const Value& dy, const Value& offset,
+                                  const F32& lod_clamp, const F32& dref, TextureInstInfo info) {
+    return Inst(Opcode::ImageGradientDref, Flags{info}, handle, coords, dx, dy, offset,
+                lod_clamp, dref);
+}
+
 Value IREmitter::ImageGather(const Value& handle, const Value& coords, const Value& offset,
                              TextureInstInfo info) {
     return Inst(Opcode::ImageGather, Flags{info}, handle, coords, offset);
