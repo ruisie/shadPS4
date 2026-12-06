@@ -172,7 +172,7 @@ void Buffer::Flush(u64 offset, u64 size) {
     vmaFlushAllocation(buffer.allocator, buffer.allocation, offset, size);
 }
 
-void Buffer::Invalidate(u64 offset, u64 size) {
+void Buffer::Invalidate(u64 offset, u64 size) const {
     if (mapped_data.empty() || is_coherent) {
         return;
     }

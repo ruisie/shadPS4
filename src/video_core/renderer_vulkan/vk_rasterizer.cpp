@@ -996,7 +996,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2),
                                         V::RelativeRegisterLimits::FromProgram(
                                             pgm.settings.num_sgprs, pgm.settings.num_vgprs));
-        if (compiled.reads_gds)
+        if (compiled.uses_gds)
             return {V::CompileStatus::UnsupportedOperand, 0, {}};
         return compiled;
     };
@@ -2338,8 +2338,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         virtual_compute_code = std::move(cache);
     }
     const auto& compiled = virtual_compute_code->program;
-    if (!compiled || (!compiled.writes_buffer && !compiled.write_image_mask) ||
-        (!compiled.buffer_mask && !compiled.image_mask) ||
+    if (!compiled || (!compiled.writes_buffer && !compiled.write_image_mask && !compiled.writes_gds) ||
+        (!compiled.buffer_mask && !compiled.image_mask && !compiled.uses_gds) ||
         (compiled.buffer_mask && !compiled.raw_buffer_sgpr)) {
         return false;
     }
@@ -2379,7 +2379,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
                inst.op == V::Op::LdsWrite32 || inst.op == V::Op::LdsWideAccess ||
-               inst.op == V::Op::LdsTransfer || inst.op == V::Op::GdsRead32 ||
+               inst.op == V::Op::LdsTransfer || inst.op == V::Op::GdsAccess32 ||
                inst.op == V::Op::BufferAtomic32 ||
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
@@ -2584,16 +2584,18 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
              0,
              0});
     }
-    const auto* gds = compiled.reads_gds ? buffer_cache.GetGdsBuffer() : nullptr;
+    const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
     const u64 gds_offset = bytes;
     if (gds) {
         const u64 gds_bytes = gds->SizeBytes();
         if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||
             gds_bytes > max_buffer_bytes - bytes)
             return false;
+        const auto kind = compiled.writes_gds ? V::ResourceKind::GdsSnapshotWrite
+                                               : V::ResourceKind::GdsSnapshot;
         resources.push_back({{{}, static_cast<u32>(gds_offset / sizeof(u32)),
                               static_cast<u32>(gds_bytes / sizeof(u32)), 0,
-                              V::ResourceKind::GdsSnapshot},
+                              kind},
                              0,
                              0});
         bytes += gds_bytes;
@@ -2662,6 +2664,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return false;
     }
     const u32 group_count = batches->groups;
+    if (compiled.writes_gds && (group_count != 1 || invocations > V::Width))
+        return false;
     const u32 batch_capacity = batches->capacity;
     const u64 resource_offset = batches->resource_offset;
     const u64 state_bytes = batches->state_bytes;
@@ -2965,6 +2969,19 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                                       .size = size};
         runtime.CopyBuffer(state.buffer, dst, std::span{&download, 1});
         texture_cache.InvalidateMemoryFromGPU(range.address, size);
+    }
+    if (compiled.writes_gds) {
+        const vk::BufferCopy write_gds{.srcOffset = state.offset + resource_offset + gds_offset,
+                                      .dstOffset = 0,
+                                      .size = gds->SizeBytes()};
+        runtime.CopyBuffer(state.buffer, gds, std::span{&write_gds, 1});
+        // EVENT_WRITE_EOS can read the mapped GDS backing after waiting for this submission.
+        const vk::MemoryBarrier2 host_gds{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+        scheduler.CommandBuffer().pipelineBarrier2(
+            {.memoryBarrierCount = 1, .pMemoryBarriers = &host_gds});
     }
     for (u32 i = 0; i < images.size(); ++i) {
         if (!image_uploads[i])
@@ -4017,8 +4034,11 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
-    auto* gds_buf = buffer_cache.GetGdsBuffer();
-    u32 value;
+    const auto* gds_buf = buffer_cache.GetGdsBuffer();
+    u32 value{};
+    if (u64{gds_offset} + sizeof(value) > gds_buf->mapped_data.size_bytes())
+        return value;
+    gds_buf->Invalidate(gds_offset, sizeof(value));
     std::memcpy(&value, gds_buf->mapped_data.data() + gds_offset, sizeof(u32));
     return value;
 }

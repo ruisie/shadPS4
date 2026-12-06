@@ -123,7 +123,7 @@ struct Buffer {
     void Flush(u64 offset, u64 size);
 
     /// Makes device writes in provided range visible to the host.
-    void Invalidate(u64 offset, u64 size);
+    void Invalidate(u64 offset, u64 size) const;
 
     VAddr cpu_addr = 0;
     size_t size_bytes = 0;

@@ -566,9 +566,12 @@ GDS has its own binding and address space. For the admitted Compute read
 form, order a transfer from the renderer's GDS backing before replay and
 reuse that copy across the dispatch's private batches. Each wave checks
 the byte interval in M0, then adds the VGPR byte address and instruction
-offset within that interval. Extending this to writes requires a
-transactional commit plus the guest's inter-dispatch ordering contract for
-GDS commands, atomics and wave synchronization.
+offset within that interval. ABI 83 admits `DS_WRITE_B32` for a single
+workgroup with one wave and serializes the private snapshot writeback
+through the same Vulkan scheduler as PM4 GDS copies. Conflicting writes
+within a wave reject before the snapshot is changed. Extending this to
+multiple waves, GDS atomics and queue operations requires the guest's
+ordering and synchronization contracts.
 Image and metadata aliases are excluded from the scalar buffer-cache provider.
 Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
 bindings fall back when the transaction cannot satisfy a lookup.

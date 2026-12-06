@@ -121,10 +121,16 @@ enum class ResourceKind : Word {
     PatchMemoryRead,
     ScalarMemory,
     GdsSnapshot,
+    GdsSnapshotWrite,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
 inline constexpr Word MaxGdsWords = 65536 / sizeof(Word);
+inline constexpr Word GdsWrite = 1u << 16;
+
+constexpr bool IsGdsSnapshot(ResourceKind kind) {
+    return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite;
+}
 
 struct ScalarRead {
     Mask address{};
@@ -389,8 +395,10 @@ public:
                     return status;
                 break;
             }
-            case Op::GdsRead32: {
-                const auto status = StepGdsRead(wave, inst, buffers);
+            case Op::GdsAccess32: {
+                if ((inst.imm & GdsWrite) && waves.size() != 1)
+                    return Status::InvalidProgram;
+                const auto status = StepGdsAccess(wave, inst, buffers);
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -1339,44 +1347,66 @@ private:
         return Status::Advanced;
     }
 
-    static Status StepGdsRead(WaveState& wave, const Instruction& inst,
+    static Status StepGdsAccess(WaveState& wave, const Instruction& inst,
                               std::span<const RawBufferView> buffers) {
-        if (inst.dst >= VectorRegisters || inst.a >= VectorRegisters || inst.b ||
-            inst.imm > 0xffffu)
+        const bool store = (inst.imm & GdsWrite) != 0;
+        if (inst.a >= VectorRegisters || (store ? inst.dst || inst.b >= VectorRegisters
+                                               : inst.dst >= VectorRegisters || inst.b) ||
+            inst.imm >= (GdsWrite << 1))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
             ++wave.pc;
             return Status::Advanced;
         }
-        if (!wave.m0_defined || (wave.vector_defined[inst.a] & active) != active)
+        if (!wave.m0_defined || (wave.vector_defined[inst.a] & active) != active ||
+            (store && (wave.vector_defined[inst.b] & active) != active))
             return Status::UndefinedInput;
 
-        std::span<const Word> snapshot;
+        std::span<Word> snapshot;
+        bool writable = false;
         for (const auto& buffer : buffers) {
-            if (buffer.kind != ResourceKind::GdsSnapshot)
+            if (!IsGdsSnapshot(buffer.kind))
                 continue;
             if (!snapshot.empty() || buffer.data.empty() || buffer.data.size() > MaxGdsWords ||
                 buffer.sgpr || buffer.scalar_readable || buffer.descriptor != std::array<Word, 4>{})
                 return Status::InvalidProgram;
             snapshot = buffer.data;
+            writable = buffer.kind == ResourceKind::GdsSnapshotWrite;
         }
+        if (store && !writable)
+            return Status::MemoryFault;
         const Word base = wave.m0 >> 16;
         const Word size = wave.m0 & 0xffffu;
+        const Word offset = inst.imm & 0xffffu;
         if ((base & 3u) || base + size > snapshot.size_bytes())
             return Status::MemoryFault;
+        std::array<Word, Width> indices{};
         std::array<Word, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Mask address = Mask{wave.vgpr[inst.a][lane]} + inst.imm;
+            const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
             if ((address & 3u) || address + sizeof(Word) > size)
                 return Status::MemoryFault;
-            values[lane] = snapshot[(base + address) / sizeof(Word)];
+            indices[lane] = static_cast<Word>((base + address) / sizeof(Word));
+            values[lane] = store ? wave.vgpr[inst.b][lane] : snapshot[indices[lane]];
+            if (store) {
+                for (Word other = 0; other < lane; ++other) {
+                    if ((active & LaneBit(other)) && indices[other] == indices[lane] &&
+                        values[other] != values[lane])
+                        return Status::ConflictingWrites;
+                }
+            }
         }
-        for (Word lane = 0; lane < Width; ++lane)
-            if (active & LaneBit(lane))
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            if (store)
+                snapshot[indices[lane]] = values[lane];
+            else
                 wave.SetVector(inst.dst, lane, values[lane]);
+        }
         ++wave.pc;
         return Status::Advanced;
     }

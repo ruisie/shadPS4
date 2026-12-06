@@ -462,8 +462,12 @@ The renderer copies the GPU-visible GDS buffer into a dedicated snapshot
 before any replay workgroup reads it. M0 supplies the byte base and size
 of the accessible range. Both wave kernels reject undefined, misaligned
 or out-of-range operands before writing any active lane's destination.
-GDS writes, atomics, queue operations and Graphics GDS accesses still
-require fallback.
+ABI 83 adds `DS_WRITE_B32` for a Compute dispatch consisting of one
+workgroup with at most one Wave64. Both kernels reject conflicting lane
+writes, and the renderer copies the private GDS result back after the
+dispatch succeeds. The PM4 host read invalidates noncoherent mapped data
+after submission completes. GDS atomics, queue operations, multi-wave
+stores and Graphics accesses still require fallback.
 See [Sea Islands M0 encoding](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=31).
 
 ## FP64 minimum and maximum

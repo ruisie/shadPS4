@@ -36,7 +36,8 @@ struct CompileResult {
     std::optional<Word> tess_factor_sgpr{};
     std::optional<Word> offchip_sgpr{};
     std::optional<Word> geometry_read_sgpr{}, geometry_write_sgpr{};
-    bool reads_gds{};
+    bool uses_gds{};
+    bool writes_gds{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -1522,15 +1523,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_ADD_RTN_U32: {
             const bool read = inst.opcode == Opcode::DS_READ_B32;
             const bool write = inst.opcode == Opcode::DS_WRITE_B32;
-            if ((inst.control.ds.gds && !read) || !Vector(a) || (!read && !Vector(b)) ||
+            if ((inst.control.ds.gds && !read && !write) || !Vector(a) || (!read && !Vector(b)) ||
                 (!write && !Vector(dst))) {
                 return bad();
             }
             const auto offset =
                 (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             if (inst.control.ds.gds) {
-                result.reads_gds = true;
-                op = {Op::GdsRead32, dst.code, a.code, 0, offset};
+                result.uses_gds = true;
+                result.writes_gds |= write;
+                op = {Op::GdsAccess32, write ? 0u : dst.code, a.code, write ? b.code : 0u,
+                      offset | (write ? GdsWrite : 0u)};
                 break;
             }
             op = {read    ? Op::LdsRead32

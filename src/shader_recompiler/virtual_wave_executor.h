@@ -152,7 +152,7 @@ enum class Op : std::uint8_t {
     BufferAtomic64,
     ScalarMemoryRead,
     Float16Alu,
-    GdsRead32,
+    GdsAccess32,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -1906,7 +1906,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::BufferAtomic32:
     case Op::BufferAtomic64:
     case Op::ScalarMemoryRead:
-    case Op::GdsRead32:
+    case Op::GdsAccess32:
     case Op::ScalarBufferRead:
     case Op::BufferTransfer:
     case Op::BufferRead32:
