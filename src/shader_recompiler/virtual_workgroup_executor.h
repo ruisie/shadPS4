@@ -124,7 +124,7 @@ enum class ResourceKind : Word {
     GdsSnapshotWrite,
     GdsSynchronizedSnapshot,
     GdsDispatchSnapshot,
-    GdsAdditiveSnapshot,
+    GdsAtomicSnapshot,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
@@ -142,14 +142,7 @@ inline constexpr Word GdsPhaseLimit = 1u << (32 - GdsPhaseShift);
 constexpr bool IsGdsSnapshot(ResourceKind kind) {
     return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite ||
            kind == ResourceKind::GdsSynchronizedSnapshot ||
-           kind == ResourceKind::GdsDispatchSnapshot || kind == ResourceKind::GdsAdditiveSnapshot;
-}
-
-constexpr bool IsAdditiveGdsUpdate(Mask flags) {
-    const Mask op = flags >> GdsFunctionShift;
-    return (flags & (GdsWrite | GdsAtomic | GdsReturn)) == (GdsWrite | GdsAtomic) &&
-           (op == static_cast<Word>(AtomicFunction::Add) ||
-            op == static_cast<Word>(AtomicFunction::Sub));
+           kind == ResourceKind::GdsDispatchSnapshot || kind == ResourceKind::GdsAtomicSnapshot;
 }
 
 constexpr bool IsImageSnapshot(ResourceKind kind) {
@@ -1429,9 +1422,9 @@ private:
             }
             kind = buffer.kind;
         }
-        const bool additive = kind == ResourceKind::GdsAdditiveSnapshot;
+        const bool atomic_snapshot = kind == ResourceKind::GdsAtomicSnapshot;
         if ((store && kind == ResourceKind::GdsSnapshot) ||
-            (additive && !IsAdditiveGdsUpdate(inst.imm)) ||
+            (atomic_snapshot && !atomic) ||
             (kind == ResourceKind::GdsSnapshotWrite && waves.size() != 1))
             return Status::InvalidProgram;
         if (!access_state.empty() && (waves.size() > GdsWaveBits || generation >= GdsPhaseLimit))
@@ -1465,10 +1458,10 @@ private:
                 next_access[lane] = previous | wave_bit | (store ? GdsWrittenInPhase : 0);
             }
             values[lane] = store ? wave.vgpr[inst.b][lane] : snapshot[indices[lane]];
-            if (store) {
+            if (store && !atomic) {
                 for (Word other = 0; other < lane; ++other) {
                     if ((active & LaneBit(other)) && indices[other] == indices[lane] &&
-                        (atomic ? !additive : values[other] != values[lane]))
+                        values[other] != values[lane])
                         return Status::ConflictingWrites;
                 }
             }

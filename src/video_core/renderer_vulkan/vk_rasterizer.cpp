@@ -2675,15 +2675,14 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const u32 invocations = layout->invocations;
     const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
     const u64 gds_offset = bytes;
-    const bool additive_gds = compiled.writes_gds &&
-                             std::ranges::all_of(compiled.code, [](const auto& inst) {
-                                 return inst.op != V::Op::GdsAccess32 ||
-                                        V::IsAdditiveGdsUpdate(inst.imm);
-                             });
-    const bool tracked_gds = compiled.writes_gds && !additive_gds;
+    const bool atomic_gds = compiled.writes_gds &&
+                            std::ranges::all_of(compiled.code, [](const auto& inst) {
+                                return inst.op != V::Op::GdsAccess32 || (inst.imm & V::GdsAtomic);
+                            });
+    const bool tracked_gds = compiled.writes_gds && !atomic_gds;
     const bool dispatch_gds = tracked_gds && dimensions != std::array<u32, 3>{1, 1, 1};
     const bool synchronized_gds = tracked_gds && (dispatch_gds || invocations > V::Width);
-    const auto gds_kind = additive_gds        ? V::ResourceKind::GdsAdditiveSnapshot
+    const auto gds_kind = atomic_gds          ? V::ResourceKind::GdsAtomicSnapshot
                           : dispatch_gds     ? V::ResourceKind::GdsDispatchSnapshot
                           : synchronized_gds ? V::ResourceKind::GdsSynchronizedSnapshot
                           : tracked_gds      ? V::ResourceKind::GdsSnapshotWrite
