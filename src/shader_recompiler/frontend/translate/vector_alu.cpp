@@ -358,6 +358,13 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MUL_I32_I24(inst, true);
     case Opcode::V_MUL_U32_U24:
         return V_MUL_I32_I24(inst, false);
+    case Opcode::V_MUL_HI_I32_I24:
+    case Opcode::V_MUL_HI_U32_U24: {
+        const bool sign = inst.opcode == Opcode::V_MUL_HI_I32_I24;
+        const auto a = ir.BitFieldExtract(GetSrc(inst.src[0]), ir.Imm32(0), ir.Imm32(24), sign);
+        const auto b = ir.BitFieldExtract(GetSrc(inst.src[1]), ir.Imm32(0), ir.Imm32(24), sign);
+        return SetDst(inst.dst[0], ir.IMulHi(a, b, sign));
+    }
     case Opcode::V_MIN_LEGACY_F32:
         return V_MIN_F32(inst, true);
     case Opcode::V_MAX_LEGACY_F32:
@@ -420,6 +427,36 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_SUBBREV_U32(inst);
     case Opcode::V_LDEXP_F32:
         return V_LDEXP_F32(inst);
+    case Opcode::V_LDEXP_F64:
+        return SetDst64(inst.dst[0], ir.FPLdexp(GetSrc64<IR::F64>(inst.src[0]), GetSrc(inst.src[1])));
+    case Opcode::V_LDEXP_F16:
+        return SetDst16(inst.dst[0], ir.FPLdexp(GetSrc16<IR::F32>(inst.src[0]),
+                                               GetSrc16<IR::U32, true>(inst.src[1])));
+    case Opcode::V_RCP_F16:
+        return SetDst16(inst.dst[0], ir.FPRecip(GetSrc16<IR::F32>(inst.src[0])));
+    case Opcode::V_SQRT_F16:
+        return SetDst16(inst.dst[0], ir.FPSqrt(GetSrc16<IR::F32>(inst.src[0])));
+    case Opcode::V_ADD_NC_U16:
+        return SetDst16<false>(inst.dst[0], ir.IAdd(GetSrc16<IR::U32>(inst.src[0]),
+                                                    GetSrc16<IR::U32>(inst.src[1])));
+    case Opcode::V_ADD_NC_I16:
+        return SetDst16<true>(inst.dst[0], ir.IAdd(GetSrc16<IR::U32, true>(inst.src[0]),
+                                                   GetSrc16<IR::U32, true>(inst.src[1])));
+    case Opcode::V_SUB_NC_I16:
+        return SetDst16<true>(inst.dst[0], ir.ISub(GetSrc16<IR::U32, true>(inst.src[0]),
+                                                   GetSrc16<IR::U32, true>(inst.src[1])));
+    case Opcode::V_MAD_I16: {
+        const auto a = GetSrc16<IR::U32, true>(inst.src[0]);
+        const auto b = GetSrc16<IR::U32, true>(inst.src[1]);
+        const auto c = GetSrc16<IR::U32, true>(inst.src[2]);
+        return SetDst16<true>(inst.dst[0], ir.IAdd(ir.IMul(a, b), c));
+    }
+    case Opcode::V_MAD_F16: {
+        const auto a = GetSrc16<IR::F32>(inst.src[0]);
+        const auto b = GetSrc16<IR::F32>(inst.src[1]);
+        const auto c = GetSrc16<IR::F32>(inst.src[2]);
+        return SetDst16(inst.dst[0], ir.FPAdd(ir.FPMul(a, b), c));
+    }
     case Opcode::V_CVT_PKNORM_U16_F32:
         return V_CVT_PKNORM_U16_F32(inst);
     case Opcode::V_CVT_PKNORM_I16_F32:
@@ -445,6 +482,8 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_READFIRSTLANE_B32(inst);
     case Opcode::V_CVT_I32_F64:
         return V_CVT_I32_F64(inst);
+    case Opcode::V_CVT_U32_F64:
+        return SetDst(inst.dst[0], ir.ConvertFToU(32, GetSrc64<IR::F64>(inst.src[0])));
     case Opcode::V_CVT_F64_I32:
         return V_CVT_F64_I32(inst);
     case Opcode::V_CVT_F64_U32:
@@ -839,6 +878,35 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CMPX_TRU_U64:
         return V_CMP_U64(ConditionOp::TRU, false, true, inst);
 
+    case Opcode::V_CMP_LT_I16:
+    case Opcode::V_CMP_LT_U16:
+    case Opcode::V_CMP_EQ_I16:
+    case Opcode::V_CMP_EQ_U16:
+    case Opcode::V_CMP_LE_I16:
+    case Opcode::V_CMP_LE_U16:
+    case Opcode::V_CMP_GT_I16:
+    case Opcode::V_CMP_GT_U16:
+    case Opcode::V_CMP_NE_I16:
+    case Opcode::V_CMP_NE_U16:
+    case Opcode::V_CMP_GE_I16:
+    case Opcode::V_CMP_GE_U16: {
+        const auto opcode = static_cast<u32>(inst.opcode);
+        const bool sign = opcode < static_cast<u32>(Opcode::V_CMP_LT_U16);
+        const auto a = sign ? GetSrc16<IR::U32, true>(inst.src[0]) : GetSrc16<IR::U32>(inst.src[0]);
+        const auto b = sign ? GetSrc16<IR::U32, true>(inst.src[1]) : GetSrc16<IR::U32>(inst.src[1]);
+        const auto pred = opcode - static_cast<u32>(sign ? Opcode::V_CMP_LT_I16 : Opcode::V_CMP_LT_U16);
+        const IR::U1 result = [&] {
+            switch (pred) {
+            case 0: return ir.ILessThan(a, b, sign);
+            case 1: return ir.IEqual(a, b);
+            case 2: return ir.ILessThanEqual(a, b, sign);
+            case 3: return ir.IGreaterThan(a, b, sign);
+            case 4: return ir.INotEqual(a, b);
+            default: return ir.IGreaterThanEqual(a, b, sign);
+            }
+        }();
+        return SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), result)));
+    }
     case Opcode::V_CMP_F_F16:
     case Opcode::V_CMP_LT_F16:
     case Opcode::V_CMP_EQ_F16:
@@ -1020,6 +1088,30 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_PK_LSHLREV_B16(inst);
     case Opcode::V_PK_MAD_U16:
         return V_PK_MAD_U16(inst);
+    case Opcode::V_PK_MAD_I16: {
+        const auto a = GetSrcPk<IR::U32, true>(inst.src[0]);
+        const auto b = GetSrcPk<IR::U32, true>(inst.src[1]);
+        const auto c = GetSrcPk<IR::U32, true>(inst.src[2]);
+        return SetDstPk<IR::U32, true>(inst.dst[0],
+            {ir.IAdd(ir.IMul(a.first, b.first), c.first),
+             ir.IAdd(ir.IMul(a.second, b.second), c.second)});
+    }
+    case Opcode::V_PK_ASHRREV_I16: {
+        const auto shift = GetSrcPk<IR::U32>(inst.src[0]);
+        const auto src = GetSrcPk<IR::U32, true>(inst.src[1]);
+        return SetDstPk<IR::U32, true>(inst.dst[0],
+            {ir.ShiftRightArithmetic(src.first, ir.BitwiseAnd(shift.first, ir.Imm32(15u))),
+             ir.ShiftRightArithmetic(src.second, ir.BitwiseAnd(shift.second, ir.Imm32(15u)))});
+    }
+    case Opcode::V_PK_MIN_I16:
+    case Opcode::V_PK_MAX_I16: {
+        const auto a = GetSrcPk<IR::U32, true>(inst.src[0]);
+        const auto b = GetSrcPk<IR::U32, true>(inst.src[1]);
+        const bool min = inst.opcode == Opcode::V_PK_MIN_I16;
+        return SetDstPk<IR::U32, true>(inst.dst[0],
+            {min ? ir.IMin(a.first, b.first, true) : ir.IMax(a.first, b.first, true),
+             min ? ir.IMin(a.second, b.second, true) : ir.IMax(a.second, b.second, true)});
+    }
     case Opcode::V_PK_ADD_U16:
         return V_PK_ADD_U16(inst);
     case Opcode::V_PK_SUB_U16:
@@ -2323,8 +2415,8 @@ void Translator::V_PK_LSHLREV_B16(const GcnInst& inst) {
     const auto shift = GetSrcPk<IR::U32>(inst.src[0]);
     const auto src = GetSrcPk<IR::U32>(inst.src[1]);
 
-    const auto result_lo = ir.ShiftLeftLogical(src.first, shift.first);
-    const auto result_hi = ir.ShiftLeftLogical(src.second, shift.second);
+    const auto result_lo = ir.ShiftLeftLogical(src.first, ir.BitwiseAnd(shift.first, ir.Imm32(15u)));
+    const auto result_hi = ir.ShiftLeftLogical(src.second, ir.BitwiseAnd(shift.second, ir.Imm32(15u)));
 
     SetDstPk<IR::U32, false>(inst.dst[0], {result_lo, result_hi});
 }
@@ -2333,8 +2425,8 @@ void Translator::V_PK_LSHRREV_B16(const GcnInst& inst) {
     const auto shift = GetSrcPk<IR::U32>(inst.src[0]);
     const auto src = GetSrcPk<IR::U32>(inst.src[1]);
 
-    const auto result_lo = ir.ShiftRightLogical(src.first, shift.first);
-    const auto result_hi = ir.ShiftRightLogical(src.second, shift.second);
+    const auto result_lo = ir.ShiftRightLogical(src.first, ir.BitwiseAnd(shift.first, ir.Imm32(15u)));
+    const auto result_hi = ir.ShiftRightLogical(src.second, ir.BitwiseAnd(shift.second, ir.Imm32(15u)));
 
     SetDstPk<IR::U32, false>(inst.dst[0], {result_lo, result_hi});
 }
