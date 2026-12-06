@@ -615,15 +615,14 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             const IR::U32 loaded = ir.LoadSharedU32Scratch(byte_offset(safe_target));
             return IR::U32{ir.Select(valid, loaded, ir.Imm32(0))};
         };
-        if (inst->GetOpcode() == IR::Opcode::Ballot ||
-            inst->GetOpcode() == IR::Opcode::GroupAny) {
+        const auto lower_ballot = [&](const IR::U1& predicate) {
             // Initialize one distinct slot per invocation, then atomically OR
             // each half-wave's bits into its first slot. No subgroup layout
             // assumptions and no 64-load gather per invocation.
             ir.WriteSharedU32Scratch(ir.Imm32(0), byte_offset(invocation_index));
             ir.Barrier();
             const auto half_base = ir.BitwiseAnd(invocation_index, ir.Imm32(~31u));
-            const IR::U32 bit{ir.Select(IR::U1{inst->Arg(0)}, ir.Imm32(1), ir.Imm32(0))};
+            const IR::U32 bit{ir.Select(predicate, ir.Imm32(1), ir.Imm32(0))};
             const auto shifted = ir.ShiftLeftLogical(bit, ir.BitwiseAnd(lane, ir.Imm32(31)));
             ir.AtomicOrSharedU32Scratch(byte_offset(half_base), shifted);
             ir.Barrier();
@@ -631,6 +630,12 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             const auto hi = load_lane(ir.Imm32(32));
             const auto mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
             ir.Barrier();
+            shared_scratch_segment.SetMinSize(scratch_size);
+            return mask;
+        };
+        if (inst->GetOpcode() == IR::Opcode::Ballot ||
+            inst->GetOpcode() == IR::Opcode::GroupAny) {
+            const auto mask = lower_ballot(IR::U1{inst->Arg(0)});
             if (inst->GetOpcode() == IR::Opcode::GroupAny) {
                 inst->ReplaceUsesWithAndRemove(ir.INotEqual(mask, ir.Imm64(u64{0})));
             } else {
@@ -642,8 +647,14 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                    inst->GetOpcode() == IR::Opcode::Shuffle ||
                    inst->GetOpcode() == IR::Opcode::ShuffleXor ||
                    inst->GetOpcode() == IR::Opcode::QuadBroadcast) {
-            IR::U32 index = inst->GetOpcode() == IR::Opcode::ReadFirstLane
-                ? ir.Imm32(0) : IR::U32{inst->Arg(1)};
+            IR::U32 index;
+            if (inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
+                const auto mask = lower_ballot(IR::U1{inst->Arg(1)});
+                index = IR::U32{ir.Select(ir.IEqual(mask, ir.Imm64(u64{0})), ir.Imm32(0),
+                                          ir.FindILsb(mask))};
+            } else {
+                index = IR::U32{inst->Arg(1)};
+            }
             if (inst->GetOpcode() == IR::Opcode::ShuffleXor) {
                 index = ir.BitwiseXor(lane, index);
             } else if (inst->GetOpcode() == IR::Opcode::QuadBroadcast) {
