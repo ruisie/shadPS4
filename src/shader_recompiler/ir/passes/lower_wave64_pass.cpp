@@ -159,9 +159,28 @@ static bool IsEntireProgramUniform(const IR::Program& program, bool single_guest
         const auto op = inst->GetOpcode();
         // These produce one value per logical wave. Only a single-wave
         // workgroup can treat the result as workgroup-uniform.
-        if (single_guest_wave && (op == IR::Opcode::Ballot ||
-                                  op == IR::Opcode::GroupAny)) {
-            continue;
+        if (single_guest_wave) {
+            switch (op) {
+            case IR::Opcode::Ballot:
+            case IR::Opcode::GroupAny:
+            case IR::Opcode::ReadFirstLane:
+            case IR::Opcode::GroupIAdd32:
+            case IR::Opcode::GroupSMin32:
+            case IR::Opcode::GroupUMin32:
+            case IR::Opcode::GroupSMax32:
+            case IR::Opcode::GroupUMax32:
+            case IR::Opcode::GroupBitwiseAnd32:
+            case IR::Opcode::GroupBitwiseOr32:
+            case IR::Opcode::GroupBitwiseXor32:
+                // Their result is uniform over the complete guest wave.
+                continue;
+            case IR::Opcode::ReadLane:
+                // The data may differ by lane; the selected lane must not.
+                pending.push_back(inst->Arg(1));
+                continue;
+            default:
+                break;
+            }
         }
         if (!IsPureArithmetic(op) && op != IR::Opcode::ConditionRef &&
             op != IR::Opcode::Phi) {
@@ -334,8 +353,9 @@ static void HoistDivergentExchanges(IR::Program& program,
                 break;
             }
             if (op != IR::Opcode::Ballot && op != IR::Opcode::GroupAny &&
-                op != IR::Opcode::ReadLane && op != IR::Opcode::Shuffle &&
-                op != IR::Opcode::ShuffleXor && op != IR::Opcode::QuadBroadcast) {
+                op != IR::Opcode::ReadLane && op != IR::Opcode::ReadFirstLane &&
+                op != IR::Opcode::Shuffle && op != IR::Opcode::ShuffleXor &&
+                op != IR::Opcode::QuadBroadcast) {
                 continue;
             }
             const auto value_arg = SpeculateValue(inst.Arg(0), *header, *body, clones);
@@ -347,6 +367,13 @@ static void HoistDivergentExchanges(IR::Program& program,
                 const auto predicate = ir.LogicalAnd(IR::U1{*condition}, IR::U1{*value_arg});
                 replacement = op == IR::Opcode::Ballot ? IR::Value{ir.Ballot(predicate)}
                                                      : IR::Value{ir.GroupAny(predicate)};
+            } else if (op == IR::Opcode::ReadFirstLane) {
+                const auto exec = SpeculateValue(inst.Arg(1), *header, *body, clones);
+                if (!exec) {
+                    continue;
+                }
+                replacement = ir.ReadFirstLane(IR::U32{*value_arg},
+                    ir.LogicalAnd(IR::U1{*condition}, IR::U1{*exec}));
             } else {
                 const auto index_arg = SpeculateValue(inst.Arg(1), *header, *body, clones);
                 if (!index_arg) {
