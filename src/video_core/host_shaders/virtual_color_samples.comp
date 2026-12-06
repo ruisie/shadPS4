@@ -4,7 +4,13 @@
 #version 450
 
 layout(local_size_x = 64) in;
+#if RAW_COLOR_BITS == 16
+layout(set = 0, binding = 0, rgba16ui) uniform uimage2DMS target;
+#elif RAW_COLOR_BITS == 32
+layout(set = 0, binding = 0, rgba32ui) uniform uimage2DMS target;
+#else
 layout(set = 0, binding = 0, rgba8) uniform image2DMS target;
+#endif
 layout(std430, set = 0, binding = 1) buffer Samples { uint colors[]; };
 layout(push_constant) uniform Transfer {
     uint width;
@@ -23,9 +29,32 @@ void main() {
                            params.origin_y + pixel / params.width);
     for (uint s = 0; s < params.samples; ++s) {
         uint index = pixel * params.samples + s;
+#if RAW_COLOR_BITS == 16
+        uint first = index * 2u;
+        if (params.upload != 0u) {
+            uint rg = colors[first], ba = colors[first + 1u];
+            imageStore(target, position, int(s), uvec4(rg & 65535u, rg >> 16u,
+                                                      ba & 65535u, ba >> 16u));
+        } else {
+            uvec4 v = imageLoad(target, position, int(s));
+            colors[first] = v.r | (v.g << 16u);
+            colors[first + 1u] = v.b | (v.a << 16u);
+        }
+#elif RAW_COLOR_BITS == 32
+        uint first = index * 4u;
+        if (params.upload != 0u) {
+            imageStore(target, position, int(s), uvec4(colors[first], colors[first + 1u],
+                                                      colors[first + 2u], colors[first + 3u]));
+        } else {
+            uvec4 v = imageLoad(target, position, int(s));
+            for (uint c = 0u; c < 4u; ++c)
+                colors[first + c] = v[c];
+        }
+#else
         if (params.upload != 0u)
             imageStore(target, position, int(s), unpackUnorm4x8(colors[index]));
         else
             colors[index] = packUnorm4x8(imageLoad(target, position, int(s)));
+#endif
     }
 }
