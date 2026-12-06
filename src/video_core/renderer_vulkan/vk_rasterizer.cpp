@@ -1984,7 +1984,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                     sharp.GetType() != AmdGpu::ImageType::Color2D || sharp.NumLayers() != 1 ||
                     sharp.base_level || sharp.last_level || sharp.base_array || sharp.last_array ||
                     sharp.compression_en || sharp.interlaced || sharp.color_transform ||
-                    sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
                     sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
                     return false;
                 ImageDesc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_written = true});
@@ -1993,6 +1992,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 const bool signed_integer = info.pixel_format == vk::Format::eR32Sint;
                 const bool unsigned_integer = info.pixel_format == vk::Format::eR32Uint;
                 if ((!rgba && !signed_integer && !unsigned_integer) || (atomic && rgba) ||
+                    (rgba ? sharp.LoadSwizzle() != AmdGpu::IdentityMapping
+                          : sharp.DstSelect().r != AmdGpu::CompSwizzle::Red) ||
                     info.props.is_depth || info.props.is_block || !info.guest_size ||
                     !IsMapped(info.guest_address, info.guest_size) || info.num_samples != 1 ||
                     info.resources.layers != 1 || info.resources.levels != 1 ||
@@ -2018,7 +2019,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                         continue;
                     if (inst.op == V::Op::ImageStore2D && inst.imm != (rgba ? 15u : 1u))
                         return false;
-                    if (inst.op == V::Op::ImageLoad2D && (inst.imm & (16u | 262144u)))
+                    if (inst.op == V::Op::ImageLoad2D &&
+                        ((inst.imm & (16u | 262144u)) ||
+                         (!rgba && !(inst.imm & 131072u) && (inst.imm & 15u) != 1u)))
                         return false;
                     if (inst.op == V::Op::ImageAtomic2D) {
                         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
@@ -3119,7 +3122,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         if (!sharp.Valid() || !sharp.Address() || sharp.GetType() != AmdGpu::ImageType::Color2D ||
             sharp.NumLayers() != 1 || sharp.base_level || sharp.last_level || sharp.base_array ||
             sharp.last_array || sharp.compression_en || sharp.interlaced || sharp.color_transform ||
-            sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return false;
         u32 aliased_slots = 0;
@@ -3138,7 +3140,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
         const bool integer =
             info.pixel_format == vk::Format::eR32Uint || info.pixel_format == vk::Format::eR32Sint;
-        if ((!rgba && !integer) || (atomic && !integer) || info.props.is_depth ||
+        if ((!rgba && !integer) || (atomic && !integer) ||
+            (rgba ? sharp.LoadSwizzle() != AmdGpu::IdentityMapping
+                  : sharp.DstSelect().r != AmdGpu::CompSwizzle::Red) || info.props.is_depth ||
             info.props.is_block || !info.guest_size ||
             !IsMapped(info.guest_address, info.guest_size) || info.num_samples != 1 ||
             info.resources.layers != 1 || info.resources.levels != 1 || info.meta_info.cmask_addr ||
@@ -3159,7 +3163,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                 continue;
             if (inst.op == V::Op::ImageStore2D && inst.imm != (rgba ? 15u : 1u))
                 return false;
-            if (inst.op == V::Op::ImageLoad2D && integer && (inst.imm & 16u))
+            if (inst.op == V::Op::ImageLoad2D && integer &&
+                ((inst.imm & 16u) || (!(inst.imm & 131072u) && (inst.imm & 15u) != 1u)))
                 return false;
             if (inst.op == V::Op::ImageAtomic2D) {
                 const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
