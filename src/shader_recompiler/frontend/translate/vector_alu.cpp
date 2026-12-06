@@ -42,7 +42,7 @@ bool IsModifierFloat32(Opcode op) {
 void Translator::EmitVectorAlu(const GcnInst& inst) {
     const auto& src = inst.src[0];
     const auto& dst = inst.dst[0];
-    if (src.dpp || src.sdwa_sel != SdwaSelector::Invalid) {
+    if (src.dpp || src.sdwa) {
         const bool dpp = src.dpp.has_value();
         const bool unary = inst.encoding == InstEncoding::VOP1;
         const bool floating = IsModifierFloat32(inst.opcode);
@@ -101,6 +101,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
                                  (op & 16u) != 0, inst);
             }
             auto plain = inst;
+            plain.src[0].sdwa = false;
             plain.src[0].sdwa_sel = SdwaSelector::Invalid;
             plain.src[1].sdwa_sel = SdwaSelector::Invalid;
             return EmitVectorAlu(plain);
@@ -134,6 +135,19 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         IR::U1 write = ir.GetExec();
         if (dpp) {
             const auto& ctrl = *src.dpp;
+            // Fetch-inactive requires retaining source values across EXEC
+            // boundaries, which native graphics subgroups cannot guarantee.
+            if (ctrl.fetch_inactive || ctrl.op == DppCtrl::Invalid) {
+                return LogMissingOpcode(inst);
+            }
+            const bool crosses_half_wave =
+                ctrl.op == DppCtrl::DppWaveShl || ctrl.op == DppCtrl::DppWaveRol ||
+                ctrl.op == DppCtrl::DppWaveShr || ctrl.op == DppCtrl::DppWaveRor ||
+                ctrl.op == DppCtrl::DppRowBroadcast15 || ctrl.op == DppCtrl::DppRowBroadcast31;
+            if (crosses_half_wave && info.hw_stage != HwStage::Compute &&
+                profile.subgroup_size != 64) {
+                return LogMissingOpcode(inst);
+            }
             const IR::U32 lane = ir.LaneId();
             const IR::U32 local = ir.BitwiseAnd(lane, ir.Imm32(15u));
             const IR::U32 row = ir.BitwiseAnd(lane, ir.Imm32(~15u));
@@ -166,6 +180,28 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
             case DppCtrl::DppRowRor:
                 target = ir.BitwiseOr(row, ir.BitwiseAnd(ir.IAdd(local,
                     ir.Imm32(16u - ctrl.value)), ir.Imm32(15u)));
+                break;
+            case DppCtrl::DppWaveShl:
+                target = ir.IAdd(lane, ir.Imm32(1u));
+                in_bounds = ir.ILessThan(lane, ir.Imm32(63u), false);
+                break;
+            case DppCtrl::DppWaveRol:
+                target = ir.BitwiseAnd(ir.IAdd(lane, ir.Imm32(1u)), ir.Imm32(63u));
+                break;
+            case DppCtrl::DppWaveShr:
+                target = ir.ISub(lane, ir.Imm32(1u));
+                in_bounds = ir.INotEqual(lane, ir.Imm32(0u));
+                break;
+            case DppCtrl::DppWaveRor:
+                target = ir.BitwiseAnd(ir.IAdd(lane, ir.Imm32(63u)), ir.Imm32(63u));
+                break;
+            case DppCtrl::DppRowBroadcast15:
+                target = ir.ISub(row, ir.Imm32(1u));
+                in_bounds = ir.INotEqual(row, ir.Imm32(0u));
+                break;
+            case DppCtrl::DppRowBroadcast31:
+                target = ir.Imm32(31u);
+                in_bounds = ir.IGreaterThanEqual(lane, ir.Imm32(32u), false);
                 break;
             case DppCtrl::DppRowMirror:
                 target = ir.BitwiseXor(lane, ir.Imm32(15u));
