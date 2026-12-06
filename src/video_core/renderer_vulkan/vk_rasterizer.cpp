@@ -628,7 +628,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
                        regs.num_instances.NumInstances() > 16)) ||
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
-        regs.color_control.degamma_enable || db.depth_bounds_enable || ds.kill_enable ||
+        regs.color_control.degamma_enable || db.depth_bounds_enable ||
         ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) ||
@@ -1004,7 +1004,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
                                           packed_fp16_targets, dual_source, packed_unorm16_targets,
-                                          packed_snorm16_targets};
+                                          packed_snorm16_targets, bool(ds.kill_enable)};
     if ((exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
         (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;
@@ -1064,6 +1064,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring);
     const auto fs = compile(regs.ps_program, true);
+    if (exports.valid_mask_required && std::ranges::none_of(fs.code, [](const auto& inst) {
+            return inst.op == V::Op::Export && (inst.b & V::ExportValidMaskBit);
+        }))
+        return false;
     const bool fragment_lds = std::ranges::any_of(fs.code, V::IsLanePrivateLdsAccess);
     const u32 fragment_lds_units = regs.ps_program.settings.ps_extra_lds_size;
     if (fragment_lds && (!fragment_lds_units || fragment_lds_units > 127 || regs.num_interp))
@@ -1125,7 +1129,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             if (i.dst == 8)
                 return (i.a & ~exports.Components()) != 0;
-            return i.dst >= F::TargetCount;
+            return i.dst >= F::TargetCount && i.dst != 9;
         })) {
         return false;
     }

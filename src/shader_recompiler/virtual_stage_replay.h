@@ -298,6 +298,7 @@ struct FragmentExportLayout {
     Word packed_fp16_targets{};
     bool dual_source{};
     Word packed_unorm16_targets{}, packed_snorm16_targets{};
+    bool valid_mask_required{};
     constexpr Word PackedTargets() const {
         return packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets;
     }
@@ -345,9 +346,11 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         Gpu::HeaderWords + (lane / Virtual::Width) * Gpu::WaveWords, Gpu::WaveWords);
     if (!wave[Gpu::Halted] || !(wave[Gpu::ExportDone] & Virtual::ExportDoneBit))
         return std::nullopt;
+    const bool has_valid_mask = (wave[Gpu::ExportDone] & Virtual::ExportValidMaskBit) != 0;
+    if (layout.valid_mask_required && !has_valid_mask)
+        return std::nullopt;
     const Word slot = lane % Virtual::Width;
-    if ((wave[Gpu::ExportDone] & Virtual::ExportValidMaskBit) &&
-        !(wave[Gpu::ExportValid + slot / 32] & (1u << (slot % 32)))) {
+    if (has_valid_mask && !(wave[Gpu::ExportValid + slot / 32] & (1u << (slot % 32)))) {
         result.killed = true;
         return result;
     }
