@@ -632,12 +632,23 @@ separate handling. GDS and graphics retain separate execution contracts.
 
 ### Native narrow LDS admission
 
-The initial native B8 store, I8/U8 load and I16 load use existing typed U32
-shared accesses and bitfield operations. Require a single invocation per
-workgroup and a proven effective address, including natural guest alignment,
-M0 and the allocated LDS byte range. The backing dword must also fit in both
-bounds. A byte store preserves the other three bytes. Signed loads extend the
-selected field to 32 bits. Wider host accesses may conflict with independent
-guest subword accesses to the same dword, so general multi-invocation narrow
-transfers need native narrow storage or a proven safe synchronization scheme.
-No virtual ABI change is required.
+Compute B8 stores and I8/U8/I16 loads use a proven effective address,
+including natural alignment, M0, and the workgroup's LDS allocation. The
+entire host dword must fit in both bounds. With one invocation the translator
+uses a typed U32 load and bitfield extraction or insertion.
+
+With multiple invocations, the restricted packed path requires every LDS
+access in the shader to use this lowering. Enumerate the exact affine address
+for each invocation and track access to each guest byte across all sites.
+Reads may share bytes. A byte that is written must have only one accessing
+invocation, even across branches or iterations. The host uses atomic AND
+and OR to update the relevant bits and atomic OR with zero to read the word.
+A different invocation can access a different byte in the same host word
+without losing either update. No other invocation can observe the transient
+cleared bits of the two-operation store under the byte ownership proof.
+
+The shader can still use the virtual Compute path for admitted cases outside
+this proof. Mixed-width transactions with ordinary LDS, communication
+through a byte written by a different invocation, GDS and Graphics require
+separate implementations or existing fallback contracts. No virtual ABI
+change is required.

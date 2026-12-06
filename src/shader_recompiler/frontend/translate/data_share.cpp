@@ -18,9 +18,22 @@ namespace Shader::Gcn {
 
 void Translator::EmitDataShare(const GcnInst& inst) {
     switch (inst.opcode) {
-        // DS
+    case Opcode::DS_READ_I8:
+    case Opcode::DS_READ_U8:
+    case Opcode::DS_READ_I16:
+        return DS_NARROW(inst, false);
+    case Opcode::DS_WRITE_B8:
+        return DS_NARROW(inst, true);
     case Opcode::DS_NOP:
         return;
+    case Opcode::DS_SWIZZLE_B32:
+        return DS_SWIZZLE_B32(inst);
+    default:
+        has_other_lds |= !inst.control.ds.gds;
+        break;
+    }
+    switch (inst.opcode) {
+        // DS
     case Opcode::DS_ADD_U32:
         return DS_OP(inst, AtomicOp::Add, false);
     case Opcode::DS_ADD_U64:
@@ -138,8 +151,6 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_CMPST(64, false, inst);
     case Opcode::DS_CMPST_RTN_B64:
         return DS_CMPST(64, true, inst);
-    case Opcode::DS_SWIZZLE_B32:
-        return DS_SWIZZLE_B32(inst);
     case Opcode::DS_READ_B32:
         return DS_READ(32, false, false, false, inst);
     case Opcode::DS_READ_B96:
@@ -149,18 +160,12 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(32, false, true, false, inst);
     case Opcode::DS_READ2ST64_B32:
         return DS_READ(32, false, true, true, inst);
-    case Opcode::DS_READ_I8:
-    case Opcode::DS_READ_U8:
-    case Opcode::DS_READ_I16:
-        return DS_NARROW(inst, false);
     case Opcode::DS_READ_U16:
         return DS_READ(16, false, false, false, inst);
     case Opcode::DS_CONSUME:
         return DS_CONSUME(inst);
     case Opcode::DS_APPEND:
         return DS_APPEND(inst);
-    case Opcode::DS_WRITE_B8:
-        return DS_NARROW(inst, true);
     case Opcode::DS_WRITE_B16:
         return DS_WRITE(16, false, false, false, inst);
     case Opcode::DS_WRITE_B64:
@@ -532,6 +537,35 @@ struct LdsRegisters {
     }
 };
 
+struct LdsByteAccess {
+    u32 first_invocation;
+    bool multiple_invocations{};
+    bool write{};
+};
+
+bool ProvePackedLdsAccess(std::unordered_map<u32, LdsByteAccess>& bytes,
+                          const AffineLdsAddress& address, const Dimensions& dims, u32 size,
+                          bool store) {
+    u32 invocation = 0;
+    for (u32 z = 0; z < dims[2]; ++z) {
+        for (u32 y = 0; y < dims[1]; ++y) {
+            for (u32 x = 0; x < dims[0]; ++x, ++invocation) {
+                const u32 first = address.base + x * address.stride[0] + y * address.stride[1] +
+                                  z * address.stride[2];
+                for (u32 offset = 0; offset < size; ++offset) {
+                    auto& access = bytes.try_emplace(first + offset, invocation).first->second;
+                    access.multiple_invocations |= access.first_invocation != invocation;
+                    access.write |= store;
+                    if (access.write && access.multiple_invocations) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 template <typename Observe>
 LdsRegisters AnalyzeLdsBlock(const IR::Block& block, LdsRegisters state, const Dimensions& dims,
                              Observe&& observe) {
@@ -661,6 +695,12 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
         std::ranges::any_of(dims, [](u32 count) { return count == 0; })) {
         return reject(lds_accesses.front());
     }
+    const auto narrow =
+        std::ranges::find_if(lds_accesses, [](const auto& access) { return access.size < 4; });
+    const bool packed = dims != Dimensions{1, 1, 1} && narrow != lds_accesses.end();
+    if (packed && (has_other_lds || u64{dims[0]} * dims[1] > 1024u / dims[2])) {
+        return reject(*narrow);
+    }
 
     std::unordered_map<const IR::Block*, LdsRegisters> inputs;
     inputs.try_emplace(entry);
@@ -686,6 +726,7 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
             access_blocks.insert(access.address->GetParent());
         }
     }
+    std::unordered_map<u32, LdsByteAccess> byte_accesses;
     for (const auto* block : blocks) {
         if (!access_blocks.contains(block)) {
             continue;
@@ -713,7 +754,9 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
                 const u32 maximum = *effective->Maximum(dims);
                 if (u64{maximum} + access.size > limit ||
                     (access.size < 4 && u64{maximum & ~3u} + 4 > limit) ||
-                    (access.store && !effective->Disjoint(dims, access.size))) {
+                    (packed && !ProvePackedLdsAccess(byte_accesses, *effective, dims, access.size,
+                                                     access.store)) ||
+                    (!packed && access.store && !effective->Disjoint(dims, access.size))) {
                     reject(access);
                 }
             });
@@ -777,12 +820,6 @@ void Translator::DS_NARROW(const GcnInst& inst, bool store) {
         address_operand.code >= allocated_vgprs || data_operand.code >= allocated_vgprs) {
         return LogMissingOpcode(inst);
     }
-    const auto& cs = runtime_info.hw.cs;
-    // A widened read or read/modify/write must not race a different lane
-    // accessing an adjacent byte in the same host dword.
-    if (cs.workgroup_size != Dimensions{1, 1, 1}) {
-        return LogMissingOpcode(inst);
-    }
     const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);
     const IR::U32 base = ir.GetVectorReg(IR::VectorReg(address_operand.code));
     lds_accesses.push_back({base.TryInst(), inst.opcode, pc >= inst.length ? pc - inst.length : 0,
@@ -793,6 +830,22 @@ void Translator::DS_NARROW(const GcnInst& inst, bool store) {
         ir.ShiftLeftLogical(IR::U32{ir.BitwiseAnd(effective, ir.Imm32(3u))}, ir.Imm32(3u));
     const IR::U32 width = ir.Imm32(size * 8);
     const IR::VectorReg data_reg{data_operand.code};
+    if (runtime_info.hw.cs.workgroup_size != Dimensions{1, 1, 1}) {
+        // Validation requires every byte written by this sequence to be private to its
+        // invocation. Neighboring bytes may have distinct owners in the same atomic word.
+        if (store) {
+            const IR::U32 data = ir.GetVectorReg(data_reg);
+            const IR::U32 keep =
+                ir.BitwiseNot(ir.BitFieldInsert(ir.Imm32(0u), ir.Imm32(~0u), bit_offset, width));
+            const IR::U32 set = ir.BitFieldInsert(ir.Imm32(0u), data, bit_offset, width);
+            static_cast<void>(ir.SharedAtomicAnd(address, keep, false));
+            static_cast<void>(ir.SharedAtomicOr(address, set, false));
+        } else {
+            const IR::U32 word{ir.SharedAtomicOr(address, ir.Imm32(0u), false)};
+            ir.SetVectorReg(data_reg, ir.BitFieldExtract(word, bit_offset, width, sign));
+        }
+        return;
+    }
     const IR::U32 old_word{ir.LoadShared(32, false, address, false)};
     if (store) {
         const IR::U32 data = ir.GetVectorReg(data_reg);

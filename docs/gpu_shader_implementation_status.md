@@ -489,13 +489,14 @@ See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/da
 ## Native narrow LDS transfers
 
 Native Compute lowers `DS_WRITE_B8`, `DS_READ_I8`, `DS_READ_U8` and
-`DS_READ_I16` using a U32 shared load, bit extraction or insertion, and
-a U32 store for the byte write. Admission requires one invocation per
-workgroup, a proven aligned address and M0, and a complete backing dword
-within the guest allocation and bound. This avoids widening a byte access
-into an unsynchronized cross-invocation conflict. Other cases, GDS and
-graphics remain unsupported in this native lowering. Execution and
-admission tests are authored; GPU validation is pending.
+`DS_READ_I16` using U32 shared memory and bitfield operations. Admission
+requires a proven aligned address and M0, and a complete backing dword
+within the guest allocation and bound. Single-invocation workgroups can
+use normal U32 loads and stores. Multiple invocations can use packed U32
+atomics when each written byte is private to a single invocation across
+all LDS sites and all LDS accesses participate. Multi-invocation
+round-trip execution on a Vulkan device and mixed LDS access still need
+verification and implementation respectively.
 
 ## GDS reads in Compute
 

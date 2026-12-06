@@ -426,6 +426,7 @@ private:
     FetchShaderData fetch_data{};
     bool opcode_missing = false;
     bool valid_mask_exported = false;
+    bool has_other_lds = false;
     u32 pc{};
 };
 

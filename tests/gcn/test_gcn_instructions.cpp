@@ -1111,7 +1111,7 @@ TEST_F(GcnTest, lds_wide_transfers_with_proven_address) {
     }
 }
 
-TEST_F(GcnTest, lds_wide_native_affine_admission) {
+TEST(NativeShaderAdmission, LdsWideAffineAddresses) {
     using namespace Shader;
     struct Case {
         std::array<u32, 3> dims;
@@ -1303,7 +1303,7 @@ TEST_F(GcnTest, lds_native_byte_and_signed_halfword_transfers) {
     EXPECT_EQ(*result, (std::array{0xffffffa5u, 0xffu, 0xffff80ffu, 0x80ffa512u}));
 }
 
-TEST_F(GcnTest, lds_native_narrow_admission) {
+TEST(NativeShaderAdmission, LdsNarrowAddresses) {
     using namespace Shader;
     struct Case {
         OpcodeDS op;
@@ -1361,6 +1361,48 @@ TEST_F(GcnTest, lds_native_narrow_admission) {
         });
         EXPECT_EQ(loads, 1);
         EXPECT_EQ(stores, test.op == OpcodeDS::DS_WRITE_B8 ? 1 : 0);
+    }
+}
+
+TEST(NativeShaderAdmission, LdsPackedSubwordOwnership) {
+    using namespace Shader;
+    for (const bool cross_lane_read : {false, true}) {
+        SCOPED_TRACE(cross_lane_read);
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.props.num_allocated_vgprs = 16;
+        runtime.hw.cs.workgroup_size = {2, 1, 1};
+        runtime.hw.cs.shared_memory_size = 4;
+        const Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.EmitPrologue(block);
+        const std::array<u64, 4> raw{
+            SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::Const4).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::V0).Get(),
+            EncodeDs(OpcodeDS::DS_WRITE_B8, 1, 0, 0),
+            EncodeDs(OpcodeDS::DS_READ_U8, 0, 8, cross_lane_read ? 1 : 0),
+        };
+        Gcn::GcnDecodeContext decoder;
+        for (const u64 value : raw) {
+            const std::array words{static_cast<u32>(value), static_cast<u32>(value >> 32)};
+            Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+            translator.TranslateInstruction(decoder.decodeInstruction(slice));
+        }
+        translator.ValidateLdsAccesses(std::span{&block, 1});
+        EXPECT_EQ(info.translation_failed, cross_lane_read);
+        if (!cross_lane_read) {
+            const auto atomics =
+                std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
+                    return inst.GetOpcode() == IR::Opcode::SharedAtomicAnd32 ||
+                           inst.GetOpcode() == IR::Opcode::SharedAtomicOr32;
+                });
+            EXPECT_EQ(atomics, 3);
+        }
     }
 }
 
