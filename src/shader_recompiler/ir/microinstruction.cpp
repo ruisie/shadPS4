@@ -120,7 +120,9 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::SharedAtomicAnd64:
     case Opcode::SharedAtomicOr64:
     case Opcode::SharedAtomicXor64:
+    case Opcode::SharedAtomicSwap32:
     case Opcode::SharedAtomicCmpSwap32:
+    case Opcode::SharedAtomicSwap64:
     case Opcode::SharedAtomicCmpSwap64:
     case Opcode::ImageWrite:
     case Opcode::ImageAtomicIAdd32:
