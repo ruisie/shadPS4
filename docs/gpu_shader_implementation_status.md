@@ -433,6 +433,13 @@ must have defined finite inputs before any destination writes. Admitted
 Compute shaders containing DPP or SDWA can select the virtual path through
 the normal Dispatch and DispatchIndirect entry points.
 
+Native Draw and Dispatch also lower SDWA for register-based `V_MOV_B32`,
+`V_NOT_B32`, `V_BFREV_B32`, `V_AND_B32`, `V_OR_B32` and `V_XOR_B32`. The
+typed IR extracts the source fields and implements PAD, SEXT and PRESERVE
+for the destination with ordinary integer operations. These operations
+are lane-local and execute in the original graphics stage without a
+subgroup-size requirement.
+
 ## Wide workgroup LDS transfers
 
 ABI 78 decodes `DS_READ_B96`, `DS_READ_B128`, `DS_WRITE_B96` and

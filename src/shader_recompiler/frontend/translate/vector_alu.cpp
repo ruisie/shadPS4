@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include <utility>
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
@@ -10,7 +11,82 @@
 
 namespace Shader::Gcn {
 
+bool Translator::TryEmitSdwaBitwise(const GcnInst& inst) {
+    const auto& dst = inst.dst[0];
+    const auto& a = inst.src[0];
+    const auto& b = inst.src[1];
+    const bool unary = inst.encoding == InstEncoding::VOP1;
+    const auto valid_source = [](const InstOperand& source) {
+        return (source.field == OperandField::VectorGPR ||
+                source.field == OperandField::ScalarGPR) &&
+               source.sdwa_sel < SdwaSelector::Invalid && !source.input_modifier.abs &&
+               !source.input_modifier.neg && !source.input_modifier.neg_hi;
+    };
+    if ((!unary && inst.encoding != InstEncoding::VOP2) ||
+        dst.field != OperandField::VectorGPR || dst.sdwa_sel == SdwaSelector::Invalid ||
+        dst.sdwa_dst == SdwaDstUnused::Invalid || dst.output_modifier.clamp ||
+        dst.output_modifier.multiplier != 0.f || !valid_source(a) || (!unary && !valid_source(b)))
+        return false;
+
+    const auto field = [](SdwaSelector selection) -> std::pair<u32, u32> {
+        const u32 index = static_cast<u32>(selection);
+        if (selection < SdwaSelector::Word0)
+            return {8, index * 8};
+        if (selection < SdwaSelector::Dword)
+            return {16, (index - static_cast<u32>(SdwaSelector::Word0)) * 16};
+        return {32, 0};
+    };
+    const auto read = [&](const InstOperand& source) -> IR::U32 {
+        const IR::U32 bits = GetSrc(source);
+        const auto [width, offset] = field(source.sdwa_sel);
+        if (width == 32)
+            return bits;
+        return IR::U32{ir.BitFieldExtract(bits, ir.Imm32(offset), ir.Imm32(width),
+                                         source.input_modifier.sext)};
+    };
+    IR::U32 result;
+    switch (inst.opcode) {
+    case Opcode::V_MOV_B32:
+        result = read(a);
+        break;
+    case Opcode::V_NOT_B32:
+        result = IR::U32{ir.BitwiseNot(read(a))};
+        break;
+    case Opcode::V_BFREV_B32:
+        result = ir.BitReverse(read(a));
+        break;
+    case Opcode::V_AND_B32:
+        result = IR::U32{ir.BitwiseAnd(read(a), read(b))};
+        break;
+    case Opcode::V_OR_B32:
+        result = IR::U32{ir.BitwiseOr(read(a), read(b))};
+        break;
+    case Opcode::V_XOR_B32:
+        result = IR::U32{ir.BitwiseXor(read(a), read(b))};
+        break;
+    default:
+        return false;
+    }
+
+    const IR::VectorReg reg{dst.code};
+    const auto [width, offset] = field(dst.sdwa_sel);
+    if (width < 32) {
+        if (dst.sdwa_dst == SdwaDstUnused::Preserve) {
+            const IR::U32 old_value = ir.GetVectorReg<IR::U32>(reg);
+            result = IR::U32{ir.BitFieldInsert(old_value, result, ir.Imm32(offset), ir.Imm32(width))};
+        } else {
+            result = IR::U32{ir.BitFieldExtract(result, ir.Imm32(0u), ir.Imm32(width),
+                                               dst.sdwa_dst == SdwaDstUnused::Sext)};
+            result = IR::U32{ir.ShiftLeftLogical(result, ir.Imm32(offset))};
+        }
+    }
+    ir.SetVectorReg(reg, result);
+    return true;
+}
+
 void Translator::EmitVectorAlu(const GcnInst& inst) {
+    if (inst.src[0].sdwa && TryEmitSdwaBitwise(inst))
+        return;
     switch (inst.opcode) {
         // VOP2
     case Opcode::V_CNDMASK_B32:

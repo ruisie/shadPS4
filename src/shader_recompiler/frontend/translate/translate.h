@@ -78,6 +78,7 @@ public:
     void EmitScalarAlu(const GcnInst& inst);
     void EmitScalarMemory(const GcnInst& inst);
     void EmitVectorAlu(const GcnInst& inst);
+    bool TryEmitSdwaBitwise(const GcnInst& inst);
     void EmitVectorInterpolation(const GcnInst& inst);
     void EmitDataShare(const GcnInst& inst);
     void EmitVectorMemory(const GcnInst& inst);
