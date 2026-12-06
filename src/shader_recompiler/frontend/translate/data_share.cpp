@@ -163,16 +163,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
 
 void Translator::V_READFIRSTLANE_B32(const GcnInst& inst) {
     const IR::U32 value{GetSrc(inst.src[0])};
-    if (info.hw_stage == HwStage::Compute && profile.subgroup_size < 64) {
-        // Keep EXEC explicit so the wave64 lowering can choose the first active
-        // logical guest lane even when it belongs to the second native subgroup.
-        const auto mask = ir.Ballot(ir.GetExec());
-        const auto first = ir.FindILsb(mask);
-        const IR::U32 lane{ir.Select(ir.IEqual(mask, ir.Imm64(u64{0})), ir.Imm32(0), first)};
-        SetDst(inst.dst[0], ir.ReadLane(value, lane));
-        return;
-    }
-    SetDst(inst.dst[0], ir.ReadFirstLane(value));
+    // Keep guest EXEC in the IR through descriptor analysis and wave lowering.
+    SetDst(inst.dst[0], ir.ReadFirstLane(value, ir.GetExec()));
 }
 
 void Translator::V_READLANE_B32(const GcnInst& inst) {
