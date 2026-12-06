@@ -1359,24 +1359,30 @@ void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const 
 
 void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::U32 src1{GetSrc(inst.src[1])};
-    IR::U1 value;
-    if (src1.IsImmediate()) {
-        const auto class_mask = static_cast<IR::FloatClassFunc>(src1.U32());
-        if ((class_mask & IR::FloatClassFunc::NaN) == IR::FloatClassFunc::NaN) {
-            value = ir.FPIsNan(src0);
-        } else if ((class_mask & IR::FloatClassFunc::Infinity) == IR::FloatClassFunc::Infinity) {
-            value = ir.FPIsInf(src0);
-        } else if ((class_mask & IR::FloatClassFunc::Negative) == IR::FloatClassFunc::Negative) {
-            value = ir.FPLessThanEqual(src0, ir.Imm32(-0.f));
-        } else {
-            UNREACHABLE_MSG("Unsupported float class mask: {:#x}", static_cast<u32>(class_mask));
-        }
-    } else {
-        // We don't know the type yet, delay its resolution.
-        value = ir.FPCmpClass32(src0, src1);
-    }
-    SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), value)));
+    const IR::U32 mask{GetSrc(inst.src[1])};
+    // Classify the IEEE-754 representation directly: this preserves signed
+    // zero, subnormal values and the distinction between quiet/signaling NaNs.
+    const IR::U32 bits{ir.BitCast<IR::U32>(src0)};
+    const IR::U1 negative = ir.INotEqual(ir.BitwiseAnd(bits, ir.Imm32(0x80000000u)), ir.Imm32(0));
+    const IR::U32 exponent{ir.BitwiseAnd(bits, ir.Imm32(0x7f800000u))};
+    const IR::U32 fraction{ir.BitwiseAnd(bits, ir.Imm32(0x007fffffu))};
+    const auto exp_zero = ir.IEqual(exponent, ir.Imm32(0));
+    const auto exp_max = ir.IEqual(exponent, ir.Imm32(0x7f800000u));
+    const auto frac_zero = ir.IEqual(fraction, ir.Imm32(0));
+    const auto quiet = ir.INotEqual(ir.BitwiseAnd(fraction, ir.Imm32(0x00400000u)), ir.Imm32(0));
+    const auto signed_class = [&](u32 neg, u32 pos) {
+        return IR::U32{ir.Select(negative, ir.Imm32(neg), ir.Imm32(pos))};
+    };
+    const IR::U32 zero_or_subnormal{
+        ir.Select(frac_zero, signed_class(5, 6), signed_class(4, 7))};
+    const IR::U32 inf_or_nan{ir.Select(
+        frac_zero, signed_class(2, 9), IR::U32{ir.Select(quiet, ir.Imm32(1), ir.Imm32(0))})};
+    const IR::U32 finite_class{
+        ir.Select(exp_zero, zero_or_subnormal, signed_class(3, 8))};
+    const IR::U32 class_index{ir.Select(exp_max, inf_or_nan, finite_class)};
+    const auto class_bit = ir.ShiftLeftLogical(ir.Imm32(1), class_index);
+    const auto matched = ir.INotEqual(ir.BitwiseAnd(mask, class_bit), ir.Imm32(0));
+    SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), matched)));
 }
 
 // VOP3a
