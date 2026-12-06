@@ -82,7 +82,9 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::BufferAtomicUMax64:
     case Opcode::BufferAtomicFMax32:
     case Opcode::BufferAtomicInc32:
+    case Opcode::BufferAtomicInc64:
     case Opcode::BufferAtomicDec32:
+    case Opcode::BufferAtomicDec64:
     case Opcode::BufferAtomicAnd32:
     case Opcode::BufferAtomicOr32:
     case Opcode::BufferAtomicXor32:
