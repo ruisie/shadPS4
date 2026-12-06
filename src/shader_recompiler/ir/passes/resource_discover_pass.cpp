@@ -592,13 +592,16 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
 }
 
 // A resource may be selected at runtime from several static descriptor
-// tuples. Bind each candidate separately and select only the read result.
-// Do not duplicate guest stores/atomics or move sampling across control flow.
+// tuples. Bind each candidate separately. Pure reads select the result;
+// side effects carry mutually exclusive predicates through all IR passes.
+// Never move sampling across control flow.
 static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     const auto op = inst.GetOpcode();
-    const bool buffer = IsSelectableBufferLoad(inst);
+    const bool effect = IR::HasResourcePredicate(op);
+    const bool buffer = IsSelectableBufferLoad(inst) || IsBufferStore(inst);
     const bool image = op == IR::Opcode::ImageRead || op == IR::Opcode::ImageQueryDimensions ||
-                       op == IR::Opcode::ImageSampleRaw;
+                       op == IR::Opcode::ImageSampleRaw || op == IR::Opcode::ImageWrite ||
+                       IsImageAtomicInstruction(inst);
     if (!buffer && !image) {
         return;
     }
@@ -728,6 +731,13 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     }
     const auto point = IR::Block::InstructionList::s_iterator_to(inst);
     std::unordered_map<const IR::Inst*, IR::Value> rebuilt;
+    IR::IREmitter ir{block, point};
+    const auto selected_side = [&](size_t side) -> IR::U1 {
+        if (side_index) {
+            return ir.IEqual(IR::U32{side_index}, ir.Imm32(static_cast<u32>(side)));
+        }
+        return side == 0 ? IR::U1{condition} : ir.LogicalNot(IR::U1{condition});
+    };
     const auto clone_load = [&](size_t side) {
         std::array<IR::Value, 3> values{};
         for (size_t t = 0; t < tuple_count; ++t) {
@@ -742,7 +752,13 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
             }
             values[t] = IR::Value{tuple};
         }
+        const IR::U1 predicate = effect ?
+            ir.LogicalAnd(IR::U1{inst.Arg(inst.NumArgs() - 1)}, selected_side(side)) :
+            ir.Imm1(true);
         auto* load = &*block.PrependNewInst(point, inst);
+        if (effect) {
+            load->SetArg(load->NumArgs() - 1, predicate);
+        }
         if (buffer) {
             load->SetArg(0, values[0]);
         } else {
@@ -763,7 +779,10 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     for (size_t side = 0; side < num_sides; ++side) {
         loads[side] = clone_load(side);
     }
-    IR::IREmitter ir{block, point};
+    if (inst.Type() == IR::Type::Void) {
+        inst.Invalidate();
+        return;
+    }
     IR::Value result = loads[num_sides - 1];
     for (size_t side = num_sides - 1; side-- > 0;) {
         const IR::U1 selected = side_index ?
