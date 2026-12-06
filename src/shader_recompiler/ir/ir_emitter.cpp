@@ -1271,6 +1271,10 @@ F32 IREmitter::FPLdexp(const F32& value, const U32& exp) {
     return Inst<F32>(Opcode::FPLdexp, value, exp);
 }
 
+F64 IREmitter::FPLdexp(const F64& value, const U32& exp) {
+    return Inst<F64>(Opcode::FPLdexp64, value, exp);
+}
+
 F32 IREmitter::FPLog2(const F32& value) {
     return Inst<F32>(Opcode::FPLog2, value);
 }
@@ -2011,6 +2015,8 @@ U32U64 IREmitter::ConvertFToU(size_t bitsize, const F32F64& value) {
         switch (value.Type()) {
         case Type::F32:
             return Inst<U32>(Opcode::ConvertU32F32, value);
+        case Type::F64:
+            return Inst<U32>(Opcode::ConvertU32F64, value);
         default:
             ThrowInvalidType(value.Type());
         }
