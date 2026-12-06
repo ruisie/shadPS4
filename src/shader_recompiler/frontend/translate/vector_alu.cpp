@@ -217,13 +217,17 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
             // indices. A bound-controlled operation reads zero; otherwise
             // it preserves the original destination.
             const IR::U32 safe{ir.Select(in_bounds, target, lane)};
-            const auto active_mask = ir.Ballot(ir.GetExec());
-            const auto shifted = ir.ShiftRightLogical(active_mask, safe);
-            const IR::U32 low{ir.CompositeExtract(ir.UnpackUint2x32(shifted), 0u)};
+            const bool quad_local = ctrl.op == DppCtrl::DppQuadPerm;
+            const auto source_exec = IR::U32{ir.Select(ir.GetExec(), ir.Imm32(1), ir.Imm32(0))};
+            const auto source_lane = quad_local ? IR::U32{ir.BitwiseAnd(safe, ir.Imm32(3))} : safe;
+            const auto selected_exec = quad_local ? ir.QuadBroadcast(source_exec, source_lane)
+                                                  : ir.Shuffle(source_exec, source_lane);
             const auto available = ir.LogicalAnd(in_bounds,
-                ir.INotEqual(ir.BitwiseAnd(low, ir.Imm32(1u)), ir.Imm32(0u)));
+                ir.INotEqual(selected_exec, ir.Imm32(0)));
             const IR::U32 read_lane{ir.Select(available, safe, lane)};
-            const IR::U32 shuffled = ir.Shuffle(a, read_lane);
+            const IR::U32 shuffled = quad_local
+                ? ir.QuadBroadcast(a, IR::U32{ir.BitwiseAnd(read_lane, ir.Imm32(3))})
+                : ir.Shuffle(a, read_lane);
             a = IR::U32{ir.Select(available, shuffled, ir.Imm32(0u))};
             if (!ctrl.bc) {
                 write = ir.LogicalAnd(write, available);
