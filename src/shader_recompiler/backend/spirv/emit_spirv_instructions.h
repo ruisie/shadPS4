@@ -183,6 +183,8 @@ Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset, Id limit);
 Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset, Id limit);
 Id EmitSharedAtomicISub32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicSwap32(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicSwap64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value);
 Id EmitSharedAtomicCmpSwap64(EmitContext& ctx, Id offset, Id value, Id cmp_value);
 
