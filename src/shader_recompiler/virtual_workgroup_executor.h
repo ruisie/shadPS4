@@ -1440,7 +1440,7 @@ private:
             return binding.kind == ResourceKind::Buffer && binding.sgpr == inst.b &&
                    binding.descriptor == descriptor;
         });
-        if (found == buffers.end())
+        if (found == buffers.end() || (store && found->scalar_readable))
             return Status::MemoryFault;
         auto& data = found->data;
         const Word stride = (descriptor[1] >> 16) & 0x3fffu;
@@ -1542,7 +1542,7 @@ private:
             return binding.kind == ResourceKind::Buffer && binding.sgpr == inst.b &&
                    binding.descriptor == descriptor;
         });
-        if (found == buffers.end())
+        if (found == buffers.end() || (!read && found->scalar_readable))
             return Status::MemoryFault;
         auto& buffer = *found;
         const Word stride = (descriptor[1] >> 16) & 0x3fffu;

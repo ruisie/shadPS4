@@ -554,7 +554,12 @@ can address a subsequent read. The prologue can follow forward branches
 with a defined scalar condition and read through a linear, read-only buffer
 descriptor using `S_BUFFER_LOAD_DWORD*`. Both private execution paths replay
 the original instructions against the captured ranges. A later resource
-operation must match the descriptor that was admitted for that SGPR slot.
+operation must match an admitted descriptor for its SGPR slot. Record the
+four descriptor words at each reachable buffer instruction in the scalar
+prefix. An SGPR tuple reused for a different buffer can bind both descriptors
+without aliasing their storage. Complete discovery tracks writes per
+descriptor. Partial discovery keeps conservative slot-level write tracking,
+and both executors reject mutations of read-only snapshots.
 
 Compute merges constant reads with overlapping raw snapshots and rejects a
 merged range containing writes. It compares the data used during discovery

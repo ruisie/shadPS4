@@ -19,10 +19,49 @@ struct ScalarMemorySnapshot {
 };
 
 struct ResourcePrologue {
+    struct BufferBinding {
+        Word sgpr;
+        std::array<Word, 4> descriptor;
+        bool written;
+    };
+
     std::array<Word, ScalarRegisters> sgpr;
     std::array<bool, ScalarRegisters> defined;
-    std::array<std::optional<std::array<Word, 4>>, ScalarRegisters / 4> scalar_buffers{};
+    std::vector<BufferBinding> buffers;
     std::vector<ScalarMemorySnapshot> memory;
+    bool reached_end{};
+
+    bool CaptureBuffer(const BufferBinding& binding) {
+        const auto existing = std::ranges::find_if(buffers, [&](const BufferBinding& candidate) {
+            return candidate.sgpr == binding.sgpr && candidate.descriptor == binding.descriptor;
+        });
+        if (existing != buffers.end()) {
+            existing->written |= binding.written;
+            return true;
+        }
+        if (buffers.size() == Gpu::MaxRawBuffers)
+            return false;
+        buffers.push_back(binding);
+        return true;
+    }
+
+    bool CompleteBuffers(Word mask, Word write_mask) {
+        if (reached_end)
+            return true;
+        for (auto& binding : buffers) {
+            binding.written |= (write_mask & (1u << (binding.sgpr / 4))) != 0;
+            mask &= ~(1u << (binding.sgpr / 4));
+        }
+        while (mask) {
+            const Word slot = std::countr_zero(mask);
+            const auto descriptor = ReadRegisters<4>(sgpr, defined, slot * 4);
+            if (!descriptor ||
+                !CaptureBuffer({slot * 4, *descriptor, (write_mask & (1u << slot)) != 0}))
+                return false;
+            mask &= mask - 1;
+        }
+        return true;
+    }
 
     template <std::size_t N>
     static std::optional<std::array<Word, N>> ReadRegisters(
@@ -39,13 +78,37 @@ struct ResourcePrologue {
 
     template <std::size_t N>
     std::optional<std::array<Word, N>> Descriptor(Word base) const {
-        if constexpr (N == 4) {
-            if (base < ScalarRegisters && base % 4 == 0 && scalar_buffers[base / 4])
-                return scalar_buffers[base / 4];
-        }
         return ReadRegisters<N>(sgpr, defined, base);
     }
 };
+
+inline bool UsesRawBuffer(Op op) {
+    return op == Op::ScalarBufferRead || op == Op::BufferTransfer || op == Op::BufferRead32 ||
+           op == Op::BufferWrite32 || op == Op::BufferAtomic32 || op == Op::BufferAtomic64;
+}
+
+inline bool SkipsInvocationEffects(Op op) {
+    switch (op) {
+    case Op::VImm:
+    case Op::VMove:
+    case Op::LaneId:
+    case Op::VectorAlu:
+    case Op::VectorCompare:
+    case Op::FloatAlu:
+    case Op::FloatCompare:
+    case Op::FloatFma:
+    case Op::Float16Alu:
+    case Op::Float64Alu:
+    case Op::Float64Convert:
+    case Op::Float64Fma:
+    case Op::GdsAccess32:
+    case Op::DppAlu:
+    case Op::SdwaAlu:
+        return true;
+    default:
+        return false;
+    }
+}
 
 inline bool ExecutesUniformPrologueInstruction(const Instruction& inst, std::size_t pc) {
     const auto scalar_kind = [](Word kind, Word value) {
@@ -117,10 +180,27 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
     Word reads = 0;
     while (wave.pc < code.size()) {
         const auto& inst = code[wave.pc];
+        if (inst.op == Op::Halt) {
+            result.reached_end = true;
+            break;
+        }
+        std::optional<std::array<Word, 4>> buffer;
+        if (UsesRawBuffer(inst.op)) {
+            buffer = ResourcePrologue::ReadRegisters<4>(wave.sgpr, wave.scalar_defined, inst.b);
+            if (!buffer || inst.b % 4)
+                break;
+            const bool written = inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
+                                 inst.op == Op::BufferAtomic64 ||
+                                 (inst.op == Op::BufferTransfer && (inst.imm & 32768u));
+            if (!result.CaptureBuffer({inst.b, *buffer, written}))
+                return std::nullopt;
+            if (inst.op != Op::ScalarBufferRead) {
+                ++wave.pc;
+                continue;
+            }
+        }
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
-            if (inst.op == Op::VImm || inst.op == Op::VMove || inst.op == Op::LaneId ||
-                inst.op == Op::VectorAlu || inst.op == Op::VectorCompare ||
-                inst.op == Op::GdsAccess32 || inst.op == Op::DppAlu || inst.op == Op::SdwaAlu ||
+            if (SkipsInvocationEffects(inst.op) ||
                 (inst.op == Op::SpecialMove && inst.dst >= 256)) {
                 ++wave.pc;
                 continue;
@@ -135,15 +215,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             if (ResolveScalarRead(wave, inst, read) != Status::Advanced)
                 break;
         } else {
-            const auto descriptor = ResourcePrologue::ReadRegisters<4>(
-                wave.sgpr, wave.scalar_defined, inst.b);
-            if (!descriptor || inst.b % 4 ||
-                !ResolveScalarBufferPrologueRead(wave, inst, *descriptor, read))
+            if (!ResolveScalarBufferPrologueRead(wave, inst, *buffer, read))
                 break;
-            auto& bound = result.scalar_buffers[inst.b / 4];
-            if (bound && *bound != *descriptor)
-                return std::nullopt;
-            bound = descriptor;
         }
         if (++reads > Gpu::MaxRawBuffers)
             return std::nullopt;

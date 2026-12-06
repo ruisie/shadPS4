@@ -256,9 +256,9 @@ static_assert(static_cast<Word>(ResourceKind::GdsSnapshotWrite) == 12);
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
         return false;
-    Word seen = 0;
     bool seen_gds = false;
-    for (const auto& b : bindings) {
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+        const auto& b = bindings[i];
         if (b.kind > ResourceKind::GdsSnapshotWrite ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
@@ -277,9 +277,16 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 return false;
             continue;
         }
-        if (b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 || (seen & (1u << (b.sgpr / 4))))
+        if (b.sgpr > ScalarRegisters - 4 || b.sgpr % 4)
             return false;
-        seen |= 1u << (b.sgpr / 4);
+        if (std::ranges::any_of(bindings.first(i), [&](const RawBinding& previous) {
+                if (previous.sgpr != b.sgpr || previous.kind == ResourceKind::ScalarMemory ||
+                    IsGdsSnapshot(previous.kind))
+                    return false;
+                return b.kind != ResourceKind::Buffer || previous.kind != ResourceKind::Buffer ||
+                       b.descriptor == previous.descriptor;
+            }))
+            return false;
     }
     return true;
 }

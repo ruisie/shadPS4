@@ -1519,14 +1519,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     constexpr u64 max_snapshot_bytes = 4 * 1024 * 1024;
     const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
                               Snapshot& result, u64 max_bytes) {
-        const auto prologue = V::DiscoverResourcePrologue(
+        auto prologue = V::DiscoverResourcePrologue(
             program.code, user_data, [&](VAddr address, std::span<u32> words) {
                 return std::ranges::none_of(planes, [&](const auto& plane) {
                            return plane_overlaps(address, words.size_bytes(), plane);
                        }) &&
                        ReadVirtualShaderMemory(address, words);
             });
-        if (!prologue)
+        if (!prologue || !prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask))
             return false;
         for (const auto& memory : prologue->memory) {
             if (memory.words.size() > max_bytes / sizeof(u32) - result.storage.size())
@@ -1534,14 +1534,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             result.bindings.push_back(memory.Binding(static_cast<u32>(result.storage.size())));
             result.storage.insert(result.storage.end(), memory.words.begin(), memory.words.end());
         }
-        for (u32 slot = 0; slot < 32; ++slot) {
-            if (!(program.buffer_mask & (1u << slot)))
-                continue;
-            const u32 sgpr = slot * 4;
-            const auto descriptor = prologue->Descriptor<4>(sgpr);
-            if (!descriptor)
+        for (const auto& binding : prologue->buffers) {
+            const auto& [sgpr, descriptor, written] = binding;
+            if (written)
                 return false;
-            const auto sharp = std::bit_cast<AmdGpu::Buffer>(*descriptor);
+            const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
             const VAddr address = sharp.base_address;
             const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
             if (!sharp.Valid() || !address || (address & 3) || sharp.swizzle_enable ||
@@ -1588,7 +1585,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                 end - begin) != 0)
                     return false;
             }
-            result.bindings.push_back({*descriptor, first, static_cast<u32>(bytes / 4), sgpr});
+            result.bindings.push_back({descriptor, first, static_cast<u32>(bytes / 4), sgpr});
         }
         for (u32 slot = 0; slot < 32; ++slot) {
             if (!(program.image_mask & (1u << slot)))
@@ -2390,11 +2387,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return false;
     }
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
-    const auto prologue = V::DiscoverResourcePrologue(
+    auto prologue = V::DiscoverResourcePrologue(
         compiled.code, user_data, [&](VAddr address, std::span<u32> words) {
             return ReadVirtualShaderMemory(address, words);
         });
-    if (!prologue)
+    if (!prologue || !prologue->CompleteBuffers(compiled.buffer_mask, compiled.write_buffer_mask))
         return false;
     struct Resource {
         G::RawBinding binding;
@@ -2419,14 +2416,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     std::vector<Resource> resources;
     std::vector<Range> ranges;
     const u64 max_buffer_bytes = std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange / 2);
-    for (u32 slot = 0; slot < 32; ++slot) {
-        if (!(compiled.buffer_mask & (1u << slot)))
-            continue;
-        const u32 sgpr = slot * 4;
-        const auto descriptor = prologue->Descriptor<4>(sgpr);
-        if (!descriptor)
-            return false;
-        const auto sharp = std::bit_cast<AmdGpu::Buffer>(*descriptor);
+    for (const auto& [sgpr, descriptor, written] : prologue->buffers) {
+        const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
         if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
             sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
             sharp.stride % 4 || !sharp.num_records || texture_cache.IsMeta(sharp.base_address)) {
@@ -2436,27 +2427,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         if (bytes > max_buffer_bytes || bytes % 4 || !IsMapped(sharp.base_address, bytes)) {
             return false;
         }
-        for (const auto& inst : compiled.code) {
-            if (inst.op == V::Op::ScalarBufferRead && inst.b == sgpr && sharp.stride != 0)
-                return false;
-            if (inst.op == V::Op::BufferTransfer && inst.b == sgpr) {
-                const u32 width = 1u + ((inst.imm >> 13) & 3u);
-                if (!V::BufferAddress{inst.imm}.ValidStride(sharp.stride, width * 4))
-                    return false;
-            }
-            if (inst.b == sgpr &&
-                (inst.op == V::Op::BufferRead32 || inst.op == V::Op::BufferWrite32 ||
-                 inst.op == V::Op::BufferAtomic32 || inst.op == V::Op::BufferAtomic64)) {
-                const bool wide = inst.op == V::Op::BufferAtomic64;
-                const u32 width = wide ? 8 : 4;
-                if ((wide && sharp.base_address % 8) ||
-                    !V::BufferAddress{inst.imm}.ValidStride(sharp.stride, width))
-                    return false;
-            }
-        }
-        const bool written = (compiled.write_buffer_mask & (1u << slot)) != 0;
         const VAddr address = sharp.base_address;
-        resources.push_back({{*descriptor, 0, static_cast<u32>(bytes / 4), sgpr}, address, bytes});
+        resources.push_back({{descriptor, 0, static_cast<u32>(bytes / 4), sgpr}, address, bytes});
         ranges.push_back({address, address + bytes, 0, written});
     }
     const auto scalar_bindings_first = resources.size();

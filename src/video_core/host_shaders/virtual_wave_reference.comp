@@ -466,6 +466,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         if(equal_desc) { selected=at; break; }
     }
     if(selected==0xffffffffu) return MEMORY_FAULT;
+    if (!read && (words[selected + 6u] & SCALAR_READABLE) != 0u) return MEMORY_FAULT;
     uint first=words[selected+4u], count=words[selected+5u];
     if(first>params.buffer_words || count>params.buffer_words-first) return INVALID;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
@@ -591,6 +592,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         if(equal_desc){selected=at;break;}
     }
     if(selected==0xffffffffu)return MEMORY_FAULT;
+    if (store && (words[selected + 6u] & SCALAR_READABLE) != 0u) return MEMORY_FAULT;
     uint first=words[selected+4u],count=words[selected+5u];
     if(first>params.buffer_words||count>params.buffer_words-first)return INVALID;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
@@ -3311,6 +3313,7 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
         if(equal_desc){selected=at;break;}
     }
     if(selected==0xffffffffu)return MEMORY_FAULT;
+    if (!read && (words[selected + 6u] & SCALAR_READABLE) != 0u) return MEMORY_FAULT;
     uint first=words[selected+4u],count=words[selected+5u];
     if(first>params.buffer_words||count>params.buffer_words-first)return INVALID;
     uint stride=(words[selected+1u]>>16u)&0x3fffu;
