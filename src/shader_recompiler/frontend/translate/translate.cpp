@@ -1024,6 +1024,17 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
         return ir.SetVccLo(result);
     case OperandField::VccHi:
         return ir.SetVccHi(result);
+    case OperandField::ExecLo:
+    case OperandField::ExecHi: {
+        const auto old = ir.UnpackUint2x32(ir.Ballot(ir.GetExec()));
+        const IR::U32 value = result.Type() == IR::Type::F32
+            ? ir.BitCast<IR::U32>(IR::F32{result}) : IR::U32{result};
+        const IR::U32 lo = operand.field == OperandField::ExecLo
+            ? value : IR::U32{ir.CompositeExtract(old, 0)};
+        const IR::U32 hi = operand.field == OperandField::ExecHi
+            ? value : IR::U32{ir.CompositeExtract(old, 1)};
+        return ir.SetExec(ir.InverseBallot(ir.PackUint2x32(ir.CompositeConstruct(lo, hi))));
+    }
     case OperandField::M0:
         return ir.SetM0(result);
     default:
@@ -1103,7 +1114,7 @@ void Translator::SetDst64(const InstOperand& operand, const IR::U64F64& value_ra
             if (runtime_info.props.dx10_clamp) {
                 value_untyped = ir.FPSaturate(value_untyped);
             } else {
-                value_untyped = ir.FPClamp(value_untyped, ir.Imm32(0.f), ir.Imm32(1.f));
+                value_untyped = ir.FPClamp(value_untyped, ir.Imm64(0.0), ir.Imm64(1.0));
             }
         }
     }
