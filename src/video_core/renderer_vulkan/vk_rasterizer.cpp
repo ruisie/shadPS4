@@ -2658,12 +2658,19 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const u32 invocations = layout->invocations;
     const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
     const u64 gds_offset = bytes;
-    const bool dispatch_gds = compiled.writes_gds && dimensions != std::array<u32, 3>{1, 1, 1};
-    const bool synchronized_gds = compiled.writes_gds && (dispatch_gds || invocations > V::Width);
-    const auto gds_kind = dispatch_gds ? V::ResourceKind::GdsDispatchSnapshot
+    const bool additive_gds = compiled.writes_gds &&
+                             std::ranges::all_of(compiled.code, [](const auto& inst) {
+                                 return inst.op != V::Op::GdsAccess32 ||
+                                        V::IsAdditiveGdsUpdate(inst.imm);
+                             });
+    const bool tracked_gds = compiled.writes_gds && !additive_gds;
+    const bool dispatch_gds = tracked_gds && dimensions != std::array<u32, 3>{1, 1, 1};
+    const bool synchronized_gds = tracked_gds && (dispatch_gds || invocations > V::Width);
+    const auto gds_kind = additive_gds        ? V::ResourceKind::GdsAdditiveSnapshot
+                          : dispatch_gds     ? V::ResourceKind::GdsDispatchSnapshot
                           : synchronized_gds ? V::ResourceKind::GdsSynchronizedSnapshot
-                          : compiled.writes_gds ? V::ResourceKind::GdsSnapshotWrite
-                                                : V::ResourceKind::GdsSnapshot;
+                          : tracked_gds      ? V::ResourceKind::GdsSnapshotWrite
+                                             : V::ResourceKind::GdsSnapshot;
     if (gds) {
         const u64 gds_bytes = gds->SizeBytes();
         if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||

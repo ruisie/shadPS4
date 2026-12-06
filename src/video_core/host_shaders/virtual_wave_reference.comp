@@ -58,6 +58,7 @@ const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
 const uint GDS_SNAPSHOT_WRITE_BINDING = 12u << 8u;
 const uint GDS_SYNC_BINDING = 13u << 8u;
 const uint GDS_DISPATCH_BINDING = 14u << 8u;
+const uint GDS_ADDITIVE_BINDING = 15u << 8u;
 const uint GDS_PHASE_SHIFT = 17u;
 const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
@@ -3196,7 +3197,8 @@ uint step_wave(uint w) {
             uint at = buffer_base + r * 7u;
             uint tag = words[at + 6u];
             if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_SNAPSHOT_WRITE_BINDING &&
-                tag != GDS_SYNC_BINDING && tag != GDS_DISPATCH_BINDING) continue;
+                tag != GDS_SYNC_BINDING && tag != GDS_DISPATCH_BINDING &&
+                tag != GDS_ADDITIVE_BINDING) continue;
             if (count != 0u || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
                 return INVALID;
             first = words[at + 4u];
@@ -3209,9 +3211,11 @@ uint step_wave(uint w) {
             kind = tag;
         }
         bool dispatch_gds = kind == GDS_DISPATCH_BINDING;
+        bool additive = kind == GDS_ADDITIVE_BINDING;
         bool tracked = kind == GDS_SYNC_BINDING || dispatch_gds;
         if ((store && kind == GDS_SNAPSHOT_BINDING) ||
-            (kind != GDS_SNAPSHOT_BINDING && !dispatch_gds && params.groups != 1u) ||
+            (additive && (!atom || rtn || (fn != 2u && fn != 3u))) ||
+            (kind != GDS_SNAPSHOT_BINDING && !dispatch_gds && !additive && params.groups != 1u) ||
             (kind == GDS_SNAPSHOT_WRITE_BINDING && wave_count != 1u) ||
             (tracked && wave_count > 16u) ||
             (dispatch_gds && params.gds_group == 0u)) return INVALID;
@@ -3247,7 +3251,8 @@ uint step_wave(uint w) {
             if (store) {
                 for (uint other = 0u; other < lane; ++other) {
                     if (lane_set(exec_mask, other) && indices[other] == indices[lane] &&
-                        (atom || values[other] != values[lane])) return CONFLICTING_WRITES;
+                        (atom ? !additive : values[other] != values[lane]))
+                        return CONFLICTING_WRITES;
                 }
             }
         }
@@ -3720,7 +3725,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 89u || buffer_count > 32u ||
+    if (params.version != 90u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
