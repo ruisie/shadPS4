@@ -517,8 +517,7 @@ std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::Ve
     // documented v0/v1/v2 values only for the unique, non-reentered entry.
     // Other blocks start with no register facts. Direct test translation
     // can instead obtain the same values from an already emitted prologue.
-    if (block.cfg_block && block.cfg_block->begin == 0 &&
-        block.cfg_block->num_predecessors == 0) {
+    if (block.cfg_block && block.cfg_block->begin == 0 && block.cfg_block->num_predecessors == 0) {
         for (u32 axis = 0; axis < dims.size(); ++axis) {
             vgprs[axis] = local_id(axis);
         }
@@ -614,24 +613,23 @@ void Translator::DS_WIDE(const GcnInst& inst, bool store) {
     const u32 allocated_vgprs = runtime_info.props.num_allocated_vgprs;
     // GDS and graphics LDS have different address and execution contracts.
     // Reject tuples outside the known allocation, not just the IR register file.
-    if (info.hw_stage != HwStage::Compute || inst.control.ds.gds ||
-        (size != 12 && size != 16) || address_operand.field != OperandField::VectorGPR ||
+    if (info.hw_stage != HwStage::Compute || inst.control.ds.gds || (size != 12 && size != 16) ||
+        address_operand.field != OperandField::VectorGPR ||
         tuple.field != OperandField::VectorGPR || regs > allocated_vgprs ||
         address_operand.code >= allocated_vgprs || tuple.code > allocated_vgprs - regs) {
         return LogMissingOpcode(inst);
     }
 
     const auto& cs = runtime_info.hw.cs;
-    const auto facts = ProveWideLdsAddress(ir.GetBlock(), IR::VectorReg(address_operand.code),
-                                           cs.workgroup_size);
+    const auto facts =
+        ProveWideLdsAddress(ir.GetBlock(), IR::VectorReg(address_operand.code), cs.workgroup_size);
     if (!facts || (facts->m0 > 0xffffu && facts->m0 != 0xffffffffu)) {
         return LogMissingOpcode(inst);
     }
     const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);
     const auto effective = AddAddress(facts->address, AffineLdsAddress{offset}, cs.workgroup_size);
-    const u32 limit = facts->m0 == 0xffffffffu
-                          ? cs.shared_memory_size
-                          : std::min(cs.shared_memory_size, facts->m0);
+    const u32 limit = facts->m0 == 0xffffffffu ? cs.shared_memory_size
+                                               : std::min(cs.shared_memory_size, facts->m0);
     // Prove the entire active-coordinate domain, without wrapping, before
     // emitting any part of the transaction. Writes additionally need disjoint
     // spans; a uniform address in a multi-invocation group is not sufficient.
@@ -655,8 +653,7 @@ void Translator::DS_WIDE(const GcnInst& inst, bool store) {
         }
     } else {
         for (u32 i = 0; i < regs; ++i) {
-            words[i] = IR::U32{
-                ir.LoadShared(32, false, ir.IAdd(address, ir.Imm32(i * 4)), false)};
+            words[i] = IR::U32{ir.LoadShared(32, false, ir.IAdd(address, ir.Imm32(i * 4)), false)};
         }
         // Snapshot all words before changing any destination, including the
         // case where the destination tuple overlaps the address register.
