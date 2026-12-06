@@ -362,8 +362,8 @@ enum class LdsMode {
 
 inline bool IsLanePrivateLdsAccess(const Instruction& inst) {
     return inst.op == Op::LdsRead32 || inst.op == Op::LdsWrite32 || inst.op == Op::LdsTransfer ||
-           (inst.op == Op::LdsWideAccess && (inst.imm & (1u << 16)) &&
-            ((inst.imm >> 17) & 3u) < 2);
+           inst.op == Op::LdsAtomicAdd32 ||
+           (inst.op == Op::LdsWideAccess && ((inst.imm >> 17) & 3u) <= 2);
 }
 
 class WorkgroupState {
@@ -1855,12 +1855,27 @@ private:
         return Status::Advanced;
     }
 
-    Word LdsOwnerForLane(Word lane) const {
-        return HasLanePrivateLds() ? (lane + 1u) << 4u : 0u;
+    Word LdsMarkWritten(Word state, Word lane, Word byte_mask) const {
+        if (HasLanePrivateLds()) {
+            for (Word byte = 0; byte < 4; ++byte) {
+                if (!(byte_mask & (1u << byte)))
+                    continue;
+                const Word shift = 4 + 7 * byte;
+                state = (state & ~(127u << shift)) | ((lane + 1) << shift);
+            }
+        }
+        return state | byte_mask;
     }
 
-    bool LdsOwnedByAnotherLane(Word state, Word lane) const {
-        return HasLanePrivateLds() && state && (state & ~15u) != LdsOwnerForLane(lane);
+    bool LdsOwnedByAnotherLane(Word state, Word lane, Word byte_mask = 15) const {
+        if (!HasLanePrivateLds())
+            return false;
+        for (Word byte = 0; byte < 4; ++byte) {
+            if ((state & byte_mask & (1u << byte)) &&
+                ((state >> (4 + 7 * byte)) & 127u) != lane + 1)
+                return true;
+        }
+        return false;
     }
 
     std::optional<std::size_t> LdsByteLimit(const WaveState& wave) const {
@@ -1936,7 +1951,7 @@ private:
                     const Word at = static_cast<Word>(address) + k;
                     const Word shift = (at & 3) * 8;
                     const Word state = defined[at / 4];
-                    if (LdsOwnedByAnotherLane(state, lane))
+                    if (LdsOwnedByAnotherLane(state, lane, 1u << (at & 3)))
                         return Status::MemoryFault;
                     Word value{};
                     if (store) {
@@ -1963,9 +1978,8 @@ private:
                         const Word limit = other == lane ? k : total;
                         for (Word j = 0; j < limit; ++j) {
                             const auto y = access[other][j];
-                            if ((HasLanePrivateLds() && other != lane &&
-                                 x.address / 4 == y.address / 4) ||
-                                (x.address == y.address && x.value != y.value))
+                            if (x.address == y.address &&
+                                ((HasLanePrivateLds() && other != lane) || x.value != y.value))
                                 return Status::ConflictingWrites;
                         }
                     }
@@ -1981,7 +1995,8 @@ private:
                     const Word shift = (x.address & 3) * 8;
                     auto& word = lds[x.address / 4];
                     word = (word & ~(255u << shift)) | (x.value << shift);
-                    defined[x.address / 4] |= LdsOwnerForLane(lane) | (1u << (x.address & 3));
+                    auto& state = defined[x.address / 4];
+                    state = LdsMarkWritten(state, lane, 1u << (x.address & 3));
                 }
             } else {
                 for (Word part = 0; part < count; ++part) {
@@ -2047,7 +2062,7 @@ private:
                 const Word state = defined[addresses[lane] + k];
                 if (LdsOwnedByAnotherLane(state, lane))
                     return Status::MemoryFault;
-                if ((read || atom) && state != (LdsOwnerForLane(lane) | 15u))
+                if ((read || atom) && (state & 15u) != 15u)
                     return Status::UndefinedInput;
             }
             if (!read)
@@ -2078,7 +2093,7 @@ private:
                          : values[lane];
                 for (Word k = 0; k < width; ++k) {
                     lds[at + k] = static_cast<Word>(value >> (k * 32));
-                    defined[at + k] = LdsOwnerForLane(lane) | 15u;
+                    defined[at + k] = LdsMarkWritten(0, lane, 15u);
                 }
             }
             if (read || rtn)
@@ -2095,7 +2110,7 @@ private:
         const bool lane_private_lds = HasLanePrivateLds();
         if (inst.a >= VectorRegisters || (!read && inst.b >= VectorRegisters) ||
             ((read || atomic) && inst.dst >= VectorRegisters) ||
-            inst.imm > std::numeric_limits<Word>::max() || (lane_private_lds && atomic)) {
+            inst.imm > std::numeric_limits<Word>::max()) {
             return Status::InvalidProgram;
         }
         const Mask active = wave.exec;
@@ -2124,7 +2139,7 @@ private:
             const Word state = defined[addresses[lane]];
             if (LdsOwnedByAnotherLane(state, lane))
                 return Status::MemoryFault;
-            if ((read || atomic) && state != (LdsOwnerForLane(lane) | 15u))
+            if ((read || atomic) && (state & 15u) != 15u)
                 return Status::UndefinedInput;
             if (!read) {
                 data[lane] = wave.vgpr[inst.b][lane];
@@ -2156,7 +2171,7 @@ private:
                 wave.SetVector(inst.dst, lane, previous);
             } else {
                 lds[address] = data[lane];
-                defined[address] = LdsOwnerForLane(lane) | 15u;
+                defined[address] = LdsMarkWritten(0, lane, 15u);
             }
         }
         ++wave.pc;

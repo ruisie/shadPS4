@@ -187,19 +187,32 @@ bool lds_byte_limit(uint base, uvec2 mask, out uint limit) {
     return true;
 }
 
-uint lds_owner_for_lane(uint lane) {
-    return lane_private_lds ? (lane + 1u) << 4u : 0u;
+uint lds_mark_written(uint state, uint lane, uint byte_mask) {
+    if (lane_private_lds) {
+        for (uint byte_index = 0u; byte_index < 4u; ++byte_index) {
+            if ((byte_mask & (1u << byte_index)) == 0u) continue;
+            uint shift = 4u + 7u * byte_index;
+            state = (state & ~(127u << shift)) | ((lane + 1u) << shift);
+        }
+    }
+    return state | byte_mask;
 }
 
-bool lds_owned_by_another_lane(uint state, uint lane) {
-    return lane_private_lds && state != 0u && (state & ~15u) != lds_owner_for_lane(lane);
+bool lds_owned_by_another_lane(uint state, uint lane, uint byte_mask) {
+    if (!lane_private_lds) return false;
+    for (uint byte_index = 0u; byte_index < 4u; ++byte_index) {
+        if ((state & byte_mask & (1u << byte_index)) != 0u &&
+            ((state >> (4u + 7u * byte_index)) & 127u) != lane + 1u)
+            return true;
+    }
+    return false;
 }
 
 uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool read = op == LDS_READ;
     bool is_atomic = op == LDS_ADD;
     if (a >= 256u || (!read && b >= 256u) || ((read || is_atomic) && dst >= 256u) ||
-        imm.y != 0u || (lane_private_lds && is_atomic)) {
+        imm.y != 0u) {
         return INVALID;
     }
     if (!defined_mask(base, a, exec_mask) || (!read && !defined_mask(base, b, exec_mask))) {
@@ -217,8 +230,8 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
         if ((addr & 3u) != 0u || addr / 4u >= byte_limit / 4u) return MEMORY_FAULT;
         addresses[lane] = addr >> 2u;
         uint state = words[lds_base + params.lds_words + addresses[lane]];
-        if (lds_owned_by_another_lane(state, lane)) return MEMORY_FAULT;
-        if ((read || is_atomic) && state != (lds_owner_for_lane(lane) | 15u)) return UNDEFINED_INPUT;
+        if (lds_owned_by_another_lane(state, lane, 15u)) return MEMORY_FAULT;
+        if ((read || is_atomic) && (state & 15u) != 15u) return UNDEFINED_INPUT;
         if (!read) values[lane] = read_v(base, b, lane);
     }
     if (!read && !is_atomic) {
@@ -242,7 +255,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
             write_v(base, dst, lane, previous);
         } else {
             words[address] = values[lane];
-            words[address + params.lds_words] = lds_owner_for_lane(lane) | 15u;
+            words[address + params.lds_words] = lds_mark_written(0u, lane, 15u);
         }
     }
     return ADVANCED;
@@ -329,7 +342,7 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
                 uint at=addr+k,index=lane*16u+part*size+k;
                 addresses[index]=at;
                 uint state = words[lds_base + params.lds_words + at / 4u];
-                if (lds_owned_by_another_lane(state, lane)) return MEMORY_FAULT;
+                if (lds_owned_by_another_lane(state, lane, 1u << (at & 3u))) return MEMORY_FAULT;
                 if(store)values[index]=(read_v(base,(part!=0u?second:b)+k/4u,lane)>>((k&3u)*8u))&255u;
                 else {
                     if((state&(1u<<(at&3u)))==0u)
@@ -348,8 +361,8 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
                 uint limit=other==lane?k:total;
                 for(uint j=0u;j<limit;++j) {
                     uint y=other*16u+j;
-                    if ((lane_private_lds && other != lane && addresses[x] / 4u == addresses[y] / 4u) ||
-                        (addresses[x] == addresses[y] && values[x] != values[y]))
+                    if (addresses[x] == addresses[y] &&
+                        ((lane_private_lds && other != lane) || values[x] != values[y]))
                         return CONFLICTING_WRITES;
                 }
             }
@@ -360,7 +373,8 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         if(store)for(uint k=0u;k<total;++k) {
             uint x=lane*16u+k,at=addresses[x],shift=(at&3u)*8u,word=lds_base+at/4u;
             words[word]=(words[word]&~(255u<<shift))|(values[x]<<shift);
-            words[word + params.lds_words] |= lds_owner_for_lane(lane) | (1u << (at & 3u));
+            uint state = word + params.lds_words;
+            words[state] = lds_mark_written(words[state], lane, 1u << (at & 3u));
         } else for(uint part=0u;part<count;++part)for(uint reg=0u;reg<regs;++reg) {
             uint value=0u;
             for(uint k=0u;k<min(size,4u);++k)
@@ -377,7 +391,7 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
     bool cmp=atom&&fn==1u;
-    if(imm.y!=0u||kind>2u||(lane_private_lds&&(width!=2u||kind>=2u))||
+    if(imm.y!=0u||kind>2u||
        (atom?fn>13u:(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
@@ -411,8 +425,8 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         values[lane]=uvec2(0u);comparisons[lane]=uvec2(0u);
         for(uint k=0u;k<width;++k) {
             uint state = words[lds_base + params.lds_words + addresses[lane] + k];
-            if (lds_owned_by_another_lane(state, lane)) return MEMORY_FAULT;
-            if ((read || atom) && state != (lds_owner_for_lane(lane) | 15u)) return UNDEFINED_INPUT;
+            if (lds_owned_by_another_lane(state, lane, 15u)) return MEMORY_FAULT;
+            if ((read || atom) && (state & 15u) != 15u) return UNDEFINED_INPUT;
             if(!read)values[lane][k]=read_v(base,b+k,lane);
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
         }
@@ -452,7 +466,7 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         if(!read) {
             for(uint k=0u;k<width;++k) {
                 words[at+k] = values[lane][k];
-                words[at+params.lds_words+k] = lds_owner_for_lane(lane) | 15u;
+                words[at+params.lds_words+k] = lds_mark_written(0u, lane, 15u);
             }
         }
         if(read)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
@@ -3997,7 +4011,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 104u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 105u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

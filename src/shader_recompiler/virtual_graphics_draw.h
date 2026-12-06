@@ -495,6 +495,9 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 return false;
             break;
         case Op::LdsAtomicAdd32:
+            if (local != LocalMemoryAccess::ReadWrite && local != LocalMemoryAccess::LanePrivate)
+                return false;
+            break;
         case Op::Barrier:
             if (local != LocalMemoryAccess::ReadWrite)
                 return false;
