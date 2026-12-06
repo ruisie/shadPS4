@@ -843,8 +843,36 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CMP_LG_F16:
     case Opcode::V_CMP_GE_F16:
     case Opcode::V_CMP_O_F16: {
-        const auto a = GetSrc16<IR::F32>(inst.src[0]);
-        const auto b = GetSrc16<IR::F32>(inst.src[1]);
+        const auto valid = [](const InstOperand& operand) {
+            return operand.field == OperandField::ScalarGPR ||
+                   operand.field == OperandField::VectorGPR;
+        };
+        if (!valid(inst.src[0]) || !valid(inst.src[1])) {
+            return LogMissingOpcode(inst);
+        }
+        const auto read_half = [&](const InstOperand& operand) {
+            auto raw = operand;
+            raw.input_modifier = {};
+            const IR::U32 word = GetSrc(raw);
+            IR::U32 bits = ir.BitFieldExtract(word, ir.Imm32(operand.op_sel.op_sel ? 16u : 0u),
+                                              ir.Imm32(16u));
+            if (operand.input_modifier.abs) {
+                bits = ir.BitwiseAnd(bits, ir.Imm32(0x7fffu));
+            }
+            if (operand.input_modifier.neg) {
+                bits = ir.BitwiseXor(bits, ir.Imm32(0x8000u));
+            }
+            // Unpacking to FP32 would otherwise preserve FP16 subnormals even
+            // when the guest has selected flush-to-zero for FP16 inputs.
+            if (!(static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) & 1u)) {
+                const auto exponent = ir.BitwiseAnd(bits, ir.Imm32(0x7c00u));
+                bits = IR::U32{ir.Select(ir.IEqual(exponent, ir.Imm32(0u)),
+                                        ir.BitwiseAnd(bits, ir.Imm32(0x8000u)), bits)};
+            }
+            return IR::F32{ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, bits), 0)};
+        };
+        const auto a = read_half(inst.src[0]);
+        const auto b = read_half(inst.src[1]);
         const auto pred = static_cast<u32>(inst.opcode) - static_cast<u32>(Opcode::V_CMP_F_F16);
         const IR::U1 result = [&] {
             switch (pred) {
@@ -1855,7 +1883,7 @@ void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
             bits = IR::U32{ir.CompositeExtract(pair, 1)};
         }
     } else {
-        bits = ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0]));
+        bits = GetSrc(inst.src[0]);
     }
     const u32 exp_mask = fp64 ? 0x7ff00000u : 0x7f800000u;
     const u32 fraction_mask = fp64 ? 0x000fffffu : 0x007fffffu;
