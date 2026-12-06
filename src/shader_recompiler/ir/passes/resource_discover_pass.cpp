@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <optional>
 #include <boost/container/small_vector.hpp>
 #include <span>
 #include <unordered_map>
@@ -620,9 +622,128 @@ struct DescriptorDecision {
     bool yes;
 };
 
+// A finite descriptor-table index is represented by its original SSA
+// value and every value permitted by a syntactic range proof. The address
+// expression is evaluated in guest U32 arithmetic; no guessed table size
+// and no truncation of an unbounded lane-varying index is permitted.
+struct BoundedSharpOffset {
+    IR::Value index;
+    std::vector<std::pair<u32, u32>> values; // index value, dword offset
+};
+
+static std::optional<BoundedSharpOffset> FindBoundedSharpOffset(IR::Value value,
+                                                               u32 depth = 0) {
+    if (value.IsEmpty() || value.IsImmediate() || depth >= 16) {
+        return std::nullopt;
+    }
+    const auto* inst = value.TryInst();
+    if (!inst || value.Type() != IR::Type::U32) {
+        return std::nullopt;
+    }
+    const auto op = inst->GetOpcode();
+    BoundedSharpOffset result{value, {}};
+    if (op == IR::Opcode::BitwiseAnd32) {
+        // Enumerate submasks, not the numeric interval: a sparse mask can
+        // select four nonadjacent descriptors in a large table.
+        for (u32 arg = 0; arg < 2; ++arg) {
+            if (!inst->Arg(arg).IsImmediate()) {
+                continue;
+            }
+            const u32 mask = inst->Arg(arg).U32();
+            if (std::popcount(mask) > 4) {
+                break;
+            }
+            for (u32 subset = mask;; subset = (subset - 1) & mask) {
+                result.values.emplace_back(subset, subset);
+                if (!subset) {
+                    break;
+                }
+            }
+            return result;
+        }
+    }
+    if (op == IR::Opcode::UMin32) {
+        for (u32 arg = 0; arg < 2; ++arg) {
+            if (!inst->Arg(arg).IsImmediate() || inst->Arg(arg).U32() >= MaxDescriptorAlternatives) {
+                continue;
+            }
+            for (u32 i = 0; i <= inst->Arg(arg).U32(); ++i) {
+                result.values.emplace_back(i, i);
+            }
+            return result;
+        }
+    }
+    if (op == IR::Opcode::BitFieldUExtract && inst->Arg(2).IsImmediate()) {
+        const u32 width = inst->Arg(2).U32();
+        if (width <= 4) {
+            for (u32 i = 0; i < (1u << width); ++i) {
+                result.values.emplace_back(i, i);
+            }
+            return result;
+        }
+    }
+
+    // Follow an arithmetic address chain with one constant operand.
+    // This covers base + index*stride + word and bit-shifted table offsets.
+    // It also preserves the same selector when different dwords have
+    // different constants in the chain.
+    if (inst->NumArgs() != 2 || inst->Arg(0).IsImmediate() == inst->Arg(1).IsImmediate()) {
+        return std::nullopt;
+    }
+    const bool lhs_const = inst->Arg(0).IsImmediate();
+    const auto constant = inst->Arg(lhs_const ? 0 : 1).U32();
+    const auto source = inst->Arg(lhs_const ? 1 : 0);
+    switch (op) {
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+        break;
+    default:
+        return std::nullopt;
+    }
+    auto nested = FindBoundedSharpOffset(source, depth + 1);
+    if (!nested) {
+        return std::nullopt;
+    }
+    for (auto& [selector, offset] : nested->values) {
+        const u32 a = lhs_const ? constant : offset;
+        const u32 b = lhs_const ? offset : constant;
+        switch (op) {
+        case IR::Opcode::IAdd32: offset = a + b; break;
+        case IR::Opcode::ISub32: offset = a - b; break;
+        case IR::Opcode::IMul32: offset = a * b; break;
+        case IR::Opcode::BitwiseAnd32: offset = a & b; break;
+        case IR::Opcode::BitwiseOr32: offset = a | b; break;
+        case IR::Opcode::BitwiseXor32: offset = a ^ b; break;
+        case IR::Opcode::ShiftLeftLogical32:
+            if (b >= 32) return std::nullopt;
+            offset = a << b;
+            break;
+        case IR::Opcode::ShiftRightLogical32:
+            if (b >= 32) return std::nullopt;
+            offset = a >> b;
+            break;
+        default: UNREACHABLE();
+        }
+    }
+    return nested;
+}
+
+struct DescriptorIndexChoice {
+    IR::Value index;
+    u32 value;
+};
+
 struct DescriptorAlternative {
     DescriptorWords words{};
     std::vector<DescriptorDecision> decisions;
+    std::vector<DescriptorIndexChoice> indices;
+    std::array<std::optional<u32>, MaxDescriptorWords> static_offsets{};
     // A phi leaf may originate on an edge which does not dominate the read.
     std::array<bool, MaxDescriptorWords> rebuild{};
     size_t phi_side{};
@@ -687,7 +808,7 @@ public:
             }
         }
         return !alternatives.empty() &&
-               (first_phi || has_select);
+               (first_phi || has_select || has_index);
     }
 
     const IR::Inst* FirstPhi() const { return first_phi; }
@@ -699,21 +820,61 @@ private:
             (value.TryInst() && IsSharpSource(value.TryInst())));
     }
 
+    bool FinishWord(const DescriptorWords& inputs, DescriptorAlternative& candidate,
+                    size_t index, IR::Value value, size_t depth,
+                    std::optional<u32> static_offset = std::nullopt) {
+        candidate.words[index] = value;
+        candidate.static_offsets[index] = static_offset;
+        if (index + 1 == word_count) {
+            if (alternatives.size() >= MaxDescriptorAlternatives) {
+                return false;
+            }
+            alternatives.push_back(candidate);
+            return true;
+        }
+        return Enumerate(inputs, candidate, index + 1, inputs[index + 1], depth + 1);
+    }
+
     bool Enumerate(const DescriptorWords& inputs, DescriptorAlternative& candidate,
                    size_t index, IR::Value value, size_t depth) {
         if (depth >= 64 || ++visits > 8192 || value.IsEmpty()) {
             return false;
         }
         if (IsLeaf(value)) {
-            candidate.words[index] = value;
-            if (index + 1 == word_count) {
-                if (alternatives.size() >= MaxDescriptorAlternatives) {
-                    return false;
+            const auto* read = value.TryInst();
+            if (read && !candidate.rebuild[index] &&
+                (read->GetOpcode() == IR::Opcode::ReadConst ||
+                 read->GetOpcode() == IR::Opcode::ReadConstBuffer)) {
+                const auto proof = FindBoundedSharpOffset(read->Arg(1));
+                if (proof) {
+                    has_index = true;
+                    const auto existing = std::ranges::find_if(candidate.indices,
+                        [&](const auto& choice) { return choice.index == proof->index; });
+                    if (existing != candidate.indices.end()) {
+                        const auto selected = std::ranges::find_if(proof->values,
+                            [&](const auto& entry) { return entry.first == existing->value; });
+                        if (selected == proof->values.end()) {
+                            // The same selector has incompatible constraints.
+                            return true;
+                        }
+                        return FinishWord(inputs, candidate, index, value, depth,
+                                          selected->second);
+                    }
+                    if (candidate.indices.size() >= MaxDescriptorDecisions) {
+                        return false;
+                    }
+                    for (const auto& [selector, offset] : proof->values) {
+                        candidate.indices.push_back({proof->index, selector});
+                        const bool ok = FinishWord(inputs, candidate, index, value, depth, offset);
+                        candidate.indices.pop_back();
+                        if (!ok) {
+                            return false;
+                        }
+                    }
+                    return true;
                 }
-                alternatives.push_back(candidate);
-                return true;
             }
-            return Enumerate(inputs, candidate, index + 1, inputs[index + 1], depth + 1);
+            return FinishWord(inputs, candidate, index, value, depth);
         }
 
         const auto* inst = value.TryInst();
@@ -753,6 +914,7 @@ private:
     size_t word_count;
     size_t visits{};
     bool has_select{};
+    bool has_index{};
     const IR::Inst* first_phi{};
     std::vector<DescriptorAlternative> alternatives;
 };
@@ -833,10 +995,24 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
             const IR::U1 cond{decision.condition};
             predicate = ir.LogicalAnd(predicate, decision.yes ? cond : ir.LogicalNot(cond));
         }
+        for (const auto& choice : candidate.indices) {
+            predicate = ir.LogicalAnd(predicate,
+                ir.IEqual(IR::U32{choice.index}, ir.Imm32(choice.value)));
+        }
         auto bound_words = candidate.words;
         for (size_t i = 0; i < tuple_count * 4; ++i) {
             if (candidate.rebuild[i]) {
                 bound_words[i] = RebuildSharpValue(block, point, bound_words[i], rebuilt);
+            }
+            if (candidate.static_offsets[i]) {
+                // A bounded SRT read becomes a constant-offset descriptor
+                // word. The original lane-dependent read is left intact for
+                // any other uses. Resource discovery/flattening sees the
+                // newly created static reads as ordinary sharp sources.
+                auto* read = bound_words[i].Inst();
+                auto* copy = &*block.PrependNewInst(point, *read);
+                copy->SetArg(1, ir.Imm32(*candidate.static_offsets[i]));
+                bound_words[i] = IR::Value{copy};
             }
         }
         const auto duplicate = std::ranges::find_if(bindings, [&](const auto& existing) {
