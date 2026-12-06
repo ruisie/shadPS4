@@ -192,6 +192,11 @@ the requested VS user-data SGPRs. Each record has its own user data and vertex r
 The indexed first-index field selects the snapshot range and the signed base vertex is preserved as
 raw bits. Vertex, primitive, quad, sample-event and snapshot budgets are shared across the batch.
 
+An indirect draw with tessellation or geometry can reuse the matching direct replay plan
+for one nonempty record. Read the actual index range before constructing the patch or primitive
+plan. This path requires zero base vertex and base instance and no user-data register overrides,
+since indirect register updates across those hardware stages have not been confirmed.
+
 Replay evaluates every subdraw before merging, assigns monotonically increasing event ordinals
 across records, and merges once into private framebuffer storage. The renderer uploads attachments
 only on success. A rejected batch reaches the native indirect path with the original command and

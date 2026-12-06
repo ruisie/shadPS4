@@ -563,8 +563,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     const auto& regs = liverpool->regs;
     const u32 indirect_words = is_indexed ? 5 : 4;
-    if (indirect && (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs ||
-                     indirect->stride != indirect_words * sizeof(u32))) {
+    if (indirect && indirect->stride != indirect_words * sizeof(u32)) {
         return false;
     }
     const auto& pc = regs.polygon_control;
@@ -620,6 +619,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
+    const bool indirect_stages = indirect && (tessellated || geometry);
+    const bool indirect_batch = indirect && !indirect_stages;
+    if (indirect_stages && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset))
+        return false;
     // Candidate adapter: bounded attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
@@ -1362,6 +1365,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
+    const auto build_plan = [&](const R::TriangleDrawInput& input) {
+        if (tessellated) {
+            patch_plan = R::BuildPatchDraw(input, regs.ls_hs_config.hs_input_control_points, bounds);
+            return patch_plan.status == R::DrawStatus::Success && patch_plan.patches.size() <= 128;
+        }
+        plan = R::BuildTriangleDraw(input, bounds);
+        return plan.status == R::DrawStatus::Success;
+    };
     if (indirect) {
         const auto base_vertex_reg =
             Shader::IndirectUserDataRegister(indirect->vertex_sgpr_offset, Shader::HwStage::Vertex);
@@ -1408,6 +1419,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
 
         auto available = bounds;
         u64 raw_vertices_remaining = u64{bounds.primitives} * 3 + bounds.vertices;
+        bool has_staged_draw = false;
         for (u32 i = 0; i < count; ++i) {
             const auto words = std::span{commands}.subspan(i * indirect_words, indirect_words);
             const auto args = R::DecodeIndirectDraw(words, is_indexed);
@@ -1431,6 +1443,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             std::vector<u32> indices;
             if (!read_indices(input, args->first_index, indices))
                 return false;
+            if (indirect_stages) {
+                if (has_staged_draw || args->base_vertex || args->base_instance || !build_plan(input))
+                    return false;
+                has_staged_draw = true;
+                continue;
+            }
             auto subplan = R::BuildTriangleDraw(input, available);
             if (subplan.status != R::DrawStatus::Success)
                 return false;
@@ -1444,25 +1462,15 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 user_data[*base_instance_reg] = args->base_instance;
             subdraws.push_back({std::move(subplan), user_data, {}});
         }
-        if (subdraws.empty()) {
+        if (!has_staged_draw && subdraws.empty()) {
             DebugState.IncDrawCall();
             return true;
         }
     } else {
         auto input = draw;
         std::vector<u32> indices;
-        if (!read_indices(input, index_offset, indices))
+        if (!read_indices(input, index_offset, indices) || !build_plan(input))
             return false;
-        if (tessellated) {
-            patch_plan =
-                R::BuildPatchDraw(input, regs.ls_hs_config.hs_input_control_points, bounds);
-            if (patch_plan.status != R::DrawStatus::Success || patch_plan.patches.size() > 128)
-                return false;
-        } else {
-            plan = R::BuildTriangleDraw(input, bounds);
-            if (plan.status != R::DrawStatus::Success)
-                return false;
-        }
     }
     const auto width = planes.front().expected.size.width;
     const auto height = planes.front().expected.size.height;
@@ -1810,7 +1818,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     if (!snapshot(fs, fragment.user_data, fragment_buffers, max_snapshot_bytes))
         return false;
     std::vector<R::TriangleDrawSubmission> submissions;
-    if (indirect) {
+    if (indirect_batch) {
         u64 remaining = max_snapshot_bytes;
         submissions.reserve(subdraws.size());
         for (auto& draw : subdraws) {
@@ -2145,7 +2153,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     const auto result =
-        indirect ? R::ExecuteTriangleDrawBatch(submissions, fragment, raster, merge, framebuffer,
+        indirect_batch ? R::ExecuteTriangleDrawBatch(submissions, fragment, raster, merge, framebuffer,
                                                backend, bounds)
         : tessellated
             ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters, vertex.resources,
