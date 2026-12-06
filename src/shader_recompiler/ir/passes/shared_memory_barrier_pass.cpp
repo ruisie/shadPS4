@@ -18,18 +18,20 @@ static bool IsSpilledShared(const IR::Inst& inst, const Info& info) {
 
 static bool IsLoadShared(const IR::Inst& inst, const Info& info) {
     const auto op = inst.GetOpcode();
-    if (op == IR::Opcode::LoadBufferU16 || op == IR::Opcode::LoadBufferU32 ||
+    if (op == IR::Opcode::LoadBufferU8 || op == IR::Opcode::LoadBufferU16 ||
+        op == IR::Opcode::LoadBufferU32 ||
         op == IR::Opcode::LoadBufferU64) {
         return IsSpilledShared(inst, info);
     }
-    return inst.GetOpcode() == IR::Opcode::LoadSharedU16 ||
+    return op == IR::Opcode::LoadSharedU8 || op == IR::Opcode::LoadSharedU16 ||
            inst.GetOpcode() == IR::Opcode::LoadSharedU32 ||
            inst.GetOpcode() == IR::Opcode::LoadSharedU64;
 }
 
 static bool IsWriteShared(const IR::Inst& inst, const Info& info) {
     const IR::Opcode opcode = inst.GetOpcode();
-    if (opcode == IR::Opcode::StoreBufferU16 || opcode == IR::Opcode::StoreBufferU32 ||
+    if (opcode == IR::Opcode::StoreBufferU8 || opcode == IR::Opcode::StoreBufferU16 ||
+        opcode == IR::Opcode::StoreBufferU32 ||
         opcode == IR::Opcode::StoreBufferU64 ||
         (opcode >= IR::Opcode::BufferAtomicIAdd32 &&
          opcode <= IR::Opcode::BufferAtomicFCmpSwap32)) {
@@ -39,7 +41,8 @@ static bool IsWriteShared(const IR::Inst& inst, const Info& info) {
         return !inst.Flags<SharedMemory::Flags>().is_gds.Value() &&
                !inst.Flags<SharedMemory::Flags>().is_scratch.Value();
     }
-    return opcode == IR::Opcode::WriteSharedU16 || opcode == IR::Opcode::WriteSharedU32 ||
+    return opcode == IR::Opcode::WriteSharedU8 || opcode == IR::Opcode::WriteSharedU16 ||
+           opcode == IR::Opcode::WriteSharedU32 ||
            opcode == IR::Opcode::WriteSharedU64;
 }
 
