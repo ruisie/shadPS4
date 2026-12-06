@@ -817,7 +817,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     }();
     const IR::F32 bias = inst_info.has_bias ? get_addr_reg(addr_reg++) : IR::F32{};
     const IR::F32 dref = inst_info.is_depth ? get_addr_reg(addr_reg++) : IR::F32{};
-    const auto [derivatives_dx, derivatives_dy] = [&] -> std::pair<IR::Value, IR::Value> {
+    auto [derivatives_dx, derivatives_dy] = [&] -> std::pair<IR::Value, IR::Value> {
         if (!inst_info.has_derivatives) {
             return {};
         }
@@ -875,6 +875,29 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         return coord;
     };
 
+    // Normalize spatial gradients using the same dimensions as coordinates.
+    // Array layers and cube face selectors are not spatial coordinates.
+    if (unnormalized && !is_msaa && inst_info.has_derivatives) {
+        const u32 n = view_type == AmdGpu::ImageType::Color1D ||
+                      view_type == AmdGpu::ImageType::Color1DArray ? 1 :
+                      view_type == AmdGpu::ImageType::Color3D ? 3 : 2;
+        const auto normalize = [&](const IR::Value& derivative) -> IR::Value {
+            const auto scale = [&](u32 i) {
+                return ir.ConvertUToF(32, 32, IR::U32{ir.CompositeExtract(dimensions, i)});
+            };
+            if (n == 1) {
+                return ir.FPDiv(IR::F32{derivative}, scale(0));
+            }
+            std::array<IR::Value, 3> components{};
+            for (u32 i = 0; i < n; ++i) {
+                components[i] = ir.FPDiv(IR::F32{ir.CompositeExtract(derivative, i)}, scale(i));
+            }
+            return ir.CompositeConstruct(std::span<const IR::Value>{components.data(), n});
+        };
+        derivatives_dx = normalize(derivatives_dx);
+        derivatives_dy = normalize(derivatives_dy);
+    }
+
     // Now we can load body components as noted in Table 8.9 Image Opcodes with Sampler
     const IR::Value coords = [&] -> IR::Value {
         switch (view_type) {
@@ -882,12 +905,21 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             addr_reg = addr_reg + 1;
             return get_coord(addr_reg - 1, 0);
         case AmdGpu::ImageType::Color1DArray: // x, slice
+            addr_reg += 2;
+            return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_addr_reg(addr_reg - 1));
         case AmdGpu::ImageType::Color2D:      // x, y
         case AmdGpu::ImageType::Color2DMsaa:  // x, y
             addr_reg = addr_reg + 2;
             return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_coord(addr_reg - 1, 1));
         case AmdGpu::ImageType::Color2DArray: // x, y, slice
         case AmdGpu::ImageType::Cube:         // x, y, face
+            addr_reg += 3;
+            return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
+                                         get_addr_reg(addr_reg - 1));
+        case AmdGpu::ImageType::Color2DMsaaArray:
+            addr_reg += 3;
+            return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
+                ir.ConvertFToU(32, get_addr_reg(addr_reg - 1)));
         case AmdGpu::ImageType::Color3D:      // x, y, z
             addr_reg = addr_reg + 3;
             return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
@@ -915,6 +947,10 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             return ir.ImageGather(handle, coords, offset, inst_info);
         }
         if (inst_info.has_derivatives) {
+            if (inst_info.is_depth) {
+                return ir.ImageGradientDref(handle, coords, derivatives_dx, derivatives_dy,
+                                            offset, lod_clamp, dref, inst_info);
+            }
             return ir.ImageGradient(handle, coords, derivatives_dx, derivatives_dy, offset,
                                     lod_clamp, inst_info);
         }
@@ -922,10 +958,17 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             if (explicit_lod) {
                 return ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, inst_info);
             }
+            if (inst_info.has_lod_clamp) {
+                return ir.ImageSampleDrefImplicitLodMin(handle, coords, dref, bias, offset,
+                                                        lod_clamp, inst_info);
+            }
             return ir.ImageSampleDrefImplicitLod(handle, coords, dref, bias, offset, inst_info);
         }
         if (explicit_lod) {
             return ir.ImageSampleExplicitLod(handle, coords, lod, offset, inst_info);
+        }
+        if (inst_info.has_lod_clamp) {
+            return ir.ImageSampleImplicitLodMin(handle, coords, bias, offset, lod_clamp, inst_info);
         }
         return ir.ImageSampleImplicitLod(handle, coords, bias, offset, inst_info);
     }();
@@ -1215,6 +1258,14 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
                 LOG_ERROR(Render_Recompiler, "Unresolved runtime image/sampler descriptor for {}", inst.GetOpcode());
                 info.translation_failed = true;
                 return;
+            }
+            if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+                const auto flags = inst.Flags<IR::TextureInstInfo>();
+                if (flags.has_lod_clamp && (!profile.supports_image_min_lod || flags.is_gather)) {
+                    LOG_ERROR(Render_Recompiler, "Image minimum LOD operand unsupported by host");
+                    info.translation_failed = true;
+                    return;
+                }
             }
             PatchImageSharp(usage, info, descriptors, profile);
         }
