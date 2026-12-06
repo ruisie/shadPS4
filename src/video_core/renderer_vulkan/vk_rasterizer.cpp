@@ -641,8 +641,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable || out.use_vtx_point_size ||
         out.use_vtx_edge_flag || out.use_vtx_render_target_idx || out.use_vtx_viewport_idx ||
         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag || vp.xy_transformed || vp.z_transformed ||
-        vp.w_transformed || regs.viewports[0].xscale == 0 ||
-        regs.ps_input_ena != regs.ps_input_addr) {
+        vp.w_transformed || regs.viewports[0].xscale == 0) {
         return false;
     }
     using ImageDesc = VideoCore::TextureCache::ImageDesc;
@@ -1187,16 +1186,30 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     const auto& addr = regs.ps_input_addr;
+    const auto& ena = regs.ps_input_ena;
+    auto layout = ena;
+    layout.pos_x_float_ena = addr.pos_x_float_ena;
+    layout.pos_y_float_ena = addr.pos_y_float_ena;
+    layout.pos_z_float_ena = addr.pos_z_float_ena;
+    layout.pos_w_float_ena = addr.pos_w_float_ena;
+    layout.front_face_ena = addr.front_face_ena;
+    layout.sample_coverage_ena = addr.sample_coverage_ena;
+    if (layout != addr)
+        return false;
     const auto& baryc = regs.barycentric_control;
-    const bool position_input = addr.pos_x_float_ena || addr.pos_y_float_ena ||
-                                addr.pos_z_float_ena || addr.pos_w_float_ena;
+    const bool pos_x = addr.pos_x_float_ena && ena.pos_x_float_ena;
+    const bool pos_y = addr.pos_y_float_ena && ena.pos_y_float_ena;
+    const bool pos_z = addr.pos_z_float_ena && ena.pos_z_float_ena;
+    const bool pos_w = addr.pos_w_float_ena && ena.pos_w_float_ena;
+    const bool coverage = addr.sample_coverage_ena && ena.sample_coverage_ena;
+    const bool position_input = pos_x || pos_y || pos_z || pos_w;
     if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
         addr.pos_fixed_pt_ena ||
         (multisampled && !sample_rate && (addr.persp_sample_ena || addr.linear_sample_ena)) ||
-        (sample_rate && (addr.sample_coverage_ena || ds.mask_export_enable)) ||
+        (sample_rate && (coverage || ds.mask_export_enable)) ||
         (position_input && (baryc.pos_float_location == 3 ||
                             (multisampled && !sample_rate && baryc.pos_float_location == 2) ||
-                            (baryc.pos_float_ulc && (addr.pos_z_float_ena || addr.pos_w_float_ena))))) {
+                            (baryc.pos_float_ulc && (pos_z || pos_w))))) {
         return false;
     }
     std::optional<F::CentroidPriority> centroid_priority;
@@ -1231,24 +1244,25 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
          baryc.linear_center_cntl ? R::SampleLocation::Centroid : R::SampleLocation::Center);
     pair(addr.linear_centroid_ena, F::Interpolation::Linear,
          baryc.linear_centroid_cntl ? R::SampleLocation::Center : R::SampleLocation::Centroid);
-    const auto builtin = [&](bool enabled, R::FragmentBuiltin kind,
+    const auto builtin = [&](bool addressed, bool enabled, R::FragmentBuiltin kind,
                              R::SampleLocation location = R::SampleLocation::Center,
                              bool upper_left = false) {
-        if (enabled) {
-            builtins.push_back({vgpr++, kind, location, upper_left});
+        if (addressed) {
+            builtins.push_back({vgpr++, enabled ? kind : R::FragmentBuiltin::Zero, location,
+                                upper_left});
         }
     };
     const auto position_location = static_cast<R::SampleLocation>(baryc.pos_float_location);
-    builtin(addr.pos_x_float_ena, R::FragmentBuiltin::PositionX, position_location,
+    builtin(addr.pos_x_float_ena, pos_x, R::FragmentBuiltin::PositionX, position_location,
             bool(baryc.pos_float_ulc));
-    builtin(addr.pos_y_float_ena, R::FragmentBuiltin::PositionY, position_location,
+    builtin(addr.pos_y_float_ena, pos_y, R::FragmentBuiltin::PositionY, position_location,
             bool(baryc.pos_float_ulc));
-    builtin(addr.pos_z_float_ena, R::FragmentBuiltin::PositionZ, position_location);
-    builtin(addr.pos_w_float_ena, R::FragmentBuiltin::PositionW, position_location);
-    builtin(addr.front_face_ena, regs.barycentric_control.front_face_all_bits
-                                     ? R::FragmentBuiltin::FrontFaceInteger
-                                     : R::FragmentBuiltin::FrontFaceFloat);
-    builtin(addr.sample_coverage_ena, R::FragmentBuiltin::Coverage);
+    builtin(addr.pos_z_float_ena, pos_z, R::FragmentBuiltin::PositionZ, position_location);
+    builtin(addr.pos_w_float_ena, pos_w, R::FragmentBuiltin::PositionW, position_location);
+    builtin(addr.front_face_ena, ena.front_face_ena,
+            regs.barycentric_control.front_face_all_bits ? R::FragmentBuiltin::FrontFaceInteger
+                                                        : R::FragmentBuiltin::FrontFaceFloat);
+    builtin(addr.sample_coverage_ena, coverage, R::FragmentBuiltin::Coverage);
     std::vector<u32> es_parameters;
     if (geometry) {
         for (u32 t : parameters)
@@ -1676,12 +1690,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 {high, first, count, binding.sgpr + 4, V::ResourceKind::ImageHigh});
         };
         for (const auto& binding : prologue->images) {
-            if (const auto found = captured_images.find(binding.descriptor);
-                found != captured_images.end()) {
-                const auto [first, count] = found->second;
-                bind_image(binding, first, count);
-                continue;
-            }
             const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
             // A layer-zero array view may expose only a prefix of the backing layers.
             const auto type = sharp.GetType();
@@ -1715,6 +1723,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                      (cube &&
                       (inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)))))
                     return false;
+            }
+            if (const auto found = captured_images.find(binding.descriptor);
+                found != captured_images.end()) {
+                const auto [first, count] = found->second;
+                bind_image(binding, first, count);
+                continue;
             }
             ImageDesc desc(sharp, Shader::ImageResource{.is_array = layered});
             const auto expected = desc.info;
