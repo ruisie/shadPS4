@@ -207,6 +207,10 @@ struct HwFragmentRuntimeInfo {
             return is_default && is_flat;
         }
 
+        static constexpr float DecodeDefault(u32 code, u32 component) {
+            return (code & (component == 3 ? 1u : 2u)) ? 1.f : 0.f;
+        }
+
         bool operator==(const PsInput&) const noexcept = default;
     };
     AmdGpu::PsInput en_flags;

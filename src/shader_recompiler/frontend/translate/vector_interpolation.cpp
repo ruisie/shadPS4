@@ -29,13 +29,6 @@ static Interpolation GetInterpolation(IR::Attribute attribute) {
     }
 }
 
-static constexpr std::array DefaultValTable = {
-    std::array{0.0f, 0.0f, 0.0f, 0.0f},
-    std::array{0.0f, 0.0f, 0.0f, 1.0f},
-    std::array{1.0f, 1.0f, 1.0f, 0.0f},
-    std::array{1.0f, 1.0f, 1.0f, 1.0f},
-};
-
 void Translator::EmitVectorInterpolation(const GcnInst& inst) {
     switch (inst.opcode) {
         // VINTRP
@@ -76,8 +69,8 @@ void Translator::V_INTERP_P2_F32(const GcnInst& inst) {
     const auto& attr = runtime_info.hw.fs.inputs[attr_index];
     auto& interp = info.fs_interpolation[attr_index];
     if (attr.IsDefault()) {
-        SetDst(inst.dst[0],
-               ir.Imm32(DefaultValTable[attr.default_value][inst.control.vintrp.chan]));
+        const auto value = attr.DecodeDefault(attr.default_value, inst.control.vintrp.chan);
+        SetDst(inst.dst[0], ir.Imm32(value));
         return;
     }
     ASSERT(!attr.is_flat);
@@ -102,6 +95,13 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
     auto& interp = info.fs_interpolation[attr_index];
     const u32 src_select = inst.src[0].code;
     ASSERT_MSG(src_select < 3, "Invalid V_INTERP_MOV_F32 selector {}", src_select);
+    if (attr.IsDefault()) {
+        const float value = src_select == 2
+                                ? attr.DecodeDefault(attr.default_value, inst.control.vintrp.chan)
+                                : 0.f;
+        SetDst(inst.dst[0], ir.Imm32(value));
+        return;
+    }
     ASSERT(attr.is_flat || src_select == 2 ||
            profile.supports_amd_shader_explicit_vertex_parameter ||
            profile.supports_fragment_shader_barycentric);

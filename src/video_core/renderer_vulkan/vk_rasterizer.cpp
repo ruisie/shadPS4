@@ -1063,7 +1063,33 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring);
-    const auto fs = compile(regs.ps_program, true);
+    auto fs = compile(regs.ps_program, true);
+    u32 interpolated = 0;
+    for (auto& inst : fs.code) {
+        if (inst.op != V::Op::Interpolate)
+            continue;
+        const u32 component = inst.imm & 127u;
+        const u32 attribute = component / 4;
+        if (attribute >= regs.num_interp)
+            return false;
+        const auto& input = regs.ps_inputs[attribute];
+        if (!input.use_default) {
+            interpolated |= 1u << attribute;
+            continue;
+        }
+        if (input.flat_shade)
+            return false;
+        const u32 operation = (inst.imm >> 7) & 3u;
+        if (operation == 0) {
+            inst = {V::Op::Nop};
+            continue;
+        }
+        const float value = operation == 2 && inst.a != 2
+                                ? 0.f
+                                : Shader::HwFragmentRuntimeInfo::PsInput::DecodeDefault(
+                                      input.default_value, component % 4);
+        inst = {V::Op::VImm, inst.dst, 0, 0, std::bit_cast<u32>(value)};
+    }
     if (exports.valid_mask_required && std::ranges::none_of(fs.code, [](const auto& inst) {
             return inst.op == V::Op::Export && (inst.b & V::ExportValidMaskBit);
         }))
@@ -1137,29 +1163,22 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<u32> parameters;
     std::vector<R::VintrpAttribute> attributes;
     std::optional<u32> m0;
-    bool interpolation = false;
-    for (const auto& i : fs.code) {
-        if (i.op == V::Op::SpecialMove && i.dst == 132) {
-            if (i.b != 0 || (m0 && *m0 != i.a)) {
+    if (interpolated) {
+        for (const auto& i : fs.code) {
+            if (i.op != V::Op::SpecialMove || i.dst != 132)
+                continue;
+            if (i.b != 0 || (m0 && *m0 != i.a))
                 return false;
-            }
             m0 = i.a;
         }
-        if (i.op == V::Op::Interpolate) {
-            interpolation = true;
-        }
-    }
-    if (interpolation) {
         // Only a constant explicitly written by guest code can identify the
         // candidate primitive-local M0 context. No fabricated register value.
-        if (!m0 || regs.num_interp > 32) {
+        if (!m0) {
             return false;
         }
-        for (u32 i = 0; i < regs.num_interp; ++i) {
+        for (u32 mask = interpolated; mask; mask &= mask - 1) {
+            const u32 i = std::countr_zero(mask);
             const auto& input = regs.ps_inputs[i];
-            if (input.use_default) {
-                return false;
-            }
             const u32 target = 32 + input.input_offset;
             attributes.push_back({i, target, bool(input.flat_shade)});
             if (std::ranges::find(parameters, target) == parameters.end()) {
