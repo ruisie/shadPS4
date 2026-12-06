@@ -663,6 +663,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_MUL_HI_I32:
         return V_MUL_HI_U32(true, inst);
     case Opcode::V_MAD_U64_U32:
+    case Opcode::V_MAD_I64_I32:
         return V_MAD_U64_U32(inst);
     case Opcode::V_LSHRREV_B16:
         return V_LSHRREV_B16(inst);
@@ -1951,20 +1952,28 @@ void Translator::V_MAD_U64_U32(const GcnInst& inst) {
     const auto src1 = GetSrc<IR::U32>(inst.src[1]);
     const auto src2 = GetSrc64<IR::U64>(inst.src[2]);
 
-    const IR::U64 mul_result = ir.IMul(ir.UConvert(64, src0), ir.UConvert(64, src1));
+    const bool is_signed = inst.opcode == Opcode::V_MAD_I64_I32;
+    const auto extend = [&](const IR::U32& value) -> IR::U64 {
+        return is_signed ? IR::U64{ir.SConvert(64, value)} : IR::U64{ir.UConvert(64, value)};
+    };
+    const IR::U64 mul_result = ir.IMul(extend(src0), extend(src1));
     const IR::U64 sum_result = ir.IAdd(mul_result, src2);
 
     SetDst64(inst.dst[0], sum_result);
 
-    const IR::U1 less_src0 = ir.ILessThan(sum_result, mul_result, false);
-    const IR::U1 less_src1 = ir.ILessThan(sum_result, src2, false);
-    const IR::U1 did_overflow = ir.LogicalOr(less_src0, less_src1);
-
-    const auto unpacked = ir.UnpackUint2x32(ir.Ballot(did_overflow));
-    const IR::U32 lo{ir.CompositeExtract(unpacked, 0U)};
-    const IR::U32 hi{ir.CompositeExtract(unpacked, 1U)};
-    ir.SetVccLo(lo);
-    ir.SetVccHi(hi);
+    IR::U1 did_overflow;
+    if (is_signed) {
+        const auto zero = ir.Imm64(u64{0});
+        const auto product_negative = ir.ILessThan(mul_result, zero, true);
+        const auto addend_negative = ir.ILessThan(src2, zero, true);
+        const auto result_negative = ir.ILessThan(sum_result, zero, true);
+        did_overflow = ir.LogicalAnd(
+            ir.LogicalNot(ir.LogicalXor(product_negative, addend_negative)),
+            ir.LogicalXor(product_negative, result_negative));
+    } else {
+        did_overflow = ir.ILessThan(sum_result, mul_result, false);
+    }
+    SetCarryOut(inst, did_overflow);
 }
 
 void Translator::V_LSHLREV_B16(const GcnInst& inst) {
@@ -2296,10 +2305,11 @@ IR::U32 Translator::GetCarryIn(const GcnInst& inst) {
 }
 
 void Translator::SetCarryOut(const GcnInst& inst, const IR::U1& carry) {
+    const auto mask = ir.Ballot(ir.LogicalAnd(ir.GetExec(), carry));
     if (inst.dst_count == 2) { // VOP3
-        SetDst64(inst.dst[1], ir.Ballot(carry));
+        SetDst64(inst.dst[1], mask);
     } else { // VOP2
-        const auto unpacked = ir.UnpackUint2x32(ir.Ballot(carry));
+        const auto unpacked = ir.UnpackUint2x32(mask);
         const IR::U32 lo{ir.CompositeExtract(unpacked, 0U)};
         const IR::U32 hi{ir.CompositeExtract(unpacked, 1U)};
         ir.SetVccLo(lo);
