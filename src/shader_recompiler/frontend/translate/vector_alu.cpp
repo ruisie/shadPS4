@@ -224,7 +224,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MOVRELSD_B32(inst);
 
         // VOPC
-        //     V_CMP_{OP16}_F32
+        // V_CMP_*_F32
     case Opcode::V_CMP_F_F32:
         return V_CMP_F32(ConditionOp::F, true, false, inst);
     case Opcode::V_CMP_LT_F32:
@@ -239,10 +239,14 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_F32(ConditionOp::LG, true, false, inst);
     case Opcode::V_CMP_GE_F32:
         return V_CMP_F32(ConditionOp::GE, true, false, inst);
+    case Opcode::V_CMP_O_F32:
+        return V_CMP_F32(ConditionOp::U, false, false, inst);
     case Opcode::V_CMP_U_F32:
         return V_CMP_F32(ConditionOp::U, true, false, inst);
     case Opcode::V_CMP_NGE_F32:
         return V_CMP_F32(ConditionOp::LT, false, false, inst);
+    case Opcode::V_CMP_NLG_F32:
+        return V_CMP_F32(ConditionOp::EQ, false, false, inst);
     case Opcode::V_CMP_NGT_F32:
         return V_CMP_F32(ConditionOp::LE, false, false, inst);
     case Opcode::V_CMP_NLE_F32:
@@ -251,8 +255,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_F32(ConditionOp::LG, false, false, inst);
     case Opcode::V_CMP_NLT_F32:
         return V_CMP_F32(ConditionOp::GE, false, false, inst);
+    case Opcode::V_CMP_TRU_F32:
+        return V_CMP_F32(ConditionOp::TRU, true, false, inst);
 
-        //     V_CMPX_{OP16}_F32
+        // V_CMPX_*_F32
     case Opcode::V_CMPX_F_F32:
         return V_CMP_F32(ConditionOp::F, true, true, inst);
     case Opcode::V_CMPX_LT_F32:
@@ -267,6 +273,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_F32(ConditionOp::LG, true, true, inst);
     case Opcode::V_CMPX_GE_F32:
         return V_CMP_F32(ConditionOp::GE, true, true, inst);
+    case Opcode::V_CMPX_O_F32:
+        return V_CMP_F32(ConditionOp::U, false, true, inst);
+    case Opcode::V_CMPX_U_F32:
+        return V_CMP_F32(ConditionOp::U, true, true, inst);
     case Opcode::V_CMPX_NGE_F32:
         return V_CMP_F32(ConditionOp::LT, false, true, inst);
     case Opcode::V_CMPX_NLG_F32:
@@ -279,8 +289,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_F32(ConditionOp::LG, false, true, inst);
     case Opcode::V_CMPX_NLT_F32:
         return V_CMP_F32(ConditionOp::GE, false, true, inst);
+    case Opcode::V_CMPX_TRU_F32:
+        return V_CMP_F32(ConditionOp::TRU, true, true, inst);
 
-        //     V_CMP_{OP16}_F64
+        // V_CMP_*_F64
     case Opcode::V_CMP_F_F64:
         return V_CMP_F64(ConditionOp::F, true, false, inst);
     case Opcode::V_CMP_LT_F64:
@@ -295,10 +307,14 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_F64(ConditionOp::LG, true, false, inst);
     case Opcode::V_CMP_GE_F64:
         return V_CMP_F64(ConditionOp::GE, true, false, inst);
+    case Opcode::V_CMP_O_F64:
+        return V_CMP_F64(ConditionOp::U, false, false, inst);
     case Opcode::V_CMP_U_F64:
         return V_CMP_F64(ConditionOp::U, true, false, inst);
     case Opcode::V_CMP_NGE_F64:
         return V_CMP_F64(ConditionOp::LT, false, false, inst);
+    case Opcode::V_CMP_NLG_F64:
+        return V_CMP_F64(ConditionOp::EQ, false, false, inst);
     case Opcode::V_CMP_NGT_F64:
         return V_CMP_F64(ConditionOp::LE, false, false, inst);
     case Opcode::V_CMP_NLE_F64:
@@ -307,8 +323,46 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_F64(ConditionOp::LG, false, false, inst);
     case Opcode::V_CMP_NLT_F64:
         return V_CMP_F64(ConditionOp::GE, false, false, inst);
+    case Opcode::V_CMP_TRU_F64:
+        return V_CMP_F64(ConditionOp::TRU, true, false, inst);
 
-        //     V_CMP_{OP8}_I32
+        // V_CMPX_*_F64
+    case Opcode::V_CMPX_F_F64:
+        return V_CMP_F64(ConditionOp::F, true, true, inst);
+    case Opcode::V_CMPX_LT_F64:
+        return V_CMP_F64(ConditionOp::LT, true, true, inst);
+    case Opcode::V_CMPX_EQ_F64:
+        return V_CMP_F64(ConditionOp::EQ, true, true, inst);
+    case Opcode::V_CMPX_LE_F64:
+        return V_CMP_F64(ConditionOp::LE, true, true, inst);
+    case Opcode::V_CMPX_GT_F64:
+        return V_CMP_F64(ConditionOp::GT, true, true, inst);
+    case Opcode::V_CMPX_LG_F64:
+        return V_CMP_F64(ConditionOp::LG, true, true, inst);
+    case Opcode::V_CMPX_GE_F64:
+        return V_CMP_F64(ConditionOp::GE, true, true, inst);
+    case Opcode::V_CMPX_O_F64:
+        return V_CMP_F64(ConditionOp::U, false, true, inst);
+    case Opcode::V_CMPX_U_F64:
+        return V_CMP_F64(ConditionOp::U, true, true, inst);
+    case Opcode::V_CMPX_NGE_F64:
+        return V_CMP_F64(ConditionOp::LT, false, true, inst);
+    case Opcode::V_CMPX_NLG_F64:
+        return V_CMP_F64(ConditionOp::EQ, false, true, inst);
+    case Opcode::V_CMPX_NGT_F64:
+        return V_CMP_F64(ConditionOp::LE, false, true, inst);
+    case Opcode::V_CMPX_NLE_F64:
+        return V_CMP_F64(ConditionOp::GT, false, true, inst);
+    case Opcode::V_CMPX_NEQ_F64:
+        return V_CMP_F64(ConditionOp::LG, false, true, inst);
+    case Opcode::V_CMPX_NLT_F64:
+        return V_CMP_F64(ConditionOp::GE, false, true, inst);
+    case Opcode::V_CMPX_TRU_F64:
+        return V_CMP_F64(ConditionOp::TRU, true, true, inst);
+
+        // V_CMP_*_I32
+    case Opcode::V_CMP_F_I32:
+        return V_CMP_U32(ConditionOp::F, true, false, inst);
     case Opcode::V_CMP_LT_I32:
         return V_CMP_U32(ConditionOp::LT, true, false, inst);
     case Opcode::V_CMP_EQ_I32:
@@ -317,62 +371,32 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_U32(ConditionOp::LE, true, false, inst);
     case Opcode::V_CMP_GT_I32:
         return V_CMP_U32(ConditionOp::GT, true, false, inst);
-    case Opcode::V_CMP_NE_I32:
+    case Opcode::V_CMP_LG_I32:
         return V_CMP_U32(ConditionOp::LG, true, false, inst);
     case Opcode::V_CMP_GE_I32:
         return V_CMP_U32(ConditionOp::GE, true, false, inst);
-    case Opcode::V_CMPX_LE_I32:
-        return V_CMP_U32(ConditionOp::LE, true, true, inst);
+    case Opcode::V_CMP_TRU_I32:
+        return V_CMP_U32(ConditionOp::TRU, true, false, inst);
 
-        //     V_CMPX_{OP8}_I32
+        // V_CMPX_*_I32
+    case Opcode::V_CMPX_F_I32:
+        return V_CMP_U32(ConditionOp::F, true, true, inst);
     case Opcode::V_CMPX_LT_I32:
         return V_CMP_U32(ConditionOp::LT, true, true, inst);
     case Opcode::V_CMPX_EQ_I32:
         return V_CMP_U32(ConditionOp::EQ, true, true, inst);
+    case Opcode::V_CMPX_LE_I32:
+        return V_CMP_U32(ConditionOp::LE, true, true, inst);
     case Opcode::V_CMPX_GT_I32:
         return V_CMP_U32(ConditionOp::GT, true, true, inst);
     case Opcode::V_CMPX_LG_I32:
         return V_CMP_U32(ConditionOp::LG, true, true, inst);
     case Opcode::V_CMPX_GE_I32:
         return V_CMP_U32(ConditionOp::GE, true, true, inst);
+    case Opcode::V_CMPX_TRU_I32:
+        return V_CMP_U32(ConditionOp::TRU, true, true, inst);
 
-        //     V_CMP_{OP8}_U32
-    case Opcode::V_CMP_F_U32:
-        return V_CMP_U32(ConditionOp::F, false, false, inst);
-    case Opcode::V_CMP_LT_U32:
-        return V_CMP_U32(ConditionOp::LT, false, false, inst);
-    case Opcode::V_CMP_EQ_U32:
-        return V_CMP_U32(ConditionOp::EQ, false, false, inst);
-    case Opcode::V_CMP_LE_U32:
-        return V_CMP_U32(ConditionOp::LE, false, false, inst);
-    case Opcode::V_CMP_GT_U32:
-        return V_CMP_U32(ConditionOp::GT, false, false, inst);
-    case Opcode::V_CMP_NE_U32:
-        return V_CMP_U32(ConditionOp::LG, false, false, inst);
-    case Opcode::V_CMP_GE_U32:
-        return V_CMP_U32(ConditionOp::GE, false, false, inst);
-    case Opcode::V_CMP_TRU_U32:
-        return V_CMP_U32(ConditionOp::TRU, false, false, inst);
-
-        //     V_CMPX_{OP8}_U32
-    case Opcode::V_CMPX_F_U32:
-        return V_CMP_U32(ConditionOp::F, false, true, inst);
-    case Opcode::V_CMPX_LT_U32:
-        return V_CMP_U32(ConditionOp::LT, false, true, inst);
-    case Opcode::V_CMPX_EQ_U32:
-        return V_CMP_U32(ConditionOp::EQ, false, true, inst);
-    case Opcode::V_CMPX_LE_U32:
-        return V_CMP_U32(ConditionOp::LE, false, true, inst);
-    case Opcode::V_CMPX_GT_U32:
-        return V_CMP_U32(ConditionOp::GT, false, true, inst);
-    case Opcode::V_CMPX_NE_U32:
-        return V_CMP_U32(ConditionOp::LG, false, true, inst);
-    case Opcode::V_CMPX_GE_U32:
-        return V_CMP_U32(ConditionOp::GE, false, true, inst);
-    case Opcode::V_CMPX_TRU_U32:
-        return V_CMP_U32(ConditionOp::TRU, false, true, inst);
-
-        //     V_CMP_{OP8}_I64
+        // V_CMP_*_I64
     case Opcode::V_CMP_F_I64:
         return V_CMP_U64(ConditionOp::F, true, false, inst);
     case Opcode::V_CMP_LT_I64:
@@ -383,34 +407,107 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_U64(ConditionOp::LE, true, false, inst);
     case Opcode::V_CMP_GT_I64:
         return V_CMP_U64(ConditionOp::GT, true, false, inst);
-    case Opcode::V_CMP_NE_I64:
+    case Opcode::V_CMP_LG_I64:
         return V_CMP_U64(ConditionOp::LG, true, false, inst);
     case Opcode::V_CMP_GE_I64:
         return V_CMP_U64(ConditionOp::GE, true, false, inst);
     case Opcode::V_CMP_TRU_I64:
         return V_CMP_U64(ConditionOp::TRU, true, false, inst);
 
-        //     V_CMPX_{OP8}_I64
+        // V_CMPX_*_I64
+    case Opcode::V_CMPX_F_I64:
+        return V_CMP_U64(ConditionOp::F, true, true, inst);
+    case Opcode::V_CMPX_LT_I64:
+        return V_CMP_U64(ConditionOp::LT, true, true, inst);
     case Opcode::V_CMPX_EQ_I64:
         return V_CMP_U64(ConditionOp::EQ, true, true, inst);
+    case Opcode::V_CMPX_LE_I64:
+        return V_CMP_U64(ConditionOp::LE, true, true, inst);
+    case Opcode::V_CMPX_GT_I64:
+        return V_CMP_U64(ConditionOp::GT, true, true, inst);
+    case Opcode::V_CMPX_LG_I64:
+        return V_CMP_U64(ConditionOp::LG, true, true, inst);
+    case Opcode::V_CMPX_GE_I64:
+        return V_CMP_U64(ConditionOp::GE, true, true, inst);
+    case Opcode::V_CMPX_TRU_I64:
+        return V_CMP_U64(ConditionOp::TRU, true, true, inst);
 
-        //     V_CMP_{OP8}_U64
-    case Opcode::V_CMP_EQ_U64:
-        return V_CMP_U64(ConditionOp::EQ, false, false, inst);
-    case Opcode::V_CMP_NE_U64:
-        return V_CMP_U64(ConditionOp::LG, false, false, inst);
-    case Opcode::V_CMP_GT_U64:
-        return V_CMP_U64(ConditionOp::GT, false, false, inst);
+        // V_CMP_*_U32
+    case Opcode::V_CMP_F_U32:
+        return V_CMP_U32(ConditionOp::F, false, false, inst);
+    case Opcode::V_CMP_LT_U32:
+        return V_CMP_U32(ConditionOp::LT, false, false, inst);
+    case Opcode::V_CMP_EQ_U32:
+        return V_CMP_U32(ConditionOp::EQ, false, false, inst);
+    case Opcode::V_CMP_LE_U32:
+        return V_CMP_U32(ConditionOp::LE, false, false, inst);
+    case Opcode::V_CMP_GT_U32:
+        return V_CMP_U32(ConditionOp::GT, false, false, inst);
+    case Opcode::V_CMP_LG_U32:
+        return V_CMP_U32(ConditionOp::LG, false, false, inst);
+    case Opcode::V_CMP_GE_U32:
+        return V_CMP_U32(ConditionOp::GE, false, false, inst);
+    case Opcode::V_CMP_TRU_U32:
+        return V_CMP_U32(ConditionOp::TRU, false, false, inst);
+
+        // V_CMPX_*_U32
+    case Opcode::V_CMPX_F_U32:
+        return V_CMP_U32(ConditionOp::F, false, true, inst);
+    case Opcode::V_CMPX_LT_U32:
+        return V_CMP_U32(ConditionOp::LT, false, true, inst);
+    case Opcode::V_CMPX_EQ_U32:
+        return V_CMP_U32(ConditionOp::EQ, false, true, inst);
+    case Opcode::V_CMPX_LE_U32:
+        return V_CMP_U32(ConditionOp::LE, false, true, inst);
+    case Opcode::V_CMPX_GT_U32:
+        return V_CMP_U32(ConditionOp::GT, false, true, inst);
+    case Opcode::V_CMPX_LG_U32:
+        return V_CMP_U32(ConditionOp::LG, false, true, inst);
+    case Opcode::V_CMPX_GE_U32:
+        return V_CMP_U32(ConditionOp::GE, false, true, inst);
+    case Opcode::V_CMPX_TRU_U32:
+        return V_CMP_U32(ConditionOp::TRU, false, true, inst);
+
+        // V_CMP_*_U64
+    case Opcode::V_CMP_F_U64:
+        return V_CMP_U64(ConditionOp::F, false, false, inst);
     case Opcode::V_CMP_LT_U64:
         return V_CMP_U64(ConditionOp::LT, false, false, inst);
+    case Opcode::V_CMP_EQ_U64:
+        return V_CMP_U64(ConditionOp::EQ, false, false, inst);
+    case Opcode::V_CMP_LE_U64:
+        return V_CMP_U64(ConditionOp::LE, false, false, inst);
+    case Opcode::V_CMP_GT_U64:
+        return V_CMP_U64(ConditionOp::GT, false, false, inst);
+    case Opcode::V_CMP_LG_U64:
+        return V_CMP_U64(ConditionOp::LG, false, false, inst);
+    case Opcode::V_CMP_GE_U64:
+        return V_CMP_U64(ConditionOp::GE, false, false, inst);
+    case Opcode::V_CMP_TRU_U64:
+        return V_CMP_U64(ConditionOp::TRU, false, false, inst);
 
-        //     V_CMPX_{OP8}_U64
+        // V_CMPX_*_U64
+    case Opcode::V_CMPX_F_U64:
+        return V_CMP_U64(ConditionOp::F, false, true, inst);
+    case Opcode::V_CMPX_LT_U64:
+        return V_CMP_U64(ConditionOp::LT, false, true, inst);
     case Opcode::V_CMPX_EQ_U64:
         return V_CMP_U64(ConditionOp::EQ, false, true, inst);
+    case Opcode::V_CMPX_LE_U64:
+        return V_CMP_U64(ConditionOp::LE, false, true, inst);
+    case Opcode::V_CMPX_GT_U64:
+        return V_CMP_U64(ConditionOp::GT, false, true, inst);
     case Opcode::V_CMPX_LG_U64:
         return V_CMP_U64(ConditionOp::LG, false, true, inst);
+    case Opcode::V_CMPX_GE_U64:
+        return V_CMP_U64(ConditionOp::GE, false, true, inst);
+    case Opcode::V_CMPX_TRU_U64:
+        return V_CMP_U64(ConditionOp::TRU, false, true, inst);
 
     case Opcode::V_CMP_CLASS_F32:
+    case Opcode::V_CMPX_CLASS_F32:
+    case Opcode::V_CMP_CLASS_F64:
+    case Opcode::V_CMPX_CLASS_F64:
         return V_CMP_CLASS_F32(inst);
 
         // VOP3a
@@ -1244,8 +1341,12 @@ void Translator::V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const Gc
             return ir.FPLessThanEqual(src0, src1, ordered);
         case ConditionOp::GE:
             return ir.FPGreaterThanEqual(src0, src1, ordered);
-        case ConditionOp::U:
-            return ir.LogicalOr(ir.FPIsNan(src0), ir.FPIsNan(src1));
+        case ConditionOp::TRU:
+            return ir.Imm1(true);
+        case ConditionOp::U: {
+            const auto unordered = ir.LogicalOr(ir.FPIsNan(src0), ir.FPIsNan(src1));
+            return ordered ? unordered : ir.LogicalNot(unordered);
+        }
         default:
             UNREACHABLE();
         }
@@ -1277,8 +1378,12 @@ void Translator::V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const Gc
             return ir.FPLessThanEqual(src0, src1, ordered);
         case ConditionOp::GE:
             return ir.FPGreaterThanEqual(src0, src1, ordered);
-        case ConditionOp::U:
-            return ir.LogicalOr(ir.FPIsNan(src0), ir.FPIsNan(src1));
+        case ConditionOp::TRU:
+            return ir.Imm1(true);
+        case ConditionOp::U: {
+            const auto unordered = ir.LogicalOr(ir.FPIsNan(src0), ir.FPIsNan(src1));
+            return ordered ? unordered : ir.LogicalNot(unordered);
+        }
         default:
             UNREACHABLE();
         }
@@ -1358,18 +1463,37 @@ void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const 
 }
 
 void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
+    const bool fp64 = inst.opcode == Opcode::V_CMP_CLASS_F64 ||
+                      inst.opcode == Opcode::V_CMPX_CLASS_F64;
     const IR::U32 mask{GetSrc(inst.src[1])};
     // Classify the IEEE-754 representation directly: this preserves signed
     // zero, subnormal values and the distinction between quiet/signaling NaNs.
-    const IR::U32 bits{ir.BitCast<IR::U32>(src0)};
+    IR::U32 bits;
+    IR::U32 fraction_lo = ir.Imm32(0);
+    if (fp64) {
+        // Unpack the raw encoding without depending on host FP64 classification.
+        const auto pair = ir.UnpackUint2x32(GetSrc64<IR::U64>(inst.src[0]));
+        fraction_lo = IR::U32{ir.CompositeExtract(pair, 0)};
+        bits = IR::U32{ir.CompositeExtract(pair, 1)};
+        if (inst.src[0].input_modifier.abs) {
+            bits = ir.BitwiseAnd(bits, ir.Imm32(0x7fffffffu));
+        }
+        if (inst.src[0].input_modifier.neg) {
+            bits = ir.BitwiseXor(bits, ir.Imm32(0x80000000u));
+        }
+    } else {
+        bits = ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0]));
+    }
+    const u32 exp_mask = fp64 ? 0x7ff00000u : 0x7f800000u;
+    const u32 fraction_mask = fp64 ? 0x000fffffu : 0x007fffffu;
+    const u32 quiet_mask = fp64 ? 0x00080000u : 0x00400000u;
     const IR::U1 negative = ir.INotEqual(ir.BitwiseAnd(bits, ir.Imm32(0x80000000u)), ir.Imm32(0));
-    const IR::U32 exponent{ir.BitwiseAnd(bits, ir.Imm32(0x7f800000u))};
-    const IR::U32 fraction{ir.BitwiseAnd(bits, ir.Imm32(0x007fffffu))};
+    const IR::U32 exponent{ir.BitwiseAnd(bits, ir.Imm32(exp_mask))};
+    const IR::U32 fraction{ir.BitwiseAnd(bits, ir.Imm32(fraction_mask))};
     const auto exp_zero = ir.IEqual(exponent, ir.Imm32(0));
-    const auto exp_max = ir.IEqual(exponent, ir.Imm32(0x7f800000u));
-    const auto frac_zero = ir.IEqual(fraction, ir.Imm32(0));
-    const auto quiet = ir.INotEqual(ir.BitwiseAnd(fraction, ir.Imm32(0x00400000u)), ir.Imm32(0));
+    const auto exp_max = ir.IEqual(exponent, ir.Imm32(exp_mask));
+    const auto frac_zero = ir.IEqual(ir.BitwiseOr(fraction, fraction_lo), ir.Imm32(0));
+    const auto quiet = ir.INotEqual(ir.BitwiseAnd(fraction, ir.Imm32(quiet_mask)), ir.Imm32(0));
     const auto signed_class = [&](u32 neg, u32 pos) {
         return IR::U32{ir.Select(negative, ir.Imm32(neg), ir.Imm32(pos))};
     };
@@ -1382,7 +1506,11 @@ void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
     const IR::U32 class_index{ir.Select(exp_max, inf_or_nan, finite_class)};
     const auto class_bit = ir.ShiftLeftLogical(ir.Imm32(1), class_index);
     const auto matched = ir.INotEqual(ir.BitwiseAnd(mask, class_bit), ir.Imm32(0));
-    SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), matched)));
+    const auto active = ir.LogicalAnd(ir.GetExec(), matched);
+    if (inst.opcode == Opcode::V_CMPX_CLASS_F32 || inst.opcode == Opcode::V_CMPX_CLASS_F64) {
+        ir.SetExec(active);
+    }
+    SetDst64(inst.dst[1], ir.Ballot(active));
 }
 
 // VOP3a
