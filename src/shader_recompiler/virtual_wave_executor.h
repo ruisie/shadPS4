@@ -160,7 +160,12 @@ enum class Op : std::uint8_t {
     ScalarMemoryRead,
     Float16Alu,
     GdsAccess32,
+    GdsAccess64,
 };
+
+constexpr bool IsGdsAccess(Op op) {
+    return op == Op::GdsAccess32 || op == Op::GdsAccess64;
+}
 
 constexpr bool HasBranchTarget(Op op) {
     switch (op) {
@@ -1993,6 +1998,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::BufferAtomic64:
     case Op::ScalarMemoryRead:
     case Op::GdsAccess32:
+    case Op::GdsAccess64:
     case Op::ScalarBufferRead:
     case Op::BufferTransfer:
     case Op::BufferRead32:

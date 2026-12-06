@@ -1855,14 +1855,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word offset =
                 (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             if (inst.control.ds.gds) {
-                if (wide || kind != 2)
-                    return bad();
                 result.uses_gds = true;
-                result.writes_gds = true;
-                const Word flags = offset | GdsWrite | GdsAtomic | (rtn ? GdsReturn : 0u) |
-                                   (static_cast<Word>(fn) << GdsFunctionShift) |
-                                   (cmp ? Word{b.code} << GdsCompareShift : 0u);
-                op = {Op::GdsAccess32, rtn ? dst.code : 0u, a.code, value.code, flags};
+                result.writes_gds |= !read;
+                const Word flags = offset | (read ? 0u : GdsWrite) |
+                                   (kind == 2 ? GdsAtomic | (rtn ? GdsReturn : 0u) |
+                                                    (static_cast<Word>(fn) << GdsFunctionShift) |
+                                                    (cmp ? Word{b.code} << GdsCompareShift : 0u)
+                                              : 0u);
+                op = {wide ? Op::GdsAccess64 : Op::GdsAccess32, read || rtn ? dst.code : 0u,
+                      a.code, read ? 0u : value.code, flags};
                 break;
             }
             const Word flags = offset | (Word{wide} << 16) | (kind << 17) | (Word{rtn} << 19) |

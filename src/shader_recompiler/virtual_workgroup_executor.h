@@ -433,7 +433,8 @@ public:
                     return status;
                 break;
             }
-            case Op::GdsAccess32: {
+            case Op::GdsAccess32:
+            case Op::GdsAccess64: {
                 const auto status = StepGdsAccess(wave, inst, buffers, index);
                 if (status != Status::Advanced)
                     return status;
@@ -1388,16 +1389,19 @@ private:
 
     Status StepGdsAccess(WaveState& wave, const Instruction& inst,
                          std::span<const RawBufferView> buffers, std::size_t wave_index) {
+        const bool wide = inst.op == Op::GdsAccess64;
+        const Word width = wide ? 2u : 1u;
+        const Word bytes = width * sizeof(Word);
         const bool store = (inst.imm & GdsWrite) != 0;
         const bool atomic = (inst.imm & GdsAtomic) != 0;
         const bool rtn = (inst.imm & GdsReturn) != 0;
         const auto fn = static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u);
         const Word compare = inst.imm >> GdsCompareShift;
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
-        if (inst.a >= VectorRegisters || (store ? inst.b >= VectorRegisters : inst.b != 0) ||
-            (store && !rtn ? inst.dst != 0 : inst.dst >= VectorRegisters) ||
+        if (inst.a >= VectorRegisters || (store ? inst.b > VectorRegisters - width : inst.b != 0) ||
+            (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - width) ||
             (atomic ? !store || fn > AtomicFunction::RSub || (inst.imm & (1u << 23)) ||
-                          (cmp ? compare >= VectorRegisters : compare != 0)
+                          (cmp ? compare > VectorRegisters - width : compare != 0)
                     : inst.imm >= GdsAtomic))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -1405,9 +1409,12 @@ private:
             ++wave.pc;
             return Status::Advanced;
         }
+        const auto defined = [&](Word reg) {
+            return (wave.vector_defined[reg] & active) == active &&
+                   (!wide || (wave.vector_defined[reg + 1] & active) == active);
+        };
         if (!wave.m0_defined || (wave.vector_defined[inst.a] & active) != active ||
-            (store && (wave.vector_defined[inst.b] & active) != active) ||
-            (cmp && (wave.vector_defined[compare] & active) != active))
+            (store && !defined(inst.b)) || (cmp && !defined(compare)))
             return Status::UndefinedInput;
 
         std::span<Word> snapshot;
@@ -1449,42 +1456,50 @@ private:
         const Word base = wave.m0 >> 16;
         const Word size = wave.m0 & 0xffffu;
         const Word offset = inst.imm & 0xffffu;
-        if ((base & 3u) || base + size > snapshot.size_bytes())
+        if ((base & (bytes - 1)) || base + size > snapshot.size_bytes())
             return Status::MemoryFault;
+        const auto read = [&](Word reg, Word lane) {
+            return Mask{wave.vgpr[reg][lane]} | (wide ? Mask{wave.vgpr[reg + 1][lane]} << 32 : 0);
+        };
+        const auto read_memory = [&](Word index) {
+            return Mask{snapshot[index]} | (wide ? Mask{snapshot[index + 1]} << 32 : 0);
+        };
         std::array<Word, Width> indices{};
-        std::array<Word, Width> values{};
-        std::array<Word, Width> next_access{};
-        std::array<Word, Width> next_owner{};
+        std::array<Mask, Width> values{};
+        std::array<std::array<Word, 2>, Width> next_access{}, next_owner{};
         const Word access = atomic ? GdsAtomicAccess : store ? GdsWriteAccess : GdsReadAccess;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
             const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
-            if ((address & 3u) || address + sizeof(Word) > size)
+            if ((address & (bytes - 1)) || address + bytes > size)
                 return Status::MemoryFault;
             indices[lane] = static_cast<Word>((base + address) / sizeof(Word));
-            if (!owners.empty()) {
-                next_owner[lane] = TrackDispatchGds(owners[indices[lane]], owner, access);
-                if (!next_owner[lane])
-                    return Status::ConflictingWrites;
+            for (Word k = 0; k < width; ++k) {
+                const Word index = indices[lane] + k;
+                if (!owners.empty()) {
+                    next_owner[lane][k] = TrackDispatchGds(owners[index], owner, access);
+                    if (!next_owner[lane][k])
+                        return Status::ConflictingWrites;
+                }
+                if (!access_state.empty()) {
+                    const Word state = access_state[index];
+                    const bool same_group = last_group.empty() || last_group[index] == owner;
+                    const Word previous = same_group && (state >> GdsPhaseShift) == generation
+                                              ? state
+                                              : phase;
+                    const Word waves_in_phase = previous & (GdsWrittenInPhase - 1);
+                    const Word other_waves = waves_in_phase & ~wave_bit;
+                    const bool all_atomic = atomic &&
+                                            (!waves_in_phase || (previous & GdsAtomicOnlyInPhase));
+                    if (other_waves && !all_atomic && (store || (previous & GdsWrittenInPhase)))
+                        return Status::ConflictingWrites;
+                    next_access[lane][k] = (previous & ~GdsAtomicOnlyInPhase) | wave_bit |
+                                           (store ? GdsWrittenInPhase : 0) |
+                                           (all_atomic ? GdsAtomicOnlyInPhase : 0);
+                }
             }
-            if (!access_state.empty()) {
-                const Word state = access_state[indices[lane]];
-                const bool same_group = last_group.empty() || last_group[indices[lane]] == owner;
-                const Word previous = same_group && (state >> GdsPhaseShift) == generation
-                                          ? state
-                                          : phase;
-                const Word waves_in_phase = previous & (GdsWrittenInPhase - 1);
-                const Word other_waves = waves_in_phase & ~wave_bit;
-                const bool all_atomic = atomic &&
-                                        (!waves_in_phase || (previous & GdsAtomicOnlyInPhase));
-                if (other_waves && !all_atomic && (store || (previous & GdsWrittenInPhase)))
-                    return Status::ConflictingWrites;
-                next_access[lane] = (previous & ~GdsAtomicOnlyInPhase) | wave_bit |
-                                    (store ? GdsWrittenInPhase : 0) |
-                                    (all_atomic ? GdsAtomicOnlyInPhase : 0);
-            }
-            values[lane] = store ? wave.vgpr[inst.b][lane] : snapshot[indices[lane]];
+            values[lane] = store ? read(inst.b, lane) : read_memory(indices[lane]);
             if (store && !atomic) {
                 for (Word other = 0; other < lane; ++other) {
                     if ((active & LaneBit(other)) && indices[other] == indices[lane] &&
@@ -1496,22 +1511,29 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            if (!owners.empty()) {
-                owners[indices[lane]] = next_owner[lane];
-                last_group[indices[lane]] = owner;
+            const Word index = indices[lane];
+            for (Word k = 0; k < width; ++k) {
+                if (!owners.empty()) {
+                    owners[index + k] = next_owner[lane][k];
+                    last_group[index + k] = owner;
+                }
+                if (!access_state.empty())
+                    access_state[index + k] = next_access[lane][k];
             }
-            if (!access_state.empty())
-                access_state[indices[lane]] = next_access[lane];
+            Mask loaded = values[lane];
+            Mask stored = loaded;
             if (atomic) {
-                const Word old = snapshot[indices[lane]];
-                snapshot[indices[lane]] =
-                    AtomicValue(fn, old, values[lane], cmp ? wave.vgpr[compare][lane] : 0);
-                if (rtn)
-                    wave.SetVector(inst.dst, lane, old);
-            } else if (store)
-                snapshot[indices[lane]] = values[lane];
-            else
-                wave.SetVector(inst.dst, lane, values[lane]);
+                loaded = read_memory(index);
+                const Mask comparison = cmp ? read(compare, lane) : 0;
+                stored = wide ? AtomicValue64(fn, loaded, stored, comparison)
+                              : AtomicValue(fn, Word(loaded), Word(stored), Word(comparison));
+            }
+            for (Word k = 0; k < width; ++k) {
+                if (store)
+                    snapshot[index + k] = static_cast<Word>(stored >> (k * 32));
+                if (!store || rtn)
+                    wave.SetVector(inst.dst + k, lane, static_cast<Word>(loaded >> (k * 32)));
+            }
         }
         ++wave.pc;
         return Status::Advanced;

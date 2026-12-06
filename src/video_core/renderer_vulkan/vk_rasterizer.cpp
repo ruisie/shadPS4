@@ -2464,7 +2464,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
                inst.op == V::Op::LdsWrite32 || inst.op == V::Op::LdsWideAccess ||
-               inst.op == V::Op::LdsTransfer || inst.op == V::Op::GdsAccess32 ||
+               inst.op == V::Op::LdsTransfer || V::IsGdsAccess(inst.op) ||
                inst.op == V::Op::BufferAtomic32 ||
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
@@ -2710,7 +2710,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const u64 gds_offset = bytes;
     const bool atomic_gds = compiled.writes_gds &&
                             std::ranges::all_of(compiled.code, [](const auto& inst) {
-                                return inst.op != V::Op::GdsAccess32 || (inst.imm & V::GdsAtomic);
+                                return !V::IsGdsAccess(inst.op) || (inst.imm & V::GdsAtomic);
                             });
     const bool tracked_gds = compiled.writes_gds && !atomic_gds;
     const bool dispatch_gds = tracked_gds && dimensions != std::array<u32, 3>{1, 1, 1};

@@ -156,6 +156,7 @@ inline bool SkipsInvocationEffects(Op op) {
     case Op::Float64Convert:
     case Op::Float64Fma:
     case Op::GdsAccess32:
+    case Op::GdsAccess64:
     case Op::DppAlu:
     case Op::SdwaAlu:
         return true;
