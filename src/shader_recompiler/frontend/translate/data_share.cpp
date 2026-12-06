@@ -55,9 +55,17 @@ void Translator::EmitDataShare(const GcnInst& inst) {
     case Opcode::DS_MAX_U64:
         return DS_OP<IR::U64>(inst, AtomicOp::Umax, false);
     case Opcode::DS_MAX_F32:
-        return DS_OP_F32(inst, AtomicOp::Fmax);
+        return DS_OP_F32(inst, AtomicOp::Fmax, false);
     case Opcode::DS_MIN_F32:
-        return DS_OP_F32(inst, AtomicOp::Fmin);
+        return DS_OP_F32(inst, AtomicOp::Fmin, false);
+    case Opcode::DS_MAX_RTN_F32:
+        return DS_OP_F32(inst, AtomicOp::Fmax, true);
+    case Opcode::DS_MIN_RTN_F32:
+        return DS_OP_F32(inst, AtomicOp::Fmin, true);
+    case Opcode::DS_WRXCHG_RTN_B32:
+        return DS_OP(inst, AtomicOp::Swap, true);
+    case Opcode::DS_WRXCHG_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Swap, true);
     case Opcode::DS_AND_B32:
         return DS_OP(inst, AtomicOp::And, false);
     case Opcode::DS_AND_B64:
@@ -212,6 +220,8 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     const IR::U32 addr_offset = ir.IAdd(addr, offset);
     const T original_val = [&] -> T {
         switch (op) {
+        case AtomicOp::Swap:
+            return ir.SharedAtomicSwap(addr_offset, data, is_gds);
         case AtomicOp::Add:
             return ir.SharedAtomicIAdd(addr_offset, data, is_gds);
         case AtomicOp::Umin:
@@ -247,7 +257,7 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     }
 }
 
-void Translator::DS_OP_F32(const GcnInst& inst, AtomicOp op) {
+void Translator::DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn) {
     const bool is_gds = inst.control.ds.gds;
     const IR::U32 addr{GetSrc(inst.src[0])};
     const IR::F32 data{GetSrc<IR::F32>(inst.src[1])};
@@ -265,7 +275,9 @@ void Translator::DS_OP_F32(const GcnInst& inst, AtomicOp op) {
             UNREACHABLE();
         }
     }();
-    SetDst(inst.dst[0], original_val);
+    if (rtn) {
+        SetDst(inst.dst[0], original_val);
+    }
 }
 
 void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst) {
