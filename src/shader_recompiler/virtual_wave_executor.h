@@ -1290,8 +1290,18 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         const Word mode = (control >> 3) & 15u;
         std::array<Mask, Width> values{};
+        Mask scale_flags = 0;
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
+            if (division && fn == Fn::Scale) {
+                const auto result = Float64::DivisionScale(x, y, z);
+                if (!result)
+                    return Status::UndefinedInput;
+                values[lane] = result->value;
+                if (result->flag)
+                    scale_flags |= LaneBit(lane);
+                continue;
+            }
             if (division && fn == Fn::Fixup) {
                 const auto result = Float64::DivisionFixup(x, y, z);
                 if (!result)
@@ -1299,18 +1309,20 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 values[lane] = *result;
                 continue;
             }
-            if (division ? !Float64::DivisionAdmissible(fn, x, y, z)
+            if (division ? !(Float64::Finite(x) && Float64::Finite(y) && Float64::Finite(z))
                          : !Float64::FmaAdmissible(x, y, z, mode))
                 return Status::UndefinedInput;
             values[lane] = !division ? Float64::Fma(x, y, z, mode)
-                           : fn == Fn::Scale ? x
                            : Float64::Fma(x, y, z, mode | 4u, (s.vcc & LaneBit(lane)) ? 64 : 0);
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             s.SetVector(i.dst, lane, Word(values[lane]));
             s.SetVector(i.dst + 1, lane, Word(values[lane] >> 32));
         }
-        if(division&&fn==Fn::Scale){s.vcc=0;s.vcc_defined=3;}
+        if (division && fn == Fn::Scale) {
+            s.vcc = scale_flags;
+            s.vcc_defined = 3;
+        }
         return next();
     }
     case Op::Float64Convert: {

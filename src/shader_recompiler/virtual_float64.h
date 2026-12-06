@@ -289,14 +289,34 @@ constexpr bool DivisionOrdinary(Bits denominator,Bits numerator) {
            n>53&&n-d<768&&n-d>-768;
 }
 enum class DivisionFunction : Word { Scale, Fmas, Fixup };
-constexpr bool DivisionAdmissible(DivisionFunction f,Bits a,Bits b,Bits c) {
-    if(f==DivisionFunction::Fmas)return Finite(a)&&Finite(b)&&Finite(c);
-    return f == DivisionFunction::Scale && DivisionOrdinary(b, c) && (a == b || a == c);
+
+struct DivisionScaleResult {
+    Bits value;
+    bool flag;
+};
+
+constexpr std::optional<DivisionScaleResult> DivisionScale(Bits input, Bits denominator,
+                                                            Bits numerator) {
+    if (DivisionOrdinary(denominator, numerator) && (input == denominator || input == numerator))
+        return DivisionScaleResult{input, false};
+    if (Normal(denominator) && Normal(numerator) && input == denominator &&
+        Exponent(numerator) - Exponent(denominator) >= 768) {
+        return DivisionScaleResult{input + (Bits{128} << 52), true};
+    }
+    return std::nullopt;
+}
+
+constexpr bool DivisionProducesNormal(Bits denominator, Bits numerator) {
+    if (!Normal(denominator) || !Normal(numerator))
+        return false;
+    const int exponent = Exponent(numerator) - Exponent(denominator) -
+                         static_cast<int>((numerator & Fraction) < (denominator & Fraction));
+    return exponent >= -1022 && exponent < 1023;
 }
 
 constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bits numerator) {
     const Bits sign = (denominator ^ numerator) & Sign;
-    if (DivisionOrdinary(denominator, numerator) && Normal(quotient))
+    if (DivisionProducesNormal(denominator, numerator) && Normal(quotient))
         return (quotient & ~Sign) | sign;
     const bool dz = IsZero(denominator), nz = IsZero(numerator);
     const bool di = IsInfinity(denominator), ni = IsInfinity(numerator);

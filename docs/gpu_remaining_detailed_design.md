@@ -492,6 +492,16 @@ overflow/underflow rules still reject private replay. Verify the exception
 status and trap behavior on guest hardware before exposing those effects.
 See the [Vega DIV_FIXUP operand and result rules](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=169).
 
+ABI 86 accepts normal operands with a normal mathematical quotient in
+`V_DIV_FIXUP_F64`, retaining the normal candidate quotient's magnitude.
+For `V_DIV_SCALE_F64`, when the selected operand is the normal denominator
+and the numerator's exponent exceeds it by at least 768, add 128 to the
+selected exponent and set that lane's VCC bit. Both the documented Vega
+rule and the published GCN 1.0/1.1 description agree on that case. They
+differ on other exceptional operands, which remain outside admission.
+[Vega scale rule](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=171)
+[GCN 1.0/1.1 scale description](https://github.com/CLRX/CLRX-mirror/wiki/GcnInstrsVop3#v_div_scale_f64)
+
 Capture PS4 Base/Neo RCP results near significand boundaries, division macro
 sequences including VCC, scale selection, zero/subnormal/overflow cases,
 conversion saturation, NaN policy and all rounding/denorm modes. Compare exact

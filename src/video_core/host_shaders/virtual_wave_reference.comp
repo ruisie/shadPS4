@@ -1690,14 +1690,34 @@ bool fp64_div_ordinary(uvec2 denominator, uvec2 numerator) {
     return fp64_normal(denominator) && fp64_normal(numerator) && d >= 2 && d <= 2044 &&
            n > 53 && n - d < 768 && n - d > -768;
 }
-bool fp64_div_admissible(uint f, uvec2 a, uvec2 b, uvec2 c) {
-    if (f == 1u) return fp64_finite(a) && fp64_finite(b) && fp64_finite(c);
-    return f == 0u && fp64_div_ordinary(b, c) && (all(equal(a, b)) || all(equal(a, c)));
+bool fp64_div_scale(uvec2 input_value, uvec2 denominator, uvec2 numerator, out uvec2 result,
+                    out bool flag) {
+    bool scale_denominator = all(equal(input_value, denominator));
+    result = input_value;
+    flag = false;
+    if (fp64_div_ordinary(denominator, numerator) &&
+        (scale_denominator || all(equal(input_value, numerator))))
+        return true;
+    if (scale_denominator && fp64_normal(denominator) && fp64_normal(numerator) &&
+        fp64_exponent(numerator) - fp64_exponent(denominator) >= 768) {
+        result.y += 128u << 20u;
+        flag = true;
+        return true;
+    }
+    return false;
+}
+bool fp64_div_produces_normal(uvec2 denominator, uvec2 numerator) {
+    if (!fp64_normal(denominator) || !fp64_normal(numerator)) return false;
+    uvec2 denominator_fraction = uvec2(denominator.x, denominator.y & 0xfffffu);
+    uvec2 numerator_fraction = uvec2(numerator.x, numerator.y & 0xfffffu);
+    int exponent = fp64_exponent(numerator) - fp64_exponent(denominator) -
+                   int(less_pair(numerator_fraction, denominator_fraction, false));
+    return exponent >= -1022 && exponent < 1023;
 }
 bool fp64_div_fixup(uvec2 quotient, uvec2 denominator, uvec2 numerator, out uvec2 result) {
     uint sign_bit = (denominator.y ^ numerator.y) & 0x80000000u;
     result = uvec2(0u, sign_bit);
-    if (fp64_div_ordinary(denominator, numerator) && fp64_normal(quotient)) {
+    if (fp64_div_produces_normal(denominator, numerator) && fp64_normal(quotient)) {
         result = uvec2(quotient.x, (quotient.y & 0x7fffffffu) | sign_bit);
         return true;
     }
@@ -2473,24 +2493,34 @@ uint step_wave(uint w) {
         if(!wide_defined(base,c,cv,exec_mask))return UNDEFINED_INPUT;
         uint mode = (control >> 3u) & 15u;
         uvec2 values[64];
+        uvec2 scale_flags = uvec2(0u);
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 x=wide_read(base,a,av,lane);
             uvec2 y=wide_read(base,b,bv,lane);
             uvec2 z=wide_read(base,c,cv,lane);
+            if (division && f == 0u) {
+                bool flag;
+                if (!fp64_div_scale(x, y, z, values[lane], flag)) return UNDEFINED_INPUT;
+                if (flag) scale_flags[lane >> 5u] |= 1u << (lane & 31u);
+                continue;
+            }
             if (division && f == 2u) {
                 if (!fp64_div_fixup(x, y, z, values[lane])) return UNDEFINED_INPUT;
                 continue;
             }
-            if (division ? !fp64_div_admissible(f, x, y, z)
+            if (division ? !(fp64_finite(x) && fp64_finite(y) && fp64_finite(z))
                          : !fp64_fma_admissible(x, y, z, mode)) return UNDEFINED_INPUT;
-            values[lane] = !division ? fp64_fma(x, y, z, mode) : f == 0u ? x :
+            values[lane] = !division ? fp64_fma(x, y, z, mode) :
                 fp64_fma_scaled(x, y, z, mode | 4u, lane_set(get_mask(base + VCC), lane) ? 64 : 0);
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             write_v(base, dst, lane, values[lane].x);
             write_v(base, dst + 1u, lane, values[lane].y);
         }
-        if(division&&f==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+        if (division && f == 0u) {
+            put_mask(base + VCC, scale_flags);
+            words[base + VCC_DEFINED] = 3u;
+        }
         break;
     }
     case FLOAT64_CONVERT: {
@@ -3633,7 +3663,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 85u || buffer_count > 32u ||
+    if (params.version != 86u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
