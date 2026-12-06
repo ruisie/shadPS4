@@ -1282,6 +1282,10 @@ F32 IREmitter::FPSqrt(const F32& value) {
     return Inst<F32>(Opcode::FPSqrt, value);
 }
 
+F64 IREmitter::FPSqrt64(const F64& value) {
+    return Inst<F64>(Opcode::FPSqrt64, value);
+}
+
 F32F64 IREmitter::FPSaturate(const F32F64& value) {
     switch (value.Type()) {
     case Type::F32:
