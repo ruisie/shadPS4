@@ -29,6 +29,11 @@ IR::Type BufferDataType(const IR::Inst& inst, const Profile& profile) {
     case IR::Opcode::LoadBufferU64:
     case IR::Opcode::StoreBufferU64:
     case IR::Opcode::BufferAtomicIAdd64:
+    case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicAnd64:
+    case IR::Opcode::BufferAtomicOr64:
+    case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSMax64:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMax64:
@@ -57,6 +62,11 @@ u32 BufferAddressShift(const IR::Inst& inst, AmdGpu::DataFormat data_format) {
     case IR::Opcode::LoadBufferU64:
     case IR::Opcode::StoreBufferU64:
     case IR::Opcode::BufferAtomicIAdd64:
+    case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicAnd64:
+    case IR::Opcode::BufferAtomicOr64:
+    case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSMax64:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMax64:
@@ -511,6 +521,10 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::SharedAtomicISub32:
         inst.ReplaceUsesWith(ir.BufferAtomicISub(handle, address_dwords, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicISub64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicISub(handle, address_qwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicSMin32:
     case IR::Opcode::SharedAtomicUMin32: {
         const bool is_signed = inst.GetOpcode() == IR::Opcode::SharedAtomicSMin32;
@@ -542,16 +556,32 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::SharedAtomicAnd32:
         inst.ReplaceUsesWith(ir.BufferAtomicAnd(handle, address_dwords, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicAnd64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicAnd(handle, address_qwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicOr32:
         inst.ReplaceUsesWith(ir.BufferAtomicOr(handle, address_dwords, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicOr64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicOr(handle, address_qwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicXor32:
         inst.ReplaceUsesWith(ir.BufferAtomicXor(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicXor64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicXor(handle, address_qwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicCmpSwap32:
         // Args are (address, value, cmp_value)
         inst.ReplaceUsesWith(
             ir.BufferAtomicCmpSwap(handle, address_dwords, inst.Arg(1), inst.Arg(2), {}));
+        break;
+    case IR::Opcode::SharedAtomicCmpSwap64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicCmpSwap(handle, address_qwords, inst.Arg(1), inst.Arg(2), {}));
         break;
     case IR::Opcode::LoadSharedU16: {
         inst.ReplaceUsesWith(ir.LoadBufferU16(handle, address_words, {}));
