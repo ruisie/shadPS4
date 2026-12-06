@@ -24,8 +24,20 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Sub, false);
     case Opcode::DS_INC_U32:
         return DS_OP(inst, AtomicOp::Inc, false);
+    case Opcode::DS_INC_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Inc, false);
+    case Opcode::DS_INC_RTN_U32:
+        return DS_OP(inst, AtomicOp::Inc, true);
+    case Opcode::DS_INC_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Inc, true);
     case Opcode::DS_DEC_U32:
         return DS_OP(inst, AtomicOp::Dec, false);
+    case Opcode::DS_DEC_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Dec, false);
+    case Opcode::DS_DEC_RTN_U32:
+        return DS_OP(inst, AtomicOp::Dec, true);
+    case Opcode::DS_DEC_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Dec, true);
     case Opcode::DS_MIN_I32:
         return DS_OP(inst, AtomicOp::Smin, false);
     case Opcode::DS_MIN_I64:
@@ -189,9 +201,6 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     const bool is_gds = inst.control.ds.gds;
     const IR::U32 addr{GetSrc(inst.src[0])};
     const T data = [&] {
-        if (op == AtomicOp::Inc || op == AtomicOp::Dec) {
-            return T{};
-        }
         if constexpr (std::is_same_v<T, IR::U32>) {
             return GetSrc(inst.src[1]);
         } else {
@@ -222,9 +231,9 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
         case AtomicOp::Sub:
             return ir.SharedAtomicISub(addr_offset, data, is_gds);
         case AtomicOp::Inc:
-            return ir.SharedAtomicInc<T>(addr_offset, is_gds);
+            return ir.SharedAtomicInc<T>(addr_offset, data, is_gds);
         case AtomicOp::Dec:
-            return ir.SharedAtomicDec<T>(addr_offset, is_gds);
+            return ir.SharedAtomicDec<T>(addr_offset, data, is_gds);
         default:
             UNREACHABLE();
         }
