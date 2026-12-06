@@ -380,7 +380,31 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
         }
     }
-    if(!read&&!atom)for(uint i=0u;i<64u;++i)if(lane_set(mask,i)) {
+    if (atom) {
+        uvec2 pending = mask;
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(pending, lane)) continue;
+            uint at = lds_base + addresses[lane];
+            uvec2 current = uvec2(words[at], width == 2u ? words[at + 1u] : 0u);
+            for (uint next = lane; next < 64u; ++next) {
+                if (!lane_set(pending, next) || addresses[next] != addresses[lane]) continue;
+                pending[next >> 5u] &= ~(1u << (next & 31u));
+                if (rtn) {
+                    write_v(base, dst, next, current.x);
+                    if (width == 2u) write_v(base, dst + 1u, next, current.y);
+                }
+                if (width == 2u) {
+                    current = atomic_pair(fn, current, values[next], comparisons[next]);
+                } else {
+                    current.x = atomic_value(fn, current.x, values[next].x, comparisons[next].x);
+                }
+            }
+            words[at] = current.x;
+            if (width == 2u) words[at + 1u] = current.y;
+        }
+        return ADVANCED;
+    }
+    if(!read)for(uint i=0u;i<64u;++i)if(lane_set(mask,i)) {
         for(uint j=0u;j<i;++j)if(lane_set(mask,j)&&addresses[i]==addresses[j]&&
            (lane_private_lds||any(notEqual(values[i],values[j]))))return CONFLICTING_WRITES;
     }
@@ -389,15 +413,12 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         uint at=lds_base+addresses[lane];
         uvec2 old=uvec2(words[at],width==2u?words[at+1u]:0u);
         if(!read) {
-            uvec2 value=values[lane];
-            if(atom)value=width==2u?atomic_pair(fn,old,value,comparisons[lane]):
-                                      uvec2(atomic_value(fn,old.x,value.x,comparisons[lane].x),0u);
             for(uint k=0u;k<width;++k) {
-                words[at+k] = value[k];
+                words[at+k] = values[lane][k];
                 words[at+params.lds_words+k] = lds_state_for_lane(lane);
             }
         }
-        if(read||rtn)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
+        if(read)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
     }
     return ADVANCED;
 }

@@ -509,6 +509,10 @@ See [CIK image resource view fields](https://www.amd.com/content/dam/amd/en/docu
 
 Virtual buffer atomics carry the old value in guest lane order and publish
 one final value per address. The cooperative LDS kernel uses the same rule.
+The serial LDS kernel also accumulates each address in a register before
+publishing it. The software Vulkan differential reproduced an incorrect
+64-bit bounded decrement with intermediate LDS stores. Both kernels passed
+1,533 full-state comparisons after the change.
 The buffer atomic instruction dispatch has a separate control-flow path
 because the full Vulkan kernel previously produced incorrect XOR and bounded
 increment/decrement results on Mesa 25.2.8 with LLVM 20. The discrepancy
