@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include "common/logging/log.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
