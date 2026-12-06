@@ -208,6 +208,30 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_SAMPLE_C_O:
     case Opcode::IMAGE_SAMPLE_C_LZ_O:
     case Opcode::IMAGE_SAMPLE_CD:
+    case Opcode::IMAGE_SAMPLE_CL:
+    case Opcode::IMAGE_SAMPLE_B_CL:
+    case Opcode::IMAGE_SAMPLE_C_CL:
+    case Opcode::IMAGE_SAMPLE_C_D:
+    case Opcode::IMAGE_SAMPLE_C_D_CL:
+    case Opcode::IMAGE_SAMPLE_C_L:
+    case Opcode::IMAGE_SAMPLE_C_B:
+    case Opcode::IMAGE_SAMPLE_C_B_CL:
+    case Opcode::IMAGE_SAMPLE_CL_O:
+    case Opcode::IMAGE_SAMPLE_D_CL_O:
+    case Opcode::IMAGE_SAMPLE_B_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_D_O:
+    case Opcode::IMAGE_SAMPLE_C_D_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_L_O:
+    case Opcode::IMAGE_SAMPLE_C_B_O:
+    case Opcode::IMAGE_SAMPLE_C_B_CL_O:
+    case Opcode::IMAGE_SAMPLE_CD_CL:
+    case Opcode::IMAGE_SAMPLE_C_CD:
+    case Opcode::IMAGE_SAMPLE_C_CD_CL:
+    case Opcode::IMAGE_SAMPLE_CD_O:
+    case Opcode::IMAGE_SAMPLE_CD_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_CD_O:
+    case Opcode::IMAGE_SAMPLE_C_CD_CL_O:
         return IMAGE_SAMPLE(inst);
 
         // Image gather operations
