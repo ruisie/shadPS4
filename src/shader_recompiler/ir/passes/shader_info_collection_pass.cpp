@@ -298,6 +298,11 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
+    if (info.uses_buffer_int64_atomics && !profile.supports_buffer_int64_atomics) {
+        LOG_WARNING(Render_Recompiler, "Shader {:#x} requires unsupported 64-bit buffer atomics",
+                    info.pgm_hash);
+        info.translation_failed = true;
+    }
     if (!profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
                                          info.sw_stage == SwStage::Compute)) {
         if (info.uses_dma) {
