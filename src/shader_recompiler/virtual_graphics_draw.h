@@ -290,14 +290,29 @@ struct ReadOnlyBufferSet {
                 if (&binding == &other || other.first >= binding.first + binding.count ||
                     binding.first >= other.first + other.count)
                     continue;
-                const bool alias = (image(binding) && Virtual::IsImageSnapshot(other.kind)) ||
-                                   (binding.draw_write && other.draw_write);
-                if (!alias || binding.first != other.first || binding.count != other.count)
+                const bool exact_alias =
+                    (image(binding) && Virtual::IsImageSnapshot(other.kind)) ||
+                    (binding.draw_write && other.draw_write && binding.kind == other.kind);
+                if (binding.kind == Virtual::ResourceKind::Buffer &&
+                    other.kind == Virtual::ResourceKind::Buffer && binding.draw_write &&
+                    other.draw_write) {
+                    const auto address = [](const auto& b) {
+                        return Virtual::Mask{b.descriptor[0]} |
+                               (Virtual::Mask{b.descriptor[1] & 255u} << 32);
+                    };
+                    // Both descriptors must refer to the same guest bytes wherever
+                    // their private storage intervals intersect.
+                    if (address(binding) + Virtual::Mask{other.first} * sizeof(Word) !=
+                        address(other) + Virtual::Mask{binding.first} * sizeof(Word))
+                        return false;
+                } else if (!exact_alias || binding.first != other.first ||
+                           binding.count != other.count) {
                     return false;
+                }
             }
             if (draw_write(binding)) {
                 already_present = std::ranges::any_of(surfaces, [&](const auto* surface) {
-                    return surface->first == binding.first;
+                    return surface->first == binding.first && surface->count == binding.count;
                 });
             } else {
                 count += binding.count;
@@ -311,10 +326,11 @@ struct ReadOnlyBufferSet {
         std::size_t cursor = 0;
         for (const auto* surface : surfaces) {
             const auto first_mutable = surface->first + header(*surface);
-            if (!std::equal(actual.begin() + cursor, actual.begin() + first_mutable,
+            if (first_mutable > cursor &&
+                !std::equal(actual.begin() + cursor, actual.begin() + first_mutable,
                             storage.begin() + cursor))
                 return false;
-            cursor = surface->first + surface->count;
+            cursor = std::max(cursor, std::size_t{surface->first} + surface->count);
         }
         if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
             return false;
