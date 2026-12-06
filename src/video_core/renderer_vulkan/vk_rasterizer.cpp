@@ -2556,24 +2556,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
              0,
              0});
     }
-    const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
-    const u64 gds_offset = bytes;
-    if (gds) {
-        const u64 gds_bytes = gds->SizeBytes();
-        if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||
-            gds_bytes > max_buffer_bytes - bytes)
-            return false;
-        const auto kind = compiled.writes_gds ? V::ResourceKind::GdsSnapshotWrite
-                                               : V::ResourceKind::GdsSnapshot;
-        resources.push_back({{{}, static_cast<u32>(gds_offset / sizeof(u32)),
-                              static_cast<u32>(gds_bytes / sizeof(u32)), 0,
-                              kind},
-                             0,
-                             0});
-        bytes += gds_bytes;
-    }
-    if (!bytes || bytes > max_buffer_bytes)
-        return false;
     const std::array<u32, 3> local{cs.num_thread_x.full, cs.num_thread_y.full,
                                    cs.num_thread_z.full};
     const auto layout = Shader::LogicalWaveLayout::Make(local[0], local[1], local[2]);
@@ -2582,6 +2564,26 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return false;
     }
     const u32 invocations = layout->invocations;
+    const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
+    const u64 gds_offset = bytes;
+    const bool synchronized_gds = compiled.writes_gds && invocations > V::Width;
+    if (gds) {
+        const u64 gds_bytes = gds->SizeBytes();
+        const auto kind = synchronized_gds ? V::ResourceKind::GdsSynchronizedSnapshot
+                           : compiled.writes_gds ? V::ResourceKind::GdsSnapshotWrite
+                                                 : V::ResourceKind::GdsSnapshot;
+        if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||
+            gds_bytes * V::GdsStorageMultiplier(kind) > max_buffer_bytes - bytes)
+            return false;
+        resources.push_back(
+            {{{}, static_cast<u32>(gds_offset / sizeof(u32)), static_cast<u32>(gds_bytes / sizeof(u32)),
+              0, kind},
+             0,
+             0});
+        bytes += gds_bytes * V::GdsStorageMultiplier(kind);
+    }
+    if (!bytes || bytes > max_buffer_bytes)
+        return false;
     const u32 lds_words = cs.SharedMemSize() / 4;
     const u32 group_words = G::GroupWords(invocations, lds_words);
     const auto& code_words = virtual_compute_code->packed;
@@ -2636,7 +2638,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return false;
     }
     const u32 group_count = batches->groups;
-    if (compiled.writes_gds && (group_count != 1 || invocations > V::Width))
+    if (compiled.writes_gds && group_count != 1)
         return false;
     const u32 batch_capacity = batches->capacity;
     const u64 resource_offset = batches->resource_offset;
@@ -2651,19 +2653,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     bool has_backedge = false;
     for (u32 pc = 0; pc < compiled.code.size(); ++pc) {
         const auto& inst = compiled.code[pc];
-        switch (inst.op) {
-        case V::Op::Branch:
-        case V::Op::BranchExecZero:
-        case V::Op::BranchExecNonzero:
-        case V::Op::BranchScc:
-        case V::Op::BranchSccZero:
-        case V::Op::BranchVccZero:
-        case V::Op::BranchVccNonzero:
+        if (V::HasBranchTarget(inst.op))
             has_backedge |= inst.imm <= pc;
-            break;
-        default:
-            break;
-        }
+        if (synchronized_gds && inst.op == V::Op::Barrier && inst.imm != V::BarrierDrainsGds)
+            return false;
     }
     const u32 acyclic_steps = static_cast<u32>(compiled.code.size()) * G::WaveCount(invocations);
     const u32 slices = has_backedge ? max_loop_slices
@@ -2730,6 +2723,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     std::memcpy(program.mapped, code_words.data(), program.size);
     if (!fill_batch(state.mapped, 0)) {
         return false;
+    }
+    if (synchronized_gds) {
+        auto* access_state = state.mapped + resource_offset + gds_offset + gds->SizeBytes();
+        std::memset(access_state, 0, gds->SizeBytes());
     }
     for (u32 index = 0; index < resources.size(); ++index) {
         const auto binding = resources[index].binding.Pack();

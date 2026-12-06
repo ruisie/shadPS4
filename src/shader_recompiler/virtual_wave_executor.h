@@ -154,6 +154,24 @@ enum class Op : std::uint8_t {
     Float16Alu,
     GdsAccess32,
 };
+
+constexpr bool HasBranchTarget(Op op) {
+    switch (op) {
+    case Op::Branch:
+    case Op::BranchExecZero:
+    case Op::BranchExecNonzero:
+    case Op::BranchScc:
+    case Op::BranchSccZero:
+    case Op::BranchVccZero:
+    case Op::BranchVccNonzero:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline constexpr Word BarrierDrainsGds = 1;
+
 enum class AluFunction : unsigned {
     AddU,
     SubU,

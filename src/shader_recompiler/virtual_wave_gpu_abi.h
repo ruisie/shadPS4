@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 84;
+constexpr Word AbiVersion = 85;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -252,6 +252,7 @@ struct RawBinding {
 static_assert(static_cast<Word>(ResourceKind::ScalarMemory) == 10);
 static_assert(static_cast<Word>(ResourceKind::GdsSnapshot) == 11);
 static_assert(static_cast<Word>(ResourceKind::GdsSnapshotWrite) == 12);
+static_assert(static_cast<Word>(ResourceKind::GdsSynchronizedSnapshot) == 13);
 
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
@@ -259,12 +260,14 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
     bool seen_gds = false;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
-        if (b.kind > ResourceKind::GdsSnapshotWrite ||
+        if (b.kind > ResourceKind::GdsSynchronizedSnapshot ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
         if (IsGdsSnapshot(b.kind)) {
-            if (seen_gds || b.sgpr || b.count > MaxGdsWords || b.descriptor != std::array<Word, 4>{})
+            if (seen_gds || b.sgpr || b.count > MaxGdsWords ||
+                b.count > (storage_words - b.first) / GdsStorageMultiplier(b.kind) ||
+                b.descriptor != std::array<Word, 4>{})
                 return false;
             seen_gds = true;
             continue;
@@ -308,9 +311,10 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
 }
 
 inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffer) {
-    if (buffer.data.size() > std::numeric_limits<Word>::max())
+    const Word multiplier = GdsStorageMultiplier(buffer.kind);
+    if (buffer.data.size() > std::numeric_limits<Word>::max() || buffer.data.size() % multiplier)
         return false;
-    const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size()),
+    const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size() / multiplier),
                              buffer.sgpr, buffer.kind, buffer.scalar_readable};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }

@@ -525,6 +525,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         case Opcode::S_BARRIER:
             op.op = Op::Barrier;
+            if (index && source[index - 1].opcode == Opcode::S_WAITCNT &&
+                (source[index - 1].control.sopp.simm & 0xf00u) == 0)
+                op.imm = BarrierDrainsGds;
             break;
         case Opcode::S_MOVK_I32:
         case Opcode::S_MULK_I32:
@@ -3043,6 +3046,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return {CompileStatus::UnsupportedOpcode, pcs[index], {}};
         }
         result.code.push_back(op);
+    }
+    for (const auto& inst : result.code) {
+        if (HasBranchTarget(inst.op) && result.code[inst.imm].op == Op::Barrier)
+            result.code[inst.imm].imm = 0;
     }
     // Binding slots cannot be reinterpreted across image and buffer kinds.
     const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;

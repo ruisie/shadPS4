@@ -53,6 +53,10 @@ const uint SCALAR_READABLE = 1u << 16u;
 const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
 const uint GDS_SNAPSHOT_WRITE_BINDING = 12u << 8u;
+const uint GDS_SYNC_BINDING = 13u << 8u;
+const uint GDS_PHASE_SHIFT = 17u;
+const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
+const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -133,6 +137,13 @@ bool s_defined(uint base, uint reg) {
 }
 uint wave_base(uint w) {
     return group_base + 3u + w * WAVE_WORDS;
+}
+
+bool has_synchronized_gds() {
+    for (uint r = 0u; r < buffer_count; ++r) {
+        if (words[buffer_base + r * 7u + 6u] == GDS_SYNC_BINDING) return true;
+    }
+    return false;
 }
 
 bool lds_byte_limit(uint base, uvec2 mask, out uint limit) {
@@ -3100,8 +3111,7 @@ uint step_wave(uint w) {
     }
     case GDS_ACCESS: {
         bool store = (imm.x & GDS_STORE) != 0u;
-        if (a >= 256u || (store ? dst != 0u || b >= 256u || params.groups != 1u ||
-                                   wave_count != 1u : dst >= 256u || b != 0u) ||
+        if (a >= 256u || (store ? dst != 0u || b >= 256u : dst >= 256u || b != 0u) ||
             imm.y != 0u || imm.x >= GDS_STORE * 2u)
             return INVALID;
         if (empty_mask(exec_mask)) break;
@@ -3110,25 +3120,34 @@ uint step_wave(uint w) {
             return UNDEFINED_INPUT;
 
         uint first = 0u, count = 0u;
-        bool writable = false;
+        uint kind = GDS_SNAPSHOT_BINDING;
         for (uint r = 0u; r < buffer_count; ++r) {
             uint at = buffer_base + r * 7u;
             uint tag = words[at + 6u];
-            if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_SNAPSHOT_WRITE_BINDING) continue;
+            if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_SNAPSHOT_WRITE_BINDING &&
+                tag != GDS_SYNC_BINDING) continue;
             if (count != 0u || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
                 return INVALID;
             first = words[at + 4u];
             count = words[at + 5u];
+            uint multiplier = tag == GDS_SYNC_BINDING ? 2u : 1u;
             if (first > params.buffer_words || count == 0u || count > 16384u ||
-                count > params.buffer_words - first)
+                count > (params.buffer_words - first) / multiplier)
                 return INVALID;
-            writable = tag == GDS_SNAPSHOT_WRITE_BINDING;
+            kind = tag;
         }
-        if (store && !writable) return MEMORY_FAULT;
+        bool tracked = kind == GDS_SYNC_BINDING;
+        if ((store && (kind == GDS_SNAPSHOT_BINDING || params.groups != 1u)) ||
+            (kind == GDS_SNAPSHOT_WRITE_BINDING && wave_count != 1u) ||
+            (tracked && (params.groups != 1u || wave_count > 16u))) return INVALID;
+        uint generation = words[group_base + 2u] & (GUEST_LDS_M0_BOUND - 1u);
+        if (tracked && generation >= GDS_PHASE_LIMIT) return INVALID;
+        uint phase = generation << GDS_PHASE_SHIFT;
+        uint wave_bit = 1u << ((base - (group_base + 3u)) / WAVE_WORDS);
         uint m0 = words[base + M0], start = m0 >> 16u, size = m0 & 65535u;
         if ((start & 3u) != 0u || start + size > count * 4u) return MEMORY_FAULT;
         uint offset = imm.x & 65535u;
-        uint indices[64], values[64];
+        uint indices[64], values[64], next_access[64];
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint address = read_v(base, a, lane);
@@ -3137,6 +3156,14 @@ uint step_wave(uint w) {
             if ((address & 3u) != 0u || address > size || 4u > size - address)
                 return MEMORY_FAULT;
             indices[lane] = buffer_data + first + (start + address) / 4u;
+            if (tracked) {
+                uint state = words[indices[lane] + count];
+                uint previous = (state >> GDS_PHASE_SHIFT) == generation ? state : phase;
+                uint other_waves = previous & (GDS_WRITTEN_IN_PHASE - 1u) & ~wave_bit;
+                if (other_waves != 0u && (store || (previous & GDS_WRITTEN_IN_PHASE) != 0u))
+                    return CONFLICTING_WRITES;
+                next_access[lane] = previous | wave_bit | (store ? GDS_WRITTEN_IN_PHASE : 0u);
+            }
             values[lane] = store ? read_v(base, b, lane) : words[indices[lane]];
             if (store) {
                 for (uint other = 0u; other < lane; ++other) {
@@ -3147,6 +3174,7 @@ uint step_wave(uint w) {
         }
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
+            if (tracked) words[indices[lane] + count] = next_access[lane];
             if (store) words[indices[lane]] = values[lane];
             else write_v(base, dst, lane, values[lane]);
         }
@@ -3211,6 +3239,10 @@ uint resolve_barrier() {
     }
     if (done == wave_count) return HALTED;
     if (arrivals == wave_count - done) {
+        if (has_synchronized_gds() &&
+            (done != 0u || barrier_pc >= params.instructions ||
+             code[barrier_pc * 6u + 4u] != 1u || code[barrier_pc * 6u + 5u] != 0u))
+            return BARRIER_MISMATCH;
         for (uint w = 0u; w < wave_count; ++w) {
             uint base = wave_base(w);
             if (words[base + WAITING] != 0u) {
@@ -3601,7 +3633,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 84u || buffer_count > 32u ||
+    if (params.version != 85u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

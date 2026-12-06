@@ -122,14 +122,24 @@ enum class ResourceKind : Word {
     ScalarMemory,
     GdsSnapshot,
     GdsSnapshotWrite,
+    GdsSynchronizedSnapshot,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
 inline constexpr Word MaxGdsWords = 65536 / sizeof(Word);
 inline constexpr Word GdsWrite = 1u << 16;
+inline constexpr Word GdsWaveBits = 16;
+inline constexpr Word GdsWrittenInPhase = 1u << GdsWaveBits;
+inline constexpr Word GdsPhaseShift = GdsWaveBits + 1;
+inline constexpr Word GdsPhaseLimit = 1u << (32 - GdsPhaseShift);
 
 constexpr bool IsGdsSnapshot(ResourceKind kind) {
-    return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite;
+    return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite ||
+           kind == ResourceKind::GdsSynchronizedSnapshot;
+}
+
+constexpr Word GdsStorageMultiplier(ResourceKind kind) {
+    return kind == ResourceKind::GdsSynchronizedSnapshot ? 2 : 1;
 }
 
 struct ScalarRead {
@@ -396,9 +406,7 @@ public:
                 break;
             }
             case Op::GdsAccess32: {
-                if ((inst.imm & GdsWrite) && waves.size() != 1)
-                    return Status::InvalidProgram;
-                const auto status = StepGdsAccess(wave, inst, buffers);
+                const auto status = StepGdsAccess(wave, inst, buffers, index);
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -454,9 +462,9 @@ public:
                 break;
             }
             }
-            return ResolveBarrier();
+            return ResolveBarrier(code, buffers);
         }
-        return ResolveBarrier();
+        return ResolveBarrier(code, buffers);
     }
 
     Status Run(std::span<const Instruction> code, std::size_t budget,
@@ -481,7 +489,8 @@ public:
     }
 
 private:
-    Status ResolveBarrier() {
+    Status ResolveBarrier(std::span<const Instruction> code,
+                          std::span<const RawBufferView> buffers) {
         std::size_t arrivals = 0;
         std::size_t halted = 0;
         std::size_t barrier_pc = 0;
@@ -503,6 +512,11 @@ private:
         // remaining live waves arrive. S_ENDPGM waves leave the wait set.
         // This is not a certified PS4 graphics-stage barrier policy.
         if (arrivals == waves.size() - halted) {
+            if ((halted || code[barrier_pc].imm != BarrierDrainsGds) &&
+                std::ranges::any_of(buffers, [](const RawBufferView& buffer) {
+                    return buffer.kind == ResourceKind::GdsSynchronizedSnapshot;
+                }))
+                return Status::BarrierMismatch;
             for (std::size_t i = 0; i < waves.size(); ++i) {
                 if (waiting[i]) {
                     ++waves[i].pc;
@@ -1347,8 +1361,8 @@ private:
         return Status::Advanced;
     }
 
-    static Status StepGdsAccess(WaveState& wave, const Instruction& inst,
-                              std::span<const RawBufferView> buffers) {
+    Status StepGdsAccess(WaveState& wave, const Instruction& inst,
+                         std::span<const RawBufferView> buffers, std::size_t wave_index) {
         const bool store = (inst.imm & GdsWrite) != 0;
         if (inst.a >= VectorRegisters || (store ? inst.dst || inst.b >= VectorRegisters
                                                : inst.dst >= VectorRegisters || inst.b) ||
@@ -1364,18 +1378,28 @@ private:
             return Status::UndefinedInput;
 
         std::span<Word> snapshot;
-        bool writable = false;
+        std::span<Word> access_state;
+        ResourceKind kind = ResourceKind::GdsSnapshot;
         for (const auto& buffer : buffers) {
             if (!IsGdsSnapshot(buffer.kind))
                 continue;
-            if (!snapshot.empty() || buffer.data.empty() || buffer.data.size() > MaxGdsWords ||
+            const Word multiplier = GdsStorageMultiplier(buffer.kind);
+            const auto words = buffer.data.size() / multiplier;
+            if (!snapshot.empty() || !words || words > MaxGdsWords ||
+                buffer.data.size() % multiplier ||
                 buffer.sgpr || buffer.scalar_readable || buffer.descriptor != std::array<Word, 4>{})
                 return Status::InvalidProgram;
-            snapshot = buffer.data;
-            writable = buffer.kind == ResourceKind::GdsSnapshotWrite;
+            snapshot = buffer.data.first(words);
+            access_state = buffer.data.subspan(words);
+            kind = buffer.kind;
         }
-        if (store && !writable)
-            return Status::MemoryFault;
+        if ((store && kind == ResourceKind::GdsSnapshot) ||
+            (kind == ResourceKind::GdsSnapshotWrite && waves.size() != 1))
+            return Status::InvalidProgram;
+        if (!access_state.empty() && (waves.size() > GdsWaveBits || generation >= GdsPhaseLimit))
+            return Status::InvalidProgram;
+        const Word phase = static_cast<Word>(generation) << GdsPhaseShift;
+        const Word wave_bit = 1u << wave_index;
         const Word base = wave.m0 >> 16;
         const Word size = wave.m0 & 0xffffu;
         const Word offset = inst.imm & 0xffffu;
@@ -1383,6 +1407,7 @@ private:
             return Status::MemoryFault;
         std::array<Word, Width> indices{};
         std::array<Word, Width> values{};
+        std::array<Word, Width> next_access{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -1390,6 +1415,14 @@ private:
             if ((address & 3u) || address + sizeof(Word) > size)
                 return Status::MemoryFault;
             indices[lane] = static_cast<Word>((base + address) / sizeof(Word));
+            if (!access_state.empty()) {
+                const Word state = access_state[indices[lane]];
+                const Word previous = state >> GdsPhaseShift == generation ? state : phase;
+                const Word other_waves = previous & (GdsWrittenInPhase - 1) & ~wave_bit;
+                if (other_waves && (store || (previous & GdsWrittenInPhase)))
+                    return Status::ConflictingWrites;
+                next_access[lane] = previous | wave_bit | (store ? GdsWrittenInPhase : 0);
+            }
             values[lane] = store ? wave.vgpr[inst.b][lane] : snapshot[indices[lane]];
             if (store) {
                 for (Word other = 0; other < lane; ++other) {
@@ -1402,6 +1435,8 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
+            if (!access_state.empty())
+                access_state[indices[lane]] = next_access[lane];
             if (store)
                 snapshot[indices[lane]] = values[lane];
             else
