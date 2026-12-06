@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <optional>
+#include <unordered_set>
+#include "shader_recompiler/ir/ir_emitter.h"
 #include <unordered_map>
 #include <queue>
 #include "shader_recompiler/ir/program.h"
@@ -54,49 +57,207 @@ static bool IsPossibleToEliminate(IR::Value value, u32 lane) {
     return true;
 }
 
-// Eliminate lane exchanges only when the operand is invariant over every
-// invocation, not merely uniform within the current native subgroup. Restrict
-// the proof to entry-block pure expressions; divergent phi/vector loads are
-// not admitted here.
-static bool IsEntryUniform(IR::Value value, u32 depth = 0) {
-    if (value.IsEmpty() || depth >= 32) {
-        return false;
-    }
-    if (value.IsImmediate()) {
-        return true;
-    }
-    const auto* inst = value.TryInst();
-    if (!inst || !inst->GetParent() || !inst->GetParent()->ImmPredecessors().empty()) {
-        return false;
-    }
-    switch (inst->GetOpcode()) {
-    case IR::Opcode::GetUserData:
-        return true;
+// Entry-defined expressions can be evaluated for a different logical lane
+// without communicating with a different host subgroup. Only admit pure
+// expressions over the logical lane ID and draw/dispatch-invariant inputs.
+// In particular, a vertex attribute, fragment input, memory read, phi, or
+// collective is not a replayable leaf. Keep this proof separate from the
+// actual cloning so an unsuccessful attempt never changes the graph.
+static bool IsLaneReplayArithmetic(IR::Opcode op) {
+    switch (op) {
     case IR::Opcode::IAdd32:
+    case IR::Opcode::IAdd64:
     case IR::Opcode::ISub32:
+    case IR::Opcode::ISub64:
     case IR::Opcode::IMul32:
+    case IR::Opcode::IMul64:
     case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseAnd64:
     case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseOr64:
     case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitwiseXor64:
     case IR::Opcode::BitwiseNot32:
+    case IR::Opcode::BitwiseNot64:
     case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftLeftLogical64:
     case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::ShiftRightLogical64:
     case IR::Opcode::ShiftRightArithmetic32:
+    case IR::Opcode::ShiftRightArithmetic64:
+    case IR::Opcode::BitFieldInsert32:
+    case IR::Opcode::BitFieldInsert64:
+    case IR::Opcode::BitFieldSExtract:
+    case IR::Opcode::BitFieldUExtract:
+    case IR::Opcode::BitCount32:
+    case IR::Opcode::BitCount64:
+    case IR::Opcode::FindILsb32:
+    case IR::Opcode::FindILsb64:
+    case IR::Opcode::FindSMsb32:
+    case IR::Opcode::FindUMsb32:
+    case IR::Opcode::FindUMsb64:
+    case IR::Opcode::SMin32:
+    case IR::Opcode::UMin32:
+    case IR::Opcode::SMax32:
+    case IR::Opcode::UMax32:
     case IR::Opcode::IEqual32:
+    case IR::Opcode::IEqual64:
     case IR::Opcode::INotEqual32:
+    case IR::Opcode::INotEqual64:
+    case IR::Opcode::SLessThan32:
+    case IR::Opcode::SLessThan64:
+    case IR::Opcode::ULessThan32:
+    case IR::Opcode::ULessThan64:
+    case IR::Opcode::SGreaterThan32:
+    case IR::Opcode::SGreaterThan64:
+    case IR::Opcode::UGreaterThan32:
+    case IR::Opcode::UGreaterThan64:
+    case IR::Opcode::SLessThanEqual32:
+    case IR::Opcode::SLessThanEqual64:
+    case IR::Opcode::ULessThanEqual32:
+    case IR::Opcode::ULessThanEqual64:
+    case IR::Opcode::SGreaterThanEqual32:
+    case IR::Opcode::SGreaterThanEqual64:
+    case IR::Opcode::UGreaterThanEqual32:
+    case IR::Opcode::UGreaterThanEqual64:
     case IR::Opcode::LogicalAnd:
     case IR::Opcode::LogicalOr:
+    case IR::Opcode::LogicalXor:
     case IR::Opcode::LogicalNot:
+    case IR::Opcode::SelectU1:
     case IR::Opcode::SelectU32:
-        for (size_t i = 0; i < inst->NumArgs(); ++i) {
-            if (!IsEntryUniform(inst->Arg(i), depth + 1)) {
-                return false;
-            }
-        }
+    case IR::Opcode::SelectU64:
+    case IR::Opcode::SelectF32:
+    case IR::Opcode::PackUint2x32:
+    case IR::Opcode::UnpackUint2x32:
+    case IR::Opcode::CompositeConstructU32x2:
+    case IR::Opcode::CompositeConstructU32x3:
+    case IR::Opcode::CompositeConstructU32x4:
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::CompositeExtractU32x4:
+    case IR::Opcode::BitCastU32F32:
+    case IR::Opcode::BitCastF32U32:
+    case IR::Opcode::ConvertU64U32:
+    case IR::Opcode::ConvertU32U16:
+    case IR::Opcode::ConvertU16U32:
+    case IR::Opcode::ConvertU32U8:
+    case IR::Opcode::ConvertU8U32:
         return true;
     default:
         return false;
     }
+}
+
+enum class LaneDependency : u8 {
+    Uniform,
+    Lane,
+    Unsupported,
+};
+
+class LaneExpression {
+public:
+    LaneDependency Analyze(IR::Value value, u32 depth = 0) {
+        if (value.IsEmpty() || depth >= 64) {
+            return LaneDependency::Unsupported;
+        }
+        if (value.IsImmediate()) {
+            return LaneDependency::Uniform;
+        }
+        const auto* inst = value.TryInst();
+        if (!inst || !inst->GetParent() || !inst->GetParent()->ImmPredecessors().empty()) {
+            return LaneDependency::Unsupported;
+        }
+        if (const auto it = dependencies.find(inst); it != dependencies.end()) {
+            return it->second;
+        }
+        if (dependencies.size() >= 256 || !visiting.insert(inst).second) {
+            return LaneDependency::Unsupported;
+        }
+        auto result = LaneDependency::Uniform;
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::GetUserData:
+            break;
+        case IR::Opcode::LaneId:
+            result = LaneDependency::Lane;
+            break;
+        default:
+            if (!IsLaneReplayArithmetic(inst->GetOpcode())) {
+                result = LaneDependency::Unsupported;
+                break;
+            }
+            for (size_t i = 0; i < inst->NumArgs(); ++i) {
+                const auto dependency = Analyze(inst->Arg(i), depth + 1);
+                if (dependency == LaneDependency::Unsupported) {
+                    result = dependency;
+                    break;
+                }
+                if (dependency == LaneDependency::Lane) {
+                    result = dependency;
+                }
+            }
+            break;
+        }
+        visiting.erase(inst);
+        dependencies.emplace(inst, result);
+        return result;
+    }
+
+    IR::Value Replay(IR::Value value, const IR::U32& target, IR::Block& block,
+                     IR::Block::iterator point) {
+        const auto dependency = Analyze(value);
+        ASSERT(dependency != LaneDependency::Unsupported);
+        if (dependency == LaneDependency::Uniform) {
+            return value;
+        }
+        const auto* inst = value.Inst();
+        if (inst->GetOpcode() == IR::Opcode::LaneId) {
+            return target;
+        }
+        if (const auto it = replayed.find(inst); it != replayed.end()) {
+            return it->second;
+        }
+        // Recursively materialize dependencies first. The copy must be
+        // dominated by its new operands even when the read was not in entry.
+        std::vector<IR::Value> args;
+        args.reserve(inst->NumArgs());
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            args.push_back(Replay(inst->Arg(i), target, block, point));
+        }
+        auto* copy = &*block.PrependNewInst(point, *inst);
+        for (size_t i = 0; i < args.size(); ++i) {
+            copy->SetArg(i, args[i]);
+        }
+        return replayed.emplace(inst, IR::Value{copy}).first->second;
+    }
+
+private:
+    std::unordered_map<const IR::Inst*, LaneDependency> dependencies;
+    std::unordered_set<const IR::Inst*> visiting;
+    std::unordered_map<const IR::Inst*, IR::Value> replayed;
+};
+
+static bool TryEliminatePureExchange(IR::Inst& inst) {
+    const auto op = inst.GetOpcode();
+    LaneExpression proof;
+    const auto dependency = proof.Analyze(inst.Arg(0));
+    if (dependency == LaneDependency::Uniform) {
+        inst.ReplaceUsesWithAndRemove(inst.Arg(0));
+        return true;
+    }
+    if (dependency != LaneDependency::Lane ||
+        (op != IR::Opcode::ReadLane && op != IR::Opcode::Shuffle)) {
+        return false;
+    }
+    auto& block = *inst.GetParent();
+    const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+    IR::IREmitter ir{block, point};
+    // ReadLane and Shuffle take an absolute guest lane index. Recompute the
+    // pure expression even when that index belongs to the other host half.
+    // Do not use the current host lane ID to guess the guest high bit.
+    const IR::U32 index = ir.BitwiseAnd(IR::U32{inst.Arg(1)}, ir.Imm32(63));
+    inst.ReplaceUsesWithAndRemove(proof.Replay(inst.Arg(0), index, block, point));
+    return true;
 }
 
 using PhiMap = std::unordered_map<IR::Inst*, IR::Value>;
@@ -152,11 +313,12 @@ void ReadLaneEliminationPass(IR::Program& program) {
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             const auto op = inst.GetOpcode();
-            if (op != IR::Opcode::ReadLane && op != IR::Opcode::ReadFirstLane) {
+            if (op != IR::Opcode::ReadLane && op != IR::Opcode::ReadFirstLane &&
+                op != IR::Opcode::Shuffle && op != IR::Opcode::ShuffleXor &&
+                op != IR::Opcode::QuadBroadcast) {
                 continue;
             }
-            if (IsEntryUniform(inst.Arg(0))) {
-                inst.ReplaceUsesWith(inst.Arg(0));
+            if (TryEliminatePureExchange(inst)) {
                 continue;
             }
             if (op != IR::Opcode::ReadLane || !inst.Arg(1).IsImmediate()) {
