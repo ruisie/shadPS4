@@ -583,6 +583,11 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         buffer.used_types |= IR::Type::U64;
         inst.ReplaceUsesWith(ir.BufferAtomicCmpSwap(handle, address_qwords, inst.Arg(1), inst.Arg(2), {}));
         break;
+    case IR::Opcode::LoadSharedU8: {
+        inst.ReplaceUsesWith(ir.LoadBufferU8(handle, offset, {}));
+        buffer.used_types |= IR::Type::U8;
+        break;
+    }
     case IR::Opcode::LoadSharedU16: {
         inst.ReplaceUsesWith(ir.LoadBufferU16(handle, address_words, {}));
         buffer.used_types |= IR::Type::U16;
@@ -594,6 +599,12 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::LoadSharedU64: {
         inst.ReplaceUsesWith(ir.LoadBufferU64(handle, address_qwords, {}));
         buffer.used_types |= IR::Type::U64;
+        break;
+    }
+    case IR::Opcode::WriteSharedU8: {
+        ir.StoreBufferU8(handle, offset, IR::U8{inst.Arg(1)}, {});
+        inst.Invalidate();
+        buffer.used_types |= IR::Type::U8;
         break;
     }
     case IR::Opcode::WriteSharedU16: {
