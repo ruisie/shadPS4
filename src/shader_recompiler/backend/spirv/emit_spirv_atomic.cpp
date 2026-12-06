@@ -39,9 +39,9 @@ static Id SharedAtomicB32(EmitContext& ctx, Id offset, Id value, AtomicFunc atom
                           bool is_float = false) {
     const Id type = is_float ? ctx.F32[1] : ctx.U32[1];
     PointerType pointer_type = is_float ? PointerType::F32 : PointerType::U32;
-    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32);
+    const Id pointer = ctx.EmitSharedMemoryAccess(offset, pointer_type);
     const auto [scope, semantics]{SharedAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    return (ctx.*atomic_func)(type, pointer, scope, semantics, value);
 }
 
 // GCN INC/DEC wrap at the supplied unsigned limit, unlike SPIR-V
@@ -56,8 +56,8 @@ Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
     const auto retry = ctx.OpLabel();
     const auto done = ctx.OpLabel();
     // Private storage is per invocation and avoids an unresolved SSA backedge.
-    const auto expected_var = ctx.OpVariable(ctx.TypePointer(spv::StorageClass::Private, type),
-                                            spv::StorageClass::Private, zero);
+    const auto expected_var = ctx.DefineVariable(type, std::nullopt, spv::StorageClass::Private,
+                                                 zero);
     ctx.OpStore(expected_var, initial);
     ctx.OpBranch(header);
     ctx.AddLabel(header);
@@ -164,7 +164,7 @@ Id ImageAtomicB32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id va
                   AtomicFunc atomic_func, bool is_float = false) {
     const Id pointer{GetImageAtomicPointer(ctx, handle, coords, is_float)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    return (ctx.*atomic_func)(is_float ? ctx.F32[1] : ctx.U32[1], pointer, scope, semantics, value);
 }
 
 Id ImageAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
@@ -559,38 +559,61 @@ Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offse
     return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], scope, previous, first);
 }
 
-static Id FMinMaxFallback(EmitContext& ctx, Id ptr, Id value, bool is_min) {
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
-
-    const Id true_label{ctx.OpLabel()};
-    const Id false_label{ctx.OpLabel()};
-    const Id merge_label{ctx.OpLabel()};
-
-    const auto u32_value = ctx.OpBitcast(ctx.U32[1], value);
-    const auto sign_bit_set = ctx.OpINotEqual(
-        ctx.U1[1],
-        ctx.OpBitFieldUExtract(ctx.U32[1], u32_value, ctx.ConstU32(31u), ctx.ConstU32(1u)),
-        ctx.u32_zero_value);
-
-    ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-    ctx.OpBranchConditional(sign_bit_set, true_label, false_label);
-
-    ctx.AddLabel(true_label);
-    const Id sign_bit_set_atomic =
-        is_min ? ctx.OpAtomicUMax(ctx.U32[1], ptr, scope, semantics, u32_value)
-               : ctx.OpAtomicUMin(ctx.U32[1], ptr, scope, semantics, u32_value);
-    ctx.OpBranch(merge_label);
-
-    ctx.AddLabel(false_label);
-    const Id sign_bit_unset_atomic =
-        is_min ? ctx.OpAtomicSMin(ctx.U32[1], ptr, scope, semantics, u32_value)
-               : ctx.OpAtomicSMax(ctx.U32[1], ptr, scope, semantics, u32_value);
-    ctx.OpBranch(merge_label);
-
-    ctx.AddLabel(merge_label);
-    Id result =
-        ctx.OpPhi(ctx.U32[1], sign_bit_set_atomic, true_label, sign_bit_unset_atomic, false_label);
-    return ctx.OpBitcast(ctx.F32[1], result);
+// Compare float encodings instead of relying on the host denormal/NaN
+// mode. The monotonic unsigned key orders negative numbers in reverse,
+// positive numbers forward, and -0 before +0. A numeric operand wins over
+// NaN; if both are NaN, preserve and quiet the resident payload.
+static Id FMinMaxFallback(EmitContext& ctx, Id ptr, Id value, bool is_min,
+                          bool shared = false) {
+    const auto [scope, semantics] = shared ? SharedAtomicArgs(ctx) : BufferAtomicArgs(ctx);
+    const auto type = ctx.U32[1];
+    const auto incoming = ctx.OpBitcast(type, value);
+    const auto sign = ctx.ConstU32(0x80000000u);
+    const auto magnitude = ctx.ConstU32(0x7fffffffu);
+    const auto infinity = ctx.ConstU32(0x7f800000u);
+    const auto quiet = ctx.ConstU32(0x00400000u);
+    const auto is_nan = [&](Id bits) {
+        return ctx.OpUGreaterThan(ctx.U1[1], ctx.OpBitwiseAnd(type, bits, magnitude), infinity);
+    };
+    const auto key = [&](Id bits) {
+        const auto negative = ctx.OpINotEqual(ctx.U1[1],
+            ctx.OpBitwiseAnd(type, bits, sign), ctx.u32_zero_value);
+        return ctx.OpSelect(type, negative, ctx.OpNot(type, bits),
+                            ctx.OpBitwiseXor(type, bits, sign));
+    };
+    const auto incoming_nan = is_nan(incoming);
+    const auto incoming_key = key(incoming);
+    const auto initial = ctx.OpAtomicIAdd(type, ptr, scope, semantics, ctx.u32_zero_value);
+    const auto slot = ctx.DefineVariable(type, std::nullopt, spv::StorageClass::Private,
+                                         ctx.u32_zero_value);
+    ctx.OpStore(slot, initial);
+    const auto header = ctx.OpLabel();
+    const auto body = ctx.OpLabel();
+    const auto retry = ctx.OpLabel();
+    const auto done = ctx.OpLabel();
+    ctx.OpBranch(header);
+    ctx.AddLabel(header);
+    ctx.OpLoopMerge(done, retry, spv::LoopControlMask::MaskNone);
+    ctx.OpBranch(body);
+    ctx.AddLabel(body);
+    const auto old = ctx.OpLoad(type, slot);
+    const auto old_nan = is_nan(old);
+    const auto old_key = key(old);
+    const auto better = is_min ? ctx.OpULessThan(ctx.U1[1], incoming_key, old_key) :
+                                 ctx.OpUGreaterThan(ctx.U1[1], incoming_key, old_key);
+    const auto numeric = ctx.OpSelect(type, better, incoming, old);
+    const auto resident_nan = ctx.OpSelect(type, incoming_nan,
+                                            ctx.OpBitwiseOr(type, old, quiet), incoming);
+    const auto resident_number = ctx.OpSelect(type, incoming_nan, old, numeric);
+    const auto next = ctx.OpSelect(type, old_nan, resident_nan, resident_number);
+    const auto actual = ctx.OpAtomicCompareExchange(type, ptr, scope, semantics, semantics,
+                                                    next, old);
+    ctx.OpStore(slot, actual);
+    ctx.OpBranchConditional(ctx.OpIEqual(ctx.U1[1], actual, old), done, retry);
+    ctx.AddLabel(retry);
+    ctx.OpBranch(header);
+    ctx.AddLabel(done);
+    return ctx.OpBitcast(ctx.F32[1], actual);
 }
 
 static Id ImageAtomicFMinMax(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
@@ -637,7 +660,7 @@ static Id SharedAtomicFMinMax(EmitContext& ctx, Id offset, Id value, bool is_min
         return SharedAtomicB32(ctx, offset, value, atomic_fn, true);
     } else {
         const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
-        return FMinMaxFallback(ctx, ptr, value, is_min);
+        return FMinMaxFallback(ctx, ptr, value, is_min, true);
     }
 }
 
