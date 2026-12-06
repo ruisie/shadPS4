@@ -31,6 +31,47 @@ void* GetRip(void* ctx) {
 #endif
 }
 
+bool SkipWalkerRead(void* ctx, WalkerReadRegister reg, u8 length) {
+    if (!ctx || length == 0 || length > 15) {
+        return false;
+    }
+#if defined(_WIN32) && defined(ARCH_X86_64)
+    auto* state = static_cast<EXCEPTION_POINTERS*>(ctx)->ContextRecord;
+    if (reg == WalkerReadRegister::Rdi) {
+        state->Rdi = 0;
+    } else {
+        state->R10 = 0;
+    }
+    state->Rip += length;
+    return true;
+#elif defined(__APPLE__) && defined(ARCH_X86_64)
+    auto& state = static_cast<ucontext_t*>(ctx)->uc_mcontext->__ss;
+    if (reg == WalkerReadRegister::Rdi) {
+        state.__rdi = 0;
+    } else {
+        state.__r10 = 0;
+    }
+    state.__rip += length;
+    return true;
+#elif defined(__FreeBSD__) && defined(ARCH_X86_64)
+    auto& state = static_cast<ucontext_t*>(ctx)->uc_mcontext;
+    if (reg == WalkerReadRegister::Rdi) {
+        state.mc_rdi = 0;
+    } else {
+        state.mc_r10 = 0;
+    }
+    state.mc_rip += length;
+    return true;
+#elif defined(ARCH_X86_64)
+    auto& state = static_cast<ucontext_t*>(ctx)->uc_mcontext;
+    state.gregs[reg == WalkerReadRegister::Rdi ? REG_RDI : REG_R10] = 0;
+    state.gregs[REG_RIP] += length;
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool IsWriteError(void* ctx) {
 #if defined(_WIN32)
     return ((EXCEPTION_POINTERS*)ctx)->ExceptionRecord->ExceptionInformation[0] == 1;
