@@ -67,7 +67,7 @@ void EmitSetScc(EmitContext& ctx);
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset);
 Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index);
 Id EmitReadConstBufferDma(EmitContext& ctx, Id vsharp, Id index);
-Id EmitReadBufferDma(EmitContext& ctx, Id vsharp, Id byte_offset);
+Id EmitReadBufferDma(EmitContext& ctx, Id vsharp, Id byte_offset, u32 width);
 Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
 Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
 Id EmitLoadBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
