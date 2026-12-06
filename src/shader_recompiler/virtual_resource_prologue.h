@@ -21,10 +21,20 @@ struct ScalarMemorySnapshot {
 
 inline bool CaptureScalarWords(std::map<Mask, Word>& captured, Mask address,
                                std::span<const Word> words) {
+    if (address % sizeof(Word) || address >= BufferAddressLimit ||
+        words.size() > (BufferAddressLimit - address) / sizeof(Word))
+        return false;
+    // Preflight the whole interval: an overlapping inconsistent read must not
+    // leave a partially inserted snapshot behind.
+    auto current = address;
     for (const auto value : words) {
-        const auto [entry, inserted] = captured.try_emplace(address, value);
-        if (!inserted && entry->second != value)
+        const auto entry = captured.find(current);
+        if (entry != captured.end() && entry->second != value)
             return false;
+        current += sizeof(Word);
+    }
+    for (const auto value : words) {
+        captured.try_emplace(address, value);
         address += sizeof(Word);
     }
     return true;
@@ -347,7 +357,7 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
                 break;
             if (!result.CaptureImage({inst.b, *descriptor}, allow_image_variants))
                 return std::nullopt;
-            if (prepared)
+            if (prepared || inst.op != Op::ImageLoad2D)
                 break;
             ++wave.pc;
             continue;
@@ -361,9 +371,11 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             if (!result.CaptureBuffer({inst.b, *buffer, written}))
                 return std::nullopt;
             if (inst.op != Op::ScalarBufferRead) {
+                // Discovery reads initial guest storage, not the results of
+                // shader side effects. Let execution discover subsequent resources.
+                if (written)
+                    break;
                 if (prepared) {
-                    if (written)
-                        break;
                     const bool single = inst.op == Op::BufferRead32 ||
                                         (inst.op == Op::BufferTransfer &&
                                          (inst.imm & BufferTransferSubword));
@@ -378,6 +390,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             }
         }
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
+            if (IsGdsAccess(inst.op) && (inst.imm & GdsWrite))
+                break;
             if (prepared) {
                 if (Step(wave, code) != Status::Advanced)
                     break;
