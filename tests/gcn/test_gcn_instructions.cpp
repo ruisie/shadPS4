@@ -1189,6 +1189,71 @@ TEST_F(GcnTest, lds_wide_native_affine_admission) {
     }
 }
 
+TEST_F(GcnTest, native_sdwa_integer_bit_operations) {
+    using Shader::Gcn::SdwaDstUnused;
+    using Shader::Gcn::SdwaSelector;
+    auto runner = gcn_test::Runner::instance().value();
+    const auto ext = [](SdwaSelector src0, SdwaSelector src1, SdwaSelector dst,
+                        SdwaDstUnused unused, bool sext = false) {
+        return u64{1u | (u32(dst) << 8) | (u32(unused) << 11) | (u32(src0) << 16) |
+                   (u32(sext) << 19) | (u32(src1) << 24)}
+               << 32;
+    };
+    const auto unary = [](OpcodeVOP1 op) {
+        return u64{VOP1(op, VOperand8::V0, SOperand9::Sdwa).Get()};
+    };
+    const auto binary = [](OpcodeVOP2 op) {
+        return u64{VOP2(op, VOperand8::V0, SOperand9::Sdwa, VOperand8::V2).Get()};
+    };
+    using Sel = SdwaSelector;
+    using Unused = SdwaDstUnused;
+    struct Case {
+        u64 inst;
+        u32 a;
+        u32 b;
+        u32 expected;
+    };
+    const std::array cases{
+        Case{binary(OpcodeVOP2::V_BCNT_U32_B32) |
+                 ext(Sel::Byte2, Sel::Word0, Sel::Byte1, Unused::Preserve),
+             0x12ff5678u, 0x12340005u, 0xdead0defu},
+        Case{binary(OpcodeVOP2::V_BFM_B32) |
+                 ext(Sel::Byte0, Sel::Byte1, Sel::Dword, Unused::Pad),
+             0x12340004u, 0x43210500u, 0x1e0u},
+        Case{binary(OpcodeVOP2::V_MUL_I32_I24) |
+                 ext(Sel::Byte0, Sel::Byte1, Sel::Dword, Unused::Pad, true),
+             0x123400feu, 0x43210300u, 0xfffffffau},
+        Case{binary(OpcodeVOP2::V_MUL_U32_U24) |
+                 ext(Sel::Byte0, Sel::Byte1, Sel::Dword, Unused::Pad),
+             0x123400feu, 0x43210300u, 762u},
+        Case{unary(OpcodeVOP1::V_FFBL_B32) |
+                 ext(Sel::Byte2, Sel::Dword, Sel::Dword, Unused::Pad),
+             0x12805678u, 0u, 7u},
+        Case{unary(OpcodeVOP1::V_FFBH_U32) |
+                 ext(Sel::Byte2, Sel::Dword, Sel::Dword, Unused::Pad),
+             0x12805678u, 0u, 24u},
+        Case{unary(OpcodeVOP1::V_FFBH_I32) |
+                 ext(Sel::Byte2, Sel::Dword, Sel::Dword, Unused::Pad, true),
+             0x12805678u, 0u, 25u},
+        Case{unary(OpcodeVOP1::V_FFBH_I32) |
+                 ext(Sel::Byte2, Sel::Dword, Sel::Dword, Unused::Pad, true),
+             0x12ff5678u, 0u, 0xffffffffu},
+        Case{unary(OpcodeVOP1::V_FFBH_U32) |
+                 ext(Sel::Byte2, Sel::Dword, Sel::Dword, Unused::Pad),
+             0x12005678u, 0u, 0xffffffffu},
+        Case{unary(OpcodeVOP1::V_FFBL_B32) |
+                 ext(Sel::Byte2, Sel::Dword, Sel::Dword, Unused::Pad),
+             0x12005678u, 0u, 0xffffffffu},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.inst);
+        const auto result = runner->run<u32>(TranslateToSpirv(test.inst),
+                                             std::array{0xdeadbeefu, test.a, test.b, 0u});
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, test.expected);
+    }
+}
+
 TEST_F(GcnTest, lds_wide_native_cfg_admission) {
     using namespace Shader;
     // Definitions in the first block, address calculation in the second,

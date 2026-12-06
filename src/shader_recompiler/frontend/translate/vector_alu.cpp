@@ -58,6 +58,37 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     case Opcode::V_BFREV_B32:
         result = ir.BitReverse(read(a));
         break;
+    case Opcode::V_FFBL_B32:
+        result = ir.FindILsb(read(a));
+        break;
+    case Opcode::V_FFBH_U32:
+    case Opcode::V_FFBH_I32: {
+        const IR::U32 src = read(a);
+        const bool signed_msb = inst.opcode == Opcode::V_FFBH_I32;
+        const IR::U32 msb = signed_msb ? ir.FindSMsb(src) : ir.FindUMsb(src);
+        const IR::U32 sentinel = ir.Imm32(~0u);
+        const IR::U1 found = ir.INotEqual(msb, sentinel);
+        result = IR::U32{ir.Select(found, ir.ISub(ir.Imm32(31u), msb), sentinel)};
+        break;
+    }
+    case Opcode::V_BCNT_U32_B32:
+        result = ir.IAdd(ir.BitCount(read(a)), read(b));
+        break;
+    case Opcode::V_BFM_B32: {
+        const IR::U32 width = shift_count(a);
+        const IR::U32 offset = shift_count(b);
+        const IR::U32 ones = ir.ISub(ir.ShiftLeftLogical(ir.Imm32(1u), width), ir.Imm32(1u));
+        result = ir.ShiftLeftLogical(ones, offset);
+        break;
+    }
+    case Opcode::V_MUL_I32_I24:
+    case Opcode::V_MUL_U32_U24: {
+        const bool is_signed = inst.opcode == Opcode::V_MUL_I32_I24;
+        const IR::U32 lhs = ir.BitFieldExtract(read(a), ir.Imm32(0u), ir.Imm32(24u), is_signed);
+        const IR::U32 rhs = ir.BitFieldExtract(read(b), ir.Imm32(0u), ir.Imm32(24u), is_signed);
+        result = ir.IMul(lhs, rhs);
+        break;
+    }
     case Opcode::V_AND_B32:
         result = IR::U32{ir.BitwiseAnd(read(a), read(b))};
         break;

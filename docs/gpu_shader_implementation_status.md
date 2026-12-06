@@ -450,8 +450,10 @@ the normal Dispatch and DispatchIndirect entry points.
 
 Native Draw and Dispatch also lower SDWA for register-based `V_MOV_B32`,
 `V_NOT_B32`, `V_BFREV_B32`, `V_AND_B32`, `V_OR_B32`, `V_XOR_B32`,
-32-bit shifts in either operand order, and signed and unsigned minimum
-and maximum. The typed IR extracts the source fields, masks the shift
+32-bit shifts in either operand order, signed and unsigned minimum and
+maximum, first-set-bit searches, population count plus addend, bit mask
+construction and signed/unsigned 24-bit multiplication. The additional
+integer forms have native SPIR-V execution test cases. The typed IR extracts the source fields, masks the shift
 count to five bits and implements PAD, SEXT and PRESERVE
 for the destination with ordinary integer operations. These operations
 are lane-local and execute in the original graphics stage without a
