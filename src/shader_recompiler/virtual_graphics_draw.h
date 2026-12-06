@@ -221,10 +221,11 @@ inline PatchDrawPlan BuildPatchDraw(const TriangleDrawInput& input, Word control
     return result;
 }
 
-// Each stage owns a bounded, immutable GPU-visible resource snapshot.
+// Guest resources remain private until the complete draw succeeds.
 struct ReadOnlyBufferSet {
     std::span<const Gpu::RawBinding> bindings;
     std::span<const Word> storage;
+    std::span<Word> image_updates{};
 
     bool Valid() const {
         if (bindings.empty())
@@ -232,10 +233,23 @@ struct ReadOnlyBufferSet {
         if (storage.empty() || storage.size() > 1024 * 1024 ||
             !Gpu::RawBindingsFit(bindings, storage.size()))
             return false;
-        return std::ranges::none_of(bindings, [](const auto& b) {
-            return b.kind == Virtual::ResourceKind::ImageWriteLow ||
-                   b.kind == Virtual::ResourceKind::ImageWriteHigh;
-        });
+        using Kind = Virtual::ResourceKind;
+        for (const auto& b : bindings) {
+            if (b.kind != Kind::ImageWriteLow && b.kind != Kind::ImageWriteHigh)
+                continue;
+            if (image_updates.data() != storage.data() || image_updates.size() != storage.size() ||
+                b.count < 2 || (b.kind == Kind::ImageWriteHigh && b.sgpr < 4))
+                return false;
+            const bool low = b.kind == Kind::ImageWriteLow;
+            const Word other_sgpr = low ? b.sgpr + 4 : b.sgpr - 4;
+            const auto other_kind = low ? Kind::ImageWriteHigh : Kind::ImageWriteLow;
+            if (std::ranges::none_of(bindings, [&](const auto& peer) {
+                    return peer.kind == other_kind && peer.sgpr == other_sgpr &&
+                           b.first == peer.first && b.count == peer.count;
+                }))
+                return false;
+        }
+        return true;
     }
 
     // Only explicitly private output surfaces may change. Validate every
@@ -249,19 +263,34 @@ struct ReadOnlyBufferSet {
                    b.kind == Virtual::ResourceKind::GeometryStream ||
                    b.kind == Virtual::ResourceKind::PatchMemory;
         };
+        const auto image = [](const auto& b) {
+            return b.kind == Virtual::ResourceKind::ImageWriteLow;
+        };
         std::vector<const Gpu::RawBinding*> surfaces;
         std::size_t count = 0;
         for (const auto& binding : bindings) {
-            if (!writable(binding))
+            if (!writable(binding) && !image(binding))
                 continue;
-            if (binding.count < 2 || binding.count > output.size() - count)
+            if (binding.count < 2 || (!image(binding) && binding.count > output.size() - count))
                 return false;
-            for (const auto& other : bindings)
-                if (&binding != &other && other.first < binding.first + binding.count &&
-                    binding.first < other.first + other.count)
+            bool already_present = false;
+            for (const auto& other : bindings) {
+                if (&binding == &other || other.first >= binding.first + binding.count ||
+                    binding.first >= other.first + other.count)
+                    continue;
+                if (!image(binding) || !Virtual::IsImageSnapshot(other.kind) ||
+                    binding.first != other.first || binding.count != other.count)
                     return false;
-            surfaces.push_back(&binding);
-            count += binding.count;
+            }
+            if (image(binding)) {
+                already_present = std::ranges::any_of(surfaces, [&](const auto* surface) {
+                    return surface->first == binding.first;
+                });
+            } else {
+                count += binding.count;
+            }
+            if (!already_present)
+                surfaces.push_back(&binding);
         }
         if (count != output.size())
             return false;
@@ -276,6 +305,12 @@ struct ReadOnlyBufferSet {
         }
         if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
             return false;
+        for (const auto* surface : surfaces) {
+            if (image(*surface)) {
+                const auto words = actual.subspan(surface->first + 2, surface->count - 2);
+                std::ranges::copy(words, image_updates.begin() + surface->first + 2);
+            }
+        }
         cursor = 0;
         for (const auto& binding : bindings) {
             if (!writable(binding))
@@ -377,7 +412,8 @@ inline LocalMemoryAccess FragmentLocalMemory(const FragmentStage& stage) {
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
                                    FragmentExportLayout exports = {}, bool allow_reads = false,
                                    LocalMemoryAccess local = LocalMemoryAccess::None,
-                                   bool factor_export = false, bool geometry = false) {
+                                   bool factor_export = false, bool geometry = false,
+                                   bool allow_image_writes = false) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
@@ -415,6 +451,9 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             break;
         case Op::ImageStore2D:
         case Op::ImageAtomic2D:
+            if (!fragment || !allow_image_writes)
+                return false;
+            break;
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
         case Op::BufferAtomic64:
@@ -495,10 +534,16 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         if (inst.op == Op::TessFactorStore &&
             !resources.Contains(inst.b, Virtual::ResourceKind::TessFactors))
             return false;
-        if (inst.op == Op::ImageLoad2D &&
-            (!resources.Contains(inst.b, Virtual::ResourceKind::ImageLow) ||
-             !resources.Contains(inst.b + 4, Virtual::ResourceKind::ImageHigh)))
-            return false;
+        if (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D ||
+            inst.op == Op::ImageAtomic2D) {
+            using Kind = Virtual::ResourceKind;
+            const bool writable = resources.Contains(inst.b, Kind::ImageWriteLow) &&
+                                  resources.Contains(inst.b + 4, Kind::ImageWriteHigh);
+            const bool readable = resources.Contains(inst.b, Kind::ImageLow) &&
+                                  resources.Contains(inst.b + 4, Kind::ImageHigh);
+            if (!writable && (inst.op != Op::ImageLoad2D || !readable))
+                return false;
+        }
         if (Virtual::IsGdsAccess(inst.op) &&
             !resources.Contains(0, Virtual::ResourceKind::GdsSnapshot))
             return false;
@@ -667,7 +712,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                     std::size_t framebuffer_size, Backend& backend,
                                     std::vector<Fragment::OrderedSampleEvent>& events,
                                     Word& quad_count, DrawLimits limits) {
-    if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs)) ||
+    if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
+                                false, !fs.resources.image_updates.empty()) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
@@ -1225,7 +1271,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read) ||
         !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true) ||
-        !ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs)) ||
+        !ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
+                                false, !fs.resources.image_updates.empty()) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};

@@ -979,7 +979,7 @@ private:
             (atomic ? (inst.imm > 31 || static_cast<Word>(fn) > 10)
                     : (inst.imm != 1 && inst.imm != 15)))
             return Status::InvalidProgram;
-        const Mask active = wave.exec;
+        const Mask active = wave.exec & wave.export_lanes;
         if (!active) {
             ++wave.pc;
             return Status::Advanced;
