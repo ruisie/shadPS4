@@ -151,6 +151,7 @@ enum class Op : std::uint8_t {
     FloatClass,
     BufferAtomic64,
     ScalarMemoryRead,
+    Float16Alu,
 };
 enum class AluFunction : unsigned {
     AddU,
@@ -987,6 +988,33 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                                                       fn == 0 ? p0 : s.vgpr[i.dst][lane], mode);
             s.SetVector(i.dst, lane, value);
         }
+        return next();
+    }
+    case Op::Float16Alu: {
+        const auto function = static_cast<Float16::Function>(i.imm & 7u);
+        const auto kind = (i.imm & 8u) ? OperandKind::Scalar : OperandKind::Vector;
+        const Word mode = (i.imm >> 4) & 15u;
+        if (i.imm >= 256 || function > Float16::Function::Max || !vr(i.dst) || !vr(i.b) ||
+            !OperandValid(kind, i.a))
+            return Status::InvalidProgram;
+        if (!active)
+            return next();
+        if (!OperandDefined(s, kind, i.a, active) || !vd(i.b, active) || !vd(i.dst, active))
+            return Status::UndefinedInput;
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word a = ReadOperand(s, kind, i.a, lane);
+            const Word b = s.vgpr[i.b][lane];
+            if (!Float16::Finite(a) || !Float16::Finite(b))
+                return Status::UndefinedInput;
+            values[lane] = (s.vgpr[i.dst][lane] & 0xffff0000u) |
+                           Float16::Evaluate(function, a, b, mode);
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, values[lane]);
         return next();
     }
     case Op::FloatCompare:

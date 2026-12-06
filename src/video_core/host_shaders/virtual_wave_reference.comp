@@ -46,6 +46,7 @@ const uint IMAGE_STORE_2D = 59u, IMAGE_ATOMIC_2D = 60u, PATCH_MEMORY_TRANSFER = 
 const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, FLOAT64_CONVERT = 65u, FLOAT64_FMA = 66u, DPP_ALU = 67u, SDWA_ALU = 68u, FLOAT64_DIVIDE = 69u;
 const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u, FLOAT_CLASS = 74u;
 const uint BUFFER_ATOMIC64 = 75u, SCALAR_MEMORY_READ = 76u;
+const uint FLOAT16_ALU = 77u;
 const uint SCALAR_READABLE = 1u << 16u;
 const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
@@ -2037,6 +2038,121 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     return ADVANCED;
 }
 
+uint fp16_round(uint sign_bit, int exponent, uint significand, uint mode) {
+    if (exponent < 1) {
+        significand = fp_jam(significand, uint(1 - exponent));
+        exponent = 1;
+    }
+    uint rounding = mode & 3u;
+    bool away = rounding == (sign_bit != 0u ? 2u : 1u);
+    uint remainder = significand & 7u, rounded = significand >> 3u;
+    bool nearest = rounding == 0u && (remainder > 4u ||
+                   (remainder == 4u && (rounded & 1u) != 0u));
+    rounded += uint(nearest || (away && remainder != 0u));
+    if (rounded >= 2048u) {
+        rounded >>= 1u;
+        ++exponent;
+    }
+    if (exponent >= 31) return sign_bit | (away || rounding == 0u ? 0x7c00u : 0x7bffu);
+    if (exponent == 1 && rounded < 1024u)
+        return sign_bit | ((mode & 8u) != 0u ? rounded : 0u);
+    return sign_bit | (uint(exponent) << 10u) | (rounded & 1023u);
+}
+
+uint fp16_add(uint a, uint b, uint mode) {
+    if ((a & 0x7fffu) < (b & 0x7fffu)) {
+        uint temp = a;
+        a = b;
+        b = temp;
+    }
+    uint sign_bit = a & 0x8000u;
+    uint field_a = (a >> 10u) & 31u, field_b = (b >> 10u) & 31u;
+    int exponent = int(max(1u, field_a)), exponent_b = int(max(1u, field_b));
+    uint sig_a = ((a & 1023u) | (field_a != 0u ? 1024u : 0u)) << 3u;
+    uint sig_b = ((b & 1023u) | (field_b != 0u ? 1024u : 0u)) << 3u;
+    uint aligned = fp_jam(sig_b, uint(exponent - exponent_b));
+    if ((b & 0x8000u) == sign_bit) {
+        sig_a += aligned;
+        if (sig_a >= 16384u) {
+            sig_a = fp_jam(sig_a, 1u);
+            ++exponent;
+        }
+    } else {
+        sig_a -= aligned;
+        if (sig_a == 0u) return (mode & 3u) == 2u ? 0x8000u : 0u;
+        while (exponent > 1 && sig_a < 8192u) {
+            sig_a <<= 1u;
+            --exponent;
+        }
+    }
+    return fp16_round(sign_bit, exponent, sig_a, mode);
+}
+
+void fp16_normalize(uint half_bits, out uint significand, out int exponent) {
+    uint field = (half_bits >> 10u) & 31u, fraction = half_bits & 1023u;
+    if (field != 0u) {
+        significand = fraction | 1024u;
+        exponent = int(field);
+    } else {
+        int shift = 10 - findMSB(fraction);
+        significand = fraction << uint(shift);
+        exponent = 1 - shift;
+    }
+}
+
+uint fp16_mul(uint a, uint b, uint mode) {
+    uint sign_bit = (a ^ b) & 0x8000u;
+    if ((a & 0x7fffu) == 0u || (b & 0x7fffu) == 0u) return sign_bit;
+    uint sig_a, sig_b;
+    int exp_a, exp_b;
+    fp16_normalize(a, sig_a, exp_a);
+    fp16_normalize(b, sig_b, exp_b);
+    uint product = sig_a * sig_b;
+    bool carry = product >= 0x200000u;
+    return fp16_round(sign_bit, exp_a + exp_b - 15 + int(carry),
+                      fp_jam(product, carry ? 8u : 7u), mode);
+}
+
+uint fp16_flush(uint value, bool keep_denormals) {
+    return keep_denormals || (value & 0x7c00u) != 0u ? value : value & 0x8000u;
+}
+
+uint fp16_eval(uint fn, uint a, uint b, uint mode) {
+    a = fp16_flush(a & 0xffffu, (mode & 4u) != 0u);
+    b = fp16_flush(b & 0xffffu, (mode & 4u) != 0u);
+    if (fn == 0u) return fp16_add(a, b, mode);
+    if (fn == 1u) return fp16_add(a, b ^ 0x8000u, mode);
+    if (fn == 2u) return fp16_mul(a, b, mode);
+    uint order_a = (a & 0x8000u) != 0u ? a ^ 0xffffu : a | 0x8000u;
+    uint order_b = (b & 0x8000u) != 0u ? b ^ 0xffffu : b | 0x8000u;
+    uint value = ((order_a < order_b) == (fn == 3u)) ? a : b;
+    return fp16_flush(value, (mode & 8u) != 0u);
+}
+
+uint step_float16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint fn = imm.x & 7u, kind = (imm.x & 8u) != 0u ? 1u : 2u;
+    uint mode = (imm.x >> 4u) & 15u;
+    if (imm.y != 0u || imm.x >= 256u || fn > 4u || dst >= 256u || b >= 256u ||
+        !valid_operand(kind, a, true))
+        return INVALID;
+    if (empty_mask(mask)) return ADVANCED;
+    if (!defined_operand(base, kind, a, mask) || !defined_mask(base, b, mask) ||
+        !defined_mask(base, dst, mask))
+        return UNDEFINED_INPUT;
+    uint values[64];
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(mask, lane)) continue;
+        uint lhs = read_operand(base, kind, a, lane, mask);
+        uint rhs = read_v(base, b, lane);
+        if ((lhs & 0x7c00u) == 0x7c00u || (rhs & 0x7c00u) == 0x7c00u)
+            return UNDEFINED_INPUT;
+        values[lane] = (read_v(base, dst, lane) & 0xffff0000u) | fp16_eval(fn, lhs, rhs, mode);
+    }
+    for (uint lane = 0u; lane < 64u; ++lane)
+        if (lane_set(mask, lane)) write_v(base, dst, lane, values[lane]);
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -2049,6 +2165,11 @@ uint step_wave(uint w) {
     // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
+        if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
+    if (op == FLOAT16_ALU) {
+        uint status = step_float16(base, exec_mask, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
         return status;
     }
@@ -3340,7 +3461,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 73u || buffer_count > 32u ||
+    if (params.version != 74u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

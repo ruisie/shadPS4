@@ -394,6 +394,15 @@ virtual Compute under the existing dispatch admission rules. Graphics stage
 helper admission and native EXEC transitions still require guest coverage
 and side-effect contracts.
 
+## Finite binary16 arithmetic
+
+ABI 74 adds virtual VOP2 add, subtract, multiply, minimum, and maximum for
+defined register operands. Both kernels use the stage's FP16/FP64 mode bits
+and round the binary16 result directly with integer significands. The
+destination keeps its upper half under the existing VOP2 register contract.
+Nonfinite operands, output modifiers, DPP, and SDWA on these operations
+still require fallback.
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

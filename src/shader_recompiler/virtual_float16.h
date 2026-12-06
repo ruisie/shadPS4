@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <utility>
 
 namespace Shader::Virtual::Float16 {
 
@@ -15,6 +16,124 @@ enum class Rounding : Word {
     TowardNegative,
     TowardZero,
 };
+
+enum class Function : Word { Add, Sub, Mul, Min, Max };
+
+constexpr Word Sign = 0x8000u;
+constexpr Word Infinity = 0x7c00u;
+constexpr Word Hidden = 0x400u;
+constexpr Word Fraction = Hidden - 1;
+
+constexpr bool Finite(Word half) {
+    return (half & Infinity) != Infinity;
+}
+
+constexpr Word Flush(Word half, bool keep_denormals) {
+    return keep_denormals || (half & Infinity) ? half : half & Sign;
+}
+
+constexpr Word ShiftJam(Word value, unsigned shift) {
+    if (shift == 0)
+        return value;
+    if (shift >= 32)
+        return Word{value != 0};
+    return (value >> shift) | Word{(value << (32 - shift)) != 0};
+}
+
+constexpr Word RoundPack(Word sign, int exponent, Word significand, Word mode) {
+    if (exponent < 1) {
+        significand = ShiftJam(significand, static_cast<unsigned>(1 - exponent));
+        exponent = 1;
+    }
+    const auto rounding = static_cast<Rounding>(mode & 3u);
+    const bool away =
+        rounding == (sign ? Rounding::TowardNegative : Rounding::TowardPositive);
+    const Word remainder = significand & 7u;
+    Word rounded = significand >> 3;
+    if ((rounding == Rounding::NearestEven &&
+         (remainder > 4 || (remainder == 4 && (rounded & 1)))) ||
+        (away && remainder))
+        ++rounded;
+    if (rounded >= 2 * Hidden) {
+        rounded >>= 1;
+        ++exponent;
+    }
+    if (exponent >= 31)
+        return sign | ((away || rounding == Rounding::NearestEven) ? Infinity : Infinity - 1);
+    if (exponent == 1 && rounded < Hidden)
+        return sign | ((mode & 8u) ? rounded : 0);
+    return sign | (static_cast<Word>(exponent) << 10) | (rounded & Fraction);
+}
+
+constexpr Word Add(Word a, Word b, Word mode) {
+    if ((a & ~Sign) < (b & ~Sign))
+        std::swap(a, b);
+    const Word sign = a & Sign;
+    const Word field_a = (a & Infinity) >> 10;
+    const Word field_b = (b & Infinity) >> 10;
+    int exponent = field_a ? static_cast<int>(field_a) : 1;
+    const int exponent_b = field_b ? static_cast<int>(field_b) : 1;
+    Word sig_a = ((a & Fraction) | (field_a ? Hidden : 0)) << 3;
+    const Word sig_b = ((b & Fraction) | (field_b ? Hidden : 0)) << 3;
+    const Word aligned = ShiftJam(sig_b, static_cast<unsigned>(exponent - exponent_b));
+    if ((b & Sign) == sign) {
+        sig_a += aligned;
+        if (sig_a >= (2 * Hidden << 3)) {
+            sig_a = ShiftJam(sig_a, 1);
+            ++exponent;
+        }
+    } else {
+        sig_a -= aligned;
+        if (sig_a == 0)
+            return (mode & 3u) == static_cast<Word>(Rounding::TowardNegative) ? Sign : 0;
+        while (exponent > 1 && sig_a < (Hidden << 3)) {
+            sig_a <<= 1;
+            --exponent;
+        }
+    }
+    return RoundPack(sign, exponent, sig_a, mode);
+}
+
+constexpr Word Mul(Word a, Word b, Word mode) {
+    const Word sign = (a ^ b) & Sign;
+    if (!(a & ~Sign) || !(b & ~Sign))
+        return sign;
+    const auto normalize = [](Word value) {
+        const Word field = (value & Infinity) >> 10;
+        const Word fraction = value & Fraction;
+        if (field)
+            return std::pair{fraction | Hidden, static_cast<int>(field)};
+        const int shift = 11 - static_cast<int>(std::bit_width(fraction));
+        return std::pair{fraction << shift, 1 - shift};
+    };
+    const auto [sig_a, exp_a] = normalize(a);
+    const auto [sig_b, exp_b] = normalize(b);
+    const Word product = sig_a * sig_b;
+    const bool carry = product >= 2 * Hidden * Hidden;
+    return RoundPack(sign, exp_a + exp_b - 15 + static_cast<int>(carry),
+                     ShiftJam(product, carry ? 8 : 7), mode);
+}
+
+constexpr Word Evaluate(Function function, Word a, Word b, Word mode) {
+    a = Flush(a & 0xffffu, mode & 4u);
+    b = Flush(b & 0xffffu, mode & 4u);
+    switch (function) {
+    case Function::Add:
+        return Add(a, b, mode);
+    case Function::Sub:
+        return Add(a, b ^ Sign, mode);
+    case Function::Mul:
+        return Mul(a, b, mode);
+    case Function::Min:
+    case Function::Max: {
+        const auto key = [](Word half) { return half & Sign ? half ^ 0xffffu : half | Sign; };
+        const bool less = key(a) < key(b);
+        const Word value = (less == (function == Function::Min)) ? a : b;
+        return Flush(value, mode & 8u);
+    }
+    }
+    return 0;
+}
 
 constexpr Word ToFloatBits(Word half) {
     const Word sign = (half & 0x8000u) << 16;
