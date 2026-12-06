@@ -667,6 +667,44 @@ static std::optional<VirtualFetchCode> ReadVirtualFetchCode(VAddr address, u32 r
     return std::nullopt;
 }
 
+template <typename ReadWords>
+static std::optional<Shader::Virtual::ResourcePrologue> CaptureVertexDescriptors(
+    const Shader::Virtual::CompileResult& program, const Shader::Replay::VertexStage& vertex,
+    std::span<const Shader::Replay::VertexInvocation> invocations,
+    const Shader::Virtual::ResourcePrologue& uniform, ReadWords&& read_words) {
+    namespace V = Shader::Virtual;
+    namespace R = Shader::Replay;
+    std::map<V::Mask, u32> captured;
+    for (const auto& memory : uniform.memory) {
+        if (!V::CaptureScalarWords(captured, memory.address, memory.words))
+            return std::nullopt;
+    }
+    const auto read_once = [&](VAddr address, std::span<u32> words) {
+        return V::ReadCapturedScalarWords(captured, address, words) ||
+               (read_words(address, words) && V::CaptureScalarWords(captured, address, words));
+    };
+    V::ResourcePrologue result{};
+    while (!invocations.empty()) {
+        const auto lanes = R::NextVertexWave(invocations);
+        const auto group = R::PrepareVertexWave(lanes, vertex);
+        if (!group)
+            return std::nullopt;
+        auto bindings = V::DiscoverResourcePrologue(program.code, vertex.user_data, read_once, true,
+                                                    &group->Waves()[0]);
+        if (!bindings || !bindings->CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
+            !bindings->CompleteImages(program.image_mask) || !result.CaptureBindings(*bindings, true))
+            return std::nullopt;
+        invocations = invocations.subspan(lanes.size());
+    }
+    result.sgpr = uniform.sgpr;
+    result.defined = uniform.defined;
+    result.memory = V::PackScalarSnapshots(captured);
+    if (!result.CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
+        !result.CompleteImages(program.image_mask))
+        return std::nullopt;
+    return result;
+}
+
 bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                     const VirtualIndirectDraw* indirect) {
     namespace V = Shader::Virtual;
@@ -1797,16 +1835,29 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     constexpr u64 max_snapshot_bytes = 4 * 1024 * 1024;
     std::vector<u32> gds_snapshot;
     const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
-                              Snapshot& result, u64 max_bytes, bool fragment_stage = false) {
+                              Snapshot& result, u64 max_bytes, bool fragment_stage = false,
+                              const R::VertexStage* vertex_stage = nullptr,
+                              std::span<const R::VertexInvocation> invocations = {}) {
         if (program.write_image_mask && !fragment_stage)
             return false;
-        auto prologue = V::DiscoverResourcePrologue(
-            program.code, user_data, [&](VAddr address, std::span<u32> words) {
-                return std::ranges::none_of(planes, [&](const auto& plane) {
-                           return plane_overlaps(address, words.size_bytes(), plane);
-                       }) &&
-                       ReadVirtualShaderMemory(address, words);
-            }, true);
+        const auto read_memory = [&](VAddr address, std::span<u32> words) {
+            return std::ranges::none_of(planes, [&](const auto& plane) {
+                       return plane_overlaps(address, words.size_bytes(), plane);
+                   }) &&
+                   ReadVirtualShaderMemory(address, words);
+        };
+        auto prologue = V::DiscoverResourcePrologue(program.code, user_data, read_memory, true);
+        if (prologue && !prologue->reached_end && vertex_stage && !invocations.empty() &&
+            (program.buffer_mask || program.image_mask) &&
+            std::ranges::any_of(program.code, [](const auto& inst) {
+                return inst.op == V::Op::ScalarMemoryRead || inst.op == V::Op::ScalarBufferRead ||
+                       inst.op == V::Op::ReadFirstLane || inst.op == V::Op::ReadLane;
+            })) {
+            auto wave_bindings = CaptureVertexDescriptors(program, *vertex_stage, invocations,
+                                                           *prologue, read_memory);
+            if (wave_bindings)
+                prologue = std::move(wave_bindings);
+        }
         if (!prologue || !prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
             !prologue->CompleteImages(program.image_mask) ||
             prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 +
@@ -2256,14 +2307,16 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         for (auto& draw : subdraws) {
             auto stage = vertex;
             stage.user_data = std::span{draw.user_data}.first(vertex_user.size());
-            if (!snapshot(vs, stage.user_data, draw.buffers, remaining))
+            if (!snapshot(vs, stage.user_data, draw.buffers, remaining, false, &stage,
+                          draw.plan.vertices))
                 return false;
             remaining -= draw.buffers.storage.size() * sizeof(u32);
             stage.resources = {draw.buffers.bindings, draw.buffers.storage};
             submissions.push_back({draw.plan, stage});
         }
     } else {
-        if (!snapshot(vs, vertex.user_data, vertex_buffers, max_snapshot_bytes))
+        if (!snapshot(vs, vertex.user_data, vertex_buffers, max_snapshot_bytes, false,
+                      tessellated ? nullptr : &vertex, plan.vertices))
             return false;
         vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
     }

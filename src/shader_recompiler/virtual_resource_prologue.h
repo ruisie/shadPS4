@@ -87,6 +87,16 @@ struct ResourcePrologue {
         return true;
     }
 
+    bool CaptureBindings(const ResourcePrologue& other, bool allow_image_variants) {
+        for (const auto& image : other.images)
+            if (!CaptureImage(image, allow_image_variants))
+                return false;
+        for (const auto& buffer : other.buffers)
+            if (!CaptureBuffer(buffer))
+                return false;
+        return true;
+    }
+
     bool CompleteBuffers(Word mask, Word write_mask) {
         if (reached_end)
             return true;
@@ -234,16 +244,17 @@ inline bool ResolveScalarBufferPrologueRead(const WaveState& wave, const Instruc
     return true;
 }
 
-// Evaluate only the invocation-independent portion of the shader.
-// The GPU replays the original code against the captured guest addresses.
+// With prepared inputs, use the actual Wave64 masks and stop at effects that
+// can change guest resources. The shader still runs on the normal replay path.
 template <typename ReadMemory>
 std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruction> code,
                                                         std::span<const Word> user_data,
                                                         ReadMemory read_memory,
-                                                        bool allow_image_variants = false) {
+                                                        bool allow_image_variants = false,
+                                                        const WaveState* prepared = nullptr) {
     if (user_data.size() > ScalarRegisters)
         return std::nullopt;
-    WaveState wave{1};
+    WaveState wave = prepared ? *prepared : WaveState{1};
     for (Word s = 0; s < user_data.size(); ++s)
         wave.SetScalar(s, user_data[s]);
     ResourcePrologue result{};
@@ -256,6 +267,13 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             result.reached_end = true;
             break;
         }
+        if (prepared && !wave.exec &&
+            ((UsesRawBuffer(inst.op) && inst.op != Op::ScalarBufferRead) ||
+             inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D ||
+             inst.op == Op::ImageAtomic2D)) {
+            ++wave.pc;
+            continue;
+        }
         if (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D ||
             inst.op == Op::ImageAtomic2D) {
             const auto descriptor = ResourcePrologue::ReadRegisters<8>(
@@ -264,6 +282,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
                 break;
             if (!result.CaptureImage({inst.b, *descriptor}, allow_image_variants))
                 return std::nullopt;
+            if (prepared)
+                break;
             ++wave.pc;
             continue;
         }
@@ -278,11 +298,26 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             if (!result.CaptureBuffer({inst.b, *buffer, written}))
                 return std::nullopt;
             if (inst.op != Op::ScalarBufferRead) {
+                if (prepared) {
+                    if (written)
+                        break;
+                    const Word width =
+                        inst.op == Op::BufferRead32 ? 1u : 1u + ((inst.imm >> 13) & 3u);
+                    if (inst.dst > VectorRegisters - width)
+                        return std::nullopt;
+                    for (Word k = 0; k < width; ++k)
+                        wave.vector_defined[inst.dst + k] &= ~wave.exec;
+                }
                 ++wave.pc;
                 continue;
             }
         }
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
+            if (prepared) {
+                if (Step(wave, code) != Status::Advanced)
+                    break;
+                continue;
+            }
             if (SkipsInvocationEffects(inst.op) ||
                 (inst.op == Op::SpecialMove && inst.dst >= 256)) {
                 if ((inst.op == Op::VectorCompare || inst.op == Op::FloatCompare) && inst.dst) {
@@ -378,13 +413,8 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
             combined = std::move(discovered);
             continue;
         }
-        for (const auto& image : discovered->images) {
-            if (!combined->CaptureImage(image, true))
-                return std::nullopt;
-        }
-        for (const auto& binding : discovered->buffers)
-            if (!combined->CaptureBuffer(binding))
-                return std::nullopt;
+        if (!combined->CaptureBindings(*discovered, true))
+            return std::nullopt;
     }
     combined->memory = PackScalarSnapshots(captured);
     return combined;

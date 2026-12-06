@@ -557,6 +557,14 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
     return true;
 }
 
+inline std::span<const VertexInvocation> NextVertexWave(std::span<const VertexInvocation> input) {
+    const auto window = input.first(std::min<std::size_t>(input.size(), Virtual::Width));
+    const auto end = std::ranges::find_if(window, [&](const auto& invocation) {
+        return invocation.identity != window.front().identity;
+    });
+    return window.first(end - window.begin());
+}
+
 inline std::optional<WorkgroupState> PrepareVertexWave(
     std::span<const VertexInvocation> invocations, const VertexStage& stage) {
     if (invocations.empty() || invocations.size() > Virtual::Width || stage.user_data.size() > 16 ||
@@ -986,12 +994,8 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
     outputs.reserve(plan.vertices.size());
     Word waves = 0;
     while (outputs.size() < plan.vertices.size()) {
-        const auto first = outputs.size();
-        Word count = 1;
-        while (count < Virtual::Width && first + count < plan.vertices.size() &&
-               plan.vertices[first + count].identity == plan.vertices[first].identity)
-            ++count;
-        const auto invocations = std::span{plan.vertices}.subspan(first, count);
+        const auto invocations = NextVertexWave(std::span{plan.vertices}.subspan(outputs.size()));
+        const Word count = static_cast<Word>(invocations.size());
         auto group = PrepareVertexWave(invocations, vs);
         if (!group)
             return fail(DrawStatus::ShaderFailed);
