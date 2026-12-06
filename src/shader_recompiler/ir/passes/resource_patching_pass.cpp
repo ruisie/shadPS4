@@ -1020,6 +1020,89 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     }
 }
 
+// Runtime V# loads use the same guarded page-table path as scalar buffer
+// reads. Preserve the descriptor's stride, swizzle and thread-id addressing;
+// generate one checked dword access for every component.
+static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
+    u32 components = 0;
+    bool floating = false;
+    bool wide = false;
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadBufferU32: components = 1; break;
+    case IR::Opcode::LoadBufferU32x2: components = 2; break;
+    case IR::Opcode::LoadBufferU32x3: components = 3; break;
+    case IR::Opcode::LoadBufferU32x4: components = 4; break;
+    case IR::Opcode::LoadBufferU64: components = 2; wide = true; break;
+    case IR::Opcode::LoadBufferF32: components = 1; floating = true; break;
+    case IR::Opcode::LoadBufferF32x2: components = 2; floating = true; break;
+    case IR::Opcode::LoadBufferF32x3: components = 3; floating = true; break;
+    case IR::Opcode::LoadBufferF32x4: components = 4; floating = true; break;
+    default: return false;
+    }
+    const auto vsharp = inst.Arg(0);
+    if (vsharp.Type() != IR::Type::U32x4) {
+        return false;
+    }
+    const auto flags = inst.Flags<IR::BufferInstInfo>();
+    auto& block = *inst.GetParent();
+    const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+    IR::IREmitter ir{block, point};
+    const IR::U32 dw1{ir.CompositeExtract(vsharp, 1u)};
+    const IR::U32 dw3{ir.CompositeExtract(vsharp, 3u)};
+    const auto field = [&](const IR::U32& value, u32 offset, u32 size) {
+        return ir.BitFieldExtract(value, ir.Imm32(offset), ir.Imm32(size));
+    };
+    const auto u64_value = [&](const IR::U32& value) {
+        return IR::U64{ir.UConvert(64, value)};
+    };
+    const auto stride = u64_value(field(dw1, 16, 14));
+    const auto swizzle = ir.INotEqual(field(dw1, 31, 1), ir.Imm32(0u));
+    const auto add_tid = ir.INotEqual(field(dw3, 23, 1), ir.Imm32(0u));
+    IR::U64 index = flags.index_enable ? u64_value(IR::GetBufferIndexArg(&inst))
+                                       : ir.Imm64(u64{0});
+    if (info.sw_stage == SwStage::Compute) {
+        index = ir.IAdd(index, IR::U64{ir.Select(add_tid, u64_value(ir.LaneId()),
+                                               ir.Imm64(u64{0}))});
+    }
+    IR::U64 offset = ir.IAdd(u64_value(IR::GetBufferSOffsetArg(&inst)),
+                             ir.Imm64(u64{flags.inst_offset.Value()}));
+    if (flags.voffset_enable) {
+        offset = ir.IAdd(offset, u64_value(IR::GetBufferVOffsetArg(&inst)));
+    }
+    const IR::U32 index_shift = ir.IAdd(field(dw3, 21, 2), ir.Imm32(3u));
+    const IR::U32 element_shift = ir.IAdd(field(dw3, 19, 2), ir.Imm32(1u));
+    const IR::U64 index_stride = ir.ShiftLeftLogical(ir.Imm64(u64{1}), index_shift);
+    const IR::U64 element_size = ir.ShiftLeftLogical(ir.Imm64(u64{1}), element_shift);
+    const IR::U64 index_high = ir.ShiftRightLogical(index, index_shift);
+    const IR::U64 offset_high = ir.ShiftRightLogical(offset, element_shift);
+    const IR::U64 index_low = ir.BitwiseAnd(index, ir.ISub(index_stride, ir.Imm64(u64{1})));
+    const IR::U64 offset_low = ir.BitwiseAnd(offset, ir.ISub(element_size, ir.Imm64(u64{1})));
+    const IR::U64 swizzled = ir.IAdd(
+        ir.IMul(ir.IAdd(ir.IMul(index_high, stride), ir.IMul(offset_high, element_size)),
+                index_stride),
+        ir.IAdd(ir.IMul(index_low, element_size), offset_low));
+    const IR::U64 linear = ir.IAdd(ir.IMul(index, stride), offset);
+    IR::U64 address{ir.Select(swizzle, swizzled, linear)};
+    // Match native dword addressing. Runtime ADD_TID outside compute is
+    // not supported by the existing native path; mark it out of range.
+    address = ir.BitwiseAnd(address, ir.Imm64(~u64{3}));
+    if (info.sw_stage != SwStage::Compute) {
+        address = IR::U64{ir.Select(add_tid, ir.Imm64(u64{1} << 48), address)};
+    }
+    std::array<IR::Value, 4> words{};
+    for (u32 i = 0; i < components; ++i) {
+        const auto byte_offset = ir.IAdd(address, ir.Imm64(u64{i} * 4));
+        auto* read = &*block.PrependNewInst(point, IR::Opcode::ReadBufferDma,
+                                           {vsharp, byte_offset});
+        const IR::U32 value{read};
+        words[i] = floating ? IR::Value{ir.BitCast<IR::F32>(value)} : IR::Value{value};
+    }
+    const auto result = components == 1 ? words[0] :
+        ir.CompositeConstruct(std::span<const IR::Value>{words.data(), components});
+    inst.ReplaceUsesWithAndRemove(wide ? IR::Value{ir.PackUint2x32(result)} : result);
+    return true;
+}
+
 void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resources,
                           const Profile& profile) {
     // Iterate over discovered resources and patch them after finding the sharp.
@@ -1037,6 +1120,14 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
                 SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
             inst.ReplaceOpcode(IR::Opcode::ReadConstBufferDma);
             inst.SetFlags(u64{0});
+            continue;
+        }
+        if (IsBufferInstruction(inst) &&
+            profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                            info.sw_stage == SwStage::Compute) &&
+            ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid &&
+            LowerRuntimeBufferLoad(inst, info)) {
             continue;
         }
         if (IsBufferInstruction(inst)) {
