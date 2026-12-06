@@ -384,6 +384,16 @@ Draw. The executors replay against the captured constant ranges and validate
 the actual descriptor words on use. Descriptors that depend on invocation
 inputs or unresolved control flow still require fallback.
 
+## Whole-quad mask instructions
+
+ABI 73 executes `S_WQM_B32` in both wave kernels, including VCC and EXEC
+halves, and reuses the same nibble expansion for `S_WQM_B64`.
+The typed SSA path expands masks and sets SCC for register results.
+On subgroup sizes below Wave64, a wave-dependent WQM operation can select
+virtual Compute under the existing dispatch admission rules. Graphics stage
+helper admission and native EXEC transitions still require guest coverage
+and side-effect contracts.
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

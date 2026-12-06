@@ -2336,6 +2336,15 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     }
     // Do not route ordinary shaders through the slow reference interpreter.
     const bool wave_sensitive = std::ranges::any_of(compiled.code, [](const auto& inst) {
+        if (inst.op == V::Op::MaskAlu && inst.imm == static_cast<u32>(V::MaskFunction::Wqm)) {
+            return inst.dst == 129 || inst.a == 128 || inst.a == 129;
+        }
+        if (inst.op == V::Op::ScalarAlu &&
+            (inst.imm & 255u) == static_cast<u32>(V::AluFunction::WholeQuadMask)) {
+            const auto kind = static_cast<V::OperandKind>((inst.imm >> 8) & 3u);
+            return inst.dst == 130 || inst.dst == 131 ||
+                   (kind == V::OperandKind::MaskWord && inst.a < 4);
+        }
         if (inst.op == V::Op::VectorAlu) {
             const auto fn = static_cast<V::AluFunction>(inst.imm & 255u);
             return fn == V::AluFunction::MaskCountLo || fn == V::AluFunction::MaskCountHi;

@@ -51,6 +51,7 @@ const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
+const uint ALU_WHOLE_QUAD_MASK = 49u;
 const uint PAIR_BIT_MASK = 11u;
 const uint IMAGE_SNAPSHOT_FIXED_BORDER = 1u << 30u;
 const uint IMAGE_GATHER = 1u << 22u;
@@ -103,6 +104,20 @@ void write_v(uint base, uint reg, uint lane, uint value) {
 void write_s(uint base, uint reg, uint value) {
     words[base + SGPR + reg] = value;
     words[base + SGPR_DEFINED + reg] = 1u;
+}
+void write_scalar_word(uint base, uint dst, uint value, uvec2 mask, uvec2 valid) {
+    if (dst < 128u) {
+        write_s(base, dst, value);
+    } else if (dst < 130u) {
+        words[base + VCC + dst - 128u] = value;
+        words[base + VCC_DEFINED] |= 1u << (dst - 128u);
+    } else if (dst < 132u) {
+        mask[dst - 130u] = value;
+        put_mask(base + EXEC, mask & valid);
+    } else {
+        words[base + M0] = value;
+        words[base + M0_DEFINED] = 1u;
+    }
 }
 bool s_defined(uint base, uint reg) {
     return words[base + SGPR_DEFINED + reg] != 0u;
@@ -623,7 +638,10 @@ bool valid_vector_alu(uint f) {
     return f <= 36u || f == ALU_PACK_U16 || f == ALU_PACK_S16;
 }
 bool valid_scalar_alu(uint f) {
-    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= 48u);
+    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= ALU_WHOLE_QUAD_MASK);
+}
+uint expand_quad_mask(uint mask) {
+    return ((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u) * 15u;
 }
 uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     uint result = 0u;
@@ -692,6 +710,7 @@ uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     }
     case 47u: return uvec3(a & ~(1u << (b & 31u)), 0u, 0u);
     case 48u: return uvec3(a | (1u << (b & 31u)), 0u, 0u);
+    case ALU_WHOLE_QUAD_MASK: result = expand_quad_mask(a); break;
     case ALU_PACK_U16:
         return uvec3(min(a, 0xffffu) | (min(b, 0xffffu) << 16u), 0u, 0u);
     case ALU_PACK_S16: {
@@ -1156,17 +1175,19 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
                         unnormalized,linear,component,border,gather_tap,v1)&&
            texture_lerp(v0,v1,fz,value);
 }
-uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
+uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool fp_compare=op==FLOAT_COMPARE;
     bool floating = op == FLOAT_ALU || fp_compare;
     bool vector = floating || op == V_ALU || op == V_COMPARE;
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
+    bool quad_mask = op == S_ALU && f == ALU_WHOLE_QUAD_MASK;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
         (floating ? f > (fp_compare ? 31u : PACK_F16_RTZ)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
-        (!compare && dst >= (vector ? 256u : 128u)) ||
+        (quad_mask && (b != 0u || kb != 0u)) ||
+        (!compare && dst >= (vector ? 256u : quad_mask ? 133u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
     bool needs_flag = !floating && !compare && (f == 4u || f == 5u || f == 22u);
     if ((!vector || !empty_mask(mask)) &&
@@ -1180,7 +1201,7 @@ uint step_alu(uint base, uvec2 mask, uint op, uint dst, uint a, uint b, uvec2 im
             words[base + SCC_DEFINED] = 1u;
         } else {
             uvec3 value = eval_alu(f,lhs,rhs,words[base + SCC]!=0u,false,0u);
-            write_s(base,dst,value.x);
+            write_scalar_word(base, dst, value.x, mask, valid);
             if (value.z != 0u) {
                 words[base + SCC] = value.y;
                 words[base + SCC_DEFINED] = 1u;
@@ -1273,11 +1294,7 @@ uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm
     case 8u: case 19u: value=~(lhs^rhs); break;
     case 9u: value=~lhs; break;
     case 10u:
-        for(uint q=0u;q<8u;++q) {
-            uint quad=15u<<(q*4u);
-            if((lhs.x&quad)!=0u) value.x|=quad;
-            if((lhs.y&quad)!=0u) value.y|=quad;
-        }
+        value = uvec2(expand_quad_mask(lhs.x), expand_quad_mask(lhs.y));
         break;
     case 11u: value=words[base+SCC]!=0u?lhs:rhs; break;
     }
@@ -2072,10 +2089,9 @@ uint step_wave(uint w) {
         if(vector) {
             for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane))
                 write_v(base,dst-256u,lane,b==2u?read_v(base,a,lane):value);
-        } else if(dst<128u)write_s(base,dst,value);
-        else if(dst==132u){words[base+M0]=value;words[base+M0_DEFINED]=1u;}
-        else if(dst<130u){words[base+VCC+dst-128u]=value;words[base+VCC_DEFINED]|=1u<<(dst-128u);}
-        else {uvec2 m=exec_mask;m[dst-130u]=value;put_mask(base+EXEC,m&valid);}
+        } else {
+            write_scalar_word(base, dst, value, exec_mask, valid);
+        }
         break;
     }
     case VECTOR_TERNARY: {
@@ -2192,7 +2208,7 @@ uint step_wave(uint w) {
     case V_ALU:
     case S_COMPARE:
     case V_COMPARE: {
-        uint status = step_alu(base, exec_mask, op, dst, a, b, imm);
+        uint status = step_alu(base, exec_mask, valid, op, dst, a, b, imm);
         if (status != ADVANCED) return status;
         break;
     }
@@ -3324,7 +3340,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 72u || buffer_count > 32u ||
+    if (params.version != 73u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

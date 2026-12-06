@@ -202,6 +202,7 @@ enum class AluFunction : unsigned {
     AbsDiffS,
     BitClear,
     BitSet,
+    WholeQuadMask,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
@@ -212,6 +213,7 @@ static_assert(static_cast<Word>(AluFunction::PackS16) == 42);
 static_assert(static_cast<Word>(AluFunction::SignExtend8) == 43);
 static_assert(static_cast<Word>(AluFunction::SignExtend16) == 44);
 static_assert(static_cast<Word>(AluFunction::BitSet) == 48);
+static_assert(static_cast<Word>(AluFunction::WholeQuadMask) == 49);
 enum class PairFunction : unsigned {
     Shl,
     Shr,
@@ -372,6 +374,10 @@ inline Word ReverseBits32(Word value) {
     return result;
 }
 
+constexpr Word ExpandQuadMask(Word mask) {
+    return ((mask | (mask >> 1) | (mask >> 2) | (mask >> 3)) & 0x11111111u) * 15u;
+}
+
 struct AluResult {
     Word value{};
     bool condition{};
@@ -459,6 +465,9 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {a & ~(1u << (b & 31u)), false, false};
     case AluFunction::BitSet:
         return {a | (1u << (b & 31u)), false, false};
+    case AluFunction::WholeQuadMask:
+        result = ExpandQuadMask(a);
+        break;
     case AluFunction::PackU16:
         return {std::min(a, 0xffffu) | (std::min(b, 0xffffu) << 16), false, false};
     case AluFunction::PackS16: {
@@ -552,6 +561,25 @@ inline Word ReadSpecial(const WaveState& s, Word operand) {
         return s.exec == 0;
     default:
         return 0;
+    }
+}
+
+inline void WriteScalarWord(WaveState& wave, Word dst, Word value) {
+    if (dst < ScalarRegisters) {
+        wave.SetScalar(dst, value);
+    } else if (dst == 132) {
+        wave.m0 = value;
+        wave.m0_defined = true;
+    } else {
+        const Word part = dst - ScalarRegisters;
+        const unsigned shift = (part & 1u) * 32u;
+        const Mask keep = ~(Mask{0xffffffffu} << shift);
+        if (part < 2) {
+            wave.vcc = (wave.vcc & keep) | (Mask{value} << shift);
+            wave.vcc_defined |= 1u << part;
+        } else {
+            wave.exec = ((wave.exec & keep) | (Mask{value} << shift)) & wave.valid;
+        }
     }
 }
 
@@ -851,21 +879,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             for (Word lane = 0; lane < Width; ++lane)
                 if (active & LaneBit(lane))
                     s.SetVector(i.dst - 256, lane, i.b == 2 ? s.vgpr[i.a][lane] : value);
-        } else if (sr(i.dst)) {
-            s.SetScalar(i.dst, value);
-        } else if (i.dst == 132) {
-            s.m0 = value;
-            s.m0_defined = true;
         } else {
-            const Word part = i.dst - 128;
-            const unsigned shift = (part & 1u) * 32u;
-            const Mask keep = ~(Mask{0xffffffffu} << shift);
-            if (part < 2) {
-                s.vcc = (s.vcc & keep) | (Mask{value} << shift);
-                s.vcc_defined |= 1u << part;
-            } else {
-                s.exec = ((s.exec & keep) | (Mask{value} << shift)) & s.valid;
-            }
+            WriteScalarWord(s, i.dst, value);
         }
         return next();
     }
@@ -985,11 +1000,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool vector = floating || i.op == Op::VectorAlu || i.op == Op::VectorCompare;
         const bool compare = fp_compare || i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
         const auto function = static_cast<AluFunction>(i.imm & 255u);
+        const bool quad_mask = i.op == Op::ScalarAlu && function == AluFunction::WholeQuadMask;
         const bool valid_alu =
             function <= (vector ? AluFunction::MaskCountHi : AluFunction::Ff0) ||
             (vector
                  ? (function == AluFunction::PackU16 || function == AluFunction::PackS16)
-                 : (function >= AluFunction::SignExtend8 && function <= AluFunction::BitSet));
+                 : (function >= AluFunction::SignExtend8 && function <= AluFunction::WholeQuadMask));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         if (i.imm >= (floating ? 65536u : 4096u) ||
@@ -997,7 +1013,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                             (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackF16Rtz))
                       : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
-            (!compare && (vector ? !vr(i.dst) : !sr(i.dst))))
+            (quad_mask && (i.b != 0 || kb != OperandKind::Immediate)) ||
+            (!compare && (vector ? !vr(i.dst) : i.dst >= (quad_mask ? 133u : ScalarRegisters))))
             return Status::InvalidProgram;
         const auto validate = [&](OperandKind k, Word operand) {
             switch (k) {
@@ -1055,7 +1072,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 s.scc_defined = true;
             } else {
                 const auto result = EvalAlu(function, a, b, s.scc, false);
-                s.SetScalar(i.dst, result.value);
+                WriteScalarWord(s, i.dst, result.value);
                 if (result.writes_condition) {
                     s.scc = result.condition;
                     s.scc_defined = true;
@@ -1574,11 +1591,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             value = ~a;
             break;
         case MaskFunction::Wqm:
-            for (unsigned lane = 0; lane < Width; lane += 4) {
-                const Mask quad = Mask{15} << lane;
-                if (a & quad)
-                    value |= quad;
-            }
+            value = ExpandQuadMask(static_cast<Word>(a)) |
+                    (Mask{ExpandQuadMask(static_cast<Word>(a >> 32))} << 32);
             break;
         case MaskFunction::Select:
             value = s.scc ? a : b;

@@ -598,6 +598,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             }
             break;
+        case Opcode::S_WQM_B32: {
+            const auto src = EncodeOperand(a, false);
+            const auto part = MaskWord(dst);
+            if (inst.encoding != Gcn::InstEncoding::SOP1 || !src ||
+                (!Scalar(dst) && (!part || *part > 4)))
+                return bad();
+            op = {Op::ScalarAlu, Scalar(dst) ? dst.code : ScalarRegisters + *part, src->value, 0,
+                  AluControl(AluFunction::WholeQuadMask, src->kind, OperandKind::Immediate)};
+            break;
+        }
         case Opcode::S_ADD_U32:
         case Opcode::S_SUB_U32:
         case Opcode::S_ADD_I32:

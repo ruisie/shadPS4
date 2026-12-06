@@ -44,6 +44,9 @@ inline bool ExecutesUniformPrologueInstruction(const Instruction& inst) {
     case Op::Nop:
         return true;
     case Op::ScalarAlu:
+        if (inst.dst >= ScalarRegisters)
+            return false;
+        [[fallthrough]];
     case Op::ScalarCompare:
         return ((inst.imm >> 8) & 3u) <= static_cast<Word>(OperandKind::Scalar) &&
                ((inst.imm >> 10) & 3u) <= static_cast<Word>(OperandKind::Scalar);

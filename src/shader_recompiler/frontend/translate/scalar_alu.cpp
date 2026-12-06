@@ -108,8 +108,38 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_MOV_B64(inst);
         case Opcode::S_NOT_B64:
             return S_NOT_B64(inst);
-        case Opcode::S_WQM_B64:
-            break;
+        case Opcode::S_WQM_B32:
+        case Opcode::S_WQM_B64: {
+            const auto& dst = inst.dst[0];
+            const auto expand = [&](const IR::U32& mask) {
+                const auto bits = ir.BitwiseOr(mask, ir.ShiftRightLogical(mask, ir.Imm32(1)));
+                const auto spread = ir.BitwiseOr(bits, ir.ShiftRightLogical(bits, ir.Imm32(2)));
+                return IR::U32{ir.IMul(ir.BitwiseAnd(spread, ir.Imm32(0x11111111u)), ir.Imm32(15))};
+            };
+            if (inst.opcode == Opcode::S_WQM_B32) {
+                if (dst.field != OperandField::ScalarGPR && dst.field != OperandField::VccLo &&
+                    dst.field != OperandField::VccHi && dst.field != OperandField::M0) {
+                    LogMissingOpcode(inst);
+                    return;
+                }
+                const auto result = expand(IR::U32{GetSrc(inst.src[0])});
+                SetDst(dst, result);
+                ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
+                return;
+            }
+            if (dst.field == OperandField::ExecLo)
+                break;
+            if (dst.field != OperandField::ScalarGPR && dst.field != OperandField::VccLo) {
+                LogMissingOpcode(inst);
+                return;
+            }
+            const auto words = ir.UnpackUint2x32(GetSrc64(inst.src[0]));
+            const auto lo = expand(IR::U32{ir.CompositeExtract(words, 0)});
+            const auto hi = expand(IR::U32{ir.CompositeExtract(words, 1)});
+            SetDst64(dst, ir.PackUint2x32(ir.CompositeConstruct(lo, hi)));
+            ir.SetScc(ir.INotEqual(ir.BitwiseOr(lo, hi), ir.Imm32(0)));
+            return;
+        }
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
         case Opcode::S_BREV_B64:
