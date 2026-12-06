@@ -47,9 +47,8 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address);
 
 namespace Shader {
 
-// Caller holds g_srt_codegen_mutex. Do not deduplicate: upstream's fault handler
-// patches executable instructions in-place, so sharing identical walkers can
-// incorrectly share a fault-induced patch between independent shaders.
+// Caller holds g_srt_codegen_mutex. Published walkers remain immutable,
+// including when a descriptor read faults.
 static PFN_SrtWalker CommitWalkerCode(const u8* ptr, size_t size) {
     if (!ptr || size == 0 || size > WalkerChunkSize) {
         LOG_ERROR(Render_Recompiler, "Invalid SRT walker code size {}", size);
@@ -144,47 +143,33 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
         return false; // Not in SRT code range
     }
 
-    // Patch instruction to zero register
-    ZydisDecodedInstruction instruction;
-    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-    ZyanStatus status = Common::Decoder::Instance()->decodeInstruction(instruction, operands,
-                                                                       const_cast<void*>(code), 15);
-
-    ASSERT(ZYAN_SUCCESS(status) && instruction.mnemonic == ZYDIS_MNEMONIC_MOV &&
-           operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-           operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY);
-
-    size_t len = instruction.length;
-    const size_t patch_size = 3;
-    u8* code_patch = const_cast<u8*>(reinterpret_cast<const u8*>(code));
-
-    // We can only encounter rdi or r10d as the first operand in a
-    // fault memory access for SRT walker.
-    switch (operands[0].reg.value) {
-    case ZYDIS_REGISTER_RDI:
-        // mov rdi, [rdi + (off_dw << 2)] -> xor rdi, rdi
-        code_patch[0] = 0x48;
-        code_patch[1] = 0x31;
-        code_patch[2] = 0xFF;
-        break;
-    case ZYDIS_REGISTER_R10D:
-        // mov r10d, [rdi + (off_dw << 2)] -> xor r10d, r10d
-        code_patch[0] = 0x45;
-        code_patch[1] = 0x31;
-        code_patch[2] = 0xD2;
-        break;
-    default:
-        UNREACHABLE_MSG("Unsupported register for SRT walker patch");
+    // A transient unmapped descriptor is not a permanent property of this
+    // shader. Advance only the faulting thread's instruction pointer and
+    // zero the destination in its saved context, never patch shared code.
+    if (Common::IsWriteError(context) || Common::IsExecuteError(context)) {
         return false;
     }
-
-    // Fill nops
-    memset(code_patch + patch_size, 0x90, len - patch_size);
-
-    LOG_WARNING(Render_Recompiler, "Patched SRT walker at {}, fault address {}", code,
-                fault_address);
-
-    return true;
+    ZydisDecodedInstruction instruction{};
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]{};
+    const auto status = Common::Decoder::Instance()->decodeInstruction(
+        instruction, operands, const_cast<void*>(code), 15);
+    if (!ZYAN_SUCCESS(status) || instruction.mnemonic != ZYDIS_MNEMONIC_MOV ||
+        operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+        operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY ||
+        operands[1].mem.base != ZYDIS_REGISTER_RDI) {
+        return false;
+    }
+    switch (operands[0].reg.value) {
+    case ZYDIS_REGISTER_RDI:
+        return Common::SkipWalkerRead(context, Common::WalkerReadRegister::Rdi,
+                                      instruction.length);
+    case ZYDIS_REGISTER_R10D:
+        // A 32-bit x86 destination also clears its upper 32 bits.
+        return Common::SkipWalkerRead(context, Common::WalkerReadRegister::R10,
+                                      instruction.length);
+    default:
+        return false;
+    }
 }
 
 using namespace Shader;
@@ -581,8 +566,89 @@ static bool EmitComputeOffsetBitFieldUExtract(Xbyak::CodeGenerator& c, Xbyak::Re
     return true;
 }
 
+// CPU-evaluable conditions use the same signedness as the shader IR.
+// Evaluate only already captured flat-buffer inputs, never a GPU lane.
+static bool EmitWalkerComparison(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg,
+                                 PassInfo& pass_info, IR::Inst* inst) {
+    ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, inst->Arg(0)));
+    c.push(reg.cvt64());
+    POP_ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, inst->Arg(1)));
+    c.mov(ecx, reg);
+    c.pop(reg.cvt64());
+    c.cmp(reg, ecx);
+    c.mov(reg, 0); // MOV preserves the comparison flags.
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::IEqual32: c.sete(reg.cvt8()); break;
+    case IR::Opcode::INotEqual32: c.setne(reg.cvt8()); break;
+    case IR::Opcode::ULessThan32: c.setb(reg.cvt8()); break;
+    case IR::Opcode::ULessThanEqual32: c.setbe(reg.cvt8()); break;
+    case IR::Opcode::UGreaterThan32: c.seta(reg.cvt8()); break;
+    case IR::Opcode::UGreaterThanEqual32: c.setae(reg.cvt8()); break;
+    case IR::Opcode::SLessThan32: c.setl(reg.cvt8()); break;
+    case IR::Opcode::SLessThanEqual32: c.setle(reg.cvt8()); break;
+    case IR::Opcode::SGreaterThan32: c.setg(reg.cvt8()); break;
+    case IR::Opcode::SGreaterThanEqual32: c.setge(reg.cvt8()); break;
+    default: UNREACHABLE();
+    }
+    return true;
+}
+
+static bool EmitWalkerLogical(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg,
+                              PassInfo& pass_info, IR::Inst* inst) {
+    ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, inst->Arg(0)));
+    if (inst->GetOpcode() == IR::Opcode::LogicalNot) {
+        c.xor_(reg, 1);
+        return true;
+    }
+    c.push(reg.cvt64());
+    POP_ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, inst->Arg(1)));
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::LogicalAnd: c.and_(reg, dword[rsp]); break;
+    case IR::Opcode::LogicalOr: c.or_(reg, dword[rsp]); break;
+    case IR::Opcode::LogicalXor: c.xor_(reg, dword[rsp]); break;
+    default: UNREACHABLE();
+    }
+    c.add(rsp, 8);
+    return true;
+}
+
+static bool EmitWalkerSelect(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg,
+                             PassInfo& pass_info, IR::Inst* inst) {
+    // Both alternatives consist of arithmetic and already captured values.
+    // No memory dereference is performed on either selected guest pointer.
+    ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, inst->Arg(0)));
+    c.push(reg.cvt64());
+    POP_ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, inst->Arg(1)));
+    c.push(reg.cvt64());
+    if (!ComputeOffset(c, reg, pass_info, inst->Arg(2))) {
+        c.add(rsp, 16);
+        return false;
+    }
+    c.pop(rcx); // true value
+    c.pop(rdx); // condition
+    c.test(edx, edx);
+    c.cmovne(reg, ecx);
+    return true;
+}
+
 static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
     switch (inst->GetOpcode()) {
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::INotEqual32:
+    case IR::Opcode::ULessThan32:
+    case IR::Opcode::ULessThanEqual32:
+    case IR::Opcode::UGreaterThan32:
+    case IR::Opcode::UGreaterThanEqual32:
+    case IR::Opcode::SLessThan32:
+    case IR::Opcode::SLessThanEqual32:
+    case IR::Opcode::SGreaterThan32:
+    case IR::Opcode::SGreaterThanEqual32:
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+    case IR::Opcode::LogicalXor:
+    case IR::Opcode::LogicalNot:
+    case IR::Opcode::SelectU32:
+    case IR::Opcode::SelectU1:
     case IR::Opcode::ReadLane:
     case IR::Opcode::ReadFirstLane:
     case IR::Opcode::GroupUMin32:
@@ -615,9 +681,18 @@ static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
 // A CPU walker cannot evaluate a genuinely lane-dependent address. Accept
 // an exchange/reduction only if its input is already provably the same on
 // every lane; accept a phi only if all incoming values are identical.
-static bool IsWalkerUniform(IR::Value value, PassInfo& pass_info, u32 depth = 0) {
+static bool IsWalkerUniform(IR::Value value, PassInfo& pass_info, u32 depth = 0,
+                            u32* remaining = nullptr) {
+    u32 budget = 1024;
+    if (!remaining) {
+        remaining = &budget;
+    }
+    if (*remaining == 0 || value.IsEmpty()) {
+        return false;
+    }
+    --*remaining;
     if (value.IsImmediate()) {
-        return value.Type() == IR::Type::U32;
+        return value.Type() == IR::Type::U32 || value.Type() == IR::Type::U1;
     }
     if (depth >= 32) {
         return false;
@@ -638,7 +713,7 @@ static bool IsWalkerUniform(IR::Value value, PassInfo& pass_info, u32 depth = 0)
     case IR::Opcode::GroupUMax32:
     case IR::Opcode::GroupBitwiseOr32:
     case IR::Opcode::GroupBitwiseAnd32:
-        return IsWalkerUniform(inst->Arg(0), pass_info, depth + 1);
+        return IsWalkerUniform(inst->Arg(0), pass_info, depth + 1, remaining);
     case IR::Opcode::Phi:
         if (inst->NumArgs() == 0) {
             return false;
@@ -648,13 +723,13 @@ static bool IsWalkerUniform(IR::Value value, PassInfo& pass_info, u32 depth = 0)
                 return false;
             }
         }
-        return IsWalkerUniform(inst->Arg(0), pass_info, depth + 1);
+        return IsWalkerUniform(inst->Arg(0), pass_info, depth + 1, remaining);
     default:
         if (!IsAllowedOffsetInstruction(inst)) {
             return false;
         }
         for (size_t i = 0; i < inst->NumArgs(); ++i) {
-            if (!IsWalkerUniform(inst->Arg(i), pass_info, depth + 1)) {
+            if (!IsWalkerUniform(inst->Arg(i), pass_info, depth + 1, remaining)) {
                 return false;
             }
         }
@@ -666,6 +741,10 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
                           const IR::Value& off_dw) {
     ASSERT(reg != ecx && reg != edx);
     if (off_dw.IsImmediate()) {
+        if (off_dw.Type() == IR::Type::U1) {
+            c.mov(reg, off_dw.U1() ? 1 : 0);
+            return true;
+        }
         if (off_dw.Type() != IR::Type::U32) {
             return false;
         }
@@ -674,6 +753,25 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
     }
     auto inst = off_dw.Inst();
     switch (inst->GetOpcode()) {
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::INotEqual32:
+    case IR::Opcode::ULessThan32:
+    case IR::Opcode::ULessThanEqual32:
+    case IR::Opcode::UGreaterThan32:
+    case IR::Opcode::UGreaterThanEqual32:
+    case IR::Opcode::SLessThan32:
+    case IR::Opcode::SLessThanEqual32:
+    case IR::Opcode::SGreaterThan32:
+    case IR::Opcode::SGreaterThanEqual32:
+        return EmitWalkerComparison(c, reg, pass_info, inst);
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+    case IR::Opcode::LogicalXor:
+    case IR::Opcode::LogicalNot:
+        return EmitWalkerLogical(c, reg, pass_info, inst);
+    case IR::Opcode::SelectU32:
+    case IR::Opcode::SelectU1:
+        return EmitWalkerSelect(c, reg, pass_info, inst);
     case IR::Opcode::ReadLane:
     case IR::Opcode::ReadFirstLane:
     case IR::Opcode::GroupUMin32:
@@ -746,16 +844,16 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
 static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const IR::Value& off_dw) {
     c.push(rdi);
     if (off_dw.IsImmediate()) {
-        c.mov(rdi, ptr[rdi + (off_dw.U32() << 2)]);
+        c.mov(r10, u64{off_dw.U32()} * 4);
+        c.mov(rdi, ptr[rdi + r10]);
     } else {
-        if (!ComputeOffset(c, r10d, pass_info, off_dw)) {
+        if (!IsWalkerUniform(off_dw, pass_info) || !ComputeOffset(c, r10d, pass_info, off_dw)) {
             // ComputeOffset unwinds its own temporaries; restore the parent
             // pointer saved by this frame before returning on failure.
             c.pop(rdi);
             return false;
         }
-        c.shl(r10d, 2);
-        c.mov(r10d, r10d);
+        c.shl(r10, 2);
         c.mov(rdi, ptr[rdi + r10]);
     }
     c.mov(r10, 0xFFFFFFFFFFFFULL);
@@ -789,14 +887,15 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     // TODO if this subtree is dynamically indexed, don't compact it (keep it sparse)
     for (auto [src_off_dw, use] : *use_list) {
         if (src_off_dw.IsImmediate()) {
-            c.mov(r10d, ptr[rdi + (src_off_dw.U32() << 2)]);
+            c.mov(r10, u64{src_off_dw.U32()} * 4);
+            c.mov(r10d, dword[rdi + r10]);
         } else {
-            if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
+            if (!IsWalkerUniform(src_off_dw, pass_info) ||
+                !ComputeOffset(c, r10d, pass_info, src_off_dw)) {
                 LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
                 continue;
             }
-            c.shl(r10d, 2);
-            c.mov(r10d, r10d);
+            c.shl(r10, 2);
             c.mov(r10d, dword[rdi + r10]);
         }
         ASSERT_MSG(pass_info.dst_off_dw <= std::numeric_limits<u16>::max(),
