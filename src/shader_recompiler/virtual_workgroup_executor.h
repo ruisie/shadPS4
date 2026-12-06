@@ -1482,7 +1482,7 @@ private:
                           (cmp ? compare > VectorRegisters - width : compare != 0)
                     : inst.imm >= GdsAtomic))
             return Status::InvalidProgram;
-        const Mask active = wave.exec;
+        const Mask active = store ? wave.exec & wave.export_lanes : wave.exec;
         if (!active) {
             ++wave.pc;
             return Status::Advanced;

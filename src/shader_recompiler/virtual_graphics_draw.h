@@ -454,7 +454,9 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             break;
         case Op::GdsAccess32:
         case Op::GdsAccess64:
-            if (!allow_reads || (inst.imm & Virtual::GdsWrite))
+            if (!allow_reads || ((inst.imm & Virtual::GdsWrite) &&
+                                 (!fragment || !allow_fragment_writes ||
+                                  !(inst.imm & Virtual::GdsAtomic))))
                 return false;
             break;
         case Op::BufferRead32:
@@ -566,7 +568,9 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
                 return false;
         }
         if (Virtual::IsGdsAccess(inst.op) &&
-            !resources.Contains(0, Virtual::ResourceKind::GdsSnapshot))
+            !resources.Contains(0, (inst.imm & Virtual::GdsWrite)
+                                       ? Virtual::ResourceKind::GdsAtomicSnapshot
+                                       : Virtual::ResourceKind::GdsSnapshot))
             return false;
         if (!resources.capture_context &&
             (inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||

@@ -3436,6 +3436,7 @@ uint step_wave(uint w) {
                         (cmp ? compare > 256u - width : compare != 0u)
                   : imm.x >= GDS_ATOMIC))
             return INVALID;
+        if (store) exec_mask &= get_mask(base + EXPORT_LANES);
         if (empty_mask(exec_mask)) break;
         if (words[base + M0_DEFINED] == 0u || !defined_mask(base, a, exec_mask) ||
             (store && (!defined_mask(base, b, exec_mask) ||

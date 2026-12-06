@@ -1355,7 +1355,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto compiled = V::CompileVirtualProgram(decoded, fp32, fragment,
                                                      fragment ? packed_targets : 0, factor, {},
                                                      ring, {}, fp64, limits, fetch);
-            if (compiled.writes_gds)
+            if (compiled.writes_gds &&
+                (!fragment || std::ranges::any_of(compiled.code, [](const auto& inst) {
+                     return V::IsGdsAccess(inst.op) && !(inst.imm & V::GdsAtomic);
+                 })))
                 return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
             return compiled;
         };
@@ -1447,7 +1450,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring, !tessellated);
     auto fs = compile(regs.ps_program, true);
-    if (attachmentless && ((!fs.write_image_mask && !fs.writes_buffer) || exports.Components()))
+    if (attachmentless && ((!fs.write_image_mask && !fs.writes_buffer && !fs.writes_gds) ||
+                           exports.Components()))
         return false;
     u32 interpolated = 0;
     for (auto& inst : fs.code) {
@@ -1536,6 +1540,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                    false, false, true)) {
         return false;
     }
+    if (fs.writes_gds && (vs.uses_gds || gs.uses_gds || ls.uses_gds || hs.uses_gds))
+        return false;
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
             if (i.op != V::Op::Export)
                 return false;
@@ -2076,6 +2082,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (program.uses_gds) {
             if (gds_snapshot.empty()) {
                 const auto* gds = buffer_cache.GetGdsBuffer();
+                if (!gds)
+                    return false;
                 const u64 bytes = gds->SizeBytes();
                 if (!bytes || bytes % sizeof(u32) || bytes / sizeof(u32) > V::MaxGdsWords)
                     return false;
@@ -2095,7 +2103,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             const u32 first = static_cast<u32>(result.storage.size());
             const u32 count = static_cast<u32>(gds_snapshot.size());
-            result.bindings.push_back({{}, first, count, 0, V::ResourceKind::GdsSnapshot});
+            const auto kind = program.writes_gds ? V::ResourceKind::GdsAtomicSnapshot
+                                                : V::ResourceKind::GdsSnapshot;
+            result.bindings.push_back({{}, first, count, 0, kind, false, program.writes_gds});
             result.storage.insert(result.storage.end(), gds_snapshot.begin(), gds_snapshot.end());
         }
         for (const auto& memory : prologue->memory) {
@@ -2532,7 +2542,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         vertex.resources = vertex_buffers.View();
     }
-    fragment.resources = fragment_buffers.View(!written_buffers.empty() || !written_images.empty());
+    fragment.resources =
+        fragment_buffers.View(!written_buffers.empty() || !written_images.empty() || fs.writes_gds);
     R::GeometryStage geometry_stage{};
     if (geometry) {
         const auto user =
@@ -2929,6 +2940,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         buffer_upload_bytes += buffer.bytes;
     }
+    const auto gds_binding = std::ranges::find(fragment_buffers.bindings,
+                                              V::ResourceKind::GdsAtomicSnapshot,
+                                              &V::Gpu::RawBinding::kind);
+    const auto* gds = fs.writes_gds ? buffer_cache.GetGdsBuffer() : nullptr;
+    if (fs.writes_gds && !gds)
+        return false;
+    const u64 gds_offset = buffer_upload_bytes;
+    if (gds) {
+        if (gds_binding == fragment_buffers.bindings.end() ||
+            u64{gds_binding->count} * sizeof(u32) != gds->SizeBytes())
+            return false;
+        buffer_upload_bytes += gds->SizeBytes();
+    }
     GraphicsStaging buffer_upload{
         pool, buffer_upload_bytes
                   ? pool.Request(buffer_upload_bytes, VideoCore::MemoryType::HostUncached, 4, true)
@@ -2943,6 +2967,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         buffer.bytes);
             offset += buffer.bytes;
         }
+        if (gds)
+            std::memcpy(buffer_upload.ref.mapped + gds_offset,
+                        fragment_buffers.storage.data() + gds_binding->first, gds->SizeBytes());
         buffer_upload.ref.Flush();
     }
     std::vector<std::unique_ptr<GraphicsStaging>> storage_uploads;
@@ -3084,6 +3111,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         runtime.CopyBuffer(buffer_upload.ref.buffer, dst, std::span{&copy, 1});
         texture_cache.InvalidateMemoryFromGPU(buffer.address, buffer.bytes);
         buffer_offset += buffer.bytes;
+    }
+    if (gds) {
+        const vk::BufferCopy copy{.srcOffset = buffer_upload.ref.offset + gds_offset,
+                                  .dstOffset = 0, .size = gds->SizeBytes()};
+        runtime.CopyBuffer(buffer_upload.ref.buffer, gds, std::span{&copy, 1});
+        const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+        scheduler.CommandBuffer().pipelineBarrier2({.memoryBarrierCount = 1,
+                                                   .pMemoryBarriers = &barrier});
     }
     for (std::size_t i = 0; i < written_images.size(); ++i) {
         const auto& entry = written_images[i];
