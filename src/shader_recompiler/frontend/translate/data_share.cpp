@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/profile.h"
@@ -19,6 +20,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Add, false);
     case Opcode::DS_SUB_U32:
         return DS_OP(inst, AtomicOp::Sub, false);
+    case Opcode::DS_SUB_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Sub, false);
     case Opcode::DS_INC_U32:
         return DS_OP(inst, AtomicOp::Inc, false);
     case Opcode::DS_DEC_U32:
@@ -45,10 +48,16 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP_F32(inst, AtomicOp::Fmin);
     case Opcode::DS_AND_B32:
         return DS_OP(inst, AtomicOp::And, false);
+    case Opcode::DS_AND_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::And, false);
     case Opcode::DS_OR_B32:
         return DS_OP(inst, AtomicOp::Or, false);
+    case Opcode::DS_OR_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Or, false);
     case Opcode::DS_XOR_B32:
         return DS_OP(inst, AtomicOp::Xor, false);
+    case Opcode::DS_XOR_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Xor, false);
     case Opcode::DS_WRITE_B32:
         return DS_WRITE(32, false, false, false, inst);
     case Opcode::DS_WRITE2_B32:
@@ -61,6 +70,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Add, true);
     case Opcode::DS_SUB_RTN_U32:
         return DS_OP(inst, AtomicOp::Sub, true);
+    case Opcode::DS_SUB_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Sub, true);
     case Opcode::DS_MIN_RTN_I32:
         return DS_OP(inst, AtomicOp::Smin, true);
     case Opcode::DS_MIN_RTN_I64:
@@ -79,10 +90,16 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Umax, true);
     case Opcode::DS_AND_RTN_B32:
         return DS_OP(inst, AtomicOp::And, true);
+    case Opcode::DS_AND_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::And, true);
     case Opcode::DS_OR_RTN_B32:
         return DS_OP(inst, AtomicOp::Or, true);
+    case Opcode::DS_OR_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Or, true);
     case Opcode::DS_XOR_RTN_B32:
         return DS_OP(inst, AtomicOp::Xor, true);
+    case Opcode::DS_XOR_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Xor, true);
     case Opcode::DS_CMPST_B32:
         return DS_CMPST(32, false, inst);
     case Opcode::DS_CMPST_RTN_B32:
@@ -99,16 +116,32 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(32, false, true, false, inst);
     case Opcode::DS_READ2ST64_B32:
         return DS_READ(32, false, true, true, inst);
+    case Opcode::DS_READ_U8:
+        return DS_READ(8, false, false, false, inst);
+    case Opcode::DS_READ_I8:
+        return DS_READ(8, true, false, false, inst);
     case Opcode::DS_READ_U16:
         return DS_READ(16, false, false, false, inst);
+    case Opcode::DS_READ_I16:
+        return DS_READ(16, true, false, false, inst);
+    case Opcode::DS_READ_B96:
+        return DS_READ(96, false, false, false, inst);
+    case Opcode::DS_READ_B128:
+        return DS_READ(128, false, false, false, inst);
     case Opcode::DS_CONSUME:
         return DS_CONSUME(inst);
     case Opcode::DS_ORDERED_COUNT:
         return DS_ORDERED_COUNT(inst);
     case Opcode::DS_APPEND:
         return DS_APPEND(inst);
+    case Opcode::DS_WRITE_B8:
+        return DS_WRITE(8, false, false, false, inst);
     case Opcode::DS_WRITE_B16:
         return DS_WRITE(16, false, false, false, inst);
+    case Opcode::DS_WRITE_B96:
+        return DS_WRITE(96, false, false, false, inst);
+    case Opcode::DS_WRITE_B128:
+        return DS_WRITE(128, false, false, false, inst);
     case Opcode::DS_WRITE_B64:
         return DS_WRITE(64, false, false, false, inst);
     case Opcode::DS_WRITE2_B64:
@@ -266,6 +299,21 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data0{inst.src[1].code};
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
+    if (bit_size == 8 || bit_size == 96 || bit_size == 128) {
+        if (info.hw_stage != HwStage::Compute && !is_gds) {
+            return LogMissingOpcode(inst);
+        }
+        const IR::U32 effective = ir.IAdd(addr, ir.Imm32(offset));
+        if (bit_size == 8) {
+            ir.WriteShared(8, ir.UConvert(8, ir.GetVectorReg(data0)), effective, is_gds);
+        } else {
+            for (u32 i = 0; i < u32(bit_size / 32); ++i) {
+                ir.WriteShared(32, ir.GetVectorReg(data0 + static_cast<int>(i)),
+                               ir.IAdd(effective, ir.Imm32(i * 4)), is_gds);
+            }
+        }
+        return;
+    }
     if (info.hw_stage == HwStage::Fragment && !is_gds) {
         if (linear_quad_lds && (bit_size == 32 || bit_size == 64)) {
             const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
@@ -331,6 +379,35 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
+    if (bit_size == 8 || bit_size == 96 || bit_size == 128 ||
+        (bit_size == 16 && is_signed)) {
+        if (info.hw_stage != HwStage::Compute && !is_gds) {
+            return LogMissingOpcode(inst);
+        }
+        const IR::U32 effective = ir.IAdd(addr, ir.Imm32(offset));
+        if (bit_size == 8 || bit_size == 16) {
+            const auto value = ir.LoadShared(bit_size, is_signed, effective, is_gds);
+            if (bit_size == 8) {
+                const IR::U8 narrow{value};
+                ir.SetVectorReg(dst_reg, IR::U32{is_signed ? ir.SConvert(32, narrow)
+                                                          : ir.UConvert(32, narrow)});
+            } else {
+                ir.SetVectorReg(dst_reg, IR::U32{ir.SConvert(32, IR::U16{value})});
+            }
+        } else {
+            // Keep the address SSA value and load every word before updating
+            // the destination tuple, which may overlap the address VGPR.
+            std::array<IR::U32, 4> words{};
+            for (u32 i = 0; i < u32(bit_size / 32); ++i) {
+                words[i] = IR::U32{ir.LoadShared(32, false,
+                    ir.IAdd(effective, ir.Imm32(i * 4)), is_gds)};
+            }
+            for (u32 i = 0; i < u32(bit_size / 32); ++i) {
+                ir.SetVectorReg(dst_reg++, words[i]);
+            }
+        }
+        return;
+    }
     if (info.hw_stage == HwStage::Fragment && !is_gds) {
         if (linear_quad_lds && (bit_size == 32 || bit_size == 64)) {
             const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
