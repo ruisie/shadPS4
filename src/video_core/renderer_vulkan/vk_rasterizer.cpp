@@ -2499,6 +2499,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     using ImageDesc = VideoCore::TextureCache::ImageDesc;
     struct ComputeImage {
         ImageDesc desc;
+        std::array<u32, 8> descriptor;
         decltype(texture_cache.FindImage(std::declval<ImageDesc&>())) id{};
         u64 offset{};
         u32 width{}, height{}, bpp{};
@@ -2586,11 +2587,18 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return false;
+        u32 aliased_slots = 0;
+        for (const auto& alias : prologue->images) {
+            if (alias.descriptor == words)
+                aliased_slots |= 1u << (alias.sgpr / 4);
+        }
         const bool written = (compiled.write_image_mask & (1u << (sgpr / 4))) != 0;
-        const bool atomic = std::ranges::any_of(compiled.code, [=](const auto& inst) {
-            return inst.op == V::Op::ImageAtomic2D && inst.b == sgpr;
+        const bool image_written = (compiled.write_image_mask & aliased_slots) != 0;
+        const bool atomic = std::ranges::any_of(compiled.code, [aliased_slots](const auto& inst) {
+            return inst.op == V::Op::ImageAtomic2D && (aliased_slots & (1u << (inst.b / 4)));
         });
-        ImageDesc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_written = written});
+        ImageDesc desc(sharp,
+                       Shader::ImageResource{.is_atomic = atomic, .is_written = image_written});
         const auto& info = desc.info;
         const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
         const bool integer =
@@ -2605,9 +2613,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             if (overlap(info.guest_address, info.guest_size, range.address,
                         range.end - range.address))
                 return false;
-        for (const auto& previous : images)
-            if (overlap(info.guest_address, info.guest_size, previous.desc.info.guest_address,
-                        previous.desc.info.guest_size))
+        const auto existing = std::ranges::find(images, words, &ComputeImage::descriptor);
+        for (auto previous = images.begin(); previous != images.end(); ++previous)
+            if (previous != existing &&
+                overlap(info.guest_address, info.guest_size, previous->desc.info.guest_address,
+                        previous->desc.info.guest_size))
                 return false;
         for (const auto& inst : compiled.code) {
             if (inst.b != sgpr)
@@ -2628,13 +2638,20 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         }
         const u32 width = info.size.width, height = info.size.height;
         const u64 pixels = u64{width} * height;
-        if (!pixels || width > 16384 || height > 16384 ||
-            8 + pixels * 16 > max_buffer_bytes - bytes)
+        if (!pixels || width > 16384 || height > 16384)
             return false;
-        const u32 first = static_cast<u32>(bytes / 4);
         const u32 count = static_cast<u32>(2 + pixels * 4);
-        images.push_back({desc, {}, bytes, width, height, rgba ? 16u : 4u, written});
-        bytes += u64{count} * 4;
+        u32 first;
+        if (existing != images.end()) {
+            first = static_cast<u32>(existing->offset / sizeof(u32));
+        } else {
+            const u64 image_bytes = u64{count} * sizeof(u32);
+            if (image_bytes > max_buffer_bytes - bytes)
+                return false;
+            first = static_cast<u32>(bytes / sizeof(u32));
+            images.push_back({desc, words, {}, bytes, width, height, rgba ? 16u : 4u, image_written});
+            bytes += image_bytes;
+        }
         std::array<u32, 4> low{}, high{};
         std::copy_n(words.begin(), 4, low.begin());
         std::copy_n(words.begin() + 4, 4, high.begin());
