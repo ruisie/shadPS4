@@ -591,12 +591,127 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
     inst.ReplaceUsesWithAndRemove(result);
 }
 
+// Split a descriptor assembled from one runtime select into two ordinary
+// resource bindings. All descriptor words must be static sources or share
+// the same condition; never speculate stores/atomics or arbitrary pointers.
+// Sample both candidates in the original control-flow region to preserve
+// implicit derivatives and select the result per guest invocation.
+static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
+    const auto op = inst.GetOpcode();
+    const bool buffer = IsSelectableBufferLoad(inst);
+    const bool image = op == IR::Opcode::ImageRead || op == IR::Opcode::ImageQueryDimensions ||
+                       op == IR::Opcode::ImageSampleRaw;
+    if (!buffer && !image) {
+        return;
+    }
+    IR::Inst* const handle = inst.Arg(0).TryInst();
+    if (!handle || handle->GetOpcode() !=
+            (buffer ? IR::Opcode::CompositeConstructU32x4 : IR::Opcode::ImageHandle)) {
+        return;
+    }
+
+    struct Tuple {
+        IR::Inst* inst{};
+        std::array<IR::Value, 4> yes{};
+        std::array<IR::Value, 4> no{};
+    };
+    std::array<Tuple, 3> tuples{};
+    size_t tuple_count = 0;
+    IR::Value condition{};
+    const auto add_tuple = [&](IR::Inst* tuple) {
+        if (!tuple || tuple->GetOpcode() != IR::Opcode::CompositeConstructU32x4 ||
+            tuple_count >= tuples.size()) {
+            return false;
+        }
+        auto& entry = tuples[tuple_count++];
+        entry.inst = tuple;
+        for (size_t i = 0; i < 4; ++i) {
+            auto value = tuple->Arg(i);
+            auto* source = value.TryInst();
+            if (source && source->GetOpcode() == IR::Opcode::SelectU32) {
+                if (condition.IsEmpty()) {
+                    condition = source->Arg(0);
+                } else if (condition != source->Arg(0)) {
+                    return false;
+                }
+                entry.yes[i] = source->Arg(1);
+                entry.no[i] = source->Arg(2);
+            } else {
+                entry.yes[i] = entry.no[i] = value;
+            }
+            for (const auto& candidate : {entry.yes[i], entry.no[i]}) {
+                if (candidate.IsEmpty() ||
+                    (!candidate.IsImmediate() &&
+                     (!candidate.TryInst() || !IsSharpSource(candidate.TryInst())))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    const bool has_high = image && !handle->Arg(1).IsEmpty();
+    if (buffer) {
+        if (!add_tuple(handle)) {
+            return;
+        }
+    } else {
+        if (!add_tuple(handle->Arg(0).TryInst()) ||
+            (has_high && !add_tuple(handle->Arg(1).TryInst())) ||
+            (op == IR::Opcode::ImageSampleRaw && !add_tuple(inst.Arg(1).TryInst()))) {
+            return;
+        }
+    }
+    if (condition.IsEmpty()) {
+        return;
+    }
+
+    const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+    const auto clone_load = [&](bool take_yes) {
+        std::array<IR::Value, 3> values{};
+        for (size_t t = 0; t < tuple_count; ++t) {
+            const auto& entry = tuples[t];
+            auto* tuple = &*block.PrependNewInst(point, *entry.inst);
+            const auto& words = take_yes ? entry.yes : entry.no;
+            for (size_t i = 0; i < 4; ++i) {
+                tuple->SetArg(i, words[i]);
+            }
+            values[t] = IR::Value{tuple};
+        }
+        auto* load = &*block.PrependNewInst(point, inst);
+        if (buffer) {
+            load->SetArg(0, values[0]);
+        } else {
+            auto* image_handle = &*block.PrependNewInst(
+                IR::Block::InstructionList::s_iterator_to(*load), *handle);
+            image_handle->SetArg(0, values[0]);
+            if (has_high) {
+                image_handle->SetArg(1, values[1]);
+            }
+            load->SetArg(0, IR::Value{image_handle});
+            if (op == IR::Opcode::ImageSampleRaw) {
+                load->SetArg(1, values[has_high ? 2 : 1]);
+            }
+        }
+        return IR::Value{load};
+    };
+    const auto yes = clone_load(true);
+    const auto no = clone_load(false);
+    IR::IREmitter ir{block, point};
+    inst.ReplaceUsesWithAndRemove(SelectSideResult(ir, IR::U1{condition}, yes, no));
+}
+
 ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile) {
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (IsSelectableBufferLoad(inst)) {
                 SplitBufferLoadBySharpPhi(*block, inst);
             }
+        }
+    }
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            SplitSelectedResourceLoad(*block, inst);
         }
     }
     ResourceDiscoveryList sharp_usages;
