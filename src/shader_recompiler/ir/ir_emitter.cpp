@@ -472,23 +472,23 @@ U32U64 IREmitter::SharedAtomicCmpSwap(const U32& address, const U32U64& value,
 }
 
 template <>
-U32 IREmitter::SharedAtomicInc(const U32& address, bool is_gds) {
-    return Inst<U32>(Opcode::SharedAtomicInc32, Flags{is_gds}, address);
+U32 IREmitter::SharedAtomicInc(const U32& address, const U32& limit, bool is_gds) {
+    return Inst<U32>(Opcode::SharedAtomicInc32, Flags{is_gds}, address, limit);
 }
 
 template <>
-U64 IREmitter::SharedAtomicInc(const U32& address, bool is_gds) {
-    return Inst<U64>(Opcode::SharedAtomicInc64, Flags{is_gds}, address);
+U64 IREmitter::SharedAtomicInc(const U32& address, const U64& limit, bool is_gds) {
+    return Inst<U64>(Opcode::SharedAtomicInc64, Flags{is_gds}, address, limit);
 }
 
 template <>
-U32 IREmitter::SharedAtomicDec(const U32& address, bool is_gds) {
-    return Inst<U32>(Opcode::SharedAtomicDec32, Flags{is_gds}, address);
+U32 IREmitter::SharedAtomicDec(const U32& address, const U32& limit, bool is_gds) {
+    return Inst<U32>(Opcode::SharedAtomicDec32, Flags{is_gds}, address, limit);
 }
 
 template <>
-U64 IREmitter::SharedAtomicDec(const U32& address, bool is_gds) {
-    return Inst<U64>(Opcode::SharedAtomicDec64, Flags{is_gds}, address);
+U64 IREmitter::SharedAtomicDec(const U32& address, const U64& limit, bool is_gds) {
+    return Inst<U64>(Opcode::SharedAtomicDec64, Flags{is_gds}, address, limit);
 }
 
 U32 IREmitter::ReadConst(const Value& base, const U32& offset) {
@@ -669,12 +669,28 @@ Value IREmitter::BufferAtomicFMax(const Value& handle, const Value& address, con
     return Inst(Opcode::BufferAtomicFMax32, Flags{info}, handle, address, value);
 }
 
-Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address, BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicInc32, Flags{info}, handle, address);
+Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address,
+                                 const Value& limit, BufferInstInfo info) {
+    switch (limit.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicInc32, Flags{info}, handle, address, limit);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicInc64, Flags{info}, handle, address, limit);
+    default:
+        ThrowInvalidType(limit.Type());
+    }
 }
 
-Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address, BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicDec32, Flags{info}, handle, address);
+Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address,
+                                 const Value& limit, BufferInstInfo info) {
+    switch (limit.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicDec32, Flags{info}, handle, address, limit);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicDec64, Flags{info}, handle, address, limit);
+    default:
+        ThrowInvalidType(limit.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicAnd(const Value& handle, const Value& address, const Value& value,
