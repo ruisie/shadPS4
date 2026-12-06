@@ -303,6 +303,7 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
             LOG_WARNING(Render_Recompiler,
                         "Shader {:#x} requires runtime resource addressing; DMA is disabled or unsupported",
                         info.pgm_hash);
+            info.translation_failed = true;
         }
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
