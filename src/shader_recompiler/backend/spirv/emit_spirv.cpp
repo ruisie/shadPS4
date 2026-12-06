@@ -317,6 +317,11 @@ public:
             wave_base = ctx.OpBitwiseAnd(ctx.U32[1], invocation, ctx.ConstU32(~63u));
         }
 
+        if (program.scheduled_wave64) {
+            RunScheduled();
+            return;
+        }
+
         const auto& syntax = program.syntax_list;
         for (size_t i = 0; i < syntax.size(); ++i) {
             const auto& node = syntax[i];
@@ -732,9 +737,8 @@ private:
         }
     }
 
-    void EmitBlock(IR::Block& block) {
+    void EmitPhis(IR::Block& block, Id active) {
         using Op = IR::Opcode;
-        const auto active = Active();
         // Select phi inputs from the last logically executed predecessor.
         // Compute every phi before storing any of them (parallel edge copies).
         Guard(active, [&] {
@@ -758,8 +762,11 @@ private:
             }
         });
 
-        auto it = block.begin();
-        while (it != block.end()) {
+    }
+
+    void EmitRange(IR::Block::iterator it, IR::Block::iterator end, Id active) {
+        using Op = IR::Opcode;
+        while (it != end) {
             const auto op = it->GetOpcode();
             if (IsExchange(op)) {
                 const auto value = Exchange(*it, active);
@@ -778,7 +785,7 @@ private:
                 const auto first = it;
                 do {
                     ++it;
-                } while (it != block.end() && !IsExchange(it->GetOpcode()) &&
+                } while (it != end && !IsExchange(it->GetOpcode()) &&
                          !helper_required.contains(&*it) &&
                          !IsSynchronization(it->GetOpcode()));
                 Guard(active, [&] {
@@ -794,7 +801,175 @@ private:
                 });
             }
         }
+    }
+
+    void EmitBlock(IR::Block& block) {
+        const auto active = Active();
+        EmitPhis(block, active);
+        EmitRange(block.begin(), block.end(), active);
         Guard(active, [&] { ctx.OpStore(predecessor, ctx.ConstU32(block_ids.at(&block))); });
+    }
+
+    // Resumable compute schedule for workgroups containing waves that reach
+    // S_BARRIER through different paths. The physical workgroup executes one
+    // round of all static states, but each guest wave executes exactly its
+    // current state. Barrier arrival suspends that wave until all remaining
+    // waves have arrived at the current dynamic barrier generation.
+    //
+    // The admission pass proves control-flow decisions uniform within a
+    // logical wave. This is essential: an exchange must never observe half
+    // of a guest wave at a different program counter. Each state ends at a
+    // guest barrier or at a basic-block edge. SSA phi edges are committed
+    // only when leaving the original block, never at a suspended barrier.
+    void RunScheduled() {
+        using Type = IR::AbstractSyntaxNode::Type;
+        using Op = IR::Opcode;
+        struct Edge {
+            IR::Value condition{};
+            IR::Block* yes{};
+            IR::Block* no{};
+        };
+        struct State {
+            IR::Block* block;
+            IR::Block::iterator begin;
+            IR::Block::iterator end;
+            bool first;
+            bool barrier;
+            u32 continuation;
+        };
+
+        std::unordered_map<IR::Block*, Edge> edges;
+        IR::Block* current{};
+        const auto set_edge = [&](Edge edge) {
+            ASSERT(current);
+            ASSERT(edges.emplace(current, edge).second);
+            current = nullptr;
+        };
+        for (const auto& node : program.syntax_list) {
+            switch (node.type) {
+            case Type::Block:
+                if (current) {
+                    set_edge({{}, node.data.block, nullptr});
+                }
+                current = node.data.block;
+                break;
+            case Type::If:
+                set_edge({node.data.if_node.cond, node.data.if_node.body,
+                          node.data.if_node.merge});
+                break;
+            case Type::Loop:
+                set_edge({{}, node.data.loop.body, nullptr});
+                break;
+            case Type::Break:
+                set_edge({node.data.break_node.cond, node.data.break_node.merge,
+                          node.data.break_node.skip});
+                break;
+            case Type::Repeat:
+                set_edge({node.data.repeat.cond, node.data.repeat.loop_header,
+                          node.data.repeat.merge});
+                break;
+            case Type::EndIf:
+                if (current) {
+                    set_edge({{}, node.data.end_if.merge, nullptr});
+                }
+                break;
+            case Type::Return:
+            case Type::Unreachable:
+                if (current) {
+                    set_edge({});
+                }
+                break;
+            }
+        }
+        if (current) {
+            set_edge({});
+        }
+
+        std::vector<State> states;
+        std::unordered_map<const IR::Block*, u32> entries;
+        for (auto* block : program.blocks) {
+            entries.emplace(block, static_cast<u32>(states.size() + 1));
+            auto begin = block->begin();
+            bool first = true;
+            for (auto it = begin; it != block->end(); ++it) {
+                if (it->GetOpcode() != Op::Barrier || it->Flags<bool>()) {
+                    continue;
+                }
+                // Leave the guest barrier out of the emitted instruction
+                // range. It is represented by the state transition instead.
+                states.push_back({block, begin, it, first, true,
+                                  static_cast<u32>(states.size() + 2)});
+                begin = std::next(it);
+                first = false;
+            }
+            states.push_back({block, begin, block->end(), first, false, 0});
+        }
+        const auto state_id = [&](const IR::Block* block) -> Id {
+            return ctx.ConstU32(block ? entries.at(block) : 0u);
+        };
+        const auto pc = Private(ctx.U32[1]);
+        const auto waiting = Private(ctx.U1[1]);
+        ctx.OpStore(pc, state_id(program.syntax_list.front().data.block));
+
+        const auto header = ctx.OpLabel();
+        const auto body = ctx.OpLabel();
+        const auto next_round = ctx.OpLabel();
+        const auto merge = ctx.OpLabel();
+        ctx.OpBranch(header);
+        ctx.AddLabel(header);
+        ctx.OpLoopMerge(merge, next_round, spv::LoopControlMask::MaskNone);
+        ctx.OpBranch(body);
+        ctx.AddLabel(body);
+
+        // Snapshot the current PC once per round. State transitions never
+        // cause an invocation to execute a second state in the same round.
+        const auto round_pc = ctx.OpLoad(ctx.U32[1], pc);
+        const auto runnable = Not(ctx.OpLoad(ctx.U1[1], waiting));
+        for (u32 i = 0; i < states.size(); ++i) {
+            const auto& state = states[i];
+            const auto active = And(runnable, ctx.OpIEqual(ctx.U1[1], round_pc,
+                                                            ctx.ConstU32(i + 1)));
+            if (state.first) {
+                EmitPhis(*state.block, active);
+            }
+            EmitRange(state.begin, state.end, active);
+            Guard(active, [&] {
+                if (state.barrier) {
+                    // Publish the successor before suspending. All physical
+                    // invocations remain available for other waves' exchanges.
+                    ctx.OpStore(pc, ctx.ConstU32(state.continuation));
+                    ctx.OpStore(waiting, ctx.true_value);
+                    return;
+                }
+                const auto& edge = edges.at(state.block);
+                auto successor = state_id(edge.yes);
+                if (!edge.condition.IsEmpty()) {
+                    successor = ctx.OpSelect(ctx.U32[1], ctx.Def(edge.condition),
+                                             successor, state_id(edge.no));
+                }
+                ctx.OpStore(predecessor, ctx.ConstU32(block_ids.at(state.block)));
+                ctx.OpStore(pc, successor);
+            });
+        }
+
+        const auto unfinished = ctx.OpINotEqual(ctx.U1[1], ctx.OpLoad(ctx.U32[1], pc),
+                                                 ctx.u32_zero_value);
+        const auto suspended = ctx.OpLoad(ctx.U1[1], waiting);
+        const auto any_runnable = WorkgroupAny(And(unfinished, Not(suspended)));
+        const auto any_waiting = WorkgroupAny(suspended);
+        const auto release = And(Not(any_runnable), any_waiting);
+        // The vote is workgroup-uniform. Synchronize all guest LDS (including
+        // spilled LDS) before allowing a new barrier generation to begin.
+        Guard(release, [&] {
+            EmitBarrier(ctx);
+            ctx.OpStore(waiting, ctx.false_value);
+        });
+        const auto any_unfinished = WorkgroupAny(unfinished);
+        ctx.OpBranch(next_round);
+        ctx.AddLabel(next_round);
+        ctx.OpBranchConditional(any_unfinished, header, merge);
+        ctx.AddLabel(merge);
+        ctx.OpReturn();
     }
 
     void BeginLoop() {
