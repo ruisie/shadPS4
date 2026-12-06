@@ -575,8 +575,9 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             if (is_uniform && can_use_scratch) {
                 worklist.push_back(&inst);
             } else {
-                LOG_WARNING(Render_Recompiler, "{} instruction requires uniform control flow and available LDS",
+                LOG_WARNING(Render_Recompiler, "{} cannot preserve logical wave64 without converged LDS exchange",
                             inst.GetOpcode());
+                program.info.translation_failed = true;
             }
         };
         for (IR::Inst& inst : block->Instructions()) {
@@ -584,10 +585,12 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 if (!program.masked_wave64 && (emulate_wave || num_threads > 64)) {
                     const u32 needed = emulate_wave ? std::max(scratch_size, ordered_scratch)
                                                      : ordered_scratch;
-                    ASSERT_MSG(is_uniform &&
-                                   u64{Common::AlignUp(guest_size, 4)} + needed <=
-                                       profile.max_shared_memory_size,
-                               "Ordered count requires uniform control flow and available LDS");
+                    if (!is_uniform || u64{Common::AlignUp(guest_size, 4)} + needed >
+                                           profile.max_shared_memory_size) {
+                        LOG_ERROR(Render_Recompiler, "Ordered count requires converged LDS exchange");
+                        program.info.translation_failed = true;
+                        continue;
+                    }
                     program.info.shared_scratch_segment.SetMinSize(ordered_scratch);
                     program.info.shared_scratch_segment.SetMinAlignment(4);
                     program.info.shared_scratch_segment.UseType(IR::Type::U32);
@@ -595,9 +598,16 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 }
             } else if (!emulate_wave) {
                 continue;
+            } else if (inst.GetOpcode() == IR::Opcode::Barrier &&
+                       !is_uniform && !program.masked_wave64) {
+                LOG_ERROR(Render_Recompiler, "Unresolved divergent workgroup barrier");
+                program.info.translation_failed = true;
             } else if (inst.GetOpcode() == IR::Opcode::SubgroupBarrier) {
                 if (!program.masked_wave64 && is_uniform) {
                     inst.ReplaceOpcode(IR::Opcode::Barrier);
+                } else if (!program.masked_wave64) {
+                    LOG_ERROR(Render_Recompiler, "Unresolved divergent logical-wave barrier");
+                    program.info.translation_failed = true;
                 }
             } else if (inst.GetOpcode() == IR::Opcode::ReadLane ||
                 inst.GetOpcode() == IR::Opcode::ReadFirstLane ||
