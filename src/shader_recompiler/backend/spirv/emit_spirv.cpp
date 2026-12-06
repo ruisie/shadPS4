@@ -506,6 +506,73 @@ private:
         return mask;
     }
 
+    bool IsReduction(IR::Opcode op) const {
+        using Op = IR::Opcode;
+        switch (op) {
+        case Op::GroupIAdd32:
+        case Op::GroupSMin32:
+        case Op::GroupUMin32:
+        case Op::GroupSMax32:
+        case Op::GroupUMax32:
+        case Op::GroupBitwiseAnd32:
+        case Op::GroupBitwiseOr32:
+        case Op::GroupBitwiseXor32:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    Id Reduce(IR::Inst& inst, Id active) {
+        using Op = IR::Opcode;
+        const auto op = inst.GetOpcode();
+        u32 identity_bits = 0;
+        switch (op) {
+        case Op::GroupSMin32: identity_bits = 0x7fffffffu; break;
+        case Op::GroupUMin32: identity_bits = 0xffffffffu; break;
+        case Op::GroupSMax32: identity_bits = 0x80000000u; break;
+        case Op::GroupBitwiseAnd32: identity_bits = 0xffffffffu; break;
+        default: break;
+        }
+        const auto identity = ctx.ConstU32(identity_bits);
+        const auto combine = [&](Id a, Id b) -> Id {
+            switch (op) {
+            case Op::GroupIAdd32: return ctx.OpIAdd(ctx.U32[1], a, b);
+            case Op::GroupBitwiseAnd32: return ctx.OpBitwiseAnd(ctx.U32[1], a, b);
+            case Op::GroupBitwiseOr32: return ctx.OpBitwiseOr(ctx.U32[1], a, b);
+            case Op::GroupBitwiseXor32: return ctx.OpBitwiseXor(ctx.U32[1], a, b);
+            case Op::GroupSMin32:
+                return ctx.OpSelect(ctx.U32[1], ctx.OpSLessThan(ctx.U1[1], a, b), a, b);
+            case Op::GroupUMin32:
+                return ctx.OpSelect(ctx.U32[1], ctx.OpULessThan(ctx.U1[1], a, b), a, b);
+            case Op::GroupSMax32:
+                return ctx.OpSelect(ctx.U32[1], ctx.OpSGreaterThan(ctx.U1[1], a, b), a, b);
+            case Op::GroupUMax32:
+                return ctx.OpSelect(ctx.U32[1], ctx.OpUGreaterThan(ctx.U1[1], a, b), a, b);
+            default: UNREACHABLE();
+            }
+        };
+        auto value = ctx.OpSelect(ctx.U32[1], active, ctx.Def(inst.Arg(0)), identity);
+        for (u32 step = 1; step < 64; step <<= 1) {
+            ctx.OpStore(Scratch(invocation), value);
+            EmitBarrier(ctx);
+            const auto index = ctx.OpIAdd(ctx.U32[1], lane, ctx.ConstU32(step));
+            const auto target = ctx.OpIAdd(ctx.U32[1], wave_base, index);
+            const auto valid = And(ctx.OpULessThan(ctx.U1[1], index, ctx.ConstU32(64)),
+                                   ctx.OpULessThan(ctx.U1[1], target, ctx.ConstU32(num_threads)));
+            const auto safe = ctx.OpSelect(ctx.U32[1], valid, target, invocation);
+            const auto partner = ctx.OpSelect(ctx.U32[1], valid,
+                ctx.OpLoad(ctx.U32[1], Scratch(safe)), identity);
+            EmitBarrier(ctx);
+            value = combine(value, partner);
+        }
+        ctx.OpStore(Scratch(invocation), value);
+        EmitBarrier(ctx);
+        const auto result = LoadLane(ctx.u32_zero_value);
+        EmitBarrier(ctx);
+        return result;
+    }
+
     Id Exchange(IR::Inst& inst, Id active) {
         using Op = IR::Opcode;
         const auto op = inst.GetOpcode();
@@ -533,6 +600,9 @@ private:
                     EmitQuadBroadcast(ctx, value, ctx.ConstU32(i)), result);
             }
             return result;
+        }
+        if (IsReduction(op)) {
+            return Reduce(inst, active);
         }
         if (op == Op::Ballot || op == Op::GroupAny) {
             const auto mask = Ballot(And(active, ctx.Def(inst.Arg(0))));
@@ -577,6 +647,14 @@ private:
         switch (op) {
         case Op::Ballot:
         case Op::GroupAny:
+        case Op::GroupIAdd32:
+        case Op::GroupSMin32:
+        case Op::GroupUMin32:
+        case Op::GroupSMax32:
+        case Op::GroupUMax32:
+        case Op::GroupBitwiseAnd32:
+        case Op::GroupBitwiseOr32:
+        case Op::GroupBitwiseXor32:
         case Op::ReadLane:
         case Op::ReadFirstLane:
         case Op::Shuffle:
