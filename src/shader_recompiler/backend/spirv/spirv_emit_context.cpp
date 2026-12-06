@@ -1350,10 +1350,11 @@ Id EmitContext::DefineReadConst(bool dynamic) {
 }
 
 Id EmitContext::DefineReadConstBufferDma() {
-    const auto func_type{TypeFunction(U32[1], U32[4], U64)};
+    const auto func_type{TypeFunction(U32[1], U32[4], U64, U32[1])};
     const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
     const auto vsharp{OpFunctionParameter(U32[4])};
     const auto offset{OpFunctionParameter(U64)};
+    const auto width{OpFunctionParameter(U32[1])};
     Name(func, "read_const_buffer_dma");
     const auto entry_label{AddLabel()};
 
@@ -1366,7 +1367,8 @@ Id EmitContext::DefineReadConstBufferDma() {
         OpUConvert(U64, OpBitFieldUExtract(U32[1], dword1, ConstU32(16U), ConstU32(14U)))};
     const auto size{OpSelect(U64, OpIEqual(U1[1], stride, u64_zero_value), num_records,
                              OpIMul(U64, stride, num_records))};
-    const auto last_byte{OpIAdd(U64, offset, Constant(U64, u64{3}))};
+    const auto tail{OpUConvert(U64, OpISub(U32[1], width, u32_one_value))};
+    const auto last_byte{OpIAdd(U64, offset, tail)};
     const auto in_range{OpLogicalAnd(U1[1], OpULessThan(U1[1], offset, size),
                                     OpULessThan(U1[1], last_byte, size))};
 
@@ -1377,7 +1379,7 @@ Id EmitContext::DefineReadConstBufferDma() {
     const auto base{OpBitwiseOr(U64, OpUConvert(U64, base_lo),
                                 OpShiftLeftLogical(U64, OpUConvert(U64, base_hi), ConstU32(32U)))};
     const auto address{OpIAdd(U64, base, offset)};
-    const auto last_address{OpIAdd(U64, address, Constant(U64, u64{3}))};
+    const auto last_address{OpIAdd(U64, address, tail)};
     const auto address_low_valid{OpLogicalNot(U1[1], OpULessThan(U1[1], address,
                                                                 Constant(U64, u64{0x400000})))};
     const auto address_high_valid{OpULessThan(U1[1], last_address,
@@ -1396,7 +1398,31 @@ Id EmitContext::DefineReadConstBufferDma() {
     OpBranchConditional(valid, read_label, merge_label);
 
     AddLabel(read_label);
-    const auto value{EmitDwordMemoryRead(address, [&] { return u32_zero_value; })};
+    // BDA page-table entries require dword alignment. Subword reads use
+    // an aligned word and extract only the bytes admitted by the bounds check.
+    const auto aligned{OpBitwiseAnd(U64, address, Constant(U64, ~u64{3}))};
+    const auto lane{OpBitwiseAnd(U32[1], OpUConvert(U32[1], address), ConstU32(3))};
+    const auto shift{OpShiftLeftLogical(U32[1], lane, ConstU32(3))};
+    const auto low{EmitDwordMemoryRead(aligned, [&] { return u32_zero_value; })};
+    const auto shifted{OpShiftRightLogical(U32[1], low, shift)};
+    const auto crosses{OpUGreaterThan(U1[1], OpIAdd(U32[1], lane, width), ConstU32(4))};
+    const auto low_label{last_label};
+    const auto high_label{OpLabel()};
+    const auto assembled_label{OpLabel()};
+    OpSelectionMerge(assembled_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(crosses, high_label, assembled_label);
+    AddLabel(high_label);
+    const auto high{EmitDwordMemoryRead(OpIAdd(U64, aligned, Constant(U64, u64{4})),
+                                       [&] { return u32_zero_value; })};
+    const auto high_shift{OpBitwiseAnd(U32[1], OpISub(U32[1], ConstU32(32), shift),
+                                      ConstU32(31))};
+    const auto combined{OpBitwiseOr(U32[1], shifted, OpShiftLeftLogical(U32[1], high, high_shift))};
+    const auto high_end{last_label};
+    OpBranch(assembled_label);
+    AddLabel(assembled_label);
+    const auto assembled{OpPhi(U32[1], shifted, low_label, combined, high_end)};
+    const auto bits{OpShiftLeftLogical(U32[1], width, ConstU32(3))};
+    const auto value{OpBitFieldUExtract(U32[1], assembled, u32_zero_value, bits)};
     OpBranch(read_end_label);
     AddLabel(read_end_label);
     OpBranch(merge_label);
