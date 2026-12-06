@@ -144,6 +144,40 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
     return new_program;
 }
 
+static bool CheckNativeWaveOperations(const IR::Program& program, const Profile& profile) {
+    if (profile.subgroup_size == 64) {
+        return true;
+    }
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            switch (const auto opcode = inst.GetOpcode()) {
+            case IR::Opcode::Ballot:
+            case IR::Opcode::BallotFindLsb:
+            case IR::Opcode::InverseBallot:
+            case IR::Opcode::GroupAny:
+            case IR::Opcode::QuadBroadcast:
+                if (program.info.hw_stage != HwStage::Compute) {
+                    break;
+                }
+                [[fallthrough]];
+            case IR::Opcode::ReadFirstLane:
+            case IR::Opcode::ReadLane:
+            case IR::Opcode::WriteLane:
+            case IR::Opcode::Shuffle:
+            case IR::Opcode::ShuffleXor:
+            case IR::Opcode::WaveId:
+            case IR::Opcode::MaskedBitCount32:
+                LOG_ERROR(Render_Recompiler, "{} shader {:#x}: {} requires guest Wave64 lowering",
+                          program.info.hw_stage, program.info.pgm_hash, opcode);
+                return false;
+            default:
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
                              RuntimeInfo& runtime_info, const Profile& profile) {
     // Ensure first instruction is expected.
@@ -178,7 +212,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::InjectClipDistanceAttributes(program, runtime_info);
 
     // Run optimization passes on unstructured graph
-    if (!profile.support_float64) {
+    if (!profile.support_float64 && profile.fast_shader_math) {
         Shader::Optimization::LowerFp64ToFp32(program);
     }
     if (info.has_movrel) {
@@ -238,7 +272,17 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::LowerHardwareIntrinsics(program);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::DeadCodeEliminationPass(program);
+    if (!CheckNativeWaveOperations(program, profile)) {
+        info.translation_failed = true;
+        return program;
+    }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
+    if (info.uses_fp64 && !profile.support_float64) {
+        LOG_ERROR(Render_Recompiler, "{} shader {:#x} requires native binary64 support",
+                  info.hw_stage, info.pgm_hash);
+        info.translation_failed = true;
+        return program;
+    }
     Shader::IR::DumpProgram(program, info);
 
     return program;

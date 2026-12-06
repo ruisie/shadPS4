@@ -362,6 +362,22 @@ The differential runner exercises standalone wave, stage, and integrated
 graphics cases with each Vulkan kernel. The experimental renderer uses the
 serial graphics kernel.
 
+### Native Wave64 and binary64 admission
+
+After dead-code removal, a Compute shader on a host without effective
+Wave64 must have lowered its guest wave operations before SPIR-V emission.
+Graphics also rejects remaining explicit lane reads, writes and shuffles
+requiring guest wave numbering on that host. Internal graphics ballots
+and quad operations still require stage-specific equivalence work.
+
+By default, a live binary64 instruction requires host binary64 support
+for native execution. The existing opt-in fast shader math setting can
+still select the legacy binary32 approximation. The regular Compute
+paths can try the admitted virtual program after native compilation
+declines. A program already attempted before native compilation does
+not run twice. Restrictions on guest reciprocal and square-root
+approximations and exceptional operands still apply.
+
 ## Raw buffer addressing
 
 ABI 69 carries the MUBUF scalar byte offset from an inline constant, SGPR or M0.

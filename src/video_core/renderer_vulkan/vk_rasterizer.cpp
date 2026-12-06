@@ -2316,8 +2316,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const bool native_wave64 =
         instance.SubgroupSize() == V::Width ||
         bool(instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute);
-    if ((native_rejected && !native_wave64) ||
-        (!native_rejected && native_wave64 && instance.IsBufferInt64AtomicsSupported()) ||
+    const bool native_buffer_atomic64 = instance.IsBufferInt64AtomicsSupported();
+    if ((!native_rejected && native_wave64 && native_buffer_atomic64) ||
         EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
         !cs.Address<u32*>() || (!indirect_address && (!cs.dim_x || !cs.dim_y || !cs.dim_z)) ||
         cs.start_x || cs.start_y || cs.start_z || cs.dispatch_initiator != 1 ||
@@ -2369,14 +2369,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         (compiled.buffer_mask && !compiled.raw_buffer_sgpr)) {
         return false;
     }
-    if (native_wave64 && !instance.IsBufferInt64AtomicsSupported()) {
-        const bool has_buffer_atomic64 = std::ranges::any_of(compiled.code, [](const auto& inst) {
-            return inst.op == V::Op::BufferAtomic64;
-        });
-        if (has_buffer_atomic64 == native_rejected) {
-            return false;
-        }
-    }
+    const bool needs_buffer_atomic64 = std::ranges::any_of(
+        compiled.code, [](const auto& inst) { return inst.op == V::Op::BufferAtomic64; });
     const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {
         if (inst.op != V::Op::Float64Alu) {
             return false;
@@ -2389,7 +2383,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         return false;
     }
     // Do not route ordinary shaders through the slow reference interpreter.
-    const bool needs_virtual_execution = std::ranges::any_of(compiled.code, [](const auto& inst) {
+    const bool needs_software_fp64 =
+        !instance.IsShaderFloat64Supported() && !EmulatorSettings.IsFastShaderMath();
+    const bool needs_virtual_execution = std::ranges::any_of(compiled.code, [&](const auto& inst) {
         if (inst.op == V::Op::MaskAlu && inst.imm == static_cast<u32>(V::MaskFunction::Wqm)) {
             return inst.dst == 129 || inst.a == 128 || inst.a == 129;
         }
@@ -2403,6 +2399,12 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             const auto fn = static_cast<V::AluFunction>(inst.imm & 255u);
             return fn == V::AluFunction::MaskCountLo || fn == V::AluFunction::MaskCountHi;
         }
+        if (needs_software_fp64 &&
+            (inst.op == V::Op::Float64Alu || inst.op == V::Op::Float64Fma ||
+             inst.op == V::Op::Float64Compare || inst.op == V::Op::Float64Convert ||
+             inst.op == V::Op::Float64Divide)) {
+            return true;
+        }
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::Swizzle ||
                inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
@@ -2413,10 +2415,12 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
     });
-    if ((!native_rejected && !needs_virtual_execution) ||
-        std::ranges::any_of(compiled.code, [](const auto& inst) {
-            return inst.op == V::Op::Export;
-        })) {
+    const bool prefer_virtual =
+        needs_virtual_execution &&
+        (!native_wave64 || (needs_buffer_atomic64 && !native_buffer_atomic64));
+    if (prefer_virtual == native_rejected ||
+        std::ranges::any_of(compiled.code,
+                            [](const auto& inst) { return inst.op == V::Op::Export; })) {
         return false;
     }
     if (indirect_address) {
