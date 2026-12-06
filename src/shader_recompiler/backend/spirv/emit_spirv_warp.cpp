@@ -28,8 +28,12 @@ Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index) {
     return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, index);
 }
 
-Id EmitReadFirstLane(EmitContext& ctx, Id value) {
-    return ctx.OpGroupNonUniformBroadcastFirst(ctx.U32[1], SubgroupScope(ctx), value);
+Id EmitReadFirstLane(EmitContext& ctx, Id value, Id exec) {
+    const Id mask = EmitBallot(ctx, exec);
+    const Id first = EmitFindILsb64(ctx, mask);
+    const Id empty = ctx.OpIEqual(ctx.U1[1], mask, ctx.u64_zero_value);
+    const Id index = ctx.OpSelect(ctx.U32[1], empty, ctx.u32_zero_value, first);
+    return ctx.OpGroupNonUniformShuffle(ctx.U32[1], SubgroupScope(ctx), value, index);
 }
 
 Id EmitShuffle(EmitContext& ctx, Id value, Id index) {
@@ -41,7 +45,8 @@ Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask) {
 }
 
 Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
-    return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
+    const Id index = ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(63u));
+    return ctx.OpGroupNonUniformShuffle(ctx.U32[1], SubgroupScope(ctx), value, index);
 }
 
 Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, Id lane) {
@@ -56,9 +61,8 @@ Id EmitBallot(EmitContext& ctx, Id bit) {
 }
 
 Id EmitBallotFindLsb(EmitContext& ctx, Id mask) {
-    const Id value{ctx.OpCompositeConstruct(ctx.U32[4], ctx.OpBitcast(ctx.U32[2], mask),
-                                            ctx.u32_zero_value, ctx.u32_zero_value)};
-    return ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], SubgroupScope(ctx), value);
+    // This is a guest 64-bit integer mask, not a host subgroup-sized mask.
+    return EmitFindILsb64(ctx, mask);
 }
 
 Id EmitInverseBallot(EmitContext& ctx, Id mask) {
