@@ -266,9 +266,10 @@ public:
     // VOPC
     void EmitFloatCompare(const GcnInst& inst, FloatCompare comparison);
     IR::U1 CompareFloat64Bits(const GcnInst& inst, u32 predicate);
+    IR::U64 GetFloat64Bits(const InstOperand& operand);
     void V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst);
     void V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst);
-    void V_CMP_CLASS_F32(const GcnInst& inst);
+    void EmitFloatClass(const GcnInst& inst, bool wide, bool update_exec);
 
     // VOP3a
     void V_MAD_F32(const GcnInst& inst);

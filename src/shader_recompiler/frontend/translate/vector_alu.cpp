@@ -575,7 +575,13 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_U64(ConditionOp::LG, false, true, inst);
 
     case Opcode::V_CMP_CLASS_F32:
-        return V_CMP_CLASS_F32(inst);
+        return EmitFloatClass(inst, false, false);
+    case Opcode::V_CMPX_CLASS_F32:
+        return EmitFloatClass(inst, false, true);
+    case Opcode::V_CMP_CLASS_F64:
+        return EmitFloatClass(inst, true, false);
+    case Opcode::V_CMPX_CLASS_F64:
+        return EmitFloatClass(inst, true, true);
 
         // VOP3a
     case Opcode::V_MAD_LEGACY_F32:
@@ -1496,6 +1502,17 @@ void Translator::EmitFloat16Compare(const GcnInst& inst, u32 predicate) {
     SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), result)));
 }
 
+IR::U64 Translator::GetFloat64Bits(const InstOperand& operand) {
+    if (operand.field != OperandField::LiteralConst)
+        return GetSrc64<IR::U64>(operand);
+    u64 literal = u64{operand.code} << 32;
+    if (operand.input_modifier.abs)
+        literal &= ~(u64{1} << 63);
+    if (operand.input_modifier.neg)
+        literal ^= u64{1} << 63;
+    return ir.Imm64(literal);
+}
+
 IR::U1 Translator::CompareFloat64Bits(const GcnInst& inst, u32 predicate) {
     struct OrderedBits {
         IR::U32 high;
@@ -1503,18 +1520,7 @@ IR::U1 Translator::CompareFloat64Bits(const GcnInst& inst, u32 predicate) {
         IR::U1 nan;
     };
     const auto input = [&](const InstOperand& operand) -> OrderedBits {
-        IR::U64 bits;
-        if (operand.field == OperandField::LiteralConst) {
-            u64 literal = u64{operand.code} << 32;
-            if (operand.input_modifier.abs)
-                literal &= ~(u64{1} << 63);
-            if (operand.input_modifier.neg)
-                literal ^= u64{1} << 63;
-            bits = ir.Imm64(literal);
-        } else {
-            bits = GetSrc64<IR::U64>(operand);
-        }
-        const auto unpacked = ir.UnpackUint2x32(bits);
+        const auto unpacked = ir.UnpackUint2x32(GetFloat64Bits(operand));
         IR::U32 low{ir.CompositeExtract(unpacked, 0)};
         IR::U32 high{ir.CompositeExtract(unpacked, 1)};
         const IR::U32 magnitude = ir.BitwiseAnd(high, ir.Imm32(0x7fffffffu));
@@ -1664,26 +1670,40 @@ void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const 
     SetDst64(inst.dst[1], ir.Ballot(result));
 }
 
-void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::U32 src1{GetSrc(inst.src[1])};
-    IR::U1 value;
-    if (src1.IsImmediate()) {
-        const auto class_mask = static_cast<IR::FloatClassFunc>(src1.U32());
-        if ((class_mask & IR::FloatClassFunc::NaN) == IR::FloatClassFunc::NaN) {
-            value = ir.FPIsNan(src0);
-        } else if ((class_mask & IR::FloatClassFunc::Infinity) == IR::FloatClassFunc::Infinity) {
-            value = ir.FPIsInf(src0);
-        } else if ((class_mask & IR::FloatClassFunc::Negative) == IR::FloatClassFunc::Negative) {
-            value = ir.FPLessThanEqual(src0, ir.Imm32(-0.f));
-        } else {
-            UNREACHABLE_MSG("Unsupported float class mask: {:#x}", static_cast<u32>(class_mask));
-        }
+void Translator::EmitFloatClass(const GcnInst& inst, bool wide, bool update_exec) {
+    IR::U32 high, low;
+    if (wide) {
+        const auto words = ir.UnpackUint2x32(GetFloat64Bits(inst.src[0]));
+        high = IR::U32{ir.CompositeExtract(words, 1)};
+        low = IR::U32{ir.CompositeExtract(words, 0)};
     } else {
-        // We don't know the type yet, delay its resolution.
-        value = ir.FPCmpClass32(src0, src1);
+        high = GetSrc(inst.src[0]);
+        low = ir.Imm32(0u);
     }
-    SetDst64(inst.dst[1], ir.Ballot(value));
+    const u32 fraction_bits = wide ? 20 : 23;
+    const u32 exponent_max = wide ? 2047 : 255;
+    const IR::U32 exponent = ir.BitFieldExtract(high, ir.Imm32(fraction_bits),
+                                              ir.Imm32(wide ? 11u : 8u));
+    const IR::U32 fraction = ir.BitwiseAnd(high, ir.Imm32((1u << fraction_bits) - 1));
+    const auto nonzero = ir.INotEqual(ir.BitwiseOr(low, fraction), ir.Imm32(0u));
+    const auto negative = ir.ILessThan(high, ir.Imm32(0u), true);
+    const auto signed_class = [&](u32 neg, u32 pos) {
+        return IR::U32{ir.Select(negative, ir.Imm32(neg), ir.Imm32(pos))};
+    };
+    const auto quiet = ir.INotEqual(ir.BitwiseAnd(fraction, ir.Imm32(1u << (fraction_bits - 1))),
+                                   ir.Imm32(0u));
+    const auto nan = IR::U32{ir.Select(quiet, ir.Imm32(1u), ir.Imm32(0u))};
+    const auto nonfinite = ir.Select(nonzero, nan, signed_class(2, 9));
+    const auto finite = ir.Select(ir.INotEqual(exponent, ir.Imm32(0u)), signed_class(3, 8),
+                                  IR::U32{ir.Select(nonzero, signed_class(4, 7), signed_class(5, 6))});
+    const auto number_class = IR::U32{
+        ir.Select(ir.IEqual(exponent, ir.Imm32(exponent_max)), nonfinite, finite)};
+    const auto bit = ir.ShiftLeftLogical(ir.Imm32(1u), number_class);
+    const auto selected = ir.INotEqual(ir.BitwiseAnd(GetSrc(inst.src[1]), bit), ir.Imm32(0u));
+    const auto matched = ir.LogicalAnd(ir.GetExec(), selected);
+    if (update_exec)
+        ir.SetExec(matched);
+    SetDst64(inst.dst[1], ir.Ballot(matched));
 }
 
 // VOP3a
