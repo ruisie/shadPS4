@@ -956,32 +956,6 @@ struct TriangleDrawSubmission {
     VertexStage vertex;
 };
 
-template <typename Backend>
-DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draws,
-                                    const FragmentStage& fs, const DrawRasterState& raster,
-                                    const Fragment::MergerState& merger,
-                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
-                                    DrawLimits limits = {}) {
-    Word quad_count = 0;
-    DrawResult result;
-    std::vector<Fragment::OrderedSampleEvent> events;
-    for (const auto& [plan, vertex] : draws) {
-        const auto evaluated = EvaluateVertexStage(plan, vertex, backend, limits);
-        if (evaluated.status != DrawStatus::Success)
-            return {evaluated.status};
-        const auto draw =
-            CollectTriangleFragments(evaluated.outputs, plan.primitives, fs, raster, merger,
-                                     framebuffer.size(), backend, events, quad_count, limits);
-        if (draw.status != DrawStatus::Success)
-            return draw;
-        result.vertex_waves += evaluated.waves;
-        result.fragment_waves += draw.fragment_waves;
-        limits.vertices -= plan.vertices.size();
-        limits.primitives -= plan.primitives.size();
-    }
-    return CommitTriangleFragments(merger, framebuffer, backend, events, result);
-}
-
 // Explicit normalized geometry stage. Triangle strips are expanded in invocation
 // and emission order; Cut resets parity without joining adjacent strips.
 struct GeometryStage {
@@ -1165,6 +1139,48 @@ DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexS
                                               merger, framebuffer, backend, false, limits);
     result.vertex_waves = evaluated.waves;
     return result;
+}
+
+template <typename Backend>
+DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draws,
+                                    const FragmentStage& fs, const DrawRasterState& raster,
+                                    const Fragment::MergerState& merger,
+                                    std::span<Fragment::SampleState> framebuffer, Backend& backend,
+                                    DrawLimits limits = {}, const GeometryStage* gs = nullptr) {
+    Word quad_count = 0;
+    DrawResult result;
+    std::vector<Fragment::OrderedSampleEvent> events;
+    auto geometry_limits = limits;
+    for (const auto& [plan, vertex] : draws) {
+        const auto evaluated = EvaluateVertexStage(plan, vertex, backend, limits);
+        if (evaluated.status != DrawStatus::Success)
+            return {evaluated.status};
+        auto vertices = std::span<const VertexOutput>{evaluated.outputs};
+        auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
+        GeometryResult geometry;
+        if (gs) {
+            geometry = ExecuteGeometryStage(vertices, primitives, *gs, backend, false,
+                                            geometry_limits);
+            if (geometry.status != DrawStatus::Success)
+                return {geometry.status};
+            vertices = geometry.vertices;
+            primitives = geometry.primitives;
+        }
+        const auto draw = CollectTriangleFragments(vertices, primitives, fs, raster, merger,
+                                                   framebuffer.size(), backend, events, quad_count,
+                                                   gs ? geometry_limits : limits);
+        if (gs) {
+            geometry_limits.vertices -= vertices.size();
+            geometry_limits.primitives -= primitives.size();
+        }
+        if (draw.status != DrawStatus::Success)
+            return draw;
+        result.vertex_waves += evaluated.waves;
+        result.fragment_waves += draw.fragment_waves;
+        limits.vertices -= plan.vertices.size();
+        limits.primitives -= plan.primitives.size();
+    }
+    return CommitTriangleFragments(merger, framebuffer, backend, events, result);
 }
 
 // Execute a prepared tessellation invocation plan with explicit guest TES

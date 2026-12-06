@@ -616,10 +616,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
-    const bool indirect_stages = indirect && (tessellated || geometry);
-    const bool indirect_batch = indirect && !indirect_stages;
-    if (indirect_stages && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset))
-        return false;
+    const bool indirect_base_registers =
+        indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
+    const bool indirect_batch = indirect && !tessellated && (!geometry || indirect_base_registers);
+    const bool indirect_local_data = tessellated && indirect_base_registers;
     // Candidate adapter: bounded attachments and late ordered merging.
     // Memory writes, compression, feedback and other graphics stages are excluded.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
@@ -1346,6 +1346,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         std::vector<u32> storage;
     };
     struct IndirectSubdraw {
+        u32 record;
         R::TriangleDrawPlan plan;
         AmdGpu::UserData user_data;
         Snapshot buffers;
@@ -1371,14 +1372,19 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         return plan.status == R::DrawStatus::Success;
     };
     if (indirect) {
+        const auto& base_program = tessellated ? regs.ls_program : vertex_program;
+        const auto base_stage = tessellated ? Shader::HwStage::Local
+                                : geometry  ? Shader::HwStage::Export
+                                            : Shader::HwStage::Vertex;
         const auto base_vertex_reg =
-            Shader::IndirectUserDataRegister(indirect->vertex_sgpr_offset, Shader::HwStage::Vertex);
-        const auto base_instance_reg = Shader::IndirectUserDataRegister(
-            indirect->instance_sgpr_offset, Shader::HwStage::Vertex);
+            Shader::IndirectUserDataRegister(indirect->vertex_sgpr_offset, base_stage);
+        const auto base_instance_reg =
+            Shader::IndirectUserDataRegister(indirect->instance_sgpr_offset, base_stage);
+        const u32 base_user_words = base_program.settings.num_user_regs;
         if ((indirect->vertex_sgpr_offset &&
-             (!base_vertex_reg || *base_vertex_reg >= vertex_user.size())) ||
+             (!base_vertex_reg || *base_vertex_reg >= base_user_words)) ||
             (indirect->instance_sgpr_offset &&
-             (!base_instance_reg || *base_instance_reg >= vertex_user.size()))) {
+             (!base_instance_reg || *base_instance_reg >= base_user_words))) {
             return false;
         }
         const auto read_words = [&](VAddr address, std::span<u32> words) {
@@ -1439,15 +1445,18 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
 
             auto input = draw;
             input.draw = i;
-            // The admitted shaders have no fetch shader. For VS-only draws the native
-            // indirect prologue supplies relative VGPR IDs and separate base SGPRs.
+            // The admitted shaders have no fetch shader. The first stage receives
+            // relative VGPR IDs and the requested base values separately in SGPRs.
             R::SetRelativeIndirectDrawIds(input, *args);
             std::vector<u32> indices;
             if (!read_indices(input, args->first_index, indices))
                 return false;
             has_draw = true;
-            if (indirect_stages && (args->base_vertex || args->base_instance))
-                return false;
+            auto user_data = base_program.user_data;
+            if (base_vertex_reg)
+                user_data[*base_vertex_reg] = args->base_vertex;
+            if (base_instance_reg)
+                user_data[*base_instance_reg] = args->base_instance;
             if (tessellated) {
                 auto subplan =
                     R::BuildPatchDraw(input, regs.ls_hs_config.hs_input_control_points, available);
@@ -1459,6 +1468,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 patch_plan.patches.insert(patch_plan.patches.end(),
                                           std::make_move_iterator(subplan.patches.begin()),
                                           std::make_move_iterator(subplan.patches.end()));
+                if (indirect_local_data)
+                    subdraws.push_back({i, {}, user_data, {}});
                 continue;
             }
             auto subplan = R::BuildTriangleDraw(input, available);
@@ -1466,17 +1477,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             available.vertices -= subplan.vertices.size();
             available.primitives -= subplan.primitives.size();
-            if (geometry) {
+            if (!indirect_batch) {
                 R::AppendTriangleDrawPlan(plan, subplan);
                 continue;
             }
-
-            auto user_data = vertex_program.user_data;
-            if (base_vertex_reg)
-                user_data[*base_vertex_reg] = args->base_vertex;
-            if (base_instance_reg)
-                user_data[*base_instance_reg] = args->base_instance;
-            subdraws.push_back({std::move(subplan), user_data, {}});
+            subdraws.push_back({i, std::move(subplan), user_data, {}});
         }
         if (!has_draw) {
             DebugState.IncDrawCall();
@@ -1875,15 +1880,35 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             std::span{regs.ls_program.user_data}.first(regs.ls_program.settings.num_user_regs);
         const auto hs_user =
             std::span{regs.hs_program.user_data}.first(regs.hs_program.settings.num_user_regs);
-        if (!snapshot(ls, ls_user, local_buffers, max_snapshot_bytes) ||
-            !snapshot(hs, hs_user, hull_buffers, max_snapshot_bytes))
+        if (!snapshot(hs, hs_user, hull_buffers, max_snapshot_bytes))
             return false;
+        if (indirect_local_data) {
+            u64 remaining = max_snapshot_bytes;
+            for (auto& subdraw : subdraws) {
+                const auto user = std::span{subdraw.user_data}.first(ls_user.size());
+                if (!snapshot(ls, user, subdraw.buffers, remaining))
+                    return false;
+                remaining -= subdraw.buffers.storage.size() * sizeof(u32);
+            }
+        } else if (!snapshot(ls, ls_user, local_buffers, max_snapshot_bytes)) {
+            return false;
+        }
         local_inputs.reserve(patch_plan.patches.size());
         hull_inputs.reserve(patch_plan.patches.size());
         patch_work.reserve(patch_plan.patches.size());
         for (const auto& patch : patch_plan.patches) {
             const u32 relative = patch.identity.patch % regs.ls_hs_config.num_patches;
-            auto local = R::BuildLocalInputs(patch, ls_user, regs.ls_program.settings.vgpr_comp_cnt,
+            auto local_user = ls_user;
+            const auto* resources = &local_buffers;
+            if (indirect_local_data) {
+                const auto subdraw = std::ranges::find(subdraws, patch.identity.draw,
+                                                       &IndirectSubdraw::record);
+                if (subdraw == subdraws.end())
+                    return false;
+                local_user = std::span{subdraw->user_data}.first(ls_user.size());
+                resources = &subdraw->buffers;
+            }
+            auto local = R::BuildLocalInputs(patch, local_user, regs.ls_program.settings.vgpr_comp_cnt,
                                              relative);
             auto hull = R::BuildHullInputs(patch, hs_user,
                                            regs.ls_hs_config.hs_output_control_points, 0, relative);
@@ -1903,7 +1928,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             work.local = {ls.code,
                           static_cast<u32>(patch.vertices.size()),
                           local_inputs.back(),
-                          {local_buffers.bindings, local_buffers.storage}};
+                          {resources->bindings, resources->storage}};
             work.hull = {hs.code,
                          regs.ls_hs_config.hs_output_control_points,
                          hull_inputs.back(),
@@ -2170,7 +2195,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     const auto result =
         indirect_batch ? R::ExecuteTriangleDrawBatch(submissions, fragment, raster, merge, framebuffer,
-                                               backend, bounds)
+                                               backend, bounds, geometry ? &geometry_stage : nullptr)
         : tessellated
             ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters, vertex.resources,
                                           fragment, raster, merge, framebuffer, backend, false,
