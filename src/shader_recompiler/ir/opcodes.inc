@@ -69,6 +69,8 @@ OPCODE(SharedAtomicOr32,                                    U32,            U32,
 OPCODE(SharedAtomicOr64,                                    U64,            U32,            U64,                                                            )
 OPCODE(SharedAtomicXor32,                                   U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicXor64,                                   U64,            U32,            U64,                                                            )
+OPCODE(SharedAtomicSwap32, U32, U32, U32, )
+OPCODE(SharedAtomicSwap64, U64, U32, U64, )
 OPCODE(SharedAtomicCmpSwap32,                               U32,            U32,            U32,            U32,                                            )
 OPCODE(SharedAtomicCmpSwap64,                               U64,            U32,            U64,            U64,                                            )
 
