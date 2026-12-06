@@ -180,11 +180,13 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
         return static_cast<SharpLocation>(inst->Arg(0).ScalarReg());
     } else if (inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
         location = inst->Flags<IR::BufferInstInfo>().flatbuf_off_dw;
-    } else {
+    } else if (inst->GetOpcode() == IR::Opcode::ReadConst) {
         location = inst->Flags<SharpLocation>();
+    } else {
+        return UNKNOWN_LOCATION;
     }
     if (location == 0) {
-        LOG_WARNING(Render_Recompiler, "Sharp source was not flatenned");
+        LOG_WARNING(Render_Recompiler, "Sharp source was not flattened");
         return UNKNOWN_LOCATION;
     }
     return location;
