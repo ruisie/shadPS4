@@ -48,7 +48,7 @@ public:
             // order subsequent group dispatches with storage-buffer dependencies.
             return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
         }
-        return params.serial_group == 0 && params.buffer_count == 0 &&
+        return params.serial_group == 0 && params.buffer_count == 0 && params.gds_group == 0 &&
                kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);
     }
 

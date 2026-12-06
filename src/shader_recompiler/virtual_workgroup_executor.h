@@ -123,6 +123,7 @@ enum class ResourceKind : Word {
     GdsSnapshot,
     GdsSnapshotWrite,
     GdsSynchronizedSnapshot,
+    GdsDispatchSnapshot,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
@@ -135,10 +136,13 @@ inline constexpr Word GdsPhaseLimit = 1u << (32 - GdsPhaseShift);
 
 constexpr bool IsGdsSnapshot(ResourceKind kind) {
     return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite ||
-           kind == ResourceKind::GdsSynchronizedSnapshot;
+           kind == ResourceKind::GdsSynchronizedSnapshot ||
+           kind == ResourceKind::GdsDispatchSnapshot;
 }
 
 constexpr Word GdsStorageMultiplier(ResourceKind kind) {
+    if (kind == ResourceKind::GdsDispatchSnapshot)
+        return 3;
     return kind == ResourceKind::GdsSynchronizedSnapshot ? 2 : 1;
 }
 
@@ -175,6 +179,7 @@ struct RawBufferView {
     ResourceKind kind = ResourceKind::Buffer;
     // The submission adapter proved this backing has no shader write aliases.
     bool scalar_readable{};
+    Word gds_group{};
 };
 
 struct BufferAddress {
@@ -512,7 +517,8 @@ private:
         if (arrivals == waves.size() - halted) {
             if ((halted || code[barrier_pc].imm != BarrierDrainsGds) &&
                 std::ranges::any_of(buffers, [](const RawBufferView& buffer) {
-                    return buffer.kind == ResourceKind::GdsSynchronizedSnapshot;
+                    return buffer.kind == ResourceKind::GdsSynchronizedSnapshot ||
+                           buffer.kind == ResourceKind::GdsDispatchSnapshot;
                 }))
                 return Status::BarrierMismatch;
             for (std::size_t i = 0; i < waves.size(); ++i) {
@@ -1377,6 +1383,8 @@ private:
 
         std::span<Word> snapshot;
         std::span<Word> access_state;
+        std::span<Word> owners;
+        Word owner{};
         ResourceKind kind = ResourceKind::GdsSnapshot;
         for (const auto& buffer : buffers) {
             if (!IsGdsSnapshot(buffer.kind))
@@ -1388,7 +1396,14 @@ private:
                 buffer.sgpr || buffer.scalar_readable || buffer.descriptor != std::array<Word, 4>{})
                 return Status::InvalidProgram;
             snapshot = buffer.data.first(words);
-            access_state = buffer.data.subspan(words);
+            if (multiplier > 1)
+                access_state = buffer.data.subspan(words, words);
+            if (buffer.kind == ResourceKind::GdsDispatchSnapshot) {
+                if (!buffer.gds_group)
+                    return Status::InvalidProgram;
+                owners = buffer.data.subspan(words * 2, words);
+                owner = buffer.gds_group;
+            }
             kind = buffer.kind;
         }
         if ((store && kind == ResourceKind::GdsSnapshot) ||
@@ -1413,6 +1428,9 @@ private:
             if ((address & 3u) || address + sizeof(Word) > size)
                 return Status::MemoryFault;
             indices[lane] = static_cast<Word>((base + address) / sizeof(Word));
+            if (!owners.empty() && owners[indices[lane]] != 0 &&
+                owners[indices[lane]] != owner)
+                return Status::ConflictingWrites;
             if (!access_state.empty()) {
                 const Word state = access_state[indices[lane]];
                 const Word previous = state >> GdsPhaseShift == generation ? state : phase;
@@ -1433,6 +1451,8 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
+            if (!owners.empty())
+                owners[indices[lane]] = owner;
             if (!access_state.empty())
                 access_state[indices[lane]] = next_access[lane];
             if (store)

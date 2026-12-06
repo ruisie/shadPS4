@@ -2643,21 +2643,23 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const u32 invocations = layout->invocations;
     const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
     const u64 gds_offset = bytes;
-    const bool synchronized_gds = compiled.writes_gds && invocations > V::Width;
+    const bool dispatch_gds = compiled.writes_gds && dimensions != std::array<u32, 3>{1, 1, 1};
+    const bool synchronized_gds = compiled.writes_gds && (dispatch_gds || invocations > V::Width);
+    const auto gds_kind = dispatch_gds ? V::ResourceKind::GdsDispatchSnapshot
+                          : synchronized_gds ? V::ResourceKind::GdsSynchronizedSnapshot
+                          : compiled.writes_gds ? V::ResourceKind::GdsSnapshotWrite
+                                                : V::ResourceKind::GdsSnapshot;
     if (gds) {
         const u64 gds_bytes = gds->SizeBytes();
-        const auto kind = synchronized_gds ? V::ResourceKind::GdsSynchronizedSnapshot
-                           : compiled.writes_gds ? V::ResourceKind::GdsSnapshotWrite
-                                                 : V::ResourceKind::GdsSnapshot;
         if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||
-            gds_bytes * V::GdsStorageMultiplier(kind) > max_buffer_bytes - bytes)
+            gds_bytes * V::GdsStorageMultiplier(gds_kind) > max_buffer_bytes - bytes)
             return false;
         resources.push_back(
             {{{}, static_cast<u32>(gds_offset / sizeof(u32)), static_cast<u32>(gds_bytes / sizeof(u32)),
-              0, kind},
+              0, gds_kind},
              0,
              0});
-        bytes += gds_bytes * V::GdsStorageMultiplier(kind);
+        bytes += gds_bytes * V::GdsStorageMultiplier(gds_kind);
     }
     if (!bytes || bytes > max_buffer_bytes)
         return false;
@@ -2675,8 +2677,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         return false;
     }
     const u32 group_count = batches->groups;
-    if (compiled.writes_gds && group_count != 1)
-        return false;
     const u32 batch_capacity = batches->capacity;
     const u64 resource_offset = batches->resource_offset;
     const u64 state_bytes = batches->state_bytes;
@@ -2763,7 +2763,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     }
     if (synchronized_gds) {
         auto* access_state = state.mapped + resource_offset + gds_offset + gds->SizeBytes();
-        std::memset(access_state, 0, gds->SizeBytes());
+        std::memset(access_state, 0, gds->SizeBytes() * (V::GdsStorageMultiplier(gds_kind) - 1));
     }
     for (u32 index = 0; index < resources.size(); ++index) {
         const auto binding = resources[index].binding.Pack();
@@ -2900,6 +2900,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         cmdbuf.pipelineBarrier2(input_dep);
         for (u32 index = 0; index < count; ++index) {
             dispatch.serial_group = index;
+            dispatch.gds_group = dispatch_gds ? first + index + 1 : 0;
             for (u32 slice = 0; slice < slices; ++slice) {
                 if (index != 0 || slice != 0) {
                     cmdbuf.pipelineBarrier2(between_dep);

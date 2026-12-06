@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 87;
+constexpr Word AbiVersion = 88;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -93,8 +93,9 @@ struct Dispatch {
     Word buffer_words{};
     Word serial_group{};
     Word buffer_count{};
+    Word gds_group{};
 };
-static_assert(sizeof(Dispatch) == 9 * sizeof(Word));
+static_assert(sizeof(Dispatch) == 10 * sizeof(Word));
 
 struct LdsWord {
     Word value{};
@@ -253,6 +254,7 @@ static_assert(static_cast<Word>(ResourceKind::ScalarMemory) == 10);
 static_assert(static_cast<Word>(ResourceKind::GdsSnapshot) == 11);
 static_assert(static_cast<Word>(ResourceKind::GdsSnapshotWrite) == 12);
 static_assert(static_cast<Word>(ResourceKind::GdsSynchronizedSnapshot) == 13);
+static_assert(static_cast<Word>(ResourceKind::GdsDispatchSnapshot) == 14);
 
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
@@ -260,7 +262,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
     bool seen_gds = false;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
-        if (b.kind > ResourceKind::GdsSynchronizedSnapshot ||
+        if (b.kind > ResourceKind::GdsDispatchSnapshot ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;

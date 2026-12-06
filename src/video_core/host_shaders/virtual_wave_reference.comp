@@ -22,6 +22,7 @@ layout(push_constant) uniform Dispatch {
     uint buffer_words;
     uint serial_group;
     uint buffer_count;
+    uint gds_group;
 } params;
 
 const uint ADVANCED = 0u, HALTED = 1u, INVALID = 2u, UNDEFINED_INPUT = 3u;
@@ -54,6 +55,7 @@ const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
 const uint GDS_SNAPSHOT_WRITE_BINDING = 12u << 8u;
 const uint GDS_SYNC_BINDING = 13u << 8u;
+const uint GDS_DISPATCH_BINDING = 14u << 8u;
 const uint GDS_PHASE_SHIFT = 17u;
 const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
@@ -141,7 +143,8 @@ uint wave_base(uint w) {
 
 bool has_synchronized_gds() {
     for (uint r = 0u; r < buffer_count; ++r) {
-        if (words[buffer_base + r * 7u + 6u] == GDS_SYNC_BINDING) return true;
+        uint kind = words[buffer_base + r * 7u + 6u];
+        if (kind == GDS_SYNC_BINDING || kind == GDS_DISPATCH_BINDING) return true;
     }
     return false;
 }
@@ -3181,21 +3184,25 @@ uint step_wave(uint w) {
             uint at = buffer_base + r * 7u;
             uint tag = words[at + 6u];
             if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_SNAPSHOT_WRITE_BINDING &&
-                tag != GDS_SYNC_BINDING) continue;
+                tag != GDS_SYNC_BINDING && tag != GDS_DISPATCH_BINDING) continue;
             if (count != 0u || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
                 return INVALID;
             first = words[at + 4u];
             count = words[at + 5u];
-            uint multiplier = tag == GDS_SYNC_BINDING ? 2u : 1u;
+            uint multiplier = tag == GDS_DISPATCH_BINDING ? 3u :
+                              tag == GDS_SYNC_BINDING ? 2u : 1u;
             if (first > params.buffer_words || count == 0u || count > 16384u ||
                 count > (params.buffer_words - first) / multiplier)
                 return INVALID;
             kind = tag;
         }
-        bool tracked = kind == GDS_SYNC_BINDING;
-        if ((store && (kind == GDS_SNAPSHOT_BINDING || params.groups != 1u)) ||
+        bool dispatch_gds = kind == GDS_DISPATCH_BINDING;
+        bool tracked = kind == GDS_SYNC_BINDING || dispatch_gds;
+        if ((store && kind == GDS_SNAPSHOT_BINDING) ||
+            (kind != GDS_SNAPSHOT_BINDING && !dispatch_gds && params.groups != 1u) ||
             (kind == GDS_SNAPSHOT_WRITE_BINDING && wave_count != 1u) ||
-            (tracked && (params.groups != 1u || wave_count > 16u))) return INVALID;
+            (tracked && wave_count > 16u) ||
+            (dispatch_gds && params.gds_group == 0u)) return INVALID;
         uint generation = words[group_base + 2u] & (GUEST_LDS_M0_BOUND - 1u);
         if (tracked && generation >= GDS_PHASE_LIMIT) return INVALID;
         uint phase = generation << GDS_PHASE_SHIFT;
@@ -3212,6 +3219,10 @@ uint step_wave(uint w) {
             if ((address & 3u) != 0u || address > size || 4u > size - address)
                 return MEMORY_FAULT;
             indices[lane] = buffer_data + first + (start + address) / 4u;
+            if (dispatch_gds) {
+                uint owner = words[indices[lane] + count * 2u];
+                if (owner != 0u && owner != params.gds_group) return CONFLICTING_WRITES;
+            }
             if (tracked) {
                 uint state = words[indices[lane] + count];
                 uint previous = (state >> GDS_PHASE_SHIFT) == generation ? state : phase;
@@ -3230,6 +3241,7 @@ uint step_wave(uint w) {
         }
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
+            if (dispatch_gds) words[indices[lane] + count * 2u] = params.gds_group;
             if (tracked) words[indices[lane] + count] = next_access[lane];
             if (store) words[indices[lane]] = values[lane];
             else write_v(base, dst, lane, values[lane]);
@@ -3688,12 +3700,13 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 87u || buffer_count > 32u ||
+    if (params.version != 88u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
-        (params.buffer_words == 0u && (params.serial_group != 0u || params.buffer_count != 0u)) ||
+        (params.buffer_words == 0u &&
+         (params.serial_group != 0u || params.buffer_count != 0u || params.gds_group != 0u)) ||
         params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
