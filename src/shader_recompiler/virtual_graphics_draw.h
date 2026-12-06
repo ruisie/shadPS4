@@ -396,6 +396,7 @@ struct DrawRasterState {
     bool unit_point_line{};
     bool line_last_pixel{};
     Word origin_x{}, origin_y{};
+    bool attachmentless{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -721,14 +722,22 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     const auto samples = raster.samples.size();
     const std::uint64_t right_edge = std::uint64_t{raster.origin_x} + raster.width;
     const std::uint64_t bottom_edge = std::uint64_t{raster.origin_y} + raster.height;
+    const std::uint64_t sample_slots = std::uint64_t{raster.width} * raster.height * samples;
     if (!raster.width || !raster.height ||
         !Fragment::ValidSamplePositions(raster.samples, raster.per_lane_samples) ||
         right_edge > Fragment::CoordLimit / Fragment::Subpixel ||
         bottom_edge > Fragment::CoordLimit / Fragment::Subpixel ||
         (raster.sample_mask & ~((1u << samples) - 1)) ||
-        std::uint64_t{raster.width} * raster.height * samples != framebuffer_size ||
-        framebuffer_size > limits.samples || !Fragment::ValidState(merger) ||
+        (raster.attachmentless ? framebuffer_size != 0 : sample_slots != framebuffer_size) ||
+        sample_slots > limits.samples || !Fragment::ValidState(merger) ||
         raster.scissor.left > raster.scissor.right || raster.scissor.top > raster.scissor.bottom)
+        return {DrawStatus::InvalidInput};
+    if (raster.attachmentless &&
+        (merger.depth_test || merger.stencil_test || merger.depth_bounds ||
+         raster.alpha_coverage.enabled || fs.exports.Components() ||
+         std::ranges::any_of(merger.targets, [](const auto& target) {
+             return target.format != Fragment::ColorFormat::None;
+         })))
         return {DrawStatus::InvalidInput};
     if ((raster.sample_rate && samples == 1) ||
         (raster.alpha_coverage.enabled && (samples == 1 || raster.sample_rate)))
@@ -844,6 +853,15 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     if (!packed)
                         return {DrawStatus::ShaderFailed};
                     ++result.fragment_waves;
+                    if (raster.attachmentless) {
+                        // There are no framebuffer events, but the wave must still finish
+                        // its fragment export protocol before its image writes can commit.
+                        const Word lane = std::countr_zero(wave.coverage);
+                        if (!ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports, 0,
+                                               static_cast<Word>(state->LdsWords())))
+                            return {DrawStatus::ShaderFailed};
+                        continue;
+                    }
                     for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
                         if (!(wave.coverage & Virtual::LaneBit(lane)))
                             continue;

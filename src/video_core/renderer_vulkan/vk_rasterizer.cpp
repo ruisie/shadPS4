@@ -395,7 +395,8 @@ struct GraphicsStaging {
     StagingBufferPool& pool;
     StagingBufferRef ref;
     ~GraphicsStaging() {
-        pool.FreeDeferred(ref);
+        if (ref.buffer)
+            pool.FreeDeferred(ref);
     }
 };
 
@@ -694,6 +695,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool multisampled = sample_count != 1;
     const bool sample_rate = multisampled && regs.depth_eqaa.ps_iter_samples == sample_log2;
     const bool alpha_coverage = regs.alpha_to_mask.enable && !ds.alpha_to_mask_disable;
+    const bool color_disabled =
+        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
     if (alpha_coverage && (!multisampled || sample_rate ||
                            regs.depth_eqaa.alpha_to_mask_num_samples != sample_log2))
         return false;
@@ -735,13 +738,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
     const bool indirect_batch = indirect && !tessellated && (!geometry || indirect_base_registers);
     const bool indirect_local_data = tessellated && indirect_base_registers;
-    // Candidate adapter: bounded attachments and late ordered merging.
-    // Memory writes, compression, feedback and other graphics stages are excluded.
+    // Replay uses bounded attachments and late ordered merging.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
         regs.vgt_strmout_config.raw ||
         (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
                        regs.num_instances.NumInstances() > 16)) ||
-        regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
+        (!color_disabled && regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal) ||
         regs.color_control.degamma_enable || db.depth_bounds_enable ||
         ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
@@ -777,7 +779,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto dual_factor = [](auto factor) {
         return F::IsDualSourceFactor(static_cast<u32>(factor));
     };
-    const bool dual_source = cb0_blend.enable && !regs.color_buffers[0].info.blend_bypass &&
+    const bool dual_source = !color_disabled && cb0_blend.enable &&
+        !regs.color_buffers[0].info.blend_bypass &&
         (dual_factor(cb0_blend.color_src_factor) || dual_factor(cb0_blend.color_dst_factor) ||
          (cb0_blend.separate_alpha_blend &&
           (dual_factor(cb0_blend.alpha_src_factor) || dual_factor(cb0_blend.alpha_dst_factor))));
@@ -793,7 +796,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         return F::DecodeGuestBlendEquation(static_cast<u32>(src), static_cast<u32>(dst),
                                             static_cast<u32>(op), dual);
     };
-    for (u32 t = 0; t < F::TargetCount; ++t) {
+    for (u32 t = 0; !color_disabled && t < F::TargetCount; ++t) {
         const u32 mask = regs.color_target_mask.GetMask(t) & regs.color_shader_mask.GetMask(t);
         if (!mask)
             continue;
@@ -1009,7 +1012,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     } else if (db.enable_color_writes_on_depth_fail || db.disable_color_writes_on_depth_pass) {
         return false;
     }
-    if (planes.empty() || !F::ValidState(merge))
+    const bool attachmentless = planes.empty();
+    if (!F::ValidState(merge) || (attachmentless && (multisampled || alpha_coverage)))
         return false;
     R::TriangleDrawInput draw;
     if (tessellated &&
@@ -1217,6 +1221,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring, !tessellated);
     auto fs = compile(regs.ps_program, true);
+    if (attachmentless && (!fs.write_image_mask || exports.Components()))
+        return false;
     u32 interpolated = 0;
     for (auto& inst : fs.code) {
         if (inst.op != V::Op::Interpolate)
@@ -1307,6 +1313,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
             if (i.op != V::Op::Export)
                 return false;
+        if (attachmentless)
+            return i.dst != 9 || i.a || !(i.b & V::ExportDoneBit);
             if (i.dst == 8)
                 return (i.a & ~exports.Components()) != 0;
             return i.dst >= F::TargetCount && i.dst != 9;
@@ -1708,9 +1716,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!read_indices(input, index_offset, indices) || !build_plan(input))
             return false;
     }
-    const u32 image_width = planes.front().expected.size.width;
-    const u32 image_height = planes.front().expected.size.height;
     constexpr u32 coordinate_limit = F::CoordLimit / F::Subpixel;
+    const u32 image_width = attachmentless
+                                ? std::min(coordinate_limit, instance.GetMaxFramebufferWidth())
+                                : planes.front().expected.size.width;
+    const u32 image_height = attachmentless
+                                 ? std::min(coordinate_limit, instance.GetMaxFramebufferHeight())
+                                 : planes.front().expected.size.height;
     if (!image_width || !image_height || image_width > coordinate_limit ||
         image_height > coordinate_limit)
         return false;
@@ -2428,14 +2440,16 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         point_draw || line_draw,
         bool(line_control & 0x400u),
         origin_x,
-        origin_y};
+        origin_y,
+        attachmentless};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
     VirtualWaveReference wave;
     VirtualFragmentMerger merger;
     if (wave.Initialize(dev, get, limits, VIRTUAL_WAVE_REFERENCE_COMP) != VK_SUCCESS ||
-        merger.Initialize(dev, get, limits, VIRTUAL_FRAGMENT_MERGER_COMP) != VK_SUCCESS) {
+        (!attachmentless &&
+         merger.Initialize(dev, get, limits, VIRTUAL_FRAGMENT_MERGER_COMP) != VK_SUCCESS)) {
         return false;
     }
     VirtualGraphicsBackend backend{scheduler, runtime, wave, merger,
@@ -2444,8 +2458,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     // Snapshot every attachment into disjoint, aligned planes. Commit only
     // after all shaders and the ordered merger have successfully completed.
     GraphicsStaging attachment{
-        pool, pool.Request(attachment_bytes, VideoCore::MemoryType::HostCached, alignment, true)};
-    if (!attachment.ref.mapped)
+        pool, attachmentless
+                  ? StagingBufferRef{}
+                  : pool.Request(attachment_bytes, VideoCore::MemoryType::HostCached, alignment,
+                                 true)};
+    if (!attachmentless && !attachment.ref.mapped)
         return false;
     const auto copy_for = [&](const Plane& plane) {
         return vk::BufferImageCopy{.bufferOffset = attachment.ref.offset + plane.offset,
@@ -2568,12 +2585,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             runtime.DownloadImage(&image, attachment.ref.buffer, std::span{&copy, 1});
         }
     }
-    if (multisampled)
-        host_read(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
-    else
-        host_read();
-    attachment.ref.Invalidate();
-    std::vector<F::SampleState> framebuffer(sample_slots);
+    if (!attachmentless) {
+        if (multisampled)
+            host_read(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
+        else
+            host_read();
+        attachment.ref.Invalidate();
+    }
+    std::vector<F::SampleState> framebuffer(attachmentless ? 0 : sample_slots);
     for (const auto& plane : planes) {
         const auto* data = attachment.ref.mapped + plane.offset;
         for (u64 i = 0; i < sample_slots; ++i) {
@@ -2710,7 +2729,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     // All resources and depth values have been validated before recording guest writes.
-    attachment.ref.Flush();
+    if (!attachmentless)
+        attachment.ref.Flush();
     vk::PipelineStageFlags2 upload_stage = multisampled ? vk::PipelineStageFlagBits2::eComputeShader
                                                         : vk::PipelineStageFlagBits2::eCopy;
     vk::AccessFlags2 upload_access = multisampled ? vk::AccessFlagBits2::eShaderRead
