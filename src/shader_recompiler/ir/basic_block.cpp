@@ -30,13 +30,18 @@ Block::iterator Block::PrependNewInst(iterator insertion_point, Opcode op,
     inst->SetParent(this);
     const auto result_it{instructions.insert(insertion_point, *inst)};
 
-    if (inst->NumArgs() != args.size()) {
+    const bool default_predicate = HasResourcePredicate(op) &&
+                                   inst->NumArgs() == args.size() + 1;
+    if (inst->NumArgs() != args.size() && !default_predicate) {
         UNREACHABLE_MSG("Invalid number of arguments {} in {}", args.size(), op);
     }
     std::ranges::for_each(args, [inst, index = size_t{0}](const Value& arg) mutable {
         inst->SetArg(index, arg);
         ++index;
     });
+    if (default_predicate) {
+        inst->SetArg(inst->NumArgs() - 1, Value{true});
+    }
     return result_it;
 }
 
