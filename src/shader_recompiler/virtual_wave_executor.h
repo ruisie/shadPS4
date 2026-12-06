@@ -162,6 +162,7 @@ enum class Op : std::uint8_t {
     GdsAccess32,
     GdsAccess64,
     FormattedBufferRead,
+    CheckSgprPair,
 };
 
 constexpr bool IsGdsAccess(Op op) {
@@ -895,6 +896,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (!sr(i.dst))
             return Status::InvalidProgram;
         s.SetScalar(i.dst, static_cast<Word>(i.imm));
+        return next();
+    case Op::CheckSgprPair:
+        if (i.dst || i.b || (i.a & 1u) || i.a >= OrdinaryScalarRegisters - 1)
+            return Status::InvalidProgram;
+        if (!sd(i.a) || !sd(i.a + 1))
+            return Status::UndefinedInput;
+        if ((Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)) != i.imm)
+            return Status::MemoryFault;
         return next();
     case Op::VImm:
     case Op::LaneId:

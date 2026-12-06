@@ -553,6 +553,119 @@ bool Rasterizer::ReadVirtualShaderMemory(VAddr address, std::span<u32> words) {
     return true;
 }
 
+struct VirtualFetchCode {
+    std::vector<Shader::Gcn::GcnInst> instructions;
+    std::optional<u32> base_vertex_sgpr;
+};
+
+template <typename ReadWords>
+static std::optional<VirtualFetchCode> ReadVirtualFetchCode(VAddr address, u32 return_sgpr,
+                                                           u32 user_registers,
+                                                           ReadWords&& read_words) {
+    using namespace Shader::Gcn;
+    constexpr u32 max_words = 512;
+    if (!address || address % sizeof(u32) ||
+        address > std::numeric_limits<VAddr>::max() - max_words * sizeof(u32))
+        return std::nullopt;
+    std::array<u32, 64> block{};
+    u32 block_begin = 0, block_end = 0;
+    const auto read = [&](u32 offset, u32& word) {
+        if (offset >= max_words)
+            return false;
+        if (offset < block_begin || offset >= block_end) {
+            const auto start = address + offset * sizeof(u32);
+            const u32 count = std::min<u32>(block.size(), max_words - offset);
+            block_begin = offset;
+            if (read_words(start, std::span{block}.first(count))) {
+                block_end = offset + count;
+            } else {
+                block_end = offset;
+                return read_words(start, std::span{&word, 1});
+            }
+        }
+        word = block[offset - block_begin];
+        return true;
+    };
+
+    VirtualFetchCode code;
+    GcnDecodeContext decoder;
+    for (u32 offset = 0; offset < max_words;) {
+        alignas(u64) std::array<u32, 2> words{};
+        if (!read(offset, words[0]))
+            return std::nullopt;
+        const u32 token = words[0];
+        u32 count = 1;
+        bool returns = false;
+        // Validate encodings before using the general decoder, including the source
+        // fields that can make it consume an additional literal or modifier word.
+        switch (GetInstructionEncoding(token)) {
+        case InstEncoding::SOP1:
+            if (OpcodeSOP1((token >> 8) & 0xff) != OpcodeSOP1::S_SETPC_B64 ||
+                (token & 0xff) != return_sgpr)
+                return std::nullopt;
+            returns = true;
+            break;
+        case InstEncoding::SOPP: {
+            const auto op = OpcodeSOPP((token >> 16) & 0x7f);
+            if (op != OpcodeSOPP::S_WAITCNT && op != OpcodeSOPP::S_NOP)
+                return std::nullopt;
+            break;
+        }
+        case InstEncoding::SMRD:
+            if (OpcodeSMRD((token >> 22) & 0x1f) != OpcodeSMRD::S_LOAD_DWORDX4 ||
+                !(token & (1u << 8)))
+                return std::nullopt;
+            break;
+        case InstEncoding::VOP1:
+            if (OpcodeVOP1((token >> 9) & 0xff) != OpcodeVOP1::V_MOV_B32 || (token & 0x1ff) != 242)
+                return std::nullopt;
+            break;
+        case InstEncoding::VOP2: {
+            const u32 sgpr = token & 0x1ff;
+            const u32 vdst = (token >> 17) & 0xff;
+            if (OpcodeVOP2((token >> 25) & 0x3f) != OpcodeVOP2::V_ADD_I32 ||
+                sgpr >= user_registers || ((token >> 9) & 0xff) != vdst || (vdst != 0 && vdst != 3))
+                return std::nullopt;
+            if (!vdst) {
+                if (code.base_vertex_sgpr)
+                    return std::nullopt;
+                code.base_vertex_sgpr = sgpr;
+            }
+            break;
+        }
+        case InstEncoding::MUBUF: {
+            const auto op = OpcodeMUBUF((token >> 18) & 0x7f);
+            if (op > OpcodeMUBUF::BUFFER_LOAD_FORMAT_XYZW &&
+                (op < OpcodeMUBUF::BUFFER_LOAD_DWORD || op > OpcodeMUBUF::BUFFER_LOAD_DWORDX3))
+                return std::nullopt;
+            count = 2;
+            break;
+        }
+        case InstEncoding::MTBUF:
+            if (OpcodeMTBUF((token >> 16) & 7) > OpcodeMTBUF::TBUFFER_LOAD_FORMAT_XYZW)
+                return std::nullopt;
+            count = 2;
+            break;
+        default:
+            return std::nullopt;
+        }
+        if (count == 2 && !read(offset + 1, words[1]))
+            return std::nullopt;
+        GcnCodeSlice slice(words.data(), words.data() + count);
+        auto inst = decoder.decodeInstruction(slice);
+        if (inst.length != count * sizeof(u32))
+            return std::nullopt;
+        if (returns) {
+            inst.opcode = Opcode::S_ENDPGM;
+            code.instructions.push_back(inst);
+            return code;
+        }
+        code.instructions.push_back(inst);
+        offset += count;
+    }
+    return std::nullopt;
+}
+
 bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                     const VirtualIndirectDraw* indirect) {
     namespace V = Shader::Virtual;
@@ -965,10 +1078,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         draw.restart = regs.primitive_restart_index;
     }
     const auto compile =
-        [packed_targets = packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets]
+        [this, packed_targets = packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets]
         (const AmdGpu::ShaderProgram& pgm, bool fragment,
-                              std::optional<V::TessFactorTarget> factor = {},
-                              std::optional<V::GeometryRingLayout> ring = {}) -> V::CompileResult {
+         std::optional<V::TessFactorTarget> factor = {},
+         std::optional<V::GeometryRingLayout> ring = {}, bool allow_fetch = false)
+        -> V::CompileResult {
         if (!pgm.Address<u32*>() || pgm.settings.scratch_en ||
             pgm.settings.num_user_regs > pgm.user_data.size()) {
             return {};
@@ -1001,18 +1115,44 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
             }
         }
-        auto compiled = V::CompileVirtualProgram(decoded,
-                                        static_cast<u32>(pgm.settings.fp_round_mode32) |
-                                            (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
-                                        fragment, fragment ? packed_targets : 0, factor, {},
-                                        ring, {},
-                                        static_cast<u32>(pgm.settings.fp_round_mode64) |
-                                            (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2),
-                                        V::RelativeRegisterLimits::FromProgram(
-                                            pgm.settings.num_sgprs, pgm.settings.num_vgprs));
-        if (compiled.writes_gds)
+        const auto limits = V::RelativeRegisterLimits::FromProgram(pgm.settings.num_sgprs,
+                                                                  pgm.settings.num_vgprs);
+        const u32 fp32 = static_cast<u32>(pgm.settings.fp_round_mode32) |
+                         (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2);
+        const u32 fp64 = static_cast<u32>(pgm.settings.fp_round_mode64) |
+                         (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2);
+        const auto lower = [&](const V::FetchShaderReplay* fetch) {
+            auto compiled = V::CompileVirtualProgram(decoded, fp32, fragment,
+                                                     fragment ? packed_targets : 0, factor, {},
+                                                     ring, {}, fp64, limits, fetch);
+            if (compiled.writes_gds)
+                return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
+            return compiled;
+        };
+        using namespace Shader::Gcn;
+        const auto call = std::ranges::find(decoded, Opcode::S_SWAPPC_B64, &GcnInst::opcode);
+        if (call == decoded.end() || !allow_fetch)
+            return lower(nullptr);
+        const auto& source = call->src[0];
+        const auto& link = call->dst[0];
+        const u32 user_count = pgm.settings.num_user_regs;
+        if (source.field != OperandField::ScalarGPR || (source.code & 1u) ||
+            source.code + 1 >= user_count || link.field != OperandField::ScalarGPR ||
+            (link.code & 1u) || link.code >= V::OrdinaryScalarRegisters - 1)
             return {V::CompileStatus::UnsupportedOperand, 0, {}};
-        return compiled;
+        const VAddr address = u64{pgm.user_data[source.code]} |
+                              (u64{pgm.user_data[source.code + 1]} << 32);
+        auto fetch_code = ReadVirtualFetchCode(address, link.code, user_count,
+                                              [this](VAddr addr, std::span<u32> words) {
+                                                  return ReadVirtualShaderMemory(addr, words);
+                                              });
+        if (!fetch_code)
+            return {V::CompileStatus::UnsupportedOperand, 0, {}};
+        const auto body = V::CompileVirtualProgram(fetch_code->instructions, fp32, false, 0,
+                                                   {}, {}, {}, {}, fp64, limits);
+        const V::FetchShaderReplay fetch{address, pgm.Address<VAddr>(), link.code, body,
+                                         fetch_code->base_vertex_sgpr};
+        return lower(&fetch);
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
@@ -1075,7 +1215,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                   max_vertices, output_components, copy_attributes};
     }
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
-    const auto vs = compile(vertex_program, false, {}, es_ring);
+    const auto vs = compile(vertex_program, false, {}, es_ring, !tessellated);
     auto fs = compile(regs.ps_program, true);
     u32 interpolated = 0;
     for (auto& inst : fs.code) {
@@ -1146,7 +1286,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         if (!factor_surface)
             return false;
-        ls = compile(regs.ls_program, false);
+        ls = compile(regs.ls_program, false, {}, {}, true);
         hs = compile(regs.hs_program, false, V::TessFactorTarget{factor_surface->sgpr, user_count});
         if (!ls || !hs || !hs.tess_factor_sgpr || ls.writes_buffer || hs.writes_buffer ||
             !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite) ||
@@ -1443,8 +1583,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         plan = R::BuildTriangleDraw(input, bounds);
         return plan.status == R::DrawStatus::Success;
     };
+    const auto& base_program = tessellated ? regs.ls_program : vertex_program;
+    const auto fetch_base = tessellated ? ls.fetch_base_vertex_sgpr : vs.fetch_base_vertex_sgpr;
     if (indirect) {
-        const auto& base_program = tessellated ? regs.ls_program : vertex_program;
         const auto base_stage = tessellated ? Shader::HwStage::Local
                                 : geometry  ? Shader::HwStage::Export
                                             : Shader::HwStage::Vertex;
@@ -1517,8 +1658,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
 
             auto input = draw;
             input.draw = i;
-            // The admitted shaders have no fetch shader. The first stage receives
-            // relative VGPR IDs and the requested base values separately in SGPRs.
+            // The first stage receives relative VGPR IDs. Any base values supplied to
+            // the shader, including a linked fetch shader, go in the selected SGPRs.
             R::SetRelativeIndirectDrawIds(input, *args);
             std::vector<u32> indices;
             if (!read_indices(input, args->first_index, indices))
@@ -1560,6 +1701,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             return true;
         }
     } else {
+        if (draw.base_vertex && fetch_base && base_program.user_data[*fetch_base])
+            return false;
         auto input = draw;
         std::vector<u32> indices;
         if (!read_indices(input, index_offset, indices) || !build_plan(input))

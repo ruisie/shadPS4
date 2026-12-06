@@ -186,6 +186,7 @@ inline bool ExecutesUniformPrologueInstruction(const Instruction& inst) {
     };
     switch (inst.op) {
     case Op::SImm:
+    case Op::CheckSgprPair:
     case Op::SAdd:
     case Op::SMove:
     case Op::SMovePair:

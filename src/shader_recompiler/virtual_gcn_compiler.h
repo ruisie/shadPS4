@@ -38,6 +38,7 @@ struct CompileResult {
     std::optional<Word> geometry_read_sgpr{}, geometry_write_sgpr{};
     bool uses_gds{};
     bool writes_gds{};
+    std::optional<Word> fetch_base_vertex_sgpr;
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -333,6 +334,14 @@ struct RelativeRegisterLimits {
     bool operator==(const RelativeRegisterLimits&) const = default;
 };
 
+struct FetchShaderReplay {
+    Mask address;
+    Mask caller_address;
+    Word return_sgpr;
+    const CompileResult& body;
+    std::optional<Word> base_vertex_sgpr;
+};
+
 // Wide sources retain the raw pair or inline-constant identity. Integer
 // constants are sign-extended, floating constants use their binary64 bits.
 struct EncodedWideOperand { Word token{}; bool vector{}; };
@@ -403,7 +412,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<GeometryRingLayout> geometry_ring = {},
                                            std::optional<OffchipPatchTarget> offchip = {},
                                            std::optional<Word> fp64_mode = std::nullopt,
-                                           RelativeRegisterLimits relative_limits = {}) {
+                                           RelativeRegisterLimits relative_limits = {},
+                                           const FetchShaderReplay* fetch = nullptr) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -440,6 +450,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     }
     CompileResult result;
     result.code.reserve(source.size());
+    std::optional<std::size_t> fetch_call;
     for (std::size_t index = 0; index < source.size(); ++index) {
         const auto& inst = source[index];
         const auto& dst = inst.dst[0];
@@ -631,6 +642,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             break;
         }
+        case Opcode::S_SWAPPC_B64:
+            if (!fetch || fetch_call || !Pair(a) || !Pair(dst) ||
+                dst.code != fetch->return_sgpr || index + 1 == source.size())
+                return bad();
+            fetch_call = index;
+            op = {Op::CheckSgprPair, 0, a.code, 0, fetch->address};
+            break;
         case Opcode::S_ENDPGM:
             op.op = Op::Halt;
             break;
@@ -2918,6 +2936,37 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return {CompileStatus::UnsupportedOpcode, pcs[index], {}};
         }
         result.code.push_back(op);
+    }
+    if (fetch_call) {
+        const auto& body = fetch->body;
+        const auto call = *fetch_call;
+        if (!body || body.code.empty() || body.code.back().op != Op::Halt || body.writes_buffer ||
+            body.image_mask || body.uses_gds || body.geometry_read_sgpr || body.geometry_write_sgpr ||
+            body.tess_factor_sgpr || body.offchip_sgpr ||
+            std::ranges::any_of(std::span{body.code}.first(body.code.size() - 1),
+                                [](const auto& inst) {
+                                    return HasBranchTarget(inst.op) || inst.op == Op::Halt ||
+                                           inst.op == Op::CheckSgprPair;
+                                }) ||
+            fetch->caller_address > std::numeric_limits<Mask>::max() - pcs[call + 1])
+            return {CompileStatus::UnsupportedOperand, pcs[call], {}};
+        const Mask return_address = fetch->caller_address + pcs[call + 1];
+        const auto added = body.code.size() + 1;
+        for (auto& inst : result.code) {
+            if (HasBranchTarget(inst.op) && inst.imm > call)
+                inst.imm += added;
+        }
+        const std::array link{
+            Instruction{Op::SImm, fetch->return_sgpr, 0, 0, static_cast<Word>(return_address)},
+            Instruction{Op::SImm, fetch->return_sgpr + 1, 0, 0,
+                        static_cast<Word>(return_address >> 32)}};
+        result.code.insert(result.code.begin() + call + 1, link.begin(), link.end());
+        result.code.insert(result.code.begin() + call + 1 + link.size(), body.code.begin(),
+                           body.code.end() - 1);
+        result.buffer_mask |= body.buffer_mask;
+        if (!result.raw_buffer_sgpr)
+            result.raw_buffer_sgpr = body.raw_buffer_sgpr;
+        result.fetch_base_vertex_sgpr = fetch->base_vertex_sgpr;
     }
     for (const auto& inst : result.code) {
         if (HasBranchTarget(inst.op) && result.code[inst.imm].op == Op::Barrier)
