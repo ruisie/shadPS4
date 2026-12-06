@@ -1598,20 +1598,22 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!descriptor)
                 return false;
             const auto sharp = std::bit_cast<AmdGpu::Image>(*descriptor);
-            // Full 2D/array/volume/cube views. Partial views require explicit base offsets.
+            // A layer-zero array view may expose only a prefix of the backing layers.
             const auto type = sharp.GetType();
             const bool array = type == AmdGpu::ImageType::Color2DArray;
             const bool volume = type == AmdGpu::ImageType::Color3D;
             const bool cube = type == AmdGpu::ImageType::Cube;
             const bool layered = array || cube;
             const bool extended = layered || volume;
-            const u32 slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
+            const u32 backing_slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
+            const u32 slices = array ? sharp.last_array + 1 : backing_slices;
             if (!sharp.Valid() || !sharp.Address() ||
-                (type != AmdGpu::ImageType::Color2D && !extended) || !slices || slices > 16384 ||
+                (type != AmdGpu::ImageType::Color2D && !extended) || !slices ||
+                backing_slices > 16384 ||
                 sharp.base_level || sharp.base_array ||
                 (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
                                                sharp.width + 1, sharp.height + 1, slices))) ||
-                (array  ? sharp.last_array + 1 != slices
+                (array  ? slices > backing_slices || (slices != backing_slices && sharp.min_lod)
                  : cube ? sharp.NumViewLayers(true) != slices
                         : sharp.last_array || sharp.NumLayers() != 1) ||
                 sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
@@ -1648,7 +1650,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 !IsMapped(expected.guest_address, expected.guest_size) || expected.props.is_depth ||
                 expected.size.width != width || expected.size.height != height ||
                 expected.size.depth != (volume ? slices : 1u) ||
-                expected.resources.layers != (layered ? slices : 1u))
+                expected.resources.layers != (layered ? backing_slices : 1u))
                 return false;
             namespace Tex = V::Texture;
             std::optional<Tex::BlockFormat> compressed;
@@ -1732,7 +1734,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             auto& image = texture_cache.GetImage(id);
             if (!image.backing || image.info.guest_address != expected.guest_address ||
                 image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
-                image.info.resources.layers != (layered ? slices : 1u) ||
+                image.info.resources.layers != (layered ? backing_slices : 1u) ||
                 image.info.resources.levels != levels || image.info.num_samples != 1 ||
                 image.backing->num_samples != 1 ||
                 image.backing->image.image_ci.format != expected.pixel_format ||

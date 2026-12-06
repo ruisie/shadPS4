@@ -483,6 +483,15 @@ virtual kernels check only the first data tuple for the lane. Distinct
 offsets still use both data tuples.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
+## Read-only array texture views
+
+Experimental Draw can snapshot a 2D-array view that starts at layer zero
+and ends before the backing's last layer. The renderer validates the full
+backing and copies only the visible layer count at each mip. The canonical
+snapshot exposes that view count to both wave kernels. A nonzero base layer,
+base mip, or resource minimum LOD on a partial view still requires fallback.
+See [CIK image resource view fields](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf#page=166).
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish
