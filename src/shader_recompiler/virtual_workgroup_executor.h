@@ -136,8 +136,13 @@ inline constexpr Word GdsFunctionShift = 19;
 inline constexpr Word GdsCompareShift = 24;
 inline constexpr Word GdsWaveBits = 16;
 inline constexpr Word GdsWrittenInPhase = 1u << GdsWaveBits;
-inline constexpr Word GdsPhaseShift = GdsWaveBits + 1;
+inline constexpr Word GdsAtomicOnlyInPhase = GdsWrittenInPhase << 1;
+inline constexpr Word GdsPhaseShift = GdsWaveBits + 2;
 inline constexpr Word GdsPhaseLimit = 1u << (32 - GdsPhaseShift);
+inline constexpr Word GdsOwnerMask = (1u << 29) - 1;
+inline constexpr Word GdsReadAccess = 1u << 29;
+inline constexpr Word GdsAtomicAccess = 1u << 30;
+inline constexpr Word GdsWriteAccess = 1u << 31;
 
 constexpr bool IsGdsSnapshot(ResourceKind kind) {
     return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite ||
@@ -152,8 +157,16 @@ constexpr bool IsImageSnapshot(ResourceKind kind) {
 
 constexpr Word GdsStorageMultiplier(ResourceKind kind) {
     if (kind == ResourceKind::GdsDispatchSnapshot)
-        return 3;
+        return 4;
     return kind == ResourceKind::GdsSynchronizedSnapshot ? 2 : 1;
+}
+
+constexpr Word TrackDispatchGds(Word previous, Word group, Word access) {
+    if (!previous || (previous & GdsOwnerMask) == group)
+        return previous | group | access;
+    if (access != GdsWriteAccess && (previous & ~GdsOwnerMask) == access)
+        return access;
+    return 0;
 }
 
 struct ScalarRead {
@@ -1400,6 +1413,7 @@ private:
         std::span<Word> snapshot;
         std::span<Word> access_state;
         std::span<Word> owners;
+        std::span<Word> last_group;
         Word owner{};
         ResourceKind kind = ResourceKind::GdsSnapshot;
         for (const auto& buffer : buffers) {
@@ -1415,9 +1429,10 @@ private:
             if (multiplier > 1)
                 access_state = buffer.data.subspan(words, words);
             if (buffer.kind == ResourceKind::GdsDispatchSnapshot) {
-                if (!buffer.gds_group)
+                if (!buffer.gds_group || buffer.gds_group > GdsOwnerMask)
                     return Status::InvalidProgram;
                 owners = buffer.data.subspan(words * 2, words);
+                last_group = buffer.data.subspan(words * 3, words);
                 owner = buffer.gds_group;
             }
             kind = buffer.kind;
@@ -1439,6 +1454,8 @@ private:
         std::array<Word, Width> indices{};
         std::array<Word, Width> values{};
         std::array<Word, Width> next_access{};
+        std::array<Word, Width> next_owner{};
+        const Word access = atomic ? GdsAtomicAccess : store ? GdsWriteAccess : GdsReadAccess;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -1446,16 +1463,26 @@ private:
             if ((address & 3u) || address + sizeof(Word) > size)
                 return Status::MemoryFault;
             indices[lane] = static_cast<Word>((base + address) / sizeof(Word));
-            if (!owners.empty() && owners[indices[lane]] != 0 &&
-                owners[indices[lane]] != owner)
-                return Status::ConflictingWrites;
+            if (!owners.empty()) {
+                next_owner[lane] = TrackDispatchGds(owners[indices[lane]], owner, access);
+                if (!next_owner[lane])
+                    return Status::ConflictingWrites;
+            }
             if (!access_state.empty()) {
                 const Word state = access_state[indices[lane]];
-                const Word previous = state >> GdsPhaseShift == generation ? state : phase;
-                const Word other_waves = previous & (GdsWrittenInPhase - 1) & ~wave_bit;
-                if (other_waves && (store || (previous & GdsWrittenInPhase)))
+                const bool same_group = last_group.empty() || last_group[indices[lane]] == owner;
+                const Word previous = same_group && (state >> GdsPhaseShift) == generation
+                                          ? state
+                                          : phase;
+                const Word waves_in_phase = previous & (GdsWrittenInPhase - 1);
+                const Word other_waves = waves_in_phase & ~wave_bit;
+                const bool all_atomic = atomic &&
+                                        (!waves_in_phase || (previous & GdsAtomicOnlyInPhase));
+                if (other_waves && !all_atomic && (store || (previous & GdsWrittenInPhase)))
                     return Status::ConflictingWrites;
-                next_access[lane] = previous | wave_bit | (store ? GdsWrittenInPhase : 0);
+                next_access[lane] = (previous & ~GdsAtomicOnlyInPhase) | wave_bit |
+                                    (store ? GdsWrittenInPhase : 0) |
+                                    (all_atomic ? GdsAtomicOnlyInPhase : 0);
             }
             values[lane] = store ? wave.vgpr[inst.b][lane] : snapshot[indices[lane]];
             if (store && !atomic) {
@@ -1469,8 +1496,10 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            if (!owners.empty())
-                owners[indices[lane]] = owner;
+            if (!owners.empty()) {
+                owners[indices[lane]] = next_owner[lane];
+                last_group[indices[lane]] = owner;
+            }
             if (!access_state.empty())
                 access_state[indices[lane]] = next_access[lane];
             if (atomic) {
