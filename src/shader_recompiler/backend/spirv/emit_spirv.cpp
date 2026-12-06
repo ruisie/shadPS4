@@ -586,20 +586,7 @@ private:
                 return {};
             }
             ASSERT(op == Op::QuadBroadcast);
-            const auto value = ctx.Def(inst.Arg(0));
-            const auto index = ctx.Def(inst.Arg(1));
-            if (inst.Arg(1).IsImmediate() && inst.Arg(1).U32() < 4) {
-                return EmitQuadBroadcast(ctx, value, index);
-            }
-            // Constant selectors avoid any dependence on a dynamically
-            // uniform broadcast index.
-            auto result = ctx.u32_zero_value;
-            for (u32 i = 0; i < 4; ++i) {
-                result = ctx.OpSelect(ctx.U32[1],
-                    ctx.OpIEqual(ctx.U1[1], index, ctx.ConstU32(i)),
-                    EmitQuadBroadcast(ctx, value, ctx.ConstU32(i)), result);
-            }
-            return result;
+            return EmitQuadBroadcast(ctx, ctx.Def(inst.Arg(0)), ctx.Def(inst.Arg(1)));
         }
         if (IsReduction(op)) {
             return Reduce(inst, active);
