@@ -198,7 +198,9 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::GroupBitwiseAnd32:
     case IR::Opcode::GroupBitwiseOr32:
     case IR::Opcode::GroupBitwiseXor32:
-        info.uses_group_arithmetic = true;
+        if (info.hw_stage != HwStage::Compute || profile.subgroup_size == 64) {
+            info.uses_group_arithmetic = true;
+        }
         break;
     case IR::Opcode::Discard:
     case IR::Opcode::DiscardCond:
