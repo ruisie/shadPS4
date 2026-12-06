@@ -168,7 +168,7 @@ inline bool UsesRawBuffer(Op op) {
 inline bool WritesRawBuffer(const Instruction& inst) {
     return inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
            inst.op == Op::BufferAtomic64 ||
-           (inst.op == Op::BufferTransfer && (inst.imm & 32768u));
+           (inst.op == Op::BufferTransfer && (inst.imm & BufferTransferStore));
 }
 
 template <typename ReadMemory>
@@ -363,8 +363,10 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
                 if (prepared) {
                     if (written)
                         break;
-                    const Word width =
-                        inst.op == Op::BufferRead32 ? 1u : 1u + ((inst.imm >> 13) & 3u);
+                    const bool single = inst.op == Op::BufferRead32 ||
+                                        (inst.op == Op::BufferTransfer &&
+                                         (inst.imm & BufferTransferSubword));
+                    const Word width = single ? 1u : 1u + ((inst.imm >> 13) & 3u);
                     if (inst.dst > VectorRegisters - width)
                         return std::nullopt;
                     for (Word k = 0; k < width; ++k)

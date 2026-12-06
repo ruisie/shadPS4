@@ -456,7 +456,8 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::ScalarBufferRead:
         case Op::ScalarMemoryRead:
         case Op::BufferTransfer:
-            if (!allow_reads || ((inst.op == Op::BufferTransfer && (inst.imm & 32768u)) &&
+            if (!allow_reads || ((inst.op == Op::BufferTransfer &&
+                                  (inst.imm & Virtual::BufferTransferStore)) &&
                                  (!fragment || !allow_fragment_writes)))
                 return false;
             break;

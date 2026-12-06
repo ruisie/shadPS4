@@ -2005,11 +2005,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 (!fragment_stage && overlaps_storage_buffer(copy_address, copy_bytes))) {
                 return false;
             }
-            if ((prefix || bytes % 4 || sharp.stride % 4) &&
-                (writes || std::ranges::any_of(program.code, [sgpr](const auto& inst) {
-                    return inst.b == sgpr && inst.op != V::Op::FormattedBufferRead &&
-                           V::UsesRawBuffer(inst.op);
-                })))
+            if ((writes && (prefix || bytes % 4)) ||
+                ((prefix || bytes % 4 || sharp.stride % 4) &&
+                 std::ranges::any_of(program.code, [sgpr](const auto& inst) {
+                     return inst.b == sgpr && V::UsesRawBuffer(inst.op) &&
+                            !V::AllowsPackedBufferStride(inst);
+                 })))
                 return false;
             if (writes && std::ranges::any_of(prologue->memory, [&](const auto& memory) {
                     return overlaps(address, bytes, memory.address,
@@ -3230,6 +3231,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         G::RawBinding binding;
         VAddr address;
         u64 size;
+        bool padded{};
     };
     using ImageDesc = VideoCore::TextureCache::ImageDesc;
     struct ComputeImage {
@@ -3254,15 +3256,24 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
         if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
             sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
-            sharp.stride % 4 || !sharp.num_records || texture_cache.IsMeta(sharp.base_address)) {
+            !sharp.num_records || texture_cache.IsMeta(sharp.base_address)) {
             return false;
         }
-        const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
-        if (bytes > max_buffer_bytes || bytes % 4 || !IsMapped(sharp.base_address, bytes)) {
+        const u64 logical_bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
+        const u64 bytes = Common::AlignUp(logical_bytes, sizeof(u32));
+        if (bytes > max_buffer_bytes || (written && logical_bytes != bytes) ||
+            !IsMapped(sharp.base_address, bytes)) {
             return false;
         }
+        if ((logical_bytes != bytes || sharp.stride % 4) &&
+            std::ranges::any_of(compiled.code, [sgpr](const auto& inst) {
+                return inst.b == sgpr && V::UsesRawBuffer(inst.op) &&
+                       !V::AllowsPackedBufferStride(inst);
+            }))
+            return false;
         const VAddr address = sharp.base_address;
-        resources.push_back({{descriptor, 0, static_cast<u32>(bytes / 4), sgpr}, address, bytes});
+        resources.push_back({{descriptor, 0, static_cast<u32>(bytes / 4), sgpr}, address, bytes,
+                             logical_bytes != bytes});
         ranges.push_back({address, address + bytes, 0, written});
     }
     const auto scalar_bindings_first = resources.size();
@@ -3295,7 +3306,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                    resource.address + resource.size <= entry.end;
         });
         const bool scalar_memory = resource.binding.kind == V::ResourceKind::ScalarMemory;
-        if (range == merged.end() || (scalar_memory && range->written))
+        if (range == merged.end() || ((scalar_memory || resource.padded) && range->written))
             return false;
         resource.binding.first =
             static_cast<u32>((range->offset + resource.address - range->address) / 4);

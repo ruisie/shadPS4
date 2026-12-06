@@ -1627,16 +1627,19 @@ private:
                                      std::span<RawBufferView> buffers) {
         const bool scalar = inst.op == Op::ScalarBufferRead;
         const bool formatted = inst.op == Op::FormattedBufferRead;
-        const bool store = !scalar && (inst.imm & 32768u);
-        const Word width = scalar ? inst.imm & 31u : 1u + ((inst.imm >> 13) & 3u);
+        const bool store = !scalar && (inst.imm & BufferTransferStore);
+        const bool subword = !scalar && (inst.imm & BufferTransferSubword);
+        const bool is_signed = !scalar && (inst.imm & BufferTransferSigned);
+        const Word count = scalar ? inst.imm & 31u : 1u + ((inst.imm >> 13) & 3u);
+        const Word width = subword ? 1 : count;
         const bool reg_offset = scalar && (inst.imm & 32u);
         const BufferAddress address{inst.imm & ~(formatted ? Mask{BufferFormatMask} : 0)};
         if (inst.b > ScalarRegisters - 4 || buffers.empty() ||
             (scalar ? inst.imm >= 64 || !width || width > 16 || (width & (width - 1)) ||
                           inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
-                    : (address.control & (3u << 16)) || (formatted && store) ||
-                          !address.Valid(inst.a) ||
+                    : (is_signed && (!subword || store)) || (subword && count > 2) ||
+                          (formatted && (store || subword)) || !address.Valid(inst.a) ||
                           inst.dst > VectorRegisters - width))
             return Status::InvalidProgram;
         const Mask active = store ? wave.exec & wave.export_lanes : wave.exec;
@@ -1679,14 +1682,15 @@ private:
                                       : std::optional<FormattedBufferLayout>{};
         if (formatted && !layout)
             return Status::InvalidProgram;
-        const Word alignment = layout ? layout->component_bytes : 4;
-        const Word bytes = layout ? layout->components * layout->component_bytes : width * 4;
+        const Word alignment = layout ? layout->component_bytes : subword ? count : 4;
+        const Word bytes = layout ? layout->components * alignment : subword ? count : width * 4;
         if (!address.ValidStride(stride, bytes, alignment))
             return Status::InvalidProgram;
-        const Mask available = layout ? std::min<Mask>(data.size_bytes(),
+        const bool packed = formatted || subword;
+        const Mask available = packed ? std::min<Mask>(data.size_bytes(),
                                                        Mask{descriptor[2]} * (stride ? stride : 1))
                                       : data.size_bytes();
-        if (layout && descriptor[0] % alignment)
+        if (packed && descriptor[0] % alignment)
             return Status::MemoryFault;
         if (!address.Defined(wave, inst.a, active))
             return Status::UndefinedInput;
@@ -1696,17 +1700,24 @@ private:
                     return Status::UndefinedInput;
         std::array<Word, Width> addresses{};
         std::array<std::array<Word, 4>, Width> values{};
+        const Word value_mask = subword ? (1u << (bytes * 8)) - 1u : ~Word{0};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
             const auto byte = address.ByteOffset(wave, inst.a, lane, stride, bytes, alignment);
-            if (!byte || Mask{*byte} + bytes > available)
+            if (!byte || Mask{*byte} + bytes > std::min(available, Mask{1} << 32))
                 return Status::MemoryFault;
-            addresses[lane] = *byte / 4;
+            addresses[lane] = *byte;
+            if (subword && !store) {
+                const Word value = (data[*byte / 4] >> ((*byte & 3u) * 8)) & value_mask;
+                const Word sign = is_signed ? (value_mask + 1u) >> 1 : 0u;
+                values[lane][0] = (value ^ sign) - sign;
+                continue;
+            }
             for (Word k = 0; k < width; ++k)
-                values[lane][k] = store    ? wave.vgpr[inst.dst + k][lane]
+                values[lane][k] = store    ? wave.vgpr[inst.dst + k][lane] & value_mask
                                   : layout ? layout->Read(data, *byte, k)
-                                           : data[addresses[lane] + k];
+                                           : data[*byte / 4 + k];
         }
         if (store) {
             for (Word lane = 0; lane < Width; ++lane) {
@@ -1717,7 +1728,7 @@ private:
                         continue;
                     for (Word k = 0; k < width; ++k)
                         for (Word j = 0; j < width; ++j)
-                            if (addresses[lane] + k == addresses[other] + j &&
+                            if (addresses[lane] + k * 4 == addresses[other] + j * 4 &&
                                 values[lane][k] != values[other][j])
                                 return Status::ConflictingWrites;
                 }
@@ -1726,9 +1737,16 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
+            const Word address = addresses[lane];
+            if (store && subword) {
+                auto& dest = data[address / 4];
+                const Word shift = (address & 3u) * 8;
+                dest = (dest & ~(value_mask << shift)) | (values[lane][0] << shift);
+                continue;
+            }
             for (Word k = 0; k < width; ++k) {
                 if (store)
-                    data[addresses[lane] + k] = values[lane][k];
+                    data[address / 4 + k] = values[lane][k];
                 else
                     wave.SetVector(inst.dst + k, lane, values[lane][k]);
             }

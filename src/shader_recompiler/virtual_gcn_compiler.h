@@ -2409,6 +2409,35 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   count | (smrd.imm ? 0u : 32u)};
             break;
         }
+        case Opcode::BUFFER_LOAD_UBYTE:
+        case Opcode::BUFFER_LOAD_SBYTE:
+        case Opcode::BUFFER_LOAD_USHORT:
+        case Opcode::BUFFER_LOAD_SSHORT:
+        case Opcode::BUFFER_STORE_BYTE:
+        case Opcode::BUFFER_STORE_SHORT: {
+            const auto& buf = inst.control.mubuf;
+            const Word sharp = inst.src[2].code * 4;
+            const auto address = EncodeBufferAddress(buf, a, inst.src[3]);
+            const bool store = inst.opcode == Opcode::BUFFER_STORE_BYTE ||
+                               inst.opcode == Opcode::BUFFER_STORE_SHORT;
+            const bool is_signed = inst.opcode == Opcode::BUFFER_LOAD_SBYTE ||
+                                   inst.opcode == Opcode::BUFFER_LOAD_SSHORT;
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
+                buf.glc || buf.slc || !address || !Vector(b) || !Scalar(inst.src[2]) ||
+                sharp > ScalarRegisters - 4 || (buf.size != 1 && buf.size != 2))
+                return bad();
+            if (!result.raw_buffer_sgpr)
+                result.raw_buffer_sgpr = sharp;
+            result.buffer_mask |= 1u << (sharp / 4);
+            if (store) {
+                result.writes_buffer = true;
+                result.write_buffer_mask |= 1u << (sharp / 4);
+            }
+            op = {Op::BufferTransfer, b.code, buf.idxen || buf.offen ? a.code : 0, sharp,
+                  *address | (Mask{buf.size - 1u} << 13) | BufferTransferSubword |
+                      (store ? BufferTransferStore : 0u) | (is_signed ? BufferTransferSigned : 0u)};
+            break;
+        }
         case Opcode::BUFFER_LOAD_DWORDX2:
         case Opcode::BUFFER_LOAD_DWORDX3:
         case Opcode::BUFFER_LOAD_DWORDX4:

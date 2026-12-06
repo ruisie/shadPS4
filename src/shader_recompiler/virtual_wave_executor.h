@@ -169,6 +169,10 @@ constexpr bool IsGdsAccess(Op op) {
     return op == Op::GdsAccess32 || op == Op::GdsAccess64;
 }
 
+inline constexpr Word BufferTransferStore = 1u << 15;
+inline constexpr Word BufferTransferSubword = 1u << 16;
+inline constexpr Word BufferTransferSigned = 1u << 17;
+
 constexpr bool HasBranchTarget(Op op) {
     switch (op) {
     case Op::Branch:
@@ -846,6 +850,12 @@ struct Instruction {
     unsigned b{};
     Mask imm{};
 };
+
+constexpr bool AllowsPackedBufferStride(const Instruction& inst) {
+    return inst.op == Op::FormattedBufferRead ||
+           (inst.op == Op::BufferTransfer && (inst.imm & BufferTransferSubword));
+}
+
 enum class Status : std::uint8_t {
     Advanced,
     Halted,
