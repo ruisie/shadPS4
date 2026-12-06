@@ -122,7 +122,7 @@ private:
 
     bool FilterDraw();
     bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words);
-    bool TryVirtualCompute(VAddr indirect_address = 0);
+    bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false);
     struct VirtualIndirectDraw {
         VAddr address;
         VAddr count_address;

@@ -459,6 +459,13 @@ for the destination with ordinary integer operations. These operations
 are lane-local and execute in the original graphics stage without a
 subgroup-size requirement.
 
+The native translator rejects DPP and unlowered SDWA before ordinary vector
+translation. Rejected translation logs the shader, guest PC and opcode and
+returns before SPIR-V emission or pipeline insertion. The regular dispatch
+entry points can also try admitted virtual execution after native Wave64
+compilation declines. Graphics replay still uses its existing admission and
+opt-in. A frontend regression test covers the modifier rejection.
+
 ## Wide workgroup LDS transfers
 
 ABI 78 decodes `DS_READ_B96`, `DS_READ_B128`, `DS_WRITE_B96` and

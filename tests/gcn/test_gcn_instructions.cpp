@@ -1254,6 +1254,37 @@ TEST_F(GcnTest, native_sdwa_integer_bit_operations) {
     }
 }
 
+TEST(NativeShaderAdmission, RejectsUnloweredInstructionModifiers) {
+    using namespace Shader;
+    const std::array modified_words{
+        u64{VOP2(OpcodeVOP2::V_ADD_F32, VOperand8::V0, SOperand9::Sdwa, VOperand8::V2).Get()} |
+            (u64{1} << 32),
+        u64{VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::Dpp).Get()} |
+            (u64{0xff000101} << 32),
+    };
+    for (const u64 raw : modified_words) {
+        SCOPED_TRACE(raw);
+        const std::array words{static_cast<u32>(raw), static_cast<u32>(raw >> 32)};
+        Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+        Gcn::GcnDecodeContext decoder;
+        const auto decoded = decoder.decodeInstruction(slice);
+        ASSERT_TRUE(decoded.src[0].sdwa || decoded.src[0].dpp);
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.hw.cs.workgroup_size = {1, 1, 1};
+        const Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.Translate(block, 0, IR::Condition::True, std::span{&decoded, 1});
+        EXPECT_TRUE(info.translation_failed);
+        EXPECT_TRUE(block->Instructions().empty());
+    }
+}
+
 TEST_F(GcnTest, lds_native_byte_and_signed_halfword_transfers) {
     auto runner = gcn_test::Runner::instance().value();
     const std::array<u64, 8> instructions{

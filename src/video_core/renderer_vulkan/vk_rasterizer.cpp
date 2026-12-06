@@ -2286,7 +2286,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     return true;
 }
 
-bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
+bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected) {
     namespace V = Shader::Virtual;
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
@@ -2296,7 +2296,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     const bool native_wave64 =
         instance.SubgroupSize() == V::Width ||
         bool(instance.RequiredWave64Stages() & vk::ShaderStageFlagBits::eCompute);
-    if ((native_wave64 && instance.IsBufferInt64AtomicsSupported()) ||
+    if ((native_rejected && !native_wave64) ||
+        (!native_rejected && native_wave64 && instance.IsBufferInt64AtomicsSupported()) ||
         EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsShaderCollect() ||
         !cs.Address<u32*>() || (!indirect_address && (!cs.dim_x || !cs.dim_y || !cs.dim_z)) ||
         cs.start_x || cs.start_y || cs.start_z || cs.dispatch_initiator != 1 ||
@@ -2348,10 +2349,13 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         (compiled.buffer_mask && !compiled.raw_buffer_sgpr)) {
         return false;
     }
-    if (native_wave64 && std::ranges::none_of(compiled.code, [](const auto& inst) {
+    if (native_wave64 && !instance.IsBufferInt64AtomicsSupported()) {
+        const bool has_buffer_atomic64 = std::ranges::any_of(compiled.code, [](const auto& inst) {
             return inst.op == V::Op::BufferAtomic64;
-        })) {
-        return false;
+        });
+        if (has_buffer_atomic64 == native_rejected) {
+            return false;
+        }
     }
     const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {
         if (inst.op != V::Op::Float64Alu) {
@@ -2389,7 +2393,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
     });
-    if (!needs_virtual_execution || std::ranges::any_of(compiled.code, [](const auto& inst) {
+    if ((!native_rejected && !needs_virtual_execution) ||
+        std::ranges::any_of(compiled.code, [](const auto& inst) {
             return inst.op == V::Op::Export;
         })) {
         return false;
@@ -2991,6 +2996,7 @@ void Rasterizer::DispatchDirect() {
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        TryVirtualCompute(0, true);
         return;
     }
 
@@ -3024,13 +3030,18 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
-    if (size == 3 * sizeof(u32) && address <= std::numeric_limits<VAddr>::max() - offset &&
-        (address + offset) != 0 && TryVirtualCompute(address + offset)) {
+    const bool virtual_args = size == 3 * sizeof(u32) &&
+                              address <= std::numeric_limits<VAddr>::max() - offset &&
+                              (address + offset) != 0;
+    if (virtual_args && TryVirtualCompute(address + offset)) {
         return;
     }
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        if (virtual_args) {
+            TryVirtualCompute(address + offset, true);
+        }
         return;
     }
 

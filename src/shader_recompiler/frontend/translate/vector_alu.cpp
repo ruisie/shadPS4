@@ -145,8 +145,13 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
 }
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
-    if (inst.src[0].sdwa && TryEmitSdwaInteger(inst))
+    const auto& src = inst.src[0];
+    if (src.sdwa || src.dpp) {
+        if (src.dpp || !TryEmitSdwaInteger(inst)) {
+            LogMissingOpcode(inst);
+        }
         return;
+    }
     switch (inst.opcode) {
         // VOP2
     case Opcode::V_CNDMASK_B32:
