@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <optional>
+#include <unordered_map>
 
+#include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/runtime_info.h"
@@ -408,68 +411,197 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
 
 namespace {
 
-// V_MOV_B32 may leave a bitcast of an immediate before constant propagation.
-std::optional<u32> ImmediateWord(IR::Value value) {
-    while (const auto* inst = value.TryInst()) {
-        if (inst->GetOpcode() != IR::Opcode::BitCastU32F32 &&
-            inst->GetOpcode() != IR::Opcode::BitCastF32U32) {
+using Dimensions = std::array<u32, 3>;
+
+// Exact nonnegative affine expression over the local invocation coordinates.
+// Unknown, nonlinear and wrapping expressions never become address proofs.
+struct AffineLdsAddress {
+    u32 base{};
+    std::array<u32, 3> stride{};
+
+    bool Uniform() const {
+        return std::ranges::all_of(stride, [](u32 value) { return value == 0; });
+    }
+
+    std::optional<u32> Maximum(const Dimensions& dims) const {
+        u32 maximum = base;
+        for (u32 i = 0; i < dims.size(); ++i) {
+            if (!dims[i]) {
+                return std::nullopt;
+            }
+            const u64 term = u64{dims[i] - 1} * stride[i];
+            if (term > std::numeric_limits<u32>::max() - maximum) {
+                return std::nullopt;
+            }
+            maximum += static_cast<u32>(term);
+        }
+        return maximum;
+    }
+
+    bool Disjoint(const Dimensions& dims, u32 bytes) const {
+        // From the smallest to largest stride, each dimension must separate
+        // the complete span of all lower-stride coordinates.
+        std::array<std::pair<u32, u32>, 3> axes{};
+        for (u32 i = 0; i < dims.size(); ++i) {
+            axes[i] = {stride[i], dims[i]};
+        }
+        std::ranges::sort(axes);
+        u64 span = bytes;
+        for (const auto& [step, count] : axes) {
+            if (count <= 1) {
+                continue;
+            }
+            if (step < span) {
+                return false;
+            }
+            span += u64{count - 1} * step;
+        }
+        return true;
+    }
+};
+
+using AddressFact = std::optional<AffineLdsAddress>;
+
+AddressFact AddAddress(const AffineLdsAddress& a, const AffineLdsAddress& b,
+                       const Dimensions& dims) {
+    constexpr u32 max = std::numeric_limits<u32>::max();
+    if (b.base > max - a.base) {
+        return std::nullopt;
+    }
+    AffineLdsAddress result{a.base + b.base};
+    for (u32 i = 0; i < dims.size(); ++i) {
+        if (b.stride[i] > max - a.stride[i]) {
             return std::nullopt;
         }
-        value = inst->Arg(0);
+        result.stride[i] = a.stride[i] + b.stride[i];
     }
-    if (value.Type() == IR::Type::U32) {
-        return value.U32();
+    return result.Maximum(dims) ? AddressFact{result} : std::nullopt;
+}
+
+AddressFact ScaleAddress(const AffineLdsAddress& a, u32 factor, const Dimensions& dims) {
+    constexpr u32 max = std::numeric_limits<u32>::max();
+    if (u64{a.base} * factor > max) {
+        return std::nullopt;
     }
-    if (value.Type() == IR::Type::F32) {
-        return std::bit_cast<u32>(value.F32());
+    AffineLdsAddress result{a.base * factor};
+    for (u32 i = 0; i < dims.size(); ++i) {
+        if (u64{a.stride[i]} * factor > max) {
+            return std::nullopt;
+        }
+        result.stride[i] = a.stride[i] * factor;
     }
-    return std::nullopt;
+    return result.Maximum(dims) ? AddressFact{result} : std::nullopt;
 }
 
 struct WideLdsAddress {
-    u32 address;
+    AffineLdsAddress address;
     u32 m0;
 };
 
-// Do not infer facts across CFG edges or an EXEC change. A relative VGPR
-// write may clobber the address register. Only the most recent definitions
-// in the current block can establish an address and M0.
-std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::VectorReg reg) {
-    std::optional<u32> address;
+std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::VectorReg reg,
+                                                  const Dimensions& dims) {
+    if (std::ranges::any_of(dims, [](u32 count) { return count == 0; })) {
+        return std::nullopt;
+    }
+    std::array<AddressFact, IR::NumVectorRegs> vgprs{};
+    std::unordered_map<const IR::Inst*, AffineLdsAddress> values;
     std::optional<u32> m0;
-    for (auto it = block.rbegin(); it != block.rend(); ++it) {
-        const auto& inst = *it;
+    const auto local_id = [&](u32 axis) {
+        AffineLdsAddress result{};
+        if (dims[axis] > 1) {
+            result.stride[axis] = 1;
+        }
+        return result;
+    };
+    // Production emits the Compute prologue after translation. Seed its
+    // documented v0/v1/v2 values only for the unique, non-reentered entry.
+    // Other blocks start with no register facts. Direct test translation
+    // can instead obtain the same values from an already emitted prologue.
+    if (block.cfg_block && block.cfg_block->begin == 0 &&
+        block.cfg_block->num_predecessors == 0) {
+        for (u32 axis = 0; axis < dims.size(); ++axis) {
+            vgprs[axis] = local_id(axis);
+        }
+    }
+    const auto lookup = [&](const IR::Value& value) -> AddressFact {
+        if (const auto* inst = value.TryInst()) {
+            const auto it = values.find(inst);
+            return it == values.end() ? std::nullopt : AddressFact{it->second};
+        }
+        if (value.Type() == IR::Type::U32) {
+            return AffineLdsAddress{value.U32()};
+        }
+        if (value.Type() == IR::Type::F32) {
+            return AffineLdsAddress{std::bit_cast<u32>(value.F32())};
+        }
+        return std::nullopt;
+    };
+    for (const auto& inst : block.Instructions()) {
+        AddressFact fact;
         switch (inst.GetOpcode()) {
+        case IR::Opcode::GetVectorRegister:
+            fact = vgprs[static_cast<u32>(inst.Arg(0).VectorReg())];
+            break;
         case IR::Opcode::SetVectorRegister:
-            if (!address && inst.Arg(0).VectorReg() == reg) {
-                address = ImmediateWord(inst.Arg(1));
-                if (!address) {
-                    return std::nullopt;
-                }
+            vgprs[static_cast<u32>(inst.Arg(0).VectorReg())] = lookup(inst.Arg(1));
+            break;
+        case IR::Opcode::GetAttributeU32:
+            if (inst.Arg(0).Attribute() == IR::Attribute::LocalInvocationId &&
+                inst.Arg(1).IsImmediate() && inst.Arg(1).U32() < dims.size()) {
+                fact = local_id(inst.Arg(1).U32());
             }
             break;
-        case IR::Opcode::SetM0:
-            if (!m0) {
-                m0 = ImmediateWord(inst.Arg(0));
-                if (!m0) {
-                    return std::nullopt;
+        case IR::Opcode::BitCastU32F32:
+        case IR::Opcode::BitCastF32U32:
+            fact = lookup(inst.Arg(0));
+            break;
+        case IR::Opcode::IAdd32:
+        case IR::Opcode::IMul32:
+        case IR::Opcode::ShiftLeftLogical32:
+        case IR::Opcode::BitwiseAnd32: {
+            const auto a = lookup(inst.Arg(0));
+            const auto b = lookup(inst.Arg(1));
+            if (!a || !b) {
+                break;
+            }
+            if (inst.GetOpcode() == IR::Opcode::IAdd32) {
+                fact = AddAddress(*a, *b, dims);
+            } else if (inst.GetOpcode() == IR::Opcode::IMul32) {
+                if (a->Uniform()) {
+                    fact = ScaleAddress(*b, a->base, dims);
+                } else if (b->Uniform()) {
+                    fact = ScaleAddress(*a, b->base, dims);
                 }
+            } else if (inst.GetOpcode() == IR::Opcode::ShiftLeftLogical32) {
+                if (b->Uniform() && b->base < 32) {
+                    fact = ScaleAddress(*a, 1u << b->base, dims);
+                }
+            } else if (a->Uniform() && b->Uniform()) {
+                fact = AffineLdsAddress{a->base & b->base};
             }
             break;
+        }
+        case IR::Opcode::SetM0: {
+            const auto value = lookup(inst.Arg(0));
+            m0 = value && value->Uniform() ? std::optional<u32>{value->base} : std::nullopt;
+            break;
+        }
         case IR::Opcode::SetExec:
         case IR::Opcode::VMovRelD:
-            if (!address) {
-                return std::nullopt;
-            }
+            // A changed active mask or a relative write may invalidate
+            // lane-local definitions. Reestablish them explicitly.
+            vgprs.fill(std::nullopt);
+            values.clear();
             break;
         default:
             break;
         }
-        if (address && m0) {
-            return WideLdsAddress{*address, *m0};
+        if (fact) {
+            values.emplace(&inst, *fact);
         }
     }
-    return std::nullopt;
+    const auto& address = vgprs[static_cast<u32>(reg)];
+    return address && m0 ? std::optional{WideLdsAddress{*address, *m0}} : std::nullopt;
 }
 
 } // namespace
@@ -490,26 +622,28 @@ void Translator::DS_WIDE(const GcnInst& inst, bool store) {
     }
 
     const auto& cs = runtime_info.hw.cs;
-    // A constant-address store from multiple invocations would need a proof
-    // of nonconflicting writes. Do not turn it into unsynchronized host stores.
-    if (store && cs.workgroup_size != std::array<u32, 3>{1, 1, 1}) {
-        return LogMissingOpcode(inst);
-    }
-    const auto facts = ProveWideLdsAddress(ir.GetBlock(), IR::VectorReg(address_operand.code));
+    const auto facts = ProveWideLdsAddress(ir.GetBlock(), IR::VectorReg(address_operand.code),
+                                           cs.workgroup_size);
     if (!facts || (facts->m0 > 0xffffu && facts->m0 != 0xffffffffu)) {
         return LogMissingOpcode(inst);
     }
     const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);
-    const u64 address = u64{facts->address} + offset;
+    const auto effective = AddAddress(facts->address, AffineLdsAddress{offset}, cs.workgroup_size);
     const u32 limit = facts->m0 == 0xffffffffu
                           ? cs.shared_memory_size
                           : std::min(cs.shared_memory_size, facts->m0);
-    // Keep the virtual executor's conservative alignment and full-span bound.
-    // Validate before emitting any part of the memory transaction.
-    if (address % 16 != 0 || address + size > limit) {
+    // Prove the entire active-coordinate domain, without wrapping, before
+    // emitting any part of the transaction. Writes additionally need disjoint
+    // spans; a uniform address in a multi-invocation group is not sufficient.
+    if (!effective || effective->base % 16 != 0 ||
+        std::ranges::any_of(effective->stride, [](u32 step) { return step % 16 != 0; }) ||
+        u64{*effective->Maximum(cs.workgroup_size)} + size > limit ||
+        (store && !effective->Disjoint(cs.workgroup_size, size))) {
         return LogMissingOpcode(inst);
     }
 
+    const IR::U32 address =
+        ir.IAdd(ir.GetVectorReg(IR::VectorReg(address_operand.code)), ir.Imm32(offset));
     const IR::VectorReg first{tuple.code};
     std::array<IR::U32, 4> words{};
     if (store) {
@@ -517,12 +651,12 @@ void Translator::DS_WIDE(const GcnInst& inst, bool store) {
             words[i] = ir.GetVectorReg(first + static_cast<int>(i));
         }
         for (u32 i = 0; i < regs; ++i) {
-            ir.WriteShared(32, words[i], ir.Imm32(static_cast<u32>(address) + i * 4), false);
+            ir.WriteShared(32, words[i], ir.IAdd(address, ir.Imm32(i * 4)), false);
         }
     } else {
         for (u32 i = 0; i < regs; ++i) {
             words[i] = IR::U32{
-                ir.LoadShared(32, false, ir.Imm32(static_cast<u32>(address) + i * 4), false)};
+                ir.LoadShared(32, false, ir.IAdd(address, ir.Imm32(i * 4)), false)};
         }
         // Snapshot all words before changing any destination, including the
         // case where the destination tuple overlaps the address register.

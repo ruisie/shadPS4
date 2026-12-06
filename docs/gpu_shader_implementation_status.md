@@ -466,12 +466,13 @@ both the workgroup allocation and M0. The executors check every active
 lane and all bytes before writing LDS or destination VGPRs. ABI 87 adds
 these widths to the lane-private fragment profile. Native Compute now has a
 restricted typed-IR lowering for all four forms: the current block must prove
-an immediate address and M0, the full span must fit the known allocation and
-16-byte alignment, and constant-address stores require one invocation per
+a nonwrapping affine address over local invocation coordinates and a constant
+M0. The full span must fit the known allocation and 16-byte alignment.
+Multi-invocation stores additionally require disjoint spans across the
 workgroup. The translator rejects unproven addresses, graphics, GDS and
-out-of-allocation VGPR tuples. Multi-invocation native stores and general
-address analysis remain open. A native Vulkan round-trip test for both widths
-has been authored; it has not yet been executed.
+out-of-allocation VGPR tuples. General cross-block and nonlinear address
+analysis remains open. Native Vulkan round-trip tests and IR admission tests
+have been authored; they have not yet been executed.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
 ## GDS reads in Compute

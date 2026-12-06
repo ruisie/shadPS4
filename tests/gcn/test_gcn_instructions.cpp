@@ -11,6 +11,7 @@
 
 #include "gcn_test_runner.hpp"
 #include "instructions.hpp"
+#include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/profile.h"
@@ -1107,6 +1108,84 @@ TEST_F(GcnTest, lds_wide_transfers_with_proven_address) {
             TranslateLdsToSpirv(instructions), data);
         ASSERT_TRUE(result.has_value());
         EXPECT_EQ(*result, expected);
+    }
+}
+
+TEST_F(GcnTest, lds_wide_native_affine_admission) {
+    using namespace Shader;
+    struct Case {
+        std::array<u32, 3> dims;
+        u32 lds_bytes;
+        SOperand9 shift;
+        SOperand8 m0;
+        bool set_m0;
+        bool store;
+        bool wide128;
+        bool gds;
+        bool valid;
+    };
+    const std::array cases{
+        Case{{64, 1, 1}, 1024, SOperand9::Const4, SOperand8::ConstNeg1, true, true, true,
+             false, true},
+        Case{{64, 1, 1}, 1024, SOperand9::Const4, SOperand8::ConstNeg1, true, true, false,
+             false, true},
+        Case{{64, 1, 1}, 1024, SOperand9::Const4, SOperand8::ConstNeg1, true, false, true,
+             false, true},
+        Case{{64, 2, 1}, 1024, SOperand9::Const4, SOperand8::ConstNeg1, true, true, true,
+             false, false},
+        Case{{64, 1, 1}, 1024, SOperand9::Const3, SOperand8::ConstNeg1, true, true, true,
+             false, false},
+        Case{{64, 1, 1}, 1008, SOperand9::Const4, SOperand8::ConstNeg1, true, true, false,
+             false, false},
+        Case{{64, 1, 1}, 1024, SOperand9::Const4, SOperand8::Const32, true, true, true,
+             false, false},
+        Case{{64, 1, 1}, 1024, SOperand9::Const4, SOperand8::ConstNeg1, false, true, true,
+             false, false},
+        Case{{64, 1, 1}, 1024, SOperand9::Const4, SOperand8::ConstNeg1, true, true, true,
+             true, false},
+    };
+    for (u32 i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto& test = cases[i];
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.props.num_allocated_vgprs = 16;
+        runtime.hw.cs.workgroup_size = test.dims;
+        runtime.hw.cs.shared_memory_size = test.lds_bytes;
+        const Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        // Match production: the entry block is translated before its prologue.
+        Gcn::Block entry{};
+        entry.begin = 0;
+        entry.num_predecessors = 0;
+        block->cfg_block = &entry;
+        Gcn::Translator translator(info, runtime, profile);
+        std::vector<Gcn::GcnInst> decoded;
+        Gcn::GcnDecodeContext decoder;
+        const auto append = [&](u64 raw) {
+            const std::array<u32, 2> words{static_cast<u32>(raw), static_cast<u32>(raw >> 32)};
+            Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+            decoded.push_back(decoder.decodeInstruction(slice));
+        };
+        if (test.set_m0) {
+            append(SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, test.m0).Get());
+        }
+        append(VOP2(OpcodeVOP2::V_LSHLREV_B32, VOperand8::V4, test.shift, VOperand8::V0).Get());
+        const auto op = test.store
+                            ? (test.wide128 ? OpcodeDS::DS_WRITE_B128 : OpcodeDS::DS_WRITE_B96)
+                            : (test.wide128 ? OpcodeDS::DS_READ_B128 : OpcodeDS::DS_READ_B96);
+        append(EncodeDs(op, 8, 8, 0) | (test.gds ? (1u << 17) : 0u));
+        translator.Translate(block, 0, IR::Condition::True, decoded);
+        EXPECT_EQ(info.translation_failed, !test.valid);
+        const auto count = std::ranges::count_if(block->Instructions(), [&](const IR::Inst& inst) {
+            return inst.GetOpcode() == (test.store ? IR::Opcode::WriteSharedU32
+                                                  : IR::Opcode::LoadSharedU32);
+        });
+        EXPECT_EQ(count, test.valid ? (test.wide128 ? 4 : 3) : 0);
     }
 }
 
