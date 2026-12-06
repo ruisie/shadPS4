@@ -230,6 +230,11 @@ struct RawBinding {
     Word sgpr{};
     ResourceKind kind = ResourceKind::Buffer;
     bool scalar_readable{};
+
+    std::array<Word, RawBufferHeader> Pack() const {
+        return {descriptor[0], descriptor[1], descriptor[2], descriptor[3], first, count,
+                sgpr | (static_cast<Word>(kind) << 8) | (scalar_readable ? 1u << 16 : 0u)};
+    }
 };
 
 inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBinding> bindings,
@@ -251,11 +256,8 @@ inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBindin
         seen |= 1u << (b.sgpr / 4);
     }
     for (const auto& b : bindings) {
-        state.insert(state.end(), b.descriptor.begin(), b.descriptor.end());
-        state.push_back(b.first);
-        state.push_back(b.count);
-        state.push_back(b.sgpr | (static_cast<Word>(b.kind) << 8) |
-                        (b.scalar_readable ? 1u << 16 : 0u));
+        const auto header = b.Pack();
+        state.insert(state.end(), header.begin(), header.end());
     }
     state.insert(state.end(), storage.begin(), storage.end());
     return true;

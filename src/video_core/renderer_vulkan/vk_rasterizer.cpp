@@ -2650,14 +2650,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return false;
     }
     for (u32 index = 0; index < resources.size(); ++index) {
-        const auto& b = resources[index].binding;
-        const std::array<u32, G::RawBufferHeader> binding{b.descriptor[0],
-                                                          b.descriptor[1],
-                                                          b.descriptor[2],
-                                                          b.descriptor[3],
-                                                          b.first,
-                                                          b.count,
-                                                          b.sgpr | (static_cast<u32>(b.kind) << 8)};
+        const auto binding = resources[index].binding.Pack();
         std::memcpy(state.mapped + (total_group_words + index * G::RawBufferHeader) * sizeof(u32),
                     binding.data(), sizeof(binding));
     }
