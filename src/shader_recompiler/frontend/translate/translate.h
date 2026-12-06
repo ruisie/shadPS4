@@ -378,6 +378,9 @@ private:
     template <typename T = IR::U64>
     [[nodiscard]] T GetSrc64(const InstOperand& operand);
     [[nodiscard]] IR::F32 GetSrcMix(const InstOperand& operand);
+    [[nodiscard]] IR::F32 DecodeHalf(const IR::U32& bits);
+    [[nodiscard]] IR::U32 EncodeHalf(const IR::F32& value, AmdGpu::FpRoundMode mode);
+    [[nodiscard]] IR::U32 EncodeHalf(const IR::F32& value);
     template <typename T = IR::U32, bool is_signed = false>
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
