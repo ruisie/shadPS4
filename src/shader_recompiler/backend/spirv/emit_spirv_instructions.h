@@ -284,6 +284,7 @@ Id EmitFPRecip64(EmitContext& ctx, Id value);
 Id EmitFPRecipSqrt32(EmitContext& ctx, Id value);
 Id EmitFPRecipSqrt64(EmitContext& ctx, Id value);
 Id EmitFPSqrt(EmitContext& ctx, Id value);
+Id EmitFPSqrt64(EmitContext& ctx, Id value);
 Id EmitFPSaturate32(EmitContext& ctx, Id value);
 Id EmitFPSaturate64(EmitContext& ctx, Id value);
 Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value);
