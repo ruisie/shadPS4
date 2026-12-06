@@ -553,10 +553,12 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         break;
     }
     case IR::Opcode::SharedAtomicFMin32: {
+        buffer.used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
         inst.ReplaceUsesWith(ir.BufferAtomicFMin(handle, address_dwords, inst.Arg(1), {}));
         break;
     }
     case IR::Opcode::SharedAtomicFMax32: {
+        buffer.used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
         inst.ReplaceUsesWith(ir.BufferAtomicFMax(handle, address_dwords, inst.Arg(1), {}));
         break;
     }
