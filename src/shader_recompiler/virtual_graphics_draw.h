@@ -360,6 +360,7 @@ struct DrawRasterState {
     Fragment::AlphaCoverageState alpha_coverage{};
     bool unit_point_line{};
     bool line_last_pixel{};
+    Word origin_x{}, origin_y{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -663,10 +664,12 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
     const auto samples = raster.samples.size();
+    const std::uint64_t right_edge = std::uint64_t{raster.origin_x} + raster.width;
+    const std::uint64_t bottom_edge = std::uint64_t{raster.origin_y} + raster.height;
     if (!raster.width || !raster.height ||
         !Fragment::ValidSamplePositions(raster.samples, raster.per_lane_samples) ||
-        raster.width > Fragment::CoordLimit / Fragment::Subpixel ||
-        raster.height > Fragment::CoordLimit / Fragment::Subpixel ||
+        right_edge > Fragment::CoordLimit / Fragment::Subpixel ||
+        bottom_edge > Fragment::CoordLimit / Fragment::Subpixel ||
         (raster.sample_mask & ~((1u << samples) - 1)) ||
         std::uint64_t{raster.width} * raster.height * samples != framebuffer_size ||
         framebuffer_size > limits.samples || !Fragment::ValidState(merger) ||
@@ -678,9 +681,10 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     if (outputs.size() > limits.vertices || primitives.size() > limits.primitives)
         return {DrawStatus::CapacityExceeded};
     const Fragment::Scissor scissor{
-        std::max(0, raster.scissor.left), std::max(0, raster.scissor.top),
-        std::min(static_cast<int>(raster.width), raster.scissor.right),
-        std::min(static_cast<int>(raster.height), raster.scissor.bottom)};
+        std::max(static_cast<int>(raster.origin_x), raster.scissor.left),
+        std::max(static_cast<int>(raster.origin_y), raster.scissor.top),
+        std::min(static_cast<int>(right_edge), raster.scissor.right),
+        std::min(static_cast<int>(bottom_edge), raster.scissor.bottom)};
     if (scissor.left >= scissor.right || scissor.top >= scissor.bottom)
         return {};
     DrawResult result;
@@ -827,8 +831,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             if (!z || !std::isfinite(static_cast<float>(*z)))
                                 return {DrawStatus::RasterFailed};
                             const Word index = static_cast<Word>(
-                                (std::uint64_t{static_cast<Word>(pixel.y)} * raster.width +
-                                 static_cast<Word>(pixel.x)) *
+                                (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} *
+                                     raster.width +
+                                 (static_cast<Word>(pixel.x) - raster.origin_x)) *
                                     samples +
                                 sample);
                             events.push_back(

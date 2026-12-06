@@ -1517,8 +1517,30 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!read_indices(input, index_offset, indices) || !build_plan(input))
             return false;
     }
-    const auto width = planes.front().expected.size.width;
-    const auto height = planes.front().expected.size.height;
+    const u32 image_width = planes.front().expected.size.width;
+    const u32 image_height = planes.front().expected.size.height;
+    constexpr u32 coordinate_limit = F::CoordLimit / F::Subpixel;
+    if (!image_width || !image_height || image_width > coordinate_limit ||
+        image_height > coordinate_limit)
+        return false;
+    auto sc = regs.GetCombinedScissor();
+    if (regs.mode_control.vport_scissor_enable) {
+        const auto& vsc = regs.viewport_scissors[0];
+        sc.top_left_x = std::max(sc.top_left_x, s16(vsc.top_left_x));
+        sc.top_left_y = std::max(sc.top_left_y, s16(vsc.top_left_y));
+        sc.bottom_right_x = std::min(sc.bottom_right_x, s16(vsc.bottom_right_x));
+        sc.bottom_right_y = std::min(sc.bottom_right_y, s16(vsc.bottom_right_y));
+    }
+    const s32 left = std::max<s32>(0, sc.top_left_x);
+    const s32 top = std::max<s32>(0, sc.top_left_y);
+    const s32 right = std::min<s32>(image_width, sc.bottom_right_x);
+    const s32 bottom = std::min<s32>(image_height, sc.bottom_right_y);
+    if (left >= right || top >= bottom) {
+        DebugState.IncDrawCall();
+        return true;
+    }
+    const u32 origin_x = left, origin_y = top;
+    const u32 width = right - left, height = bottom - top;
     const u64 pixels = u64{width} * height;
     if (!pixels || pixels > bounds.samples / sample_count)
         return false;
@@ -1540,8 +1562,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
               !(limits.sampledImageStencilSampleCounts & sample_count))))
             return false;
         if (!plane_address(plane) || !plane_size(plane) ||
-            !IsMapped(plane_address(plane), plane_size(plane)) || info.size.width != width ||
-            info.size.height != height || info.size.depth != 1 || info.resources.layers != 1 ||
+            !IsMapped(plane_address(plane), plane_size(plane)) || info.size.width != image_width ||
+            info.size.height != image_height || info.size.depth != 1 || info.resources.layers != 1 ||
             info.resources.levels != 1 || info.num_samples != sample_count ||
             info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
             return false;
@@ -2026,14 +2048,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                          vk::ImageUsageFlagBits::eDepthStencilAttachment)))
             return false;
     }
-    auto sc = regs.GetCombinedScissor();
-    if (regs.mode_control.vport_scissor_enable) {
-        const auto& vsc = regs.viewport_scissors[0];
-        sc.top_left_x = std::max(sc.top_left_x, s16(vsc.top_left_x));
-        sc.top_left_y = std::max(sc.top_left_y, s16(vsc.top_left_y));
-        sc.bottom_right_x = std::min(sc.bottom_right_x, s16(vsc.bottom_right_x));
-        sc.bottom_right_y = std::min(sc.bottom_right_y, s16(vsc.bottom_right_y));
-    }
     const auto& v = regs.viewports[0];
     const R::Viewport viewport{
         vp.xscale_enable ? v.xscale : 1.f,   vp.yscale_enable ? v.yscale : 1.f,
@@ -2060,7 +2074,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         {alpha_coverage, {regs.alpha_to_mask.Offset(0), regs.alpha_to_mask.Offset(1),
                           regs.alpha_to_mask.Offset(2), regs.alpha_to_mask.Offset(3)}},
         point_draw || line_draw,
-        bool(line_control & 0x400u)};
+        bool(line_control & 0x400u),
+        origin_x,
+        origin_y};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
@@ -2082,6 +2098,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto copy_for = [&](const Plane& plane) {
         return vk::BufferImageCopy{.bufferOffset = attachment.ref.offset + plane.offset,
                                    .imageSubresource = {plane.aspect, 0, 0, 1},
+                                   .imageOffset = {left, top, 0},
                                    .imageExtent = {width, height, 1}};
     };
     struct SampleTransfer {
@@ -2138,7 +2155,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                     writeback.Initialize(
                         dev, get, limits, FS_TRI_VERT, write_module, {width, height},
                         static_cast<VkSampleCountFlagBits>(sample_count),
-                        static_cast<VkFormat>(plane.expected.pixel_format), stencil) != VK_SUCCESS ||
+                        static_cast<VkFormat>(plane.expected.pixel_format), stencil,
+                        {left, top}) != VK_SUCCESS ||
                     !writeback.BindBuffer(
                         {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
                          attachment.ref.offset + plane.offset,
@@ -2163,7 +2181,8 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             runtime.FlushBarriers();
         ASSERT(
             transfers[index].kernel->Record(static_cast<VkCommandBuffer>(scheduler.CommandBuffer()),
-                                            {width, height, sample_count, u32{upload}}));
+                                            {width, height, sample_count, u32{upload}, origin_x,
+                                             origin_y}));
         runtime.AccessBuffer(attachment.ref.buffer, offset, bytes, compute, upload ? read : write);
     };
     scheduler.EndRendering();

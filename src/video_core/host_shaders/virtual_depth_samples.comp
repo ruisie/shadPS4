@@ -17,13 +17,16 @@ layout(push_constant) uniform Parameters {
     uint height;
     uint samples;
     uint upload;
+    uint origin_x;
+    uint origin_y;
 } params;
 
 void main() {
     uint pixel = gl_GlobalInvocationID.x;
     if (pixel >= params.width * params.height)
         return;
-    ivec2 position = ivec2(pixel % params.width, pixel / params.width);
+    ivec2 position = ivec2(params.origin_x + pixel % params.width,
+                           params.origin_y + pixel / params.width);
     for (uint sample_index = 0; sample_index < params.samples; ++sample_index) {
 #ifdef STENCIL_SAMPLES
         values[pixel * params.samples + sample_index] =

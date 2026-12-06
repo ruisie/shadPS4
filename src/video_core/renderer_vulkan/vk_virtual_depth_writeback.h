@@ -48,10 +48,13 @@ public:
                         std::span<const std::uint32_t> vertex,
                         std::span<const std::uint32_t> fragment, VkExtent2D size,
                         VkSampleCountFlagBits samples, VkFormat format = VK_FORMAT_D32_SFLOAT,
-                        bool stencil_only = false) {
+                        bool stencil_only = false, VkOffset2D origin = {}) {
         if (device || !dev || !get || vertex.empty() || fragment.empty() || !size.width ||
-            !size.height || size.width > limits.maxFramebufferWidth ||
-            size.height > limits.maxFramebufferHeight ||
+            !size.height || origin.x < 0 || origin.y < 0 ||
+            std::uint64_t{static_cast<std::uint32_t>(origin.x)} + size.width >
+                limits.maxFramebufferWidth ||
+            std::uint64_t{static_cast<std::uint32_t>(origin.y)} + size.height >
+                limits.maxFramebufferHeight ||
             size.width > limits.maxViewportDimensions[0] ||
             size.height > limits.maxViewportDimensions[1] ||
             (samples != VK_SAMPLE_COUNT_2_BIT && samples != VK_SAMPLE_COUNT_4_BIT &&
@@ -70,8 +73,10 @@ public:
             !limits.maxPerStageDescriptorStorageBuffers || !limits.maxDescriptorSetStorageBuffers)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         bytes = pixels * samples * sizeof(std::uint32_t);
-        extent = size;
-        constants = {size.width, static_cast<std::uint32_t>(samples), 0};
+        region = {origin, size};
+        constants = {size.width, static_cast<std::uint32_t>(samples), 0,
+                     static_cast<std::uint32_t>(origin.x), static_cast<std::uint32_t>(origin.y),
+                     size.height};
         write_stencil = stencil_only;
         buffer_alignment = limits.minStorageBufferOffsetAlignment;
         device = dev;
@@ -149,8 +154,8 @@ public:
             }
         }
         const VkViewport viewport{
-            0, 0, static_cast<float>(size.width), static_cast<float>(size.height), 0, 1};
-        const VkRect2D scissor{{0, 0}, size};
+            static_cast<float>(origin.x), static_cast<float>(origin.y),
+            static_cast<float>(size.width), static_cast<float>(size.height), 0, 1};
         const VkPipelineViewportStateCreateInfo viewport_info{
             VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
             nullptr,
@@ -158,7 +163,7 @@ public:
             1,
             &viewport,
             1,
-            &scissor};
+            &region};
         const VkPipelineVertexInputStateCreateInfo input{
             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             nullptr,
@@ -286,7 +291,7 @@ public:
         const VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO,
                                         nullptr,
                                         0,
-                                        {{0, 0}, extent},
+                                        region,
                                         1,
                                         0,
                                         0,
@@ -317,10 +322,10 @@ public:
 
 private:
     struct PushConstants {
-        std::uint32_t width, samples, bit;
+        std::uint32_t width, samples, bit, origin_x, origin_y, height;
     };
     PushConstants constants{};
-    VkExtent2D extent{};
+    VkRect2D region{};
     VkDeviceSize bytes{}, buffer_alignment{};
     VkDevice device{};
     VkDescriptorSetLayout set_layout{};

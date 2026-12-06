@@ -13,6 +13,7 @@ class VirtualAttachmentSamples {
 public:
     struct Dispatch {
         std::uint32_t width, height, samples, upload;
+        std::uint32_t origin_x{}, origin_y{};
     };
 
     VkResult Initialize(VkDevice device, PFN_vkGetDeviceProcAddr get, VkPhysicalDeviceLimits caps,
@@ -35,6 +36,8 @@ public:
     bool Record(VkCommandBuffer cmd, Dispatch info) const {
         const std::uint64_t pixels = std::uint64_t{info.width} * info.height;
         if (!pixels || pixels > 0xffffffffu || info.upload > 1 || (read_only && info.upload) ||
+            std::uint64_t{info.origin_x} + info.width > 0x7fffffffu ||
+            std::uint64_t{info.origin_y} + info.height > 0x7fffffffu ||
             (info.samples != 2 && info.samples != 4 && info.samples != 8 && info.samples != 16) ||
             pixels * info.samples * 4 > kernel.OutputBytes()) {
             return false;
