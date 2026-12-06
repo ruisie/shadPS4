@@ -43,6 +43,12 @@ void EmitFragmentLdsStore(EmitContext& ctx, Id address, Id value, Id active) {
     }
 }
 
+Id EmitLoadSharedU8(EmitContext& ctx, IR::Inst* inst, Id offset) {
+    bool is_scratch = inst->Flags<SharedFlags>().is_scratch.Value();
+    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U8, is_scratch);
+    return ctx.OpLoad(ctx.U8, pointer);
+}
+
 Id EmitLoadSharedU16(EmitContext& ctx, IR::Inst* inst, Id offset) {
     bool is_scratch = inst->Flags<SharedFlags>().is_scratch.Value();
     const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U16, is_scratch);
@@ -59,6 +65,12 @@ Id EmitLoadSharedU64(EmitContext& ctx, IR::Inst* inst, Id offset) {
     bool is_scratch = inst->Flags<SharedFlags>().is_scratch.Value();
     const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U64, is_scratch);
     return ctx.OpLoad(ctx.U64, pointer);
+}
+
+void EmitWriteSharedU8(EmitContext& ctx, IR::Inst* inst, Id offset, Id value) {
+    bool is_scratch = inst->Flags<SharedFlags>().is_scratch.Value();
+    const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U8, is_scratch);
+    ctx.OpStore(pointer, value);
 }
 
 void EmitWriteSharedU16(EmitContext& ctx, IR::Inst* inst, Id offset, Id value) {
