@@ -139,20 +139,20 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 has_float_atomics = true;
                 break;
             case IR::Opcode::SharedAtomicIAdd64:
+            case IR::Opcode::SharedAtomicISub64:
             case IR::Opcode::SharedAtomicSMin64:
             case IR::Opcode::SharedAtomicUMin64:
             case IR::Opcode::SharedAtomicSMax64:
             case IR::Opcode::SharedAtomicUMax64:
-                has_int64_atomics = true;
-                spillable &= profile.supports_buffer_int64_atomics;
-                break;
-            case IR::Opcode::SharedAtomicISub64:
-            case IR::Opcode::SharedAtomicInc64:
-            case IR::Opcode::SharedAtomicDec64:
             case IR::Opcode::SharedAtomicAnd64:
             case IR::Opcode::SharedAtomicOr64:
             case IR::Opcode::SharedAtomicXor64:
             case IR::Opcode::SharedAtomicCmpSwap64:
+                has_int64_atomics = true;
+                spillable &= profile.supports_buffer_int64_atomics;
+                break;
+            case IR::Opcode::SharedAtomicInc64:
+            case IR::Opcode::SharedAtomicDec64:
                 has_int64_atomics = true;
                 spillable = false;
                 break;
@@ -253,6 +253,7 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMax(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicISub32:
+            case IR::Opcode::SharedAtomicISub64:
                 inst.ReplaceUsesWithAndRemove(
                     ir.BufferAtomicISub(handle, address, inst.Arg(1), {}));
                 continue;
