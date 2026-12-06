@@ -144,6 +144,11 @@ constexpr bool IsGdsSnapshot(ResourceKind kind) {
            kind == ResourceKind::GdsDispatchSnapshot;
 }
 
+constexpr bool IsImageSnapshot(ResourceKind kind) {
+    return kind == ResourceKind::ImageLow || kind == ResourceKind::ImageHigh ||
+           kind == ResourceKind::ImageWriteLow || kind == ResourceKind::ImageWriteHigh;
+}
+
 constexpr Word GdsStorageMultiplier(ResourceKind kind) {
     if (kind == ResourceKind::GdsDispatchSnapshot)
         return 3;
@@ -921,6 +926,32 @@ private:
         return result;
     }
 
+    static std::span<Word> FindImageStorage(std::span<RawBufferView> resources,
+                                            const WaveState& wave, Word sgpr, bool writable) {
+        std::span<Word> data;
+        for (auto& lo : resources) {
+            const bool read_only = lo.kind == ResourceKind::ImageLow;
+            if ((!read_only && lo.kind != ResourceKind::ImageWriteLow) ||
+                (writable && read_only) || lo.sgpr != sgpr ||
+                !std::equal(lo.descriptor.begin(), lo.descriptor.end(), wave.sgpr.begin() + sgpr))
+                continue;
+            const auto high_kind =
+                read_only ? ResourceKind::ImageHigh : ResourceKind::ImageWriteHigh;
+            const auto hi = std::ranges::find_if(resources, [&](const RawBufferView& entry) {
+                return entry.kind == high_kind && entry.sgpr == sgpr + 4 &&
+                       entry.data.data() == lo.data.data() && entry.data.size() == lo.data.size() &&
+                       std::equal(entry.descriptor.begin(), entry.descriptor.end(),
+                                  wave.sgpr.begin() + sgpr + 4);
+            });
+            if (hi == resources.end())
+                continue;
+            if (!data.empty() && (data.data() != lo.data.data() || data.size() != lo.data.size()))
+                return {};
+            data = lo.data;
+        }
+        return data;
+    }
+
     static Status StepImageWrite(WaveState& wave, const Instruction& inst,
                                  std::span<RawBufferView> resources) {
         const bool atomic = inst.op == Op::ImageAtomic2D;
@@ -944,25 +975,13 @@ private:
         for (Word k = 0; k < count; ++k)
             if ((wave.vector_defined[inst.dst + k] & active) != active)
                 return Status::UndefinedInput;
-        std::array<Word, 8> descriptor{};
         for (Word k = 0; k < 8; ++k) {
             if (!wave.scalar_defined[inst.b + k])
                 return Status::UndefinedInput;
-            descriptor[k] = wave.sgpr[inst.b + k];
         }
-        const auto find = [&](Word half, ResourceKind kind) {
-            return std::ranges::find_if(resources, [&](const auto& r) {
-                return r.kind == kind && r.sgpr == inst.b + half * 4 &&
-                       std::equal(r.descriptor.begin(), r.descriptor.end(),
-                                  descriptor.begin() + half * 4);
-            });
-        };
-        const auto lo = find(0, ResourceKind::ImageWriteLow);
-        const auto hi = find(1, ResourceKind::ImageWriteHigh);
-        if (lo == resources.end() || hi == resources.end() || lo->data.data() != hi->data.data() ||
-            lo->data.size() != hi->data.size() || lo->data.size() < 2)
+        auto data = FindImageStorage(resources, wave, inst.b, true);
+        if (data.size() < 2)
             return Status::MemoryFault;
-        auto data = lo->data;
         const Word w = data[0], h = data[1];
         if (!w || !h || w > 16384 || h > 16384 || data.size() != 2 + Mask{w} * h * 4)
             return Status::MemoryFault;
@@ -1037,29 +1056,13 @@ private:
             ++wave.pc;
             return Status::Advanced;
         }
-        std::array<Word, 8> descriptor{};
         for (Word k = 0; k < 8; ++k) {
             if (!wave.scalar_defined[inst.b + k])
                 return Status::UndefinedInput;
-            descriptor[k] = wave.sgpr[inst.b + k];
         }
-        const auto find = [&](Word half, ResourceKind kind) {
-            return std::ranges::find_if(resources, [&](const auto& r) {
-                return r.kind == kind && r.sgpr == inst.b + half * 4 &&
-                       std::equal(r.descriptor.begin(), r.descriptor.end(),
-                                  descriptor.begin() + half * 4);
-            });
-        };
-        auto lo = find(0, ResourceKind::ImageLow);
-        auto hi = find(1, ResourceKind::ImageHigh);
-        if (lo == resources.end() && hi == resources.end()) {
-            lo = find(0, ResourceKind::ImageWriteLow);
-            hi = find(1, ResourceKind::ImageWriteHigh);
-        }
-        if (lo == resources.end() || hi == resources.end() || lo->data.data() != hi->data.data() ||
-            lo->data.size() != hi->data.size() || lo->data.size() < 2)
+        const auto data = FindImageStorage(resources, wave, inst.b, false);
+        if (data.size() < 2)
             return Status::MemoryFault;
-        const auto data = lo->data;
         const bool extended = (data[0] & 0x80000000u) != 0;
         if (extended && data.size() < 4)
             return Status::MemoryFault;

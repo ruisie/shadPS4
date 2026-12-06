@@ -48,9 +48,14 @@ struct ResourcePrologue {
         bool written;
     };
 
+    struct ImageBinding {
+        Word sgpr;
+        std::array<Word, 8> descriptor;
+    };
+
     std::array<Word, ScalarRegisters> sgpr;
     std::array<bool, ScalarRegisters> defined;
-    std::array<std::optional<std::array<Word, 8>>, ScalarRegisters / 4> images{};
+    std::vector<ImageBinding> images;
     std::vector<BufferBinding> buffers;
     std::vector<ScalarMemorySnapshot> memory;
     bool reached_end{};
@@ -101,9 +106,40 @@ struct ResourcePrologue {
     }
 
     std::optional<std::array<Word, 8>> ImageDescriptor(Word base) const {
-        if (base <= ScalarRegisters - 8 && base % 4 == 0 && images[base / 4])
-            return images[base / 4];
+        const auto captured = std::ranges::find(images, base, &ImageBinding::sgpr);
+        if (captured != images.end())
+            return captured->descriptor;
         return ReadRegisters<8>(sgpr, defined, base);
+    }
+
+    bool CaptureImage(const ImageBinding& binding, bool allow_variants) {
+        for (const auto& image : images) {
+            if (image.sgpr != binding.sgpr)
+                continue;
+            if (image.descriptor == binding.descriptor)
+                return true;
+            if (!allow_variants)
+                return false;
+        }
+        if (images.size() == Gpu::MaxRawBuffers / 2)
+            return false;
+        images.push_back(binding);
+        return true;
+    }
+
+    bool CompleteImages(Word mask) {
+        if (reached_end)
+            return true;
+        for (const auto& binding : images)
+            mask &= ~(1u << (binding.sgpr / 4));
+        while (mask) {
+            const Word slot = std::countr_zero(mask);
+            const auto descriptor = ReadRegisters<8>(sgpr, defined, slot * 4);
+            if (!descriptor || !CaptureImage({slot * 4, *descriptor}, true))
+                return false;
+            mask &= mask - 1;
+        }
+        return true;
     }
 };
 
@@ -194,7 +230,8 @@ inline bool ResolveScalarBufferPrologueRead(const WaveState& wave, const Instruc
 template <typename ReadMemory>
 std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruction> code,
                                                         std::span<const Word> user_data,
-                                                        ReadMemory read_memory) {
+                                                        ReadMemory read_memory,
+                                                        bool allow_image_variants = false) {
     if (user_data.size() > ScalarRegisters)
         return std::nullopt;
     WaveState wave{1};
@@ -215,10 +252,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
                 wave.sgpr, wave.scalar_defined, inst.b);
             if (!descriptor || inst.b % 4)
                 break;
-            auto& image = result.images[inst.b / 4];
-            if (image && *image != *descriptor)
+            if (!result.CaptureImage({inst.b, *descriptor}, allow_image_variants))
                 return std::nullopt;
-            image = descriptor;
             ++wave.pc;
             continue;
         }
@@ -278,7 +313,7 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
     std::span<const Instruction> code, std::span<const Word> user_data, Word enabled_group_ids,
     const std::array<Word, 3>& dimensions, Word buffer_mask, Word write_mask, Word image_mask,
     ReadMemory read_memory) {
-    auto uniform = DiscoverResourcePrologue(code, user_data, read_memory);
+    auto uniform = DiscoverResourcePrologue(code, user_data, read_memory, true);
     if (!uniform)
         return std::nullopt;
     std::array<Word, 3> groups{1, 1, 1};
@@ -288,7 +323,8 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
             if (enabled_group_ids & (1u << axis)) {
                 groups[axis] = dimensions[axis];
                 if (!groups[axis] || groups[axis] > Gpu::MaxRawBuffers / variants) {
-                    if (!uniform->CompleteBuffers(buffer_mask, write_mask))
+                    if (!uniform->CompleteBuffers(buffer_mask, write_mask) ||
+                        !uniform->CompleteImages(image_mask))
                         return std::nullopt;
                     return uniform;
                 }
@@ -296,7 +332,8 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
             }
         }
     } else {
-        if (!uniform->CompleteBuffers(buffer_mask, write_mask))
+        if (!uniform->CompleteBuffers(buffer_mask, write_mask) ||
+            !uniform->CompleteImages(image_mask))
             return std::nullopt;
         return uniform;
     }
@@ -325,16 +362,16 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
             user_data, enabled_group_ids, {group % groups[0], yz % groups[1], yz / groups[1]});
         if (!inputs)
             return std::nullopt;
-        auto discovered = DiscoverResourcePrologue(code, inputs->Values(), read_once);
-        if (!discovered || !discovered->CompleteBuffers(buffer_mask, write_mask))
+        auto discovered = DiscoverResourcePrologue(code, inputs->Values(), read_once, true);
+        if (!discovered || !discovered->CompleteBuffers(buffer_mask, write_mask) ||
+            !discovered->CompleteImages(image_mask))
             return std::nullopt;
         if (!combined) {
             combined = std::move(discovered);
             continue;
         }
-        for (Word slots = image_mask; slots; slots &= slots - 1) {
-            const Word sgpr = std::countr_zero(slots) * 4;
-            if (combined->ImageDescriptor(sgpr) != discovered->ImageDescriptor(sgpr))
+        for (const auto& image : discovered->images) {
+            if (!combined->CaptureImage(image, true))
                 return std::nullopt;
         }
         for (const auto& binding : discovered->buffers)

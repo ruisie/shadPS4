@@ -1966,6 +1966,35 @@ uint fp64_relation(uvec2 a,uvec2 b,uint mode) {
     return ka.y<kb.y || (ka.y==kb.y && ka.x<kb.x)?1u:4u;
 }
 
+bool image_descriptor_half(uint base, uint reg, uint header, uint kind) {
+    if (words[header + 6u] != (reg | kind)) return false;
+    for (uint k = 0u; k < 4u; ++k) {
+        if (words[header + k] != words[base + SGPR + reg + k]) return false;
+    }
+    return true;
+}
+
+bool find_image_storage(uint base, uint reg, bool writable, out uint first, out uint count) {
+    first = 0u;
+    count = 0u;
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint lo = buffer_base + r * 7u;
+        uint kind = words[lo + 6u] & ~255u;
+        if ((kind != 1536u && (writable || kind != 256u)) ||
+            !image_descriptor_half(base, reg, lo, kind)) continue;
+        uint start = words[lo + 4u], size = words[lo + 5u];
+        for (uint h = 0u; h < buffer_count; ++h) {
+            uint hi = buffer_base + h * 7u;
+            if (words[hi + 4u] != start || words[hi + 5u] != size ||
+                !image_descriptor_half(base, reg + 4u, hi, kind + 256u)) continue;
+            if (count != 0u && (first != start || count != size)) return false;
+            first = start;
+            count = size;
+        }
+    }
+    return count >= 2u && first <= params.buffer_words && count <= params.buffer_words - first;
+}
+
 uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
     uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
     bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
@@ -1989,23 +2018,8 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
        dst>256u-uint(bitCount(output_mask)))return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
-    uint low=0xffffffffu,high=0xffffffffu;
-    for(uint r=0u;r<buffer_count;++r) {
-        uint at=buffer_base+r*7u;
-        bool lo=words[at+6u]==(b|256u)||words[at+6u]==(b|1536u);
-        bool hi=words[at+6u]==((b+4u)|512u)||words[at+6u]==((b+4u)|1792u);
-        for(uint k=0u;k<4u;++k) {
-            lo=lo&&words[at+k]==words[base+SGPR+b+k];
-            hi=hi&&words[at+k]==words[base+SGPR+b+4u+k];
-        }
-        if(lo)low=at;
-        if(hi)high=at;
-    }
-    if(low==0xffffffffu||high==0xffffffffu||
-       words[high+6u]-words[low+6u]!=260u)return MEMORY_FAULT;
-    uint first=words[low+4u],count=words[low+5u];
-    if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
-       first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
+    uint first, count;
+    if (!find_image_storage(base, b, false, first, count)) return MEMORY_FAULT;
     uint start=buffer_data+first,bw=words[start]&0x3fffffffu,bh=words[start+1u];
     bool extended=(words[start]&0x80000000u)!=0u;
     if(extended&&count<4u)return MEMORY_FAULT;
@@ -3127,21 +3141,8 @@ uint step_wave(uint w) {
             return UNDEFINED_INPUT;
         for(uint k=0u;k<n;++k)if(!defined_mask(base,dst+k,exec_mask))return UNDEFINED_INPUT;
         for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
-        uint low=0xffffffffu,high=0xffffffffu;
-        for(uint r=0u;r<buffer_count;++r) {
-            uint at=buffer_base+r*7u;
-            bool lo=words[at+6u]==(b|1536u),hi=words[at+6u]==((b+4u)|1792u);
-            for(uint k=0u;k<4u;++k) {
-                lo=lo&&words[at+k]==words[base+SGPR+b+k];
-                hi=hi&&words[at+k]==words[base+SGPR+b+4u+k];
-            }
-            if(lo)low=at;
-            if(hi)high=at;
-        }
-        if(low==0xffffffffu||high==0xffffffffu)return MEMORY_FAULT;
-        uint first=words[low+4u],count=words[low+5u];
-        if(first!=words[high+4u]||count!=words[high+5u]||count<2u||
-           first>params.buffer_words||count>params.buffer_words-first)return MEMORY_FAULT;
+        uint first, count;
+        if (!find_image_storage(base, b, true, first, count)) return MEMORY_FAULT;
         uint start=buffer_data+first,w=words[start],h=words[start+1u];
         if(w==0u||h==0u||w>16384u||h>16384u||count!=2u+w*h*4u)return MEMORY_FAULT;
         uint offsets[64];uvec4 values[64];

@@ -288,6 +288,8 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 if (previous.sgpr != b.sgpr || previous.kind == ResourceKind::ScalarMemory ||
                     IsGdsSnapshot(previous.kind))
                     return false;
+                if (IsImageSnapshot(b.kind) && IsImageSnapshot(previous.kind))
+                    return false;
                 return b.kind != ResourceKind::Buffer || previous.kind != ResourceKind::Buffer ||
                        b.descriptor == previous.descriptor;
             }))

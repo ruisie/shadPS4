@@ -2553,21 +2553,15 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const auto overlap = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
     };
-    for (u32 slot = 0; slot < 32; ++slot) {
-        if (!(compiled.image_mask & (1u << slot)))
-            continue;
-        const u32 sgpr = slot * 4;
-        const auto words = prologue->ImageDescriptor(sgpr);
-        if (!words)
-            return false;
-        const auto sharp = std::bit_cast<AmdGpu::Image>(*words);
+    for (const auto& [sgpr, words] : prologue->images) {
+        const auto sharp = std::bit_cast<AmdGpu::Image>(words);
         if (!sharp.Valid() || !sharp.Address() || sharp.GetType() != AmdGpu::ImageType::Color2D ||
             sharp.NumLayers() != 1 || sharp.base_level || sharp.last_level || sharp.base_array ||
             sharp.last_array || sharp.compression_en || sharp.interlaced || sharp.color_transform ||
             sharp.LoadSwizzle() != AmdGpu::IdentityMapping ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return false;
-        const bool written = (compiled.write_image_mask & (1u << slot)) != 0;
+        const bool written = (compiled.write_image_mask & (1u << (sgpr / 4))) != 0;
         const bool atomic = std::ranges::any_of(compiled.code, [=](const auto& inst) {
             return inst.op == V::Op::ImageAtomic2D && inst.b == sgpr;
         });
@@ -2617,8 +2611,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         images.push_back({desc, {}, bytes, width, height, rgba ? 16u : 4u, written});
         bytes += u64{count} * 4;
         std::array<u32, 4> low{}, high{};
-        std::copy_n(words->begin(), 4, low.begin());
-        std::copy_n(words->begin() + 4, 4, high.begin());
+        std::copy_n(words.begin(), 4, low.begin());
+        std::copy_n(words.begin() + 4, 4, high.begin());
         resources.push_back({{low, first, count, sgpr,
                               written ? V::ResourceKind::ImageWriteLow : V::ResourceKind::ImageLow},
                              0,
