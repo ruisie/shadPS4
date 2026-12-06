@@ -46,6 +46,19 @@ constexpr std::optional<u32> DecodeFloat16Compare(Opcode opcode) {
     return u32(opcode) - u32(Opcode::V_CMP_F_F16);
 }
 
+struct FloatCompare {
+    u32 predicate;
+    bool wide;
+    bool update_exec;
+};
+
+constexpr std::optional<FloatCompare> DecodeFloatCompare(Opcode opcode) {
+    if (opcode < Opcode::V_CMP_F_F32 || opcode > Opcode::V_CMPX_TRU_F64)
+        return std::nullopt;
+    const u32 control = u32(opcode) - u32(Opcode::V_CMP_F_F32);
+    return FloatCompare{control & 15u, bool(control & 32u), bool(control & 16u)};
+}
+
 /// These are applied after loading an operand register.
 struct InputModifiers {
     bool neg = false;

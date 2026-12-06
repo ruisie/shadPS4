@@ -557,6 +557,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.code.push_back({Op::FloatCompare, 0, a.code, b.code, control});
             continue;
         }
+        if (const auto compare = Gcn::DecodeFloatCompare(inst.opcode); compare) {
+            if (inst.encoding != Gcn::InstEncoding::VOPC || inst.dst[1].field != F::VccLo)
+                return bad();
+            const Mask predicate = compare->predicate | (compare->update_exec ? 16u : 0u);
+            if (compare->wide) {
+                const auto lhs = EncodeWideOperand(a), rhs = EncodeWideOperand(b);
+                if (!fp64_mode || *fp64_mode > 15 || !lhs || !rhs)
+                    return bad();
+                op = {Op::Float64Compare, 0, lhs->token, rhs->token,
+                      predicate | (Mask{lhs->vector} << 5) | (Mask{rhs->vector} << 6) |
+                          (Mask{*fp64_mode} << 7)};
+            } else {
+                const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
+                if (!fp32_mode || *fp32_mode > 15 || !lhs || !rhs)
+                    return bad();
+                op = {Op::FloatCompare, 0, lhs->value, rhs->value,
+                      predicate | (Mask{lhs->kind} << 8) | (Mask{rhs->kind} << 10) |
+                          (Mask{*fp32_mode} << 12)};
+            }
+            result.code.push_back(op);
+            continue;
+        }
         switch (inst.opcode) {
         case Opcode::DS_NOP:
         case Opcode::V_NOP:
@@ -1183,92 +1205,6 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::ScalarCompare, 0, lhs->value, rhs->value,
                   CompareControl(predicate, signed_compare, false, lhs->kind, rhs->kind)};
-            break;
-        }
-        case Opcode::V_CMP_F_F32:
-        case Opcode::V_CMP_LT_F32:
-        case Opcode::V_CMP_EQ_F32:
-        case Opcode::V_CMP_LE_F32:
-        case Opcode::V_CMP_GT_F32:
-        case Opcode::V_CMP_LG_F32:
-        case Opcode::V_CMP_GE_F32:
-        case Opcode::V_CMP_O_F32:
-        case Opcode::V_CMP_U_F32:
-        case Opcode::V_CMP_NGE_F32:
-        case Opcode::V_CMP_NLG_F32:
-        case Opcode::V_CMP_NGT_F32:
-        case Opcode::V_CMP_NLE_F32:
-        case Opcode::V_CMP_NEQ_F32:
-        case Opcode::V_CMP_NLT_F32:
-        case Opcode::V_CMP_TRU_F32:
-        case Opcode::V_CMPX_F_F32:
-        case Opcode::V_CMPX_LT_F32:
-        case Opcode::V_CMPX_EQ_F32:
-        case Opcode::V_CMPX_LE_F32:
-        case Opcode::V_CMPX_GT_F32:
-        case Opcode::V_CMPX_LG_F32:
-        case Opcode::V_CMPX_GE_F32:
-        case Opcode::V_CMPX_O_F32:
-        case Opcode::V_CMPX_U_F32:
-        case Opcode::V_CMPX_NGE_F32:
-        case Opcode::V_CMPX_NLG_F32:
-        case Opcode::V_CMPX_NGT_F32:
-        case Opcode::V_CMPX_NLE_F32:
-        case Opcode::V_CMPX_NEQ_F32:
-        case Opcode::V_CMPX_NLT_F32:
-        case Opcode::V_CMPX_TRU_F32: {
-            const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
-            if (!fp32_mode || *fp32_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC || !lhs ||
-                !rhs || inst.dst[1].field != F::VccLo)
-                return bad();
-            const Word predicate =
-                static_cast<Word>(inst.opcode) - static_cast<Word>(Opcode::V_CMP_F_F32);
-            op = {Op::FloatCompare, 0, lhs->value, rhs->value,
-                  Mask{predicate} | (static_cast<Mask>(lhs->kind) << 8) |
-                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12)};
-            break;
-        }
-        case Opcode::V_CMP_F_F64:
-        case Opcode::V_CMP_LT_F64:
-        case Opcode::V_CMP_EQ_F64:
-        case Opcode::V_CMP_LE_F64:
-        case Opcode::V_CMP_GT_F64:
-        case Opcode::V_CMP_LG_F64:
-        case Opcode::V_CMP_GE_F64:
-        case Opcode::V_CMP_O_F64:
-        case Opcode::V_CMP_U_F64:
-        case Opcode::V_CMP_NGE_F64:
-        case Opcode::V_CMP_NLG_F64:
-        case Opcode::V_CMP_NGT_F64:
-        case Opcode::V_CMP_NLE_F64:
-        case Opcode::V_CMP_NEQ_F64:
-        case Opcode::V_CMP_NLT_F64:
-        case Opcode::V_CMP_TRU_F64:
-        case Opcode::V_CMPX_F_F64:
-        case Opcode::V_CMPX_LT_F64:
-        case Opcode::V_CMPX_EQ_F64:
-        case Opcode::V_CMPX_LE_F64:
-        case Opcode::V_CMPX_GT_F64:
-        case Opcode::V_CMPX_LG_F64:
-        case Opcode::V_CMPX_GE_F64:
-        case Opcode::V_CMPX_O_F64:
-        case Opcode::V_CMPX_U_F64:
-        case Opcode::V_CMPX_NGE_F64:
-        case Opcode::V_CMPX_NLG_F64:
-        case Opcode::V_CMPX_NGT_F64:
-        case Opcode::V_CMPX_NLE_F64:
-        case Opcode::V_CMPX_NEQ_F64:
-        case Opcode::V_CMPX_NLT_F64:
-        case Opcode::V_CMPX_TRU_F64: {
-            const auto lhs=EncodeWideOperand(a),rhs=EncodeWideOperand(b);
-            if (!fp64_mode || *fp64_mode > 15 || inst.encoding != Gcn::InstEncoding::VOPC ||
-                !lhs || !rhs || inst.dst[1].field != F::VccLo)
-                return bad();
-            const Word predicate =
-                static_cast<Word>(inst.opcode) - static_cast<Word>(Opcode::V_CMP_F_F64);
-            op = {Op::Float64Compare, 0, lhs->token, rhs->token,
-                  Mask{predicate} | (Mask{lhs->vector} << 5) | (Mask{rhs->vector} << 6) |
-                      (Mask{*fp64_mode} << 7)};
             break;
         }
         case Opcode::V_CMP_CLASS_F32:
