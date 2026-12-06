@@ -489,8 +489,25 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         inst.ReplaceUsesWith(ir.BufferAtomicIAdd(handle, address_dwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicIAdd64:
+        buffer.used_types |= IR::Type::U64;
         inst.ReplaceUsesWith(ir.BufferAtomicIAdd(handle, address_qwords, IR::U64{inst.Arg(1)}, {}));
         break;
+    case IR::Opcode::SharedAtomicSMin64:
+    case IR::Opcode::SharedAtomicUMin64: {
+        buffer.used_types |= IR::Type::U64;
+        const bool is_signed = inst.GetOpcode() == IR::Opcode::SharedAtomicSMin64;
+        inst.ReplaceUsesWith(ir.BufferAtomicIMin(handle, address_qwords,
+                                               IR::U64{inst.Arg(1)}, is_signed, {}));
+        break;
+    }
+    case IR::Opcode::SharedAtomicSMax64:
+    case IR::Opcode::SharedAtomicUMax64: {
+        buffer.used_types |= IR::Type::U64;
+        const bool is_signed = inst.GetOpcode() == IR::Opcode::SharedAtomicSMax64;
+        inst.ReplaceUsesWith(ir.BufferAtomicIMax(handle, address_qwords,
+                                               IR::U64{inst.Arg(1)}, is_signed, {}));
+        break;
+    }
     case IR::Opcode::SharedAtomicISub32:
         inst.ReplaceUsesWith(ir.BufferAtomicISub(handle, address_dwords, inst.Arg(1), {}));
         break;
