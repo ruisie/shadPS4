@@ -70,6 +70,8 @@ static IR::Opcode Replace(IR::Opcode op) {
         return IR::Opcode::FPRecip32;
     case IR::Opcode::FPRecipSqrt64:
         return IR::Opcode::FPRecipSqrt32;
+    case IR::Opcode::FPSqrt64:
+        return IR::Opcode::FPSqrt;
     case IR::Opcode::FPSaturate64:
         return IR::Opcode::FPSaturate32;
     case IR::Opcode::FPClamp64:
