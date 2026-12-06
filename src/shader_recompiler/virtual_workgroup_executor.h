@@ -1062,12 +1062,12 @@ private:
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
         const bool rtn = atomic && (payload & 16u);
         const Word coords = 2 + Word(array_view);
-        const Word count = atomic ? (cmp ? 2u : 1u) : (payload == 15 ? 4u : 1u);
+        const Word count = atomic ? (cmp ? 2u : 1u) : std::popcount(payload);
         if (inst.a > VectorRegisters - (coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             (atomic ? (has_mip || payload > 31 || static_cast<Word>(fn) > 10)
-                    : (payload != 1 && payload != 15)))
+                    : (payload != 1 && payload != 3 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
         if (!active) {

@@ -415,6 +415,25 @@ struct VirtualStorageImage {
     ImageId id{};
     u32 first{};
 
+    static u32 RawComponents(vk::Format format) {
+        switch (format) {
+        case vk::Format::eR32Sfloat:
+        case vk::Format::eR32Uint:
+        case vk::Format::eR32Sint:
+            return 1;
+        case vk::Format::eR32G32Sfloat:
+        case vk::Format::eR32G32Uint:
+        case vk::Format::eR32G32Sint:
+            return 2;
+        case vk::Format::eR32G32B32A32Sfloat:
+        case vk::Format::eR32G32B32A32Uint:
+        case vk::Format::eR32G32B32A32Sint:
+            return 4;
+        default:
+            return 0;
+        }
+    }
+
     static std::optional<VirtualStorageImage> Describe(const std::array<u32, 8>& descriptor,
                                                         bool written, bool atomic) {
         const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
@@ -437,19 +456,21 @@ struct VirtualStorageImage {
         Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_array = array,
                                               .is_written = written});
         const auto& info = desc.info;
-        const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
-        const bool integer = info.pixel_format == vk::Format::eR32Uint ||
-                             info.pixel_format == vk::Format::eR32Sint;
-        if ((!rgba && !integer) || (atomic && !integer) ||
-            (rgba ? sharp.LoadSwizzle() != AmdGpu::IdentityMapping
-                  : sharp.DstSelect().r != AmdGpu::CompSwizzle::Red) ||
+        const u32 components = RawComponents(info.pixel_format);
+        const bool integer_scalar = info.pixel_format == vk::Format::eR32Uint ||
+                                    info.pixel_format == vk::Format::eR32Sint;
+        if (!components || (atomic && !integer_scalar) ||
             info.props.is_depth || info.props.is_block || !info.guest_size ||
             info.size.width != layout->width || info.size.height != layout->height ||
             info.size.depth != 1 || info.num_samples != 1 ||
             info.resources.layers != sharp.NumLayers() || info.resources.levels != layout->levels ||
             info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
             return std::nullopt;
-        return VirtualStorageImage{desc, descriptor, *layout, rgba ? 16u : 4u, written};
+        const auto selection = sharp.DstSelect();
+        for (u32 channel = 0; channel < components; ++channel)
+            if (selection.Get(channel) != AmdGpu::Channel(channel))
+                return std::nullopt;
+        return VirtualStorageImage{desc, descriptor, *layout, components * u32{sizeof(u32)}, written};
     }
 
     bool Accepts(const Shader::Virtual::Instruction& inst) const {
@@ -459,21 +480,22 @@ struct VirtualStorageImage {
             return true;
         if (bool(inst.imm & V::ImageArrayView) != (layout.kind == Layout::Kind::Array2D))
             return false;
-        const bool rgba = texel_bytes == 16;
+        const u32 mask = (1u << (texel_bytes / sizeof(u32))) - 1;
         if (inst.op == V::Op::ImageStore2D)
-            return (inst.imm & 15u) == (rgba ? 15u : 1u);
+            return (inst.imm & 15u) == mask;
         if (inst.op == V::Op::ImageLoad2D) {
             const bool sampled = inst.imm & 16u;
             const bool query = inst.imm & 131072u;
-            return (!sampled || (rgba && !written)) &&
-                   (rgba || query || (inst.imm & 15u) == 1);
+            const bool filterable = !written && desc.info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
+            return (!sampled || filterable) && (query || (inst.imm & 15u & ~mask) == 0);
         }
         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
         if (fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS)
             return desc.info.pixel_format == vk::Format::eR32Sint;
         if (fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU)
             return desc.info.pixel_format == vk::Format::eR32Uint;
-        return !rgba;
+        return desc.info.pixel_format == vk::Format::eR32Sint ||
+               desc.info.pixel_format == vk::Format::eR32Uint;
     }
 
     bool Matches(const VideoCore::Image& image) const {
@@ -516,7 +538,7 @@ struct VirtualStorageImage {
         } else {
             for (std::size_t pixel = 0; pixel < data.size() / 4; ++pixel) {
                 std::array<u32, 4> texel{0, 0, 0, 1};
-                std::memcpy(texel.data(), texels + pixel * sizeof(u32), sizeof(u32));
+                std::memcpy(texel.data(), texels + pixel * texel_bytes, texel_bytes);
                 std::ranges::copy(texel, data.begin() + pixel * 4);
             }
         }
@@ -537,7 +559,7 @@ struct VirtualStorageImage {
             std::memcpy(texels, data.data(), data.size_bytes());
         } else {
             for (std::size_t pixel = 0; pixel < data.size() / 4; ++pixel)
-                std::memcpy(texels + pixel * sizeof(u32), data.data() + pixel * 4, sizeof(u32));
+                std::memcpy(texels + pixel * texel_bytes, data.data() + pixel * 4, texel_bytes);
         }
         return true;
     }

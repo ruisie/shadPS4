@@ -3477,9 +3477,9 @@ uint step_wave(uint w) {
         uint coords = 2u + uint(array_view);
         uint fn=payload&15u;
         bool cmp=atom&&fn==1u,rtn=atom&&(payload&16u)!=0u;
-        uint n=atom?(cmp?2u:1u):(payload==15u?4u:1u);
+        uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
         if(imm.y!=0u||a>256u-coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
-           (atom?(has_mip||payload>31u||fn>10u):(payload!=1u&&payload!=15u)))return INVALID;
+           (atom?(has_mip||payload>31u||fn>10u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
         for (uint k = 0u; k < coords + uint(has_mip); ++k)
@@ -4115,7 +4115,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 106u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 107u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

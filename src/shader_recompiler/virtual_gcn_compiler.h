@@ -2598,7 +2598,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 dst.code > VectorRegisters - count ||
                 image.r128 || image.tfe || image.lwe || image.slc || (!atomic && image.glc) ||
                 (atomic ? image.dmask != (count == 2 ? 3u : 1u)
-                        : (image.dmask != 1 && image.dmask != 15)))
+                        : (image.dmask != 1 && image.dmask != 3 && image.dmask != 15)))
                 return bad();
             result.image_mask |= 1u << (sharp / 4);
             result.write_image_mask |= 1u << (sharp / 4);
