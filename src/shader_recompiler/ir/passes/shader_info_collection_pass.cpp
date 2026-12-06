@@ -273,6 +273,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
             info.uses_dma = true;
         }
         break;
+    case IR::Opcode::ReadBufferDma:
     case IR::Opcode::ReadConstBufferDma:
         info.readconst_types |= Info::ReadConstType::DynamicBuffer;
         info.uses_dma = true;
