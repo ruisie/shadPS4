@@ -326,6 +326,7 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
             inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(fmaskx, fmasky));
             return;
         }
+        case IR::Opcode::ImageQueryLodRaw:
         case IR::Opcode::ImageQueryLod:
             inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(ir.Imm32(1.f), ir.Imm32(1.f)));
             return;
@@ -350,7 +351,8 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
 
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw ||
+        inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
         auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
         const u32 sampler_binding = descriptors.Add(SamplerResource{
             .sharp_fetch = ConstructSharpFetch<AmdGpu::Sampler>(resource.sharps[1]),
@@ -950,6 +952,46 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     // resources the shader needs, like the flatbuf, are the same for every view type.
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     const bool is_sample = inst.GetOpcode() == IR::Opcode::ImageSampleRaw;
+    if (inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
+        const auto body = inst.Arg(2);
+        const auto view = image.GetViewType(image_res.is_array);
+        const auto x = ir.CompositeExtract(body, 0);
+        const auto y = ir.CompositeExtract(body, 1);
+        IR::Value coords;
+        switch (view) {
+        case AmdGpu::ImageType::Color1D:
+        case AmdGpu::ImageType::Color1DArray:
+            coords = x;
+            break;
+        case AmdGpu::ImageType::Color2D:
+        case AmdGpu::ImageType::Color2DArray:
+            coords = ir.CompositeConstruct(x, y);
+            break;
+        case AmdGpu::ImageType::Cube:
+            // The backend represents cube textures as 2D arrays. Face/layer
+            // is not a coordinate of OpImageQueryLod.
+            coords = ir.CompositeConstruct(
+                ir.FPSub(IR::F32{x}, ir.Imm32(1.f)),
+                ir.FPSub(IR::F32{y}, ir.Imm32(1.f)));
+            break;
+        case AmdGpu::ImageType::Color3D:
+            coords = ir.CompositeConstruct(x, y, ir.CompositeExtract(body, 2));
+            break;
+        default:
+            LOG_ERROR(Render_Recompiler, "LOD query on unsupported image view {}", view);
+            info.translation_failed = true;
+            return;
+        }
+        if (image_res.is_written || info.sw_stage != SwStage::Fragment) {
+            LOG_ERROR(Render_Recompiler, "LOD query needs a sampled image and fragment derivatives");
+            info.translation_failed = true;
+            return;
+        }
+        ir.KeepAlive(body);
+        inst.ReplaceUsesWithAndRemove(ir.ImageQueryLod(image_handle, coords,
+                                                       inst.Flags<IR::TextureInstInfo>()));
+        return;
+    }
     for (u32 arg = is_sample ? 2 : 1; arg <= (is_sample ? 5 : 1); ++arg) {
         if (inst.Arg(arg).TryInst()) {
             ir.KeepAlive(inst.Arg(arg));
@@ -1165,7 +1207,8 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         } else if (IsImageInstruction(inst)) {
             const bool invalid_image = ConstructSharpFetch<AmdGpu::Image>(usage.sharps[0]).summary ==
                                        SharpFetch<AmdGpu::Image>::Summary::Invalid;
-            const bool invalid_sampler = inst.GetOpcode() == IR::Opcode::ImageSampleRaw &&
+            const bool invalid_sampler = (inst.GetOpcode() == IR::Opcode::ImageSampleRaw ||
+                                          inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) &&
                 ConstructSharpFetch<AmdGpu::Sampler>(usage.sharps[1]).summary ==
                     SharpFetch<AmdGpu::Sampler>::Summary::Invalid;
             if (invalid_image || invalid_sampler) {
@@ -1184,6 +1227,9 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             PatchBufferArgs(inst, info);
         } else if (IsImageInstruction(inst)) {
             PatchImageArgs(inst, info);
+            if (info.translation_failed) {
+                return;
+            }
         } else if (IsDataRingInstruction(inst)) {
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }
