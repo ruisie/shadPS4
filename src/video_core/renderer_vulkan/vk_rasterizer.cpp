@@ -1850,51 +1850,50 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
             const VAddr address = sharp.base_address;
             const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
-            if (!sharp.Valid() || !address || (address & 3) || sharp.swizzle_enable ||
-                sharp.cache_swizzle || sharp.add_tid_enable || sharp.stride % 4 || !bytes ||
-                bytes % 4 || bytes > max_bytes - result.storage.size() * 4 ||
-                bytes > std::numeric_limits<VAddr>::max() - address || !IsMapped(address, bytes) ||
+            const VAddr copy_address = Common::AlignDown(address, sizeof(u32));
+            const u64 prefix = address - copy_address;
+            const u64 copy_bytes = Common::AlignUp(bytes + prefix, sizeof(u32));
+            if (!sharp.Valid() || !address || sharp.swizzle_enable || sharp.cache_swizzle ||
+                sharp.add_tid_enable || !bytes || copy_bytes > max_bytes - result.storage.size() * 4 ||
                 texture_cache.IsMeta(address)) {
                 return false;
             }
+            if ((prefix || bytes % 4 || sharp.stride % 4) &&
+                std::ranges::any_of(program.code, [sgpr](const auto& inst) {
+                    return inst.b == sgpr && inst.op != V::Op::FormattedBufferRead &&
+                           V::UsesRawBuffer(inst.op);
+                }))
+                return false;
             for (const auto& plane : planes) {
-                if (plane_overlaps(address, bytes, plane))
+                if (plane_overlaps(copy_address, copy_bytes, plane))
                     return false;
             }
-            bool image_alias = false;
-            texture_cache.ForEachImageInRegion(address, bytes, [&](auto, auto&) {
-                image_alias = true;
-                return true;
-            });
-            if (image_alias)
-                return false;
-            GraphicsStaging read{pool,
-                                 pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
-            if (!read.ref.mapped)
-                return false;
-            const auto [source, source_offset] = buffer_cache.ObtainBuffer(
-                address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-            const vk::BufferCopy copy{
-                .srcOffset = source_offset, .dstOffset = read.ref.offset, .size = bytes};
             scheduler.EndRendering();
-            runtime.CopyBuffer(source, read.ref.buffer, std::span{&copy, 1});
-            host_read();
-            read.ref.Invalidate();
             const auto first = static_cast<u32>(result.storage.size());
-            result.storage.resize(first + bytes / 4);
-            std::memcpy(result.storage.data() + first, read.ref.mapped, bytes);
+            result.storage.resize(first + copy_bytes / sizeof(u32));
+            auto copy = std::span{result.storage}.subspan(first);
+            if (!ReadVirtualShaderMemory(copy_address, copy))
+                return false;
+            auto* data = reinterpret_cast<u8*>(copy.data());
+            if (prefix)
+                std::memmove(data, data + prefix, bytes);
+            const u64 padded_bytes = Common::AlignUp(bytes, sizeof(u32));
+            std::memset(data + bytes, 0, padded_bytes - bytes);
             for (const auto& memory : prologue->memory) {
                 const VAddr begin = std::max<VAddr>(address, memory.address);
                 const VAddr end =
                     std::min<VAddr>(address + bytes,
                                     memory.address + std::span{memory.words}.size_bytes());
                 if (begin < end &&
-                    std::memcmp(result.storage.data() + first + (begin - address) / sizeof(u32),
-                                memory.words.data() + (begin - memory.address) / sizeof(u32),
+                    std::memcmp(data + (begin - address),
+                                reinterpret_cast<const u8*>(memory.words.data()) +
+                                    (begin - memory.address),
                                 end - begin) != 0)
                     return false;
             }
-            result.bindings.push_back({descriptor, first, static_cast<u32>(bytes / 4), sgpr});
+            const u32 count = static_cast<u32>(padded_bytes / sizeof(u32));
+            result.storage.resize(first + count);
+            result.bindings.push_back({descriptor, first, count, sgpr});
         }
         std::map<std::array<u32, 8>, std::pair<u32, u32>> captured_images;
         const auto bind_image = [&](const V::ResourcePrologue::ImageBinding& binding, u32 first,

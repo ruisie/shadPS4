@@ -738,6 +738,11 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
     if ((imm.x & BUFFER_INDEXED) != 0u
             ? stride == 0u || stride % component_bytes != 0u || (imm.x & 4095u) + bytes > stride
             : stride != 0u) return INVALID;
+    uint size_low = 0u, size_high = 0u;
+    if (formatted) {
+        if (words[selected] % component_bytes != 0u) return MEMORY_FAULT;
+        umulExtended(words[selected + 2u], max(stride, 1u), size_high, size_low);
+    }
     if (!buffer_address_defined(base, a, imm, mask)) return UNDEFINED_INPUT;
     if(store)for(uint k=0u;k<width;++k)if(!defined_mask(base,dst+k,mask))return UNDEFINED_INPUT;
     uint addresses[64],values[256];
@@ -747,6 +752,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         uint address;
         if (!buffer_byte_address(base, a, lane, imm.x, stride, scalar_base, bytes, address) ||
             address % component_bytes != 0u || bytes - 1u > 0xffffffffu - address ||
+            (formatted && size_high == 0u && (address >= size_low || bytes > size_low - address)) ||
             address / 4u > count || ((address & 3u) + bytes + 3u) / 4u > count - address / 4u)
             return MEMORY_FAULT;
         addresses[lane]=first+address/4u;

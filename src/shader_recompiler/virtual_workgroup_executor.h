@@ -1678,6 +1678,11 @@ private:
         const Word bytes = layout ? layout->components * layout->component_bytes : width * 4;
         if (!address.ValidStride(stride, bytes, alignment))
             return Status::InvalidProgram;
+        const Mask available = layout ? std::min<Mask>(data.size_bytes(),
+                                                       Mask{descriptor[2]} * (stride ? stride : 1))
+                                      : data.size_bytes();
+        if (layout && descriptor[0] % alignment)
+            return Status::MemoryFault;
         if (!address.Defined(wave, inst.a, active))
             return Status::UndefinedInput;
         if (store)
@@ -1690,7 +1695,7 @@ private:
             if (!(active & LaneBit(lane)))
                 continue;
             const auto byte = address.ByteOffset(wave, inst.a, lane, stride, bytes, alignment);
-            if (!byte || Mask{*byte} + bytes > data.size_bytes())
+            if (!byte || Mask{*byte} + bytes > available)
                 return Status::MemoryFault;
             addresses[lane] = *byte / 4;
             for (Word k = 0; k < width; ++k)
