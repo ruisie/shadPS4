@@ -147,6 +147,84 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
     return new_program;
 }
 
+static bool IsUniformExpression(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::IAdd64:
+    case IR::Opcode::ISub64:
+    case IR::Opcode::IMul64:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitwiseNot32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::ShiftRightArithmetic32:
+    case IR::Opcode::BitFieldInsert32:
+    case IR::Opcode::BitFieldUExtract:
+    case IR::Opcode::BitFieldSExtract:
+    case IR::Opcode::BitCastU32F32:
+    case IR::Opcode::BitCastF32U32:
+    case IR::Opcode::CompositeConstructU32x2:
+    case IR::Opcode::CompositeConstructU32x3:
+    case IR::Opcode::CompositeConstructU32x4:
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::CompositeExtractU32x4:
+    case IR::Opcode::ConvertU32U16:
+    case IR::Opcode::ConvertU16U32:
+    case IR::Opcode::ConvertU64U32:
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::INotEqual32:
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+    case IR::Opcode::LogicalNot:
+    case IR::Opcode::SelectU32:
+    case IR::Opcode::ReadFirstLane:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void LowerUniformLaneReads(IR::Program& program) {
+    std::unordered_map<const IR::Inst*, bool> uniform;
+    const auto prove = [&](auto&& self, IR::Value value, u32 budget) -> bool {
+        const auto* inst = value.TryInst();
+        if (!inst)
+            return !value.IsEmpty();
+        if (const auto found = uniform.find(inst); found != uniform.end())
+            return found->second;
+        if (!budget)
+            return false;
+
+        const auto op = inst->GetOpcode();
+        bool result = op == IR::Opcode::GetUserData;
+        if (op == IR::Opcode::GetAttributeU32) {
+            const auto attr = inst->Arg(0).Attribute();
+            result = (attr == IR::Attribute::BaseVertex || attr == IR::Attribute::BaseInstance ||
+                      (program.info.hw_stage == HwStage::Compute &&
+                       (attr == IR::Attribute::WorkgroupId || attr == IR::Attribute::WorkgroupIndex))) &&
+                     self(self, inst->Arg(1), budget - 1);
+        } else if (IsUniformExpression(op)) {
+            result = true;
+            for (std::size_t arg = 0; arg < inst->NumArgs(); ++arg)
+                result = result && self(self, inst->Arg(arg), budget - 1);
+        }
+        uniform.emplace(inst, result);
+        return result;
+    };
+
+    for (auto* block : program.blocks) {
+        for (auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::ReadFirstLane && prove(prove, inst.Arg(0), 128))
+                inst.ReplaceUsesWith(inst.Arg(0));
+        }
+    }
+}
+
 static bool CheckNativeWaveOperations(const IR::Program& program, const Profile& profile) {
     if (profile.subgroup_size == 64) {
         return true;
@@ -281,6 +359,8 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
     Shader::Optimization::LowerHardwareIntrinsics(program);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
+    if (profile.subgroup_size != 64)
+        LowerUniformLaneReads(program);
     Shader::Optimization::DeadCodeEliminationPass(program);
     if (!CheckNativeWaveOperations(program, profile)) {
         info.translation_failed = true;
