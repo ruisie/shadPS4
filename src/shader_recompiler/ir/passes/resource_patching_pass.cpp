@@ -1115,7 +1115,6 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         // Only lower constant-buffer loads whose descriptor cannot be flattened.
         // Honor the existing explicit DMA opt-in and BDA capability checks.
         if (inst.GetOpcode() == IR::Opcode::ReadConstBuffer &&
-            !inst.Flags<IR::BufferInstInfo>().sharp_source &&
             profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
                                             info.sw_stage == SwStage::Compute) &&
             ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
@@ -1133,8 +1132,24 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             continue;
         }
         if (IsBufferInstruction(inst)) {
+            if (ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
+                LOG_ERROR(Render_Recompiler, "Unresolved runtime buffer descriptor for {}", inst.GetOpcode());
+                info.translation_failed = true;
+                return;
+            }
             PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {
+            const bool invalid_image = ConstructSharpFetch<AmdGpu::Image>(usage.sharps[0]).summary ==
+                                       SharpFetch<AmdGpu::Image>::Summary::Invalid;
+            const bool invalid_sampler = inst.GetOpcode() == IR::Opcode::ImageSampleRaw &&
+                ConstructSharpFetch<AmdGpu::Sampler>(usage.sharps[1]).summary ==
+                    SharpFetch<AmdGpu::Sampler>::Summary::Invalid;
+            if (invalid_image || invalid_sampler) {
+                LOG_ERROR(Render_Recompiler, "Unresolved runtime image/sampler descriptor for {}", inst.GetOpcode());
+                info.translation_failed = true;
+                return;
+            }
             PatchImageSharp(usage, info, descriptors, profile);
         }
     }
