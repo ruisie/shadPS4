@@ -18,7 +18,7 @@ OPCODE(DebugPrint,                                          Void,           Stri
 OPCODE(ReadConst,                                           U32,            U32x2,          U32,                                                            )
 OPCODE(ReadConstBuffer,                                     U32,            Opaque,         U32,                                                            )
 OPCODE(ReadConstBufferDma,                                  U32,            U32x4,          U32,                                                            )
-OPCODE(ReadBufferDma     ,                                  U32,            U32x4,          U64,                                                            )
+OPCODE(ReadBufferDma     ,                                  U32,            U32x4,          U64, U32, )
 
 // Barriers
 OPCODE(Barrier,                                             Void,                                                                                           )
