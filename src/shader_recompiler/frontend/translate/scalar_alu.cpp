@@ -730,8 +730,8 @@ void Translator::S_SAVEEXEC_B64(NegateMode, bool, const GcnInst& inst) {
     case Opcode::S_AND_SAVEEXEC_B64: result = ir.BitwiseAnd(old_exec, src); break;
     case Opcode::S_OR_SAVEEXEC_B64: result = ir.BitwiseOr(old_exec, src); break;
     case Opcode::S_XOR_SAVEEXEC_B64: result = ir.BitwiseXor(old_exec, src); break;
-    case Opcode::S_ANDN2_SAVEEXEC_B64: result = ir.BitwiseAnd(src, ir.BitwiseNot(old_exec)); break;
-    case Opcode::S_ORN2_SAVEEXEC_B64: result = ir.BitwiseOr(src, ir.BitwiseNot(old_exec)); break;
+    case Opcode::S_ANDN2_SAVEEXEC_B64: result = ir.BitwiseAnd(old_exec, ir.BitwiseNot(src)); break;
+    case Opcode::S_ORN2_SAVEEXEC_B64: result = ir.BitwiseOr(old_exec, ir.BitwiseNot(src)); break;
     case Opcode::S_NAND_SAVEEXEC_B64: result = ir.BitwiseNot(ir.BitwiseAnd(old_exec, src)); break;
     case Opcode::S_NOR_SAVEEXEC_B64: result = ir.BitwiseNot(ir.BitwiseOr(old_exec, src)); break;
     case Opcode::S_XNOR_SAVEEXEC_B64: result = ir.BitwiseNot(ir.BitwiseXor(old_exec, src)); break;
