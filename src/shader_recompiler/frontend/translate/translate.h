@@ -83,6 +83,7 @@ public:
     bool TryEmitSdwaInteger(const GcnInst& inst);
     bool TryEmitSdwaIntegerCompare(const GcnInst& inst);
     IR::U32 ReadSdwaInteger(const InstOperand& source);
+    void EmitFloat16Compare(const GcnInst& inst, u32 predicate);
     void EmitVectorInterpolation(const GcnInst& inst);
     void EmitDataShare(const GcnInst& inst);
     void EmitVectorMemory(const GcnInst& inst);

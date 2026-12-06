@@ -233,6 +233,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
             return LogMissingOpcode(inst);
         }
     }
+    if (const auto predicate = DecodeFloat16Compare(inst.opcode); predicate) {
+        return EmitFloat16Compare(inst, *predicate);
+    }
     switch (inst.opcode) {
         // VOP2
     case Opcode::V_CNDMASK_B32:
@@ -1512,6 +1515,49 @@ void Translator::V_MOVRELSD_B32(const GcnInst& inst) {
 }
 
 // VOPC
+
+void Translator::EmitFloat16Compare(const GcnInst& inst, u32 predicate) {
+    const auto is_register = [](const InstOperand& src) {
+        return src.field == OperandField::ScalarGPR || src.field == OperandField::VectorGPR;
+    };
+    if (inst.encoding != InstEncoding::VOPC || !is_register(inst.src[0]) ||
+        !is_register(inst.src[1]) || inst.dst[1].field != OperandField::VccLo)
+        return LogMissingOpcode(inst);
+
+    const auto input = [&](const InstOperand& src) -> IR::F32 {
+        IR::U32 bits = GetSrc(src);
+        if (!(static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) & 1u)) {
+            const auto exponent = ir.BitwiseAnd(bits, ir.Imm32(0x7c00u));
+            const auto zero = ir.IEqual(exponent, ir.Imm32(0u));
+            bits = IR::U32{ir.Select(zero, ir.BitwiseAnd(bits, ir.Imm32(0x8000u)), bits)};
+        }
+        const auto unpacked = ir.Unpack2x16(AmdGpu::NumberFormat::Float, bits);
+        return IR::F32{ir.CompositeExtract(unpacked, 0)};
+    };
+    const auto a = input(inst.src[0]);
+    const auto b = input(inst.src[1]);
+    const IR::U1 result = [&] {
+        switch (predicate) {
+        case 0:
+            return ir.Imm1(false);
+        case 1:
+            return ir.FPLessThan(a, b, true);
+        case 2:
+            return ir.FPEqual(a, b, true);
+        case 3:
+            return ir.FPLessThanEqual(a, b, true);
+        case 4:
+            return ir.FPGreaterThan(a, b, true);
+        case 5:
+            return ir.FPNotEqual(a, b, true);
+        case 6:
+            return ir.FPGreaterThanEqual(a, b, true);
+        default:
+            return ir.LogicalNot(ir.LogicalOr(ir.FPIsNan(a), ir.FPIsNan(b)));
+        }
+    }();
+    SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), result)));
+}
 
 void Translator::V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};

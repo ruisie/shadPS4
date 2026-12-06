@@ -545,6 +545,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.code.push_back(op);
             continue;
         }
+        if (const auto predicate = Gcn::DecodeFloat16Compare(inst.opcode); predicate) {
+            const bool registers = (Scalar(a) || Vector(a)) && (Scalar(b) || Vector(b));
+            if (inst.encoding != Gcn::InstEncoding::VOPC || !fp64_mode || *fp64_mode > 15 ||
+                !registers || inst.dst[1].field != F::VccLo)
+                return bad();
+            const auto lhs = Scalar(a) ? OperandKind::Scalar : OperandKind::Vector;
+            const auto rhs = Scalar(b) ? OperandKind::Scalar : OperandKind::Vector;
+            const Mask control = CompareControl(*predicate, false, false, lhs, rhs) |
+                                 (Mask{*fp64_mode} << 12) | Float16CompareFlag;
+            result.code.push_back({Op::FloatCompare, 0, a.code, b.code, control});
+            continue;
+        }
         switch (inst.opcode) {
         case Opcode::DS_NOP:
         case Opcode::V_NOP:

@@ -29,6 +29,7 @@ constexpr unsigned InterpComponents = 32 * 4;
 constexpr Word ExportDoneBit = 1;
 constexpr Word ExportValidMaskBit = 2;
 constexpr Word SdwaCompareFlag = 1u << 8;
+constexpr Word Float16CompareFlag = 1u << 16;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
 }
@@ -1073,6 +1074,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::ScalarCompare:
     case Op::VectorCompare: {
         const bool fp_compare = i.op == Op::FloatCompare;
+        const bool fp16_compare = fp_compare && (i.imm & Float16CompareFlag);
         const bool floating = i.op == Op::FloatAlu || fp_compare;
         const bool vector = floating || i.op == Op::VectorAlu || i.op == Op::VectorCompare;
         const bool compare = fp_compare || i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
@@ -1087,7 +1089,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         const Word selectors = static_cast<Word>(i.imm >> 32);
         const bool sdwa_compare = selectors != 0;
-        if (static_cast<Word>(i.imm) >= (floating ? 65536u : 4096u) ||
+        if ((static_cast<Word>(i.imm) & ~(fp16_compare ? Float16CompareFlag : 0u)) >=
+                (floating ? 65536u : 4096u) ||
             (sdwa_compare &&
              (i.op != Op::VectorCompare || (selectors >> 8) != 1u || (selectors & 7u) > 6 ||
               ((selectors >> 3) & 7u) > 6 ||
@@ -1165,12 +1168,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         if (fp_compare) {
             Mask predicate = 0;
-            const Word mode = static_cast<Word>(i.imm >> 12);
+            const Word mode = (i.imm >> 12) & 15u;
+            const auto input = [&](Word bits) {
+                return fp16_compare ? Float16::ToFloatBits(Float16::Flush(bits & 65535u, mode & 4u))
+                                    : Float32::FlushInput(bits, mode);
+            };
             for (Word lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                const Word a = Float32::FlushInput(read(ka, i.a, lane), mode);
-                const Word b = Float32::FlushInput(read(kb, i.b, lane), mode);
+                const Word a = input(read(ka, i.a, lane));
+                const Word b = input(read(kb, i.b, lane));
                 const auto nan = [](Word x) { return (x & 0x7fffffffu) > 0x7f800000u; };
                 Word relation;
                 if (nan(a) || nan(b))

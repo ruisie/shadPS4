@@ -40,6 +40,12 @@ constexpr std::optional<IntegerCompare32> DecodeIntegerCompare32(Opcode opcode) 
     return IntegerCompare32{control & 7u, !(control & unsigned_bit), bool(control & exec_bit)};
 }
 
+constexpr std::optional<u32> DecodeFloat16Compare(Opcode opcode) {
+    if (opcode < Opcode::V_CMP_F_F16 || opcode > Opcode::V_CMP_O_F16)
+        return std::nullopt;
+    return u32(opcode) - u32(Opcode::V_CMP_F_F16);
+}
+
 /// These are applied after loading an operand register.
 struct InputModifiers {
     bool neg = false;
