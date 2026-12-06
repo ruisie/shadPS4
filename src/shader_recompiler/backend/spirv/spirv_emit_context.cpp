@@ -1350,10 +1350,10 @@ Id EmitContext::DefineReadConst(bool dynamic) {
 }
 
 Id EmitContext::DefineReadConstBufferDma() {
-    const auto func_type{TypeFunction(U32[1], U32[4], U32[1])};
+    const auto func_type{TypeFunction(U32[1], U32[4], U64)};
     const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
     const auto vsharp{OpFunctionParameter(U32[4])};
-    const auto index{OpFunctionParameter(U32[1])};
+    const auto offset{OpFunctionParameter(U64)};
     Name(func, "read_const_buffer_dma");
     const auto entry_label{AddLabel()};
 
@@ -1366,9 +1366,9 @@ Id EmitContext::DefineReadConstBufferDma() {
         OpUConvert(U64, OpBitFieldUExtract(U32[1], dword1, ConstU32(16U), ConstU32(14U)))};
     const auto size{OpSelect(U64, OpIEqual(U1[1], stride, u64_zero_value), num_records,
                              OpIMul(U64, stride, num_records))};
-    const auto offset{OpShiftLeftLogical(U64, OpUConvert(U64, index), ConstU32(2U))};
     const auto last_byte{OpIAdd(U64, offset, Constant(U64, u64{3}))};
-    const auto in_range{OpULessThan(U1[1], last_byte, size)};
+    const auto in_range{OpLogicalAnd(U1[1], OpULessThan(U1[1], offset, size),
+                                    OpULessThan(U1[1], last_byte, size))};
 
     // Validate both the descriptor type and the complete dword address before DMA.
     // The backing page table covers the 40-bit guest address space.
