@@ -154,13 +154,10 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             case IR::Opcode::SharedAtomicOr64:
             case IR::Opcode::SharedAtomicXor64:
             case IR::Opcode::SharedAtomicCmpSwap64:
-                has_int64_atomics = true;
-                spillable &= profile.supports_buffer_int64_atomics;
-                break;
             case IR::Opcode::SharedAtomicInc64:
             case IR::Opcode::SharedAtomicDec64:
                 has_int64_atomics = true;
-                spillable = false;
+                spillable &= profile.supports_buffer_int64_atomics;
                 break;
             default:
                 break;
@@ -291,10 +288,12 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 continue;
             }
             case IR::Opcode::SharedAtomicInc32:
-                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicInc(handle, address, {}));
+            case IR::Opcode::SharedAtomicInc64:
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicInc(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicDec32:
-                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicDec(handle, address, {}));
+            case IR::Opcode::SharedAtomicDec64:
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicDec(handle, address, inst.Arg(1), {}));
                 continue;
             case IR::Opcode::SharedAtomicAnd32:
             case IR::Opcode::SharedAtomicAnd64:
