@@ -224,16 +224,22 @@ struct BufferAddress {
     Word scalar;
 };
 
+enum class LdsMode {
+    Reference,
+    GuestWorkgroup,
+    FragmentLanePrivate,
+};
+
 class WorkgroupState {
 public:
     static constexpr unsigned MaxInvocations = 1024;
     static constexpr unsigned MaxLdsBytes = 65536;
 
-    WorkgroupState(unsigned invocations, unsigned lds_bytes, bool lane_private_lds = false)
-        : lane_private_lds{lane_private_lds} {
+    WorkgroupState(unsigned invocations, unsigned lds_bytes, LdsMode lds_mode = LdsMode::Reference)
+        : lds_mode{lds_mode} {
         if (invocations == 0 || invocations > MaxInvocations || lds_bytes > MaxLdsBytes ||
             lds_bytes % sizeof(Word) != 0 ||
-            (lane_private_lds && (!lds_bytes || invocations > Width))) {
+            (HasLanePrivateLds() && (!lds_bytes || invocations > Width))) {
             return;
         }
         for (unsigned base = 0; base < invocations; base += Width) {
@@ -289,7 +295,11 @@ public:
     }
 
     bool HasLanePrivateLds() const {
-        return lane_private_lds;
+        return lds_mode == LdsMode::FragmentLanePrivate;
+    }
+
+    bool UsesGuestLdsBound() const {
+        return lds_mode != LdsMode::Reference;
     }
 
     Word InvocationCount() const {
@@ -300,7 +310,7 @@ public:
     }
 
     bool InitializeLds(unsigned byte_address, Word value, Word defined_bytes = 15) {
-        if (lane_private_lds || defined_bytes > 15 || byte_address % sizeof(Word) != 0 ||
+        if (HasLanePrivateLds() || defined_bytes > 15 || byte_address % sizeof(Word) != 0 ||
             byte_address / sizeof(Word) >= lds.size()) {
             return false;
         }
@@ -327,7 +337,7 @@ public:
             const auto inst = code[wave.pc];
             switch (inst.op) {
             case Op::Barrier:
-                if (lane_private_lds)
+                if (HasLanePrivateLds())
                     return Status::InvalidProgram;
                 waiting[index] = true;
                 break;
@@ -390,7 +400,7 @@ public:
                 break;
             }
             case Op::LdsTransfer: {
-                if (lane_private_lds)
+                if (HasLanePrivateLds())
                     return Status::InvalidProgram;
                 const auto status = StepLdsTransfer(wave, inst);
                 if (status != Status::Advanced)
@@ -398,7 +408,7 @@ public:
                 break;
             }
             case Op::LdsWideAccess: {
-                if (lane_private_lds)
+                if (HasLanePrivateLds())
                     return Status::InvalidProgram;
                 const auto status = StepLdsWide(wave, inst);
                 if (status != Status::Advanced)
@@ -1519,9 +1529,18 @@ private:
         return Status::Advanced;
     }
 
-    // One address, 32/64-bit value, optional atomic old-value return.
-    // The logical scheduler serializes atomic transactions; no host int64
-    // atomic capability or physical subgroup size is required.
+    std::optional<std::size_t> LdsByteLimit(const WaveState& wave) const {
+        const auto allocation = lds.size() * sizeof(Word);
+        if (!UsesGuestLdsBound() || !wave.exec)
+            return allocation;
+        if (!wave.m0_defined)
+            return std::nullopt;
+        if (wave.m0 == std::numeric_limits<Word>::max())
+            return allocation;
+        // Admit addresses within the documented low-half bound.
+        return std::min(allocation, std::size_t{wave.m0 & 0xffffu});
+    }
+
     // Low 16 bits: byte offset or two encoded offsets; 16..17: log2(size).
     // Bits 18/19/20/21: store, signed load, dual, stride64. Second data VGPR
     // in bits 24..31. A transaction is checked before any register/LDS write.
@@ -1551,6 +1570,9 @@ private:
                     return Status::UndefinedInput;
             }
         }
+        const auto byte_limit = LdsByteLimit(wave);
+        if (!byte_limit)
+            return Status::UndefinedInput;
         struct ByteAccess {
             Word address{};
             Word value{};
@@ -1567,7 +1589,7 @@ private:
                     dual ? ((flags >> (part * 8)) & 255u) * size * (stride64 ? 64u : 1u)
                          : flags & 65535u;
                 const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
-                if (address % size || address + size > lds.size() * sizeof(Word))
+                if (address % size || address + size > *byte_limit)
                     return Status::MemoryFault;
                 for (Word k = 0; k < size; ++k) {
                     const Word at = static_cast<Word>(address) + k;
@@ -1634,6 +1656,7 @@ private:
         return Status::Advanced;
     }
 
+    // The logical scheduler serializes atomic transactions in guest lane order.
     Status StepLdsWide(WaveState& wave, const Instruction& inst) {
         const Word flags = static_cast<Word>(inst.imm);
         const Word width = (flags & (1u << 16)) ? 2u : 1u;
@@ -1658,6 +1681,9 @@ private:
         };
         if (!has(inst.a, 1) || (!read && !has(inst.b, width)) || (cmp && !has(compare_reg, width)))
             return Status::UndefinedInput;
+        const auto byte_limit = LdsByteLimit(wave);
+        if (!byte_limit)
+            return Status::UndefinedInput;
         const auto get = [&](Word r, Word lane) -> Mask {
             return Mask{wave.vgpr[r][lane]} | (width == 2 ? Mask{wave.vgpr[r + 1][lane]} << 32 : 0);
         };
@@ -1667,8 +1693,7 @@ private:
             if (!(active & LaneBit(lane)))
                 continue;
             const Mask address = Mask{wave.vgpr[inst.a][lane]} + (flags & 65535u);
-            if (address > 0xffffffffu || address % (width * 4u) ||
-                address / 4u + width > lds.size())
+            if (address % (width * 4u) || address + width * 4u > *byte_limit)
                 return Status::MemoryFault;
             addresses[lane] = static_cast<std::size_t>(address / 4u);
             for (Word k = 0; k < width; ++k)
@@ -1716,23 +1741,22 @@ private:
     Status StepLds(WaveState& wave, const Instruction& inst) {
         const bool read = inst.op == Op::LdsRead32;
         const bool atomic = inst.op == Op::LdsAtomicAdd32;
+        const bool lane_private_lds = HasLanePrivateLds();
         if (inst.a >= VectorRegisters || (!read && inst.b >= VectorRegisters) ||
             ((read || atomic) && inst.dst >= VectorRegisters) ||
             inst.imm > std::numeric_limits<Word>::max() || (lane_private_lds && atomic)) {
             return Status::InvalidProgram;
         }
         const Mask active = wave.exec;
-        if (lane_private_lds && active && !wave.m0_defined)
-            return Status::UndefinedInput;
-        const auto words_limit = lane_private_lds
-                                     ? std::min(lds.size(), (wave.m0 & 0xffffu) / sizeof(Word))
-                                     : lds.size();
         const auto has = [&](unsigned reg) {
             return (wave.vector_defined[reg] & active) == active;
         };
         if (!has(inst.a) || (!read && !has(inst.b))) {
             return Status::UndefinedInput;
         }
+        const auto byte_limit = LdsByteLimit(wave);
+        if (!byte_limit)
+            return Status::UndefinedInput;
         std::array<std::size_t, Width> addresses{};
         std::array<Word, Width> data{};
         const auto state_for_lane = [&](Word lane) {
@@ -1745,7 +1769,7 @@ private:
                 continue;
             }
             const Mask byte_address = Mask{wave.vgpr[inst.a][lane]} + inst.imm;
-            if (byte_address % sizeof(Word) != 0 || byte_address / sizeof(Word) >= words_limit) {
+            if (byte_address % sizeof(Word) != 0 || byte_address + sizeof(Word) > *byte_limit) {
                 return Status::MemoryFault;
             }
             addresses[lane] = static_cast<std::size_t>(byte_address / sizeof(Word));
@@ -1797,7 +1821,7 @@ private:
     std::vector<Word> defined;
     std::size_t cursor{};
     std::size_t generation{};
-    bool lane_private_lds{};
+    LdsMode lds_mode;
 };
 
 } // namespace Shader::Virtual

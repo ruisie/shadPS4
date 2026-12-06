@@ -417,6 +417,13 @@ storage require fallback.
 See [CIK pixel-shader resource registers](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf#page=180)
 and [Sea Islands LDS indexed accesses](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
+ABI 76 applies the guest's M0 bound to normal virtual Compute dispatches as
+well. The CPU, sequential Vulkan, and cooperative Vulkan paths check all
+active LDS byte spans against the allocation and the low 16 bits of M0.
+`0xffffffff` uses the full allocation. An undefined M0 or a span outside the
+admitted range fails before the instruction publishes writes. Reference
+workgroups can continue to use allocation-only bounds for diagnostics.
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

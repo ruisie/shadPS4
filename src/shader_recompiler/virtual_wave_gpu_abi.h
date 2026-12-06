@@ -11,7 +11,8 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 75;
+constexpr Word AbiVersion = 76;
+constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
@@ -195,12 +196,14 @@ inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& g
         lds[i] = {group.LdsValue(i), group.LdsDefinedBytes(i)};
     }
     auto state = PackInitialGroup(invocations, group.Waves(), lds);
-    if (state.empty() || group.BarrierGeneration() >= LanePrivateLds) {
+    if (state.empty() || group.BarrierGeneration() >= GuestLdsM0Bound) {
         return {};
     }
     state[0] = static_cast<Word>(status);
     state[1] = static_cast<Word>(group.Cursor());
     state[2] = static_cast<Word>(group.BarrierGeneration());
+    if (group.UsesGuestLdsBound())
+        state[2] |= GuestLdsM0Bound;
     if (group.HasLanePrivateLds()) {
         state[2] |= LanePrivateLds;
         const auto metadata = state.size() - lds.size();

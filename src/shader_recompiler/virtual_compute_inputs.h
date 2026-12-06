@@ -55,6 +55,7 @@ struct ComputeInputs {
     Word enabled_group_ids{};
     Word lds_bytes{};
     std::span<const Word> user_data;
+    LdsMode lds_mode = LdsMode::Reference;
 };
 
 // GCN compute prologue, matching the existing translator's SGPR/VGPR layout.
@@ -66,7 +67,7 @@ inline std::optional<WorkgroupState> PrepareCompute(const ComputeInputs& input) 
         input.user_data.size() > 16 || (input.enabled_group_ids & ~7u)) {
         return std::nullopt;
     }
-    WorkgroupState group(layout->invocations, input.lds_bytes);
+    WorkgroupState group(layout->invocations, input.lds_bytes, input.lds_mode);
     if (!group.IsValid()) {
         return std::nullopt;
     }

@@ -2685,7 +2685,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                                               xy / dimensions[1]};
             auto group =
                 V::PrepareCompute({local, group_id, cs.settings.tgid_enable, cs.SharedMemSize(),
-                                  user_data});
+                                  user_data, V::LdsMode::GuestWorkgroup});
             if (!group) {
                 return false;
             }

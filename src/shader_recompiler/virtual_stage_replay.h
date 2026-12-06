@@ -238,7 +238,8 @@ inline std::optional<WorkgroupState> PrepareFragmentState(
         user_data.size() > Virtual::ScalarRegisters) {
         return std::nullopt;
     }
-    WorkgroupState result(wave.quad_count * 4, lds_bytes, lds_bytes != 0);
+    WorkgroupState result(wave.quad_count * 4, lds_bytes,
+                          lds_bytes ? LdsMode::FragmentLanePrivate : LdsMode::Reference);
     if (!result.IsValid())
         return std::nullopt;
     auto& state = result.Waves()[0];

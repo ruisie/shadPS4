@@ -64,6 +64,7 @@ const uint M0 = 34059u, M0_DEFINED = 34060u;
 const uint INTERP_M0 = 34061u, INTERP_CONTEXT_DEFINED = 34062u;
 const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
 const uint WAVE_WORDS = 34575u;
+const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
 uint group_base;
@@ -72,6 +73,7 @@ uint lds_base;
 uint buffer_base;
 uint buffer_count;
 uint buffer_data;
+bool guest_lds_m0_bound;
 bool lane_private_lds;
 
 uvec2 get_mask(uint offset) {
@@ -129,6 +131,15 @@ uint wave_base(uint w) {
     return group_base + 3u + w * WAVE_WORDS;
 }
 
+bool lds_byte_limit(uint base, uvec2 mask, out uint limit) {
+    limit = params.lds_words * 4u;
+    if (!guest_lds_m0_bound || empty_mask(mask)) return true;
+    if (words[base + M0_DEFINED] == 0u) return false;
+    uint m0 = words[base + M0];
+    if (m0 != 0xffffffffu) limit = min(limit, m0 & 65535u);
+    return true;
+}
+
 uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool read = op == LDS_READ;
     bool is_atomic = op == LDS_ADD;
@@ -139,10 +150,8 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
     if (!defined_mask(base, a, exec_mask) || (!read && !defined_mask(base, b, exec_mask))) {
         return UNDEFINED_INPUT;
     }
-    if (lane_private_lds && !empty_mask(exec_mask) && words[base + M0_DEFINED] == 0u)
-        return UNDEFINED_INPUT;
-    uint words_limit = lane_private_lds ? min(params.lds_words, (words[base + M0] & 65535u) / 4u)
-                                        : params.lds_words;
+    uint byte_limit;
+    if (!lds_byte_limit(base, exec_mask, byte_limit)) return UNDEFINED_INPUT;
     uint addresses[64];
     uint values[64];
     for (uint lane = 0u; lane < 64u; ++lane) {
@@ -150,7 +159,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
         uint addr = read_v(base, a, lane);
         if (addr > 0xffffffffu - imm.x) return MEMORY_FAULT;
         addr += imm.x;
-        if ((addr & 3u) != 0u || (addr >> 2u) >= words_limit) return MEMORY_FAULT;
+        if ((addr & 3u) != 0u || addr / 4u >= byte_limit / 4u) return MEMORY_FAULT;
         addresses[lane] = addr >> 2u;
         uint state = words[lds_base + params.lds_words + addresses[lane]];
         uint expected = 15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
@@ -244,6 +253,8 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         if(!defined_mask(base,b+k,mask)||(dual&&!defined_mask(base,second+k,mask)))
             return UNDEFINED_INPUT;
     }
+    uint byte_limit;
+    if (!lds_byte_limit(base, mask, byte_limit)) return UNDEFINED_INPUT;
     // Per-lane snapshots, including byte addresses, prevent aliasing reads
     // and partial writes on a failed logical instruction.
     uint addresses[1024],values[1024];
@@ -255,7 +266,7 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             uint addr=read_v(base,a,lane);
             if(addr>0xffffffffu-offset)return MEMORY_FAULT;
             addr+=offset;
-            if(addr%size!=0u||addr>params.lds_words*4u||size>params.lds_words*4u-addr)
+            if(addr%size!=0u||addr>byte_limit||size>byte_limit-addr)
                 return MEMORY_FAULT;
             for(uint k=0u;k<size;++k) {
                 uint at=addr+k,index=lane*16u+part*size+k;
@@ -319,6 +330,8 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
 uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint status = validate_lds_wide(base, mask, dst, a, b, imm);
     if (status != ADVANCED) return status;
+    uint byte_limit;
+    if (!lds_byte_limit(base, mask, byte_limit)) return UNDEFINED_INPUT;
     uint flags=imm.x,width=(flags&(1u<<16u))!=0u?2u:1u,kind=(flags>>17u)&3u;
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
@@ -330,8 +343,8 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         uint address=read_v(base,a,lane),offset=flags&65535u;
         if(address>0xffffffffu-offset)return MEMORY_FAULT;
         address+=offset;
-        if(address%(width*4u)!=0u||address/4u>params.lds_words||
-           width>params.lds_words-address/4u)return MEMORY_FAULT;
+        if(address%(width*4u)!=0u||address>byte_limit||
+           width*4u>byte_limit-address)return MEMORY_FAULT;
         addresses[lane]=address/4u;
         values[lane]=uvec2(0u);comparisons[lane]=uvec2(0u);
         for(uint k=0u;k<width;++k) {
@@ -3181,9 +3194,13 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     if (data_reg >= 256u) return INVALID;
     if(lds) {
         if (a >= 256u || imm.y != 0u) return INVALID;
-        memory_first=lds_base;memory_count=params.lds_words;memory_stride=1u;
         if(!defined_mask(base,a,mask)||(!read&&!defined_mask(base,data_reg,mask)))
             return UNDEFINED_INPUT;
+        uint byte_limit;
+        if (!lds_byte_limit(base, mask, byte_limit)) return UNDEFINED_INPUT;
+        memory_first = lds_base;
+        memory_count = byte_limit / 4u;
+        memory_stride = 1u;
         return ADVANCED;
     }
     if (params.buffer_words == 0u || b > 124u || !buffer_address_valid(imm, a) ||
@@ -3306,7 +3323,16 @@ void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, ui
     uint cmp_reg = imm.x >> 24u;
     bool cmp = fn == 1u;
     bool rtn = (imm.x & (1u << 19u)) != 0u;
-    if (lane == 0u) cooperative_status = validate_lds_wide(base, mask, dst, a, b, imm);
+    if (lane == 0u) {
+        cooperative_status = validate_lds_wide(base, mask, dst, a, b, imm);
+        uint byte_limit;
+        if (cooperative_status == ADVANCED) {
+            if (lds_byte_limit(base, mask, byte_limit))
+                memory_count = byte_limit / 4u;
+            else
+                cooperative_status = UNDEFINED_INPUT;
+        }
+    }
     rendezvous();
     if (cooperative_status != ADVANCED) return;
 
@@ -3319,8 +3345,8 @@ void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, ui
         } else {
             address += offset;
             uint first = address / 4u;
-            if (address % (width * 4u) != 0u || first > params.lds_words ||
-                width > params.lds_words - first) {
+            if (address % (width * 4u) != 0u || first > memory_count ||
+                width > memory_count - first) {
                 lane_error[lane] = MEMORY_FAULT;
             } else {
                 lane_address[lane] = lds_base + first;
@@ -3467,7 +3493,9 @@ void main() {
     uint stride = 3u + wave_count * WAVE_WORDS + params.lds_words * 2u;
     if (group >= uint(words.length()) / stride) return;
     group_base = group * stride;
-    lane_private_lds = (words[group_base + 2u] & LANE_PRIVATE_LDS) != 0u;
+    const uint group_flags = words[group_base + 2u];
+    guest_lds_m0_bound = (group_flags & GUEST_LDS_M0_BOUND) != 0u;
+    lane_private_lds = (group_flags & LANE_PRIVATE_LDS) != 0u;
     lds_base = group_base + 3u + wave_count * WAVE_WORDS;
     if (params.groups > uint(words.length()) / stride) {
         if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
@@ -3475,8 +3503,8 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 75u || buffer_count > 32u ||
-        (lane_private_lds && (wave_count != 1u || params.lds_words == 0u)) ||
+    if (params.version != 76u || buffer_count > 32u ||
+        (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
