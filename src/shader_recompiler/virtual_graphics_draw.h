@@ -323,6 +323,7 @@ struct FragmentStage {
     Word m0{};
     FragmentExportLayout exports{};
     ReadOnlyBufferSet resources{};
+    Word lds_bytes{};
 };
 struct DrawRasterState {
     Viewport viewport;
@@ -346,7 +347,11 @@ struct DrawResult {
     std::uint64_t sample_events{}, passed{};
 };
 
-enum class LocalMemoryAccess { None, Read, ReadWrite };
+enum class LocalMemoryAccess { None, Read, ReadWrite, LanePrivate };
+
+inline LocalMemoryAccess FragmentLocalMemory(const FragmentStage& stage) {
+    return stage.lds_bytes ? LocalMemoryAccess::LanePrivate : LocalMemoryAccess::None;
+}
 
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
                                    FragmentExportLayout exports = {}, bool allow_reads = false,
@@ -393,16 +398,19 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 return false;
             break;
         case Op::LdsWideAccess:
-            if (local == LocalMemoryAccess::None ||
+            if (local == LocalMemoryAccess::None || local == LocalMemoryAccess::LanePrivate ||
                 (local == LocalMemoryAccess::Read && ((inst.imm >> 17) & 3u)))
                 return false;
             break;
         case Op::LdsTransfer:
-            if (local == LocalMemoryAccess::None ||
+            if (local == LocalMemoryAccess::None || local == LocalMemoryAccess::LanePrivate ||
                 (local == LocalMemoryAccess::Read && (inst.imm & (1u << 18))))
                 return false;
             break;
         case Op::LdsWrite32:
+            if (local != LocalMemoryAccess::ReadWrite && local != LocalMemoryAccess::LanePrivate)
+                return false;
+            break;
         case Op::LdsAtomicAdd32:
         case Op::Barrier:
             if (local != LocalMemoryAccess::ReadWrite)
@@ -548,7 +556,7 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
     const std::array<VertexOutput, 3>& vertices, const ClippedTriangle& triangle,
     const FragmentStage& stage, const DrawRasterState& raster) {
-    auto group = PrepareFragmentState(quads, wave, stage.user_data, false);
+    auto group = PrepareFragmentState(quads, wave, stage.user_data, false, stage.lds_bytes);
     if (!group)
         return std::nullopt;
     auto& state = group->Waves()[0];
@@ -628,7 +636,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                     std::size_t framebuffer_size, Backend& backend,
                                     std::vector<Fragment::OrderedSampleEvent>& events,
                                     Word& quad_count, DrawLimits limits) {
-    if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
+    if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs)) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
@@ -766,8 +774,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         for (Word sample = 0; sample < samples; ++sample) {
                             if (!(pixel.coverage & (1u << sample)))
                                 continue;
-                            auto shader = ReadFragmentColor(*packed, wave.quad_count * 4, lane,
-                                                                  fs.exports, sample);
+                            auto shader =
+                                ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports,
+                                                  sample, static_cast<Word>(state->LdsWords()));
                             if (!shader || (samples > 1 && shader->depth &&
                                             (*shader->depth < 0.0f || *shader->depth > 1.0f)))
                                 return {DrawStatus::ShaderFailed};
@@ -1164,7 +1173,7 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read) ||
         !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true) ||
-        !ReplayShaderAdmissible(fs.code, true, fs.exports, true) ||
+        !ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs)) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};

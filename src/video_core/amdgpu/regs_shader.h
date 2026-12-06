@@ -73,6 +73,7 @@ struct ShaderProgram {
         u32 num_user_regs : 5;
         u32 : 1;
         u32 oc_lds_en : 1;
+        u32 ps_extra_lds_size : 8;
     } settings;
     UserData user_data;
 

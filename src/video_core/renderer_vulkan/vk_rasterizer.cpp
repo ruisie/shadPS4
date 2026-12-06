@@ -1060,6 +1060,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring);
     const auto fs = compile(regs.ps_program, true);
+    const bool fragment_lds = std::ranges::any_of(fs.code, [](const auto& inst) {
+        return inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32;
+    });
+    const u32 fragment_lds_units = regs.ps_program.settings.ps_extra_lds_size;
+    if (fragment_lds && (!fragment_lds_units || fragment_lds_units > 127 || regs.num_interp))
+        return false;
+    const u32 fragment_lds_bytes = fragment_lds ? fragment_lds_units * 128 * sizeof(u32) : 0;
     V::CompileResult gs;
     if (geometry) {
         gs = compile(regs.gs_program, false, {}, gs_ring);
@@ -1106,7 +1113,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         !R::ReplayShaderAdmissible(vs.code, false, {}, true,
                                    tessellated ? R::LocalMemoryAccess::Read
                                                : R::LocalMemoryAccess::None) ||
-        !R::ReplayShaderAdmissible(fs.code, true, exports, true)) {
+        !R::ReplayShaderAdmissible(fs.code, true, exports, true,
+                                   fragment_lds ? R::LocalMemoryAccess::LanePrivate
+                                                : R::LocalMemoryAccess::None)) {
         return false;
     }
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
@@ -1231,7 +1240,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         barycentrics,
         builtins,
         m0.value_or(0),
-        exports};
+        exports,
+        {},
+        fragment_lds_bytes};
 
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     auto& pool = runtime.GetStagingPool();

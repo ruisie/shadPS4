@@ -229,9 +229,11 @@ public:
     static constexpr unsigned MaxInvocations = 1024;
     static constexpr unsigned MaxLdsBytes = 65536;
 
-    WorkgroupState(unsigned invocations, unsigned lds_bytes) {
+    WorkgroupState(unsigned invocations, unsigned lds_bytes, bool lane_private_lds = false)
+        : lane_private_lds{lane_private_lds} {
         if (invocations == 0 || invocations > MaxInvocations || lds_bytes > MaxLdsBytes ||
-            lds_bytes % sizeof(Word) != 0) {
+            lds_bytes % sizeof(Word) != 0 ||
+            (lane_private_lds && (!lds_bytes || invocations > Width))) {
             return;
         }
         for (unsigned base = 0; base < invocations; base += Width) {
@@ -279,7 +281,15 @@ public:
     }
 
     Word LdsDefinedBytes(std::size_t index) const {
+        return LdsState(index) & 15u;
+    }
+
+    Word LdsState(std::size_t index) const {
         return defined.at(index);
+    }
+
+    bool HasLanePrivateLds() const {
+        return lane_private_lds;
     }
 
     Word InvocationCount() const {
@@ -290,7 +300,7 @@ public:
     }
 
     bool InitializeLds(unsigned byte_address, Word value, Word defined_bytes = 15) {
-        if (defined_bytes > 15 || byte_address % sizeof(Word) != 0 ||
+        if (lane_private_lds || defined_bytes > 15 || byte_address % sizeof(Word) != 0 ||
             byte_address / sizeof(Word) >= lds.size()) {
             return false;
         }
@@ -317,6 +327,8 @@ public:
             const auto inst = code[wave.pc];
             switch (inst.op) {
             case Op::Barrier:
+                if (lane_private_lds)
+                    return Status::InvalidProgram;
                 waiting[index] = true;
                 break;
             case Op::PatchMemoryTransfer: {
@@ -378,12 +390,16 @@ public:
                 break;
             }
             case Op::LdsTransfer: {
+                if (lane_private_lds)
+                    return Status::InvalidProgram;
                 const auto status = StepLdsTransfer(wave, inst);
                 if (status != Status::Advanced)
                     return status;
                 break;
             }
             case Op::LdsWideAccess: {
+                if (lane_private_lds)
+                    return Status::InvalidProgram;
                 const auto status = StepLdsWide(wave, inst);
                 if (status != Status::Advanced)
                     return status;
@@ -1702,10 +1718,15 @@ private:
         const bool atomic = inst.op == Op::LdsAtomicAdd32;
         if (inst.a >= VectorRegisters || (!read && inst.b >= VectorRegisters) ||
             ((read || atomic) && inst.dst >= VectorRegisters) ||
-            inst.imm > std::numeric_limits<Word>::max()) {
+            inst.imm > std::numeric_limits<Word>::max() || (lane_private_lds && atomic)) {
             return Status::InvalidProgram;
         }
         const Mask active = wave.exec;
+        if (lane_private_lds && active && !wave.m0_defined)
+            return Status::UndefinedInput;
+        const auto words_limit = lane_private_lds
+                                     ? std::min(lds.size(), (wave.m0 & 0xffffu) / sizeof(Word))
+                                     : lds.size();
         const auto has = [&](unsigned reg) {
             return (wave.vector_defined[reg] & active) == active;
         };
@@ -1714,6 +1735,9 @@ private:
         }
         std::array<std::size_t, Width> addresses{};
         std::array<Word, Width> data{};
+        const auto state_for_lane = [&](Word lane) {
+            return 15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
+        };
         // Validate every active lane and snapshot all operands before writing
         // any memory or aliased destination register.
         for (unsigned lane = 0; lane < Width; ++lane) {
@@ -1721,13 +1745,15 @@ private:
                 continue;
             }
             const Mask byte_address = Mask{wave.vgpr[inst.a][lane]} + inst.imm;
-            if (byte_address % sizeof(Word) != 0 || byte_address / sizeof(Word) >= lds.size()) {
+            if (byte_address % sizeof(Word) != 0 || byte_address / sizeof(Word) >= words_limit) {
                 return Status::MemoryFault;
             }
             addresses[lane] = static_cast<std::size_t>(byte_address / sizeof(Word));
-            if ((read || atomic) && defined[addresses[lane]] != 15) {
+            const Word state = defined[addresses[lane]];
+            if (lane_private_lds && state && state != state_for_lane(lane))
+                return Status::MemoryFault;
+            if ((read || atomic) && state != state_for_lane(lane))
                 return Status::UndefinedInput;
-            }
             if (!read) {
                 data[lane] = wave.vgpr[inst.b][lane];
             }
@@ -1739,7 +1765,7 @@ private:
                 }
                 for (unsigned other = 0; other < lane; ++other) {
                     if ((active & LaneBit(other)) && addresses[other] == addresses[lane] &&
-                        data[other] != data[lane]) {
+                        (lane_private_lds || data[other] != data[lane])) {
                         return Status::ConflictingWrites;
                     }
                 }
@@ -1758,7 +1784,7 @@ private:
                 wave.SetVector(inst.dst, lane, previous);
             } else {
                 lds[address] = data[lane];
-                defined[address] = 15;
+                defined[address] = state_for_lane(lane);
             }
         }
         ++wave.pc;
@@ -1768,9 +1794,10 @@ private:
     std::vector<WaveState> waves;
     std::vector<bool> waiting;
     std::vector<Word> lds;
-    std::vector<std::uint8_t> defined;
+    std::vector<Word> defined;
     std::size_t cursor{};
     std::size_t generation{};
+    bool lane_private_lds{};
 };
 
 } // namespace Shader::Virtual

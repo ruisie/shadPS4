@@ -403,6 +403,18 @@ destination keeps its upper half under the existing VOP2 register contract.
 Nonfinite operands, output modifiers, DPP, and SDWA on these operations
 still require fallback.
 
+## Fragment LDS within a wave
+
+ABI 75 admits lane-private `DS_READ_B32` and `DS_WRITE_B32` in the
+experimental Draw path for fragment shaders with an extra LDS allocation and
+zero interpolants. The CPU and Vulkan kernels use the allocation and defined
+M0 bounds and preserve one owner per written dword across execution steps.
+Reads must have a preceding write from the same logical lane. Aliases
+between lanes, barriers, other data-share widths, and access to interpolation
+storage require fallback.
+See [CIK pixel-shader resource registers](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf#page=180)
+and [Sea Islands LDS indexed accesses](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

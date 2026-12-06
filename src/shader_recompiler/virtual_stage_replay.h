@@ -230,7 +230,7 @@ struct FragmentInputLayout {
 
 inline std::optional<WorkgroupState> PrepareFragmentState(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
-    std::span<const Word> user_data, bool strict) {
+    std::span<const Word> user_data, bool strict, Word lds_bytes = 0) {
     if (strict || wave.quad_count == 0 || wave.quad_count > 16 || wave.first_quad > quads.size() ||
         wave.quad_count > quads.size() - wave.first_quad ||
         wave.valid != Virtual::ValidMask(wave.quad_count * 4) || (wave.coverage & wave.helper) ||
@@ -238,7 +238,9 @@ inline std::optional<WorkgroupState> PrepareFragmentState(
         user_data.size() > Virtual::ScalarRegisters) {
         return std::nullopt;
     }
-    WorkgroupState result(wave.quad_count * 4, 0);
+    WorkgroupState result(wave.quad_count * 4, lds_bytes, lds_bytes != 0);
+    if (!result.IsValid())
+        return std::nullopt;
     auto& state = result.Waves()[0];
     // Ordinary execution begins on covered lanes. WQM and helper admission
     // must be provided by a future stage-specific execution contract.
@@ -328,7 +330,8 @@ constexpr Word ExpandHalf(Word h) {
 inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const Word> state,
                                                                Word invocations, Word lane,
                                                                FragmentExportLayout layout = {},
-                                                               Word sample = 0) {
+                                                               Word sample = 0,
+                                                               Word lds_words = 0) {
     if ((layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16 ||
         (layout.PackedTargets() & ~255u) ||
         (layout.packed_fp16_targets & (layout.packed_unorm16_targets | layout.packed_snorm16_targets)) ||
@@ -336,7 +339,7 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         return std::nullopt;
     Fragment::ShaderResult result;
     for (Word target = 0; target < Fragment::TargetCount; ++target) {
-        const auto value = ReadTarget(state, invocations, lane, target);
+        const auto value = ReadTarget(state, invocations, lane, target, lds_words);
         if (!value) {
             return std::nullopt;
         }
@@ -377,7 +380,7 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
             if (result.written[t])
                 return std::nullopt;
     }
-    const auto depth = ReadTarget(state, invocations, lane, 8);
+    const auto depth = ReadTarget(state, invocations, lane, 8, lds_words);
     if (!depth || depth->written != layout.Components())
         return std::nullopt;
     if (layout.depth) {
