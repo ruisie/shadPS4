@@ -63,12 +63,6 @@ static IR::VectorReg IterateBarycentrics(const RuntimeInfo& runtime_info, auto&&
     return IR::VectorReg(dst_vreg);
 }
 
-static s8 UdRegFromShOffset(u16 sgpr_offset, HwStage hw_stage) {
-    const auto reg = IndirectUserDataRegister(sgpr_offset, hw_stage);
-    ASSERT_MSG(sgpr_offset == 0 || reg.has_value(), "Out of bounds indirect SGPR copy");
-    return reg ? static_cast<s8>(*reg) : -1;
-}
-
 Translator::Translator(Info& info_, const RuntimeInfo& runtime_info_, const Profile& profile_)
     : info{info_}, runtime_info{runtime_info_}, profile{profile_},
       next_vgpr_num{runtime_info.props.num_allocated_vgprs} {
@@ -93,35 +87,49 @@ void Translator::EmitPrologue(IR::Block* first_block) {
     IR::VectorReg dst_vreg = IR::VectorReg::V0;
     switch (info.sw_stage) {
     case SwStage::Vertex: {
-        const s8 base_vertex_sgpr =
-            UdRegFromShOffset(runtime_info.sw.vs.vertex_sgpr_offset, info.hw_stage);
-        if (base_vertex_sgpr != -1) {
-            ir.SetScalarReg(IR::ScalarReg(base_vertex_sgpr),
+        const auto& vs = runtime_info.sw.vs;
+        const auto base_vertex_sgpr =
+            IndirectUserDataRegister(vs.vertex_sgpr_offset, info.hw_stage);
+        const auto base_instance_sgpr =
+            IndirectUserDataRegister(vs.instance_sgpr_offset, info.hw_stage);
+        if ((vs.vertex_sgpr_offset && !base_vertex_sgpr) ||
+            (vs.instance_sgpr_offset && !base_instance_sgpr)) {
+            LOG_ERROR(Render_Recompiler, "{} shader {:#x}: invalid indirect base SGPR offsets",
+                      info.hw_stage, info.pgm_hash);
+            info.translation_failed = true;
+            return;
+        }
+        if (base_vertex_sgpr) {
+            ir.SetScalarReg(IR::ScalarReg(*base_vertex_sgpr),
                             ir.GetAttributeU32(IR::Attribute::BaseVertex));
         }
-        const s8 base_instance_sgpr =
-            UdRegFromShOffset(runtime_info.sw.vs.instance_sgpr_offset, info.hw_stage);
-        if (base_instance_sgpr != -1) {
-            ir.SetScalarReg(IR::ScalarReg(base_instance_sgpr),
+        if (base_instance_sgpr) {
+            ir.SetScalarReg(IR::ScalarReg(*base_instance_sgpr),
                             ir.GetAttributeU32(IR::Attribute::BaseInstance));
         }
 
-        const bool is_indirect = runtime_info.sw.vs.is_indirect;
+        const bool relative_vertex =
+            vs.is_indirect && (fetch_data.Empty() || fetch_data.vertex_offset_sgpr == -1);
+        const bool relative_instance =
+            vs.is_indirect && (fetch_data.Empty() || fetch_data.instance_offset_sgpr == -1);
+        if ((!relative_vertex && base_vertex_sgpr &&
+             fetch_data.vertex_offset_sgpr != static_cast<s8>(*base_vertex_sgpr)) ||
+            (!relative_instance && base_instance_sgpr &&
+             fetch_data.instance_offset_sgpr != static_cast<s8>(*base_instance_sgpr))) {
+            LOG_ERROR(Render_Recompiler, "{} shader {:#x}: indirect base SGPR conflicts with fetch shader",
+                      info.hw_stage, info.pgm_hash);
+            info.translation_failed = true;
+            return;
+        }
 
         IR::U32 vertex_id = ir.GetAttributeU32(IR::Attribute::VertexId);
-        if (is_indirect && (fetch_data.Empty() || fetch_data.vertex_offset_sgpr == -1)) {
+        if (relative_vertex) {
             vertex_id = ir.ISub(vertex_id, ir.GetAttributeU32(IR::Attribute::BaseVertex));
-        } else if (base_vertex_sgpr != -1) {
-            ASSERT_MSG(fetch_data.vertex_offset_sgpr == base_vertex_sgpr,
-                       "Fetch shader in indirect draw uses wrong base vertex");
         }
 
         IR::U32 instance_id = ir.GetAttributeU32(IR::Attribute::InstanceId);
-        if (is_indirect && (fetch_data.Empty() || fetch_data.instance_offset_sgpr == -1)) {
+        if (relative_instance) {
             instance_id = ir.ISub(instance_id, ir.GetAttributeU32(IR::Attribute::BaseInstance));
-        } else if (base_instance_sgpr != -1) {
-            ASSERT_MSG(fetch_data.instance_offset_sgpr == base_instance_sgpr,
-                       "Fetch shader in indirect draw uses wrong base instance");
         }
 
         // v0: vertex ID, always present

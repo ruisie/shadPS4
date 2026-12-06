@@ -50,6 +50,9 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         program.blocks.push_back(ir_block);
     }
     translator.EmitPrologue(program.blocks.front());
+    if (program.info.translation_failed) {
+        return;
+    }
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
         if (block.branch_true) {
