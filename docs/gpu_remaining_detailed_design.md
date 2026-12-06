@@ -607,3 +607,18 @@ Image and metadata aliases are excluded from the scalar buffer-cache provider.
 Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
 bindings fall back when the transaction cannot satisfy a lookup.
 See [Sea Islands SMRD sections 7.1 and 7.2](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=58).
+
+### Native wide LDS admission
+
+For the initial native Compute lowering of B96/B128, use a conservative
+block-local proof of the address VGPR and M0. Relative writes, EXEC changes
+before the address definition, nonconstant definitions and missing definitions
+are not proofs. The full byte span must be aligned to 16 bytes and within
+both limits, and the register tuple must fit the known allocation. Only a
+single-invocation workgroup is admitted for a constant-address store. The
+lowering uses three or four typed U32 shared accesses, snapshotting the source
+or read tuple before changing destinations. The restriction avoids introducing
+a new unproven cross-invocation store ordering. GDS and graphics stay rejected
+by this native path. General address/range and lane-disjointness proofs,
+allocation-edge behavior, invalid/misaligned transactions, and GPU validation
+remain open. The virtual Wave ABI is unchanged.

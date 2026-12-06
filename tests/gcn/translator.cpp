@@ -72,6 +72,7 @@ static std::vector<u32> TranslateComputeToSpirv(std::span<const u64> raw_gcn_ins
     RuntimeInfo runtime_info{};
     runtime_info.Initialize(HwStage::Compute, SwStage::Compute);
     runtime_info.props.num_user_data = 4;
+    runtime_info.props.num_allocated_vgprs = 16;
     runtime_info.props.fp_round_mode32 = rounding;
     runtime_info.hw.cs.workgroup_size = {1, 1, 1};
     runtime_info.hw.cs.shared_memory_size = lds_size;

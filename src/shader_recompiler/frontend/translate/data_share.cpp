@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <bit>
+#include <optional>
+
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/runtime_info.h"
@@ -66,6 +70,9 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Xor, false);
     case Opcode::DS_WRITE_B32:
         return DS_WRITE(32, false, false, false, inst);
+    case Opcode::DS_WRITE_B96:
+    case Opcode::DS_WRITE_B128:
+        return DS_WIDE(inst, true);
     case Opcode::DS_WRITE2_B32:
         return DS_WRITE(32, false, true, false, inst);
     case Opcode::DS_WRITE2ST64_B32:
@@ -130,6 +137,9 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_SWIZZLE_B32(inst);
     case Opcode::DS_READ_B32:
         return DS_READ(32, false, false, false, inst);
+    case Opcode::DS_READ_B96:
+    case Opcode::DS_READ_B128:
+        return DS_WIDE(inst, false);
     case Opcode::DS_READ2_B32:
         return DS_READ(32, false, true, false, inst);
     case Opcode::DS_READ2ST64_B32:
@@ -392,6 +402,132 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
             ir.SetVectorReg(dst_reg, IR::U32{data});
         } else if (bit_size == 16) {
             ir.SetVectorReg(dst_reg++, IR::U32{ir.UConvert(32, IR::U16{data})});
+        }
+    }
+}
+
+namespace {
+
+// V_MOV_B32 may leave a bitcast of an immediate before constant propagation.
+std::optional<u32> ImmediateWord(IR::Value value) {
+    while (const auto* inst = value.TryInst()) {
+        if (inst->GetOpcode() != IR::Opcode::BitCastU32F32 &&
+            inst->GetOpcode() != IR::Opcode::BitCastF32U32) {
+            return std::nullopt;
+        }
+        value = inst->Arg(0);
+    }
+    if (value.Type() == IR::Type::U32) {
+        return value.U32();
+    }
+    if (value.Type() == IR::Type::F32) {
+        return std::bit_cast<u32>(value.F32());
+    }
+    return std::nullopt;
+}
+
+struct WideLdsAddress {
+    u32 address;
+    u32 m0;
+};
+
+// Do not infer facts across CFG edges or an EXEC change. A relative VGPR
+// write may clobber the address register. Only the most recent definitions
+// in the current block can establish an address and M0.
+std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::VectorReg reg) {
+    std::optional<u32> address;
+    std::optional<u32> m0;
+    for (auto it = block.rbegin(); it != block.rend(); ++it) {
+        const auto& inst = *it;
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::SetVectorRegister:
+            if (!address && inst.Arg(0).VectorReg() == reg) {
+                address = ImmediateWord(inst.Arg(1));
+                if (!address) {
+                    return std::nullopt;
+                }
+            }
+            break;
+        case IR::Opcode::SetM0:
+            if (!m0) {
+                m0 = ImmediateWord(inst.Arg(0));
+                if (!m0) {
+                    return std::nullopt;
+                }
+            }
+            break;
+        case IR::Opcode::SetExec:
+        case IR::Opcode::VMovRelD:
+            if (!address) {
+                return std::nullopt;
+            }
+            break;
+        default:
+            break;
+        }
+        if (address && m0) {
+            return WideLdsAddress{*address, *m0};
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+void Translator::DS_WIDE(const GcnInst& inst, bool store) {
+    const u32 size = inst.control.ds.size;
+    const u32 regs = size / 4;
+    const auto& address_operand = inst.src[0];
+    const auto& tuple = store ? inst.src[1] : inst.dst[0];
+    const u32 allocated_vgprs = runtime_info.props.num_allocated_vgprs;
+    // GDS and graphics LDS have different address and execution contracts.
+    // Reject tuples outside the known allocation, not just the IR register file.
+    if (info.hw_stage != HwStage::Compute || inst.control.ds.gds ||
+        (size != 12 && size != 16) || address_operand.field != OperandField::VectorGPR ||
+        tuple.field != OperandField::VectorGPR || regs > allocated_vgprs ||
+        address_operand.code >= allocated_vgprs || tuple.code > allocated_vgprs - regs) {
+        return LogMissingOpcode(inst);
+    }
+
+    const auto& cs = runtime_info.hw.cs;
+    // A constant-address store from multiple invocations would need a proof
+    // of nonconflicting writes. Do not turn it into unsynchronized host stores.
+    if (store && cs.workgroup_size != std::array<u32, 3>{1, 1, 1}) {
+        return LogMissingOpcode(inst);
+    }
+    const auto facts = ProveWideLdsAddress(ir.GetBlock(), IR::VectorReg(address_operand.code));
+    if (!facts || (facts->m0 > 0xffffu && facts->m0 != 0xffffffffu)) {
+        return LogMissingOpcode(inst);
+    }
+    const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);
+    const u64 address = u64{facts->address} + offset;
+    const u32 limit = facts->m0 == 0xffffffffu
+                          ? cs.shared_memory_size
+                          : std::min(cs.shared_memory_size, facts->m0);
+    // Keep the virtual executor's conservative alignment and full-span bound.
+    // Validate before emitting any part of the memory transaction.
+    if (address % 16 != 0 || address + size > limit) {
+        return LogMissingOpcode(inst);
+    }
+
+    const IR::VectorReg first{tuple.code};
+    std::array<IR::U32, 4> words{};
+    if (store) {
+        for (u32 i = 0; i < regs; ++i) {
+            words[i] = ir.GetVectorReg(first + static_cast<int>(i));
+        }
+        for (u32 i = 0; i < regs; ++i) {
+            ir.WriteShared(32, words[i], ir.Imm32(static_cast<u32>(address) + i * 4), false);
+        }
+    } else {
+        for (u32 i = 0; i < regs; ++i) {
+            words[i] = IR::U32{
+                ir.LoadShared(32, false, ir.Imm32(static_cast<u32>(address) + i * 4), false)};
+        }
+        // Snapshot all words before changing any destination, including the
+        // case where the destination tuple overlaps the address register.
+        for (u32 i = 0; i < regs; ++i) {
+            ir.SetVectorReg(first + static_cast<int>(i), words[i]);
         }
     }
 }

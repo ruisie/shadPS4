@@ -464,8 +464,14 @@ ABI 78 decodes `DS_READ_B96`, `DS_READ_B128`, `DS_WRITE_B96` and
 The admitted span starts at a 16-byte-aligned byte address and must fit
 both the workgroup allocation and M0. The executors check every active
 lane and all bytes before writing LDS or destination VGPRs. ABI 87 adds
-these widths to the lane-private fragment profile. GDS and native lowering
-of these four forms remain open.
+these widths to the lane-private fragment profile. Native Compute now has a
+restricted typed-IR lowering for all four forms: the current block must prove
+an immediate address and M0, the full span must fit the known allocation and
+16-byte alignment, and constant-address stores require one invocation per
+workgroup. The translator rejects unproven addresses, graphics, GDS and
+out-of-allocation VGPR tuples. Multi-invocation native stores and general
+address analysis remain open. A native Vulkan round-trip test for both widths
+has been authored; it has not yet been executed.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
 ## GDS reads in Compute

@@ -1087,6 +1087,29 @@ TEST_F(GcnTest, lds_wide_atomics_preserve_high_bits_and_return_old_value) {
     }
 }
 
+TEST_F(GcnTest, lds_wide_transfers_with_proven_address) {
+    auto runner = gcn_test::Runner::instance().value();
+    const std::array<u32, 4> data{0x01234567u, 0x89abcdefu, 0xffffffffu, 0x76543210u};
+    for (const bool wide128 : {false, true}) {
+        SCOPED_TRACE(wide128);
+        const std::array<u64, 5> instructions{
+            SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::ConstNeg1).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::Const0).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V11, SOperand9::Const7).Get(),
+            EncodeDs(wide128 ? OpcodeDS::DS_WRITE_B128 : OpcodeDS::DS_WRITE_B96, 0, 0, 16),
+            EncodeDs(wide128 ? OpcodeDS::DS_READ_B128 : OpcodeDS::DS_READ_B96, 0, 8, 16),
+        };
+        auto expected = data;
+        if (!wide128) {
+            expected[3] = 7;
+        }
+        const auto result = runner->run<std::array<u32, 4>>(
+            TranslateLdsToSpirv(instructions), data);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, expected);
+    }
+}
+
 TEST_F(GcnTest, lds_returning_dword_atomics) {
     auto runner = gcn_test::Runner::instance().value();
     const std::array<u64, 6> instructions{
