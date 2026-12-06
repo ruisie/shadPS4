@@ -1249,15 +1249,12 @@ void Translator::V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const Gc
             UNREACHABLE();
         }
     }();
+    // Guest comparison masks contain results from EXEC-active lanes only.
+    const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
     if (set_exec) {
-        // V_CMPX evaluates on active lanes only; hardware writes exec & result to both EXEC
-        // and the VCC/SDST destination, zeroing inactive lanes' bits.
-        const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
         ir.SetExec(masked);
-        SetDst64(inst.dst[1], ir.Ballot(masked));
-        return;
     }
-    SetDst64(inst.dst[1], ir.Ballot(result));
+    SetDst64(inst.dst[1], ir.Ballot(masked));
 }
 
 void Translator::V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst) {
@@ -1285,14 +1282,12 @@ void Translator::V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const Gc
             UNREACHABLE();
         }
     }();
+    // Guest comparison masks contain results from EXEC-active lanes only.
+    const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
     if (set_exec) {
-        // See the V_CMPX note in V_CMP_F32.
-        const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
         ir.SetExec(masked);
-        SetDst64(inst.dst[1], ir.Ballot(masked));
-        return;
     }
-    SetDst64(inst.dst[1], ir.Ballot(result));
+    SetDst64(inst.dst[1], ir.Ballot(masked));
 }
 
 void Translator::V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst) {
@@ -1320,14 +1315,12 @@ void Translator::V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const 
             UNREACHABLE();
         }
     }();
+    // Guest comparison masks contain results from EXEC-active lanes only.
+    const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
     if (set_exec) {
-        // See the V_CMPX note in V_CMP_F32.
-        const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
         ir.SetExec(masked);
-        SetDst64(inst.dst[1], ir.Ballot(masked));
-        return;
     }
-    SetDst64(inst.dst[1], ir.Ballot(result));
+    SetDst64(inst.dst[1], ir.Ballot(masked));
 }
 
 void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst) {
@@ -1355,14 +1348,12 @@ void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const 
             UNREACHABLE();
         }
     }();
+    // Guest comparison masks contain results from EXEC-active lanes only.
+    const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
     if (set_exec) {
-        // See the V_CMPX note in V_CMP_F32.
-        const IR::U1 masked{ir.LogicalAnd(ir.GetExec(), result)};
         ir.SetExec(masked);
-        SetDst64(inst.dst[1], ir.Ballot(masked));
-        return;
     }
-    SetDst64(inst.dst[1], ir.Ballot(result));
+    SetDst64(inst.dst[1], ir.Ballot(masked));
 }
 
 void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
@@ -1384,7 +1375,7 @@ void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
         // We don't know the type yet, delay its resolution.
         value = ir.FPCmpClass32(src0, src1);
     }
-    SetDst64(inst.dst[1], ir.Ballot(value));
+    SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), value)));
 }
 
 // VOP3a
