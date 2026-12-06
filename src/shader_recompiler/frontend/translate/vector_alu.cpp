@@ -1472,14 +1472,21 @@ void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
     IR::U32 fraction_lo = ir.Imm32(0);
     if (fp64) {
         // Unpack the raw encoding without depending on host FP64 classification.
-        const auto pair = ir.UnpackUint2x32(GetSrc64<IR::U64>(inst.src[0]));
-        fraction_lo = IR::U32{ir.CompositeExtract(pair, 0)};
-        bits = IR::U32{ir.CompositeExtract(pair, 1)};
-        if (inst.src[0].input_modifier.abs) {
-            bits = ir.BitwiseAnd(bits, ir.Imm32(0x7fffffffu));
-        }
-        if (inst.src[0].input_modifier.neg) {
-            bits = ir.BitwiseXor(bits, ir.Imm32(0x80000000u));
+        // FP64 literal constants supply the high dword. Other U64 sources
+        // already apply abs/neg in GetSrc64; do not apply those twice.
+        if (inst.src[0].field == OperandField::LiteralConst) {
+            u32 high = inst.src[0].code;
+            if (inst.src[0].input_modifier.abs) {
+                high &= 0x7fffffffu;
+            }
+            if (inst.src[0].input_modifier.neg) {
+                high ^= 0x80000000u;
+            }
+            bits = ir.Imm32(high);
+        } else {
+            const auto pair = ir.UnpackUint2x32(GetSrc64<IR::U64>(inst.src[0]));
+            fraction_lo = IR::U32{ir.CompositeExtract(pair, 0)};
+            bits = IR::U32{ir.CompositeExtract(pair, 1)};
         }
     } else {
         bits = ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0]));
