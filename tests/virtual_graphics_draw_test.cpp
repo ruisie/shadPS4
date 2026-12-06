@@ -21,6 +21,13 @@ static void CheckIndirectDrawArguments() {
     assert(indexed_args && indexed_args->first_index == 15 &&
            indexed_args->base_vertex == 0xfffffffdu && indexed_args->base_instance == 11);
     assert(!R::DecodeIndirectDraw(indexed, false));
+    assert(R::IndirectArgumentBytes(0, 24, true) == 0);
+    assert(R::IndirectArgumentBytes(1, 24, true) == 20);
+    assert(R::IndirectArgumentBytes(3, 24, true) == 68);
+    assert(R::IndirectArgumentBytes(2, 16, false) == 32);
+    assert(!R::IndirectArgumentBytes(2, 16, true));
+    assert(!R::IndirectArgumentBytes(2, 21, true));
+    assert(R::IndirectArgumentBytes(0xffffffffu, 0xfffffffcu, true) > 0xffffffffu);
     assert(R::IndirectIndexRangeFits(*indexed_args, 18));
     assert(!R::IndirectIndexRangeFits(*indexed_args, 17));
     auto wrapping = *indexed_args;
@@ -44,6 +51,15 @@ static void CheckIndirectDrawArguments() {
     assert(indexed_plan.status == R::DrawStatus::Success && indexed_plan.vertices.size() == 6);
     assert(indexed_plan.vertices[0].vertex == 4 && indexed_plan.vertices[0].instance == 0);
     assert(indexed_plan.vertices[5].vertex == 2 && indexed_plan.vertices[5].instance == 1);
+
+    input.draw = 3;
+    auto batch = relative_plan;
+    R::AppendTriangleDrawPlan(batch, R::BuildTriangleDraw(input));
+    assert(batch.vertices.size() == 12 && batch.primitives.size() == 4);
+    assert(batch.primitives[2].patch.draw == 3 && batch.primitives[2].ordinal == 0);
+    assert(batch.primitives[3].patch.draw == 3 && batch.primitives[3].ordinal == 1);
+    assert(batch.primitives[2].output_slots == (std::array<Word, 3>{6, 7, 8}));
+    assert(batch.primitives[3].output_slots == (std::array<Word, 3>{9, 10, 11}));
 }
 
 static void CheckPointLineReplay() {

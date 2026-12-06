@@ -39,7 +39,7 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 | Memory and synchronization | `virtual_workgroup_executor.h`, `virtual_compute_inputs.h`, `emit_spirv_atomic.cpp` | Extend dynamic SRT, address resolution, GDS, alias and ordering rules, workgroup communication, 64-bit atomic fallbacks and off-chip LDS. Check each atomic against its guest operand and result contract. |
 | Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. Expand admitted stage I/O, effects and synchronization. |
 | Fragment coverage and output | `fragment_quad.h`, `fragment_merger.h`, `virtual_fragment_raster.comp`, `virtual_fragment_merger.comp` | Verify helper lanes, WQM, discard and output ordering. Extend point/line, multisample stencil and depth formats beyond D32, sample shading, EQAA, target formats and feedback. |
-| Draw and dispatch selection | `vk_rasterizer.cpp`, `vk_pipeline_cache.cpp` | Extend exact native and virtual plan selection. Indirect tessellation and geometry replay admit one nonempty record with zero base offsets. Virtual graphics requires `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1`. |
+| Draw and dispatch selection | `vk_rasterizer.cpp`, `vk_pipeline_cache.cpp` | Extend exact native and virtual plan selection. Indirect tessellation and geometry replay can batch records with zero base offsets. Virtual graphics requires `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1`. |
 | Build, hardware and performance | [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47501037477), [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47501037448) | Compare on GTX 1660 Ti and a Wave64 GPU, compare against PS4 captures, replay in-game PM4 command streams, run game regression and measure performance. |
 
 The coverage and pass/fail records apply to the listed revisions. Virtual graphics tests exercise the software Vulkan implementation. Real GPU execution and guest topology remain separate validation requirements.
@@ -147,6 +147,18 @@ and the Ubuntu, macOS and Windows C++ test jobs in the
 [cross-platform run](https://github.com/ruisie/shadPS4/actions/runs/47526490415) passed.
 
 The profiles and fallback conditions are described in the [detailed design](gpu_remaining_detailed_design.md#experimental-renderer-entry-point). Software Vulkan exercises the private draw stages, coverage, ordering and sample transfers. PM4 capture replay on PS4 and graphics results and performance on GTX 1660 Ti still require hardware access. EQAA in particular needs a verified mapping from coverage samples to stored fragments, including FMASK and the guest sample order. Exact guest wave assignment, texture precision and game regressions remain open.
+
+### Indirect tessellation and geometry records
+
+The experimental adapter reads dword-aligned, optionally padded indirect
+records. Nonempty tessellation and geometry records are staged in command
+order with shared plan and attachment budgets. Geometry preserves each
+record's primitive numbering while rebasing internal output slots.
+Tessellation separates patch residencies by draw and instance. Nonzero
+base values and base SGPR overrides in these stages remain outside
+admission. VS-only replay retains its per-record base SGPR support.
+The CPU graphics replay test covers record sizes, strides, and geometry
+plan concatenation.
 
 ## Multisample depth writeback, quad masks and scalar bit comparison
 

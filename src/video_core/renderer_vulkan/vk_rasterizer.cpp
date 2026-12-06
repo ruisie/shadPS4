@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include <iterator>
 #include <string_view>
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
+#include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/resource.h"
-#include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_cube_texture.h"
@@ -27,9 +28,9 @@
 #include "video_core/host_shaders/virtual_depth16_write_frag.h"
 #include "video_core/host_shaders/virtual_depth_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth_write_frag.h"
+#include "video_core/host_shaders/virtual_fragment_merger_comp.h"
 #include "video_core/host_shaders/virtual_stencil_samples_comp.h"
 #include "video_core/host_shaders/virtual_stencil_write_frag.h"
-#include "video_core/host_shaders/virtual_fragment_merger_comp.h"
 #include "video_core/host_shaders/virtual_wave_cooperative_comp.h"
 #include "video_core/host_shaders/virtual_wave_reference_comp.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -563,7 +564,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     const auto& regs = liverpool->regs;
     const u32 indirect_words = is_indexed ? 5 : 4;
-    if (indirect && indirect->stride != indirect_words * sizeof(u32)) {
+    if (indirect && !R::IndirectArgumentBytes(1, indirect->stride, is_indexed)) {
         return false;
     }
     const auto& pc = regs.polygon_control;
@@ -1413,15 +1414,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         if (count > bounds.vertices)
             return false;
-        std::vector<u32> commands(count * indirect_words);
+        const auto command_bytes = R::IndirectArgumentBytes(count, indirect->stride, is_indexed);
+        constexpr u32 max_argument_bytes = 4 * 1024 * 1024;
+        if (!command_bytes || *command_bytes > max_argument_bytes)
+            return false;
+        std::vector<u32> commands(*command_bytes / sizeof(u32));
         if (count && !read_words(indirect->address, commands))
             return false;
 
         auto available = bounds;
         u64 raw_vertices_remaining = u64{bounds.primitives} * 3 + bounds.vertices;
-        bool has_staged_draw = false;
+        bool has_draw = false;
+        const u32 stride_words = indirect->stride / sizeof(u32);
         for (u32 i = 0; i < count; ++i) {
-            const auto words = std::span{commands}.subspan(i * indirect_words, indirect_words);
+            const auto words = std::span{commands}.subspan(i * stride_words, indirect_words);
             const auto args = R::DecodeIndirectDraw(words, is_indexed);
             if (!args)
                 return false;
@@ -1437,16 +1443,26 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
 
             auto input = draw;
             input.draw = i;
-            // The admitted shaders have no fetch shader. The native indirect
-            // prologue supplies relative VGPR IDs and separate base SGPRs.
+            // The admitted shaders have no fetch shader. For VS-only draws the native
+            // indirect prologue supplies relative VGPR IDs and separate base SGPRs.
             R::SetRelativeIndirectDrawIds(input, *args);
             std::vector<u32> indices;
             if (!read_indices(input, args->first_index, indices))
                 return false;
-            if (indirect_stages) {
-                if (has_staged_draw || args->base_vertex || args->base_instance || !build_plan(input))
+            has_draw = true;
+            if (indirect_stages && (args->base_vertex || args->base_instance))
+                return false;
+            if (tessellated) {
+                auto subplan =
+                    R::BuildPatchDraw(input, regs.ls_hs_config.hs_input_control_points, available);
+                if (subplan.status != R::DrawStatus::Success ||
+                    subplan.patches.size() > 128 - patch_plan.patches.size())
                     return false;
-                has_staged_draw = true;
+                available.vertices -= raw_vertices;
+                available.primitives -= subplan.patches.size();
+                patch_plan.patches.insert(patch_plan.patches.end(),
+                                          std::make_move_iterator(subplan.patches.begin()),
+                                          std::make_move_iterator(subplan.patches.end()));
                 continue;
             }
             auto subplan = R::BuildTriangleDraw(input, available);
@@ -1454,6 +1470,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             available.vertices -= subplan.vertices.size();
             available.primitives -= subplan.primitives.size();
+            if (geometry) {
+                R::AppendTriangleDrawPlan(plan, subplan);
+                continue;
+            }
 
             auto user_data = vertex_program.user_data;
             if (base_vertex_reg)
@@ -1462,7 +1482,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 user_data[*base_instance_reg] = args->base_instance;
             subdraws.push_back({std::move(subplan), user_data, {}});
         }
-        if (!has_staged_draw && subdraws.empty()) {
+        if (!has_draw) {
             DebugState.IncDrawCall();
             return true;
         }

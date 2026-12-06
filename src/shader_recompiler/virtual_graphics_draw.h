@@ -60,6 +60,15 @@ struct IndirectDrawArguments {
     Word base_instance;
 };
 
+constexpr std::optional<std::uint64_t> IndirectArgumentBytes(Word count, Word stride,
+                                                             bool indexed) {
+    const Word record_bytes = (indexed ? 5u : 4u) * sizeof(Word);
+    if (stride < record_bytes || stride % sizeof(Word)) {
+        return std::nullopt;
+    }
+    return count ? std::uint64_t{count - 1} * stride + record_bytes : 0;
+}
+
 inline std::optional<IndirectDrawArguments> DecodeIndirectDraw(std::span<const Word> words,
                                                                bool indexed) {
     if (words.size() != (indexed ? 5u : 4u))
@@ -156,6 +165,17 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
         }
     }
     return result;
+}
+
+inline void AppendTriangleDrawPlan(TriangleDrawPlan& batch, const TriangleDrawPlan& draw) {
+    const auto first_vertex = static_cast<Word>(batch.vertices.size());
+    batch.vertices.insert(batch.vertices.end(), draw.vertices.begin(), draw.vertices.end());
+    for (auto primitive : draw.primitives) {
+        for (Word i = 0; i < primitive.corners; ++i) {
+            primitive.output_slots[i] += first_vertex;
+        }
+        batch.primitives.push_back(primitive);
+    }
 }
 
 struct PatchInvocation {
@@ -1688,9 +1708,15 @@ DrawResult ExecutePatchTriangleDraw(
     }
     for (std::size_t first = 0; first < patches.size();) {
         Word count = 1;
-        while (count < patches_per_residency && first + count < patches.size() &&
-               patches[first + count].mode.patch.instance == patches[first].mode.patch.instance)
+        while (count < patches_per_residency && first + count < patches.size()) {
+            const auto& next = patches[first + count].mode.patch;
+            const auto& start = patches[first].mode.patch;
+            if (next.draw != start.draw || next.subdraw != start.subdraw ||
+                next.instance != start.instance || next.resource_epoch != start.resource_epoch) {
+                break;
+            }
             ++count;
+        }
         auto residency =
             EvaluatePatchResidency(patches.subspan(first, count), backend, limits.instructions);
         if (!residency || residency->size() != count)

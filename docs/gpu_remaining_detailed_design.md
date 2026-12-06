@@ -180,8 +180,8 @@ and competing lanes. PS4 arbitration remains a hardware comparison requirement.
 
 #### Indirect draw batches
 
-The adapter accepts packed indexed and non-indexed batches in the VS-only hardware stage
-configuration. It clamps the optional GPU count to the command maximum, snapshots the selected
+The adapter accepts indexed and non-indexed records with a dword-aligned stride
+at least as large as the record. The command snapshot ends at the last record. It clamps the optional GPU count to the command maximum, snapshots the selected
 records, and skips records with zero vertices or instances. It retains the original record ordinal
 for the remaining draw identities. The argument, count and index ranges must describe readable
 buffers outside attachment and texture aliases.
@@ -192,15 +192,19 @@ the requested VS user-data SGPRs. Each record has its own user data and vertex r
 The indexed first-index field selects the snapshot range and the signed base vertex is preserved as
 raw bits. Vertex, primitive, quad, sample-event and snapshot budgets are shared across the batch.
 
-An indirect draw with tessellation or geometry can reuse the matching direct replay plan
-for one nonempty record. Read the actual index range before constructing the patch or primitive
-plan. This path requires zero base vertex and base instance and no user-data register overrides,
-since indirect register updates across those hardware stages have not been confirmed.
+Indirect tessellation and geometry read each nonempty record's index range
+and assemble ordered patch or primitive plans under shared bounds. Geometry
+rebases internal output slots while preserving the draw identity and the
+primitive ordinal supplied to the shader. Tessellation starts a new local
+and hull shader residency at a draw boundary, even when instance IDs match.
+These stages still require zero base vertex and base instance and no
+user-data register overrides because their guest register assignments need
+verification.
 
 Replay evaluates every subdraw before merging, assigns monotonically increasing event ordinals
 across records, and merges once into private framebuffer storage. The renderer uploads attachments
 only on success. A rejected batch reaches the native indirect path with the original command and
-attachments. Geometry and tessellation stages continue to use the native indirect path.
+attachments.
 
 #### Independent texel filters
 
@@ -457,6 +461,15 @@ by the shader, color, FMASK and resolved output before and after each draw. Repe
 locations permuted, depth enabled and partially covered pixels that previously shared a color
 fragment. Those results determine reassignment order, undefined-sample behavior and depth-anchor
 selection. The adapter requires a verified profile before admitting unequal sample counts. [Mesa GCN EQAA register and FMASK notes](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/heads/upstream/main/src/gallium/drivers/radeonsi/si_state.c)
+
+#### PS4 Base and Neo capture matrix
+
+| Run | Draw sequence | Capture and comparison |
+| --- | --- | --- |
+| Baseline | Clear, draw A, then draw overlapping triangle B. Use unique flat colors, disabled blending and controlled 8-coverage / 4-depth-anchor / 4-color-fragment state. Run A and B in both orders. | At clear and after each draw, record the AA registers, sample positions and masks, Color Buffer bytes, FMASK bytes and resolve output. Compare pixels covered by neither, either or both triangles. |
+| Slot reassignment | Move B through subpixel offsets so it covers successively more of the samples already assigned by A. Repeat with permuted sample positions. | Compare per-pixel FMASK transitions, reused and untouched color slots, undefined samples, and the contributions to resolve at the same pixel. Retain raw data and the decoded mapping. |
+| Depth anchors | Replay the overlap with depth writes enabled and depths chosen so A, B, or both pass. Include a stencil-marked run where available. | Capture depth and stencil alongside color and FMASK. Check which coverage samples share an anchor and which fragment updates survive. |
+| Native and virtual comparison | Replay the captured register state and draw sequence on a Wave64 GPU and on GTX 1660 Ti. Keep cases where the two PS4 models differ as separate profiles. | Compare sample coverage and per-stage outputs before attachment merge, then color, FMASK and resolve. Synthetic reference tests exercise explicit maps. Only the console capture establishes slot assignment, raw layout and observable results. |
 
 ### Software binary64 arithmetic and comparison
 
