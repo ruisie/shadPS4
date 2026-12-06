@@ -93,9 +93,11 @@ inline bool IsDataRingInstruction(const IR::Inst& inst) {
     case IR::Opcode::DataConsume:
     case IR::Opcode::SerialOrderedCount:
         return true;
+    case IR::Opcode::LoadSharedU8:
     case IR::Opcode::LoadSharedU16:
     case IR::Opcode::LoadSharedU32:
     case IR::Opcode::LoadSharedU64:
+    case IR::Opcode::WriteSharedU8:
     case IR::Opcode::WriteSharedU16:
     case IR::Opcode::WriteSharedU32:
     case IR::Opcode::WriteSharedU64:
