@@ -94,6 +94,8 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return BUFFER_ATOMIC<IR::U64>(AtomicOp::Sub, inst);
     case Opcode::BUFFER_ATOMIC_SWAP:
         return BUFFER_ATOMIC(AtomicOp::Swap, inst);
+    case Opcode::BUFFER_ATOMIC_SWAP_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Swap, inst);
     case Opcode::BUFFER_ATOMIC_CMPSWAP:
         return BUFFER_ATOMIC(AtomicOp::CmpSwap, inst);
     case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
