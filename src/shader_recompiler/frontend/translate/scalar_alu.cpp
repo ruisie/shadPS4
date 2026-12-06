@@ -129,7 +129,7 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             }
             if (dst.field == OperandField::ExecLo) {
                 if (info.hw_stage == HwStage::Compute) {
-                    info.requires_virtual_wave = true;
+                    info.requires_virtual_execution = true;
                     return LogMissingOpcode(inst);
                 }
                 break;

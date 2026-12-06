@@ -232,9 +232,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
-    const auto [pipeline, requires_virtual_wave] = pipeline_cache.GetGraphicsPipeline();
+    const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
-        if (requires_virtual_wave)
+        if (requires_virtual_execution)
             TryVirtualGraphics(is_indexed, index_offset);
         return;
     }
@@ -294,9 +294,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
         .is_indirect = true,
     };
-    const auto [pipeline, requires_virtual_wave] = pipeline_cache.GetGraphicsPipeline(params);
+    const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
-        if (requires_virtual_wave && max_count && arg_address &&
+        if (requires_virtual_execution && max_count && arg_address &&
             offset <= std::numeric_limits<VAddr>::max() - arg_address) {
             const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
                                                max_count, vertex_sgpr_offset, instance_sgpr_offset};

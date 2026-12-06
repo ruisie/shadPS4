@@ -405,9 +405,9 @@ PipelineCache::~PipelineCache() = default;
 
 GraphicsPipelineResult PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     draw_indirect_params = params;
-    bool requires_virtual_wave = false;
-    if (!RefreshGraphicsKey(requires_virtual_wave)) {
-        return {.requires_virtual_wave = requires_virtual_wave};
+    bool requires_virtual_execution = false;
+    if (!RefreshGraphicsKey(requires_virtual_execution)) {
+        return {.requires_virtual_execution = requires_virtual_execution};
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     if (is_new) {
@@ -458,7 +458,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     return it->second.get();
 }
 
-bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_wave) {
+bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
@@ -509,7 +509,7 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_wave) {
     }
 
     // Compile and bind shader stages
-    if (!RefreshGraphicsStages(requires_virtual_wave)) {
+    if (!RefreshGraphicsStages(requires_virtual_execution)) {
         return false;
     }
 
@@ -556,7 +556,7 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_wave) {
     return true;
 }
 
-bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_wave) {
+bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
     fetch_shader = nullptr;
@@ -584,7 +584,7 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_wave) {
         infos[stage_out_idx] = result.info;
         modules[stage_out_idx] = result.module;
         key.stage_hashes[stage_out_idx] = result.permutation_hash;
-        requires_virtual_wave |= result.requires_virtual_wave;
+        requires_virtual_execution |= result.requires_virtual_execution;
         compilation_failed |= !result.module;
         return bool(result.module);
     };
@@ -780,9 +780,9 @@ PipelineCache::ProgramResult PipelineCache::GetProgram(HwStage hw_stage, SwStage
         auto start = binding;
         const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
         if (!module) {
-            const bool requires_virtual_wave = program->info.requires_virtual_wave;
+            const bool requires_virtual_execution = program->info.requires_virtual_execution;
             program_cache.erase(it_pgm);
-            return {.requires_virtual_wave = requires_virtual_wave};
+            return {.requires_virtual_execution = requires_virtual_execution};
         }
         auto spec = Shader::StageSpecialization(program->info, runtime_info, stage_profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
@@ -812,7 +812,7 @@ PipelineCache::ProgramResult PipelineCache::GetProgram(HwStage hw_stage, SwStage
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
         if (!module) {
-            return {.requires_virtual_wave = new_info.requires_virtual_wave};
+            return {.requires_virtual_execution = new_info.requires_virtual_execution};
         }
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);

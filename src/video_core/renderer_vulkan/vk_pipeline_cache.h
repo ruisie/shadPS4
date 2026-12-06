@@ -72,7 +72,7 @@ struct DrawIndirectParams {
 
 struct GraphicsPipelineResult {
     const GraphicsPipeline* pipeline{};
-    bool requires_virtual_wave{};
+    bool requires_virtual_execution{};
 };
 
 class PipelineCache {
@@ -107,13 +107,13 @@ private:
         const Shader::Info* info{};
         vk::ShaderModule module{};
         u64 permutation_hash{};
-        bool requires_virtual_wave{};
+        bool requires_virtual_execution{};
     };
 
     ProgramResult GetProgram(Shader::HwStage hw_stage, Shader::SwStage sw_stage,
                              const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
-    bool RefreshGraphicsKey(bool& requires_virtual_wave);
-    bool RefreshGraphicsStages(bool& requires_virtual_wave);
+    bool RefreshGraphicsKey(bool& requires_virtual_execution);
+    bool RefreshGraphicsStages(bool& requires_virtual_execution);
     bool RefreshComputeKey();
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,

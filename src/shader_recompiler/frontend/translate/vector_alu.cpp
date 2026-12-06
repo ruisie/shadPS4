@@ -158,6 +158,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     const auto& src = inst.src[0];
     if (src.sdwa) {
         if (!TryEmitSdwaInteger(inst)) {
+            info.requires_virtual_execution = true;
             LogMissingOpcode(inst);
         }
         return;
@@ -169,7 +170,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
                                 inst.encoding == InstEncoding::VOP1 && !src.input_modifier.abs &&
                                 !src.input_modifier.neg && !src.input_modifier.neg_hi;
         if (!identity || !plain_move) {
-            info.requires_virtual_wave = true;
+            info.requires_virtual_execution = true;
             return LogMissingOpcode(inst);
         }
     }

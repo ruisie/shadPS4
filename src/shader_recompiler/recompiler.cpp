@@ -284,7 +284,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::DeadCodeEliminationPass(program);
     if (!CheckNativeWaveOperations(program, profile)) {
         info.translation_failed = true;
-        info.requires_virtual_wave = true;
+        info.requires_virtual_execution = true;
         return program;
     }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
@@ -292,6 +292,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         LOG_ERROR(Render_Recompiler, "{} shader {:#x} requires native binary64 support",
                   info.hw_stage, info.pgm_hash);
         info.translation_failed = true;
+        info.requires_virtual_execution = true;
         return program;
     }
     Shader::IR::DumpProgram(program, info);

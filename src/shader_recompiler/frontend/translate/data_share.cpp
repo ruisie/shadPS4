@@ -872,6 +872,7 @@ void Translator::DS_WIDE(const GcnInst& inst, bool store) {
         address_operand.field != OperandField::VectorGPR ||
         tuple.field != OperandField::VectorGPR || regs > allocated_vgprs ||
         address_operand.code >= allocated_vgprs || tuple.code > allocated_vgprs - regs) {
+        info.requires_virtual_execution = info.hw_stage == HwStage::Fragment && !inst.control.ds.gds;
         return LogMissingOpcode(inst);
     }
 
@@ -911,6 +912,7 @@ void Translator::DS_NARROW(const GcnInst& inst, bool store) {
         address_operand.field != OperandField::VectorGPR ||
         data_operand.field != OperandField::VectorGPR || address_operand.code >= allocated_vgprs ||
         data_operand.code >= allocated_vgprs) {
+        info.requires_virtual_execution = info.hw_stage == HwStage::Fragment && !inst.control.ds.gds;
         return LogMissingOpcode(inst);
     }
     const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);

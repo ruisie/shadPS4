@@ -155,7 +155,7 @@ struct Info : InfoPersistent {
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
     bool translation_failed{};
-    bool requires_virtual_wave{};
+    bool requires_virtual_execution{};
     bool has_movrel{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
