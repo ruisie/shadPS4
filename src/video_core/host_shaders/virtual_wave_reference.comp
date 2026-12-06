@@ -1532,6 +1532,14 @@ uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
             return uvec2(0u, 0x7ff00000u | ((a.y ^ b.y) & 0x80000000u));
         return fp64_mul(a, b, mode);
     }
+    if (f == 8u || f == 9u) {
+        bool minimum = f == 8u;
+        if (fp64_zero(a) && fp64_zero(b))
+            return minimum ? (a | b) : (a & b);
+        uvec2 ka = (a.y & 0x80000000u) != 0u ? ~a : a ^ uvec2(0u, 0x80000000u);
+        uvec2 kb = (b.y & 0x80000000u) != 0u ? ~b : b ^ uvec2(0u, 0x80000000u);
+        return less_pair(ka, kb, false) == minimum ? a : b;
+    }
     if (f == 6u) {
         if (fp64_infinity(a)) return uvec2(0u, a.y & 0x80000000u);
         if (fp64_zero(a)) return uvec2(0u, a.y | 0x7ff00000u);
@@ -1641,6 +1649,9 @@ bool fp64_rcp_admissible(uvec2 x){
     int e=fp64_exponent(x);return fp64_normal(x)&&e>=2&&e<=2044;
 }
 bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
+    if ((f == 8u || f == 9u) &&
+        (((a.y & 0x7ff00000u) == 0u && !fp64_zero(a)) ||
+         ((b.y & 0x7ff00000u) == 0u && !fp64_zero(b)))) return false;
     a = fp64_flush(a, mode);
     b = fp64_flush(b, mode);
     if (fp64_nan(a) || fp64_nan(b)) return false;
@@ -2480,13 +2491,15 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT64_ALU: {
-        uint f=imm.x&7u;bool binary=f<=1u,av=(imm.x&8u)!=0u,bv=(imm.x&16u)!=0u;
-        if(imm.y!=0u||imm.x>=512u||dst>=255u||!wide_valid(a,av)||
+        uint f = (imm.x & 7u) | ((imm.x >> 6u) & 8u);
+        bool binary = f <= 1u || f == 8u || f == 9u, av = (imm.x & 8u) != 0u,
+             bv = (imm.x & 16u) != 0u;
+        if(imm.y!=0u||imm.x>=1024u||f>9u||dst>=255u||!wide_valid(a,av)||
            (binary?!wide_valid(b,bv):(b!=0u||bv)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!wide_defined(base,a,av,exec_mask))return UNDEFINED_INPUT;
         if(binary&&(!wide_defined(base,b,bv,exec_mask)))return UNDEFINED_INPUT;
-        uint mode = imm.x >> 5u;
+        uint mode = (imm.x >> 5u) & 15u;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 lhs=wide_read(base,a,av,lane);
             uvec2 rhs=!binary?uvec2(0u):wide_read(base,b,bv,lane);
@@ -3555,7 +3568,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 79u || buffer_count > 32u ||
+    if (params.version != 80u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

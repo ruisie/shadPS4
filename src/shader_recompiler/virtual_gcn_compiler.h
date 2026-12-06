@@ -2285,6 +2285,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         case Opcode::V_ADD_F64:
         case Opcode::V_MUL_F64:
+        case Opcode::V_MIN_F64:
+        case Opcode::V_MAX_F64:
         case Opcode::V_TRUNC_F64:
         case Opcode::V_CEIL_F64:
         case Opcode::V_FLOOR_F64:
@@ -2294,18 +2296,21 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             using Fn=Float64::Function;
             const auto fn=inst.opcode==Opcode::V_ADD_F64?Fn::Add:
                           inst.opcode==Opcode::V_MUL_F64?Fn::Mul:
+                          inst.opcode==Opcode::V_MIN_F64?Fn::Min:
+                          inst.opcode==Opcode::V_MAX_F64?Fn::Max:
                           inst.opcode==Opcode::V_TRUNC_F64?Fn::Trunc:
                           inst.opcode==Opcode::V_CEIL_F64?Fn::Ceil:
                           inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:
                           inst.opcode==Opcode::V_SQRT_F64?Fn::Sqrt:
                           inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:Fn::RoundEven;
-            const bool binary=fn<=Fn::Mul;
+            const bool binary = Float64::IsBinary(fn);
             const auto lhs=EncodeWideOperand(a),rhs=binary?EncodeWideOperand(b):
                 std::optional{EncodedWideOperand{}};
             if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
                !lhs||!rhs)return bad();
             op={Op::Float64Alu,dst.code,lhs->token,rhs->token,
-                static_cast<Mask>(fn)|(Mask{lhs->vector}<<3)|(Mask{rhs->vector}<<4)|(Mask{*fp64_mode}<<5)};
+                Float64::EncodeFunction(fn)|(Mask{lhs->vector}<<3)|(Mask{rhs->vector}<<4)|
+                    (Mask{*fp64_mode}<<5)};
             break;
         }
         case Opcode::V_ADD_F32:

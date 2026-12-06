@@ -2353,7 +2353,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
             return false;
         }
         using Fn = V::Float64::Function;
-        const auto fn = static_cast<Fn>(inst.imm & 7u);
+        const auto fn = V::Float64::DecodeFunction(inst.imm);
         return fn == Fn::Reciprocal || fn == Fn::Sqrt;
     });
     if (needs_guest_approximation) {

@@ -12,13 +12,24 @@
 namespace Shader::Virtual::Float64 {
 using Word=std::uint32_t;
 using Bits=std::uint64_t;
-enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal, Sqrt };
+enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal, Sqrt, Min, Max };
+constexpr Word EncodeFunction(Function fn) {
+    const auto value = static_cast<Word>(fn);
+    return (value & 7u) | ((value & 8u) << 6);
+}
+constexpr Function DecodeFunction(Bits control) {
+    return static_cast<Function>((control & 7u) | ((control >> 6) & 8u));
+}
+constexpr bool IsBinary(Function fn) {
+    return fn <= Function::Mul || fn == Function::Min || fn == Function::Max;
+}
 constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
                Infinity=Bits{0x7ff}<<52;
 constexpr bool Finite(Bits x) { return (x&Infinity)!=Infinity; }
 constexpr bool IsInfinity(Bits x) { return (x & ~Sign) == Infinity; }
 constexpr bool IsNaN(Bits x) { return !Finite(x) && !IsInfinity(x); }
 constexpr bool IsZero(Bits x) { return !(x & ~Sign); }
+constexpr bool IsSubnormal(Bits x) { return !(x & Infinity) && !IsZero(x); }
 constexpr Bits Flush(Bits x,Word mode) {
     return !(mode&4u) && !(x&Infinity) ? x&Sign : x;
 }
@@ -126,6 +137,15 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     if (f == Function::Mul) {
         if (IsInfinity(a) || IsInfinity(b)) return ((a ^ b) & Sign) | Infinity;
         return Mul(a, b, mode);
+    }
+    if (f == Function::Min || f == Function::Max) {
+        const bool minimum = f == Function::Min;
+        if (IsZero(a) && IsZero(b))
+            return minimum ? a | b : a & b;
+        // Sign-flipped magnitude ordering puts all negative values first.
+        const Bits ka = (a & Sign) ? ~a : a ^ Sign;
+        const Bits kb = (b & Sign) ? ~b : b ^ Sign;
+        return (ka < kb) == minimum ? a : b;
     }
     if (f == Function::Reciprocal) {
         if (IsInfinity(a)) return a & Sign;
@@ -245,6 +265,8 @@ constexpr bool ReciprocalAdmissible(Bits x) {
     return Normal(x)&&Exponent(x)>=2&&Exponent(x)<=2044;
 }
 constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
+    if ((f == Function::Min || f == Function::Max) && (IsSubnormal(a) || IsSubnormal(b)))
+        return false;
     a = Flush(a, mode);
     b = Flush(b, mode);
     if (IsNaN(a) || IsNaN(b)) return false;

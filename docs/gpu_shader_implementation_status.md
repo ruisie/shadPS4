@@ -461,6 +461,15 @@ GDS writes, atomics, queue operations and Graphics GDS accesses still
 require fallback.
 See [Sea Islands M0 encoding](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=31).
 
+## FP64 minimum and maximum
+
+ABI 80 adds virtual `V_MIN_F64` and `V_MAX_F64` for normal finite
+values, signed zeros and infinities. The CPU and Vulkan use integer
+ordering and return the selected operand's bits. For mixed signed
+zeros, minimum returns negative zero and maximum returns positive zero.
+NaN and subnormal operands fall back pending PS4 mode and payload checks.
+See [AMD's VOP3 minimum and maximum rules](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=179).
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish
