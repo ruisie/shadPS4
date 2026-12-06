@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <limits>
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -9,7 +10,289 @@
 
 namespace Shader::Gcn {
 
+namespace {
+
+std::pair<u32, u32> SdwaField(SdwaSelector sel) {
+    const u32 n = static_cast<u32>(sel);
+    if (n < 4) {
+        return {8, n * 8};
+    }
+    if (n < 6) {
+        return {16, (n - 4) * 16};
+    }
+    return {32, 0};
+}
+
+bool IsModifierFloat32(Opcode op) {
+    switch (op) {
+    case Opcode::V_ADD_F32:
+    case Opcode::V_SUB_F32:
+    case Opcode::V_SUBREV_F32:
+    case Opcode::V_MUL_F32:
+    case Opcode::V_MIN_F32:
+    case Opcode::V_MAX_F32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
 void Translator::EmitVectorAlu(const GcnInst& inst) {
+    const auto& src = inst.src[0];
+    const auto& dst = inst.dst[0];
+    if (src.dpp || src.sdwa_sel != SdwaSelector::Invalid) {
+        const bool dpp = src.dpp.has_value();
+        const bool unary = inst.encoding == InstEncoding::VOP1;
+        const bool floating = IsModifierFloat32(inst.opcode);
+        const auto valid_source = [&](const InstOperand& op) {
+            if (op.field != OperandField::VectorGPR && op.field != OperandField::ScalarGPR) {
+                return false;
+            }
+            if (op.input_modifier.neg_hi ||
+                (!floating && (op.input_modifier.abs || op.input_modifier.neg))) {
+                return false;
+            }
+            if (dpp) {
+                return !op.input_modifier.sext;
+            }
+            return op.sdwa_sel != SdwaSelector::Invalid &&
+                   (!floating || (op.sdwa_sel == SdwaSelector::Dword && !op.input_modifier.sext));
+        };
+        // Comparisons use the same selected operands, but write a scalar
+        // wave mask rather than a VGPR. Handle them before the ALU path.
+        if (!dpp && inst.encoding == InstEncoding::VOPC) {
+            const u32 op = static_cast<u32>(inst.opcode);
+            const bool integer = (op >= static_cast<u32>(Opcode::V_CMP_F_I32) &&
+                                  op <= static_cast<u32>(Opcode::V_CMP_TRU_I32)) ||
+                                 (op >= static_cast<u32>(Opcode::V_CMPX_F_I32) &&
+                                  op <= static_cast<u32>(Opcode::V_CMPX_TRU_I32)) ||
+                                 (op >= static_cast<u32>(Opcode::V_CMP_F_U32) &&
+                                  op <= static_cast<u32>(Opcode::V_CMP_TRU_U32)) ||
+                                 (op >= static_cast<u32>(Opcode::V_CMPX_F_U32) &&
+                                  op <= static_cast<u32>(Opcode::V_CMPX_TRU_U32));
+            const bool fp32 = op >= static_cast<u32>(Opcode::V_CMP_F_F32) &&
+                              op <= static_cast<u32>(Opcode::V_CMPX_TRU_F32);
+            const auto valid_compare_src = [&](const InstOperand& operand) {
+                if (operand.field != OperandField::VectorGPR &&
+                    operand.field != OperandField::ScalarGPR) {
+                    return false;
+                }
+                return !operand.input_modifier.neg_hi &&
+                    (integer ? (operand.sdwa_sel != SdwaSelector::Invalid &&
+                                !operand.input_modifier.abs && !operand.input_modifier.neg)
+                             : (fp32 && operand.sdwa_sel == SdwaSelector::Dword &&
+                                !operand.input_modifier.sext));
+            };
+            const auto& mask_dst = inst.dst[1];
+            if ((!integer && !fp32) || !valid_compare_src(src) ||
+                !valid_compare_src(inst.src[1]) ||
+                (mask_dst.field != OperandField::VccLo &&
+                 (mask_dst.field != OperandField::ScalarGPR || (mask_dst.code & 1u) != 0))) {
+                return LogMissingOpcode(inst);
+            }
+            if (integer) {
+                constexpr std::array conditions{ConditionOp::F, ConditionOp::LT, ConditionOp::EQ,
+                    ConditionOp::LE, ConditionOp::GT, ConditionOp::LG, ConditionOp::GE,
+                    ConditionOp::TRU};
+                return V_CMP_U32(conditions[op & 7u],
+                                 op < static_cast<u32>(Opcode::V_CMP_F_U32),
+                                 (op & 16u) != 0, inst);
+            }
+            auto plain = inst;
+            plain.src[0].sdwa_sel = SdwaSelector::Invalid;
+            plain.src[1].sdwa_sel = SdwaSelector::Invalid;
+            return EmitVectorAlu(plain);
+        }
+        if ((!unary && inst.encoding != InstEncoding::VOP2) ||
+            dst.field != OperandField::VectorGPR || !valid_source(src) ||
+            (!unary && !valid_source(inst.src[1])) ||
+            (!dpp && (dst.sdwa_sel == SdwaSelector::Invalid ||
+                      dst.sdwa_dst == SdwaDstUnused::Invalid)) ||
+            (floating && !dpp && dst.sdwa_sel != SdwaSelector::Dword) ||
+            (!floating && (dst.output_modifier.clamp || dst.output_modifier.multiplier != 0.f))) {
+            return LogMissingOpcode(inst);
+        }
+
+        const auto read = [&](const InstOperand& operand) -> IR::U32 {
+            auto raw = operand;
+            raw.input_modifier = {};
+            raw.dpp.reset();
+            raw.sdwa_sel = SdwaSelector::Invalid;
+            const IR::U32 bits = GetSrc(raw);
+            if (dpp) {
+                return bits;
+            }
+            const auto [width, offset] = SdwaField(operand.sdwa_sel);
+            return width == 32 ? bits : IR::U32{ir.BitFieldExtract(
+                bits, ir.Imm32(offset), ir.Imm32(width), operand.input_modifier.sext)};
+        };
+
+        IR::U32 a = read(src);
+        const IR::U32 b = unary ? ir.Imm32(0u) : read(inst.src[1]);
+        IR::U1 write = ir.GetExec();
+        if (dpp) {
+            const auto& ctrl = *src.dpp;
+            const IR::U32 lane = ir.LaneId();
+            const IR::U32 local = ir.BitwiseAnd(lane, ir.Imm32(15u));
+            const IR::U32 row = ir.BitwiseAnd(lane, ir.Imm32(~15u));
+            const IR::U32 row_id = ir.ShiftRightLogical(lane, ir.Imm32(4u));
+            const IR::U32 bank_id = ir.ShiftRightLogical(local, ir.Imm32(2u));
+            const auto enabled = [&](u32 mask, const IR::U32& index) {
+                return ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(ir.Imm32(mask), index),
+                                                ir.Imm32(1u)), ir.Imm32(0u));
+            };
+            write = ir.LogicalAnd(write, ir.LogicalAnd(enabled(ctrl.row_mask, row_id),
+                                                      enabled(ctrl.bank_mask, bank_id)));
+            IR::U32 target = lane;
+            IR::U1 in_bounds = ir.Imm1(true);
+            switch (ctrl.op) {
+            case DppCtrl::DppQuadPerm: {
+                const auto shift = ir.ShiftLeftLogical(ir.BitwiseAnd(lane, ir.Imm32(3u)),
+                                                       ir.Imm32(1u));
+                const auto index = ir.BitFieldExtract(ir.Imm32(ctrl.value), shift, ir.Imm32(2u));
+                target = ir.BitwiseOr(ir.BitwiseAnd(lane, ir.Imm32(~3u)), index);
+                break;
+            }
+            case DppCtrl::DppRowShl:
+                target = ir.IAdd(lane, ir.Imm32(ctrl.value));
+                in_bounds = ir.ILessThan(ir.IAdd(local, ir.Imm32(ctrl.value)), ir.Imm32(16u), false);
+                break;
+            case DppCtrl::DppRowShr:
+                target = ir.ISub(lane, ir.Imm32(ctrl.value));
+                in_bounds = ir.IGreaterThanEqual(local, ir.Imm32(ctrl.value), false);
+                break;
+            case DppCtrl::DppRowRor:
+                target = ir.BitwiseOr(row, ir.BitwiseAnd(ir.IAdd(local,
+                    ir.Imm32(16u - ctrl.value)), ir.Imm32(15u)));
+                break;
+            case DppCtrl::DppRowMirror:
+                target = ir.BitwiseXor(lane, ir.Imm32(15u));
+                break;
+            case DppCtrl::DppRowHalfMirror:
+                target = ir.BitwiseXor(lane, ir.Imm32(7u));
+                break;
+            default:
+                return LogMissingOpcode(inst);
+            }
+            // Invalid or inactive source lanes are never used as shuffle
+            // indices. A bound-controlled operation reads zero; otherwise
+            // it preserves the original destination.
+            const IR::U32 safe{ir.Select(in_bounds, target, lane)};
+            const auto active_mask = ir.Ballot(ir.GetExec());
+            const auto shifted = ir.ShiftRightLogical(active_mask, safe);
+            const IR::U32 low{ir.CompositeExtract(ir.UnpackUint2x32(shifted), 0u)};
+            const auto available = ir.LogicalAnd(in_bounds,
+                ir.INotEqual(ir.BitwiseAnd(low, ir.Imm32(1u)), ir.Imm32(0u)));
+            const IR::U32 read_lane{ir.Select(available, safe, lane)};
+            const IR::U32 shuffled = ir.Shuffle(a, read_lane);
+            a = IR::U32{ir.Select(available, shuffled, ir.Imm32(0u))};
+            if (!ctrl.bc) {
+                write = ir.LogicalAnd(write, available);
+            }
+        }
+
+        const auto shift = [&](const IR::U32& v) -> IR::U32 {
+            return IR::U32{ir.BitwiseAnd(v, ir.Imm32(31u))};
+        };
+        IR::U32 result;
+        if (floating) {
+            const auto to_float = [&](const IR::U32& v, const InstOperand& operand) {
+                IR::F32 f = ir.BitCast<IR::F32>(v);
+                if (operand.input_modifier.abs) {
+                    f = ir.FPAbs(f);
+                }
+                if (operand.input_modifier.neg) {
+                    f = ir.FPNeg(f);
+                }
+                return f;
+            };
+            const auto x = to_float(a, src);
+            const auto y = to_float(b, inst.src[1]);
+            IR::F32 f;
+            switch (inst.opcode) {
+            case Opcode::V_ADD_F32: f = ir.FPAdd(x, y); break;
+            case Opcode::V_SUB_F32: f = ir.FPSub(x, y); break;
+            case Opcode::V_SUBREV_F32: f = ir.FPSub(y, x); break;
+            case Opcode::V_MUL_F32: f = ir.FPMul(x, y); break;
+            case Opcode::V_MIN_F32: f = ir.FPMin(x, y); break;
+            case Opcode::V_MAX_F32: f = ir.FPMax(x, y); break;
+            default: return LogMissingOpcode(inst);
+            }
+            if (dst.output_modifier.multiplier != 0.f) {
+                f = ir.FPMul(f, ir.Imm32(dst.output_modifier.multiplier));
+            }
+            if (dst.output_modifier.clamp) {
+                f = runtime_info.props.dx10_clamp ? ir.FPSaturate(f) :
+                    ir.FPClamp(f, ir.Imm32(0.f), ir.Imm32(1.f));
+            }
+            result = ir.BitCast<IR::U32>(f);
+        } else {
+            switch (inst.opcode) {
+            case Opcode::V_MOV_B32: result = a; break;
+            case Opcode::V_NOT_B32: result = ir.BitwiseNot(a); break;
+            case Opcode::V_AND_B32: result = ir.BitwiseAnd(a, b); break;
+            case Opcode::V_OR_B32: result = ir.BitwiseOr(a, b); break;
+            case Opcode::V_XOR_B32: result = ir.BitwiseXor(a, b); break;
+            case Opcode::V_LSHL_B32: result = ir.ShiftLeftLogical(a, shift(b)); break;
+            case Opcode::V_LSHLREV_B32: result = ir.ShiftLeftLogical(b, shift(a)); break;
+            case Opcode::V_LSHR_B32: result = ir.ShiftRightLogical(a, shift(b)); break;
+            case Opcode::V_LSHRREV_B32: result = ir.ShiftRightLogical(b, shift(a)); break;
+            case Opcode::V_ASHR_I32: result = ir.ShiftRightArithmetic(a, shift(b)); break;
+            case Opcode::V_ASHRREV_I32: result = ir.ShiftRightArithmetic(b, shift(a)); break;
+            case Opcode::V_MIN_I32:
+            case Opcode::V_MIN_U32: result = ir.IMin(a, b, inst.opcode == Opcode::V_MIN_I32); break;
+            case Opcode::V_MAX_I32:
+            case Opcode::V_MAX_U32: result = ir.IMax(a, b, inst.opcode == Opcode::V_MAX_I32); break;
+            case Opcode::V_BFREV_B32: result = ir.BitReverse(a); break;
+            case Opcode::V_FFBL_B32: result = ir.FindILsb(a); break;
+            case Opcode::V_FFBH_U32:
+            case Opcode::V_FFBH_I32: {
+                const auto msb = inst.opcode == Opcode::V_FFBH_I32 ? ir.FindSMsb(a) : ir.FindUMsb(a);
+                result = IR::U32{ir.Select(ir.INotEqual(msb, ir.Imm32(~0u)),
+                                          ir.ISub(ir.Imm32(31u), msb), ir.Imm32(~0u))};
+                break;
+            }
+            case Opcode::V_BCNT_U32_B32: result = ir.IAdd(ir.BitCount(a), b); break;
+            case Opcode::V_MBCNT_LO_U32_B32:
+            case Opcode::V_MBCNT_HI_U32_B32:
+                result = ir.MaskedBitCount(a, b, inst.opcode == Opcode::V_MBCNT_HI_U32_B32); break;
+            case Opcode::V_BFM_B32:
+                result = ir.ShiftLeftLogical(ir.ISub(ir.ShiftLeftLogical(ir.Imm32(1u), shift(a)),
+                                                   ir.Imm32(1u)), shift(b)); break;
+            case Opcode::V_MUL_I32_I24:
+            case Opcode::V_MUL_U32_U24: {
+                const bool sign = inst.opcode == Opcode::V_MUL_I32_I24;
+                result = ir.IMul(ir.BitFieldExtract(a, ir.Imm32(0u), ir.Imm32(24u), sign),
+                                 ir.BitFieldExtract(b, ir.Imm32(0u), ir.Imm32(24u), sign));
+                break;
+            }
+            case Opcode::V_CNDMASK_B32: {
+                const auto mask = ir.PackUint2x32(ir.CompositeConstruct(ir.GetVccLo(), ir.GetVccHi()));
+                result = IR::U32{ir.Select(ir.InverseBallot(mask), b, a)};
+                break;
+            }
+            default: return LogMissingOpcode(inst);
+            }
+        }
+
+        const IR::VectorReg reg{dst.code};
+        const IR::U32 old = ir.GetVectorReg(reg);
+        if (!dpp) {
+            const auto [width, offset] = SdwaField(dst.sdwa_sel);
+            if (width != 32) {
+                if (dst.sdwa_dst == SdwaDstUnused::Preserve) {
+                    result = IR::U32{ir.BitFieldInsert(old, result, ir.Imm32(offset), ir.Imm32(width))};
+                } else {
+                    result = ir.ShiftLeftLogical(ir.BitFieldExtract(result, ir.Imm32(0u),
+                        ir.Imm32(width), dst.sdwa_dst == SdwaDstUnused::Sext), ir.Imm32(offset));
+                }
+            }
+        }
+        ir.SetVectorReg(reg, IR::U32{ir.Select(write, result, old)});
+        return;
+    }
     switch (inst.opcode) {
         // VOP2
     case Opcode::V_CNDMASK_B32:
@@ -1397,8 +1680,17 @@ void Translator::V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const Gc
 }
 
 void Translator::V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst) {
-    const IR::U32 src0{GetSrc(inst.src[0])};
-    const IR::U32 src1{GetSrc(inst.src[1])};
+    const auto read = [&](const InstOperand& operand) -> IR::U32 {
+        const IR::U32 raw = GetSrc(operand);
+        if (operand.sdwa_sel == SdwaSelector::Invalid) {
+            return raw;
+        }
+        const auto [width, offset] = SdwaField(operand.sdwa_sel);
+        return width == 32 ? raw : IR::U32{ir.BitFieldExtract(raw, ir.Imm32(offset),
+                                                          ir.Imm32(width), operand.input_modifier.sext)};
+    };
+    const IR::U32 src0 = read(inst.src[0]);
+    const IR::U32 src1 = read(inst.src[1]);
     const IR::U1 result = [&] {
         switch (op) {
         case ConditionOp::F:
