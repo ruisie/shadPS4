@@ -473,6 +473,14 @@ static IR::Value RebuildSharpValue(IR::Block& block, IR::Block::iterator insert_
 
 static IR::Value SelectSideResult(IR::IREmitter& ir, const IR::U1& condition,
                                   const IR::Value& true_value, const IR::Value& false_value) {
+    // The generic Select emitter handles u32/u64/f32/bool. Widen subword
+    // loads before selecting, then restore the original result width.
+    if (true_value.Type() == IR::Type::U8 || true_value.Type() == IR::Type::U16) {
+        const u32 width = true_value.Type() == IR::Type::U8 ? 8 : 16;
+        const auto yes = ir.UConvert(32, IR::UAny{true_value});
+        const auto no = ir.UConvert(32, IR::UAny{false_value});
+        return ir.UConvert(width, IR::U32{ir.Select(condition, yes, no)});
+    }
     size_t num_components = 0;
     switch (true_value.Type()) {
     case IR::Type::U32x2:
@@ -531,6 +539,9 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
         return;
     }
     const size_t num_sides = first_phi->NumArgs();
+    if (num_sides > 16) {
+        return;
+    }
     boost::container::small_vector<std::array<IR::Value, 4>, 4> sides(num_sides);
     for (size_t side = 0; side < num_sides; ++side) {
         IR::Block* const pred = first_phi->PhiBlock(side);
