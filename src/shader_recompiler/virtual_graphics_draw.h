@@ -401,6 +401,11 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             if (!allow_reads)
                 return false;
             break;
+        case Op::GdsAccess32:
+        case Op::GdsAccess64:
+            if (!allow_reads || (inst.imm & Virtual::GdsWrite))
+                return false;
+            break;
         case Op::BufferRead32:
         case Op::ScalarBufferRead:
         case Op::ScalarMemoryRead:
@@ -493,6 +498,9 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         if (inst.op == Op::ImageLoad2D &&
             (!resources.Contains(inst.b, Virtual::ResourceKind::ImageLow) ||
              !resources.Contains(inst.b + 4, Virtual::ResourceKind::ImageHigh)))
+            return false;
+        if (Virtual::IsGdsAccess(inst.op) &&
+            !resources.Contains(0, Virtual::ResourceKind::GdsSnapshot))
             return false;
         if ((inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
              inst.op == Op::BufferTransfer) &&

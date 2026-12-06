@@ -1005,7 +1005,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2),
                                         V::RelativeRegisterLimits::FromProgram(
                                             pgm.settings.num_sgprs, pgm.settings.num_vgprs));
-        if (compiled.uses_gds)
+        if (compiled.writes_gds)
             return {V::CompileStatus::UnsupportedOperand, 0, {}};
         return compiled;
     };
@@ -1615,6 +1615,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     // aliases and attachment feedback instead of reading a stale linear copy.
     Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers, geometry_buffers;
     constexpr u64 max_snapshot_bytes = 4 * 1024 * 1024;
+    std::vector<u32> gds_snapshot;
     const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
                               Snapshot& result, u64 max_bytes) {
         auto prologue = V::DiscoverResourcePrologue(
@@ -1626,9 +1627,34 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             }, true);
         if (!prologue || !prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
             !prologue->CompleteImages(program.image_mask) ||
-            prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 >
-                V::Gpu::MaxRawBuffers)
+            prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 +
+                    program.uses_gds > V::Gpu::MaxRawBuffers)
             return false;
+        if (program.uses_gds) {
+            if (gds_snapshot.empty()) {
+                const auto* gds = buffer_cache.GetGdsBuffer();
+                const u64 bytes = gds->SizeBytes();
+                if (!bytes || bytes % sizeof(u32) || bytes / sizeof(u32) > V::MaxGdsWords)
+                    return false;
+                GraphicsStaging read{pool,
+                                     pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
+                if (!read.ref.mapped)
+                    return false;
+                const vk::BufferCopy copy{.srcOffset = 0, .dstOffset = read.ref.offset, .size = bytes};
+                scheduler.EndRendering();
+                runtime.CopyBuffer(gds, read.ref.buffer, std::span{&copy, 1});
+                host_read();
+                read.ref.Invalidate();
+                gds_snapshot.resize(bytes / sizeof(u32));
+                std::memcpy(gds_snapshot.data(), read.ref.mapped, bytes);
+            }
+            if (gds_snapshot.size() > max_bytes / sizeof(u32) - result.storage.size())
+                return false;
+            const u32 first = static_cast<u32>(result.storage.size());
+            const u32 count = static_cast<u32>(gds_snapshot.size());
+            result.bindings.push_back({{}, first, count, 0, V::ResourceKind::GdsSnapshot});
+            result.storage.insert(result.storage.end(), gds_snapshot.begin(), gds_snapshot.end());
+        }
         for (const auto& memory : prologue->memory) {
             if (memory.words.size() > max_bytes / sizeof(u32) - result.storage.size())
                 return false;
