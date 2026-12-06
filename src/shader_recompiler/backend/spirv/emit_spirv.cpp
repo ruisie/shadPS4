@@ -662,6 +662,8 @@ private:
         switch (op) {
         case Op::ImageSampleImplicitLod:
         case Op::ImageSampleDrefImplicitLod:
+        case Op::ImageSampleImplicitLodMin:
+        case Op::ImageSampleDrefImplicitLodMin:
         case Op::ImageGather:
         case Op::ImageGatherDref:
         case Op::ImageQueryLod:
@@ -1187,6 +1189,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
             ctx.AddExtension("SPV_AMD_shader_image_load_store_lod");
             ctx.AddCapability(spv::Capability::ImageReadWriteLodAMD);
         }
+    }
+    if (profile.supports_image_min_lod) {
+        ctx.AddCapability(spv::Capability::MinLod);
     }
     if (info.has_image_gather) {
         ctx.AddCapability(spv::Capability::ImageGatherExtended);
