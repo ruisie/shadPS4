@@ -470,8 +470,7 @@ Id EmitImageSampleImplicitLodMin(EmitContext& ctx, IR::Inst* inst, u32 handle, I
 Id EmitImageSampleDrefImplicitLodMin(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                                      Id dref, Id bias, const IR::Value& offset, Id min_lod);
 Id EmitImageGradientDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
-                         Id dx, Id dy, const IR::Value& offset, const IR::Value& lod_clamp,
-                         Id dref);
+                         Id dx, Id dy, const IR::Value& offset, Id depth_lod);
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                    const IR::Value& offset);
 Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
