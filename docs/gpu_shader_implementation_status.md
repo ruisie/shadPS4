@@ -480,15 +480,19 @@ Native Draw and Dispatch also lower SDWA for register-based `V_MOV_B32`,
 `V_NOT_B32`, `V_BFREV_B32`, `V_AND_B32`, `V_OR_B32`, `V_XOR_B32`,
 32-bit shifts in either operand order, signed and unsigned minimum and
 maximum, first-set-bit searches, population count plus addend, bit mask
-construction and signed/unsigned 24-bit multiplication. The additional
+construction and signed/unsigned 24-bit multiplication. Native SDWA also
+lowers VCC-select and masked bit counts, with the latter using the normal
+guest lane lowering rules. The additional
 integer forms have native SPIR-V execution test cases. The typed IR extracts the source fields, masks the shift
 count to five bits and implements PAD, SEXT and PRESERVE
 for the destination with ordinary integer operations. These operations
 are lane-local and execute in the original graphics stage without a
 subgroup-size requirement.
 
-The native translator rejects DPP and unlowered SDWA before ordinary vector
-translation. Rejected translation logs the shader, guest PC and opcode and
+Native DPP admits an unmodified `V_MOV_B32` with identity quad selection
+and full row and bank masks. This form reads the current lane and has
+no host subgroup requirement. Other DPP and unlowered SDWA are rejected
+before ordinary vector translation. Rejected translation logs the shader, guest PC and opcode and
 returns before SPIR-V emission or pipeline insertion. The regular dispatch
 entry points can also try admitted virtual execution after native Wave64
 compilation declines. Graphics replay still uses its existing admission and

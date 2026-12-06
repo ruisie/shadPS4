@@ -1261,6 +1261,8 @@ TEST(NativeShaderAdmission, RejectsUnloweredInstructionModifiers) {
             (u64{1} << 32),
         u64{VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::Dpp).Get()} |
             (u64{0xff000101} << 32),
+        u64{VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::Dpp).Get()} |
+            (u64{0xef00e401} << 32),
     };
     for (const u64 raw : modified_words) {
         SCOPED_TRACE(raw);
@@ -1282,6 +1284,48 @@ TEST(NativeShaderAdmission, RejectsUnloweredInstructionModifiers) {
         translator.Translate(block, 0, IR::Condition::True, std::span{&decoded, 1});
         EXPECT_TRUE(info.translation_failed);
         EXPECT_TRUE(block->Instructions().empty());
+    }
+}
+
+TEST(NativeShaderAdmission, LowersIdentityDppAndSdwaLaneOperations) {
+    using namespace Shader;
+    constexpr u64 sdwa_fields = u64{1u | (6u << 8) | (1u << 16) | (5u << 24)} << 32;
+    const std::array cases{
+        std::pair{u64{VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::Dpp).Get()} |
+                      (u64{0xff00e401} << 32),
+                  IR::Opcode::SetVectorRegister},
+        std::pair{u64{VOP2(OpcodeVOP2::V_CNDMASK_B32, VOperand8::V0, SOperand9::Sdwa, VOperand8::V2)
+                          .Get()} |
+                      sdwa_fields,
+                  IR::Opcode::InverseBallot},
+        std::pair{
+            u64{VOP2(OpcodeVOP2::V_MBCNT_HI_U32_B32, VOperand8::V0, SOperand9::Sdwa, VOperand8::V2)
+                    .Get()} |
+                sdwa_fields,
+            IR::Opcode::MaskedBitCount32},
+    };
+    for (const auto& [raw, expected] : cases) {
+        SCOPED_TRACE(raw);
+        const std::array words{static_cast<u32>(raw), static_cast<u32>(raw >> 32)};
+        Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+        Gcn::GcnDecodeContext decoder;
+        const auto decoded = decoder.decodeInstruction(slice);
+        ASSERT_TRUE(decoded.src[0].sdwa || decoded.src[0].dpp);
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.hw.cs.workgroup_size = {1, 1, 1};
+        const Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.Translate(block, 0, IR::Condition::True, std::span{&decoded, 1});
+        EXPECT_FALSE(info.translation_failed);
+        EXPECT_TRUE(std::ranges::any_of(block->Instructions(), [expected](const IR::Inst& inst) {
+            return inst.GetOpcode() == expected;
+        }));
     }
 }
 

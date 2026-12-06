@@ -542,6 +542,13 @@ virtual Compute on hosts without the native Wave64 and int64-atomic path,
 subject to the existing dispatch admission and resource checks.
 See [AMD's GCN SDWA instruction format](https://gpuopen.com/download/GDC2017-Advanced-Shader-Programming-On-GCN.pdf#page=66).
 
+Native translation can eliminate the DPP permutation in a plain V_MOV_B32
+when the quad selector is the identity and every row and bank is selected.
+An executing destination always sources itself, so neither inactive fetch
+nor a boundary condition changes that read. Native integer SDWA uses the
+selected operands before V_CNDMASK_B32 reads VCC or V_MBCNT computes a
+guest lane count. Destination selection applies after the result.
+
 Capture all DPP controls on sparse EXEC and partial waves, especially lanes
 31/32 and 63, bound-control behavior, inactive sources, row/bank masking and
 aliased registers; capture SDWA signed extraction and destination merge.

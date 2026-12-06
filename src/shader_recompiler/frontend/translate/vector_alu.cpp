@@ -49,6 +49,12 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     };
     IR::U32 result;
     switch (inst.opcode) {
+    case Opcode::V_CNDMASK_B32: {
+        const IR::U32 lhs = read(a);
+        const IR::U32 rhs = read(b);
+        result = IR::U32{ir.Select(ir.InverseBallot(ReadVccMask()), rhs, lhs)};
+        break;
+    }
     case Opcode::V_MOV_B32:
         result = read(a);
         break;
@@ -73,6 +79,10 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     }
     case Opcode::V_BCNT_U32_B32:
         result = ir.IAdd(ir.BitCount(read(a)), read(b));
+        break;
+    case Opcode::V_MBCNT_LO_U32_B32:
+    case Opcode::V_MBCNT_HI_U32_B32:
+        result = ir.MaskedBitCount(read(a), read(b), inst.opcode == Opcode::V_MBCNT_HI_U32_B32);
         break;
     case Opcode::V_BFM_B32: {
         const IR::U32 width = shift_count(a);
@@ -146,11 +156,21 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
     const auto& src = inst.src[0];
-    if (src.sdwa || src.dpp) {
-        if (src.dpp || !TryEmitSdwaInteger(inst)) {
+    if (src.sdwa) {
+        if (!TryEmitSdwaInteger(inst)) {
             LogMissingOpcode(inst);
         }
         return;
+    }
+    if (src.dpp) {
+        const auto& dpp = *src.dpp;
+        const bool identity = dpp.raw_control == 0xe4u && dpp.row_mask == 15 && dpp.bank_mask == 15;
+        const bool plain_move = inst.opcode == Opcode::V_MOV_B32 &&
+                                inst.encoding == InstEncoding::VOP1 && !src.input_modifier.abs &&
+                                !src.input_modifier.neg && !src.input_modifier.neg_hi;
+        if (!identity || !plain_move) {
+            return LogMissingOpcode(inst);
+        }
     }
     switch (inst.opcode) {
         // VOP2
@@ -712,7 +732,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
 void Translator::V_CNDMASK_B32(const GcnInst& inst) {
     IR::U64 mask;
     if (inst.src[2].field == OperandField::Undefined) {
-        mask = ir.PackUint2x32(ir.CompositeConstruct(ir.GetVccLo(), ir.GetVccHi()));
+        mask = ReadVccMask();
     } else {
         mask = GetSrc64(inst.src[2]);
     }
@@ -2175,12 +2195,16 @@ void Translator::V_MAD_MIXHI_F16(const GcnInst& inst) {
     SetDst(inst.dst[0], new_value);
 }
 
+IR::U64 Translator::ReadVccMask() {
+    return ir.PackUint2x32(ir.CompositeConstruct(ir.GetVccLo(), ir.GetVccHi()));
+}
+
 IR::U32 Translator::GetCarryIn(const GcnInst& inst) {
     IR::U64 carry;
     if (inst.src_count == 3) { // VOP3
         carry = GetSrc64(inst.src[2]);
     } else { // VOP2
-        carry = ir.PackUint2x32(ir.CompositeConstruct(ir.GetVccLo(), ir.GetVccHi()));
+        carry = ReadVccMask();
     }
 
     return IR::U32{ir.Select(ir.InverseBallot(carry), ir.Imm32(1), ir.Imm32(0))};

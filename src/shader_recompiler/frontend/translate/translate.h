@@ -391,6 +391,7 @@ private:
     void SetDstPk(const InstOperand& operand, const pk_type<T>& value);
 
     // Vector ALU Helpers
+    IR::U64 ReadVccMask();
     IR::U32 GetCarryIn(const GcnInst& inst);
     void SetCarryOut(const GcnInst& inst, const IR::U1& carry);
     IR::F32 LegacyMul(const IR::F32& a, const IR::F32& b);
