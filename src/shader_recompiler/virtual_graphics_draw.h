@@ -242,7 +242,8 @@ struct ReadOnlyBufferSet {
                 return false;
             if (b.kind != Kind::ImageWriteLow && b.kind != Kind::ImageWriteHigh)
                 continue;
-            if (b.count < 2 || (b.kind == Kind::ImageWriteHigh && b.sgpr < 4))
+            const Word header = (storage[b.first] & Virtual::ImageSnapshotLayout::Extended) ? 4 : 2;
+            if (b.count < header || (b.kind == Kind::ImageWriteHigh && b.sgpr < 4))
                 return false;
             const bool low = b.kind == Kind::ImageWriteLow;
             const Word other_sgpr = low ? b.sgpr + 4 : b.sgpr - 4;
@@ -271,6 +272,11 @@ struct ReadOnlyBufferSet {
             return b.kind == Virtual::ResourceKind::ImageWriteLow;
         };
         const auto draw_write = [&](const auto& b) { return b.draw_write || image(b); };
+        const auto header = [&](const auto& b) {
+            if (b.draw_write)
+                return 0u;
+            return image(b) && (storage[b.first] & Virtual::ImageSnapshotLayout::Extended) ? 4u : 2u;
+        };
         std::vector<const Gpu::RawBinding*> surfaces;
         std::size_t count = 0;
         for (const auto& binding : bindings) {
@@ -304,7 +310,7 @@ struct ReadOnlyBufferSet {
         std::ranges::sort(surfaces, {}, [](const auto* b) { return b->first; });
         std::size_t cursor = 0;
         for (const auto* surface : surfaces) {
-            const auto first_mutable = surface->first + (surface->draw_write ? 0 : 2);
+            const auto first_mutable = surface->first + header(*surface);
             if (!std::equal(actual.begin() + cursor, actual.begin() + first_mutable,
                             storage.begin() + cursor))
                 return false;
@@ -314,9 +320,9 @@ struct ReadOnlyBufferSet {
             return false;
         for (const auto* surface : surfaces) {
             if (draw_write(*surface)) {
-                const Word header = surface->draw_write ? 0 : 2;
-                const auto words = actual.subspan(surface->first + header, surface->count - header);
-                std::ranges::copy(words, resource_updates.begin() + surface->first + header);
+                const Word prefix = header(*surface);
+                const auto words = actual.subspan(surface->first + prefix, surface->count - prefix);
+                std::ranges::copy(words, resource_updates.begin() + surface->first + prefix);
             }
         }
         cursor = 0;

@@ -8,12 +8,13 @@
 #include <optional>
 #include <vector>
 #include "shader_recompiler/virtual_cube_edges.h"
+#include "shader_recompiler/virtual_image_layout.h"
 #include "shader_recompiler/virtual_wave_executor.h"
 
 namespace Shader::Virtual {
 
 // The width word of a read-only, identity-swizzled RGBA snapshot can enable fixed borders.
-inline constexpr Word ImageSnapshotFixedBorder = 1u << 30;
+inline constexpr Word ImageSnapshotFixedBorder = ImageSnapshotLayout::FixedBorder;
 
 // Reference scheduler for a bounded workgroup. All waves share the same LDS
 // allocation, but have independent PCs, SGPRs, EXEC, and VGPRs. A round-robin
@@ -1054,21 +1055,26 @@ private:
     static Status StepImageWrite(WaveState& wave, const Instruction& inst,
                                  std::span<RawBufferView> resources) {
         const bool atomic = inst.op == Op::ImageAtomic2D;
-        const auto fn = static_cast<AtomicFunction>(inst.imm & 15u);
+        const bool array_view = inst.imm & ImageArrayView;
+        const bool has_mip = inst.imm & ImageMipOperand;
+        const Mask payload = inst.imm & ~Mask{ImageArrayView | ImageMipOperand};
+        const auto fn = static_cast<AtomicFunction>(payload & 15u);
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
-        const bool rtn = atomic && (inst.imm & 16u);
-        const Word count = atomic ? (cmp ? 2u : 1u) : (inst.imm == 15 ? 4u : 1u);
-        if (inst.a >= VectorRegisters - 1 || inst.dst > VectorRegisters - count ||
+        const bool rtn = atomic && (payload & 16u);
+        const Word coords = 2 + Word(array_view);
+        const Word count = atomic ? (cmp ? 2u : 1u) : (payload == 15 ? 4u : 1u);
+        if (inst.a > VectorRegisters - (coords + Word(has_mip)) ||
+            inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (inst.imm > 31 || static_cast<Word>(fn) > 10)
-                    : (inst.imm != 1 && inst.imm != 15)))
+            (atomic ? (has_mip || payload > 31 || static_cast<Word>(fn) > 10)
+                    : (payload != 1 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
         if (!active) {
             ++wave.pc;
             return Status::Advanced;
         }
-        for (Word k = 0; k < 2; ++k)
+        for (Word k = 0; k < coords + Word(has_mip); ++k)
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
         for (Word k = 0; k < count; ++k)
@@ -1079,10 +1085,9 @@ private:
                 return Status::UndefinedInput;
         }
         auto data = FindImageStorage(resources, wave, inst.b, true);
-        if (data.size() < 2)
-            return Status::MemoryFault;
-        const Word w = data[0], h = data[1];
-        if (!w || !h || w > 16384 || h > 16384 || data.size() != 2 + Mask{w} * h * 4)
+        const auto layout = ImageSnapshotLayout::Decode(data);
+        if (!layout || layout->kind != (array_view ? ImageSnapshotLayout::Kind::Array2D
+                                                  : ImageSnapshotLayout::Kind::Image2D))
             return Status::MemoryFault;
         std::array<Word, Width> offsets{};
         std::array<std::array<Word, 4>, Width> values{};
@@ -1090,9 +1095,12 @@ private:
             if (!(active & LaneBit(lane)))
                 continue;
             const Word x = wave.vgpr[inst.a][lane], y = wave.vgpr[inst.a + 1][lane];
-            if (x >= w || y >= h)
+            const Word layer = array_view ? wave.vgpr[inst.a + 2][lane] : 0;
+            const Word mip = has_mip ? wave.vgpr[inst.a + coords][lane] : 0;
+            const auto offset = layout->Texel(mip, x, y, layer);
+            if (!offset)
                 return Status::MemoryFault;
-            offsets[lane] = 2 + (y * w + x) * 4;
+            offsets[lane] = *offset;
             for (Word k = 0; k < count; ++k)
                 values[lane][k] = wave.vgpr[inst.dst + k][lane];
             if (!atomic) {
@@ -1160,17 +1168,15 @@ private:
                 return Status::UndefinedInput;
         }
         const auto data = FindImageStorage(resources, wave, inst.b, false);
-        if (data.size() < 2)
+        const auto layout = ImageSnapshotLayout::Decode(data);
+        if (!layout)
             return Status::MemoryFault;
-        const bool extended = (data[0] & 0x80000000u) != 0;
-        if (extended && data.size() < 4)
-            return Status::MemoryFault;
-        const Word base_width = data[0] & 0x3fffffffu, base_height = data[1];
-        const Word slices = extended ? data[2] : 1, kind = extended ? data[3] : 0;
-        const bool array = kind == 1, volume = kind == 2, cube = kind == 3;
-        if (!base_width || !base_height || base_width > 16384 || base_height > 16384 || !slices ||
-            slices > 16384 || (extended && !array && !volume && !cube) ||
-            (!cube && array_view != array) ||
+        using Kind = ImageSnapshotLayout::Kind;
+        const bool extended = layout->kind != Kind::Image2D;
+        const Word base_width = layout->width, base_height = layout->height, slices = layout->slices;
+        const bool array = layout->kind == Kind::Array2D, volume = layout->kind == Kind::Volume;
+        const bool cube = layout->kind == Kind::Cube;
+        if ((!cube && array_view != array) ||
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
         if (cube && (unnormalized || explicit_gradients || has_offset))
@@ -1188,22 +1194,10 @@ private:
         for (Word k = 0; k < operands; ++k)
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
-        const auto depth_at = [&](Word level) {
-            return volume ? std::max(1u, slices >> level) : slices;
-        };
-        std::array<Word, 15> mip_offsets{};
-        Word levels = 0;
-        Mask cursor = extended ? 4 : 2;
-        const Word max_levels =
-            std::bit_width(std::max({base_width, base_height, volume ? slices : 1u}));
-        while (cursor < data.size() && levels < max_levels) {
-            mip_offsets[levels] = static_cast<Word>(cursor);
-            cursor += Mask{std::max(1u, base_width >> levels)} *
-                      std::max(1u, base_height >> levels) * depth_at(levels) * 4;
-            ++levels;
-        }
-        if (!levels || cursor != data.size() ||
-            (sampled && !level_zero && !select_lod && levels != 1))
+        const auto depth_at = [&](Word level) { return layout->Slices(level); };
+        const auto& mip_offsets = layout->offsets;
+        const Word levels = layout->levels;
+        if (sampled && !level_zero && !select_lod && levels != 1)
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         Word border_ones = 0;

@@ -2530,6 +2530,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::IMAGE_STORE:
+        case Opcode::IMAGE_STORE_MIP:
         case Opcode::IMAGE_ATOMIC_SWAP:
         case Opcode::IMAGE_ATOMIC_CMPSWAP:
         case Opcode::IMAGE_ATOMIC_ADD:
@@ -2541,13 +2542,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_ATOMIC_AND:
         case Opcode::IMAGE_ATOMIC_OR:
         case Opcode::IMAGE_ATOMIC_XOR: {
-            const bool atomic = inst.opcode != Opcode::IMAGE_STORE;
+            const bool has_mip = inst.opcode == Opcode::IMAGE_STORE_MIP;
+            const bool atomic = inst.opcode != Opcode::IMAGE_STORE && !has_mip;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             const Word count = atomic ? (inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ? 2 : 1)
                                       : std::popcount(Word(image.dmask));
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
-                a.code >= VectorRegisters - 1 || dst.code > VectorRegisters - count || image.da ||
+                a.code > VectorRegisters - (2 + Word(image.da) + Word(has_mip)) ||
+                dst.code > VectorRegisters - count ||
                 image.r128 || image.tfe || image.lwe || image.slc || (!atomic && image.glc) ||
                 (atomic ? image.dmask != (count == 2 ? 3u : 1u)
                         : (image.dmask != 1 && image.dmask != 15)))
@@ -2557,6 +2560,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             AtomicFunction fn{};
             switch (inst.opcode) {
             case Opcode::IMAGE_STORE:
+            case Opcode::IMAGE_STORE_MIP:
                 break;
             case Opcode::IMAGE_ATOMIC_SWAP:
                 fn = AtomicFunction::Swap;
@@ -2594,8 +2598,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             default:
                 return bad();
             }
+            const Word payload = atomic ? (static_cast<Word>(fn) | (image.glc ? 16u : 0u))
+                                        : Word(image.dmask);
             op = {atomic ? Op::ImageAtomic2D : Op::ImageStore2D, dst.code, a.code, sharp,
-                  atomic ? (static_cast<Word>(fn) | (image.glc ? 16u : 0u)) : Word(image.dmask)};
+                  payload | (image.da ? ImageArrayView : 0u) | (has_mip ? ImageMipOperand : 0u)};
             break;
         }
         case Opcode::IMAGE_GET_RESINFO: {

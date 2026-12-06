@@ -401,6 +401,148 @@ struct GraphicsStaging {
     }
 };
 
+struct VirtualStorageImage {
+    using Desc = VideoCore::TextureCache::ImageDesc;
+    using Layout = Shader::Virtual::ImageSnapshotLayout;
+    using ImageId = decltype(std::declval<VideoCore::TextureCache&>().FindImage(
+        std::declval<Desc&>()));
+
+    Desc desc;
+    std::array<u32, 8> descriptor;
+    Layout layout;
+    u32 texel_bytes;
+    bool written;
+    ImageId id{};
+    u32 first{};
+
+    static std::optional<VirtualStorageImage> Describe(const std::array<u32, 8>& descriptor,
+                                                        bool written, bool atomic) {
+        const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
+        const auto type = sharp.GetType();
+        const bool array = type == AmdGpu::ImageType::Color2DArray;
+        if (!sharp.Valid() || !sharp.Address() ||
+            (type != AmdGpu::ImageType::Color2D && !array) || sharp.base_level || sharp.base_array ||
+            sharp.NumLevels() != sharp.last_level + 1 ||
+            (array ? sharp.last_array + 1 > sharp.NumLayers()
+                   : sharp.last_array || sharp.NumLayers() != 1) ||
+            sharp.compression_en || sharp.interlaced || sharp.color_transform ||
+            sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
+            return std::nullopt;
+        auto layout = Layout::Create(sharp.width + 1, sharp.height + 1,
+                                     array ? sharp.last_array + 1 : 1,
+                                     array ? Layout::Kind::Array2D : Layout::Kind::Image2D,
+                                     sharp.NumLevels());
+        if (!layout)
+            return std::nullopt;
+        Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_array = array,
+                                              .is_written = written});
+        const auto& info = desc.info;
+        const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
+        const bool integer = info.pixel_format == vk::Format::eR32Uint ||
+                             info.pixel_format == vk::Format::eR32Sint;
+        if ((!rgba && !integer) || (atomic && !integer) ||
+            (rgba ? sharp.LoadSwizzle() != AmdGpu::IdentityMapping
+                  : sharp.DstSelect().r != AmdGpu::CompSwizzle::Red) ||
+            info.props.is_depth || info.props.is_block || !info.guest_size ||
+            info.size.width != layout->width || info.size.height != layout->height ||
+            info.size.depth != 1 || info.num_samples != 1 ||
+            info.resources.layers != sharp.NumLayers() || info.resources.levels != layout->levels ||
+            info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
+            return std::nullopt;
+        return VirtualStorageImage{desc, descriptor, *layout, rgba ? 16u : 4u, written};
+    }
+
+    bool Accepts(const Shader::Virtual::Instruction& inst) const {
+        namespace V = Shader::Virtual;
+        if (inst.op != V::Op::ImageLoad2D && inst.op != V::Op::ImageStore2D &&
+            inst.op != V::Op::ImageAtomic2D)
+            return true;
+        if (bool(inst.imm & V::ImageArrayView) != (layout.kind == Layout::Kind::Array2D))
+            return false;
+        const bool rgba = texel_bytes == 16;
+        if (inst.op == V::Op::ImageStore2D)
+            return (inst.imm & 15u) == (rgba ? 15u : 1u);
+        if (inst.op == V::Op::ImageLoad2D) {
+            const bool sampled = inst.imm & 16u;
+            const bool query = inst.imm & 131072u;
+            return (!sampled || (rgba && !written)) &&
+                   (rgba || query || (inst.imm & 15u) == 1);
+        }
+        const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
+        if (fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS)
+            return desc.info.pixel_format == vk::Format::eR32Sint;
+        if (fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU)
+            return desc.info.pixel_format == vk::Format::eR32Uint;
+        return !rgba;
+    }
+
+    bool Matches(const VideoCore::Image& image) const {
+        const auto& expected = desc.info;
+        return image.backing && image.info.guest_address == expected.guest_address &&
+               image.info.guest_size == expected.guest_size && image.info.size == expected.size &&
+               image.info.type == expected.type &&
+               image.info.resources.levels == expected.resources.levels &&
+               image.info.resources.layers == expected.resources.layers &&
+               image.info.num_samples == 1 && image.backing->num_samples == 1 &&
+               image.info.pixel_format == expected.pixel_format &&
+               image.backing->image.image_ci.format == expected.pixel_format &&
+               !image.info.meta_info.cmask_addr && !image.info.meta_info.fmask_addr &&
+               !image.info.meta_info.htile_addr;
+    }
+
+    u64 TransferBytes() const {
+        return u64{(layout.words - layout.HeaderWords()) / 4} * texel_bytes;
+    }
+
+    std::vector<vk::BufferImageCopy> Copies(u64 offset) const {
+        std::vector<vk::BufferImageCopy> copies;
+        copies.reserve(layout.levels);
+        for (u32 level = 0; level < layout.levels; ++level) {
+            copies.push_back({.bufferOffset = offset,
+                              .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0,
+                                                   layout.slices},
+                              .imageExtent = {layout.Width(level), layout.Height(level), 1}});
+            offset += layout.Texels(level) * texel_bytes;
+        }
+        return copies;
+    }
+
+    void Pack(std::span<u32> snapshot, const u8* texels) const {
+        const auto header = layout.Header();
+        std::ranges::copy(std::span{header}.first(layout.HeaderWords()), snapshot.begin());
+        auto data = snapshot.subspan(layout.HeaderWords());
+        if (texel_bytes == 16) {
+            std::memcpy(data.data(), texels, data.size_bytes());
+        } else {
+            for (std::size_t pixel = 0; pixel < data.size() / 4; ++pixel) {
+                std::array<u32, 4> texel{0, 0, 0, 1};
+                std::memcpy(texel.data(), texels + pixel * sizeof(u32), sizeof(u32));
+                std::ranges::copy(texel, data.begin() + pixel * 4);
+            }
+        }
+    }
+
+    bool MatchesHeader(std::span<const u32> snapshot) const {
+        const auto header = layout.Header();
+        return snapshot.size() == layout.words &&
+               std::ranges::equal(snapshot.first(layout.HeaderWords()),
+                                  std::span{header}.first(layout.HeaderWords()));
+    }
+
+    bool Unpack(std::span<const u32> snapshot, u8* texels) const {
+        if (!MatchesHeader(snapshot))
+            return false;
+        const auto data = snapshot.subspan(layout.HeaderWords());
+        if (texel_bytes == 16) {
+            std::memcpy(texels, data.data(), data.size_bytes());
+        } else {
+            for (std::size_t pixel = 0; pixel < data.size() / 4; ++pixel)
+                std::memcpy(texels + pixel * sizeof(u32), data.data() + pixel * 4, sizeof(u32));
+        }
+        return true;
+    }
+};
+
 // A bounded synchronous backend. Private wave and merger buffers never
 // alias guest memory. Finish before changing descriptor sets or freeing
 // temporary pipelines, including rejection paths.
@@ -1641,30 +1783,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         u32 first;
         bool written;
     };
-    struct StorageImage {
-        ImageDesc desc;
-        std::array<u32, 8> descriptor;
-        decltype(Plane::id) id;
-        u32 first, count, width, height, texel_bytes;
-    };
     std::vector<StorageBuffer> written_buffers;
-    std::vector<StorageImage> written_images;
+    std::vector<VirtualStorageImage> written_images;
     const auto overlaps_storage_buffer = [&](VAddr address, u64 size) {
         return std::ranges::any_of(written_buffers, [&](const auto& buffer) {
             return overlaps(address, size, buffer.address, buffer.bytes);
         });
-    };
-    const auto storage_image_valid = [&](const StorageImage& entry) {
-        const auto& image = texture_cache.GetImage(entry.id);
-        const auto& expected = entry.desc.info;
-        return image.backing && image.info.guest_address == expected.guest_address &&
-               image.info.guest_size == expected.guest_size && image.info.size == expected.size &&
-               image.info.resources.layers == 1 && image.info.resources.levels == 1 &&
-               image.info.num_samples == 1 && image.backing->num_samples == 1 &&
-               image.info.pixel_format == expected.pixel_format &&
-               image.backing->image.image_ci.format == expected.pixel_format &&
-               !image.info.meta_info.cmask_addr && !image.info.meta_info.fmask_addr &&
-               !image.info.meta_info.htile_addr;
     };
     struct IndirectSubdraw {
         u32 record;
@@ -2095,7 +2219,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             for (const auto& binding : prologue->images) {
                 if (!(program.write_image_mask & (1u << (binding.sgpr / 4))) ||
                     std::ranges::find(written_images, binding.descriptor,
-                                      &StorageImage::descriptor) != written_images.end())
+                                      &VirtualStorageImage::descriptor) != written_images.end())
                     continue;
                 u32 slots = 0;
                 for (const auto& alias : prologue->images) {
@@ -2105,25 +2229,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 const bool atomic = std::ranges::any_of(program.code, [slots](const auto& inst) {
                     return inst.op == V::Op::ImageAtomic2D && (slots & (1u << (inst.b / 4)));
                 });
-                const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
-                if (!sharp.Valid() || !sharp.Address() ||
-                    sharp.GetType() != AmdGpu::ImageType::Color2D || sharp.NumLayers() != 1 ||
-                    sharp.base_level || sharp.last_level || sharp.base_array || sharp.last_array ||
-                    sharp.compression_en || sharp.interlaced || sharp.color_transform ||
-                    sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
+                auto entry = VirtualStorageImage::Describe(binding.descriptor, true, atomic);
+                if (!entry || entry->layout.words >
+                                  max_bytes / sizeof(u32) - result.storage.size())
                     return false;
-                ImageDesc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_written = true});
-                const auto& info = desc.info;
-                const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
-                const bool signed_integer = info.pixel_format == vk::Format::eR32Sint;
-                const bool unsigned_integer = info.pixel_format == vk::Format::eR32Uint;
-                if ((!rgba && !signed_integer && !unsigned_integer) || (atomic && rgba) ||
-                    (rgba ? sharp.LoadSwizzle() != AmdGpu::IdentityMapping
-                          : sharp.DstSelect().r != AmdGpu::CompSwizzle::Red) ||
-                    info.props.is_depth || info.props.is_block || !info.guest_size ||
-                    !IsMapped(info.guest_address, info.guest_size) || info.num_samples != 1 ||
-                    info.resources.layers != 1 || info.resources.levels != 1 ||
-                    info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr ||
+                const auto& info = entry->desc.info;
+                if (!IsMapped(info.guest_address, info.guest_size) ||
                     overlaps_storage_image(info.guest_address, info.guest_size) ||
                     std::ranges::any_of(planes, [&](const auto& plane) {
                         return plane_overlaps(info.guest_address, info.guest_size, plane);
@@ -2140,74 +2251,40 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     if (overlaps(info.guest_address, info.guest_size, range.base_address, bytes))
                         return false;
                 }
-                for (const auto& inst : program.code) {
-                    if (inst.b >= V::ScalarRegisters || !(slots & (1u << (inst.b / 4))))
-                        continue;
-                    if (inst.op == V::Op::ImageStore2D && inst.imm != (rgba ? 15u : 1u))
-                        return false;
-                    if (inst.op == V::Op::ImageLoad2D &&
-                        ((inst.imm & (16u | 262144u)) ||
-                         (!rgba && !(inst.imm & 131072u) && (inst.imm & 15u) != 1u)))
-                        return false;
-                    if (inst.op == V::Op::ImageAtomic2D) {
-                        const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
-                        if (((fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS) &&
-                             !signed_integer) ||
-                            ((fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU) &&
-                             !unsigned_integer))
-                            return false;
-                    }
-                }
-                const u32 width = info.size.width, height = info.size.height;
-                const u64 pixels = u64{width} * height;
-                const u64 count = 2 + pixels * 4;
-                if (!pixels || width > 16384 || height > 16384 ||
-                    count > max_bytes / sizeof(u32) - result.storage.size())
+                if (std::ranges::any_of(program.code, [&](const auto& inst) {
+                        return inst.b < V::ScalarRegisters && (slots & (1u << (inst.b / 4))) &&
+                               !entry->Accepts(inst);
+                    }))
                     return false;
-                const auto id = texture_cache.FindImage(desc, true);
-                if (!id)
+                entry->id = texture_cache.FindImage(entry->desc, true);
+                if (!entry->id)
                     return false;
-                texture_cache.UpdateImage(id);
-                const u32 first = static_cast<u32>(result.storage.size());
-                auto& entry = written_images.emplace_back(
-                    StorageImage{desc, binding.descriptor, id, first, static_cast<u32>(count),
-                                 width, height, rgba ? 16u : 4u});
-                if (!storage_image_valid(entry))
+                texture_cache.UpdateImage(entry->id);
+                auto& image = texture_cache.GetImage(entry->id);
+                if (!entry->Matches(image))
                     return false;
                 GraphicsStaging read{
-                    pool, pool.Request(pixels * entry.texel_bytes, VideoCore::MemoryType::HostCached,
+                    pool, pool.Request(entry->TransferBytes(), VideoCore::MemoryType::HostCached,
                                        16, true)};
                 if (!read.ref.mapped)
                     return false;
-                auto& image = texture_cache.GetImage(id);
-                const vk::BufferImageCopy copy{.bufferOffset = read.ref.offset,
-                                               .imageSubresource = {vk::ImageAspectFlagBits::eColor,
-                                                                    0, 0, 1},
-                                               .imageExtent = {width, height, 1}};
-                runtime.DownloadImage(&image, read.ref.buffer, std::span{&copy, 1});
+                const auto copies = entry->Copies(read.ref.offset);
+                runtime.DownloadImage(&image, read.ref.buffer, copies);
                 host_read();
                 read.ref.Invalidate();
-                result.storage.resize(first + count);
-                result.storage[first] = width;
-                result.storage[first + 1] = height;
-                auto* texels = result.storage.data() + first + 2;
-                if (rgba) {
-                    std::memcpy(texels, read.ref.mapped, pixels * 16);
-                } else {
-                    for (u64 pixel = 0; pixel < pixels; ++pixel) {
-                        std::memcpy(texels + pixel * 4, read.ref.mapped + pixel * 4, sizeof(u32));
-                        texels[pixel * 4 + 3] = 1;
-                    }
-                }
+                entry->first = static_cast<u32>(result.storage.size());
+                result.storage.resize(entry->first + entry->layout.words);
+                entry->Pack(std::span{result.storage}.subspan(entry->first), read.ref.mapped);
+                written_images.push_back(std::move(*entry));
             }
         }
         for (const auto& binding : prologue->images) {
             if (const auto entry = std::ranges::find(written_images, binding.descriptor,
-                                                     &StorageImage::descriptor);
+                                                     &VirtualStorageImage::descriptor);
                 entry != written_images.end()) {
                 if (!fragment_stage)
                     return false;
-                bind_image(binding, entry->first, entry->count, true);
+                bind_image(binding, entry->first, entry->layout.words, true);
                 continue;
             }
             const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
@@ -2871,25 +2948,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<std::unique_ptr<GraphicsStaging>> storage_uploads;
     storage_uploads.reserve(written_images.size());
     for (const auto& entry : written_images) {
-        if (!storage_image_valid(entry))
+        if (!entry.Matches(texture_cache.GetImage(entry.id)))
             return false;
-        const auto data = std::span{fragment_buffers.storage}.subspan(entry.first, entry.count);
-        if (data[0] != entry.width || data[1] != entry.height)
-            return false;
-        const u64 pixels = u64{entry.width} * entry.height;
-        const u64 bytes = pixels * entry.texel_bytes;
+        const auto data = std::span{fragment_buffers.storage}.subspan(entry.first, entry.layout.words);
         storage_uploads.emplace_back(new GraphicsStaging{
-            pool, pool.Request(bytes, VideoCore::MemoryType::HostUncached, 16, true)});
+            pool, pool.Request(entry.TransferBytes(), VideoCore::MemoryType::HostUncached, 16, true)});
         const auto& upload = storage_uploads.back()->ref;
-        if (!upload.mapped)
+        if (!upload.mapped || !entry.Unpack(data, upload.mapped))
             return false;
-        const auto texels = data.subspan(2);
-        if (entry.texel_bytes == 16) {
-            std::memcpy(upload.mapped, texels.data(), bytes);
-        } else {
-            for (u64 pixel = 0; pixel < pixels; ++pixel)
-                std::memcpy(upload.mapped + pixel * 4, texels.data() + pixel * 4, sizeof(u32));
-        }
         upload.Flush();
     }
     bool changed_ms_depth = false;
@@ -3024,10 +3090,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (void)texture_cache.FindTexture(entry.id, entry.desc);
         auto& image = texture_cache.GetImage(entry.id);
         const auto& staged = storage_uploads[i]->ref;
-        const vk::BufferImageCopy copy{.bufferOffset = staged.offset,
-                                       .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                                       .imageExtent = {entry.width, entry.height, 1}};
-        runtime.UploadImage(&image, staged.buffer, std::span{&copy, 1});
+        const auto copies = entry.Copies(staged.offset);
+        runtime.UploadImage(&image, staged.buffer, copies);
         image.InvalidateSubrects();
     }
     scheduler.Finish();
@@ -3233,16 +3297,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         u64 size;
         bool padded{};
     };
-    using ImageDesc = VideoCore::TextureCache::ImageDesc;
-    struct ComputeImage {
-        ImageDesc desc;
-        std::array<u32, 8> descriptor;
-        decltype(texture_cache.FindImage(std::declval<ImageDesc&>())) id{};
-        u64 offset{};
-        u32 width{}, height{}, bpp{};
-        bool written{};
-    };
-    std::vector<ComputeImage> images;
+    std::vector<VirtualStorageImage> images;
     struct Range {
         VAddr address;
         VAddr end;
@@ -3312,19 +3367,10 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             static_cast<u32>((range->offset + resource.address - range->address) / 4);
         resource.binding.scalar_readable = !scalar_memory && !range->written;
     }
-    // Canonical nonarray storage images. Keep raw-buffer and image
-    // snapshots disjoint; the guest cache is committed only after all
-    // workgroups complete. Larger image formats use the native path.
     const auto overlap = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
     };
     for (const auto& [sgpr, words] : capture.images) {
-        const auto sharp = std::bit_cast<AmdGpu::Image>(words);
-        if (!sharp.Valid() || !sharp.Address() || sharp.GetType() != AmdGpu::ImageType::Color2D ||
-            sharp.NumLayers() != 1 || sharp.base_level || sharp.last_level || sharp.base_array ||
-            sharp.last_array || sharp.compression_en || sharp.interlaced || sharp.color_transform ||
-            sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
-            return false;
         u32 aliased_slots = 0;
         for (const auto& alias : capture.images) {
             if (alias.descriptor == words)
@@ -3335,62 +3381,37 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const bool atomic = std::ranges::any_of(compiled.code, [aliased_slots](const auto& inst) {
             return inst.op == V::Op::ImageAtomic2D && (aliased_slots & (1u << (inst.b / 4)));
         });
-        ImageDesc desc(sharp,
-                       Shader::ImageResource{.is_atomic = atomic, .is_written = image_written});
-        const auto& info = desc.info;
-        const bool rgba = info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
-        const bool integer =
-            info.pixel_format == vk::Format::eR32Uint || info.pixel_format == vk::Format::eR32Sint;
-        if ((!rgba && !integer) || (atomic && !integer) ||
-            (rgba ? sharp.LoadSwizzle() != AmdGpu::IdentityMapping
-                  : sharp.DstSelect().r != AmdGpu::CompSwizzle::Red) || info.props.is_depth ||
-            info.props.is_block || !info.guest_size ||
-            !IsMapped(info.guest_address, info.guest_size) || info.num_samples != 1 ||
-            info.resources.layers != 1 || info.resources.levels != 1 || info.meta_info.cmask_addr ||
-            info.meta_info.fmask_addr || info.meta_info.htile_addr)
+        auto entry = VirtualStorageImage::Describe(words, image_written, atomic);
+        if (!entry)
+            return false;
+        const auto& info = entry->desc.info;
+        if (!IsMapped(info.guest_address, info.guest_size))
             return false;
         for (const auto& range : merged)
             if (overlap(info.guest_address, info.guest_size, range.address,
                         range.end - range.address))
                 return false;
-        const auto existing = std::ranges::find(images, words, &ComputeImage::descriptor);
+        const auto existing = std::ranges::find(images, words, &VirtualStorageImage::descriptor);
         for (auto previous = images.begin(); previous != images.end(); ++previous)
             if (previous != existing &&
                 overlap(info.guest_address, info.guest_size, previous->desc.info.guest_address,
                         previous->desc.info.guest_size))
                 return false;
-        for (const auto& inst : compiled.code) {
-            if (inst.b != sgpr)
-                continue;
-            if (inst.op == V::Op::ImageStore2D && inst.imm != (rgba ? 15u : 1u))
-                return false;
-            if (inst.op == V::Op::ImageLoad2D && integer &&
-                ((inst.imm & 16u) || (!(inst.imm & 131072u) && (inst.imm & 15u) != 1u)))
-                return false;
-            if (inst.op == V::Op::ImageAtomic2D) {
-                const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
-                if ((fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS) &&
-                    info.pixel_format != vk::Format::eR32Sint)
-                    return false;
-                if ((fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU) &&
-                    info.pixel_format != vk::Format::eR32Uint)
-                    return false;
-            }
-        }
-        const u32 width = info.size.width, height = info.size.height;
-        const u64 pixels = u64{width} * height;
-        if (!pixels || width > 16384 || height > 16384)
+        if (std::ranges::any_of(compiled.code, [&](const auto& inst) {
+                return inst.b == sgpr && !entry->Accepts(inst);
+            }))
             return false;
-        const u32 count = static_cast<u32>(2 + pixels * 4);
+        const u32 count = entry->layout.words;
         u32 first;
         if (existing != images.end()) {
-            first = static_cast<u32>(existing->offset / sizeof(u32));
+            first = existing->first;
         } else {
             const u64 image_bytes = u64{count} * sizeof(u32);
             if (image_bytes > max_buffer_bytes - bytes)
                 return false;
             first = static_cast<u32>(bytes / sizeof(u32));
-            images.push_back({desc, words, {}, bytes, width, height, rgba ? 16u : 4u, image_written});
+            entry->first = first;
+            images.push_back(std::move(*entry));
             bytes += image_bytes;
         }
         std::array<u32, 4> low{}, high{};
@@ -3552,32 +3573,16 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return false;
         texture_cache.UpdateImage(entry.id);
     }
-    const auto image_valid = [&](const ComputeImage& entry) {
-        const auto& image = texture_cache.GetImage(entry.id);
-        const auto& expected = entry.desc.info;
-        return image.backing && image.info.guest_address == expected.guest_address &&
-               image.info.guest_size == expected.guest_size && image.info.size == expected.size &&
-               image.info.resources.levels == 1 && image.info.resources.layers == 1 &&
-               image.info.num_samples == 1 && image.backing->num_samples == 1 &&
-               image.info.pixel_format == expected.pixel_format &&
-               image.backing->image.image_ci.format == expected.pixel_format &&
-               !image.info.meta_info.cmask_addr && !image.info.meta_info.fmask_addr &&
-               !image.info.meta_info.htile_addr;
-    };
     for (const auto& entry : images) {
-        if (!image_valid(entry))
-            return false;
         auto& image = texture_cache.GetImage(entry.id);
-        const u64 pixels = u64{entry.width} * entry.height;
+        if (!entry.Matches(image))
+            return false;
         GraphicsStaging read{
-            pool, pool.Request(pixels * entry.bpp, VideoCore::MemoryType::HostCached, 16, true)};
+            pool, pool.Request(entry.TransferBytes(), VideoCore::MemoryType::HostCached, 16, true)};
         if (!read.ref.mapped)
             return false;
-        const vk::BufferImageCopy copy{
-            .bufferOffset = read.ref.offset,
-            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .imageExtent = {entry.width, entry.height, 1}};
-        runtime.DownloadImage(&image, read.ref.buffer, std::span{&copy, 1});
+        const auto copies = entry.Copies(read.ref.offset);
+        runtime.DownloadImage(&image, read.ref.buffer, copies);
         const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
                                          .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
                                          .dstStageMask = vk::PipelineStageFlagBits2::eHost,
@@ -3586,19 +3591,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         scheduler.Finish();
         read.ref.Invalidate();
-        auto* dest = state.mapped + resource_offset + entry.offset;
-        const std::array<u32, 2> header{entry.width, entry.height};
-        std::memcpy(dest, header.data(), sizeof(header));
-        dest += sizeof(header);
-        if (entry.bpp == 16) {
-            std::memcpy(dest, read.ref.mapped, pixels * 16);
-        } else {
-            for (u64 i = 0; i < pixels; ++i) {
-                std::array<u32, 4> texel{0, 0, 0, 1};
-                std::memcpy(texel.data(), read.ref.mapped + i * 4, 4);
-                std::memcpy(dest + i * 16, texel.data(), sizeof(texel));
-            }
-        }
+        auto* dest = reinterpret_cast<u32*>(state.mapped + resource_offset) + entry.first;
+        entry.Pack({dest, entry.layout.words}, read.ref.mapped);
     }
     program.Flush();
     state.Flush();
@@ -3727,27 +3721,19 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     std::vector<std::unique_ptr<GraphicsStaging>> image_uploads(images.size());
     for (u32 i = 0; i < images.size(); ++i) {
         const auto& entry = images[i];
-        if (!image_valid(entry))
+        if (!entry.Matches(texture_cache.GetImage(entry.id)))
             return false;
-        const auto* src = state.mapped + resource_offset + entry.offset;
-        std::array<u32, 2> header{};
-        std::memcpy(header.data(), src, sizeof(header));
-        if (header[0] != entry.width || header[1] != entry.height)
+        const auto* src = reinterpret_cast<const u32*>(state.mapped + resource_offset) + entry.first;
+        const std::span snapshot{src, entry.layout.words};
+        if (!entry.MatchesHeader(snapshot))
             return false;
         if (!entry.written)
             continue;
-        src += sizeof(header);
-        const u64 pixels = u64{entry.width} * entry.height;
         image_uploads[i].reset(new GraphicsStaging{
-            pool, pool.Request(pixels * entry.bpp, VideoCore::MemoryType::HostUncached, 16, true)});
+            pool, pool.Request(entry.TransferBytes(), VideoCore::MemoryType::HostUncached, 16, true)});
         const auto& upload = image_uploads[i]->ref;
-        if (!upload.mapped)
+        if (!upload.mapped || !entry.Unpack(snapshot, upload.mapped))
             return false;
-        if (entry.bpp == 16)
-            std::memcpy(upload.mapped, src, pixels * 16);
-        else
-            for (u64 j = 0; j < pixels; ++j)
-                std::memcpy(upload.mapped + j * 4, src + j * 16, 4);
         upload.Flush();
     }
     for (const auto& range : merged) {
@@ -3782,11 +3768,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         (void)texture_cache.FindTexture(entry.id, entry.desc);
         auto& image = texture_cache.GetImage(entry.id);
         const auto& upload = image_uploads[i]->ref;
-        const vk::BufferImageCopy copy{
-            .bufferOffset = upload.offset,
-            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .imageExtent = {entry.width, entry.height, 1}};
-        runtime.UploadImage(&image, upload.buffer, std::span{&copy, 1});
+        const auto copies = entry.Copies(upload.offset);
+        runtime.UploadImage(&image, upload.buffer, copies);
         image.InvalidateSubrects();
     }
     DebugState.IncDispatch();
