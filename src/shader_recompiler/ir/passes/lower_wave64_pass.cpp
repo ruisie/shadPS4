@@ -164,15 +164,9 @@ static bool IsEntireProgramUniform(const IR::Program& program, bool single_guest
             case IR::Opcode::Ballot:
             case IR::Opcode::GroupAny:
             case IR::Opcode::ReadFirstLane:
-            case IR::Opcode::GroupIAdd32:
-            case IR::Opcode::GroupSMin32:
-            case IR::Opcode::GroupUMin32:
-            case IR::Opcode::GroupSMax32:
-            case IR::Opcode::GroupUMax32:
-            case IR::Opcode::GroupBitwiseAnd32:
-            case IR::Opcode::GroupBitwiseOr32:
-            case IR::Opcode::GroupBitwiseXor32:
-                // Their result is uniform over the complete guest wave.
+                // These collectives are explicitly lowered across the entire
+                // logical wave; native subgroup reductions are not admitted
+                // by this proof when the host width is smaller than 64.
                 continue;
             case IR::Opcode::ReadLane:
                 // The data may differ by lane; the selected lane must not.
