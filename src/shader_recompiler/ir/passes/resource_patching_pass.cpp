@@ -599,6 +599,13 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         buffer.used_types |= IR::Type::U64;
         inst.ReplaceUsesWith(ir.BufferAtomicXor(handle, address_qwords, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicSwap32:
+        inst.ReplaceUsesWith(ir.BufferAtomicSwap(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicSwap64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicSwap(handle, address_qwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicCmpSwap32:
         // Args are (address, value, cmp_value)
         inst.ReplaceUsesWith(
