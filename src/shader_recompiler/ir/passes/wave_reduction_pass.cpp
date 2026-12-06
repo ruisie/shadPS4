@@ -407,8 +407,8 @@ void WaveReductionPass(IR::Program& program, const Profile& profile) {
         return;
     }
     // Other reductions require the original full wave and its EXEC proof.
-    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size != WaveSize ||
-        !profile.supports_compute_subgroup_arithmetic) {
+    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 0 ||
+        (profile.subgroup_size == WaveSize && !profile.supports_compute_subgroup_arithmetic)) {
         return;
     }
     const WholeWaveRegions regions = FindWholeWaveRegions(program);
