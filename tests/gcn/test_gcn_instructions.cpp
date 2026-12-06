@@ -1406,6 +1406,40 @@ TEST(NativeShaderAdmission, LdsPackedSubwordOwnership) {
     }
 }
 
+TEST(NativeShaderAdmission, LdsWideBitwiseAddresses) {
+    using namespace Shader;
+    for (const auto opcode : {OpcodeVOP2::V_XOR_B32, OpcodeVOP2::V_AND_B32, OpcodeVOP2::V_OR_B32}) {
+        SCOPED_TRACE(static_cast<u32>(opcode));
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.props.num_allocated_vgprs = 16;
+        runtime.hw.cs.workgroup_size = {64, 1, 1};
+        runtime.hw.cs.shared_memory_size = 1024;
+        const Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.EmitPrologue(block);
+        const std::array<u64, 4> raw{
+            SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::ConstNeg1).Get(),
+            VOP2(opcode, VOperand8::V4, SOperand9::Const1, VOperand8::V0).Get(),
+            VOP2(OpcodeVOP2::V_LSHLREV_B32, VOperand8::V4, SOperand9::Const4, VOperand8::V4).Get(),
+            EncodeDs(OpcodeDS::DS_WRITE_B128, 8, 0, 0),
+        };
+        Gcn::GcnDecodeContext decoder;
+        for (const u64 value : raw) {
+            const std::array words{static_cast<u32>(value), static_cast<u32>(value >> 32)};
+            Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+            translator.TranslateInstruction(decoder.decodeInstruction(slice));
+        }
+        translator.ValidateLdsAccesses(std::span{&block, 1});
+        EXPECT_EQ(info.translation_failed, opcode != OpcodeVOP2::V_XOR_B32);
+    }
+}
+
 TEST(NativeShaderAdmission, LdsWideControlFlow) {
     using namespace Shader;
     // Definitions in the first block, address calculation in the second,

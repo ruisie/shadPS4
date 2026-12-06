@@ -633,13 +633,16 @@ write kills its previous fact unless the value is unchanged. Relative writes
 kill VGPR facts. Pre-SSA temporary facts stay local to their block.
 
 Addresses may be exact nonnegative affine expressions over local invocation
-coordinates with checked 32-bit addition, constant scaling and shifts.
+coordinates with checked 32-bit addition, constant scaling and shifts. For up
+to 1024 invocations, the analysis also evaluates exact per-coordinate tables
+for bitwise AND/OR/XOR and nonconstant products. It rejects arithmetic
+overflow and checks sorted address spans for overlap when a table is used.
 Require a constant M0, 16-byte alignment for the entire coordinate domain,
 full-span bounds against both M0 and the allocation, and a register tuple
 inside the known allocation. For stores, sort the active coordinate axes by
 stride and require each stride to separate the entire lower-stride span.
 A failed proof stops native compilation before the IR is optimized or emitted.
-Nonlinear and loop-variant expressions, branches back to the entry prologue,
+Unmodeled and loop-variant expressions, branches back to the entry prologue,
 allocation-edge behavior and unverified misaligned transactions still need
 separate handling. GDS and graphics retain separate execution contracts.
 
@@ -651,7 +654,7 @@ entire host dword must fit in both bounds. With one invocation the translator
 uses a typed U32 load and bitfield extraction or insertion.
 
 With multiple invocations, the restricted packed path requires every LDS
-access in the shader to use this lowering. Enumerate the exact affine address
+access in the shader to use this lowering. Enumerate the exact address
 for each invocation and track access to each guest byte across all sites.
 Reads may share bytes. A byte that is written must have only one accessing
 invocation, even across branches or iterations. The host uses atomic AND

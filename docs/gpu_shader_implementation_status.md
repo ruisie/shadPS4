@@ -503,14 +503,16 @@ both the workgroup allocation and M0. The executors check every active
 lane and all bytes before writing LDS or destination VGPRs. ABI 87 adds
 these widths to the lane-private fragment profile. Native Compute now has a
 restricted typed-IR lowering for all four forms: the pre-SSA CFG must prove a
-nonwrapping affine address over local invocation coordinates and a constant M0. The full span must fit the known allocation and 16-byte alignment.
+nonwrapping address over local invocation coordinates and a constant M0. The full span must fit the known allocation and 16-byte alignment.
 Multi-invocation stores additionally require disjoint spans across the
 workgroup. The translator rejects unproven addresses, graphics, GDS and
 out-of-allocation VGPR tuples. Scalar register copies may establish M0.
 The CFG proof merges equal incoming facts and revisits loop headers until
 facts stabilize. The admission tests cover conditional joins and loop
-backedges with both invariant and differing M0 values. Nonlinear and
-loop-variant expressions remain outside this proof. Native Vulkan
+backedges with both invariant and differing M0 values. The proof also
+evaluates bounded exact tables for selected nonlinear expressions. The
+CPU admission tests accept an XOR lane permutation and reject overlapping
+AND/OR patterns. Loop-variant or unresolved addresses remain outside admission. Native Vulkan
 round-trip tests are authored.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 

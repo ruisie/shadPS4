@@ -5,9 +5,11 @@
 #include <bit>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "common/logging/log.h"
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -426,19 +428,39 @@ namespace {
 
 using Dimensions = std::array<u32, 3>;
 
-// Exact nonnegative affine expression over the local invocation coordinates.
-// Unknown, nonlinear and wrapping expressions never become address proofs.
-struct AffineLdsAddress {
+struct LdsAddress {
     u32 base{};
     std::array<u32, 3> stride{};
+    std::shared_ptr<const std::vector<u32>> table{};
 
-    bool operator==(const AffineLdsAddress&) const = default;
+    bool operator==(const LdsAddress& other) const {
+        if (table && other.table) {
+            return table == other.table || *table == *other.table;
+        }
+        return !table && !other.table && base == other.base && stride == other.stride;
+    }
 
     bool Uniform() const {
-        return std::ranges::all_of(stride, [](u32 value) { return value == 0; });
+        return !table && std::ranges::all_of(stride, [](u32 value) { return value == 0; });
+    }
+
+    u32 At(u32 x, u32 y, u32 z, const Dimensions& dims) const {
+        if (table) {
+            return (*table)[(z * dims[1] + y) * dims[0] + x];
+        }
+        return base + x * stride[0] + y * stride[1] + z * stride[2];
+    }
+
+    bool Aligned(u32 alignment) const {
+        const auto aligned = [alignment](u32 value) { return value % alignment == 0; };
+        return table ? std::ranges::all_of(*table, aligned)
+                     : aligned(base) && std::ranges::all_of(stride, aligned);
     }
 
     std::optional<u32> Maximum(const Dimensions& dims) const {
+        if (table) {
+            return std::ranges::max(*table);
+        }
         u32 maximum = base;
         for (u32 i = 0; i < dims.size(); ++i) {
             if (!dims[i]) {
@@ -454,6 +476,12 @@ struct AffineLdsAddress {
     }
 
     bool Disjoint(const Dimensions& dims, u32 bytes) const {
+        if (table) {
+            auto sorted = *table;
+            std::ranges::sort(sorted);
+            return std::ranges::adjacent_find(
+                       sorted, [bytes](u32 lo, u32 hi) { return hi - lo < bytes; }) == sorted.end();
+        }
         // From the smallest to largest stride, each dimension must separate
         // the complete span of all lower-stride coordinates.
         std::array<std::pair<u32, u32>, 3> axes{};
@@ -475,15 +503,47 @@ struct AffineLdsAddress {
     }
 };
 
-using AddressFact = std::optional<AffineLdsAddress>;
+using AddressFact = std::optional<LdsAddress>;
 
-AddressFact AddAddress(const AffineLdsAddress& a, const AffineLdsAddress& b,
-                       const Dimensions& dims) {
+constexpr u32 MaxLdsAnalysisInvocations = 1024;
+
+template <typename Evaluate>
+AddressFact EnumerateLdsAddress(const Dimensions& dims, Evaluate&& eval) {
+    if (u64{dims[0]} * dims[1] > MaxLdsAnalysisInvocations / dims[2]) {
+        return std::nullopt;
+    }
+    std::vector<u32> addresses;
+    addresses.reserve(dims[0] * dims[1] * dims[2]);
+    for (u32 z = 0; z < dims[2]; ++z) {
+        for (u32 y = 0; y < dims[1]; ++y) {
+            for (u32 x = 0; x < dims[0]; ++x) {
+                const std::optional<u32> address = eval(x, y, z);
+                if (!address) {
+                    return std::nullopt;
+                }
+                addresses.push_back(*address);
+            }
+        }
+    }
+    const u32 first = addresses.front();
+    if (std::ranges::all_of(addresses, [first](u32 address) { return address == first; })) {
+        return LdsAddress{.base = first};
+    }
+    return LdsAddress{.table = std::make_shared<const std::vector<u32>>(std::move(addresses))};
+}
+
+AddressFact AddAddress(const LdsAddress& a, const LdsAddress& b, const Dimensions& dims) {
     constexpr u32 max = std::numeric_limits<u32>::max();
+    if (a.table || b.table) {
+        return EnumerateLdsAddress(dims, [&](u32 x, u32 y, u32 z) -> std::optional<u32> {
+            const u32 left = a.At(x, y, z, dims), right = b.At(x, y, z, dims);
+            return right > max - left ? std::nullopt : std::optional{left + right};
+        });
+    }
     if (b.base > max - a.base) {
         return std::nullopt;
     }
-    AffineLdsAddress result{a.base + b.base};
+    LdsAddress result{.base = a.base + b.base};
     for (u32 i = 0; i < dims.size(); ++i) {
         if (b.stride[i] > max - a.stride[i]) {
             return std::nullopt;
@@ -493,12 +553,18 @@ AddressFact AddAddress(const AffineLdsAddress& a, const AffineLdsAddress& b,
     return result.Maximum(dims) ? AddressFact{result} : std::nullopt;
 }
 
-AddressFact ScaleAddress(const AffineLdsAddress& a, u32 factor, const Dimensions& dims) {
+AddressFact ScaleAddress(const LdsAddress& a, u32 factor, const Dimensions& dims) {
     constexpr u32 max = std::numeric_limits<u32>::max();
+    if (a.table) {
+        return EnumerateLdsAddress(dims, [&](u32 x, u32 y, u32 z) -> std::optional<u32> {
+            const u64 scaled = u64{a.At(x, y, z, dims)} * factor;
+            return scaled > max ? std::nullopt : std::optional{static_cast<u32>(scaled)};
+        });
+    }
     if (u64{a.base} * factor > max) {
         return std::nullopt;
     }
-    AffineLdsAddress result{a.base * factor};
+    LdsAddress result{.base = a.base * factor};
     for (u32 i = 0; i < dims.size(); ++i) {
         if (u64{a.stride[i]} * factor > max) {
             return std::nullopt;
@@ -543,15 +609,13 @@ struct LdsByteAccess {
     bool write{};
 };
 
-bool ProvePackedLdsAccess(std::unordered_map<u32, LdsByteAccess>& bytes,
-                          const AffineLdsAddress& address, const Dimensions& dims, u32 size,
-                          bool store) {
+bool ProvePackedLdsAccess(std::unordered_map<u32, LdsByteAccess>& bytes, const LdsAddress& address,
+                          const Dimensions& dims, u32 size, bool store) {
     u32 invocation = 0;
     for (u32 z = 0; z < dims[2]; ++z) {
         for (u32 y = 0; y < dims[1]; ++y) {
             for (u32 x = 0; x < dims[0]; ++x, ++invocation) {
-                const u32 first = address.base + x * address.stride[0] + y * address.stride[1] +
-                                  z * address.stride[2];
+                const u32 first = address.At(x, y, z, dims);
                 for (u32 offset = 0; offset < size; ++offset) {
                     auto& access = bytes.try_emplace(first + offset, invocation).first->second;
                     access.multiple_invocations |= access.first_invocation != invocation;
@@ -569,17 +633,17 @@ bool ProvePackedLdsAccess(std::unordered_map<u32, LdsByteAccess>& bytes,
 template <typename Observe>
 LdsRegisters AnalyzeLdsBlock(const IR::Block& block, LdsRegisters state, const Dimensions& dims,
                              Observe&& observe) {
-    std::unordered_map<const IR::Inst*, AffineLdsAddress> values;
+    std::unordered_map<const IR::Inst*, LdsAddress> values;
     const auto lookup = [&](const IR::Value& value) -> AddressFact {
         if (const auto* inst = value.TryInst()) {
             const auto it = values.find(inst);
             return it == values.end() ? std::nullopt : AddressFact{it->second};
         }
         if (value.Type() == IR::Type::U32) {
-            return AffineLdsAddress{value.U32()};
+            return LdsAddress{.base = value.U32()};
         }
         if (value.Type() == IR::Type::F32) {
-            return AffineLdsAddress{std::bit_cast<u32>(value.F32())};
+            return LdsAddress{.base = std::bit_cast<u32>(value.F32())};
         }
         return std::nullopt;
     };
@@ -597,7 +661,7 @@ LdsRegisters AnalyzeLdsBlock(const IR::Block& block, LdsRegisters state, const D
         }
         case IR::Opcode::GetM0:
             if (state.m0) {
-                fact = AffineLdsAddress{*state.m0};
+                fact = LdsAddress{.base = *state.m0};
             }
             break;
         case IR::Opcode::GetVectorRegister:
@@ -616,7 +680,7 @@ LdsRegisters AnalyzeLdsBlock(const IR::Block& block, LdsRegisters state, const D
         case IR::Opcode::GetAttributeU32:
             if (inst.Arg(0).Attribute() == IR::Attribute::LocalInvocationId &&
                 inst.Arg(1).IsImmediate() && inst.Arg(1).U32() < dims.size()) {
-                AffineLdsAddress local{};
+                LdsAddress local{};
                 const u32 axis = inst.Arg(1).U32();
                 local.stride[axis] = dims[axis] > 1 ? 1 : 0;
                 fact = local;
@@ -629,7 +693,9 @@ LdsRegisters AnalyzeLdsBlock(const IR::Block& block, LdsRegisters state, const D
         case IR::Opcode::IAdd32:
         case IR::Opcode::IMul32:
         case IR::Opcode::ShiftLeftLogical32:
-        case IR::Opcode::BitwiseAnd32: {
+        case IR::Opcode::BitwiseAnd32:
+        case IR::Opcode::BitwiseOr32:
+        case IR::Opcode::BitwiseXor32: {
             const auto a = lookup(inst.Arg(0));
             const auto b = lookup(inst.Arg(1));
             if (!a || !b) {
@@ -642,13 +708,34 @@ LdsRegisters AnalyzeLdsBlock(const IR::Block& block, LdsRegisters state, const D
                     fact = ScaleAddress(*b, a->base, dims);
                 } else if (b->Uniform()) {
                     fact = ScaleAddress(*a, b->base, dims);
+                } else {
+                    fact =
+                        EnumerateLdsAddress(dims, [&](u32 x, u32 y, u32 z) -> std::optional<u32> {
+                            const u64 product = u64{a->At(x, y, z, dims)} * b->At(x, y, z, dims);
+                            if (product > std::numeric_limits<u32>::max()) {
+                                return std::nullopt;
+                            }
+                            return static_cast<u32>(product);
+                        });
                 }
             } else if (inst.GetOpcode() == IR::Opcode::ShiftLeftLogical32) {
                 if (b->Uniform() && b->base < 32) {
                     fact = ScaleAddress(*a, 1u << b->base, dims);
                 }
-            } else if (a->Uniform() && b->Uniform()) {
-                fact = AffineLdsAddress{a->base & b->base};
+            } else {
+                const auto bitwise = [op = inst.GetOpcode()](u32 lhs, u32 rhs) {
+                    if (op == IR::Opcode::BitwiseAnd32) {
+                        return lhs & rhs;
+                    }
+                    return op == IR::Opcode::BitwiseOr32 ? lhs | rhs : lhs ^ rhs;
+                };
+                if (a->Uniform() && b->Uniform()) {
+                    fact = LdsAddress{.base = bitwise(a->base, b->base)};
+                } else {
+                    fact = EnumerateLdsAddress(dims, [&](u32 x, u32 y, u32 z) {
+                        return bitwise(a->At(x, y, z, dims), b->At(x, y, z, dims));
+                    });
+                }
             }
             break;
         }
@@ -698,7 +785,7 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
     const auto narrow =
         std::ranges::find_if(lds_accesses, [](const auto& access) { return access.size < 4; });
     const bool packed = dims != Dimensions{1, 1, 1} && narrow != lds_accesses.end();
-    if (packed && (has_other_lds || u64{dims[0]} * dims[1] > 1024u / dims[2])) {
+    if (packed && (has_other_lds || u64{dims[0]} * dims[1] > MaxLdsAnalysisInvocations / dims[2])) {
         return reject(*narrow);
     }
 
@@ -742,13 +829,12 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
                 if (!address || !m0 || (*m0 > 0xffffu && *m0 != 0xffffffffu)) {
                     return reject(access);
                 }
-                const auto effective = AddAddress(*address, AffineLdsAddress{access.offset}, dims);
+                const auto effective =
+                    AddAddress(*address, LdsAddress{.base = access.offset}, dims);
                 const u32 alignment = access.size < 4 ? access.size : 16;
                 const u32 limit = *m0 == 0xffffffffu ? cs.shared_memory_size
                                                      : std::min(cs.shared_memory_size, *m0);
-                if (!effective || effective->base % alignment != 0 ||
-                    std::ranges::any_of(effective->stride,
-                                        [&](u32 step) { return step % alignment != 0; })) {
+                if (!effective || !effective->Aligned(alignment)) {
                     return reject(access);
                 }
                 const u32 maximum = *effective->Maximum(dims);
