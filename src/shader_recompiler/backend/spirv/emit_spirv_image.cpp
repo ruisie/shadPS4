@@ -276,12 +276,19 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     }
 }
 
+Id EmitImageQueryLodRaw(EmitContext&, IR::Inst*, u32, Id, Id) {
+    UNREACHABLE_MSG("Unpatched image LOD query");
+}
+
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-    const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+    // Coordinates omit array layers; the 1D image has been lowered to 2D.
+    const auto fixed_coords = texture.view_type == AmdGpu::ImageType::Color1D ||
+                              texture.view_type == AmdGpu::ImageType::Color1DArray
+        ? ctx.OpCompositeConstruct(ctx.F32[2], coords, ctx.f32_zero_value) : coords;
     return ctx.OpImageQueryLod(ctx.F32[2], sampled_image, fixed_coords);
 }
 
