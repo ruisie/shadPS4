@@ -500,6 +500,10 @@ public:
     }
 
     /// Returns whether shaderStorageImageMultisample is supported.
+    bool IsShaderResourceMinLodSupported() const {
+        return features.shaderResourceMinLod;
+    }
+
     bool IsMultisampleStorageImageSupported() const {
         return features.shaderStorageImageMultisample;
     }
