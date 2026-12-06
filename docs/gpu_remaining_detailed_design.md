@@ -505,9 +505,14 @@ flag-free VOP1/VOP2 operations use a logical 64-lane source snapshot, quad/row/
 wave permutations and row/bank masks. Inactive, out-of-range and bound-control
 behavior are explicit; FI and flag-writing operations are rejected. SDWA
 extracts byte/word fields, applies supported sign extension, and implements
-PAD, SEXT and PRESERVE for selected flag-free integer operations.
-Unsupported modifiers, float/flag-writing forms and unknown encodings reject
-rather than silently execute a plain instruction.
+PAD, SEXT and PRESERVE for selected flag-free integer operations. ABI 77
+also accepts finite FP32 add, subtract, reverse subtract and multiply with
+full-dword selectors, source ABS/NEG and the stage FP32 mode. FP32
+sub-dword selectors, output modifiers, flag-writing forms and unknown
+encodings still reject. A compiled DPP or SDWA operation can select normal
+virtual Compute on hosts without the native Wave64 and int64-atomic path,
+subject to the existing dispatch admission and resource checks.
+See [AMD's GCN SDWA instruction format](https://gpuopen.com/download/GDC2017-Advanced-Shader-Programming-On-GCN.pdf#page=66).
 
 Capture all DPP controls on sparse EXEC and partial waves, especially lanes
 31/32 and 63, bound-control behavior, inactive sources, row/bank masking and

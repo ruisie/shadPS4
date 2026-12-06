@@ -51,6 +51,13 @@ inline bool Plain(const Gcn::InstOperand& op) {
            op.sdwa_sel == Gcn::SdwaSelector::Invalid && !op.dpp && !op.sdwa;
 }
 
+inline Word TakeFloatSignModifier(Gcn::InstOperand& operand) {
+    const Word modifier = Word(operand.input_modifier.abs) | (Word(operand.input_modifier.neg) << 1);
+    operand.input_modifier.abs = false;
+    operand.input_modifier.neg = false;
+    return modifier;
+}
+
 inline bool Scalar(const Gcn::InstOperand& op) {
     return Plain(op) && op.field == Gcn::OperandField::ScalarGPR && op.code <= Gcn::ScalarGPRMax;
 }
@@ -434,16 +441,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         Instruction op{};
         if(a.sdwa){
             const auto fn=DecodeModifierFunction(inst.opcode);
-            if(!fn||ModifierFloat(*fn)||
+            if(!fn||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
             const bool unary=ModifierUnary(*fn);
+            const bool floating = ModifierFloat(*fn);
             auto x=a,y=b,z=dst;
             const Word s0=static_cast<Word>(x.sdwa_sel),
                 s1=unary?6u:static_cast<Word>(y.sdwa_sel),
                 ds=static_cast<Word>(z.sdwa_sel),unused=static_cast<Word>(z.sdwa_dst);
             if(s0>6||s1>6||ds>6||unused>2)return bad();
             const bool sx=x.input_modifier.sext,sy=!unary&&y.input_modifier.sext;
+            if (floating && (!fp32_mode || *fp32_mode > 15 || s0 != 6 || s1 != 6 || ds != 6 ||
+                             sx || sy))
+                return bad();
+            const Word mod0 = floating ? TakeFloatSignModifier(x) : 0;
+            const Word mod1 = floating ? TakeFloatSignModifier(y) : 0;
             const auto clear=[](Gcn::InstOperand& src){
                 src.sdwa=false;
                 src.sdwa_sel=Gcn::SdwaSelector::Invalid;
@@ -458,7 +471,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op={Op::SdwaAlu,z.code,lhs->value,rhs->value,
                 static_cast<Mask>(*fn)|(static_cast<Mask>(lhs->kind)<<5)|
                 (static_cast<Mask>(rhs->kind)<<7)|(Mask{s0}<<9)|(Mask{s1}<<12)|
-                (Mask{ds}<<15)|(Mask{sx}<<18)|(Mask{sy}<<19)|(Mask{unused}<<20)};
+                (Mask{ds}<<15)|(Mask{sx}<<18)|(Mask{sy}<<19)|(Mask{unused}<<20)|
+                (Mask{floating ? *fp32_mode : 0u}<<22)|(Mask{mod0}<<26)|(Mask{mod1}<<28)};
             result.code.push_back(op);
             continue;
         }
@@ -471,12 +485,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool floating=ModifierFloat(*fn);
             if(floating&&(!fp32_mode||*fp32_mode>15))return bad();
             auto x=a,y=b;x.dpp.reset();
-            const auto mod=[](Gcn::InstOperand& src) {
-                const Word result=Word(src.input_modifier.abs)|(Word(src.input_modifier.neg)<<1);
-                src.input_modifier.abs=false;src.input_modifier.neg=false;
-                return result;
-            };
-            const Word m0=mod(x),m1=ModifierUnary(*fn)?0:mod(y);
+            const Word m0 = TakeFloatSignModifier(x),
+                       m1 = ModifierUnary(*fn) ? 0 : TakeFloatSignModifier(y);
             if(!Vector(x)||(!ModifierUnary(*fn)&&!Vector(y))||(!floating&&(m0||m1)))return bad();
             op={Op::DppAlu,dst.code,x.code,ModifierUnary(*fn)?0u:y.code,
                 Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|

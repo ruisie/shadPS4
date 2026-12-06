@@ -2359,21 +2359,33 @@ uint step_wave(uint w) {
         uint f=imm.x&31u,ka=(imm.x>>5u)&3u,kb=(imm.x>>7u)&3u,
              s0=(imm.x>>9u)&7u,s1=(imm.x>>12u)&7u,ds=(imm.x>>15u)&7u,
              unused=(imm.x>>20u)&3u;
+        uint mode = (imm.x >> 22u) & 15u, m0 = (imm.x >> 26u) & 3u,
+             m1 = (imm.x >> 28u) & 3u;
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
-        if(imm.y!=0u||imm.x>=(1u<<22u)||f>20u||modifier_float(f)||dst>=256u||
+        bool floating = modifier_float(f);
+        if(imm.y!=0u||imm.x>=(1u<<30u)||f>20u||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
-           !valid_operand(kb,b,true)||(unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
+           !valid_operand(kb,b,true)||
+           (floating ? s0 != 6u || s1 != 6u || ds != 6u || sx || sy :
+                       mode != 0u || m0 != 0u || m1 != 0u) ||
+           (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||
            (!unary&&!defined_operand(base,kb,b,exec_mask))||
            (preserve&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
-        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
-            uint x=sdwa_read(read_operand(base,ka,a,lane,exec_mask),s0,sx);
-            uint y=unary?0u:sdwa_read(read_operand(base,kb,b,lane,exec_mask),s1,sy);
-            uint old_value=preserve?read_v(base,dst,lane):0u;
-            write_v(base,dst,lane,sdwa_write(old_value,modifier_eval(f,x,y,0u),ds,unused));
+        uint values[64];
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(exec_mask, lane)) continue;
+            uint x = modifier_input(sdwa_read(read_operand(base, ka, a, lane, exec_mask), s0, sx), m0);
+            uint y = unary ? 0u :
+                modifier_input(sdwa_read(read_operand(base, kb, b, lane, exec_mask), s1, sy), m1);
+            if (floating && (!fp_finite(x) || !fp_finite(y))) return UNDEFINED_INPUT;
+            uint old_value = preserve ? read_v(base, dst, lane) : 0u;
+            values[lane] = sdwa_write(old_value, modifier_eval(f, x, y, mode), ds, unused);
         }
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(exec_mask, lane)) write_v(base, dst, lane, values[lane]);
         break;
     }
     case DPP_ALU: {
@@ -3503,7 +3515,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 76u || buffer_count > 32u ||
+    if (params.version != 77u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

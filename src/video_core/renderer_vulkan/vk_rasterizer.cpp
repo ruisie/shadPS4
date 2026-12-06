@@ -2357,7 +2357,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         return false;
     }
     // Do not route ordinary shaders through the slow reference interpreter.
-    const bool wave_sensitive = std::ranges::any_of(compiled.code, [](const auto& inst) {
+    const bool needs_virtual_execution = std::ranges::any_of(compiled.code, [](const auto& inst) {
         if (inst.op == V::Op::MaskAlu && inst.imm == static_cast<u32>(V::MaskFunction::Wqm)) {
             return inst.dst == 129 || inst.a == 128 || inst.a == 129;
         }
@@ -2373,13 +2373,14 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         }
         return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::Swizzle ||
+               inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
                inst.op == V::Op::LdsWrite32 || inst.op == V::Op::LdsWideAccess ||
                inst.op == V::Op::LdsTransfer || inst.op == V::Op::BufferAtomic32 ||
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
     });
-    if (!wave_sensitive || std::ranges::any_of(compiled.code, [](const auto& inst) {
+    if (!needs_virtual_execution || std::ranges::any_of(compiled.code, [](const auto& inst) {
             return inst.op == V::Op::Export;
         })) {
         return false;

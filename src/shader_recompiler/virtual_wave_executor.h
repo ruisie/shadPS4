@@ -1189,21 +1189,34 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                    kb=static_cast<OperandKind>((i.imm>>7)&3u);
         const Word s0=(i.imm>>9)&7u,s1=(i.imm>>12)&7u,
                    ds=(i.imm>>15)&7u,unused=(i.imm>>20)&3u;
+        const Word mode = (i.imm >> 22) & 15u, mod0 = (i.imm >> 26) & 3u,
+                   mod1 = (i.imm >> 28) & 3u;
         const bool sx=(i.imm&(1u<<18))!=0,sy=(i.imm&(1u<<19))!=0;
         const bool unary=ModifierUnary(fn),preserve=unused==2&&ds!=6;
-        if(i.imm>=(Mask{1}<<22)||!ValidModifier(fn)||ModifierFloat(fn)||!vr(i.dst)||
+        const bool floating = ModifierFloat(fn);
+        if(i.imm>=(Mask{1}<<30)||!ValidModifier(fn)||!vr(i.dst)||
            s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
+           (floating ? s0 != 6 || s1 != 6 || ds != 6 || sx || sy : mode || mod0 || mod1) ||
            (unary&&(i.b||kb!=OperandKind::Immediate||s1!=6||sy)))return Status::InvalidProgram;
         if(!active)return next();
         if(!OperandDefined(s,ka,i.a,active)||
            (!unary&&!OperandDefined(s,kb,i.b,active))||
            (preserve&&!vd(i.dst,active)))return Status::UndefinedInput;
-        for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Word x=SdwaRead(ReadOperand(s,ka,i.a,lane),s0,sx);
-            const Word y=unary?0:SdwaRead(ReadOperand(s,kb,i.b,lane),s1,sy);
-            const Word old=preserve?s.vgpr[i.dst][lane]:0;
-            s.SetVector(i.dst,lane,SdwaWrite(old,EvalModifier(fn,x,y,0),ds,unused));
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word x = ModifierInput(SdwaRead(ReadOperand(s, ka, i.a, lane), s0, sx), mod0);
+            const Word y = unary ? 0 :
+                ModifierInput(SdwaRead(ReadOperand(s, kb, i.b, lane), s1, sy), mod1);
+            if (floating && (!Float32::Finite(x) || !Float32::Finite(y)))
+                return Status::UndefinedInput;
+            const Word old = preserve ? s.vgpr[i.dst][lane] : 0;
+            values[lane] = SdwaWrite(old, EvalModifier(fn, x, y, mode), ds, unused);
         }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, values[lane]);
         return next();
     }
     case Op::DppAlu: {

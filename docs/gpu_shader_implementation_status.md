@@ -424,6 +424,15 @@ active LDS byte spans against the allocation and the low 16 bits of M0.
 admitted range fails before the instruction publishes writes. Reference
 workgroups can continue to use allocation-only bounds for diagnostics.
 
+## DPP and SDWA in Compute dispatches
+
+ABI 77 supports SDWA on the four existing virtual FP32 modifier operations
+when all selections are full dwords. The execution kernels apply ABS before
+NEG and retain the stage's rounding and denormal mode. All active lanes
+must have defined finite inputs before any destination writes. Admitted
+Compute shaders containing DPP or SDWA can select the virtual path through
+the normal Dispatch and DispatchIndirect entry points.
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish
