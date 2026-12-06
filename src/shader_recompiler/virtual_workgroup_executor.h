@@ -129,6 +129,10 @@ enum class ResourceKind : Word {
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
 inline constexpr Word MaxGdsWords = 65536 / sizeof(Word);
 inline constexpr Word GdsWrite = 1u << 16;
+inline constexpr Word GdsAtomic = 1u << 17;
+inline constexpr Word GdsReturn = 1u << 18;
+inline constexpr Word GdsFunctionShift = 19;
+inline constexpr Word GdsCompareShift = 24;
 inline constexpr Word GdsWaveBits = 16;
 inline constexpr Word GdsWrittenInPhase = 1u << GdsWaveBits;
 inline constexpr Word GdsPhaseShift = GdsWaveBits + 1;
@@ -1368,9 +1372,16 @@ private:
     Status StepGdsAccess(WaveState& wave, const Instruction& inst,
                          std::span<const RawBufferView> buffers, std::size_t wave_index) {
         const bool store = (inst.imm & GdsWrite) != 0;
-        if (inst.a >= VectorRegisters || (store ? inst.dst || inst.b >= VectorRegisters
-                                               : inst.dst >= VectorRegisters || inst.b) ||
-            inst.imm >= (GdsWrite << 1))
+        const bool atomic = (inst.imm & GdsAtomic) != 0;
+        const bool rtn = (inst.imm & GdsReturn) != 0;
+        const auto fn = static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u);
+        const Word compare = inst.imm >> GdsCompareShift;
+        const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
+        if (inst.a >= VectorRegisters || (store ? inst.b >= VectorRegisters : inst.b != 0) ||
+            (store && !rtn ? inst.dst != 0 : inst.dst >= VectorRegisters) ||
+            (atomic ? !store || fn > AtomicFunction::RSub || (inst.imm & (1u << 23)) ||
+                          (cmp ? compare >= VectorRegisters : compare != 0)
+                    : inst.imm >= GdsAtomic))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
@@ -1378,7 +1389,8 @@ private:
             return Status::Advanced;
         }
         if (!wave.m0_defined || (wave.vector_defined[inst.a] & active) != active ||
-            (store && (wave.vector_defined[inst.b] & active) != active))
+            (store && (wave.vector_defined[inst.b] & active) != active) ||
+            (cmp && (wave.vector_defined[compare] & active) != active))
             return Status::UndefinedInput;
 
         std::span<Word> snapshot;
@@ -1443,7 +1455,7 @@ private:
             if (store) {
                 for (Word other = 0; other < lane; ++other) {
                     if ((active & LaneBit(other)) && indices[other] == indices[lane] &&
-                        values[other] != values[lane])
+                        (atomic || values[other] != values[lane]))
                         return Status::ConflictingWrites;
                 }
             }
@@ -1455,7 +1467,13 @@ private:
                 owners[indices[lane]] = owner;
             if (!access_state.empty())
                 access_state[indices[lane]] = next_access[lane];
-            if (store)
+            if (atomic) {
+                const Word old = snapshot[indices[lane]];
+                snapshot[indices[lane]] =
+                    AtomicValue(fn, old, values[lane], cmp ? wave.vgpr[compare][lane] : 0);
+                if (rtn)
+                    wave.SetVector(inst.dst, lane, old);
+            } else if (store)
                 snapshot[indices[lane]] = values[lane];
             else
                 wave.SetVector(inst.dst, lane, values[lane]);

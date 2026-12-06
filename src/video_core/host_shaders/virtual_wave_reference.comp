@@ -50,6 +50,8 @@ const uint BUFFER_ATOMIC64 = 75u, SCALAR_MEMORY_READ = 76u;
 const uint FLOAT16_ALU = 77u;
 const uint GDS_ACCESS = 78u;
 const uint GDS_STORE = 1u << 16u;
+const uint GDS_ATOMIC = 1u << 17u;
+const uint GDS_RETURN = 1u << 18u;
 const uint SCALAR_READABLE = 1u << 16u;
 const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
@@ -3170,12 +3172,21 @@ uint step_wave(uint w) {
     }
     case GDS_ACCESS: {
         bool store = (imm.x & GDS_STORE) != 0u;
-        if (a >= 256u || (store ? dst != 0u || b >= 256u : dst >= 256u || b != 0u) ||
-            imm.y != 0u || imm.x >= GDS_STORE * 2u)
+        bool atom = (imm.x & GDS_ATOMIC) != 0u;
+        bool rtn = (imm.x & GDS_RETURN) != 0u;
+        uint fn = (imm.x >> 19u) & 15u;
+        uint compare = imm.x >> 24u;
+        bool cmp = atom && fn == 1u;
+        if (a >= 256u || (store ? b >= 256u : b != 0u) ||
+            (store && !rtn ? dst != 0u : dst >= 256u) || imm.y != 0u ||
+            (atom ? !store || fn > 13u || (imm.x & (1u << 23u)) != 0u ||
+                        (!cmp && compare != 0u)
+                  : imm.x >= GDS_ATOMIC))
             return INVALID;
         if (empty_mask(exec_mask)) break;
         if (words[base + M0_DEFINED] == 0u || !defined_mask(base, a, exec_mask) ||
-            (store && !defined_mask(base, b, exec_mask)))
+            (store && !defined_mask(base, b, exec_mask)) ||
+            (cmp && !defined_mask(base, compare, exec_mask)))
             return UNDEFINED_INPUT;
 
         uint first = 0u, count = 0u;
@@ -3235,7 +3246,7 @@ uint step_wave(uint w) {
             if (store) {
                 for (uint other = 0u; other < lane; ++other) {
                     if (lane_set(exec_mask, other) && indices[other] == indices[lane] &&
-                        values[other] != values[lane]) return CONFLICTING_WRITES;
+                        (atom || values[other] != values[lane])) return CONFLICTING_WRITES;
                 }
             }
         }
@@ -3243,8 +3254,16 @@ uint step_wave(uint w) {
             if (!lane_set(exec_mask, lane)) continue;
             if (dispatch_gds) words[indices[lane] + count * 2u] = params.gds_group;
             if (tracked) words[indices[lane] + count] = next_access[lane];
-            if (store) words[indices[lane]] = values[lane];
-            else write_v(base, dst, lane, values[lane]);
+            if (atom) {
+                uint old = words[indices[lane]];
+                words[indices[lane]] =
+                    atomic_value(fn, old, values[lane], cmp ? read_v(base, compare, lane) : 0u);
+                if (rtn) write_v(base, dst, lane, old);
+            } else if (store) {
+                words[indices[lane]] = values[lane];
+            } else {
+                write_v(base, dst, lane, values[lane]);
+            }
         }
         break;
     }
@@ -3700,7 +3719,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 88u || buffer_count > 32u ||
+    if (params.version != 89u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

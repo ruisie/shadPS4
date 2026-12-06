@@ -1526,7 +1526,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_ADD_RTN_U32: {
             const bool read = inst.opcode == Opcode::DS_READ_B32;
             const bool write = inst.opcode == Opcode::DS_WRITE_B32;
-            if ((inst.control.ds.gds && !read && !write) || !Vector(a) || (!read && !Vector(b)) ||
+            if (!Vector(a) || (!read && !Vector(b)) ||
                 (!write && !Vector(dst))) {
                 return bad();
             }
@@ -1534,9 +1534,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             if (inst.control.ds.gds) {
                 result.uses_gds = true;
-                result.writes_gds |= write;
-                op = {Op::GdsAccess32, write ? 0u : dst.code, a.code, write ? b.code : 0u,
-                      offset | (write ? GdsWrite : 0u)};
+                result.writes_gds |= !read;
+                const Word flags =
+                    read ? 0u : write ? GdsWrite
+                                      : GdsWrite | GdsAtomic | GdsReturn |
+                                            (static_cast<Word>(AtomicFunction::Add) <<
+                                             GdsFunctionShift);
+                op = {Op::GdsAccess32, write ? 0u : dst.code, a.code, read ? 0u : b.code,
+                      offset | flags};
                 break;
             }
             op = {read    ? Op::LdsRead32
@@ -1988,13 +1993,24 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool cmp = kind == 2 && fn == AtomicFunction::CmpSwap;
             const auto& value = cmp ? inst.src[2] : b;
             const Word width = wide ? 2u : 1u;
-            if (inst.control.ds.gds || !Vector(a) ||
+            if (!Vector(a) ||
                 (!read && (!Vector(value) || value.code > VectorRegisters - width)) ||
                 ((read || rtn) && (!Vector(dst) || dst.code > VectorRegisters - width)) ||
                 (cmp && (!Vector(b) || b.code > VectorRegisters - width)))
                 return bad();
             const Word offset =
                 (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
+            if (inst.control.ds.gds) {
+                if (wide || kind != 2)
+                    return bad();
+                result.uses_gds = true;
+                result.writes_gds = true;
+                const Word flags = offset | GdsWrite | GdsAtomic | (rtn ? GdsReturn : 0u) |
+                                   (static_cast<Word>(fn) << GdsFunctionShift) |
+                                   (cmp ? Word{b.code} << GdsCompareShift : 0u);
+                op = {Op::GdsAccess32, rtn ? dst.code : 0u, a.code, value.code, flags};
+                break;
+            }
             const Word flags = offset | (Word{wide} << 16) | (kind << 17) | (Word{rtn} << 19) |
                                (kind == 2 ? (static_cast<Word>(fn) << 20) : 0u) |
                                (cmp ? Word{b.code} << 24 : 0u);
