@@ -679,15 +679,19 @@ constexpr Word Float64Relation(Mask a, Mask b, Word mode) {
 // Modifier operations intentionally exclude instructions that write VCC/SCC.
 enum class ModifierFunction : Word {
     Move, Not, And, Or, Xor, Shl, Shr, Sar, MinU, MaxU, MinS, MaxS, Mul,
-    AddF32, SubF32, SubRevF32, MulF32, ReverseBits, ShlRev, ShrRev, SarRev
+    AddF32, SubF32, SubRevF32, MulF32, ReverseBits, ShlRev, ShrRev, SarRev,
+    FindLow, FindHighU, FindHighS, CountBits, MaskBits, Mul24S, Mul24U,
 };
+static_assert(static_cast<Word>(ModifierFunction::Mul24U) < 32);
 constexpr bool ModifierUnary(ModifierFunction f) {
-    return f==ModifierFunction::Move||f==ModifierFunction::Not||f==ModifierFunction::ReverseBits;
+    return f == ModifierFunction::Move || f == ModifierFunction::Not ||
+           f == ModifierFunction::ReverseBits ||
+           (f >= ModifierFunction::FindLow && f <= ModifierFunction::FindHighS);
 }
 constexpr bool ModifierFloat(ModifierFunction f) {
     return f>=ModifierFunction::AddF32&&f<=ModifierFunction::MulF32;
 }
-constexpr bool ValidModifier(ModifierFunction f) { return f<=ModifierFunction::SarRev; }
+constexpr bool ValidModifier(ModifierFunction f) { return f <= ModifierFunction::Mul24U; }
 constexpr bool ValidDppControl(Word ctrl) {
     return ctrl<256||(ctrl>=0x101&&ctrl<=0x10f)||(ctrl>=0x111&&ctrl<=0x11f)||
            (ctrl>=0x121&&ctrl<=0x12f)||ctrl==0x130||ctrl==0x134||ctrl==0x138||
@@ -736,6 +740,26 @@ inline Word EvalModifier(ModifierFunction f,Word x,Word y,Word mode) {
     case F::ShlRev:return y<<(x&31u);
     case F::ShrRev:return y>>(x&31u);
     case F::SarRev:return EvalAlu(AluFunction::Sar,y,x,false,true).value;
+    case F::FindLow:
+        return x ? std::countr_zero(x) : ~0u;
+    case F::FindHighU:
+        return x ? std::countl_zero(x) : ~0u;
+    case F::FindHighS:
+        if (x & 0x80000000u)
+            x = ~x;
+        return x ? std::countl_zero(x) : ~0u;
+    case F::CountBits:
+        return std::popcount(x) + y;
+    case F::MaskBits:
+        return ((1u << (x & 31u)) - 1u) << (y & 31u);
+    case F::Mul24S: {
+        const auto sign_extend = [](Word value) {
+            return ((value & 0xffffffu) ^ 0x800000u) - 0x800000u;
+        };
+        return sign_extend(x) * sign_extend(y);
+    }
+    case F::Mul24U:
+        return (x & 0xffffffu) * (y & 0xffffffu);
     }
     return 0;
 }

@@ -1855,7 +1855,7 @@ bool fp64_conversion_admissible(uint f, uvec2 x) {
     if (f == 2u) return fp_finite(x.x) || (x.x & 0x7fffffffu) == 0x7f800000u;
     return f < 3u || fp64_finite(x) || (f == 5u && fp64_infinity(x));
 }
-bool modifier_unary(uint f){return f==0u||f==1u||f==17u;}
+bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u);}
 bool modifier_float(uint f){return f>=13u&&f<=16u;}
 bool valid_dpp(uint c){
     return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
@@ -1906,6 +1906,16 @@ uint modifier_eval(uint f,uint x,uint y,uint mode){
     case 18u:return y<<(x&31u);
     case 19u:return y>>(x&31u);
     case 20u:return uint(int(y)>>(x&31u));
+    case 21u:return uint(findLSB(x));
+    case 22u:return x==0u?0xffffffffu:31u-uint(findMSB(x));
+    case 23u: {
+        int bit = findMSB(int(x));
+        return bit < 0 ? 0xffffffffu : 31u - uint(bit);
+    }
+    case 24u:return uint(bitCount(x))+y;
+    case 25u:return ((1u<<(x&31u))-1u)<<(y&31u);
+    case 26u:return uint(bitfieldExtract(int(x),0,24))*uint(bitfieldExtract(int(y),0,24));
+    case 27u:return (x&0xffffffu)*(y&0xffffffu);
     }
     return 0u;
 }
@@ -2471,7 +2481,7 @@ uint step_wave(uint w) {
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
         bool floating = modifier_float(f);
-        if(imm.y!=0u||imm.x>=(1u<<30u)||f>20u||dst>=256u||
+        if(imm.y!=0u||imm.x>=(1u<<30u)||f>27u||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
            (floating ? s0 != 6u || s1 != 6u || ds != 6u || sx || sy :
@@ -2500,7 +2510,7 @@ uint step_wave(uint w) {
              mode=(imm.x>>23u)&15u,f=(imm.x>>18u)&31u,
              m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
         bool bound=(imm.x&512u)!=0u,unary=modifier_unary(f),floating=modifier_float(f);
-        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>20u||
+        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>27u||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         uint values[64];uvec2 writes=uvec2(0u);
@@ -3725,7 +3735,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 90u || buffer_count > 32u ||
+    if (params.version != 91u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

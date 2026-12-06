@@ -127,8 +127,13 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
                 ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
                 return;
             }
-            if (dst.field == OperandField::ExecLo)
+            if (dst.field == OperandField::ExecLo) {
+                if (info.hw_stage == HwStage::Compute) {
+                    info.requires_virtual_wave = true;
+                    return LogMissingOpcode(inst);
+                }
                 break;
+            }
             if (dst.field != OperandField::ScalarGPR && dst.field != OperandField::VccLo) {
                 LogMissingOpcode(inst);
                 return;

@@ -383,6 +383,13 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_LSHLREV_B32:return F::ShlRev;
     case Opcode::V_LSHRREV_B32:return F::ShrRev;
     case Opcode::V_ASHRREV_I32:return F::SarRev;
+    case Opcode::V_FFBL_B32:return F::FindLow;
+    case Opcode::V_FFBH_U32:return F::FindHighU;
+    case Opcode::V_FFBH_I32:return F::FindHighS;
+    case Opcode::V_BCNT_U32_B32:return F::CountBits;
+    case Opcode::V_BFM_B32:return F::MaskBits;
+    case Opcode::V_MUL_I32_I24:return F::Mul24S;
+    case Opcode::V_MUL_U32_U24:return F::Mul24U;
     default:return std::nullopt;
     }
 }
