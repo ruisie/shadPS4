@@ -377,9 +377,12 @@ ABI 70 admits the five `S_LOAD_DWORD*` widths in virtual Compute with
 an immediate dword offset or an SGPR byte offset. CPU, serial Vulkan, and
 cooperative Vulkan resolve the address against the same immutable buffer
 snapshot. The lookup reuses the merged backing for read-only aliases, and
-refuses unknown ranges or ranges touched by dispatch writes. Dynamic
-descriptor creation beyond the admitted bindings and Graphics stage admission
-remain open.
+refuses unknown ranges or ranges touched by dispatch writes.
+ABI 72 discovers pointer chains in the invocation-independent scalar prologue
+and admits derived buffer and image descriptors in Compute and experimental
+Draw. The executors replay against the captured constant ranges and validate
+the actual descriptor words on use. Descriptors that depend on invocation
+inputs or unresolved control flow still require fallback.
 
 ## Virtual atomic ordering in the full Vulkan kernel
 

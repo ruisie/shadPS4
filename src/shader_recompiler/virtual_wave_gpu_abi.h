@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 71;
+constexpr Word AbiVersion = 72;
 constexpr Word RawBufferHeader = 7;
 constexpr Word MaxRawBuffers = 32;
 constexpr Word HeaderWords = 3;
@@ -237,23 +237,39 @@ struct RawBinding {
     }
 };
 
+static_assert(static_cast<Word>(ResourceKind::ScalarMemory) == 10);
+
+inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
+    if (bindings.size() > MaxRawBuffers)
+        return false;
+    Word seen = 0;
+    for (const auto& b : bindings) {
+        if (b.kind > ResourceKind::ScalarMemory ||
+            (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
+            b.first > storage_words || !b.count || b.count > storage_words - b.first)
+            return false;
+        if (b.kind == ResourceKind::ScalarMemory) {
+            const Mask address = b.descriptor[0] | (Mask{b.descriptor[1]} << 32);
+            if (b.sgpr || (address & 3) || address >= BufferAddressLimit ||
+                Mask{b.count} * sizeof(Word) > BufferAddressLimit - address || b.descriptor[2] ||
+                b.descriptor[3])
+                return false;
+            continue;
+        }
+        if (b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 || (seen & (1u << (b.sgpr / 4))))
+            return false;
+        seen |= 1u << (b.sgpr / 4);
+    }
+    return true;
+}
+
 inline bool AppendRawBuffers(std::vector<Word>& state, std::span<const RawBinding> bindings,
                              std::span<const Word> storage) {
-    if (state.empty() || storage.empty() || bindings.empty() || bindings.size() > MaxRawBuffers ||
+    if (state.empty() || storage.empty() || bindings.empty() ||
+        !RawBindingsFit(bindings, storage.size()) ||
         std::uint64_t{state.size()} + bindings.size() * RawBufferHeader + storage.size() >
             std::numeric_limits<Word>::max()) {
         return false;
-    }
-    Word seen = 0;
-    for (const auto& b : bindings) {
-        if (b.kind > ResourceKind::PatchMemoryRead ||
-            (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
-            b.sgpr > ScalarRegisters - 4 || b.sgpr % 4 ||
-            (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
-            b.count > storage.size() - b.first) {
-            return false;
-        }
-        seen |= 1u << (b.sgpr / 4);
     }
     for (const auto& b : bindings) {
         const auto header = b.Pack();

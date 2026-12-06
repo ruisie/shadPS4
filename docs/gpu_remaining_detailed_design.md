@@ -542,11 +542,18 @@ the buffer snapshot, independently of EXEC. Addresses outside the emulator's
 backing, and undefined address operands fail before any destination changes.
 The literal form still requires a confirmed offset unit.
 
-Compute marks a snapshot readable through a guest address only when its
-entire merged range is free of dispatch writes. Existing image and raw-buffer
-alias checks also apply. A resolved address can load descriptor words, while
-their subsequent use still requires the admitted descriptor binding. Graphics
-and lookups beyond the admitted Compute bindings fall back to the existing
-path. The next step is to discover additional constant ranges at submission,
-preserve their coherence, and admit the descriptors they produce.
+ABI 72 discovers constant ranges and buffer or image descriptors in the
+invocation-independent scalar prologue. Resolve each load in instruction
+order through the GPU-visible buffer cache. A pointer loaded by the prologue
+can address a subsequent read. Both private execution paths replay the
+original instructions against the captured ranges. A later resource operation
+must match the admitted descriptor at that SGPR slot.
+
+Compute merges constant reads with overlapping raw snapshots and rejects a
+merged range containing writes. It compares the data used during discovery
+with the private GPU snapshot before committing any writes. Experimental Draw
+owns the constant bytes in the stage snapshot and rejects framebuffer aliases.
+Image and metadata aliases are excluded from the scalar buffer-cache provider.
+Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
+bindings fall back when the transaction cannot satisfy a lookup.
 See [Sea Islands SMRD sections 7.1 and 7.2](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=58).

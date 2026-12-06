@@ -47,6 +47,7 @@ const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, F
 const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u, FLOAT_CLASS = 74u;
 const uint BUFFER_ATOMIC64 = 75u, SCALAR_MEMORY_READ = 76u;
 const uint SCALAR_READABLE = 1u << 16u;
+const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -499,7 +500,8 @@ uint step_scalar_memory_read(uint base, uint dst, uint a, uint b, uvec2 imm) {
     uint selected = 0xffffffffu;
     for (uint r = 0u; r < buffer_count; ++r) {
         uint at = buffer_base + r * 7u;
-        if ((words[at + 6u] & ~255u) != SCALAR_READABLE) continue;
+        uint tag = words[at + 6u];
+        if (tag != SCALAR_MEMORY_BINDING && (tag & ~255u) != SCALAR_READABLE) continue;
         uvec2 start = uvec2(words[at], words[at + 1u] & 255u);
         if ((start.x & 3u) != 0u || less_pair(address, start, false)) continue;
         uvec2 delta = sub_pair(address, start);
@@ -3322,7 +3324,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 71u || buffer_count > 32u ||
+    if (params.version != 72u || buffer_count > 32u ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||

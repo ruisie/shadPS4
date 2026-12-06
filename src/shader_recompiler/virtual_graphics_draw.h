@@ -209,20 +209,13 @@ struct ReadOnlyBufferSet {
     bool Valid() const {
         if (bindings.empty())
             return storage.empty();
-        if (storage.empty() || bindings.size() > Gpu::MaxRawBuffers || storage.size() > 1024 * 1024)
+        if (storage.empty() || storage.size() > 1024 * 1024 ||
+            !Gpu::RawBindingsFit(bindings, storage.size()))
             return false;
-        Word seen = 0;
-        for (const auto& b : bindings) {
-            if (b.kind > Virtual::ResourceKind::PatchMemoryRead ||
-                b.kind == Virtual::ResourceKind::ImageWriteLow ||
-                b.kind == Virtual::ResourceKind::ImageWriteHigh ||
-                b.sgpr > Virtual::ScalarRegisters - 4 || b.sgpr % 4 ||
-                (seen & (1u << (b.sgpr / 4))) || b.first > storage.size() || !b.count ||
-                b.count > storage.size() - b.first)
-                return false;
-            seen |= 1u << (b.sgpr / 4);
-        }
-        return true;
+        return std::ranges::none_of(bindings, [](const auto& b) {
+            return b.kind == Virtual::ResourceKind::ImageWriteLow ||
+                   b.kind == Virtual::ResourceKind::ImageWriteHigh;
+        });
     }
 
     // Only explicitly private output surfaces may change. Validate every
@@ -384,6 +377,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             break;
         case Op::BufferRead32:
         case Op::ScalarBufferRead:
+        case Op::ScalarMemoryRead:
         case Op::BufferTransfer:
             if (!allow_reads || (inst.op == Op::BufferTransfer && (inst.imm & 32768u)))
                 return false;
@@ -393,7 +387,6 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
         case Op::BufferAtomic64:
-        case Op::ScalarMemoryRead:
             return false;
         case Op::LdsRead32:
             if (local == LocalMemoryAccess::None)
@@ -445,6 +438,12 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
+        if (inst.op == Op::ScalarMemoryRead &&
+            std::ranges::none_of(resources.bindings, [](const auto& binding) {
+                return binding.kind == Virtual::ResourceKind::ScalarMemory ||
+                       binding.scalar_readable;
+            }))
+            return false;
         if (inst.op == Op::GeometryRead &&
             !resources.Contains(inst.b, Virtual::ResourceKind::GeometryInput))
             return false;

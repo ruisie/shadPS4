@@ -121,6 +121,7 @@ private:
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
     bool FilterDraw();
+    bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words);
     bool TryVirtualCompute(VAddr indirect_address = 0);
     struct VirtualIndirectDraw {
         VAddr address;

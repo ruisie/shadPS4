@@ -118,8 +118,37 @@ enum class ResourceKind : Word {
     ImageWriteLow,
     ImageWriteHigh,
     PatchMemory,
-    PatchMemoryRead
+    PatchMemoryRead,
+    ScalarMemory,
 };
+
+inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
+
+struct ScalarRead {
+    Mask address{};
+    Word width{};
+};
+
+inline Status ResolveScalarRead(const WaveState& wave, const Instruction& inst, ScalarRead& read) {
+    const Word width = inst.imm & 31u;
+    const bool reg_offset = inst.imm & 32u;
+    if (inst.imm >= 64 || !std::has_single_bit(width) || width > 16 ||
+        inst.dst > ScalarRegisters - width || (inst.a & 1) || inst.a >= ScalarRegisters - 1 ||
+        inst.b >= (reg_offset ? ScalarRegisters : 256u))
+        return Status::InvalidProgram;
+    if (!wave.scalar_defined[inst.a] || !wave.scalar_defined[inst.a + 1] ||
+        (reg_offset && !wave.scalar_defined[inst.b]))
+        return Status::UndefinedInput;
+    const Mask base = wave.sgpr[inst.a] | (Mask{wave.sgpr[inst.a + 1]} << 32);
+    const Word offset = reg_offset ? wave.sgpr[inst.b] : inst.b * 4;
+    if (base >= BufferAddressLimit || offset >= BufferAddressLimit - base)
+        return Status::MemoryFault;
+    const Mask address = (base + offset) & ~Mask{3};
+    if (width * sizeof(Word) > BufferAddressLimit - address)
+        return Status::MemoryFault;
+    read = {address, width};
+    return Status::Advanced;
+}
 
 struct RawBufferView {
     std::array<Word, 4> descriptor{};
@@ -1242,39 +1271,29 @@ private:
 
     static Status StepScalarMemoryRead(WaveState& wave, const Instruction& inst,
                                        std::span<const RawBufferView> buffers) {
-        const Word width = inst.imm & 31u;
-        const bool reg_offset = inst.imm & 32u;
-        if (inst.imm >= 64 || !std::has_single_bit(width) || width > 16 ||
-            inst.dst > ScalarRegisters - width || (inst.a & 1) || inst.a >= ScalarRegisters - 1 ||
-            inst.b >= (reg_offset ? ScalarRegisters : 256u))
-            return Status::InvalidProgram;
-        if (!wave.scalar_defined[inst.a] || !wave.scalar_defined[inst.a + 1] ||
-            (reg_offset && !wave.scalar_defined[inst.b]))
-            return Status::UndefinedInput;
-        const Mask base = wave.sgpr[inst.a] | (Mask{wave.sgpr[inst.a + 1]} << 32);
-        const Word offset = reg_offset ? wave.sgpr[inst.b] : inst.b * 4;
-        constexpr Mask address_limit = Mask{1} << 40;
-        if (base >= address_limit || offset >= address_limit - base)
-            return Status::MemoryFault;
-        const Mask address = (base + offset) & ~Mask{3};
+        ScalarRead read;
+        const auto status = ResolveScalarRead(wave, inst, read);
+        if (status != Status::Advanced)
+            return status;
         const Word* data = nullptr;
         for (const auto& buffer : buffers) {
-            if (buffer.kind != ResourceKind::Buffer || !buffer.scalar_readable)
+            if (buffer.kind != ResourceKind::ScalarMemory &&
+                (buffer.kind != ResourceKind::Buffer || !buffer.scalar_readable))
                 continue;
             const Mask start = buffer.descriptor[0] | (Mask{buffer.descriptor[1] & 255u} << 32);
-            if ((start & 3) || address < start)
+            if ((start & 3) || read.address < start)
                 continue;
-            const Mask index = (address - start) / 4;
-            if (index > buffer.data.size() || width > buffer.data.size() - index)
+            const Mask index = (read.address - start) / sizeof(Word);
+            if (index > buffer.data.size() || read.width > buffer.data.size() - index)
                 continue;
             const Word* candidate = buffer.data.data() + index;
             if (data && candidate != data)
                 return Status::MemoryFault;
             data = candidate;
         }
-        if (!data || width * 4 > address_limit - address)
+        if (!data)
             return Status::MemoryFault;
-        for (Word i = 0; i < width; ++i)
+        for (Word i = 0; i < read.width; ++i)
             wave.SetScalar(inst.dst + i, data[i]);
         ++wave.pc;
         return Status::Advanced;
