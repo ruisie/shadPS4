@@ -160,6 +160,12 @@ static bool CheckNativeWaveOperations(const IR::Program& program, const Profile&
                     break;
                 }
                 [[fallthrough]];
+            case IR::Opcode::GetAttributeU32:
+                if (opcode == IR::Opcode::GetAttributeU32 &&
+                    inst.Arg(0).Attribute() != IR::Attribute::SubgroupLtMask) {
+                    break;
+                }
+                [[fallthrough]];
             case IR::Opcode::ReadFirstLane:
             case IR::Opcode::ReadLane:
             case IR::Opcode::WriteLane:

@@ -367,7 +367,8 @@ serial graphics kernel.
 After dead-code removal, a Compute shader on a host without effective
 Wave64 must have lowered its guest wave operations before SPIR-V emission.
 Graphics also rejects remaining explicit lane reads, writes and shuffles
-requiring guest wave numbering on that host. Internal graphics ballots
+requiring guest wave numbering on that host, including mask counts already
+converted to the physical subgroup less-than mask. Internal graphics ballots
 and quad operations still require stage-specific equivalence work.
 
 By default, a live binary64 instruction requires host binary64 support

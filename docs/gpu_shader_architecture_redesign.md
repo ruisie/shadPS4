@@ -1,6 +1,10 @@
 # GPU shader architecture redesign
 
-Status: design in progress; production implementation is blocked until preimplementation design gates are closed.
+Status: native lowering and virtual Compute admission are integrated with
+regular dispatch. Restricted Graphics replay is available through explicit opt-in.
+General Graphics Wave64 equivalence and hardware verification remain open.
+See the [current implementation status](gpu_shader_implementation_status.md)
+for executable subsets and remaining gates.
 Baseline: 8317cf44e0ac0a8f2bcde36f369ede568a1bc5a1 (main). Existing integration/compatibility-20261202 is a reference, not a dependency.
 
 ## Goals
