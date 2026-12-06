@@ -281,6 +281,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::DeadCodeEliminationPass(program);
     if (!CheckNativeWaveOperations(program, profile)) {
         info.translation_failed = true;
+        info.requires_virtual_wave = true;
         return program;
     }
     Shader::Optimization::CollectShaderInfoPass(program, profile);

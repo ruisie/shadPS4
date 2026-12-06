@@ -231,12 +231,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
 
-    if (TryVirtualGraphics(is_indexed, index_offset)) {
-        return;
-    }
     const auto& regs = liverpool->regs;
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+    const auto [pipeline, requires_virtual_wave] = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
+        if (requires_virtual_wave)
+            TryVirtualGraphics(is_indexed, index_offset);
         return;
     }
 
@@ -290,22 +289,19 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
 
-    if (max_count && arg_address && offset <= std::numeric_limits<VAddr>::max() - arg_address) {
-        const VirtualIndirectDraw indirect{
-            arg_address + offset, count_address,       stride, max_count,
-            vertex_sgpr_offset,   instance_sgpr_offset};
-        if (TryVirtualGraphics(is_indexed, 0, &indirect)) {
-            return;
-        }
-    }
-
     const DrawIndirectParams params = {
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
         .is_indirect = true,
     };
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
+    const auto [pipeline, requires_virtual_wave] = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
+        if (requires_virtual_wave && max_count && arg_address &&
+            offset <= std::numeric_limits<VAddr>::max() - arg_address) {
+            const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
+                                               max_count, vertex_sgpr_offset, instance_sgpr_offset};
+            TryVirtualGraphics(is_indexed, 0, &indirect);
+        }
         return;
     }
 

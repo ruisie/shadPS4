@@ -403,10 +403,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 
 PipelineCache::~PipelineCache() = default;
 
-const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
+GraphicsPipelineResult PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     draw_indirect_params = params;
-    if (!RefreshGraphicsKey()) {
-        return nullptr;
+    bool requires_virtual_wave = false;
+    if (!RefreshGraphicsKey(requires_virtual_wave)) {
+        return {.requires_virtual_wave = requires_virtual_wave};
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     if (is_new) {
@@ -430,7 +431,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             }
         }
     }
-    return it->second.get();
+    return {.pipeline = it->second.get()};
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
@@ -457,7 +458,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     return it->second.get();
 }
 
-bool PipelineCache::RefreshGraphicsKey() {
+bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_wave) {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
@@ -508,7 +509,7 @@ bool PipelineCache::RefreshGraphicsKey() {
     }
 
     // Compile and bind shader stages
-    if (!RefreshGraphicsStages()) {
+    if (!RefreshGraphicsStages(requires_virtual_wave)) {
         return false;
     }
 
@@ -555,7 +556,7 @@ bool PipelineCache::RefreshGraphicsKey() {
     return true;
 }
 
-bool PipelineCache::RefreshGraphicsStages() {
+bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_wave) {
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
     fetch_shader = nullptr;
@@ -579,10 +580,13 @@ bool PipelineCache::RefreshGraphicsStages() {
         }
 
         const auto params = AmdGpu::GetParams(*pgm);
-        std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
-            GetProgram(stage_in, stage_out, params, binding);
-        compilation_failed |= !modules[stage_out_idx];
-        return bool(modules[stage_out_idx]);
+        const auto result = GetProgram(stage_in, stage_out, params, binding);
+        infos[stage_out_idx] = result.info;
+        modules[stage_out_idx] = result.module;
+        key.stage_hashes[stage_out_idx] = result.permutation_hash;
+        requires_virtual_wave |= result.requires_virtual_wave;
+        compilation_failed |= !result.module;
+        return bool(result.module);
     };
 
     infos.fill(nullptr);
@@ -686,9 +690,11 @@ bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
-    std::tie(infos[0], modules[0], compute_key.value) =
-        GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
-    return bool(modules[0]);
+    const auto result = GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
+    infos[0] = result.info;
+    modules[0] = result.module;
+    compute_key.value = result.permutation_hash;
+    return bool(result.module);
 }
 
 // Keep compiler width and pipeline required-size flags in agreement for every stage.
@@ -762,9 +768,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     return module;
 }
 
-PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_stage,
-                                                const Shader::ShaderParams& params,
-                                                Shader::Backend::Bindings& binding) {
+PipelineCache::ProgramResult PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_stage,
+                                                        const Shader::ShaderParams& params,
+                                                        Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(hw_stage, sw_stage);
     const auto stage_profile = EffectiveStageProfile(profile, sw_stage);
     auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
@@ -774,8 +780,9 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         auto start = binding;
         const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
         if (!module) {
+            const bool requires_virtual_wave = program->info.requires_virtual_wave;
             program_cache.erase(it_pgm);
-            return {};
+            return {.requires_virtual_wave = requires_virtual_wave};
         }
         auto spec = Shader::StageSpecialization(program->info, runtime_info, stage_profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
@@ -785,7 +792,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
             fetch_shader = &fetch;
         }
-        return std::make_tuple(&program->info, module, perm_hash);
+        return {&program->info, module, perm_hash};
     }
 
     auto& program = it_pgm.value();
@@ -805,7 +812,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
         if (!module) {
-            return {};
+            return {.requires_virtual_wave = new_info.requires_virtual_wave};
         }
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
@@ -819,7 +826,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
         fetch_shader = &fetch;
     }
-    return std::make_tuple(&program->info, module, perm_hash);
+    return {&program->info, module, perm_hash};
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,

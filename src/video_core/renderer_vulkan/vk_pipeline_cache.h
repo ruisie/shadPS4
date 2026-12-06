@@ -70,6 +70,11 @@ struct DrawIndirectParams {
     bool is_indirect;
 };
 
+struct GraphicsPipelineResult {
+    const GraphicsPipeline* pipeline{};
+    bool requires_virtual_wave{};
+};
+
 class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
@@ -83,13 +88,9 @@ public:
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
 
-    const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
+    GraphicsPipelineResult GetGraphicsPipeline(const DrawIndirectParams params = {});
 
     const ComputePipeline* GetComputePipeline();
-
-    using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
-    Result GetProgram(Shader::HwStage hw_stage, Shader::SwStage sw_stage,
-                      const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
 
     std::optional<vk::ShaderModule> ReplaceShader(vk::ShaderModule module,
                                                   std::span<const u32> spv_code);
@@ -102,8 +103,17 @@ public:
     }
 
 private:
-    bool RefreshGraphicsKey();
-    bool RefreshGraphicsStages();
+    struct ProgramResult {
+        const Shader::Info* info{};
+        vk::ShaderModule module{};
+        u64 permutation_hash{};
+        bool requires_virtual_wave{};
+    };
+
+    ProgramResult GetProgram(Shader::HwStage hw_stage, Shader::SwStage sw_stage,
+                             const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
+    bool RefreshGraphicsKey(bool& requires_virtual_wave);
+    bool RefreshGraphicsStages(bool& requires_virtual_wave);
     bool RefreshComputeKey();
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,

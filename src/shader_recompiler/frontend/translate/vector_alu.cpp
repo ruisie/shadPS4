@@ -169,6 +169,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
                                 inst.encoding == InstEncoding::VOP1 && !src.input_modifier.abs &&
                                 !src.input_modifier.neg && !src.input_modifier.neg_hi;
         if (!identity || !plain_move) {
+            info.requires_virtual_wave = true;
             return LogMissingOpcode(inst);
         }
     }

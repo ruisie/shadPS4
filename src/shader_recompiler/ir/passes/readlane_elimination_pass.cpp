@@ -67,6 +67,33 @@ static bool IsPossibleToEliminate(IR::Inst* inst, u32 lane) {
 
 using PhiMap = std::unordered_map<IR::Inst*, IR::Value>;
 
+static bool IsWaveUniform(const IR::Value& value, u32 depth = 12) {
+    if (value.IsImmediate()) {
+        return !value.IsEmpty();
+    }
+    if (!depth) {
+        return false;
+    }
+    const auto* inst = value.Inst();
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+        return true;
+    case IR::Opcode::BitCastF32U32:
+    case IR::Opcode::BitCastU32F32:
+    case IR::Opcode::BitwiseNot32:
+        return IsWaveUniform(inst->Arg(0), depth - 1);
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+        return IsWaveUniform(inst->Arg(0), depth - 1) && IsWaveUniform(inst->Arg(1), depth - 1);
+    default:
+        return false;
+    }
+}
+
 static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
     // If this is a WriteLane op search the chain for a possible candidate.
     if (inst = SearchChain(inst, lane); inst->GetOpcode() == IR::Opcode::WriteLane) {
@@ -113,6 +140,10 @@ void ReadLaneEliminationPass(IR::Program& program) {
     std::vector<IR::Inst*> worklist;
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::ReadFirstLane && IsWaveUniform(inst.Arg(0))) {
+                inst.ReplaceUsesWith(inst.Arg(0));
+                continue;
+            }
             if (inst.GetOpcode() != IR::Opcode::ReadLane) {
                 continue;
             }
