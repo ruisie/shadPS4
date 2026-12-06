@@ -123,7 +123,7 @@ void Invoke(EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
-void EmitInst(EmitContext& ctx, IR::Inst* inst) {
+void EmitInstUnconditional(EmitContext& ctx, IR::Inst* inst) {
     switch (inst->GetOpcode()) {
 #define OPCODE(name, result_type, ...)                                                             \
     case IR::Opcode::name:                                                                         \
@@ -132,6 +132,46 @@ void EmitInst(EmitContext& ctx, IR::Inst* inst) {
 #undef OPCODE
     }
     UNREACHABLE_MSG("Invalid opcode {}", inst->GetOpcode());
+}
+
+Id TypeId(const EmitContext& ctx, IR::Type type);
+
+void EmitInst(EmitContext& ctx, IR::Inst* inst) {
+    if (!IR::HasResourcePredicate(inst->GetOpcode())) {
+        EmitInstUnconditional(ctx, inst);
+        return;
+    }
+    const auto predicate = inst->Arg(inst->NumArgs() - 1);
+    if (predicate.IsImmediate() && predicate.U1()) {
+        EmitInstUnconditional(ctx, inst);
+        return;
+    }
+    // The backend functions still receive their original arguments. The
+    // trailing IR predicate is consumed here, not by individual emitters.
+    // Atomic results from inactive alternatives are defined as zero so
+    // subsequent SSA selection never references an out-of-scope definition.
+    const auto type = inst->Type();
+    if (predicate.IsImmediate() && !predicate.U1()) {
+        if (type != IR::Type::Void) {
+            inst->SetDefinition(ctx.ConstantNull(TypeId(ctx, type)));
+        }
+        return;
+    }
+    const auto before = ctx.last_label;
+    const auto taken = ctx.OpLabel();
+    const auto merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(ctx.Def(predicate), taken, merge);
+    ctx.AddLabel(taken);
+    EmitInstUnconditional(ctx, inst);
+    const auto taken_end = ctx.last_label;
+    ctx.OpBranch(merge);
+    ctx.AddLabel(merge);
+    if (type != IR::Type::Void) {
+        const auto id = TypeId(ctx, type);
+        const auto value = inst->Definition<Id>();
+        inst->SetDefinition(ctx.OpPhi(id, value, taken_end, ctx.ConstantNull(id), before));
+    }
 }
 
 Id TypeId(const EmitContext& ctx, IR::Type type) {
