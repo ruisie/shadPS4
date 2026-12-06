@@ -124,9 +124,9 @@ public:
                                              const U32U64& cmp_value, bool is_gds);
 
     template <typename T = U32>
-    [[nodiscard]] T SharedAtomicInc(const U32& address, bool is_gds);
+    [[nodiscard]] T SharedAtomicInc(const U32& address, const T& limit, bool is_gds);
     template <typename T = U32>
-    [[nodiscard]] T SharedAtomicDec(const U32& address, bool is_gds);
+    [[nodiscard]] T SharedAtomicDec(const U32& address, const T& limit, bool is_gds);
 
     [[nodiscard]] U32 ReadConst(const Value& base, const U32& offset);
     [[nodiscard]] U32 ReadConstBuffer(const Value& handle, const U32& index, BufferInstInfo info);
@@ -166,9 +166,9 @@ public:
     [[nodiscard]] Value BufferAtomicFMax(const Value& handle, const Value& address,
                                          const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicInc(const Value& handle, const Value& address,
-                                        BufferInstInfo info);
+                                        const Value& limit, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicDec(const Value& handle, const Value& address,
-                                        BufferInstInfo info);
+                                        const Value& limit, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicAnd(const Value& handle, const Value& address,
                                         const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicOr(const Value& handle, const Value& address,
