@@ -774,7 +774,11 @@ U32 IREmitter::ShuffleXor(const U32& value, const U32& mask) {
 }
 
 U32 IREmitter::ReadFirstLane(const U32& value) {
-    return Inst<U32>(Opcode::ReadFirstLane, value);
+    return ReadFirstLane(value, Imm1(true));
+}
+
+U32 IREmitter::ReadFirstLane(const U32& value, const U1& exec) {
+    return Inst<U32>(Opcode::ReadFirstLane, value, exec);
 }
 
 U32 IREmitter::ReadLane(const U32& value, const U32& lane) {
