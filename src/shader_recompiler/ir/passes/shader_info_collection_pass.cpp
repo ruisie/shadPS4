@@ -237,6 +237,8 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::BufferAtomicXor64:
     case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSwap64:
+    case IR::Opcode::BufferAtomicInc64:
+    case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicSMax64:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMax64:
