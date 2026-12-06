@@ -454,18 +454,16 @@ static void LowerFragmentQuadLds(IR::Program& program) {
     // effects that produce a store's address/data. A divergent LDS write
     // cannot in general be moved to a dominating block. Instead keep the
     // quad physically converged in the backend and predicate guest effects.
-    bool has_store = false;
     bool divergent_quad_operation = false;
     for (auto* block : program.blocks) {
         const bool uniform = std::ranges::contains(uniform_blocks, block);
         for (const auto& inst : block->Instructions()) {
             const auto op = inst.GetOpcode();
-            has_store |= op == IR::Opcode::FragmentLdsStore;
             divergent_quad_operation |= !uniform &&
                 (op == IR::Opcode::FragmentLdsStore || op == IR::Opcode::QuadBroadcast);
         }
     }
-    if (has_store && divergent_quad_operation) {
+    if (divergent_quad_operation) {
         program.masked_fragment_lds = true;
         program.info.uses_group_quad = true;
         return;
