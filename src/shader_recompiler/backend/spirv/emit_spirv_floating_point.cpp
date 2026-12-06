@@ -146,6 +146,10 @@ Id EmitFPSqrt(EmitContext& ctx, Id value) {
     return ctx.OpSqrt(ctx.F32[1], value);
 }
 
+Id EmitFPSqrt64(EmitContext& ctx, Id value) {
+    return ctx.OpSqrt(ctx.F64[1], value);
+}
+
 Id EmitFPSaturate32(EmitContext& ctx, Id value) {
     return ctx.OpNClamp(ctx.F32[1], value, ctx.f32_zero_value, ctx.f32_one_value);
 }
