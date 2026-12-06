@@ -161,6 +161,7 @@ enum class Op : std::uint8_t {
     Float16Alu,
     GdsAccess32,
     GdsAccess64,
+    FormattedBufferRead,
 };
 
 constexpr bool IsGdsAccess(Op op) {
@@ -2008,6 +2009,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::GdsAccess64:
     case Op::ScalarBufferRead:
     case Op::BufferTransfer:
+    case Op::FormattedBufferRead:
     case Op::BufferRead32:
     case Op::BufferWrite32:
     case Op::LdsTransfer:

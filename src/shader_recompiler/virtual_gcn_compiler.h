@@ -145,7 +145,8 @@ struct EncodedOperand {
     Word value;
 };
 
-inline std::optional<Mask> EncodeBufferAddress(const Gcn::InstControlMUBUF& control,
+template <typename Control>
+inline std::optional<Mask> EncodeBufferAddress(const Control& control,
                                                const Gcn::InstOperand& vector,
                                                const Gcn::InstOperand& scalar) {
     const bool indexed = control.idxen;
@@ -2448,6 +2449,37 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::BufferTransfer, b.code, buf.idxen || buf.offen ? a.code : 0, sharp,
                   *address | ((count - 1) << 13) |
                       (store ? 32768u : 0u)};
+            break;
+        }
+        case Opcode::BUFFER_LOAD_FORMAT_X:
+        case Opcode::BUFFER_LOAD_FORMAT_XY:
+        case Opcode::BUFFER_LOAD_FORMAT_XYZ:
+        case Opcode::BUFFER_LOAD_FORMAT_XYZW:
+        case Opcode::TBUFFER_LOAD_FORMAT_X:
+        case Opcode::TBUFFER_LOAD_FORMAT_XY:
+        case Opcode::TBUFFER_LOAD_FORMAT_XYZ:
+        case Opcode::TBUFFER_LOAD_FORMAT_XYZW: {
+            const bool typed = inst.encoding == Gcn::InstEncoding::MTBUF;
+            const auto& raw = inst.control.mubuf;
+            const auto& format = inst.control.mtbuf;
+            const auto address = typed ? EncodeBufferAddress(format, a, inst.src[3])
+                                       : EncodeBufferAddress(raw, a, inst.src[3]);
+            const Word sharp = inst.src[2].code * 4;
+            const Word count = typed ? format.count : raw.count;
+            const bool invalid = typed ? format.addr64 || format.glc || format.slc || format.tfe ||
+                                             !format.dfmt
+                                       : raw.addr64 || raw.lds || raw.glc || raw.slc || raw.tfe;
+            if (invalid || !count || count > 4 || !address || !Vector(b) ||
+                b.code + count > VectorRegisters || !Scalar(inst.src[2]) ||
+                sharp > ScalarRegisters - 4)
+                return bad();
+            const Word layout = typed ? Word{format.dfmt} | (Word{format.nfmt} << 4) : 0u;
+            if (!result.raw_buffer_sgpr)
+                result.raw_buffer_sgpr = sharp;
+            result.buffer_mask |= 1u << (sharp / 4);
+            op = {Op::FormattedBufferRead, b.code,
+                  (*address & BufferAddress::NoVector) ? 0u : a.code, sharp,
+                  *address | (Mask{count - 1} << 13) | (Mask{layout} << BufferFormatShift)};
             break;
         }
         case Opcode::IMAGE_STORE:

@@ -231,8 +231,9 @@ struct BufferAddress {
                (!IsIndexed() || HasVector());
     }
 
-    bool ValidStride(Word stride, Word bytes) const {
-        return IsIndexed() ? stride && !(stride % 4) && Offset() + bytes <= stride : !stride;
+    bool ValidStride(Word stride, Word bytes, Word alignment = 4) const {
+        return IsIndexed() ? stride && !(stride % alignment) && Offset() + bytes <= stride
+                           : !stride;
     }
 
     bool Defined(const WaveState& wave, Word reg, Mask active) const {
@@ -268,6 +269,83 @@ struct BufferAddress {
 
     Word control;
     Word scalar;
+};
+
+inline constexpr Word BufferFormatShift = 22;
+inline constexpr Word BufferFormatMask = 127u << BufferFormatShift;
+
+struct FormattedBufferLayout {
+    Word component_bytes, components, number, swizzle;
+    bool typed;
+
+    static std::optional<FormattedBufferLayout> Decode(Word encoding, Word descriptor) {
+        const Word code = encoding & 15u;
+        const bool typed = code != 0;
+        const Word format = typed ? code : (descriptor >> 15) & 15u;
+        const Word number = typed ? encoding >> 4 : (descriptor >> 12) & 7u;
+        constexpr std::array<Word, 16> component_bytes{0, 1, 2, 1, 4, 2, 0, 0,
+                                                      0, 0, 1, 4, 2, 4, 4, 0};
+        constexpr std::array<Word, 16> component_count{0, 1, 1, 2, 1, 2, 0, 0,
+                                                      0, 0, 4, 2, 4, 3, 4, 0};
+        const Word bytes = component_bytes[format];
+        if (!bytes || (!typed && encoding) ||
+            (number != 4 && number != 5 && !(number == 7 && bytes >= 2) &&
+             !(number <= 1 && bytes <= 2)))
+            return std::nullopt;
+        return FormattedBufferLayout{bytes, component_count[format], number, descriptor & 4095u,
+                                     typed};
+    }
+
+    static Word Normalize(Word magnitude, Word maximum) {
+        if (!magnitude)
+            return 0;
+        Word exponent = 127;
+        while (magnitude < maximum) {
+            magnitude <<= 1;
+            --exponent;
+        }
+        Word fraction = 1;
+        Word remainder = magnitude - maximum;
+        for (Word bit = 0; bit < 23; ++bit) {
+            remainder <<= 1;
+            fraction <<= 1;
+            if (remainder >= maximum) {
+                remainder -= maximum;
+                fraction |= 1;
+            }
+        }
+        const Word half = remainder << 1;
+        fraction += half > maximum || (half == maximum && (fraction & 1u));
+        return ((exponent - 1) << 23) + fraction;
+    }
+
+    Word Read(std::span<const Word> data, Word address, Word channel) const {
+        Word select = typed ? 4 + channel : (swizzle >> (channel * 3)) & 7u;
+        if (select == 3)
+            select = components == 1 ? 4u : 0u;
+        if (select < 4) {
+            if (select == 1)
+                return number == 4 || number == 5 ? 1u : 0x3f800000u;
+            return Word(select == 2);
+        }
+        const Word component = typed ? select - 4 : (select - 4) % components;
+        if (component >= components)
+            return 0;
+        const Word at = address + component * component_bytes;
+        if (component_bytes == 4)
+            return data[at / 4];
+        const Word bits = component_bytes * 8;
+        const Word mask = (1u << bits) - 1;
+        const Word value = (data[at / 4] >> ((at & 3u) * 8)) & mask;
+        if (number == 7)
+            return Float16::ToQuietFloatBits(value);
+        const bool negative = (number == 1 || number == 5) && (value & (1u << (bits - 1)));
+        if (number == 4 || number == 5)
+            return negative ? value | ~mask : value;
+        const Word maximum = number == 0 ? mask : mask >> 1;
+        const Word magnitude = negative ? std::min(maximum, (0u - value) & mask) : value;
+        return Normalize(magnitude, maximum) | (negative ? 0x80000000u : 0u);
+    }
 };
 
 enum class LdsMode {
@@ -441,7 +519,8 @@ public:
                 break;
             }
             case Op::ScalarBufferRead:
-            case Op::BufferTransfer: {
+            case Op::BufferTransfer:
+            case Op::FormattedBufferRead: {
                 const auto status = StepBufferTransfer(wave, inst, buffers);
                 if (status != Status::Advanced)
                     return status;
@@ -1542,15 +1621,17 @@ private:
     static Status StepBufferTransfer(WaveState& wave, const Instruction& inst,
                                      std::span<RawBufferView> buffers) {
         const bool scalar = inst.op == Op::ScalarBufferRead;
+        const bool formatted = inst.op == Op::FormattedBufferRead;
         const bool store = !scalar && (inst.imm & 32768u);
         const Word width = scalar ? inst.imm & 31u : 1u + ((inst.imm >> 13) & 3u);
         const bool reg_offset = scalar && (inst.imm & 32u);
-        const BufferAddress address{inst.imm};
+        const BufferAddress address{inst.imm & ~(formatted ? Mask{BufferFormatMask} : 0)};
         if (inst.b > ScalarRegisters - 4 || buffers.empty() ||
             (scalar ? inst.imm >= 64 || !width || width > 16 || (width & (width - 1)) ||
                           inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
-                    : (address.control & (3u << 16)) || !address.Valid(inst.a) ||
+                    : (address.control & (3u << 16)) || (formatted && store) ||
+                          !address.Valid(inst.a) ||
                           inst.dst > VectorRegisters - width))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -1588,7 +1669,14 @@ private:
             ++wave.pc;
             return Status::Advanced;
         }
-        if (!address.ValidStride(stride, width * 4))
+        const auto layout = formatted ? FormattedBufferLayout::Decode(
+                                            (inst.imm >> BufferFormatShift) & 127u, descriptor[3])
+                                      : std::optional<FormattedBufferLayout>{};
+        if (formatted && !layout)
+            return Status::InvalidProgram;
+        const Word alignment = layout ? layout->component_bytes : 4;
+        const Word bytes = layout ? layout->components * layout->component_bytes : width * 4;
+        if (!address.ValidStride(stride, bytes, alignment))
             return Status::InvalidProgram;
         if (!address.Defined(wave, inst.a, active))
             return Status::UndefinedInput;
@@ -1601,12 +1689,14 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const auto byte = address.ByteOffset(wave, inst.a, lane, stride, width * 4);
-            if (!byte || *byte / 4 > data.size() || width > data.size() - *byte / 4)
+            const auto byte = address.ByteOffset(wave, inst.a, lane, stride, bytes, alignment);
+            if (!byte || Mask{*byte} + bytes > data.size_bytes())
                 return Status::MemoryFault;
             addresses[lane] = *byte / 4;
             for (Word k = 0; k < width; ++k)
-                values[lane][k] = store ? wave.vgpr[inst.dst + k][lane] : data[addresses[lane] + k];
+                values[lane][k] = store    ? wave.vgpr[inst.dst + k][lane]
+                                  : layout ? layout->Read(data, *byte, k)
+                                           : data[addresses[lane] + k];
         }
         if (store) {
             for (Word lane = 0; lane < Width; ++lane) {

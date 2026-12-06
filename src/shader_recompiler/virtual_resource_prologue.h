@@ -151,6 +151,7 @@ struct ResourcePrologue {
 
 inline bool UsesRawBuffer(Op op) {
     return op == Op::ScalarBufferRead || op == Op::BufferTransfer || op == Op::BufferRead32 ||
+           op == Op::FormattedBufferRead ||
            op == Op::BufferWrite32 || op == Op::BufferAtomic32 || op == Op::BufferAtomic64;
 }
 

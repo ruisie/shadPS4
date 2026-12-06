@@ -443,6 +443,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 return false;
             break;
         case Op::BufferRead32:
+        case Op::FormattedBufferRead:
         case Op::ScalarBufferRead:
         case Op::ScalarMemoryRead:
         case Op::BufferTransfer:
@@ -548,7 +549,7 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
             !resources.Contains(0, Virtual::ResourceKind::GdsSnapshot))
             return false;
         if ((inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
-             inst.op == Op::BufferTransfer) &&
+             inst.op == Op::BufferTransfer || inst.op == Op::FormattedBufferRead) &&
             !resources.Contains(inst.b))
             return false;
     }
