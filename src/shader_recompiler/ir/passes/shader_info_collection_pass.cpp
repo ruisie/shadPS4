@@ -21,6 +21,8 @@ static void AddFlatbuf(Info& info) {
 static void RecordSharedMemInfo(Info& info, const IR::Inst& inst, IR::Type type) {
     auto alignment = [&]() {
         switch (type) {
+        case IR::Type::U8:
+            return 1;
         case IR::Type::U16:
             return 2;
         case IR::Type::U32:
@@ -70,6 +72,10 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
         info.uses_patches |= 1U << IR::GenericPatchIndex(patch);
         break;
     }
+    case IR::Opcode::LoadSharedU8:
+    case IR::Opcode::WriteSharedU8:
+        RecordSharedMemInfo(info, inst, IR::Type::U8);
+        break;
     case IR::Opcode::LoadSharedU16:
     case IR::Opcode::WriteSharedU16:
         RecordSharedMemInfo(info, inst, IR::Type::U16);
