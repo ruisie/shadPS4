@@ -86,10 +86,18 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         // Buffer atomic operations
     case Opcode::BUFFER_ATOMIC_ADD:
         return BUFFER_ATOMIC(AtomicOp::Add, inst);
+    case Opcode::BUFFER_ATOMIC_ADD_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Add, inst);
+    case Opcode::BUFFER_ATOMIC_SUB:
+        return BUFFER_ATOMIC(AtomicOp::Sub, inst);
+    case Opcode::BUFFER_ATOMIC_SUB_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Sub, inst);
     case Opcode::BUFFER_ATOMIC_SWAP:
         return BUFFER_ATOMIC(AtomicOp::Swap, inst);
     case Opcode::BUFFER_ATOMIC_CMPSWAP:
         return BUFFER_ATOMIC(AtomicOp::CmpSwap, inst);
+    case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::CmpSwap, inst);
     case Opcode::BUFFER_ATOMIC_SMIN:
         return BUFFER_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::BUFFER_ATOMIC_SMIN_X2:
@@ -108,10 +116,16 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return BUFFER_ATOMIC<IR::U64>(AtomicOp::Umax, inst);
     case Opcode::BUFFER_ATOMIC_AND:
         return BUFFER_ATOMIC(AtomicOp::And, inst);
+    case Opcode::BUFFER_ATOMIC_AND_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::And, inst);
     case Opcode::BUFFER_ATOMIC_OR:
         return BUFFER_ATOMIC(AtomicOp::Or, inst);
+    case Opcode::BUFFER_ATOMIC_OR_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Or, inst);
     case Opcode::BUFFER_ATOMIC_XOR:
         return BUFFER_ATOMIC(AtomicOp::Xor, inst);
+    case Opcode::BUFFER_ATOMIC_XOR_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Xor, inst);
     case Opcode::BUFFER_ATOMIC_INC:
         return BUFFER_ATOMIC(AtomicOp::Inc, inst);
     case Opcode::BUFFER_ATOMIC_DEC:
@@ -147,6 +161,8 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return IMAGE_ATOMIC(AtomicOp::CmpSwap, inst);
     case Opcode::IMAGE_ATOMIC_ADD:
         return IMAGE_ATOMIC(AtomicOp::Add, inst);
+    case Opcode::IMAGE_ATOMIC_SUB:
+        return IMAGE_ATOMIC(AtomicOp::Sub, inst);
     case Opcode::IMAGE_ATOMIC_SMIN:
         return IMAGE_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::IMAGE_ATOMIC_UMIN:
@@ -389,15 +405,24 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         case AtomicOp::Swap:
             return ir.BufferAtomicSwap(handle, address, vdata_val, buffer_info);
         case AtomicOp::CmpSwap: {
-            const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
+            const IR::Value cmp_val = [&] {
+                if constexpr (std::is_same_v<T, IR::U64>) {
+                    return IR::Value{ir.PackUint2x32(ir.CompositeConstruct(
+                        ir.GetVectorReg(vdata + 2), ir.GetVectorReg(vdata + 3)))};
+                } else {
+                    return IR::Value{ir.GetVectorReg(vdata + 1)};
+                }
+            }();
             return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
         }
         case AtomicOp::FCmpSwap: {
-            const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
+            const IR::Value cmp_val = ir.GetVectorReg<IR::F32>(vdata + 1);
             return ir.BufferAtomicFCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
         }
         case AtomicOp::Add:
             return ir.BufferAtomicIAdd(handle, address, vdata_val, buffer_info);
+        case AtomicOp::Sub:
+            return ir.BufferAtomicISub(handle, address, vdata_val, buffer_info);
         case AtomicOp::Smin:
             return ir.BufferAtomicIMin(handle, address, vdata_val, true, buffer_info);
         case AtomicOp::Umin:
@@ -427,7 +452,9 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
 
     if (mubuf.glc) {
         if constexpr (std::is_same_v<T, IR::U64>) {
-            UNREACHABLE();
+            const auto words = ir.UnpackUint2x32(IR::U64{original_val});
+            ir.SetVectorReg(vdata, IR::U32{ir.CompositeExtract(words, 0)});
+            ir.SetVectorReg(vdata + 1, IR::U32{ir.CompositeExtract(words, 1)});
         } else {
             ir.SetVectorReg(vdata, T{original_val});
         }
@@ -573,13 +600,15 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const IR::Value prev = [&] {
         switch (op) {
         case AtomicOp::Swap:
-            return ir.ImageAtomicExchange(handle, body, value, {});
+            return ir.ImageAtomicExchange(handle, body, value, info);
         case AtomicOp::CmpSwap: {
             const IR::Value cmp_val = ir.GetVectorReg(val_reg + 1);
             return ir.ImageAtomicCmpSwap(handle, body, value, cmp_val, info);
         }
         case AtomicOp::Add:
             return ir.ImageAtomicIAdd(handle, body, value, info);
+        case AtomicOp::Sub:
+            return ir.ImageAtomicIAdd(handle, body, ir.ISub(ir.Imm32(0), IR::U32{value}), info);
         case AtomicOp::Smin:
             return ir.ImageAtomicIMin(handle, body, value, true, info);
         case AtomicOp::Umin:
