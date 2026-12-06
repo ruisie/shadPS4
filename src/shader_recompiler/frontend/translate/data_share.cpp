@@ -11,6 +11,8 @@ namespace Shader::Gcn {
 void Translator::EmitDataShare(const GcnInst& inst) {
     switch (inst.opcode) {
         // DS
+    case Opcode::DS_NOP:
+        return;
     case Opcode::DS_ADD_U32:
         return DS_OP(inst, AtomicOp::Add, false);
     case Opcode::DS_ADD_U64:
@@ -23,12 +25,20 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Dec, false);
     case Opcode::DS_MIN_I32:
         return DS_OP(inst, AtomicOp::Smin, false);
+    case Opcode::DS_MIN_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smin, false);
     case Opcode::DS_MAX_I32:
         return DS_OP(inst, AtomicOp::Smax, false);
+    case Opcode::DS_MAX_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smax, false);
     case Opcode::DS_MIN_U32:
         return DS_OP(inst, AtomicOp::Umin, false);
+    case Opcode::DS_MIN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umin, false);
     case Opcode::DS_MAX_U32:
         return DS_OP(inst, AtomicOp::Umax, false);
+    case Opcode::DS_MAX_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umax, false);
     case Opcode::DS_MAX_F32:
         return DS_OP_F32(inst, AtomicOp::Fmax);
     case Opcode::DS_MIN_F32:
@@ -47,12 +57,26 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_WRITE(32, false, true, true, inst);
     case Opcode::DS_ADD_RTN_U32:
         return DS_OP(inst, AtomicOp::Add, true);
+    case Opcode::DS_ADD_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Add, true);
     case Opcode::DS_SUB_RTN_U32:
         return DS_OP(inst, AtomicOp::Sub, true);
+    case Opcode::DS_MIN_RTN_I32:
+        return DS_OP(inst, AtomicOp::Smin, true);
+    case Opcode::DS_MIN_RTN_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smin, true);
     case Opcode::DS_MIN_RTN_U32:
         return DS_OP(inst, AtomicOp::Umin, true);
+    case Opcode::DS_MIN_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umin, true);
+    case Opcode::DS_MAX_RTN_I32:
+        return DS_OP(inst, AtomicOp::Smax, true);
+    case Opcode::DS_MAX_RTN_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smax, true);
     case Opcode::DS_MAX_RTN_U32:
         return DS_OP(inst, AtomicOp::Umax, true);
+    case Opcode::DS_MAX_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umax, true);
     case Opcode::DS_AND_RTN_B32:
         return DS_OP(inst, AtomicOp::And, true);
     case Opcode::DS_OR_RTN_B32:
@@ -242,8 +266,8 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data0{inst.src[1].code};
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
-    if (info.hw_stage == HwStage::Fragment) {
-        if (linear_quad_lds && !is_gds && (bit_size == 32 || bit_size == 64)) {
+    if (info.hw_stage == HwStage::Fragment && !is_gds) {
+        if (linear_quad_lds && (bit_size == 32 || bit_size == 64)) {
             const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
             const auto write = [&](u32 imm, IR::VectorReg reg) {
                 const IR::U32 address = ir.IAdd(addr, ir.Imm32(imm));
@@ -307,8 +331,8 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
-    if (info.hw_stage == HwStage::Fragment) {
-        if (linear_quad_lds && !is_gds && (bit_size == 32 || bit_size == 64)) {
+    if (info.hw_stage == HwStage::Fragment && !is_gds) {
+        if (linear_quad_lds && (bit_size == 32 || bit_size == 64)) {
             const u32 stride = (bit_size / 8) * (stride64 ? 64 : 1);
             const auto read = [&](u32 imm) {
                 const IR::U32 address = ir.IAdd(addr, ir.Imm32(imm));
