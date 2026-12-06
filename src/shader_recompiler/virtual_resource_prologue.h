@@ -30,6 +30,19 @@ inline bool CaptureScalarWords(std::map<Mask, Word>& captured, Mask address,
     return true;
 }
 
+inline bool ReadCapturedScalarWords(const std::map<Mask, Word>& captured, Mask address,
+                                    std::span<Word> words) {
+    auto it = captured.lower_bound(address);
+    for (auto& word : words) {
+        if (it == captured.end() || it->first != address)
+            return false;
+        word = it->second;
+        ++it;
+        address += sizeof(Word);
+    }
+    return true;
+}
+
 inline std::vector<ScalarMemorySnapshot> PackScalarSnapshots(const std::map<Mask, Word>& captured) {
     std::vector<ScalarMemorySnapshot> memory;
     for (const auto& [address, value] : captured) {
@@ -165,7 +178,7 @@ inline bool SkipsInvocationEffects(Op op) {
     }
 }
 
-inline bool ExecutesUniformPrologueInstruction(const Instruction& inst, std::size_t pc) {
+inline bool ExecutesUniformPrologueInstruction(const Instruction& inst) {
     const auto scalar_kind = [](Word kind, Word value) {
         return kind <= static_cast<Word>(OperandKind::Scalar) ||
                (kind == static_cast<Word>(OperandKind::MaskWord) && (value == 4 || value == 5));
@@ -180,7 +193,7 @@ inline bool ExecutesUniformPrologueInstruction(const Instruction& inst, std::siz
     case Op::Branch:
     case Op::BranchScc:
     case Op::BranchSccZero:
-        return inst.imm > pc;
+        return true;
     case Op::ScalarAlu:
         if (inst.dst >= ScalarRegisters)
             return false;
@@ -234,7 +247,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
     ResourcePrologue result{};
     std::map<Mask, Word> captured;
     Word reads = 0;
-    while (wave.pc < code.size()) {
+    constexpr Word instruction_budget = 65536;
+    for (Word step = 0; step < instruction_budget && wave.pc < code.size(); ++step) {
         const auto& inst = code[wave.pc];
         if (inst.op == Op::Halt) {
             result.reached_end = true;
@@ -278,7 +292,7 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
                 ++wave.pc;
                 continue;
             }
-            if (!ExecutesUniformPrologueInstruction(inst, wave.pc) ||
+            if (!ExecutesUniformPrologueInstruction(inst) ||
                 Step(wave, code) != Status::Advanced)
                 break;
             continue;
@@ -291,13 +305,13 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             if (!ResolveScalarBufferPrologueRead(wave, inst, *buffer, read))
                 break;
         }
-        if (++reads > Gpu::MaxRawBuffers)
-            return std::nullopt;
         std::array<Word, 16> words;
         const auto requested = std::span{words}.first(read.width);
-        if (!read_memory(read.address, requested) ||
-            !CaptureScalarWords(captured, read.address, requested))
-            return std::nullopt;
+        if (!ReadCapturedScalarWords(captured, read.address, requested)) {
+            if (++reads > Gpu::MaxRawBuffers || !read_memory(read.address, requested) ||
+                !CaptureScalarWords(captured, read.address, requested))
+                return std::nullopt;
+        }
         for (Word i = 0; i < read.width; ++i)
             wave.SetScalar(inst.dst + i, words[i]);
         ++wave.pc;
@@ -340,16 +354,8 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
 
     std::map<Mask, Word> captured;
     const auto read_once = [&](Mask address, std::span<Word> words) {
-        for (std::size_t i = 0; i < words.size(); ++i) {
-            const auto value = captured.find(address + i * sizeof(Word));
-            if (value == captured.end()) {
-                if (!read_memory(address, words))
-                    return false;
-                return CaptureScalarWords(captured, address, words);
-            }
-            words[i] = value->second;
-        }
-        return true;
+        return ReadCapturedScalarWords(captured, address, words) ||
+               (read_memory(address, words) && CaptureScalarWords(captured, address, words));
     };
     for (const auto& memory : uniform->memory) {
         if (!CaptureScalarWords(captured, memory.address, memory.words))
