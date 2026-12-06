@@ -1639,7 +1639,7 @@ private:
                           !address.Valid(inst.a) ||
                           inst.dst > VectorRegisters - width))
             return Status::InvalidProgram;
-        const Mask active = wave.exec;
+        const Mask active = store ? wave.exec & wave.export_lanes : wave.exec;
         if (!scalar && !active) {
             ++wave.pc;
             return Status::Advanced;
@@ -1755,7 +1755,7 @@ private:
             (atomic && fn > AtomicFunction::Dec)) {
             return Status::InvalidProgram;
         }
-        const Mask active = wave.exec;
+        const Mask active = read ? wave.exec : wave.exec & wave.export_lanes;
         if (!active) {
             ++wave.pc;
             return Status::Advanced;

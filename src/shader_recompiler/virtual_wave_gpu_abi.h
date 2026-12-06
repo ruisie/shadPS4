@@ -263,6 +263,7 @@ struct RawBinding {
     Word sgpr{};
     ResourceKind kind = ResourceKind::Buffer;
     bool scalar_readable{};
+    bool draw_write{};
 
     std::array<Word, RawBufferHeader> Pack() const {
         return {descriptor[0], descriptor[1], descriptor[2], descriptor[3], first, count,
@@ -284,7 +285,8 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
         if (b.kind > ResourceKind::GdsAtomicSnapshot ||
-            (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
+            ((b.scalar_readable || b.draw_write) && b.kind != ResourceKind::Buffer) ||
+            (b.scalar_readable && b.draw_write) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
         if (IsGdsSnapshot(b.kind)) {

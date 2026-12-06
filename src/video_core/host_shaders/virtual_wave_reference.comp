@@ -514,6 +514,7 @@ bool buffer_byte_address(uint base, uint a, uint lane, uint control, uint stride
 uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool wide = op == BUFFER_ATOMIC64;
     bool read = op == BUFFER_READ, atom = op == BUFFER_ATOMIC || wide;
+    if (!read) exec_mask &= get_mask(base + EXPORT_LANES);
     uint fn = (imm.x >> 13u) & 15u;
     bool cmp = atom && fn == 1u, rtn = atom && (imm.x & (1u << 17u)) != 0u;
     uint width = wide ? 2u : 1u;
@@ -691,6 +692,7 @@ uint read_formatted_buffer(uint first, uint address, uint channel, uint componen
 
 uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uvec2 imm) {
     bool scalar=op==SCALAR_BUFFER_READ,store=!scalar&&(imm.x&32768u)!=0u;
+    if (store) mask &= get_mask(base + EXPORT_LANES);
     bool formatted = op == FORMATTED_BUFFER_READ;
     uint layout = (imm.x >> 22u) & 127u;
     if (formatted) imm.x &= ~(127u << 22u);
@@ -3834,6 +3836,7 @@ void cooperative_step(uint w) {
     rendezvous();
     if ((!lane_private_lds && (op == LDS_READ || op == LDS_WRITE)) || op == BUFFER_READ ||
         op == BUFFER_WRITE || op == BUFFER_ATOMIC) {
+        if (op == BUFFER_WRITE || op == BUFFER_ATOMIC) mask &= get_mask(base + EXPORT_LANES);
         uint offset=pc*6u;
         cooperative_memory(base,pc,mask,op,code[offset+1u],code[offset+2u],
                            code[offset+3u],uvec2(code[offset+4u],code[offset+5u]));
