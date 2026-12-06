@@ -120,6 +120,7 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
             if (inst.op == Op::VImm || inst.op == Op::VMove || inst.op == Op::LaneId ||
                 inst.op == Op::VectorAlu || inst.op == Op::VectorCompare ||
+                inst.op == Op::GdsRead32 || inst.op == Op::DppAlu || inst.op == Op::SdwaAlu ||
                 (inst.op == Op::SpecialMove && inst.dst >= 256)) {
                 ++wave.pc;
                 continue;

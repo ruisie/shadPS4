@@ -120,9 +120,11 @@ enum class ResourceKind : Word {
     PatchMemory,
     PatchMemoryRead,
     ScalarMemory,
+    GdsSnapshot,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
+inline constexpr Word MaxGdsWords = 65536 / sizeof(Word);
 
 struct ScalarRead {
     Mask address{};
@@ -377,6 +379,12 @@ public:
             }
             case Op::ScalarMemoryRead: {
                 const auto status = StepScalarMemoryRead(wave, inst, buffers);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
+            case Op::GdsRead32: {
+                const auto status = StepGdsRead(wave, inst, buffers);
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -1321,6 +1329,48 @@ private:
             return Status::MemoryFault;
         for (Word i = 0; i < read.width; ++i)
             wave.SetScalar(inst.dst + i, data[i]);
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
+    static Status StepGdsRead(WaveState& wave, const Instruction& inst,
+                              std::span<const RawBufferView> buffers) {
+        if (inst.dst >= VectorRegisters || inst.a >= VectorRegisters || inst.b ||
+            inst.imm > 0xffffu)
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if (!wave.m0_defined || (wave.vector_defined[inst.a] & active) != active)
+            return Status::UndefinedInput;
+
+        std::span<const Word> snapshot;
+        for (const auto& buffer : buffers) {
+            if (buffer.kind != ResourceKind::GdsSnapshot)
+                continue;
+            if (!snapshot.empty() || buffer.data.empty() || buffer.data.size() > MaxGdsWords ||
+                buffer.sgpr || buffer.scalar_readable || buffer.descriptor != std::array<Word, 4>{})
+                return Status::InvalidProgram;
+            snapshot = buffer.data;
+        }
+        const Word base = wave.m0 >> 16;
+        const Word size = wave.m0 & 0xffffu;
+        if ((base & 3u) || base + size > snapshot.size_bytes())
+            return Status::MemoryFault;
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask address = Mask{wave.vgpr[inst.a][lane]} + inst.imm;
+            if ((address & 3u) || address + sizeof(Word) > size)
+                return Status::MemoryFault;
+            values[lane] = snapshot[(base + address) / sizeof(Word)];
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                wave.SetVector(inst.dst, lane, values[lane]);
         ++wave.pc;
         return Status::Advanced;
     }

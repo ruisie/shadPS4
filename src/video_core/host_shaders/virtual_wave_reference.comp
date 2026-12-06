@@ -47,8 +47,10 @@ const uint SCALAR_BIT_COMPARE = 62u, FLOAT64_COMPARE = 63u, FLOAT64_ALU = 64u, F
 const uint INT64_COMPARE = 70u, VECTOR64_SHIFT = 71u, VECTOR64_MAD = 72u, RELATIVE_MOVE = 73u, FLOAT_CLASS = 74u;
 const uint BUFFER_ATOMIC64 = 75u, SCALAR_MEMORY_READ = 76u;
 const uint FLOAT16_ALU = 77u;
+const uint GDS_READ = 78u;
 const uint SCALAR_READABLE = 1u << 16u;
 const uint SCALAR_MEMORY_BINDING = 10u << 8u;
+const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
@@ -3069,6 +3071,41 @@ uint step_wave(uint w) {
         if (status != ADVANCED) return status;
         break;
     }
+    case GDS_READ: {
+        if (dst >= 256u || a >= 256u || b != 0u || imm.y != 0u || imm.x > 65535u)
+            return INVALID;
+        if (empty_mask(exec_mask)) break;
+        if (words[base + M0_DEFINED] == 0u || !defined_mask(base, a, exec_mask))
+            return UNDEFINED_INPUT;
+
+        uint first = 0u, count = 0u;
+        for (uint r = 0u; r < buffer_count; ++r) {
+            uint at = buffer_base + r * 7u;
+            if (words[at + 6u] != GDS_SNAPSHOT_BINDING) continue;
+            if (count != 0u || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
+                return INVALID;
+            first = words[at + 4u];
+            count = words[at + 5u];
+            if (first > params.buffer_words || count == 0u || count > 16384u ||
+                count > params.buffer_words - first)
+                return INVALID;
+        }
+        uint m0 = words[base + M0], start = m0 >> 16u, size = m0 & 65535u;
+        if ((start & 3u) != 0u || start + size > count * 4u) return MEMORY_FAULT;
+        uint values[64];
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(exec_mask, lane)) continue;
+            uint address = read_v(base, a, lane);
+            if (address > 0xffffffffu - imm.x) return MEMORY_FAULT;
+            address += imm.x;
+            if ((address & 3u) != 0u || address > size || 4u > size - address)
+                return MEMORY_FAULT;
+            values[lane] = words[buffer_data + first + (start + address) / 4u];
+        }
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(exec_mask, lane)) write_v(base, dst, lane, values[lane]);
+        break;
+    }
     case SCALAR_BUFFER_READ:
     case BUFFER_TRANSFER: {
         uint status=step_buffer_transfer(base,exec_mask,op,dst,a,b,imm);
@@ -3518,7 +3555,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 78u || buffer_count > 32u ||
+    if (params.version != 79u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

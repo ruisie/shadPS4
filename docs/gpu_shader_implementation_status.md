@@ -443,6 +443,17 @@ lane and all bytes before writing LDS or destination VGPRs. GDS, fragment
 LDS and native lowering of these four forms remain open.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
+## GDS reads in Compute
+
+ABI 79 admits the GDS form of `DS_READ_B32` in normal virtual Compute.
+The renderer copies the GPU-visible GDS buffer into a dedicated snapshot
+before any replay workgroup reads it. M0 supplies the byte base and size
+of the accessible range. Both wave kernels reject undefined, misaligned
+or out-of-range operands before writing any active lane's destination.
+GDS writes, atomics, queue operations and Graphics GDS accesses still
+require fallback.
+See [Sea Islands M0 encoding](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=31).
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

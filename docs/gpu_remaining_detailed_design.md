@@ -561,6 +561,14 @@ merged range containing writes. It compares the data used during discovery
 with the private GPU snapshot before committing any writes. Experimental Draw
 owns the constant bytes in the stage snapshot, checks overlapping raw
 buffer snapshots for identical bytes, and rejects framebuffer aliases.
+
+GDS has its own binding and address space. For the admitted Compute read
+form, order a transfer from the renderer's GDS backing before replay and
+reuse that copy across the dispatch's private batches. Each wave checks
+the byte interval in M0, then adds the VGPR byte address and instruction
+offset within that interval. Extending this to writes requires a
+transactional commit plus the guest's inter-dispatch ordering contract for
+GDS commands, atomics and wave synchronization.
 Image and metadata aliases are excluded from the scalar buffer-cache provider.
 Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
 bindings fall back when the transaction cannot satisfy a lookup.

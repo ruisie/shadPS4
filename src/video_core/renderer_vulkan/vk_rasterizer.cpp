@@ -987,7 +987,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
             }
         }
-        return V::CompileVirtualProgram(decoded,
+        auto compiled = V::CompileVirtualProgram(decoded,
                                         static_cast<u32>(pgm.settings.fp_round_mode32) |
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode32) << 2),
                                         fragment, fragment ? packed_targets : 0, factor, {},
@@ -996,6 +996,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                             (static_cast<u32>(pgm.settings.fp_denorm_mode64) << 2),
                                         V::RelativeRegisterLimits::FromProgram(
                                             pgm.settings.num_sgprs, pgm.settings.num_vgprs));
+        if (compiled.reads_gds)
+            return {V::CompileStatus::UnsupportedOperand, 0, {}};
+        return compiled;
     };
     const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
@@ -2376,7 +2379,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
                inst.op == V::Op::LdsWrite32 || inst.op == V::Op::LdsWideAccess ||
-               inst.op == V::Op::LdsTransfer || inst.op == V::Op::BufferAtomic32 ||
+               inst.op == V::Op::LdsTransfer || inst.op == V::Op::GdsRead32 ||
+               inst.op == V::Op::BufferAtomic32 ||
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
     });
@@ -2579,6 +2583,20 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
               written ? V::ResourceKind::ImageWriteHigh : V::ResourceKind::ImageHigh},
              0,
              0});
+    }
+    const auto* gds = compiled.reads_gds ? buffer_cache.GetGdsBuffer() : nullptr;
+    const u64 gds_offset = bytes;
+    if (gds) {
+        const u64 gds_bytes = gds->SizeBytes();
+        if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||
+            gds_bytes > max_buffer_bytes - bytes)
+            return false;
+        resources.push_back({{{}, static_cast<u32>(gds_offset / sizeof(u32)),
+                              static_cast<u32>(gds_bytes / sizeof(u32)), 0,
+                              V::ResourceKind::GdsSnapshot},
+                             0,
+                             0});
+        bytes += gds_bytes;
     }
     if (!bytes || bytes > max_buffer_bytes)
         return false;
@@ -2821,6 +2839,12 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
                                     .dstOffset = state.offset + resource_offset + range.offset,
                                     .size = size};
         runtime.CopyBuffer(src, state.buffer, std::span{&upload, 1});
+    }
+    if (gds) {
+        const vk::BufferCopy read_gds{.srcOffset = 0,
+                                     .dstOffset = state.offset + resource_offset + gds_offset,
+                                     .size = gds->SizeBytes()};
+        runtime.CopyBuffer(gds, state.buffer, std::span{&read_gds, 1});
     }
     runtime.FlushBarriers();
     scheduler.EndRendering();
