@@ -1254,6 +1254,81 @@ TEST_F(GcnTest, native_sdwa_integer_bit_operations) {
     }
 }
 
+TEST_F(GcnTest, lds_native_byte_and_signed_halfword_transfers) {
+    auto runner = gcn_test::Runner::instance().value();
+    const std::array<u64, 8> instructions{
+        SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::ConstNeg1).Get(),
+        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::Const0).Get(),
+        EncodeDs(OpcodeDS::DS_WRITE_B32, 0),
+        EncodeDs(OpcodeDS::DS_WRITE_B8, 1, 0, 9),
+        EncodeDs(OpcodeDS::DS_READ_I8, 0, 8, 9),
+        EncodeDs(OpcodeDS::DS_READ_U8, 0, 9, 10),
+        EncodeDs(OpcodeDS::DS_READ_I16, 0, 10, 10),
+        EncodeDs(OpcodeDS::DS_READ_B32, 0, 11),
+    };
+    const auto result = runner->run<std::array<u32, 4>>(
+        TranslateLdsToSpirv(instructions), std::array{0x80ff7f12u, 0xa5u, 0u, 0u});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, (std::array{0xffffffa5u, 0xffu, 0xffff80ffu, 0x80ffa512u}));
+}
+
+TEST_F(GcnTest, lds_native_narrow_admission) {
+    using namespace Shader;
+    struct Case {
+        OpcodeDS op;
+        u32 offset;
+        u32 group_size;
+        SOperand8 m0;
+        bool gds;
+        bool valid;
+    };
+    const std::array cases{
+        Case{OpcodeDS::DS_READ_I8, 3, 1, SOperand8::Const4, false, true},
+        Case{OpcodeDS::DS_READ_I16, 2, 1, SOperand8::Const4, false, true},
+        Case{OpcodeDS::DS_WRITE_B8, 3, 1, SOperand8::Const4, false, true},
+        Case{OpcodeDS::DS_READ_I16, 1, 1, SOperand8::Const4, false, false},
+        Case{OpcodeDS::DS_READ_U8, 2, 1, SOperand8::Const3, false, false},
+        Case{OpcodeDS::DS_WRITE_B8, 0, 2, SOperand8::Const4, false, false},
+        Case{OpcodeDS::DS_READ_U8, 0, 1, SOperand8::Const4, true, false},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(static_cast<u32>(test.op));
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.props.num_allocated_vgprs = 16;
+        runtime.hw.cs.workgroup_size = {test.group_size, 1, 1};
+        runtime.hw.cs.shared_memory_size = 4;
+        const Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.EmitPrologue(block);
+        const std::array<u64, 3> raw{
+            SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, test.m0).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::Const0).Get(),
+            EncodeDs(test.op, 0, 8, test.offset) | (test.gds ? (1u << 17) : 0u),
+        };
+        Gcn::GcnDecodeContext decoder;
+        for (u64 value : raw) {
+            const std::array<u32, 2> words{static_cast<u32>(value), static_cast<u32>(value >> 32)};
+            Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+            translator.TranslateInstruction(decoder.decodeInstruction(slice));
+        }
+        EXPECT_EQ(info.translation_failed, !test.valid);
+        const auto loads = std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::LoadSharedU32;
+        });
+        const auto stores = std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::WriteSharedU32;
+        });
+        EXPECT_EQ(loads, test.valid ? 1 : 0);
+        EXPECT_EQ(stores, test.valid && test.op == OpcodeDS::DS_WRITE_B8 ? 1 : 0);
+    }
+}
+
 TEST_F(GcnTest, lds_wide_native_cfg_admission) {
     using namespace Shader;
     // Definitions in the first block, address calculation in the second,

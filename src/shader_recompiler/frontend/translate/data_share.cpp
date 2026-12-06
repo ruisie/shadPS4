@@ -148,12 +148,18 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(32, false, true, false, inst);
     case Opcode::DS_READ2ST64_B32:
         return DS_READ(32, false, true, true, inst);
+    case Opcode::DS_READ_I8:
+    case Opcode::DS_READ_U8:
+    case Opcode::DS_READ_I16:
+        return DS_NARROW(inst, false);
     case Opcode::DS_READ_U16:
         return DS_READ(16, false, false, false, inst);
     case Opcode::DS_CONSUME:
         return DS_CONSUME(inst);
     case Opcode::DS_APPEND:
         return DS_APPEND(inst);
+    case Opcode::DS_WRITE_B8:
+        return DS_NARROW(inst, true);
     case Opcode::DS_WRITE_B16:
         return DS_WRITE(16, false, false, false, inst);
     case Opcode::DS_WRITE_B64:
@@ -692,6 +698,57 @@ void Translator::DS_WIDE(const GcnInst& inst, bool store) {
         for (u32 i = 0; i < regs; ++i) {
             ir.SetVectorReg(first + static_cast<int>(i), words[i]);
         }
+    }
+}
+
+void Translator::DS_NARROW(const GcnInst& inst, bool store) {
+    const u32 size = inst.control.ds.size;
+    const bool sign = inst.opcode == Opcode::DS_READ_I8 || inst.opcode == Opcode::DS_READ_I16;
+    const auto& address_operand = inst.src[0];
+    const auto& data_operand = store ? inst.src[1] : inst.dst[0];
+    const u32 allocated_vgprs = runtime_info.props.num_allocated_vgprs;
+    if (info.hw_stage != HwStage::Compute || inst.control.ds.gds ||
+        (size != 1 && size != 2) || (store && size != 1) ||
+        address_operand.field != OperandField::VectorGPR ||
+        data_operand.field != OperandField::VectorGPR ||
+        address_operand.code >= allocated_vgprs || data_operand.code >= allocated_vgprs) {
+        return LogMissingOpcode(inst);
+    }
+    const auto& cs = runtime_info.hw.cs;
+    // A widened read or read/modify/write must not race a different lane
+    // accessing an adjacent byte in the same host dword.
+    if (cs.workgroup_size != Dimensions{1, 1, 1}) {
+        return LogMissingOpcode(inst);
+    }
+    const auto facts =
+        ProveWideLdsAddress(ir.GetBlock(), IR::VectorReg(address_operand.code), cs.workgroup_size);
+    if (!facts || !facts->address.Uniform() || (facts->m0 > 0xffffu && facts->m0 != 0xffffffffu)) {
+        return LogMissingOpcode(inst);
+    }
+    const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);
+    const auto effective = AddAddress(facts->address, AffineLdsAddress{offset}, cs.workgroup_size);
+    if (!effective || effective->base % size != 0) {
+        return LogMissingOpcode(inst);
+    }
+    const u32 limit = facts->m0 == 0xffffffffu ? cs.shared_memory_size
+                                               : std::min(cs.shared_memory_size, facts->m0);
+    const u32 dword = effective->base & ~3u;
+    // Prove both the guest transfer and the entire host backing access before
+    // emitting memory effects. Never access padding beyond the guest limit.
+    if (u64{effective->base} + size > limit || u64{dword} + 4 > limit) {
+        return LogMissingOpcode(inst);
+    }
+    const IR::U32 address = ir.Imm32(dword);
+    const IR::U32 bit_offset = ir.Imm32((effective->base & 3u) * 8);
+    const IR::U32 width = ir.Imm32(size * 8);
+    const IR::VectorReg data_reg{data_operand.code};
+    const IR::U32 old_word{ir.LoadShared(32, false, address, false)};
+    if (store) {
+        const IR::U32 data = ir.GetVectorReg(data_reg);
+        const IR::U32 updated{ir.BitFieldInsert(old_word, data, bit_offset, width)};
+        ir.WriteShared(32, updated, address, false);
+    } else {
+        ir.SetVectorReg(data_reg, ir.BitFieldExtract(old_word, bit_offset, width, sign));
     }
 }
 

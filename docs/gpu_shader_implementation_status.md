@@ -478,6 +478,17 @@ unsupported by the proof. Native Vulkan round-trip tests and IR admission tests
 have been authored; they have not yet been executed.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
+## Native narrow LDS transfers
+
+Native Compute lowers `DS_WRITE_B8`, `DS_READ_I8`, `DS_READ_U8` and
+`DS_READ_I16` using a U32 shared load, bit extraction or insertion, and
+a U32 store for the byte write. Admission requires one invocation per
+workgroup, a proven aligned address and M0, and a complete backing dword
+within the guest allocation and bound. This avoids widening a byte access
+into an unsynchronized cross-invocation conflict. Other cases, GDS and
+graphics remain unsupported in this native lowering. Execution and
+admission tests are authored; GPU validation is pending.
+
 ## GDS reads in Compute
 
 ABI 79 admits the GDS form of `DS_READ_B32` in normal virtual Compute.

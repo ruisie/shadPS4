@@ -629,3 +629,15 @@ SSA address, snapshotting the source or read tuple before changing
 destinations. GDS and graphics stay rejected by this native path. General
 join/loop and nonlinear proofs, allocation-edge behavior, invalid/misaligned
 transactions and GPU validation remain open. The virtual Wave ABI is unchanged.
+
+### Native narrow LDS admission
+
+The initial native B8 store, I8/U8 load and I16 load use existing typed U32
+shared accesses and bitfield operations. Require a single invocation per
+workgroup and a proven effective address, including natural guest alignment,
+M0 and the allocated LDS byte range. The backing dword must also fit in both
+bounds. A byte store preserves the other three bytes. Signed loads extend the
+selected field to 32 bits. Wider host accesses may conflict with independent
+guest subword accesses to the same dword, so general multi-invocation narrow
+transfers need native narrow storage or a proven safe synchronization scheme.
+No virtual ABI change is required.
