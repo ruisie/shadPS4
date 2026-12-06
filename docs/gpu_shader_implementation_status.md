@@ -381,8 +381,10 @@ refuses unknown ranges or ranges touched by dispatch writes.
 ABI 72 discovers pointer chains in the invocation-independent scalar prologue
 and admits derived buffer and image descriptors in Compute and experimental
 Draw. The executors replay against the captured constant ranges and validate
-the actual descriptor words on use. Descriptors that depend on invocation
-inputs or unresolved control flow still require fallback.
+the actual descriptor words on use. Discovery also supports forward scalar
+branches and read-only `S_BUFFER_LOAD_DWORD*` from linear descriptor tables.
+Descriptors that depend on invocation inputs or unresolved control flow
+still require fallback.
 
 ## Whole-quad mask instructions
 

@@ -1576,6 +1576,17 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             const auto first = static_cast<u32>(result.storage.size());
             result.storage.resize(first + bytes / 4);
             std::memcpy(result.storage.data() + first, read.ref.mapped, bytes);
+            for (const auto& memory : prologue->memory) {
+                const VAddr begin = std::max<VAddr>(address, memory.address);
+                const VAddr end =
+                    std::min<VAddr>(address + bytes,
+                                    memory.address + std::span{memory.words}.size_bytes());
+                if (begin < end &&
+                    std::memcmp(result.storage.data() + first + (begin - address) / sizeof(u32),
+                                memory.words.data() + (begin - memory.address) / sizeof(u32),
+                                end - begin) != 0)
+                    return false;
+            }
             result.bindings.push_back({*descriptor, first, static_cast<u32>(bytes / 4), sgpr});
         }
         for (u32 slot = 0; slot < 32; ++slot) {

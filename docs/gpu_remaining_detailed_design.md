@@ -545,14 +545,17 @@ The literal form still requires a confirmed offset unit.
 ABI 72 discovers constant ranges and buffer or image descriptors in the
 invocation-independent scalar prologue. Resolve each load in instruction
 order through the GPU-visible buffer cache. A pointer loaded by the prologue
-can address a subsequent read. Both private execution paths replay the
-original instructions against the captured ranges. A later resource operation
-must match the admitted descriptor at that SGPR slot.
+can address a subsequent read. The prologue can follow forward branches
+with a defined scalar condition and read through a linear, read-only buffer
+descriptor using `S_BUFFER_LOAD_DWORD*`. Both private execution paths replay
+the original instructions against the captured ranges. A later resource
+operation must match the descriptor that was admitted for that SGPR slot.
 
 Compute merges constant reads with overlapping raw snapshots and rejects a
 merged range containing writes. It compares the data used during discovery
 with the private GPU snapshot before committing any writes. Experimental Draw
-owns the constant bytes in the stage snapshot and rejects framebuffer aliases.
+owns the constant bytes in the stage snapshot, checks overlapping raw
+buffer snapshots for identical bytes, and rejects framebuffer aliases.
 Image and metadata aliases are excluded from the scalar buffer-cache provider.
 Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
 bindings fall back when the transaction cannot satisfy a lookup.
