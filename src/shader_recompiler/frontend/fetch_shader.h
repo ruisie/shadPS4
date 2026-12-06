@@ -13,6 +13,8 @@ struct Archive;
 
 namespace Shader::Gcn {
 
+inline constexpr u32 MaxFetchShaderWords = 512;
+
 struct VertexAttribute {
     enum InstanceIdType : u8 {
         None = 0,

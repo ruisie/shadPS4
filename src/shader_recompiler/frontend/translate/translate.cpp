@@ -1174,28 +1174,32 @@ template void Translator::SetDstPk<IR::F32, false>(const InstOperand& operand,
 
 void Translator::EmitFetch(const GcnInst& inst) {
     const auto code_sgpr_base = inst.src[0].code;
+    const auto* fetch_code = GetFetchShaderCode(info, code_sgpr_base);
+    if (inst.src[0].field != OperandField::ScalarGPR || !fetch_code)
+        return LogMissingOpcode(inst);
 
     if (EmulatorSettings.IsInlineFetchShader()) {
         // Translate fetch shader inline using regular buffer bindings; useful for debugging.
-        const auto* code = GetFetchShaderCode(info, code_sgpr_base);
-        GcnCodeSlice slice(code, code + std::numeric_limits<u32>::max());
+        GcnCodeSlice slice(fetch_code, fetch_code + MaxFetchShaderWords);
         GcnDecodeContext decoder;
 
         // Decode and save instructions
         while (!slice.atEnd()) {
             const auto sub_inst = decoder.decodeInstruction(slice);
             if (sub_inst.opcode == Opcode::S_SETPC_B64) {
-                // Assume we're swapping back to the main shader.
-                break;
+                return;
             }
             TranslateInstruction(sub_inst);
+            if (info.translation_failed)
+                return;
         }
-        return;
+        return LogMissingOpcode(inst);
     }
 
     info.has_fetch_shader = true;
     info.fetch_shader_sgpr_base = code_sgpr_base;
-    ASSERT(ParseFetchShader(info, fetch_data));
+    if (!ParseFetchShader(info, fetch_data))
+        return LogMissingOpcode(inst);
 
     if (EmulatorSettings.IsDumpShaders()) {
         using namespace Common::FS;
@@ -1209,9 +1213,22 @@ void Translator::EmitFetch(const GcnInst& inst) {
         file.WriteRaw<u8>(code, fetch_data.size);
     }
 
-    for (u32 semantic = 0; semantic < fetch_data.attributes.size(); ++semantic) {
+    u32 semantic = 0;
+    for (u32 offset = 0; offset < fetch_data.size / sizeof(u32); ++offset) {
+        const u32 token = fetch_code[offset];
+        const auto encoding = GetInstructionEncoding(token);
+        if (encoding == InstEncoding::VOP1) {
+            ir.SetVectorReg(IR::VectorReg{(token >> 17) & 255u}, ir.Imm32(1.f));
+            continue;
+        }
+        if (encoding != InstEncoding::MUBUF && encoding != InstEncoding::MTBUF)
+            continue;
+        ++offset;
+        if (semantic >= fetch_data.attributes.size())
+            return LogMissingOpcode(inst);
         const auto& attrib = fetch_data.attributes[semantic];
         const IR::Attribute attr{IR::Attribute::Param0 + semantic};
+        ++semantic;
         IR::VectorReg dst_reg{attrib.dest_vgpr};
 
         // Read the V# of the attribute to figure out component number and type.
@@ -1227,6 +1244,8 @@ void Translator::EmitFetch(const GcnInst& inst) {
             ir.SetVectorReg(dst_reg++, IR::F32{ir.CompositeExtract(swizzled, i)});
         }
     }
+    if (semantic != fetch_data.attributes.size())
+        LogMissingOpcode(inst);
 }
 
 void Translator::LogMissingOpcode(const GcnInst& inst) {
@@ -1237,6 +1256,7 @@ void Translator::LogMissingOpcode(const GcnInst& inst) {
               : inst.src[0].sdwa ? " SDWA"
                                  : "");
     info.translation_failed = true;
+    info.requires_virtual_execution = true;
 }
 
 void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
@@ -1251,9 +1271,12 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
 
         // Special case for emitting fetch shader.
         if (inst.opcode == Opcode::S_SWAPPC_B64) {
-            ASSERT(info.hw_stage == HwStage::Vertex || info.hw_stage == HwStage::Export ||
-                   info.hw_stage == HwStage::Local);
+            if (info.hw_stage != HwStage::Vertex && info.hw_stage != HwStage::Export &&
+                info.hw_stage != HwStage::Local)
+                return LogMissingOpcode(inst);
             EmitFetch(inst);
+            if (info.translation_failed)
+                return;
             continue;
         }
 

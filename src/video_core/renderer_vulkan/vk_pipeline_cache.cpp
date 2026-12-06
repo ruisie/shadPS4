@@ -604,7 +604,7 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
     switch (regs.stage_enable.raw) {
     case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
         if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+            requires_virtual_execution = true;
             return false;
         }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
@@ -620,6 +620,7 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
         if (!instance.IsTessellationSupported()) {
+            requires_virtual_execution = true;
             return false;
         }
         if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
@@ -633,11 +634,8 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
         }
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
-        if (!instance.IsTessellationSupported()) {
-            return false;
-        }
-        if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+        if (!instance.IsTessellationSupported() || !instance.IsGeometryStageSupported()) {
+            requires_virtual_execution = true;
             return false;
         }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {

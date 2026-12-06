@@ -41,6 +41,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
     default:
         break;
     }
+    if (info.hw_stage == HwStage::Fragment && !inst.control.ds.gds)
+        return LogMissingOpcode(inst);
     has_other_lds |= !inst.control.ds.gds;
     switch (inst.opcode) {
         // DS
