@@ -226,6 +226,7 @@ struct ReadOnlyBufferSet {
     std::span<const Gpu::RawBinding> bindings;
     std::span<const Word> storage;
     std::span<Word> image_updates{};
+    std::optional<Word> capture_context;
 
     bool Valid() const {
         if (bindings.empty())
@@ -515,7 +516,7 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         return false;
     for (const auto& inst : code) {
         using Virtual::Op;
-        if (inst.op == Op::ScalarMemoryRead &&
+        if (!resources.capture_context && inst.op == Op::ScalarMemoryRead &&
             std::ranges::none_of(resources.bindings, [](const auto& binding) {
                 return binding.kind == Virtual::ResourceKind::ScalarMemory ||
                        binding.scalar_readable;
@@ -536,8 +537,9 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         if (inst.op == Op::TessFactorStore &&
             !resources.Contains(inst.b, Virtual::ResourceKind::TessFactors))
             return false;
-        if (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D ||
-            inst.op == Op::ImageAtomic2D) {
+        if (!resources.capture_context &&
+            (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D ||
+             inst.op == Op::ImageAtomic2D)) {
             using Kind = Virtual::ResourceKind;
             const bool writable = resources.Contains(inst.b, Kind::ImageWriteLow) &&
                                   resources.Contains(inst.b + 4, Kind::ImageWriteHigh);
@@ -549,7 +551,8 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         if (Virtual::IsGdsAccess(inst.op) &&
             !resources.Contains(0, Virtual::ResourceKind::GdsSnapshot))
             return false;
-        if ((inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
+        if (!resources.capture_context &&
+            (inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
              inst.op == Op::BufferTransfer || inst.op == Op::FormattedBufferRead) &&
             !resources.Contains(inst.b))
             return false;
@@ -722,8 +725,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                     std::size_t framebuffer_size, Backend& backend,
                                     std::vector<Fragment::OrderedSampleEvent>& events,
                                     Word& quad_count, DrawLimits limits) {
+    const bool image_writes = fs.resources.capture_context || !fs.resources.image_updates.empty();
     if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
-                                false, !fs.resources.image_updates.empty()) ||
+                                false, image_writes) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) || fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
@@ -1138,7 +1142,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             output_words,
                             gs.output_slot,
                             Virtual::ResourceKind::GeometryStream});
-        const ReadOnlyBufferSet resources{bindings, storage};
+        const ReadOnlyBufferSet resources{bindings, storage, {}, gs.resources.capture_context};
         if (!ReadOnlyBuffersAdmissible(gs.code, resources))
             return fail(DrawStatus::UnsupportedStage);
         std::vector<Word> stream(output_words);
@@ -1295,7 +1299,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read) ||
         !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true) ||
         !ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
-                                false, !fs.resources.image_updates.empty()) ||
+                                false, fs.resources.capture_context ||
+                                           !fs.resources.image_updates.empty()) ||
         !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};
@@ -1353,7 +1358,7 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
             storage.assign(resources.storage.begin(), resources.storage.end());
             if (!AppendOffchip(bindings, storage, offchip->binding, offchip->words, false))
                 return {DrawStatus::InvalidInput};
-            resources = {bindings, storage};
+            resources = {bindings, storage, {}, resources.capture_context};
         }
         if (!ReadOnlyBuffersAdmissible(tes.code, resources))
             return {DrawStatus::UnsupportedStage};
@@ -1605,7 +1610,7 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         hull_bindings.push_back(
             {surface.descriptor, first, count, surface.sgpr, Virtual::ResourceKind::TessFactors});
         factor_output.resize(count);
-        hull_resources = {hull_bindings, hull_storage};
+        hull_resources = {hull_bindings, hull_storage, {}, hull_resources.capture_context};
     }
     auto local_resources = patch.local.resources;
     std::vector<Gpu::RawBinding> local_bindings;
@@ -1622,7 +1627,7 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
                                true))
                 return fail(DrawStatus::InvalidInput);
             local_output.resize(offchip_words.size());
-            local_resources = {local_bindings, local_storage};
+            local_resources = {local_bindings, local_storage, {}, local_resources.capture_context};
         }
     }
     if (!admissible(patch.local, local_resources, false))
@@ -1646,7 +1651,7 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         if (!AppendOffchip(hull_bindings, hull_storage, *patch.offchip->hull, offchip_words, true))
             return fail(DrawStatus::InvalidInput);
         hull_output.resize(factor_count + offchip_words.size());
-        hull_resources = {hull_bindings, hull_storage};
+        hull_resources = {hull_bindings, hull_storage, {}, hull_resources.capture_context};
     }
     if (!admissible(patch.hull, hull_resources, patch.factor_surface.has_value()))
         return fail(DrawStatus::UnsupportedStage);

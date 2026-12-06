@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string_view>
@@ -409,6 +410,9 @@ struct VirtualGraphicsBackend {
     VirtualWaveReference& wave;
     VirtualFragmentMerger& merger;
     u64 max_bytes;
+    u64& wave_budget;
+    std::function<void(u32, std::span<const Shader::Virtual::Instruction>, std::span<const u32>)>
+        capture_fault;
 
     template <typename Kernel, typename Dispatch>
     bool Run(Kernel& kernel, const Dispatch& dispatch, std::span<const u32> input,
@@ -472,6 +476,9 @@ struct VirtualGraphicsBackend {
                                             std::span<u32> factors = {}) {
         namespace V = Shader::Virtual;
         namespace G = V::Gpu;
+        if (!wave_budget)
+            return std::nullopt;
+        --wave_budget;
         const u32 invocations = group.InvocationCount();
         auto state = G::PackWorkgroup(invocations, group, V::Status::Advanced);
         const auto program = G::PackProgram(code);
@@ -489,9 +496,18 @@ struct VirtualGraphicsBackend {
                                    budget,
                                    static_cast<u32>(resources.storage.size()),
                                    0,
-                                   static_cast<u32>(resources.bindings.size())};
-        if (!Run(wave, dispatch, program, state) ||
-            state[0] != static_cast<u32>(V::Status::Halted)) {
+                                   static_cast<u32>(resources.bindings.size()),
+                                   0,
+                                   resources.capture_context.has_value()};
+        if (!Run(wave, dispatch, program, state))
+            return std::nullopt;
+        if (state[0] != static_cast<u32>(V::Status::Halted)) {
+            if (resources.capture_context &&
+                state[0] == static_cast<u32>(V::Status::ResourceUnavailable)) {
+                const auto fault =
+                    G::ResourceFaultWave(std::span{state}.first(group_words), invocations);
+                capture_fault(*resources.capture_context, code, fault);
+            }
             return std::nullopt;
         }
         if (!resources.AcceptOutput(std::span{state}.last(resources.storage.size()), factors)) {
@@ -705,15 +721,45 @@ static std::optional<Shader::Virtual::ResourcePrologue> CaptureVertexDescriptors
     return result;
 }
 
+struct Rasterizer::VirtualGraphicsResources {
+    std::map<u32, Shader::Virtual::ResourcePrologue> stages;
+    bool use_static_capture = true;
+    bool changed{};
+    u64 wave_budget = 262144;
+
+    static u32 Context(Shader::HwStage stage, std::optional<u32> record = {}) {
+        return static_cast<u32>(stage) + (record ? (*record + 1) * 8 : 0);
+    }
+};
+
 bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                     const VirtualIndirectDraw* indirect) {
+    if (!VirtualGraphicsEnabled() || EmulatorSettings.IsPatchShaders() ||
+        EmulatorSettings.IsShaderCollect())
+        return false;
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    VirtualGraphicsResources capture;
+    for (u32 retry = 0; retry <= Shader::Virtual::Gpu::MaxRawBuffers * 2 && capture.wave_budget;
+         ++retry) {
+        capture.changed = false;
+        const auto wave_budget = capture.wave_budget;
+        if (ExecuteVirtualGraphics(is_indexed, index_offset, indirect, capture))
+            return true;
+        if (capture.changed)
+            continue;
+        if (!capture.use_static_capture || capture.wave_budget != wave_budget)
+            return false;
+        capture.use_static_capture = false;
+    }
+    return false;
+}
+
+bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
+                                       const VirtualIndirectDraw* indirect,
+                                       VirtualGraphicsResources& capture) {
     namespace V = Shader::Virtual;
     namespace R = Shader::Replay;
     namespace F = Shader::Fragment;
-    if (!VirtualGraphicsEnabled() || EmulatorSettings.IsPatchShaders() ||
-        EmulatorSettings.IsShaderCollect()) {
-        return false;
-    }
     const auto& regs = liverpool->regs;
     const u32 indirect_words = is_indexed ? 5 : 4;
     if (indirect && !R::IndirectArgumentBytes(1, indirect->stride, is_indexed)) {
@@ -1484,7 +1530,6 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         {},
         fragment_lds_bytes};
 
-    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     auto& pool = runtime.GetStagingPool();
     const auto host_read = [&](vk::PipelineStageFlags2 stage = vk::PipelineStageFlagBits2::eCopy,
                                vk::AccessFlags2 access = vk::AccessFlagBits2::eTransferWrite) {
@@ -1583,6 +1628,12 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     struct Snapshot {
         std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
         std::vector<u32> storage;
+        std::optional<u32> context;
+
+        R::ReadOnlyBufferSet View(bool writes_images = false) {
+            return {bindings, storage, writes_images ? std::span<u32>{storage} : std::span<u32>{},
+                    context};
+        }
     };
     struct StorageImage {
         ImageDesc desc;
@@ -1834,19 +1885,22 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers, geometry_buffers;
     constexpr u64 max_snapshot_bytes = 4 * 1024 * 1024;
     std::vector<u32> gds_snapshot;
-    const auto snapshot = [&](const V::CompileResult& program, std::span<const u32> user_data,
-                              Snapshot& result, u64 max_bytes, bool fragment_stage = false,
+    const auto read_memory = [&](VAddr address, std::span<u32> words) {
+        return std::ranges::none_of(planes, [&](const auto& plane) {
+                   return plane_overlaps(address, words.size_bytes(), plane);
+               }) &&
+               ReadVirtualShaderMemory(address, words);
+    };
+    const auto snapshot = [&](u32 context, const V::CompileResult& program,
+                              std::span<const u32> user_data, Snapshot& result, u64 max_bytes,
+                              bool fragment_stage = false,
                               const R::VertexStage* vertex_stage = nullptr,
                               std::span<const R::VertexInvocation> invocations = {}) {
         if (program.write_image_mask && !fragment_stage)
             return false;
-        const auto read_memory = [&](VAddr address, std::span<u32> words) {
-            return std::ranges::none_of(planes, [&](const auto& plane) {
-                       return plane_overlaps(address, words.size_bytes(), plane);
-                   }) &&
-                   ReadVirtualShaderMemory(address, words);
-        };
-        auto prologue = V::DiscoverResourcePrologue(program.code, user_data, read_memory, true);
+        std::optional<V::ResourcePrologue> prologue;
+        if (capture.use_static_capture)
+            prologue = V::DiscoverResourcePrologue(program.code, user_data, read_memory, true);
         if (prologue && !prologue->reached_end && vertex_stage && !invocations.empty() &&
             (program.buffer_mask || program.image_mask) &&
             std::ranges::any_of(program.code, [](const auto& inst) {
@@ -1858,9 +1912,28 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (wave_bindings)
                 prologue = std::move(wave_bindings);
         }
-        if (!prologue || !prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
-            !prologue->CompleteImages(program.image_mask) ||
-            prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 +
+        if (prologue) {
+            // Seed only the registers and descriptors that could be resolved without the shader.
+            (void)prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask);
+            (void)prologue->CompleteImages(program.image_mask);
+        } else {
+            prologue.emplace();
+        }
+        result.context = context;
+        const auto existing = capture.stages.find(context);
+        if (existing != capture.stages.end()) {
+            if (!prologue->CaptureBindings(existing->second, true))
+                return false;
+            std::map<V::Mask, u32> words;
+            for (const auto* snapshots : {&prologue->memory, &existing->second.memory}) {
+                for (const auto& memory : *snapshots) {
+                    if (!V::CaptureScalarWords(words, memory.address, memory.words))
+                        return false;
+                }
+            }
+            prologue->memory = V::PackScalarSnapshots(words);
+        }
+        if (prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 +
                     program.uses_gds > V::Gpu::MaxRawBuffers)
             return false;
         if (program.uses_gds) {
@@ -2301,7 +2374,10 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         return result.bindings.size() <= V::Gpu::MaxRawBuffers;
     };
-    if (!snapshot(fs, fragment.user_data, fragment_buffers, max_snapshot_bytes, true))
+    using Shader::HwStage;
+    const auto vertex_stage = geometry ? HwStage::Export : HwStage::Vertex;
+    if (!snapshot(capture.Context(HwStage::Fragment), fs, fragment.user_data, fragment_buffers,
+                  max_snapshot_bytes, true))
         return false;
     std::vector<R::TriangleDrawSubmission> submissions;
     if (indirect_batch) {
@@ -2310,27 +2386,28 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         for (auto& draw : subdraws) {
             auto stage = vertex;
             stage.user_data = std::span{draw.user_data}.first(vertex_user.size());
-            if (!snapshot(vs, stage.user_data, draw.buffers, remaining, false, &stage,
+            if (!snapshot(capture.Context(vertex_stage, draw.record), vs, stage.user_data,
+                          draw.buffers, remaining, false, &stage,
                           draw.plan.vertices))
                 return false;
             remaining -= draw.buffers.storage.size() * sizeof(u32);
-            stage.resources = {draw.buffers.bindings, draw.buffers.storage};
+            stage.resources = draw.buffers.View();
             submissions.push_back({draw.plan, stage});
         }
     } else {
-        if (!snapshot(vs, vertex.user_data, vertex_buffers, max_snapshot_bytes, false,
+        if (!snapshot(capture.Context(vertex_stage), vs, vertex.user_data,
+                      vertex_buffers, max_snapshot_bytes, false,
                       tessellated ? nullptr : &vertex, plan.vertices))
             return false;
-        vertex.resources = {vertex_buffers.bindings, vertex_buffers.storage};
+        vertex.resources = vertex_buffers.View();
     }
-    fragment.resources = {fragment_buffers.bindings, fragment_buffers.storage,
-                          written_images.empty() ? std::span<u32>{}
-                                                 : std::span{fragment_buffers.storage}};
+    fragment.resources = fragment_buffers.View(!written_images.empty());
     R::GeometryStage geometry_stage{};
     if (geometry) {
         const auto user =
             std::span{regs.gs_program.user_data}.first(regs.gs_program.settings.num_user_regs);
-        if (!snapshot(gs, user, geometry_buffers, max_snapshot_bytes))
+        if (!snapshot(capture.Context(HwStage::Geometry), gs, user, geometry_buffers,
+                      max_snapshot_bytes))
             return false;
         geometry_stage = {gs.code,
                           user,
@@ -2339,7 +2416,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                           gs_input_slot,
                           gs_output_slot,
                           regs.vgt_gs_max_vert_out,
-                          {geometry_buffers.bindings, geometry_buffers.storage},
+                          geometry_buffers.View(),
                           draw.last_provoking};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
@@ -2349,17 +2426,20 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             std::span{regs.ls_program.user_data}.first(regs.ls_program.settings.num_user_regs);
         const auto hs_user =
             std::span{regs.hs_program.user_data}.first(regs.hs_program.settings.num_user_regs);
-        if (!snapshot(hs, hs_user, hull_buffers, max_snapshot_bytes))
+        if (!snapshot(capture.Context(HwStage::Hull), hs, hs_user, hull_buffers,
+                      max_snapshot_bytes))
             return false;
         if (indirect_local_data) {
             u64 remaining = max_snapshot_bytes;
             for (auto& subdraw : subdraws) {
                 const auto user = std::span{subdraw.user_data}.first(ls_user.size());
-                if (!snapshot(ls, user, subdraw.buffers, remaining))
+                if (!snapshot(capture.Context(HwStage::Local, subdraw.record), ls, user,
+                              subdraw.buffers, remaining))
                     return false;
                 remaining -= subdraw.buffers.storage.size() * sizeof(u32);
             }
-        } else if (!snapshot(ls, ls_user, local_buffers, max_snapshot_bytes)) {
+        } else if (!snapshot(capture.Context(HwStage::Local), ls, ls_user, local_buffers,
+                             max_snapshot_bytes)) {
             return false;
         }
         local_inputs.reserve(patch_plan.patches.size());
@@ -2368,7 +2448,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
         for (const auto& patch : patch_plan.patches) {
             const u32 relative = patch.identity.patch % regs.ls_hs_config.num_patches;
             auto local_user = ls_user;
-            const auto* resources = &local_buffers;
+            auto* resources = &local_buffers;
             if (indirect_local_data) {
                 const auto subdraw = std::ranges::find(subdraws, patch.identity.draw,
                                                        &IndirectSubdraw::record);
@@ -2397,11 +2477,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             work.local = {ls.code,
                           static_cast<u32>(patch.vertices.size()),
                           local_inputs.back(),
-                          {resources->bindings, resources->storage}};
+                          resources->View()};
             work.hull = {hs.code,
                          regs.ls_hs_config.hs_output_control_points,
                          hull_inputs.back(),
-                         {hull_buffers.bindings, hull_buffers.storage}};
+                         hull_buffers.View()};
             // Private candidate residency, never certified as exact PS4 LDS allocation.
             work.lds_words = V::WorkgroupState::MaxLdsBytes / sizeof(u32);
             const bool quad = work.mode.domain == Shader::Tessellation::Domain::Quad;
@@ -2507,8 +2587,13 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
          merger.Initialize(dev, get, limits, VIRTUAL_FRAGMENT_MERGER_COMP) != VK_SUCCESS)) {
         return false;
     }
-    VirtualGraphicsBackend backend{scheduler, runtime, wave, merger,
-                                   std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange)};
+    VirtualGraphicsBackend backend{
+        scheduler, runtime, wave, merger,
+        std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange), capture.wave_budget,
+        [&](u32 context, std::span<const V::Instruction> code, std::span<const u32> fault) {
+            capture.changed |= V::CaptureResourceFault(capture.stages[context], code, fault,
+                                                       read_memory);
+        }};
 
     // Snapshot every attachment into disjoint, aligned planes. Commit only
     // after all shaders and the ordered merger have successfully completed.

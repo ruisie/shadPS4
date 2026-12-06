@@ -138,8 +138,11 @@ private:
         u16 vertex_sgpr_offset;
         u16 instance_sgpr_offset;
     };
+    struct VirtualGraphicsResources;
     bool TryVirtualGraphics(bool is_indexed, u32 index_offset,
                             const VirtualIndirectDraw* indirect = nullptr);
+    bool ExecuteVirtualGraphics(bool is_indexed, u32 index_offset, const VirtualIndirectDraw* indirect,
+                                VirtualGraphicsResources& resources);
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
