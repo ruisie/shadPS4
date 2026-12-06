@@ -165,6 +165,70 @@ inline bool UsesRawBuffer(Op op) {
            op == Op::BufferWrite32 || op == Op::BufferAtomic32 || op == Op::BufferAtomic64;
 }
 
+inline bool WritesRawBuffer(const Instruction& inst) {
+    return inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
+           inst.op == Op::BufferAtomic64 ||
+           (inst.op == Op::BufferTransfer && (inst.imm & 32768u));
+}
+
+template <typename ReadMemory>
+bool CaptureResourceFault(ResourcePrologue& capture, std::span<const Instruction> code,
+                          std::span<const Word> fault, ReadMemory&& read_memory) {
+    if (fault.size() != Gpu::WaveWords || fault[Gpu::Pc] >= code.size())
+        return false;
+    const auto& inst = code[fault[Gpu::Pc]];
+    std::array<Word, ScalarRegisters> sgpr;
+    std::array<bool, ScalarRegisters> defined;
+    std::ranges::copy(fault.subspan(Gpu::Sgpr, ScalarRegisters), sgpr.begin());
+    std::ranges::transform(fault.subspan(Gpu::SgprDefined, ScalarRegisters), defined.begin(),
+                           [](Word value) { return value != 0; });
+    if (UsesRawBuffer(inst.op)) {
+        const auto descriptor = ResourcePrologue::ReadRegisters<4>(sgpr, defined, inst.b);
+        if (!descriptor || inst.b % 4)
+            return false;
+        const bool written = WritesRawBuffer(inst);
+        const auto existing = std::ranges::find_if(capture.buffers, [&](const auto& binding) {
+            return binding.sgpr == inst.b && binding.descriptor == *descriptor;
+        });
+        if (existing != capture.buffers.end()) {
+            if (!written || existing->written)
+                return false;
+            existing->written = true;
+            return true;
+        }
+        return capture.CaptureBuffer({inst.b, *descriptor, written});
+    }
+    if (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D || inst.op == Op::ImageAtomic2D) {
+        const auto descriptor = ResourcePrologue::ReadRegisters<8>(sgpr, defined, inst.b);
+        if (!descriptor || inst.b % 4)
+            return false;
+        const auto existing = std::ranges::find_if(capture.images, [&](const auto& binding) {
+            return binding.sgpr == inst.b && binding.descriptor == *descriptor;
+        });
+        return existing == capture.images.end() && capture.CaptureImage({inst.b, *descriptor}, true);
+    }
+    if (inst.op != Op::ScalarMemoryRead)
+        return false;
+    ScalarRead read;
+    if (ResolveScalarRead(sgpr, defined, inst, read) != Status::Advanced)
+        return false;
+    std::map<Mask, Word> words;
+    for (const auto& memory : capture.memory)
+        if (!CaptureScalarWords(words, memory.address, memory.words))
+            return false;
+    std::array<Word, 16> data;
+    const auto requested = std::span{data}.first(read.width);
+    if (ReadCapturedScalarWords(words, read.address, requested) ||
+        !read_memory(read.address, requested) ||
+        !CaptureScalarWords(words, read.address, requested))
+        return false;
+    auto memory = PackScalarSnapshots(words);
+    if (memory.size() > Gpu::MaxRawBuffers)
+        return false;
+    capture.memory = std::move(memory);
+    return true;
+}
+
 inline bool SkipsInvocationEffects(Op op) {
     switch (op) {
     case Op::VImm:
@@ -292,9 +356,7 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             buffer = ResourcePrologue::ReadRegisters<4>(wave.sgpr, wave.scalar_defined, inst.b);
             if (!buffer || inst.b % 4)
                 break;
-            const bool written = inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
-                                 inst.op == Op::BufferAtomic64 ||
-                                 (inst.op == Op::BufferTransfer && (inst.imm & 32768u));
+            const bool written = WritesRawBuffer(inst);
             if (!result.CaptureBuffer({inst.b, *buffer, written}))
                 return std::nullopt;
             if (inst.op != Op::ScalarBufferRead) {

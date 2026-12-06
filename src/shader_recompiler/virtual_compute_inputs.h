@@ -25,7 +25,7 @@ inline std::optional<ComputeBatchPlan> PlanComputeBatches(std::array<Word, 3> di
                                                           Word group_words, Word bindings,
                                                           std::uint64_t resource_bytes,
                                                           std::uint64_t max_state_bytes) {
-    if (!group_words || !bindings || bindings > Gpu::MaxRawBuffers || !resource_bytes ||
+    if (!group_words || bindings > Gpu::MaxRawBuffers || (bindings == 0) != (resource_bytes == 0) ||
         resource_bytes % sizeof(Word)) {
         return std::nullopt;
     }

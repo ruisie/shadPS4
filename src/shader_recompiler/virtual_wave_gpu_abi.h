@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 101;
+constexpr Word AbiVersion = 102;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -87,6 +87,7 @@ static_assert(static_cast<Word>(Op::GdsAccess64) == 79);
 static_assert(static_cast<Word>(Op::FormattedBufferRead) == 80);
 static_assert(static_cast<Word>(Op::CheckSgprPair) == 81);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
+static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
 struct Dispatch {
     Word version = AbiVersion;
@@ -99,8 +100,9 @@ struct Dispatch {
     Word serial_group{};
     Word buffer_count{};
     Word gds_group{};
+    Word discover_resources{};
 };
-static_assert(sizeof(Dispatch) == 10 * sizeof(Word));
+static_assert(sizeof(Dispatch) == 11 * sizeof(Word));
 
 struct LdsWord {
     Word value{};
@@ -117,6 +119,15 @@ constexpr Word GroupWords(Word invocations, Word lds_words) {
         return 0;
     }
     return HeaderWords + WaveCount(invocations) * WaveWords + lds_words * 2;
+}
+
+inline std::span<const Word> ResourceFaultWave(std::span<const Word> group, Word invocations) {
+    const Word waves = WaveCount(invocations);
+    if (!waves || group.size() < HeaderWords + Mask{waves} * WaveWords ||
+        group[0] != static_cast<Word>(Status::ResourceUnavailable) || group[1] >= waves)
+        return {};
+    const Word failed_wave = group[1] ? group[1] - 1 : waves - 1;
+    return group.subspan(HeaderWords + failed_wave * WaveWords, WaveWords);
 }
 
 inline std::array<Word, InstructionWords> PackInstruction(const Instruction& inst) {

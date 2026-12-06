@@ -2887,7 +2887,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         return false;
     }
     std::array<u32, 3> dimensions{cs.dim_x, cs.dim_y, cs.dim_z};
-    const auto limits = instance.GetPhysicalDevice().getProperties().limits;
     const auto params = AmdGpu::GetParams(cs);
     if (params.code.empty() || params.code.size() > 4096) {
         return false;
@@ -3023,12 +3022,39 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         }
     }
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
-    const auto prologue = V::DiscoverComputeResources(
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    auto prologue = V::DiscoverComputeResources(
         compiled.code, user_data, cs.settings.tgid_enable, dimensions, compiled.buffer_mask,
         compiled.write_buffer_mask, compiled.image_mask,
         [&](VAddr address, std::span<u32> words) { return ReadVirtualShaderMemory(address, words); });
-    if (!prologue)
-        return false;
+    bool seeded = prologue && !prologue->reached_end &&
+                  (!prologue->memory.empty() || !prologue->buffers.empty() ||
+                   !prologue->images.empty());
+    auto capture = std::move(prologue).value_or(V::ResourcePrologue{});
+    u64 dispatch_budget = 16384;
+    for (u32 retry = 0; retry <= G::MaxRawBuffers * 2 && dispatch_budget; ++retry) {
+        bool discovered = false;
+        if (ExecuteVirtualCompute(dimensions, capture, discovered, dispatch_budget))
+            return true;
+        if (discovered)
+            continue;
+        if (!seeded)
+            return false;
+        capture = {};
+        seeded = false;
+    }
+    return false;
+}
+
+bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
+                                      Shader::Virtual::ResourcePrologue& capture,
+                                      bool& capture_changed, u64& dispatch_budget) {
+    namespace V = Shader::Virtual;
+    namespace G = Shader::Virtual::Gpu;
+    const auto& cs = liverpool->GetCsRegs();
+    const auto& compiled = virtual_compute_code->program;
+    const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
+    const auto limits = instance.GetPhysicalDevice().getProperties().limits;
     struct Resource {
         G::RawBinding binding;
         VAddr address;
@@ -3053,7 +3079,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     std::vector<Resource> resources;
     std::vector<Range> ranges;
     const u64 max_buffer_bytes = std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange / 2);
-    for (const auto& [sgpr, descriptor, written] : prologue->buffers) {
+    for (const auto& [sgpr, descriptor, written] : capture.buffers) {
         const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
         if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
             sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
@@ -3069,7 +3095,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         ranges.push_back({address, address + bytes, 0, written});
     }
     const auto scalar_bindings_first = resources.size();
-    for (const auto& memory : prologue->memory) {
+    for (const auto& memory : capture.memory) {
         const u64 size = std::span{memory.words}.size_bytes();
         resources.push_back({memory.Binding(0), memory.address, size});
         ranges.push_back({memory.address, memory.address + size, 0, false});
@@ -3104,20 +3130,13 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             static_cast<u32>((range->offset + resource.address - range->address) / 4);
         resource.binding.scalar_readable = !scalar_memory && !range->written;
     }
-    if (std::ranges::any_of(compiled.code,
-                            [](const auto& inst) { return inst.op == V::Op::ScalarMemoryRead; }) &&
-        std::ranges::none_of(resources, [](const auto& resource) {
-            return resource.binding.kind == V::ResourceKind::ScalarMemory ||
-                   resource.binding.scalar_readable;
-        }))
-        return false;
     // Canonical nonarray storage images. Keep raw-buffer and image
     // snapshots disjoint; the guest cache is committed only after all
     // workgroups complete. Larger image formats use the native path.
     const auto overlap = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
     };
-    for (const auto& [sgpr, words] : prologue->images) {
+    for (const auto& [sgpr, words] : capture.images) {
         const auto sharp = std::bit_cast<AmdGpu::Image>(words);
         if (!sharp.Valid() || !sharp.Address() || sharp.GetType() != AmdGpu::ImageType::Color2D ||
             sharp.NumLayers() != 1 || sharp.base_level || sharp.last_level || sharp.base_array ||
@@ -3125,7 +3144,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return false;
         u32 aliased_slots = 0;
-        for (const auto& alias : prologue->images) {
+        for (const auto& alias : capture.images) {
             if (alias.descriptor == words)
                 aliased_slots |= 1u << (alias.sgpr / 4);
         }
@@ -3239,7 +3258,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
              0});
         bytes += gds_bytes * V::GdsStorageMultiplier(gds_kind);
     }
-    if (!bytes || bytes > max_buffer_bytes)
+    if (bytes > max_buffer_bytes)
         return false;
     const u32 lds_words = cs.SharedMemSize() / 4;
     const u32 group_words = G::GroupWords(invocations, lds_words);
@@ -3264,7 +3283,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     // state is resumed without repeating any guest memory operation.
     constexpr u32 slice_steps = 2048;
     constexpr u32 max_loop_slices = 32;
-    constexpr u64 max_serial_dispatches = 16384;
     bool has_backedge = false;
     for (u32 pc = 0; pc < compiled.code.size(); ++pc) {
         const auto& inst = compiled.code[pc];
@@ -3277,7 +3295,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const u32 slices = has_backedge ? max_loop_slices
                                     : std::max(1u, (acyclic_steps + slice_steps - 1) / slice_steps);
     // Explicit latency policy, not a guest architectural limitation.
-    if (u64{group_count} * slices > max_serial_dispatches) {
+    if (u64{group_count} * slices > dispatch_budget) {
         return false;
     }
     const auto fill_batch = [&](u8* mapped, u32 first) {
@@ -3321,17 +3339,13 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         virtual_compute = std::move(kernel);
     }
     auto& pool = runtime.GetStagingPool();
-    const auto program =
-        pool.Request(code_words.size() * sizeof(u32), VideoCore::MemoryType::HostUncached, 4, true);
-    const auto state = pool.Request(state_bytes, VideoCore::MemoryType::HostCached, 4, true);
-    struct Release {
-        StagingBufferPool& pool;
-        StagingBufferRef program, state;
-        ~Release() {
-            pool.FreeDeferred(program);
-            pool.FreeDeferred(state);
-        }
-    } release{pool, program, state};
+    GraphicsStaging program_storage{
+        pool,
+        pool.Request(code_words.size() * sizeof(u32), VideoCore::MemoryType::HostUncached, 4, true)};
+    GraphicsStaging state_storage{
+        pool, pool.Request(state_bytes, VideoCore::MemoryType::HostCached, 4, true)};
+    const auto& program = program_storage.ref;
+    const auto& state = state_storage.ref;
     if (!program.mapped || !state.mapped) {
         return false;
     }
@@ -3348,7 +3362,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         std::memcpy(state.mapped + (total_group_words + index * G::RawBufferHeader) * sizeof(u32),
                     binding.data(), sizeof(binding));
     }
-    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     for (auto& entry : images) {
         if (!IsMapped(entry.desc.info.guest_address, entry.desc.info.guest_size))
             return false;
@@ -3463,7 +3476,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                          slice_steps,
                          static_cast<u32>(bytes / 4),
                          0,
-                         static_cast<u32>(resources.size())};
+                         static_cast<u32>(resources.size()),
+                         0,
+                         1};
     for (u32 first = 0; first < group_count;) {
         const u32 count = batches->Count(first);
         if (first != 0) {
@@ -3487,6 +3502,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                     scheduler.Finish();
                     return false;
                 }
+                --dispatch_budget;
             }
         }
         runtime.AccessBuffer(state.buffer, state.offset, state.size,
@@ -3495,21 +3511,30 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         cmdbuf.pipelineBarrier2(output_dep);
         scheduler.Finish();
         state.Invalidate();
+        bool failed = false;
+        const auto state_words = reinterpret_cast<const u32*>(state.mapped);
         for (u32 index = 0; index < count; ++index) {
-            u32 status{};
-            std::memcpy(&status, state.mapped + u64{index} * group_words * sizeof(u32),
-                        sizeof(status));
-            if (status != static_cast<u32>(V::Status::Halted)) {
-                LOG_WARNING(Render_Vulkan,
-                            "Virtual compute rejected shader {:#x}: group {} status {}",
-                            params.hash, first + index, status);
-                return false;
+            const std::span group{state_words + u64{index} * group_words, group_words};
+            if (group[0] == static_cast<u32>(V::Status::Halted))
+                continue;
+            failed = true;
+            if (group[0] == static_cast<u32>(V::Status::ResourceUnavailable)) {
+                const auto fault = G::ResourceFaultWave(group, invocations);
+                capture_changed |= V::CaptureResourceFault(
+                    capture, compiled.code, fault, [this](VAddr address, std::span<u32> words) {
+                        return ReadVirtualShaderMemory(address, words);
+                    });
+            } else {
+                LOG_DEBUG(Render_Vulkan, "Virtual compute shader {:#x}: group {} status {}",
+                          virtual_compute_code->hash, first + index, group[0]);
             }
         }
+        if (failed)
+            return false;
         first += count;
     }
-    for (std::size_t i = 0; i < prologue->memory.size(); ++i) {
-        const auto& memory = prologue->memory[i];
+    for (std::size_t i = 0; i < capture.memory.size(); ++i) {
+        const auto& memory = capture.memory[i];
         const auto& binding = resources[scalar_bindings_first + i].binding;
         if (std::memcmp(state.mapped + resource_offset + u64{binding.first} * sizeof(u32),
                         memory.words.data(), std::span{memory.words}.size_bytes()) != 0)
@@ -3583,7 +3608,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         image.InvalidateSubrects();
     }
     DebugState.IncDispatch();
-    LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", params.hash);
+    LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", virtual_compute_code->hash);
     return true;
 }
 

@@ -27,8 +27,8 @@ public:
     bool Record(VkCommandBuffer cmd, const Dispatch& params) const {
         using namespace Shader::Virtual::Gpu;
         const auto group_words = GroupWords(params.invocations, params.lds_words);
-        if (params.version != AbiVersion || !group_words || !params.groups ||
-            !params.instructions || !params.budget ||
+        if (params.version != AbiVersion || params.discover_resources > 1 || !group_words ||
+            !params.groups || !params.instructions || !params.budget ||
             params.instructions >
                 kernel.InputBytes() / (InstructionWords * sizeof(Shader::Virtual::Word)) ||
             params.groups > kernel.OutputBytes() /
@@ -47,6 +47,10 @@ public:
             // One group at a time when resources are shared. The caller must
             // order subsequent group dispatches with storage-buffer dependencies.
             return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
+        }
+        if (params.discover_resources) {
+            return !params.buffer_count && !params.gds_group && params.serial_group < params.groups &&
+                   kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
         }
         return params.serial_group == 0 && params.buffer_count == 0 && params.gds_group == 0 &&
                kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);

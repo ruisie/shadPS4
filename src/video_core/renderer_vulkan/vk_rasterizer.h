@@ -19,6 +19,10 @@ namespace Core {
 class MemoryManager;
 }
 
+namespace Shader::Virtual {
+struct ResourcePrologue;
+}
+
 namespace Vulkan {
 
 class VirtualWaveReference;
@@ -123,6 +127,9 @@ private:
     bool FilterDraw();
     bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words);
     bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false);
+    bool ExecuteVirtualCompute(std::array<u32, 3> dimensions,
+                               Shader::Virtual::ResourcePrologue& capture, bool& capture_changed,
+                               u64& dispatch_budget);
     struct VirtualIndirectDraw {
         VAddr address;
         VAddr count_address;

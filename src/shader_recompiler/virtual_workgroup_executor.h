@@ -174,18 +174,19 @@ struct ScalarRead {
     Word width{};
 };
 
-inline Status ResolveScalarRead(const WaveState& wave, const Instruction& inst, ScalarRead& read) {
+inline Status ResolveScalarRead(std::span<const Word, ScalarRegisters> sgpr,
+                                std::span<const bool, ScalarRegisters> defined,
+                                const Instruction& inst, ScalarRead& read) {
     const Word width = inst.imm & 31u;
     const bool reg_offset = inst.imm & 32u;
     if (inst.imm >= 64 || !std::has_single_bit(width) || width > 16 ||
         inst.dst > ScalarRegisters - width || (inst.a & 1) || inst.a >= ScalarRegisters - 1 ||
         inst.b >= (reg_offset ? ScalarRegisters : 256u))
         return Status::InvalidProgram;
-    if (!wave.scalar_defined[inst.a] || !wave.scalar_defined[inst.a + 1] ||
-        (reg_offset && !wave.scalar_defined[inst.b]))
+    if (!defined[inst.a] || !defined[inst.a + 1] || (reg_offset && !defined[inst.b]))
         return Status::UndefinedInput;
-    const Mask base = wave.sgpr[inst.a] | (Mask{wave.sgpr[inst.a + 1]} << 32);
-    const Word offset = reg_offset ? wave.sgpr[inst.b] : inst.b * 4;
+    const Mask base = sgpr[inst.a] | (Mask{sgpr[inst.a + 1]} << 32);
+    const Word offset = reg_offset ? sgpr[inst.b] : inst.b * 4;
     if (base >= BufferAddressLimit || offset >= BufferAddressLimit - base)
         return Status::MemoryFault;
     const Mask address = (base + offset) & ~Mask{3};
@@ -193,6 +194,10 @@ inline Status ResolveScalarRead(const WaveState& wave, const Instruction& inst, 
         return Status::MemoryFault;
     read = {address, width};
     return Status::Advanced;
+}
+
+inline Status ResolveScalarRead(const WaveState& wave, const Instruction& inst, ScalarRead& read) {
+    return ResolveScalarRead(wave.sgpr, wave.scalar_defined, inst, read);
 }
 
 struct RawBufferView {

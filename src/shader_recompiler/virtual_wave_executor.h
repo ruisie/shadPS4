@@ -855,6 +855,7 @@ enum class Status : std::uint8_t {
     MemoryFault,
     ConflictingWrites,
     BarrierMismatch,
+    ResourceUnavailable,
 };
 
 inline Status Step(WaveState& s, std::span<const Instruction> code) {
