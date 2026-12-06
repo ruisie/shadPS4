@@ -3364,32 +3364,48 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         u64 offset;
         bool written;
     };
+    struct ShiftedBuffer {
+        std::size_t resource;
+        VAddr copy_address;
+        u64 copy_bytes;
+        u64 logical_bytes;
+    };
     std::vector<Resource> resources;
     std::vector<Range> ranges;
+    std::vector<ShiftedBuffer> shifted_buffers;
     const u64 max_buffer_bytes = std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange / 2);
     for (const auto& [sgpr, descriptor, written] : capture.buffers) {
         const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
-        if (!sharp.Valid() || !sharp.base_address || (sharp.base_address & 3) ||
+        if (!sharp.Valid() || !sharp.base_address ||
             sharp.swizzle_enable || sharp.cache_swizzle || sharp.add_tid_enable ||
             !sharp.num_records || texture_cache.IsMeta(sharp.base_address)) {
             return false;
         }
         const u64 logical_bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
         const u64 bytes = Common::AlignUp(logical_bytes, sizeof(u32));
-        if (bytes > max_buffer_bytes || (written && logical_bytes != bytes) ||
-            !IsMapped(sharp.base_address, bytes)) {
+        const VAddr address = sharp.base_address;
+        const VAddr copy_address = Common::AlignDown(address, sizeof(u32));
+        const u64 prefix = address - copy_address;
+        const u64 copy_bytes = Common::AlignUp(logical_bytes + prefix, sizeof(u32));
+        if (copy_bytes > max_buffer_bytes || (written && (prefix || logical_bytes != bytes)) ||
+            !IsMapped(copy_address, copy_bytes)) {
             return false;
         }
-        if ((logical_bytes != bytes || sharp.stride % 4) &&
+        if ((prefix || logical_bytes != bytes || sharp.stride % 4) &&
             std::ranges::any_of(compiled.code, [sgpr](const auto& inst) {
                 return inst.b == sgpr && V::UsesRawBuffer(inst.op) &&
                        !V::AllowsPackedBufferStride(inst);
             }))
             return false;
-        const VAddr address = sharp.base_address;
         resources.push_back({{descriptor, 0, static_cast<u32>(bytes / 4), sgpr}, address, bytes,
                              logical_bytes != bytes});
-        ranges.push_back({address, address + bytes, 0, written});
+        if (prefix) {
+            // A read-only descriptor can have a byte-aligned guest base. Give it
+            // a word-aligned private view without shifting its guest offsets.
+            shifted_buffers.push_back({resources.size() - 1, copy_address, copy_bytes, logical_bytes});
+        } else {
+            ranges.push_back({address, address + bytes, 0, written});
+        }
     }
     const auto scalar_bindings_first = resources.size();
     for (const auto& memory : capture.memory) {
@@ -3416,6 +3432,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     if (bytes > max_buffer_bytes)
         return false;
     for (auto& resource : resources) {
+        if (resource.address % sizeof(u32))
+            continue;
         const auto range = std::ranges::find_if(merged, [&](const Range& entry) {
             return entry.address <= resource.address &&
                    resource.address + resource.size <= entry.end;
@@ -3430,6 +3448,18 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     const auto overlap = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
     };
+    for (const auto& shifted : shifted_buffers) {
+        auto& resource = resources[shifted.resource];
+        if (resource.size > max_buffer_bytes - bytes ||
+            std::ranges::any_of(merged, [&](const auto& range) {
+                return range.written &&
+                       overlap(shifted.copy_address, shifted.copy_bytes, range.address,
+                               range.end - range.address);
+            }))
+            return false;
+        resource.binding.first = static_cast<u32>(bytes / sizeof(u32));
+        bytes += resource.size;
+    }
     for (const auto& [sgpr, words] : capture.images) {
         u32 aliased_slots = 0;
         for (const auto& alias : capture.images) {
@@ -3450,6 +3480,10 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         for (const auto& range : merged)
             if (overlap(info.guest_address, info.guest_size, range.address,
                         range.end - range.address))
+                return false;
+        for (const auto& shifted : shifted_buffers)
+            if (overlap(info.guest_address, info.guest_size, shifted.copy_address,
+                        shifted.copy_bytes))
                 return false;
         const auto existing = std::ranges::find(images, words, &VirtualStorageImage::descriptor);
         for (auto previous = images.begin(); previous != images.end(); ++previous)
@@ -3496,6 +3530,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     }
     const u32 invocations = layout->invocations;
     const auto* gds = compiled.uses_gds ? buffer_cache.GetGdsBuffer() : nullptr;
+    if (compiled.uses_gds && !gds)
+        return false;
     const u64 gds_offset = bytes;
     const bool atomic_gds = compiled.writes_gds &&
                             std::ranges::all_of(compiled.code, [](const auto& inst) {
@@ -3653,6 +3689,17 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         read.ref.Invalidate();
         auto* dest = reinterpret_cast<u32*>(state.mapped + resource_offset) + entry.first;
         entry.Pack({dest, entry.layout.words}, read.ref.mapped);
+    }
+    for (const auto& shifted : shifted_buffers) {
+        const auto& resource = resources[shifted.resource];
+        std::vector<u32> copy(shifted.copy_bytes / sizeof(u32));
+        scheduler.EndRendering();
+        if (!ReadVirtualShaderMemory(shifted.copy_address, copy))
+            return false;
+        auto* dest = state.mapped + resource_offset + u64{resource.binding.first} * sizeof(u32);
+        const u64 prefix = resource.address - shifted.copy_address;
+        std::memcpy(dest, reinterpret_cast<const u8*>(copy.data()) + prefix, shifted.logical_bytes);
+        std::memset(dest + shifted.logical_bytes, 0, resource.size - shifted.logical_bytes);
     }
     program.Flush();
     state.Flush();
