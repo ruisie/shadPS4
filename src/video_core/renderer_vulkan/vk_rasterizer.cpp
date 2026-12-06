@@ -2137,14 +2137,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             result.bindings.push_back(memory.Binding(static_cast<u32>(result.storage.size())));
             result.storage.insert(result.storage.end(), memory.words.begin(), memory.words.end());
         }
-        std::vector<StorageBuffer> captured_buffers;
-        const auto add_buffer_binding = [&](std::array<u32, 4> descriptor, u32 sgpr,
-                                            const StorageBuffer& buffer) {
-            const u32 count =
-                static_cast<u32>(Common::AlignUp(buffer.bytes, sizeof(u32)) / sizeof(u32));
-            result.bindings.push_back({descriptor, buffer.first, count, sgpr, V::ResourceKind::Buffer,
-                                       false, buffer.written});
+        struct BufferView {
+            std::array<u32, 4> descriptor;
+            u32 sgpr;
+            VAddr address;
+            u64 bytes;
+            bool written;
         };
+        std::vector<BufferView> views;
+        std::vector<StorageBuffer> aligned_ranges;
         for (const auto& binding : prologue->buffers) {
             const auto& [sgpr, descriptor, written] = binding;
             const bool writes = written || (program.write_buffer_mask & (1u << (sgpr / 4)));
@@ -2161,37 +2162,46 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 (!fragment_stage && overlaps_storage_buffer(copy_address, copy_bytes))) {
                 return false;
             }
-            if ((writes && (prefix || bytes % 4)) ||
-                ((prefix || bytes % 4 || sharp.stride % 4) &&
+            if ((writes && (prefix || bytes % sizeof(u32))) ||
+                ((prefix || bytes % sizeof(u32) || sharp.stride % sizeof(u32)) &&
                  std::ranges::any_of(program.code, [sgpr](const auto& inst) {
                      return inst.b == sgpr && V::UsesRawBuffer(inst.op) &&
                             !V::AllowsPackedBufferStride(inst);
                  })))
                 return false;
-            if (writes && std::ranges::any_of(prologue->memory, [&](const auto& memory) {
+            views.push_back({descriptor, sgpr, address, bytes, writes});
+            if (!prefix && bytes % sizeof(u32) == 0)
+                aligned_ranges.push_back({address, bytes, 0, writes});
+        }
+
+        // All word-aligned aliases share one private backing. Commit each
+        // connected writable guest range only once, after the entire draw.
+        std::ranges::sort(aligned_ranges, {}, &StorageBuffer::address);
+        std::vector<StorageBuffer> captured_buffers;
+        for (const auto& range : aligned_ranges) {
+            if (!captured_buffers.empty() &&
+                overlaps(range.address, range.bytes, captured_buffers.back().address,
+                         captured_buffers.back().bytes)) {
+                auto& prior = captured_buffers.back();
+                prior.bytes = std::max(prior.address + prior.bytes, range.address + range.bytes) -
+                              prior.address;
+                prior.written |= range.written;
+            } else {
+                captured_buffers.push_back(range);
+            }
+        }
+        const auto capture_buffer = [&](StorageBuffer& buffer) {
+            const auto address = buffer.address;
+            const auto bytes = buffer.bytes;
+            const bool written = buffer.written;
+            const VAddr copy_address = Common::AlignDown(address, sizeof(u32));
+            const u64 prefix = address - copy_address;
+            const u64 copy_bytes = Common::AlignUp(bytes + prefix, sizeof(u32));
+            if (written && std::ranges::any_of(prologue->memory, [&](const auto& memory) {
                     return overlaps(address, bytes, memory.address,
                                     std::span{memory.words}.size_bytes());
                 }))
                 return false;
-            const auto alias = std::ranges::find_if(captured_buffers, [&](const auto& prior) {
-                return prior.address == address && prior.bytes == bytes;
-            });
-            if (std::ranges::any_of(captured_buffers, [&](const auto& prior) {
-                    return (writes || prior.written) &&
-                           (prior.address != address || prior.bytes != bytes) &&
-                           overlaps(address, bytes, prior.address, prior.bytes);
-                }))
-                return false;
-            if (alias != captured_buffers.end()) {
-                if (writes && !alias->written) {
-                    alias->written = true;
-                    for (auto& previous : result.bindings)
-                        if (previous.kind == V::ResourceKind::Buffer && previous.first == alias->first)
-                            previous.draw_write = true;
-                }
-                add_buffer_binding(descriptor, sgpr, *alias);
-                continue;
-            }
             if (copy_bytes > max_bytes - result.storage.size() * sizeof(u32))
                 return false;
             for (const auto& plane : planes) {
@@ -2199,9 +2209,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
             }
             scheduler.EndRendering();
-            const auto first = static_cast<u32>(result.storage.size());
-            result.storage.resize(first + copy_bytes / sizeof(u32));
-            auto copy = std::span{result.storage}.subspan(first);
+            buffer.first = static_cast<u32>(result.storage.size());
+            result.storage.resize(buffer.first + copy_bytes / sizeof(u32));
+            auto copy = std::span{result.storage}.subspan(buffer.first);
             if (!ReadVirtualShaderMemory(copy_address, copy))
                 return false;
             auto* data = reinterpret_cast<u8*>(copy.data());
@@ -2221,10 +2231,50 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                 end - begin) != 0)
                     return false;
             }
-            const u32 count = static_cast<u32>(padded_bytes / sizeof(u32));
-            result.storage.resize(first + count);
-            auto& packed = captured_buffers.emplace_back(StorageBuffer{address, bytes, first, writes});
-            add_buffer_binding(descriptor, sgpr, packed);
+            result.storage.resize(buffer.first + padded_bytes / sizeof(u32));
+            return true;
+        };
+        for (auto& buffer : captured_buffers) {
+            if (!capture_buffer(buffer))
+                return false;
+        }
+        for (const auto& view : views) {
+            const bool aligned = view.address % sizeof(u32) == 0 &&
+                                 view.bytes % sizeof(u32) == 0;
+            const auto count =
+                static_cast<u32>(Common::AlignUp(view.bytes, sizeof(u32)) / sizeof(u32));
+            if (aligned) {
+                const auto backing = std::ranges::find_if(captured_buffers, [&](const auto& b) {
+                    return b.address <= view.address &&
+                           view.address + view.bytes <= b.address + b.bytes;
+                });
+                if (backing == captured_buffers.end())
+                    return false;
+                const u32 first = backing->first + (view.address - backing->address) / sizeof(u32);
+                result.bindings.push_back({view.descriptor, first, count, view.sgpr,
+                                           V::ResourceKind::Buffer, false, backing->written});
+                continue;
+            }
+            // A byte-shifted or tail-padded view cannot participate in a
+            // writable union; keep it private and reject writable overlap.
+            const VAddr copy_address = Common::AlignDown(view.address, sizeof(u32));
+            const u64 copy_bytes =
+                Common::AlignUp(view.bytes + view.address - copy_address, sizeof(u32));
+            if (std::ranges::any_of(captured_buffers, [&](const auto& b) {
+                    return b.written && overlaps(copy_address, copy_bytes, b.address, b.bytes);
+                }))
+                return false;
+            auto backing = std::ranges::find_if(captured_buffers, [&](const auto& b) {
+                return b.address == view.address && b.bytes == view.bytes;
+            });
+            if (backing == captured_buffers.end()) {
+                captured_buffers.push_back({view.address, view.bytes, 0, false});
+                backing = std::prev(captured_buffers.end());
+                if (!capture_buffer(*backing))
+                    return false;
+            }
+            result.bindings.push_back({view.descriptor, backing->first, count, view.sgpr,
+                                       V::ResourceKind::Buffer, false, false});
         }
         std::ranges::copy_if(captured_buffers, std::back_inserter(written_buffers),
                              &StorageBuffer::written);
