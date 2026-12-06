@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 92;
+constexpr Word AbiVersion = 93;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -38,9 +38,11 @@ constexpr Word InterpM0 = M0Defined + 1;
 constexpr Word InterpContextDefined = InterpM0 + 1;
 constexpr Word InterpDefined = InterpContextDefined + 1;
 constexpr Word InterpValues = InterpDefined + InterpComponents;
-constexpr Word WaveWords = InterpValues + InterpComponents * 3;
+constexpr Word ExportLanes = InterpValues + InterpComponents * 3;
+constexpr Word ExportValid = ExportLanes + 2;
+constexpr Word WaveWords = ExportValid + 2;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34575);
+static_assert(WaveWords == 34579);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -137,7 +139,8 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
     for (Word w = 0; w < waves.size(); ++w) {
         const auto& source = waves[w];
         const auto expected = ValidMask(std::min(Width, invocations - w * Width));
-        if (source.valid != expected || (source.exec & ~expected) ||
+        if (source.valid != expected || ((source.exec | source.export_lanes) & ~expected) ||
+            (source.export_valid & ~source.export_lanes) ||
             source.pc > std::numeric_limits<Word>::max()) {
             return {};
         }
@@ -168,7 +171,10 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
                 dest[Vgpr + r * Width + lane] = source.vgpr[r][lane];
             }
         }
-        dest[ExportDone] = source.export_done;
+        dest[ExportDone] = (source.export_done ? ExportDoneBit : 0u) |
+                           (source.export_has_valid_mask ? ExportValidMaskBit : 0u);
+        PutMask(dest, ExportLanes, source.export_lanes);
+        PutMask(dest, ExportValid, source.export_valid);
         for (Word c = 0; c < ExportComponents; ++c) {
             if (source.export_defined[c] & ~expected) {
                 return {};

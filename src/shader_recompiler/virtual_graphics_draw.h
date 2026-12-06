@@ -444,6 +444,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::Export:
             if (fragment) {
                 if (inst.dst >= Fragment::TargetCount &&
+                    !(inst.dst == 9 && inst.a == 0 && (inst.b & Virtual::ExportDoneBit)) &&
                     (inst.dst != 8 || (inst.a & ~exports.Components())))
                     return false;
                 if (inst.dst < Fragment::TargetCount &&
@@ -801,7 +802,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             if (!shader || (samples > 1 && shader->depth &&
                                             (*shader->depth < 0.0f || *shader->depth > 1.0f)))
                                 return {DrawStatus::ShaderFailed};
-                            if (raster.alpha_coverage.enabled && shader->sample_enabled) {
+                            if (raster.alpha_coverage.enabled && !shader->killed &&
+                                shader->sample_enabled) {
                                 if (!(shader->written[0] & 8u))
                                     return {DrawStatus::ShaderFailed};
                                 const auto alpha_mask = Fragment::AlphaCoverageMask(

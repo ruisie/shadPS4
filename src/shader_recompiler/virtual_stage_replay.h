@@ -98,7 +98,7 @@ inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word inv
     }
     const auto wave = state.subspan(
         Gpu::HeaderWords + (invocation / Virtual::Width) * Gpu::WaveWords, Gpu::WaveWords);
-    if (!wave[Gpu::Halted] || !wave[Gpu::ExportDone]) {
+    if (!wave[Gpu::Halted] || !(wave[Gpu::ExportDone] & Virtual::ExportDoneBit)) {
         return std::nullopt;
     }
     RawTarget result;
@@ -244,9 +244,8 @@ inline std::optional<WorkgroupState> PrepareFragmentState(
     if (!result.IsValid())
         return std::nullopt;
     auto& state = result.Waves()[0];
-    // Ordinary execution begins on covered lanes. WQM and helper admission
-    // must be provided by a future stage-specific execution contract.
     state.exec = wave.coverage;
+    state.export_lanes = wave.coverage;
     for (Word reg = 0; reg < user_data.size(); ++reg) {
         state.SetScalar(reg, user_data[reg]);
     }
@@ -334,12 +333,24 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
                                                                FragmentExportLayout layout = {},
                                                                Word sample = 0,
                                                                Word lds_words = 0) {
-    if ((layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16 ||
+    if (lane >= invocations || state.size() != Gpu::GroupWords(invocations, lds_words) ||
+        state.empty() || state[0] != static_cast<Word>(Virtual::Status::Halted) ||
+        (layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16 ||
         (layout.PackedTargets() & ~255u) ||
         (layout.packed_fp16_targets & (layout.packed_unorm16_targets | layout.packed_snorm16_targets)) ||
         (layout.packed_unorm16_targets & layout.packed_snorm16_targets))
         return std::nullopt;
     Fragment::ShaderResult result;
+    const auto wave = state.subspan(
+        Gpu::HeaderWords + (lane / Virtual::Width) * Gpu::WaveWords, Gpu::WaveWords);
+    if (!wave[Gpu::Halted] || !(wave[Gpu::ExportDone] & Virtual::ExportDoneBit))
+        return std::nullopt;
+    const Word slot = lane % Virtual::Width;
+    if ((wave[Gpu::ExportDone] & Virtual::ExportValidMaskBit) &&
+        !(wave[Gpu::ExportValid + slot / 32] & (1u << (slot % 32)))) {
+        result.killed = true;
+        return result;
+    }
     for (Word target = 0; target < Fragment::TargetCount; ++target) {
         const auto value = ReadTarget(state, invocations, lane, target, lds_words);
         if (!value) {

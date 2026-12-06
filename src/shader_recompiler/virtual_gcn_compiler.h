@@ -2990,9 +2990,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool legal_target = exp.target <= 8 || (exp.target == 9 && exp.en == 0) ||
                                       (exp.target >= 12 && exp.target <= 15) || exp.target >= 32;
             const bool packed = exp.target < 8 && (packed_fp16_targets & (1u << exp.target));
-            if (exp.vm || !legal_target || bool(exp.compr) != packed) {
+            const bool terminal_mask = allow_interpolation && exp.target <= 9 && exp.done &&
+                                       index + 1 < source.size() &&
+                                       source[index + 1].opcode == Opcode::S_ENDPGM;
+            if ((exp.vm && !terminal_mask) || !legal_target || bool(exp.compr) != packed) {
                 return bad();
             }
+            const Word flags = (exp.done ? ExportDoneBit : 0u) |
+                               (exp.vm ? ExportValidMaskBit : 0u);
             if (packed) {
                 if ((exp.en & 2u && !(exp.en & 1u)) || (exp.en & 8u && !(exp.en & 4u)))
                     return bad();
@@ -3005,7 +3010,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                     }
                 }
                 op = {Op::Export, static_cast<Word>(exp.target), static_cast<Word>(exp.en & 5u),
-                      static_cast<Word>(exp.done), registers};
+                      flags, registers};
                 break;
             }
             Word registers = 0;
@@ -3018,7 +3023,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 }
             }
             op = {Op::Export, static_cast<unsigned>(exp.target), static_cast<unsigned>(exp.en),
-                  static_cast<unsigned>(exp.done), registers};
+                  flags, registers};
             break;
         }
         case Opcode::S_BRANCH:

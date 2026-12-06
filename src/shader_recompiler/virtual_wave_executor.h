@@ -26,6 +26,8 @@ constexpr unsigned OrdinaryScalarRegisters = 104;
 constexpr unsigned ExportTargets = 64;
 constexpr unsigned ExportComponents = ExportTargets * 4;
 constexpr unsigned InterpComponents = 32 * 4;
+constexpr Word ExportDoneBit = 1;
+constexpr Word ExportValidMaskBit = 2;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
 }
@@ -54,7 +56,10 @@ struct WaveState {
     // color, depth), helper effect policy and attachment conversion are external.
     std::array<std::array<Word, Width>, ExportComponents> exports{};
     std::array<Mask, ExportComponents> export_defined{};
+    Mask export_lanes = valid;
+    Mask export_valid{};
     bool export_done{};
+    bool export_has_valid_mask{};
     // Explicit primitive-local parameter provider for diagnostic graphics replay.
     std::array<std::array<Word, 3>, InterpComponents> interp_values{};
     std::array<bool, InterpComponents> interp_defined{};
@@ -1927,13 +1932,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return target();
         return next();
     case Op::Export: {
-        // dst = raw target, a = component enable bits, b = DONE,
+        // dst = raw target, a = component enable bits, b = DONE and VM,
         // low 32 bits of imm = four packed source VGPR numbers.
-        if (i.dst >= ExportTargets || i.a > 15 || i.b > 1 || (i.imm >> 32) != 0)
+        const bool vm = (i.b & ExportValidMaskBit) != 0;
+        if (i.dst >= ExportTargets || i.a > 15 || i.b > (ExportDoneBit | ExportValidMaskBit) ||
+            (vm && (!(i.b & ExportDoneBit) || s.export_has_valid_mask)) || (i.imm >> 32) != 0)
             return Status::InvalidProgram;
+        const Mask exported = active & s.export_lanes;
         for (unsigned c = 0; c < 4; ++c) {
             const unsigned reg = static_cast<Word>(i.imm >> (c * 8)) & 255u;
-            if ((i.a & (1u << c)) && !vd(reg, active))
+            if ((i.a & (1u << c)) && !vd(reg, exported))
                 return Status::UndefinedInput;
         }
         for (unsigned c = 0; c < 4; ++c) {
@@ -1942,12 +1950,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             const unsigned reg = static_cast<Word>(i.imm >> (c * 8)) & 255u;
             const unsigned component = i.dst * 4 + c;
             for (unsigned lane = 0; lane < Width; ++lane) {
-                if (active & LaneBit(lane))
+                if (exported & LaneBit(lane))
                     s.exports[component][lane] = s.vgpr[reg][lane];
             }
-            s.export_defined[component] |= active;
+            s.export_defined[component] |= exported;
         }
-        s.export_done |= i.b != 0;
+        if (vm) {
+            s.export_valid = exported;
+            s.export_has_valid_mask = true;
+        }
+        s.export_done |= (i.b & ExportDoneBit) != 0;
         return next();
     }
     case Op::PatchMemoryTransfer:
