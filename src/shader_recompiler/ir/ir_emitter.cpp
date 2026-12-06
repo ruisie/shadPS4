@@ -2301,8 +2301,9 @@ Value IREmitter::ImageSampleDrefImplicitLodMin(const Value& handle, const Value&
 Value IREmitter::ImageGradientDref(const Value& handle, const Value& coords,
                                   const Value& dx, const Value& dy, const Value& offset,
                                   const F32& lod_clamp, const F32& dref, TextureInstInfo info) {
+    const auto depth_lod = CompositeConstruct(dref, lod_clamp.IsEmpty() ? Imm32(0.f) : lod_clamp);
     return Inst(Opcode::ImageGradientDref, Flags{info}, handle, coords, dx, dy, offset,
-                lod_clamp, dref);
+                depth_lod);
 }
 
 Value IREmitter::ImageGather(const Value& handle, const Value& coords, const Value& offset,
