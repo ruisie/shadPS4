@@ -350,7 +350,7 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
 }
 
 Id EmitImageGradientDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id derivatives_dx,
-                     Id derivatives_dy, const IR::Value& offset, const IR::Value& lod_clamp, Id dref) {
+                     Id derivatives_dy, const IR::Value& offset, Id depth_lod) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id result_type = texture.data_types->Get(1);
@@ -360,8 +360,10 @@ Id EmitImageGradientDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
     ImageOperands operands;
     operands.AddDerivatives(ctx, texture.view_type, derivatives_dx, derivatives_dy);
     operands.AddOffset(ctx, texture.view_type, offset);
-    if (!lod_clamp.IsEmpty()) {
-        operands.Add(spv::ImageOperandsMask::MinLod, ctx.Def(lod_clamp));
+    const Id dref = ctx.OpCompositeExtract(ctx.F32[1], depth_lod, 0u);
+    if (inst->Flags<IR::TextureInstInfo>().has_lod_clamp) {
+        operands.Add(spv::ImageOperandsMask::MinLod,
+                     ctx.OpCompositeExtract(ctx.F32[1], depth_lod, 1u));
     }
     const Id sample = ctx.OpImageSampleDrefExplicitLod(result_type, sampled_image, fixed_coords, dref,
                                                    operands.mask, operands.operands);
