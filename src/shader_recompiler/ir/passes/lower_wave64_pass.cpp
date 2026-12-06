@@ -21,6 +21,51 @@ namespace Shader::Optimization {
 
 // Pure integer/boolean operations may be duplicated outside a divergent
 // branch. Do not speculate guest memory, shader side effects, or collectives.
+static bool IsWaveReduction(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::GroupIAdd32:
+    case IR::Opcode::GroupSMin32:
+    case IR::Opcode::GroupUMin32:
+    case IR::Opcode::GroupSMax32:
+    case IR::Opcode::GroupUMax32:
+    case IR::Opcode::GroupBitwiseAnd32:
+    case IR::Opcode::GroupBitwiseOr32:
+    case IR::Opcode::GroupBitwiseXor32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static u32 WaveReductionIdentity(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::GroupIAdd32: return 0x0u;
+    case IR::Opcode::GroupSMin32: return 0x7fffffffu;
+    case IR::Opcode::GroupUMin32: return 0xffffffffu;
+    case IR::Opcode::GroupSMax32: return 0x80000000u;
+    case IR::Opcode::GroupUMax32: return 0x0u;
+    case IR::Opcode::GroupBitwiseAnd32: return 0xffffffffu;
+    case IR::Opcode::GroupBitwiseOr32: return 0x0u;
+    case IR::Opcode::GroupBitwiseXor32: return 0x0u;
+    default: UNREACHABLE();
+    }
+}
+
+static IR::U32 CombineWaveReduction(IR::IREmitter& ir, IR::Opcode op,
+                                    const IR::U32& lhs, const IR::U32& rhs) {
+    switch (op) {
+    case IR::Opcode::GroupIAdd32: return IR::U32{ir.IAdd(lhs, rhs)};
+    case IR::Opcode::GroupSMin32: return IR::U32{ir.SMin(lhs, rhs)};
+    case IR::Opcode::GroupUMin32: return IR::U32{ir.UMin(lhs, rhs)};
+    case IR::Opcode::GroupSMax32: return IR::U32{ir.SMax(lhs, rhs)};
+    case IR::Opcode::GroupUMax32: return IR::U32{ir.UMax(lhs, rhs)};
+    case IR::Opcode::GroupBitwiseAnd32: return IR::U32{ir.BitwiseAnd(lhs, rhs)};
+    case IR::Opcode::GroupBitwiseOr32: return IR::U32{ir.BitwiseOr(lhs, rhs)};
+    case IR::Opcode::GroupBitwiseXor32: return IR::U32{ir.BitwiseXor(lhs, rhs)};
+    default: UNREACHABLE();
+    }
+}
+
 static bool IsPureArithmetic(IR::Opcode op) {
     switch (op) {
     case IR::Opcode::LogicalAnd:
@@ -528,6 +573,14 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 case IR::Opcode::QuadBroadcast:
                 case IR::Opcode::Ballot:
                 case IR::Opcode::GroupAny:
+                case IR::Opcode::GroupIAdd32:
+                case IR::Opcode::GroupSMin32:
+                case IR::Opcode::GroupUMin32:
+                case IR::Opcode::GroupSMax32:
+                case IR::Opcode::GroupUMax32:
+                case IR::Opcode::GroupBitwiseAnd32:
+                case IR::Opcode::GroupBitwiseOr32:
+                case IR::Opcode::GroupBitwiseXor32:
                 case IR::Opcode::SubgroupBarrier:
                     divergent_exchange |= !uniform;
                     break;
@@ -615,7 +668,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 inst.GetOpcode() == IR::Opcode::ShuffleXor ||
                 inst.GetOpcode() == IR::Opcode::QuadBroadcast ||
                 inst.GetOpcode() == IR::Opcode::Ballot ||
-                inst.GetOpcode() == IR::Opcode::GroupAny) {
+                inst.GetOpcode() == IR::Opcode::GroupAny ||
+                IsWaveReduction(inst.GetOpcode())) {
                 if (!program.masked_wave64) {
                     push_worklist(inst);
                 }
@@ -674,7 +728,33 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             shared_scratch_segment.SetMinSize(scratch_size);
             return mask;
         };
-        if (inst->GetOpcode() == IR::Opcode::Ballot ||
+        if (IsWaveReduction(inst->GetOpcode())) {
+            const auto op = inst->GetOpcode();
+            const auto identity = ir.Imm32(WaveReductionIdentity(op));
+            IR::U32 value{inst->Arg(0)};
+            // Upward tree, then broadcast lane zero. An XOR butterfly is
+            // incorrect for partial final waves, since missing physical
+            // partners cannot carry partial sums back to the other lanes.
+            for (u32 step = 1; step < 64; step <<= 1) {
+                ir.WriteSharedU32Scratch(value, byte_offset(invocation_index));
+                ir.Barrier();
+                const auto target_lane = ir.IAdd(lane, ir.Imm32(step));
+                const auto target = ir.IAdd(wave_base, target_lane);
+                const auto valid = ir.LogicalAnd(ir.ILessThan(target_lane, ir.Imm32(64), false),
+                                                  ir.ILessThan(target, ir.Imm32(num_threads), false));
+                const IR::U32 safe{ir.Select(valid, target, invocation_index)};
+                const auto loaded = ir.LoadSharedU32Scratch(byte_offset(safe));
+                const IR::U32 partner{ir.Select(valid, loaded, identity)};
+                ir.Barrier();
+                value = CombineWaveReduction(ir, op, value, partner);
+            }
+            ir.WriteSharedU32Scratch(value, byte_offset(invocation_index));
+            ir.Barrier();
+            const auto result = load_lane(ir.Imm32(0));
+            ir.Barrier();
+            inst->ReplaceUsesWithAndRemove(result);
+            shared_scratch_segment.SetMinSize(scratch_size);
+        } else if (inst->GetOpcode() == IR::Opcode::Ballot ||
             inst->GetOpcode() == IR::Opcode::GroupAny) {
             const auto mask = lower_ballot(IR::U1{inst->Arg(0)});
             if (inst->GetOpcode() == IR::Opcode::GroupAny) {
