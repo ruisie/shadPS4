@@ -1776,7 +1776,11 @@ void Translator::V_MAD_U64_U32(const GcnInst& inst) {
 
     const bool is_signed = inst.opcode == Opcode::V_MAD_I64_I32;
     const auto extend = [&](const IR::U32& value) -> IR::U64 {
-        return is_signed ? IR::U64{ir.SConvert(64, value)} : IR::U64{ir.UConvert(64, value)};
+        if (!is_signed) {
+            return IR::U64{ir.UConvert(64, value)};
+        }
+        const IR::U32 hi{ir.ShiftRightArithmetic(value, ir.Imm32(31))};
+        return ir.PackUint2x32(ir.CompositeConstruct(value, hi));
     };
     const IR::U64 mul_result = ir.IMul(extend(src0), extend(src1));
     const IR::U64 sum_result = ir.IAdd(mul_result, src2);
