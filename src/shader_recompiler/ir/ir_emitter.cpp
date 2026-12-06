@@ -299,6 +299,8 @@ Value IREmitter::LoadShared(int bit_size, bool is_signed, const U32& offset, boo
                             bool is_scratch) {
     SharedMemory::Flags flags{is_gds, is_scratch};
     switch (bit_size) {
+    case 8:
+        return Inst<U8>(Opcode::LoadSharedU8, Flags{flags}, offset);
     case 16:
         return Inst<U16>(Opcode::LoadSharedU16, Flags{flags}, offset);
     case 32:
@@ -314,6 +316,9 @@ void IREmitter::WriteShared(int bit_size, const Value& value, const U32& offset,
                             bool is_scratch) {
     SharedMemory::Flags flags{is_gds, is_scratch};
     switch (bit_size) {
+    case 8:
+        Inst(Opcode::WriteSharedU8, Flags{flags}, offset, value);
+        break;
     case 16:
         Inst(Opcode::WriteSharedU16, Flags{flags}, offset, value);
         break;
