@@ -105,13 +105,6 @@ struct ResourcePrologue {
         return result;
     }
 
-    std::optional<std::array<Word, 8>> ImageDescriptor(Word base) const {
-        const auto captured = std::ranges::find(images, base, &ImageBinding::sgpr);
-        if (captured != images.end())
-            return captured->descriptor;
-        return ReadRegisters<8>(sgpr, defined, base);
-    }
-
     bool CaptureImage(const ImageBinding& binding, bool allow_variants) {
         for (const auto& image : images) {
             if (image.sgpr != binding.sgpr)
@@ -275,6 +268,12 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
             if (SkipsInvocationEffects(inst.op) ||
                 (inst.op == Op::SpecialMove && inst.dst >= 256)) {
+                if (inst.op == Op::VectorCompare && inst.dst) {
+                    if (inst.dst >= OrdinaryScalarRegisters || !(inst.dst & 1u))
+                        return std::nullopt;
+                    wave.scalar_defined[inst.dst - 1] = false;
+                    wave.scalar_defined[inst.dst] = false;
+                }
                 ++wave.pc;
                 continue;
             }

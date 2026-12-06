@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <iterator>
+#include <map>
 #include <string_view>
 #include "common/debug.h"
 #include "core/debug_state.h"
@@ -1554,8 +1555,11 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                            return plane_overlaps(address, words.size_bytes(), plane);
                        }) &&
                        ReadVirtualShaderMemory(address, words);
-            });
-        if (!prologue || !prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask))
+            }, true);
+        if (!prologue || !prologue->CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
+            !prologue->CompleteImages(program.image_mask) ||
+            prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 >
+                V::Gpu::MaxRawBuffers)
             return false;
         for (const auto& memory : prologue->memory) {
             if (memory.words.size() > max_bytes / sizeof(u32) - result.storage.size())
@@ -1616,14 +1620,24 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             }
             result.bindings.push_back({descriptor, first, static_cast<u32>(bytes / 4), sgpr});
         }
-        for (u32 slot = 0; slot < 32; ++slot) {
-            if (!(program.image_mask & (1u << slot)))
+        std::map<std::array<u32, 8>, std::pair<u32, u32>> captured_images;
+        const auto bind_image = [&](const V::ResourcePrologue::ImageBinding& binding, u32 first,
+                                    u32 count) {
+            std::array<u32, 4> low{}, high{};
+            std::copy_n(binding.descriptor.begin(), 4, low.begin());
+            std::copy_n(binding.descriptor.begin() + 4, 4, high.begin());
+            result.bindings.push_back({low, first, count, binding.sgpr, V::ResourceKind::ImageLow});
+            result.bindings.push_back(
+                {high, first, count, binding.sgpr + 4, V::ResourceKind::ImageHigh});
+        };
+        for (const auto& binding : prologue->images) {
+            if (const auto found = captured_images.find(binding.descriptor);
+                found != captured_images.end()) {
+                const auto [first, count] = found->second;
+                bind_image(binding, first, count);
                 continue;
-            const u32 sgpr = slot * 4;
-            const auto descriptor = prologue->ImageDescriptor(sgpr);
-            if (!descriptor)
-                return false;
-            const auto sharp = std::bit_cast<AmdGpu::Image>(*descriptor);
+            }
+            const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
             // A layer-zero array view may expose only a prefix of the backing layers.
             const auto type = sharp.GetType();
             const bool array = type == AmdGpu::ImageType::Color2DArray;
@@ -1650,7 +1664,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!V::Texture::CanSwizzleRgba32f(swizzle.raw))
                 return false;
             for (const auto& inst : program.code) {
-                if (inst.op == V::Op::ImageLoad2D && inst.b == sgpr &&
+                if (inst.op == V::Op::ImageLoad2D && inst.b == binding.sgpr &&
                     ((!cube && bool(inst.imm & 262144u) != array) ||
                      ((cube || volume) && (inst.imm & V::ImageGather)) ||
                      (cube &&
@@ -1826,13 +1840,9 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                     dest += texel_count * 4;
                 }
             }
-            std::array<u32, 4> low{}, high{};
-            std::copy_n(descriptor->begin(), 4, low.begin());
-            std::copy_n(descriptor->begin() + 4, 4, high.begin());
-            result.bindings.push_back(
-                {low, first, static_cast<u32>(needed), sgpr, V::ResourceKind::ImageLow});
-            result.bindings.push_back(
-                {high, first, static_cast<u32>(needed), sgpr + 4, V::ResourceKind::ImageHigh});
+            const auto count = static_cast<u32>(needed);
+            captured_images.emplace(binding.descriptor, std::pair{first, count});
+            bind_image(binding, first, count);
         }
         return result.bindings.size() <= V::Gpu::MaxRawBuffers;
     };
