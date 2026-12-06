@@ -1628,15 +1628,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             const Word regs = log_size == 3 ? 2 : 1;
             const auto& second = inst.src[2];
+            const bool has_second_data =
+                store && dual && inst.control.ds.offset0 != inst.control.ds.offset1;
             if (inst.control.ds.gds || !Vector(a) ||
                 (store ? !Vector(b) || b.code > VectorRegisters - regs ||
-                             (dual && (!Vector(second) || second.code > VectorRegisters - regs))
+                             (has_second_data &&
+                              (!Vector(second) || second.code > VectorRegisters - regs))
                        : !Vector(dst) || dst.code > VectorRegisters - regs * (dual ? 2 : 1)))
                 return bad();
             const Word flags =
                 Word(inst.control.ds.offset0) | (Word(inst.control.ds.offset1) << 8) |
                 (log_size << 16) | (Word{store} << 18) | (Word{sign} << 19) | (Word{dual} << 20) |
-                (Word{stride64} << 21) | (store && dual ? Word{second.code} << 24 : 0u);
+                (Word{stride64} << 21) | (has_second_data ? Word{second.code} << 24 : 0u);
             op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
             break;
         }

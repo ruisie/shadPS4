@@ -470,6 +470,14 @@ zeros, minimum returns negative zero and maximum returns positive zero.
 NaN and subnormal operands fall back pending PS4 mode and payload checks.
 See [AMD's VOP3 minimum and maximum rules](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=179).
 
+## Dual-address LDS stores
+
+ABI 81 uses only DATA0 when the two offsets of an LDS `DS_WRITE2` or
+`DS_WRITE2ST64` store are equal. The native IR emits one write and both
+virtual kernels check only the first data tuple for the lane. Distinct
+offsets still use both data tuples.
+See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
+
 ## Virtual atomic ordering in the full Vulkan kernel
 
 Virtual buffer atomics carry the old value in guest lane order and publish

@@ -317,6 +317,8 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
         } else if (bit_size == 16) {
             ir.WriteShared(16, ir.UConvert(16, ir.GetVectorReg(data0)), addr0, is_gds);
         }
+        if (!is_gds && inst.control.ds.offset0 == inst.control.ds.offset1)
+            return;
         const IR::U32 addr1 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset1 * adj)));
         if (bit_size == 64) {
             ir.WriteShared(64,

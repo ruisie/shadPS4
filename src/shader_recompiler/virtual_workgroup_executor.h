@@ -1606,12 +1606,14 @@ private:
         const bool dual = (flags & (1u << 20)) != 0;
         const bool stride64 = (flags & (1u << 21)) != 0;
         const Word second = flags >> 24;
-        const Word count = dual ? 2 : 1, regs = std::max(1u, size / 4u);
+        const bool two_addresses = dual && (!store || (flags & 255u) != ((flags >> 8) & 255u));
+        const Word count = two_addresses ? 2 : 1, regs = std::max(1u, size / 4u);
         if (inst.imm > std::numeric_limits<Word>::max() ||
             (extended && (extended > 2 || log_size || dual)) ||
             (sign && (store || size > 2)) || (dual && size < 4) || (!dual && stride64) ||
             ((!store || !dual) && second) || inst.a >= VectorRegisters ||
-            (store ? inst.b > VectorRegisters - regs || (dual && second > VectorRegisters - regs)
+            (store ? inst.b > VectorRegisters - regs ||
+                         (two_addresses && second > VectorRegisters - regs)
                    : inst.dst > VectorRegisters - regs * count)) {
             return Status::InvalidProgram;
         }
@@ -1621,7 +1623,7 @@ private:
             return Status::UndefinedInput;
         if (store) {
             for (Word k = 0; k < regs; ++k) {
-                if (!has(inst.b + k) || (dual && !has(second + k)))
+                if (!has(inst.b + k) || (two_addresses && !has(second + k)))
                     return Status::UndefinedInput;
             }
         }

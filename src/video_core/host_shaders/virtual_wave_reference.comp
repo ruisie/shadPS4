@@ -247,15 +247,16 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint alignment = extended != 0u ? 16u : size;
     bool store=(flags&(1u<<18u))!=0u,sign=(flags&(1u<<19u))!=0u;
     bool dual=(flags&(1u<<20u))!=0u,stride64=(flags&(1u<<21u))!=0u;
-    uint second=flags>>24u,count=dual?2u:1u,regs=max(1u,size/4u);
+    bool two_addresses = dual && (!store || (flags & 255u) != ((flags >> 8u) & 255u));
+    uint second=flags>>24u,count=two_addresses?2u:1u,regs=max(1u,size/4u);
     if(imm.y!=0u||(extended!=0u&&(extended>2u||log_size!=0u||dual))||
        (sign&&(store||size>2u))||
        (dual&&size<4u)||(!dual&&stride64)||((!store||!dual)&&second!=0u)||
-       a>=256u||(store?(b>256u-regs||(dual&&second>256u-regs)):dst>256u-regs*count))
+       a>=256u||(store?(b>256u-regs||(two_addresses&&second>256u-regs)):dst>256u-regs*count))
         return INVALID;
     if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
     if(store)for(uint k=0u;k<regs;++k) {
-        if(!defined_mask(base,b+k,mask)||(dual&&!defined_mask(base,second+k,mask)))
+        if(!defined_mask(base,b+k,mask)||(two_addresses&&!defined_mask(base,second+k,mask)))
             return UNDEFINED_INPUT;
     }
     uint byte_limit;
@@ -3568,7 +3569,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 80u || buffer_count > 32u ||
+    if (params.version != 81u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
