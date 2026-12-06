@@ -178,9 +178,11 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::ShuffleXor:
         info.uses_group_shuffle = true;
         break;
-    case IR::Opcode::ReadLane:
     case IR::Opcode::ReadFirstLane:
         info.uses_group_ballot = true;
+        [[fallthrough]];
+    case IR::Opcode::ReadLane:
+        info.uses_group_shuffle = true;
         break;
     case IR::Opcode::WriteLane:
         info.uses_lane_id = true;
