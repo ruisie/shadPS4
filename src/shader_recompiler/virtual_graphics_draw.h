@@ -404,7 +404,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 return false;
             break;
         case Op::LdsTransfer:
-            if (local == LocalMemoryAccess::None || local == LocalMemoryAccess::LanePrivate ||
+            if (local == LocalMemoryAccess::None ||
                 (local == LocalMemoryAccess::Read && (inst.imm & (1u << 18))))
                 return false;
             break;

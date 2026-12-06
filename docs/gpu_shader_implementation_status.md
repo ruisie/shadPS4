@@ -1,10 +1,10 @@
 # GPU shader implementation status
 
-Updated 2026-12-05 on `refactor/gpu-shader-architecture`.
+Updated 2026-12-06 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 522 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 540 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 436 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
@@ -423,8 +423,14 @@ and [Sea Islands LDS indexed accesses](https://www.amd.com/content/dam/amd/en/do
 
 ABI 82 also admits aligned `DS_READ_B64` and `DS_WRITE_B64` in this
 fragment profile. Both dwords must pass the same M0, allocation and owner
-checks before writes are published. Atomics, multi-address operations
-and other widths still require fallback.
+checks before writes are published.
+
+ABI 87 extends this profile to byte, halfword, aligned B96 and B128, and
+dual-address transfers. Each written dword has one owner and four defined-byte
+bits. Partial stores from the same lane can produce a full word. Reads require
+the requested bytes to be defined by that lane. A transfer that overlaps
+another lane's dword fails even if it uses different bytes. Atomics, barriers
+and accesses to interpolation storage still require fallback.
 
 ABI 76 applies the guest's M0 bound to normal virtual Compute dispatches as
 well. The CPU, sequential Vulkan, and cooperative Vulkan paths check all
@@ -457,8 +463,9 @@ ABI 78 decodes `DS_READ_B96`, `DS_READ_B128`, `DS_WRITE_B96` and
 `DS_WRITE_B128` and runs them through the virtual LDS transaction path.
 The admitted span starts at a 16-byte-aligned byte address and must fit
 both the workgroup allocation and M0. The executors check every active
-lane and all bytes before writing LDS or destination VGPRs. GDS, fragment
-LDS and native lowering of these four forms remain open.
+lane and all bytes before writing LDS or destination VGPRs. ABI 87 adds
+these widths to the lane-private fragment profile. GDS and native lowering
+of these four forms remain open.
 See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
 ## GDS reads in Compute

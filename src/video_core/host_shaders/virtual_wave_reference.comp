@@ -155,8 +155,12 @@ bool lds_byte_limit(uint base, uvec2 mask, out uint limit) {
     return true;
 }
 
-uint lds_state_for_lane(uint lane) {
-    return 15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
+uint lds_owner_for_lane(uint lane) {
+    return lane_private_lds ? (lane + 1u) << 4u : 0u;
+}
+
+bool lds_owned_by_another_lane(uint state, uint lane) {
+    return lane_private_lds && state != 0u && (state & ~15u) != lds_owner_for_lane(lane);
 }
 
 uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
@@ -181,9 +185,8 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
         if ((addr & 3u) != 0u || addr / 4u >= byte_limit / 4u) return MEMORY_FAULT;
         addresses[lane] = addr >> 2u;
         uint state = words[lds_base + params.lds_words + addresses[lane]];
-        uint expected = lds_state_for_lane(lane);
-        if (lane_private_lds && state != 0u && state != expected) return MEMORY_FAULT;
-        if ((read || is_atomic) && state != expected) return UNDEFINED_INPUT;
+        if (lds_owned_by_another_lane(state, lane)) return MEMORY_FAULT;
+        if ((read || is_atomic) && state != (lds_owner_for_lane(lane) | 15u)) return UNDEFINED_INPUT;
         if (!read) values[lane] = read_v(base, b, lane);
     }
     if (!read && !is_atomic) {
@@ -207,8 +210,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
             write_v(base, dst, lane, previous);
         } else {
             words[address] = values[lane];
-            words[address + params.lds_words] =
-                lds_state_for_lane(lane);
+            words[address + params.lds_words] = lds_owner_for_lane(lane) | 15u;
         }
     }
     return ADVANCED;
@@ -294,9 +296,11 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             for(uint k=0u;k<size;++k) {
                 uint at=addr+k,index=lane*16u+part*size+k;
                 addresses[index]=at;
+                uint state = words[lds_base + params.lds_words + at / 4u];
+                if (lds_owned_by_another_lane(state, lane)) return MEMORY_FAULT;
                 if(store)values[index]=(read_v(base,(part!=0u?second:b)+k/4u,lane)>>((k&3u)*8u))&255u;
                 else {
-                    if((words[lds_base+params.lds_words+at/4u]&(1u<<(at&3u)))==0u)
+                    if((state&(1u<<(at&3u)))==0u)
                         return UNDEFINED_INPUT;
                     values[index]=(words[lds_base+at/4u]>>((at&3u)*8u))&255u;
                 }
@@ -312,7 +316,9 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
                 uint limit=other==lane?k:total;
                 for(uint j=0u;j<limit;++j) {
                     uint y=other*16u+j;
-                    if(addresses[x]==addresses[y]&&values[x]!=values[y])return CONFLICTING_WRITES;
+                    if ((lane_private_lds && other != lane && addresses[x] / 4u == addresses[y] / 4u) ||
+                        (addresses[x] == addresses[y] && values[x] != values[y]))
+                        return CONFLICTING_WRITES;
                 }
             }
         }
@@ -322,7 +328,7 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         if(store)for(uint k=0u;k<total;++k) {
             uint x=lane*16u+k,at=addresses[x],shift=(at&3u)*8u,word=lds_base+at/4u;
             words[word]=(words[word]&~(255u<<shift))|(values[x]<<shift);
-            words[word+params.lds_words]|=1u<<(at&3u);
+            words[word + params.lds_words] |= lds_owner_for_lane(lane) | (1u << (at & 3u));
         } else for(uint part=0u;part<count;++part)for(uint reg=0u;reg<regs;++reg) {
             uint value=0u;
             for(uint k=0u;k<min(size,4u);++k)
@@ -371,11 +377,10 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
            width*4u>byte_limit-address)return MEMORY_FAULT;
         addresses[lane]=address/4u;
         values[lane]=uvec2(0u);comparisons[lane]=uvec2(0u);
-        uint expected = lds_state_for_lane(lane);
         for(uint k=0u;k<width;++k) {
             uint state = words[lds_base + params.lds_words + addresses[lane] + k];
-            if (lane_private_lds && state != 0u && state != expected) return MEMORY_FAULT;
-            if ((read || atom) && state != expected) return UNDEFINED_INPUT;
+            if (lds_owned_by_another_lane(state, lane)) return MEMORY_FAULT;
+            if ((read || atom) && state != (lds_owner_for_lane(lane) | 15u)) return UNDEFINED_INPUT;
             if(!read)values[lane][k]=read_v(base,b+k,lane);
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
         }
@@ -415,7 +420,7 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
         if(!read) {
             for(uint k=0u;k<width;++k) {
                 words[at+k] = values[lane][k];
-                words[at+params.lds_words+k] = lds_state_for_lane(lane);
+                words[at+params.lds_words+k] = lds_owner_for_lane(lane) | 15u;
             }
         }
         if(read)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
@@ -3244,7 +3249,6 @@ uint step_wave(uint w) {
         break;
     }
     case LDS_TRANSFER: {
-        if (lane_private_lds) return INVALID;
         uint status=step_lds_transfer(base,exec_mask,dst,a,b,imm);
         if(status!=ADVANCED)return status;
         break;
@@ -3684,7 +3688,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 86u || buffer_count > 32u ||
+    if (params.version != 87u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
