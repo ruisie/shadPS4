@@ -250,6 +250,14 @@ Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicISub);
 }
 
+Id EmitSharedAtomicSwap32(EmitContext& ctx, Id offset, Id value) {
+    return SharedAtomicB32(ctx, offset, value, &Sirit::Module::OpAtomicExchange);
+}
+
+Id EmitSharedAtomicSwap64(EmitContext& ctx, Id offset, Id value) {
+    return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicExchange);
+}
+
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value) {
     return SharedAtomicU32CmpSwap(ctx, offset, value, cmp_value);
 }
