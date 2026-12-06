@@ -15,9 +15,11 @@ namespace Shader::Optimization {
 static bool IsSharedAccess(const IR::Inst& inst) {
     const auto opcode = inst.GetOpcode();
     switch (opcode) {
+    case IR::Opcode::LoadSharedU8:
     case IR::Opcode::LoadSharedU16:
     case IR::Opcode::LoadSharedU32:
     case IR::Opcode::LoadSharedU64:
+    case IR::Opcode::WriteSharedU8:
     case IR::Opcode::WriteSharedU16:
     case IR::Opcode::WriteSharedU32:
     case IR::Opcode::WriteSharedU64:
@@ -65,6 +67,10 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program, const Profile& profile
             case IR::Opcode::SharedAtomicFMin32:
             case IR::Opcode::SharedAtomicFMax32:
                 used_types |= profile.supports_shared_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
+                break;
+            case IR::Opcode::LoadSharedU8:
+            case IR::Opcode::WriteSharedU8:
+                used_types |= IR::Type::U8;
                 break;
             case IR::Opcode::LoadSharedU16:
             case IR::Opcode::WriteSharedU16:
@@ -173,8 +179,11 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
         ? threads : 0;
     const u32 scratch = std::max(wave_words, ordered_words) * sizeof(u32);
     const u64 required = u64{Common::AlignUp(shared_memory_size, 4)} + scratch;
-    const bool native_layout = profile.supports_workgroup_explicit_memory_layout ||
-                               std::popcount(static_cast<u32>(used_types)) == 1;
+    // The profile does not separately advertise the 8-bit workgroup
+    // explicit-layout feature. Keep byte accesses in typed storage instead.
+    const bool native_layout = False(used_types & IR::Type::U8) &&
+        (profile.supports_workgroup_explicit_memory_layout ||
+         std::popcount(static_cast<u32>(used_types)) == 1);
     const bool native_atomics = !has_int64_atomics || profile.supports_shared_int64_atomics;
     if (used_types == IR::Type::Void ||
         (required <= profile.max_shared_memory_size && native_layout && native_atomics)) {
@@ -215,6 +224,10 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             // particular, do not multiply the per-workgroup stride again.
             u32 shift = 2;
             switch (inst.GetOpcode()) {
+            case IR::Opcode::LoadSharedU8:
+            case IR::Opcode::WriteSharedU8:
+                shift = 0;
+                break;
             case IR::Opcode::LoadSharedU16:
             case IR::Opcode::WriteSharedU16:
                 shift = 1;
@@ -300,6 +313,9 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 inst.ReplaceUsesWithAndRemove(
                     ir.BufferAtomicCmpSwap(handle, address, inst.Arg(1), inst.Arg(2), {}));
                 continue;
+            case IR::Opcode::LoadSharedU8:
+                inst.ReplaceUsesWithAndRemove(ir.LoadBufferU8(handle, address, {}));
+                break;
             case IR::Opcode::LoadSharedU16:
                 inst.ReplaceUsesWithAndRemove(ir.LoadBufferU16(handle, address, {}));
                 break;
@@ -308,6 +324,10 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
                 break;
             case IR::Opcode::LoadSharedU64:
                 inst.ReplaceUsesWithAndRemove(ir.LoadBufferU64(handle, address, {}));
+                break;
+            case IR::Opcode::WriteSharedU8:
+                ir.StoreBufferU8(handle, address, IR::U8{inst.Arg(1)}, {});
+                inst.Invalidate();
                 break;
             case IR::Opcode::WriteSharedU16:
                 ir.StoreBufferU16(handle, address, IR::U16{inst.Arg(1)}, {});
