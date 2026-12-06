@@ -376,23 +376,6 @@ static void HoistDivergentExchanges(IR::Program& program,
     }
 }
 
-static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
-    IR::Value value = mbcnt.Arg(0);
-    if (value.IsImmediate()) {
-        return nullptr;
-    }
-    IR::Inst* inst = value.Inst();
-    if (inst->GetOpcode() != IR::Opcode::CompositeExtractU32x2 || inst->Arg(0).IsImmediate()) {
-        return nullptr;
-    }
-    inst = inst->Arg(0).Inst();
-    if (inst->GetOpcode() != IR::Opcode::UnpackUint2x32 || inst->Arg(0).IsImmediate()) {
-        return nullptr;
-    }
-    inst = inst->Arg(0).Inst();
-    return inst->GetOpcode() == IR::Opcode::Ballot ? inst : nullptr;
-}
-
 // Private mirrored LDS stores must execute in converged quad control flow.
 // Hoist stores from a divergent first body block only if their data, address
 // and EXEC are already available at the header, and no earlier LDS operation
@@ -602,11 +585,9 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                        inst.GetOpcode() == IR::Opcode::BallotFindLsb) {
                 worklist.push_back(&inst);
             } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
-                IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
-                if (program.masked_wave64 || ballot == nullptr ||
-                    (can_use_scratch && std::ranges::contains(uniform_blocks, ballot->GetParent()))) {
-                    worklist.push_back(&inst);
-                }
+                // MBCNT is local arithmetic over the guest lane index. It
+                // requires neither a uniform block nor exchange scratch.
+                worklist.push_back(&inst);
             }
         }
     }
