@@ -499,7 +499,10 @@ private:
         }
         Id index{};
         if (op == Op::ReadFirstLane) {
-            index = EmitFindILsb64(ctx, Ballot(active));
+            const auto mask = Ballot(And(active, ctx.Def(inst.Arg(1))));
+            const auto empty = ctx.OpIEqual(ctx.U1[1], mask, ctx.u64_zero_value);
+            index = ctx.OpSelect(ctx.U32[1], empty, ctx.u32_zero_value,
+                                 EmitFindILsb64(ctx, mask));
         } else {
             index = ctx.Def(inst.Arg(1));
             if (op == Op::ShuffleXor) {
