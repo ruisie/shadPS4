@@ -6,6 +6,7 @@
 #include <boost/container/small_vector.hpp>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 #include "common/assert.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -604,17 +605,166 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
     inst.ReplaceUsesWithAndRemove(result);
 }
 
-// A resource may be selected at runtime from several static descriptor
-// tuples. Bind each candidate separately. Pure reads select the result;
-// side effects carry mutually exclusive predicates through all IR passes.
-// Never move sampling across control flow.
+// Descriptor selection is a decision DAG, not a single scalar select.
+// Enumerate bounded, correlated alternatives across all words of T#/S#/V#.
+// The same SSA condition must choose the same branch for every descriptor
+// word. No speculative writes/atomics; each candidate has its own predicate.
+namespace {
+constexpr size_t MaxDescriptorAlternatives = 16;
+constexpr size_t MaxDescriptorDecisions = 12;
+constexpr size_t MaxDescriptorWords = 12;
+using DescriptorWords = std::array<IR::Value, MaxDescriptorWords>;
+
+struct DescriptorDecision {
+    IR::Value condition;
+    bool yes;
+};
+
+struct DescriptorAlternative {
+    DescriptorWords words{};
+    std::vector<DescriptorDecision> decisions;
+    // A phi leaf may originate on an edge which does not dominate the read.
+    std::array<bool, MaxDescriptorWords> rebuild{};
+    size_t phi_side{};
+};
+
+class DescriptorAlternatives {
+public:
+    explicit DescriptorAlternatives(size_t words) : word_count{words} {}
+
+    bool Analyze(const DescriptorWords& original) {
+        for (size_t i = 0; i < word_count; ++i) {
+            const auto* source = original[i].TryInst();
+            if (!source || source->GetOpcode() != IR::Opcode::Phi) {
+                continue;
+            }
+            if (!first_phi) {
+                first_phi = source;
+            } else if (source->GetParent() != first_phi->GetParent() ||
+                       source->NumArgs() != first_phi->NumArgs()) {
+                return false;
+            }
+        }
+
+        const size_t phi_count = first_phi ? first_phi->NumArgs() : 1;
+        if (phi_count == 0 || phi_count > MaxDescriptorAlternatives) {
+            return false;
+        }
+        for (size_t side = 0; side < phi_count; ++side) {
+            DescriptorAlternative candidate{};
+            candidate.phi_side = side;
+            auto* pred = first_phi ? first_phi->PhiBlock(side) : nullptr;
+            if (first_phi) {
+                for (size_t prior = 0; prior < side; ++prior) {
+                    if (first_phi->PhiBlock(prior) == pred) {
+                        return false;
+                    }
+                }
+            }
+            DescriptorWords inputs = original;
+            for (size_t i = 0; i < word_count; ++i) {
+                const auto* source = inputs[i].TryInst();
+                if (!source || source->GetOpcode() != IR::Opcode::Phi) {
+                    continue;
+                }
+                size_t arg = 0;
+                while (arg < source->NumArgs() && source->PhiBlock(arg) != pred) {
+                    ++arg;
+                }
+                if (arg == source->NumArgs()) {
+                    return false;
+                }
+                inputs[i] = source->Arg(arg);
+                // Rebuilding branch-local control conditions would speculate
+                // control flow. Admit only static sharp leaves on phi edges.
+                if (!IsLeaf(inputs[i]) || !CanRebuildSharpValue(inputs[i], 4)) {
+                    return false;
+                }
+                candidate.rebuild[i] = true;
+            }
+            if (!Enumerate(inputs, candidate, 0, inputs[0], 0)) {
+                return false;
+            }
+        }
+        return !alternatives.empty() &&
+               (first_phi || has_select);
+    }
+
+    const IR::Inst* FirstPhi() const { return first_phi; }
+    const std::vector<DescriptorAlternative>& All() const { return alternatives; }
+
+private:
+    static bool IsLeaf(IR::Value value) {
+        return !value.IsEmpty() && (value.IsImmediate() ||
+            (value.TryInst() && IsSharpSource(value.TryInst())));
+    }
+
+    bool Enumerate(const DescriptorWords& inputs, DescriptorAlternative& candidate,
+                   size_t index, IR::Value value, size_t depth) {
+        if (depth >= 64 || ++visits > 8192 || value.IsEmpty()) {
+            return false;
+        }
+        if (IsLeaf(value)) {
+            candidate.words[index] = value;
+            if (index + 1 == word_count) {
+                if (alternatives.size() >= MaxDescriptorAlternatives) {
+                    return false;
+                }
+                alternatives.push_back(candidate);
+                return true;
+            }
+            return Enumerate(inputs, candidate, index + 1, inputs[index + 1], depth + 1);
+        }
+
+        const auto* inst = value.TryInst();
+        if (!inst || inst->GetOpcode() != IR::Opcode::SelectU32 ||
+            candidate.rebuild[index]) {
+            return false;
+        }
+        has_select = true;
+        const auto condition = inst->Arg(0);
+        if (condition.IsImmediate()) {
+            return Enumerate(inputs, candidate, index,
+                             inst->Arg(condition.U1() ? 1 : 2), depth + 1);
+        }
+        const auto existing = std::ranges::find_if(candidate.decisions,
+            [&](const auto& d) { return d.condition == condition; });
+        if (existing != candidate.decisions.end()) {
+            return Enumerate(inputs, candidate, index,
+                             inst->Arg(existing->yes ? 1 : 2), depth + 1);
+        }
+        if (candidate.decisions.size() >= MaxDescriptorDecisions) {
+            return false;
+        }
+
+        // Preserve decisions across all following words. Recursion owns the
+        // push/pop, so incompatible combinations never become descriptors.
+        candidate.decisions.push_back({condition, true});
+        if (!Enumerate(inputs, candidate, index, inst->Arg(1), depth + 1)) {
+            candidate.decisions.pop_back();
+            return false;
+        }
+        candidate.decisions.back().yes = false;
+        const bool ok = Enumerate(inputs, candidate, index, inst->Arg(2), depth + 1);
+        candidate.decisions.pop_back();
+        return ok;
+    }
+
+    size_t word_count;
+    size_t visits{};
+    bool has_select{};
+    const IR::Inst* first_phi{};
+    std::vector<DescriptorAlternative> alternatives;
+};
+} // namespace
+
 static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     const auto op = inst.GetOpcode();
     const bool effect = IR::HasResourcePredicate(op);
     const bool buffer = IsSelectableBufferLoad(inst) || IsBufferStore(inst) || IsBufferAtomic(inst);
     const bool image = op == IR::Opcode::ImageRead || op == IR::Opcode::ImageQueryDimensions ||
-                       op == IR::Opcode::ImageSampleRaw || op == IR::Opcode::ImageWrite ||
-                       IsImageAtomicInstruction(inst);
+                       op == IR::Opcode::ImageSampleRaw || op == IR::Opcode::ImageQueryLod ||
+                       op == IR::Opcode::ImageWrite || IsImageAtomicInstruction(inst);
     if (!buffer && !image) {
         return;
     }
@@ -624,49 +774,19 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
         return;
     }
 
-    struct Tuple {
-        IR::Inst* inst{};
-        std::array<IR::Value, 4> original{};
-    };
-    std::array<Tuple, 3> tuples{};
+    std::array<IR::Inst*, 3> tuples{};
+    DescriptorWords words{};
     size_t tuple_count = 0;
-    IR::Value condition{};
-    const IR::Inst* first_phi{};
     const auto add_tuple = [&](IR::Inst* tuple) {
         if (!tuple || tuple->GetOpcode() != IR::Opcode::CompositeConstructU32x4 ||
             tuple_count >= tuples.size()) {
             return false;
         }
-        auto& entry = tuples[tuple_count++];
-        entry.inst = tuple;
+        tuples[tuple_count] = tuple;
         for (size_t i = 0; i < 4; ++i) {
-            auto value = tuple->Arg(i);
-            entry.original[i] = value;
-            auto* source = value.TryInst();
-            if (source && source->GetOpcode() == IR::Opcode::SelectU32) {
-                if (first_phi) {
-                    return false;
-                }
-                if (condition.IsEmpty()) {
-                    condition = source->Arg(0);
-                } else if (condition != source->Arg(0)) {
-                    return false;
-                }
-            } else if (source && source->GetOpcode() == IR::Opcode::Phi) {
-                if (!condition.IsEmpty()) {
-                    return false;
-                }
-                if (!first_phi) {
-                    first_phi = source;
-                } else if (source->GetParent() != first_phi->GetParent() ||
-                           source->NumArgs() != first_phi->NumArgs()) {
-                    return false;
-                }
-            } else if (value.IsEmpty() ||
-                       (!value.IsImmediate() && (!source || !IsSharpSource(source)))) {
-                return false;
-            }
+            words[tuple_count * 4 + i] = tuple->Arg(i);
         }
+        ++tuple_count;
         return true;
     };
 
@@ -680,64 +800,17 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
                (op == IR::Opcode::ImageSampleRaw && !add_tuple(inst.Arg(1).TryInst()))) {
         return;
     }
-
-    if (condition.IsEmpty() && !first_phi) {
+    DescriptorAlternatives plan{tuple_count * 4};
+    if (!plan.Analyze(words)) {
         return;
-    }
-    // Keep descriptor duplication bounded. This covers ordinary conditional
-    // and switch merges without multiplying arbitrary runtime descriptor sets.
-    const size_t num_sides = first_phi ? first_phi->NumArgs() : 2;
-    if (num_sides < 2 || num_sides > 8) {
-        return;
-    }
-
-    using Words = std::array<IR::Value, 4>;
-    using Candidate = std::array<Words, 3>;
-    std::array<Candidate, 8> candidates{};
-    for (size_t side = 0; side < num_sides; ++side) {
-        IR::Block* const pred = first_phi ? first_phi->PhiBlock(side) : nullptr;
-        if (first_phi) {
-            for (size_t prior = 0; prior < side; ++prior) {
-                if (first_phi->PhiBlock(prior) == pred) {
-                    return;
-                }
-            }
-        }
-        for (size_t t = 0; t < tuple_count; ++t) {
-            for (size_t i = 0; i < 4; ++i) {
-                auto value = tuples[t].original[i];
-                const auto* source = value.TryInst();
-                if (source && source->GetOpcode() == IR::Opcode::SelectU32) {
-                    value = source->Arg(side + 1);
-                } else if (source && source->GetOpcode() == IR::Opcode::Phi) {
-                    size_t arg = 0;
-                    while (arg < source->NumArgs() && source->PhiBlock(arg) != pred) {
-                        ++arg;
-                    }
-                    if (arg == source->NumArgs()) {
-                        return;
-                    }
-                    value = source->Arg(arg);
-                    if (!CanRebuildSharpValue(value, 4)) {
-                        return;
-                    }
-                }
-                if (value.IsEmpty() ||
-                    (!value.IsImmediate() &&
-                     (!value.TryInst() || !IsSharpSource(value.TryInst())))) {
-                    return;
-                }
-                candidates[side][t][i] = value;
-            }
-        }
     }
 
     IR::Inst* side_index{};
-    if (first_phi) {
+    if (const auto* first_phi = plan.FirstPhi()) {
         auto* phi_block = first_phi->GetParent();
         side_index = &*phi_block->PrependNewInst(phi_block->begin(), IR::Opcode::Phi);
         side_index->SetFlags(IR::Type::U32);
-        for (size_t side = 0; side < num_sides; ++side) {
+        for (size_t side = 0; side < first_phi->NumArgs(); ++side) {
             side_index->AddPhiOperand(first_phi->PhiBlock(side),
                                       IR::Value{static_cast<u32>(side)});
         }
@@ -745,63 +818,83 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     const auto point = IR::Block::InstructionList::s_iterator_to(inst);
     std::unordered_map<const IR::Inst*, IR::Value> rebuilt;
     IR::IREmitter ir{block, point};
-    const auto selected_side = [&](size_t side) -> IR::U1 {
-        if (side_index) {
-            return ir.IEqual(IR::U32{side_index}, ir.Imm32(static_cast<u32>(side)));
-        }
-        return side == 0 ? IR::U1{condition} : ir.LogicalNot(IR::U1{condition});
+
+    struct BoundAlternative {
+        DescriptorWords words;
+        IR::U1 predicate;
     };
-    const auto clone_load = [&](size_t side) {
+    std::vector<BoundAlternative> bindings;
+    for (const auto& candidate : plan.All()) {
+        IR::U1 predicate = side_index ?
+            ir.IEqual(IR::U32{side_index}, ir.Imm32(static_cast<u32>(candidate.phi_side))) :
+            ir.Imm1(true);
+        for (const auto& decision : candidate.decisions) {
+            const IR::U1 cond{decision.condition};
+            predicate = ir.LogicalAnd(predicate, decision.yes ? cond : ir.LogicalNot(cond));
+        }
+        auto bound_words = candidate.words;
+        for (size_t i = 0; i < tuple_count * 4; ++i) {
+            if (candidate.rebuild[i]) {
+                bound_words[i] = RebuildSharpValue(block, point, bound_words[i], rebuilt);
+            }
+        }
+        const auto duplicate = std::ranges::find_if(bindings, [&](const auto& existing) {
+            return existing.words == bound_words;
+        });
+        if (duplicate != bindings.end()) {
+            duplicate->predicate = ir.LogicalOr(duplicate->predicate, predicate);
+        } else {
+            bindings.push_back({bound_words, predicate});
+        }
+    }
+
+    const auto clone_access = [&](const BoundAlternative& candidate) {
         std::array<IR::Value, 3> values{};
         for (size_t t = 0; t < tuple_count; ++t) {
-            const auto& entry = tuples[t];
-            auto* tuple = &*block.PrependNewInst(point, *entry.inst);
+            auto* tuple = &*block.PrependNewInst(point, *tuples[t]);
             for (size_t i = 0; i < 4; ++i) {
-                const auto word = candidates[side][t][i];
-                const auto* source = entry.original[i].TryInst();
-                const bool from_phi = source && source->GetOpcode() == IR::Opcode::Phi;
-                tuple->SetArg(i, from_phi ? RebuildSharpValue(block,
-                    IR::Block::InstructionList::s_iterator_to(*tuple), word, rebuilt) : word);
+                tuple->SetArg(i, candidate.words[t * 4 + i]);
             }
             values[t] = IR::Value{tuple};
         }
         const IR::U1 predicate = effect ?
-            ir.LogicalAnd(IR::U1{inst.Arg(inst.NumArgs() - 1)}, selected_side(side)) :
+            ir.LogicalAnd(IR::U1{inst.Arg(inst.NumArgs() - 1)}, candidate.predicate) :
             ir.Imm1(true);
-        auto* load = &*block.PrependNewInst(point, inst);
+        auto* access = &*block.PrependNewInst(point, inst);
         if (effect) {
-            load->SetArg(load->NumArgs() - 1, predicate);
+            access->SetArg(access->NumArgs() - 1, predicate);
         }
         if (buffer) {
-            load->SetArg(0, values[0]);
+            access->SetArg(0, values[0]);
         } else {
             auto* image_handle = &*block.PrependNewInst(
-                IR::Block::InstructionList::s_iterator_to(*load), *handle);
+                IR::Block::InstructionList::s_iterator_to(*access), *handle);
             image_handle->SetArg(0, values[0]);
             if (has_high) {
                 image_handle->SetArg(1, values[1]);
             }
-            load->SetArg(0, IR::Value{image_handle});
+            access->SetArg(0, IR::Value{image_handle});
             if (op == IR::Opcode::ImageSampleRaw) {
-                load->SetArg(1, values[has_high ? 2 : 1]);
+                access->SetArg(1, values[has_high ? 2 : 1]);
             }
         }
-        return IR::Value{load};
+        return IR::Value{access};
     };
-    std::array<IR::Value, 8> loads{};
-    for (size_t side = 0; side < num_sides; ++side) {
-        loads[side] = clone_load(side);
+
+    // Implicit derivative reads stay in the original control-flow region.
+    // Effects, in contrast, run only for the unique selected alternative.
+    std::vector<IR::Value> results;
+    results.reserve(bindings.size());
+    for (const auto& candidate : bindings) {
+        results.push_back(clone_access(candidate));
     }
     if (inst.Type() == IR::Type::Void) {
         inst.Invalidate();
         return;
     }
-    IR::Value result = loads[num_sides - 1];
-    for (size_t side = num_sides - 1; side-- > 0;) {
-        const IR::U1 selected = side_index ?
-            ir.IEqual(IR::U32{side_index}, ir.Imm32(static_cast<u32>(side))) :
-            IR::U1{condition};
-        result = SelectSideResult(ir, selected, loads[side], result);
+    IR::Value result = results.back();
+    for (size_t side = results.size() - 1; side-- > 0;) {
+        result = SelectSideResult(ir, bindings[side].predicate, results[side], result);
     }
     inst.ReplaceUsesWithAndRemove(result);
 }
