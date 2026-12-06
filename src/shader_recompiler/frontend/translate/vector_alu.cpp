@@ -96,9 +96,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
                 constexpr std::array conditions{ConditionOp::F, ConditionOp::LT, ConditionOp::EQ,
                     ConditionOp::LE, ConditionOp::GT, ConditionOp::LG, ConditionOp::GE,
                     ConditionOp::TRU};
-                return V_CMP_U32(conditions[op & 7u],
+                const u32 predicate = op - static_cast<u32>(OpcodeMap::OP_MAP_VOPC);
+                return V_CMP_U32(conditions[predicate & 7u],
                                  op < static_cast<u32>(Opcode::V_CMP_F_U32),
-                                 (op & 16u) != 0, inst);
+                                 (predicate & 16u) != 0, inst);
             }
             auto plain = inst;
             plain.src[0].sdwa = false;
@@ -424,6 +425,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_ADD_F16:
         return V_ADD_F16(inst);
     case Opcode::V_SUB_F16:
+    case Opcode::V_SUBREV_F16:
         return V_SUB_F16(inst);
     case Opcode::V_MUL_F16:
         return V_MUL_F16(inst);
@@ -477,6 +479,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_TRUNC_F64(inst);
     case Opcode::V_FLOOR_F64:
         return V_FLOOR_F64(inst);
+    case Opcode::V_CEIL_F64:
+        return SetDst64(inst.dst[0], ir.FPCeil(GetSrc64<IR::F64>(inst.src[0])));
+    case Opcode::V_RNDNE_F64:
+        return SetDst64(inst.dst[0], ir.FPRoundEven(GetSrc64<IR::F64>(inst.src[0])));
+    case Opcode::V_RSQ_F64:
+        return SetDst64(inst.dst[0], ir.FPRecipSqrt(GetSrc64<IR::F64>(inst.src[0])));
+    case Opcode::V_SQRT_F64: {
+        const auto src64 = GetSrc64<IR::F64>(inst.src[0]);
+        return SetDst64(inst.dst[0], ir.FPSqrt64(src64));
+    }
     case Opcode::V_FRACT_F32:
         return V_FRACT_F32(inst);
     case Opcode::V_TRUNC_F32:
@@ -823,6 +835,31 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CMPX_TRU_U64:
         return V_CMP_U64(ConditionOp::TRU, false, true, inst);
 
+    case Opcode::V_CMP_F_F16:
+    case Opcode::V_CMP_LT_F16:
+    case Opcode::V_CMP_EQ_F16:
+    case Opcode::V_CMP_LE_F16:
+    case Opcode::V_CMP_GT_F16:
+    case Opcode::V_CMP_LG_F16:
+    case Opcode::V_CMP_GE_F16:
+    case Opcode::V_CMP_O_F16: {
+        const auto a = GetSrc16<IR::F32>(inst.src[0]);
+        const auto b = GetSrc16<IR::F32>(inst.src[1]);
+        const auto pred = static_cast<u32>(inst.opcode) - static_cast<u32>(Opcode::V_CMP_F_F16);
+        const IR::U1 result = [&] {
+            switch (pred) {
+            case 0: return ir.Imm1(false);
+            case 1: return ir.FPLessThan(a, b, true);
+            case 2: return ir.FPEqual(a, b, true);
+            case 3: return ir.FPLessThanEqual(a, b, true);
+            case 4: return ir.FPGreaterThan(a, b, true);
+            case 5: return ir.FPNotEqual(a, b, true);
+            case 6: return ir.FPGreaterThanEqual(a, b, true);
+            default: return ir.LogicalNot(ir.LogicalOr(ir.FPIsNan(a), ir.FPIsNan(b)));
+            }
+        }();
+        return SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(), result)));
+    }
     case Opcode::V_CMP_CLASS_F32:
     case Opcode::V_CMPX_CLASS_F32:
     case Opcode::V_CMP_CLASS_F64:
@@ -1285,7 +1322,8 @@ void Translator::V_SUB_F16(const GcnInst& inst) {
     const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
     const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
 
-    const auto result = ir.FPSub(src0, src1);
+    const auto result = inst.opcode == Opcode::V_SUBREV_F16 ? ir.FPSub(src1, src0) :
+                                                              ir.FPSub(src0, src1);
 
     SetDst16(inst.dst[0], result);
 }
