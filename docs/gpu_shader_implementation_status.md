@@ -405,6 +405,10 @@ destination keeps its upper half under the existing VOP2 register contract.
 Nonfinite operands, output modifiers, DPP, and SDWA on these operations
 still require fallback.
 
+ABI 84 adds `V_SUBREV_F16` to the virtual subset using the same rounding and
+destination preservation as subtraction. The native translator also
+handles the decoded instruction with the input order reversed.
+
 ## Fragment LDS within a wave
 
 ABI 75 admits lane-private `DS_READ_B32` and `DS_WRITE_B32` in the

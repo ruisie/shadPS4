@@ -2172,6 +2172,7 @@ uint fp16_eval(uint fn, uint a, uint b, uint mode) {
     if (fn == 0u) return fp16_add(a, b, mode);
     if (fn == 1u) return fp16_add(a, b ^ 0x8000u, mode);
     if (fn == 2u) return fp16_mul(a, b, mode);
+    if (fn == 5u) return fp16_add(b, a ^ 0x8000u, mode);
     uint order_a = (a & 0x8000u) != 0u ? a ^ 0xffffu : a | 0x8000u;
     uint order_b = (b & 0x8000u) != 0u ? b ^ 0xffffu : b | 0x8000u;
     uint value = ((order_a < order_b) == (fn == 3u)) ? a : b;
@@ -2181,7 +2182,7 @@ uint fp16_eval(uint fn, uint a, uint b, uint mode) {
 uint step_float16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     uint fn = imm.x & 7u, kind = (imm.x & 8u) != 0u ? 1u : 2u;
     uint mode = (imm.x >> 4u) & 15u;
-    if (imm.y != 0u || imm.x >= 256u || fn > 4u || dst >= 256u || b >= 256u ||
+    if (imm.y != 0u || imm.x >= 256u || fn > 5u || dst >= 256u || b >= 256u ||
         !valid_operand(kind, a, true))
         return INVALID;
     if (empty_mask(mask)) return ADVANCED;
@@ -3597,7 +3598,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 83u || buffer_count > 32u ||
+    if (params.version != 84u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

@@ -2209,6 +2209,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         case Opcode::V_ADD_F16:
         case Opcode::V_SUB_F16:
+        case Opcode::V_SUBREV_F16:
         case Opcode::V_MUL_F16:
         case Opcode::V_MIN_F16:
         case Opcode::V_MAX_F16: {
@@ -2216,11 +2217,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (inst.encoding != Gcn::InstEncoding::VOP2 || !fp64_mode || *fp64_mode > 15 ||
                 !Vector(dst) || (!Scalar(a) && !Vector(a)) || !Vector(b))
                 return bad();
-            const auto fn = inst.opcode == Opcode::V_ADD_F16   ? Fn::Add
-                            : inst.opcode == Opcode::V_SUB_F16 ? Fn::Sub
-                            : inst.opcode == Opcode::V_MUL_F16 ? Fn::Mul
-                            : inst.opcode == Opcode::V_MIN_F16 ? Fn::Min
-                                                              : Fn::Max;
+            const auto fn = inst.opcode == Opcode::V_ADD_F16      ? Fn::Add
+                            : inst.opcode == Opcode::V_SUB_F16    ? Fn::Sub
+                            : inst.opcode == Opcode::V_SUBREV_F16 ? Fn::SubReverse
+                            : inst.opcode == Opcode::V_MUL_F16    ? Fn::Mul
+                            : inst.opcode == Opcode::V_MIN_F16    ? Fn::Min
+                                                                 : Fn::Max;
             op = {Op::Float16Alu, dst.code, a.code, b.code,
                   static_cast<Mask>(fn) | (Scalar(a) ? 8u : 0u) | (Mask{*fp64_mode} << 4)};
             break;

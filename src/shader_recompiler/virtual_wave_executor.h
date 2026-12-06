@@ -995,7 +995,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto function = static_cast<Float16::Function>(i.imm & 7u);
         const auto kind = (i.imm & 8u) ? OperandKind::Scalar : OperandKind::Vector;
         const Word mode = (i.imm >> 4) & 15u;
-        if (i.imm >= 256 || function > Float16::Function::Max || !vr(i.dst) || !vr(i.b) ||
+        if (i.imm >= 256 || function > Float16::Function::SubReverse || !vr(i.dst) || !vr(i.b) ||
             !OperandValid(kind, i.a))
             return Status::InvalidProgram;
         if (!active)

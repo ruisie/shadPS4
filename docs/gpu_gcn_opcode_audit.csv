@@ -445,7 +445,7 @@ V_CVT_PK_U16_U32,VOP2,48,VectorALU,,src/shader_recompiler/frontend/translate/vec
 V_CVT_PK_I16_I32,VOP2,49,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_ADD_F16,VOP2,50,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_SUB_F16,VOP2,51,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_SUBREV_F16,VOP2,52,,,,,
+V_SUBREV_F16,VOP2,52,,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MUL_F16,VOP2,53,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MAX_F16,VOP2,57,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MIN_F16,VOP2,58,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,

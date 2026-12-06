@@ -182,6 +182,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_ADD_F16:
         return V_ADD_F16(inst);
     case Opcode::V_SUB_F16:
+    case Opcode::V_SUBREV_F16:
         return V_SUB_F16(inst);
     case Opcode::V_MUL_F16:
         return V_MUL_F16(inst);
@@ -994,8 +995,9 @@ void Translator::V_ADD_F16(const GcnInst& inst) {
 }
 
 void Translator::V_SUB_F16(const GcnInst& inst) {
-    const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
-    const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
+    const bool reverse = inst.opcode == Opcode::V_SUBREV_F16;
+    const auto src0 = GetSrc16<IR::F32>(inst.src[reverse ? 1 : 0]);
+    const auto src1 = GetSrc16<IR::F32>(inst.src[reverse ? 0 : 1]);
 
     const auto result = ir.FPSub(src0, src1);
 

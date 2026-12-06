@@ -17,7 +17,7 @@ enum class Rounding : Word {
     TowardZero,
 };
 
-enum class Function : Word { Add, Sub, Mul, Min, Max };
+enum class Function : Word { Add, Sub, Mul, Min, Max, SubReverse };
 
 constexpr Word Sign = 0x8000u;
 constexpr Word Infinity = 0x7c00u;
@@ -122,6 +122,8 @@ constexpr Word Evaluate(Function function, Word a, Word b, Word mode) {
         return Add(a, b, mode);
     case Function::Sub:
         return Add(a, b ^ Sign, mode);
+    case Function::SubReverse:
+        return Add(b, a ^ Sign, mode);
     case Function::Mul:
         return Mul(a, b, mode);
     case Function::Min:
