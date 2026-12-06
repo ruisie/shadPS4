@@ -236,7 +236,18 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
             LoadBufferFormat(ir, inst.Arg(0), IR::U32{inst.Arg(1)}, flags, format_info);
         inst.ReplaceUsesWithAndRemove(interpreted);
     } else if (IsBufferFormatStore(inst)) {
+        const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+        const bool at_begin = point == block.begin();
+        const auto previous = at_begin ? block.end() : std::prev(point);
+        const auto predicate = inst.Arg(inst.NumArgs() - 1);
         StoreBufferFormat(ir, inst.Arg(0), IR::U32{inst.Arg(1)}, inst.Arg(2), flags, format_info);
+        // Lowered raw writes inherit the original conditional descriptor
+        // selection. Packing/conversion itself has no guest side effects.
+        for (auto it = at_begin ? block.begin() : std::next(previous); it != point; ++it) {
+            if (IR::HasResourcePredicate(it->GetOpcode())) {
+                it->SetArg(it->NumArgs() - 1, predicate);
+            }
+        }
         inst.Invalidate();
     }
 }
