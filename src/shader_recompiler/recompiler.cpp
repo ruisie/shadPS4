@@ -107,7 +107,9 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         program.blocks.push_back(ir_block);
     }
     translator.EmitPrologue(program.blocks.front());
-    ASSERT_MSG(!program.info.translation_failed, "Shader translation has failed");
+    if (program.info.translation_failed) {
+        return;
+    }
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
         if (block.branch_true) {
@@ -244,6 +246,9 @@ void PrepareDecodedProgram(PreparedProgram& prepared, Pools& pools,
     auto& info = program.info;
     pools.ReleaseContents();
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
+    if (info.translation_failed) {
+        return;
+    }
 
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
     // it with expensive discard in PS.
@@ -297,6 +302,9 @@ IR::Program FinishProgram(PreparedProgram& prepared, Pools& pools,
     auto& program = prepared.program;
     auto& cfg = *prepared.cfg;
     auto& info = program.info;
+    if (info.translation_failed) {
+        return std::move(program);
+    }
     Shader::Optimization::LowerBufferFormatToRaw(program);
     Shader::Optimization::SharedMemorySimplifyPass(program, profile);
     Shader::Optimization::SharedMemoryToStoragePass(program, runtime_info, profile);
@@ -324,6 +332,9 @@ IR::Program FinishProgram(PreparedProgram& prepared, Pools& pools,
     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
     Shader::Optimization::DeadCodeEliminationPass(program);
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
+    if (info.translation_failed) {
+        return std::move(program);
+    }
     Shader::Optimization::LowerHardwareIntrinsics(program);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::DeadCodeEliminationPass(program);
