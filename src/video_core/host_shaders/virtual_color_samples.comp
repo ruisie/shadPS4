@@ -4,7 +4,9 @@
 #version 450
 
 layout(local_size_x = 64) in;
-#if RAW_COLOR_BITS == 16
+#if defined(PACKED_COLOR)
+layout(set = 0, binding = 0, r32ui) uniform uimage2DMS target;
+#elif RAW_COLOR_BITS == 16
 layout(set = 0, binding = 0, rgba16ui) uniform uimage2DMS target;
 #elif RAW_COLOR_BITS == 32
 layout(set = 0, binding = 0, rgba32ui) uniform uimage2DMS target;
@@ -29,7 +31,12 @@ void main() {
                            params.origin_y + pixel / params.width);
     for (uint s = 0; s < params.samples; ++s) {
         uint index = pixel * params.samples + s;
-#if RAW_COLOR_BITS == 16
+#if defined(PACKED_COLOR)
+        if (params.upload != 0u)
+            imageStore(target, position, int(s), uvec4(colors[index], 0u, 0u, 0u));
+        else
+            colors[index] = imageLoad(target, position, int(s)).r;
+#elif RAW_COLOR_BITS == 16
         uint first = index * 2u;
         if (params.upload != 0u) {
             uint rg = colors[first], ba = colors[first + 1u];
