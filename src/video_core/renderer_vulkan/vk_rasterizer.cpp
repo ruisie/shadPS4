@@ -1591,7 +1591,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!(program.image_mask & (1u << slot)))
                 continue;
             const u32 sgpr = slot * 4;
-            const auto descriptor = prologue->Descriptor<8>(sgpr);
+            const auto descriptor = prologue->ImageDescriptor(sgpr);
             if (!descriptor)
                 return false;
             const auto sharp = std::bit_cast<AmdGpu::Image>(*descriptor);
@@ -2386,12 +2386,52 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         })) {
         return false;
     }
+    if (indirect_address) {
+        // Fetch GPU-visible arguments only after static admission. Never
+        // infer the dimensions from stale CPU memory or modify guest registers.
+        Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+        if (!IsMapped(indirect_address, sizeof(dimensions))) {
+            return false;
+        }
+        auto& pool = runtime.GetStagingPool();
+        const auto args =
+            pool.Request(sizeof(dimensions), VideoCore::MemoryType::HostCached, 4, true);
+        struct ReleaseArgs {
+            StagingBufferPool& pool;
+            StagingBufferRef ref;
+            ~ReleaseArgs() {
+                pool.FreeDeferred(ref);
+            }
+        } release_args{pool, args};
+        if (!args.mapped) {
+            return false;
+        }
+        const auto [source, source_offset] = buffer_cache.ObtainBuffer(
+            indirect_address, sizeof(dimensions), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+        const vk::BufferCopy copy{
+            .srcOffset = source_offset, .dstOffset = args.offset, .size = sizeof(dimensions)};
+        runtime.CopyBuffer(source, args.buffer, std::span{&copy, 1});
+        const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+        const vk::DependencyInfo dependency{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+        scheduler.CommandBuffer().pipelineBarrier2(dependency);
+        scheduler.Finish();
+        args.Invalidate();
+        std::memcpy(dimensions.data(), args.mapped, sizeof(dimensions));
+        if (!dimensions[0] || !dimensions[1] || !dimensions[2]) {
+            // A zero-dimensional indirect dispatch has no invocations.
+            DebugState.IncDispatch();
+            return true;
+        }
+    }
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
-    auto prologue = V::DiscoverResourcePrologue(
-        compiled.code, user_data, [&](VAddr address, std::span<u32> words) {
-            return ReadVirtualShaderMemory(address, words);
-        });
-    if (!prologue || !prologue->CompleteBuffers(compiled.buffer_mask, compiled.write_buffer_mask))
+    const auto prologue = V::DiscoverComputeResources(
+        compiled.code, user_data, cs.settings.tgid_enable, dimensions, compiled.buffer_mask,
+        compiled.write_buffer_mask, compiled.image_mask,
+        [&](VAddr address, std::span<u32> words) { return ReadVirtualShaderMemory(address, words); });
+    if (!prologue)
         return false;
     struct Resource {
         G::RawBinding binding;
@@ -2484,7 +2524,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
         if (!(compiled.image_mask & (1u << slot)))
             continue;
         const u32 sgpr = slot * 4;
-        const auto words = prologue->Descriptor<8>(sgpr);
+        const auto words = prologue->ImageDescriptor(sgpr);
         if (!words)
             return false;
         const auto sharp = std::bit_cast<AmdGpu::Image>(*words);
@@ -2589,46 +2629,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address) {
     const auto& code_words = virtual_compute_code->packed;
     if (!group_words || code_words.empty()) {
         return false;
-    }
-    if (indirect_address) {
-        // Fetch GPU-visible arguments only after static admission. Never
-        // infer the dimensions from stale CPU memory or modify guest registers.
-        Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-        if (!IsMapped(indirect_address, sizeof(dimensions))) {
-            return false;
-        }
-        auto& pool = runtime.GetStagingPool();
-        const auto args =
-            pool.Request(sizeof(dimensions), VideoCore::MemoryType::HostCached, 4, true);
-        struct ReleaseArgs {
-            StagingBufferPool& pool;
-            StagingBufferRef ref;
-            ~ReleaseArgs() {
-                pool.FreeDeferred(ref);
-            }
-        } release_args{pool, args};
-        if (!args.mapped) {
-            return false;
-        }
-        const auto [source, source_offset] = buffer_cache.ObtainBuffer(
-            indirect_address, sizeof(dimensions), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-        const vk::BufferCopy copy{
-            .srcOffset = source_offset, .dstOffset = args.offset, .size = sizeof(dimensions)};
-        runtime.CopyBuffer(source, args.buffer, std::span{&copy, 1});
-        const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
-        const vk::DependencyInfo dependency{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
-        scheduler.CommandBuffer().pipelineBarrier2(dependency);
-        scheduler.Finish();
-        args.Invalidate();
-        std::memcpy(dimensions.data(), args.mapped, sizeof(dimensions));
-        if (!dimensions[0] || !dimensions[1] || !dimensions[2]) {
-            // A zero-dimensional indirect dispatch has no invocations.
-            DebugState.IncDispatch();
-            return true;
-        }
     }
     // The memory ceiling now bounds a batch rather than the guest dispatch.
     const auto batches =

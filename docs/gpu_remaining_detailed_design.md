@@ -561,6 +561,14 @@ without aliasing their storage. Complete discovery tracks writes per
 descriptor. Partial discovery keeps conservative slot-level write tracking,
 and both executors reject mutations of read-only snapshots.
 
+If uniform discovery stops and the dispatch supplies workgroup IDs, replay
+the scalar prefix for each distinct enabled ID tuple within the raw table
+budget. Seed those registers with the same layout as GPU execution. Combine
+the resulting buffer descriptors and coalesce the bytes read during
+discovery. The renderer reads indirect dispatch dimensions through the
+GPU-visible buffer before this step. Images capture the descriptor at its
+use site and require one consistent descriptor per slot across the dispatch.
+
 Compute merges constant reads with overlapping raw snapshots and rejects a
 merged range containing writes. It compares the data used during discovery
 with the private GPU snapshot before committing any writes. Experimental Draw

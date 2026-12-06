@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_wave_gpu_abi.h"
 
 namespace Shader::Virtual {
@@ -18,6 +19,28 @@ struct ScalarMemorySnapshot {
     }
 };
 
+inline bool CaptureScalarWords(std::map<Mask, Word>& captured, Mask address,
+                               std::span<const Word> words) {
+    for (const auto value : words) {
+        const auto [entry, inserted] = captured.try_emplace(address, value);
+        if (!inserted && entry->second != value)
+            return false;
+        address += sizeof(Word);
+    }
+    return true;
+}
+
+inline std::vector<ScalarMemorySnapshot> PackScalarSnapshots(const std::map<Mask, Word>& captured) {
+    std::vector<ScalarMemorySnapshot> memory;
+    for (const auto& [address, value] : captured) {
+        if (memory.empty() ||
+            memory.back().address + memory.back().words.size() * sizeof(Word) != address)
+            memory.push_back({address, {}});
+        memory.back().words.push_back(value);
+    }
+    return memory;
+}
+
 struct ResourcePrologue {
     struct BufferBinding {
         Word sgpr;
@@ -27,6 +50,7 @@ struct ResourcePrologue {
 
     std::array<Word, ScalarRegisters> sgpr;
     std::array<bool, ScalarRegisters> defined;
+    std::array<std::optional<std::array<Word, 8>>, ScalarRegisters / 4> images{};
     std::vector<BufferBinding> buffers;
     std::vector<ScalarMemorySnapshot> memory;
     bool reached_end{};
@@ -76,9 +100,10 @@ struct ResourcePrologue {
         return result;
     }
 
-    template <std::size_t N>
-    std::optional<std::array<Word, N>> Descriptor(Word base) const {
-        return ReadRegisters<N>(sgpr, defined, base);
+    std::optional<std::array<Word, 8>> ImageDescriptor(Word base) const {
+        if (base <= ScalarRegisters - 8 && base % 4 == 0 && images[base / 4])
+            return images[base / 4];
+        return ReadRegisters<8>(sgpr, defined, base);
     }
 };
 
@@ -184,6 +209,19 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             result.reached_end = true;
             break;
         }
+        if (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D ||
+            inst.op == Op::ImageAtomic2D) {
+            const auto descriptor = ResourcePrologue::ReadRegisters<8>(
+                wave.sgpr, wave.scalar_defined, inst.b);
+            if (!descriptor || inst.b % 4)
+                break;
+            auto& image = result.images[inst.b / 4];
+            if (image && *image != *descriptor)
+                return std::nullopt;
+            image = descriptor;
+            ++wave.pc;
+            continue;
+        }
         std::optional<std::array<Word, 4>> buffer;
         if (UsesRawBuffer(inst.op)) {
             buffer = ResourcePrologue::ReadRegisters<4>(wave.sgpr, wave.scalar_defined, inst.b);
@@ -222,27 +260,89 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             return std::nullopt;
         std::array<Word, 16> words;
         const auto requested = std::span{words}.first(read.width);
-        if (!read_memory(read.address, requested))
+        if (!read_memory(read.address, requested) ||
+            !CaptureScalarWords(captured, read.address, requested))
             return std::nullopt;
-        for (Word i = 0; i < read.width; ++i) {
-            const auto [it, inserted] = captured.try_emplace(read.address + i * sizeof(Word),
-                                                            words[i]);
-            if (!inserted && it->second != words[i])
-                return std::nullopt;
+        for (Word i = 0; i < read.width; ++i)
             wave.SetScalar(inst.dst + i, words[i]);
-        }
         ++wave.pc;
     }
     result.sgpr = wave.sgpr;
     result.defined = wave.scalar_defined;
-    for (const auto& [address, value] : captured) {
-        if (result.memory.empty() ||
-            result.memory.back().address + result.memory.back().words.size() * sizeof(Word) !=
-                address)
-            result.memory.push_back({address, {}});
-        result.memory.back().words.push_back(value);
-    }
+    result.memory = PackScalarSnapshots(captured);
     return result;
+}
+
+template <typename ReadMemory>
+std::optional<ResourcePrologue> DiscoverComputeResources(
+    std::span<const Instruction> code, std::span<const Word> user_data, Word enabled_group_ids,
+    const std::array<Word, 3>& dimensions, Word buffer_mask, Word write_mask, Word image_mask,
+    ReadMemory read_memory) {
+    auto uniform = DiscoverResourcePrologue(code, user_data, read_memory);
+    if (!uniform)
+        return std::nullopt;
+    std::array<Word, 3> groups{1, 1, 1};
+    Word variants = 1;
+    if (!uniform->reached_end && enabled_group_ids) {
+        for (Word axis = 0; axis < 3; ++axis) {
+            if (enabled_group_ids & (1u << axis)) {
+                groups[axis] = dimensions[axis];
+                if (!groups[axis] || groups[axis] > Gpu::MaxRawBuffers / variants) {
+                    if (!uniform->CompleteBuffers(buffer_mask, write_mask))
+                        return std::nullopt;
+                    return uniform;
+                }
+                variants *= groups[axis];
+            }
+        }
+    } else {
+        if (!uniform->CompleteBuffers(buffer_mask, write_mask))
+            return std::nullopt;
+        return uniform;
+    }
+
+    std::map<Mask, Word> captured;
+    const auto read_once = [&](Mask address, std::span<Word> words) {
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            const auto value = captured.find(address + i * sizeof(Word));
+            if (value == captured.end()) {
+                if (!read_memory(address, words))
+                    return false;
+                return CaptureScalarWords(captured, address, words);
+            }
+            words[i] = value->second;
+        }
+        return true;
+    };
+    for (const auto& memory : uniform->memory) {
+        if (!CaptureScalarWords(captured, memory.address, memory.words))
+            return std::nullopt;
+    }
+    std::optional<ResourcePrologue> combined;
+    for (Word group = 0; group < variants; ++group) {
+        const Word yz = group / groups[0];
+        const auto inputs = PrepareComputeScalars(
+            user_data, enabled_group_ids, {group % groups[0], yz % groups[1], yz / groups[1]});
+        if (!inputs)
+            return std::nullopt;
+        auto discovered = DiscoverResourcePrologue(code, inputs->Values(), read_once);
+        if (!discovered || !discovered->CompleteBuffers(buffer_mask, write_mask))
+            return std::nullopt;
+        if (!combined) {
+            combined = std::move(discovered);
+            continue;
+        }
+        for (Word slots = image_mask; slots; slots &= slots - 1) {
+            const Word sgpr = std::countr_zero(slots) * 4;
+            if (combined->ImageDescriptor(sgpr) != discovered->ImageDescriptor(sgpr))
+                return std::nullopt;
+        }
+        for (const auto& binding : discovered->buffers)
+            if (!combined->CaptureBuffer(binding))
+                return std::nullopt;
+    }
+    combined->memory = PackScalarSnapshots(captured);
+    return combined;
 }
 
 } // namespace Shader::Virtual

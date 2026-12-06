@@ -58,13 +58,37 @@ struct ComputeInputs {
     LdsMode lds_mode = LdsMode::Reference;
 };
 
+struct ComputeScalarInputs {
+    std::array<Word, 19> words{};
+    Word count{};
+
+    std::span<const Word> Values() const {
+        return std::span{words}.first(count);
+    }
+};
+
+inline std::optional<ComputeScalarInputs> PrepareComputeScalars(
+    std::span<const Word> user_data, Word enabled_group_ids, const std::array<Word, 3>& group_id) {
+    if (user_data.size() > 16 || (enabled_group_ids & ~7u))
+        return std::nullopt;
+    ComputeScalarInputs inputs;
+    std::ranges::copy(user_data, inputs.words.begin());
+    inputs.count = static_cast<Word>(user_data.size());
+    for (Word axis = 0; axis < 3; ++axis) {
+        if (enabled_group_ids & (1u << axis))
+            inputs.words[inputs.count++] = group_id[axis];
+    }
+    return inputs;
+}
+
 // GCN compute prologue, matching the existing translator's SGPR/VGPR layout.
 // No graphics-stage placement assumptions are used here.
 inline std::optional<WorkgroupState> PrepareCompute(const ComputeInputs& input) {
     const auto layout =
         LogicalWaveLayout::Make(input.local_size[0], input.local_size[1], input.local_size[2]);
+    const auto scalar = PrepareComputeScalars(input.user_data, input.enabled_group_ids, input.group_id);
     if (!layout || layout->invocations > WorkgroupState::MaxInvocations ||
-        input.user_data.size() > 16 || (input.enabled_group_ids & ~7u)) {
+        !scalar) {
         return std::nullopt;
     }
     WorkgroupState group(layout->invocations, input.lds_bytes, input.lds_mode);
@@ -74,13 +98,8 @@ inline std::optional<WorkgroupState> PrepareCompute(const ComputeInputs& input) 
     for (Word w = 0; w < group.Waves().size(); ++w) {
         auto& wave = group.Waves()[w];
         Word sgpr = 0;
-        for (const Word value : input.user_data)
+        for (const Word value : scalar->Values())
             wave.SetScalar(sgpr++, value);
-        for (Word axis = 0; axis < 3; ++axis) {
-            if (input.enabled_group_ids & (1u << axis)) {
-                wave.SetScalar(sgpr++, input.group_id[axis]);
-            }
-        }
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(wave.valid & LaneBit(lane)))
                 continue;
