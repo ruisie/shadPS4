@@ -14,6 +14,7 @@
 #include "common/logging/log.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/reg.h"
+#include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 
 namespace Shader::Gcn {
@@ -26,14 +27,21 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_NARROW(inst, false);
     case Opcode::DS_WRITE_B8:
         return DS_NARROW(inst, true);
+    case Opcode::DS_READ_U16:
+    case Opcode::DS_WRITE_B16:
+        if (info.hw_stage == HwStage::Compute && !inst.control.ds.gds &&
+            !profile.supports_workgroup_explicit_memory_layout) {
+            return DS_NARROW(inst, inst.opcode == Opcode::DS_WRITE_B16);
+        }
+        break;
     case Opcode::DS_NOP:
         return;
     case Opcode::DS_SWIZZLE_B32:
         return DS_SWIZZLE_B32(inst);
     default:
-        has_other_lds |= !inst.control.ds.gds;
         break;
     }
+    has_other_lds |= !inst.control.ds.gds;
     switch (inst.opcode) {
         // DS
     case Opcode::DS_ADD_U32:
@@ -899,11 +907,10 @@ void Translator::DS_NARROW(const GcnInst& inst, bool store) {
     const auto& address_operand = inst.src[0];
     const auto& data_operand = store ? inst.src[1] : inst.dst[0];
     const u32 allocated_vgprs = runtime_info.props.num_allocated_vgprs;
-    if (info.hw_stage != HwStage::Compute || inst.control.ds.gds ||
-        (size != 1 && size != 2) || (store && size != 1) ||
+    if (info.hw_stage != HwStage::Compute || inst.control.ds.gds || (size != 1 && size != 2) ||
         address_operand.field != OperandField::VectorGPR ||
-        data_operand.field != OperandField::VectorGPR ||
-        address_operand.code >= allocated_vgprs || data_operand.code >= allocated_vgprs) {
+        data_operand.field != OperandField::VectorGPR || address_operand.code >= allocated_vgprs ||
+        data_operand.code >= allocated_vgprs) {
         return LogMissingOpcode(inst);
     }
     const u32 offset = (u32(inst.control.ds.offset1) << 8u) | u32(inst.control.ds.offset0);

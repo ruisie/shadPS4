@@ -657,7 +657,9 @@ separate handling. GDS and graphics retain separate execution contracts.
 
 Compute B8 stores and I8/U8/I16 loads use a proven effective address,
 including natural alignment, M0, and the workgroup's LDS allocation. The
-entire host dword must fit in both bounds. With one invocation the translator
+entire host dword must fit in both bounds. B16 stores and U16 loads use
+the same proof when the host lacks the explicit 16-bit workgroup layout.
+With one invocation the translator
 uses a typed U32 load and bitfield extraction or insertion.
 
 With multiple invocations, the restricted packed path requires every LDS

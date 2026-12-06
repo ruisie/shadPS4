@@ -526,7 +526,9 @@ See [Sea Islands LDS indexed access instructions](https://www.amd.com/content/da
 Native Compute lowers `DS_WRITE_B8`, `DS_READ_I8`, `DS_READ_U8` and
 `DS_READ_I16` using U32 shared memory and bitfield operations. Admission
 requires a proven aligned address and M0, and a complete backing dword
-within the guest allocation and bound. Single-invocation workgroups can
+within the guest allocation and bound. On profiles without explicit
+workgroup memory layout, `DS_WRITE_B16` and `DS_READ_U16` also use this
+validated path. Single-invocation workgroups can
 use normal U32 loads and stores. Multiple invocations can use packed U32
 atomics when each written byte is private to a single invocation across
 all LDS sites and all LDS accesses participate. Multi-invocation

@@ -1410,8 +1410,20 @@ TEST(NativeShaderAdmission, LdsNarrowAddresses) {
 
 TEST(NativeShaderAdmission, LdsPackedSubwordOwnership) {
     using namespace Shader;
-    for (const bool cross_lane_read : {false, true}) {
-        SCOPED_TRACE(cross_lane_read);
+    struct Case {
+        OpcodeDS store;
+        OpcodeDS load;
+        SOperand9 shift;
+        u32 load_offset;
+    };
+    const std::array cases{
+        Case{OpcodeDS::DS_WRITE_B8, OpcodeDS::DS_READ_U8, SOperand9::Const0, 0},
+        Case{OpcodeDS::DS_WRITE_B8, OpcodeDS::DS_READ_U8, SOperand9::Const0, 1},
+        Case{OpcodeDS::DS_WRITE_B16, OpcodeDS::DS_READ_U16, SOperand9::Const1, 0},
+        Case{OpcodeDS::DS_WRITE_B16, OpcodeDS::DS_READ_U16, SOperand9::Const1, 2},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.load_offset);
         Info info{};
         info.hw_stage = HwStage::Compute;
         info.sw_stage = SwStage::Compute;
@@ -1419,17 +1431,17 @@ TEST(NativeShaderAdmission, LdsPackedSubwordOwnership) {
         runtime.Initialize(HwStage::Compute, SwStage::Compute);
         runtime.props.num_allocated_vgprs = 16;
         runtime.hw.cs.workgroup_size = {2, 1, 1};
-        runtime.hw.cs.shared_memory_size = 4;
+        runtime.hw.cs.shared_memory_size = 8;
         const Profile profile{};
         Pools pools{};
         auto* block = pools.block_pool.Create(pools.inst_pool);
         Gcn::Translator translator(info, runtime, profile);
         translator.EmitPrologue(block);
         const std::array<u64, 4> raw{
-            SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::Const4).Get(),
-            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::V0).Get(),
-            EncodeDs(OpcodeDS::DS_WRITE_B8, 1, 0, 0),
-            EncodeDs(OpcodeDS::DS_READ_U8, 0, 8, cross_lane_read ? 1 : 0),
+            SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::Const8).Get(),
+            VOP2(OpcodeVOP2::V_LSHLREV_B32, VOperand8::V4, test.shift, VOperand8::V0).Get(),
+            EncodeDs(test.store, 1, 0, 0),
+            EncodeDs(test.load, 0, 8, test.load_offset),
         };
         Gcn::GcnDecodeContext decoder;
         for (const u64 value : raw) {
@@ -1438,8 +1450,8 @@ TEST(NativeShaderAdmission, LdsPackedSubwordOwnership) {
             translator.TranslateInstruction(decoder.decodeInstruction(slice));
         }
         translator.ValidateLdsAccesses(std::span{&block, 1});
-        EXPECT_EQ(info.translation_failed, cross_lane_read);
-        if (!cross_lane_read) {
+        EXPECT_EQ(info.translation_failed, test.load_offset != 0);
+        if (!test.load_offset) {
             const auto atomics =
                 std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
                     return inst.GetOpcode() == IR::Opcode::SharedAtomicAnd32 ||
