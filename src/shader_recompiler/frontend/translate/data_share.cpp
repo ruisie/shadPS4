@@ -956,6 +956,10 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
     const u8 offset1 = inst.control.ds.offset1;
     const IR::U32 src{GetSrc(inst.src[0])};
     if (offset1 & 0x80) {
+        if (offset0 == 0xe4) {
+            SetDst(inst.dst[0], src);
+            return;
+        }
         if (offset0 == 0x0 || offset0 == 0x55 || offset0 == 0xAA || offset0 == 0xFF) {
             SetDst(inst.dst[0], ir.QuadBroadcast(src, ir.Imm32(offset0 & 3)));
         } else {
@@ -967,10 +971,12 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
             SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, sel)));
         }
     } else {
-        const u8 and_mask = (offset0 & 0x1f) | (~u8{0} << 5);
+        const u8 and_mask = (offset0 & 0x1f) | 0xe0u;
         const u8 or_mask = (offset0 >> 5) | ((offset1 & 0x3) << 3);
         const u8 xor_mask = offset1 >> 2;
-        if (or_mask == 0u && and_mask == 255u) {
+        if (or_mask == 0u && and_mask == 255u && xor_mask == 0u) {
+            SetDst(inst.dst[0], src);
+        } else if (or_mask == 0u && and_mask == 255u) {
             SetDst(inst.dst[0], ir.ShuffleXor(src, ir.Imm32(xor_mask)));
         } else {
             const IR::U32 lane_id = ir.LaneId();

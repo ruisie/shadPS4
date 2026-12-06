@@ -228,6 +228,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         const bool float_alu = IsDwordFloatAlu(inst.opcode) &&
                                (inst.encoding == InstEncoding::VOP1 ||
                                 inst.encoding == InstEncoding::VOP2);
+        if (identity && !plain_move && !float_alu) {
+            auto lane_local = inst;
+            lane_local.src[0].dpp.reset();
+            lane_local.src[0].sdwa_sel = SdwaSelector::Dword;
+            lane_local.src[1].sdwa_sel = SdwaSelector::Dword;
+            lane_local.dst[0].sdwa_sel = SdwaSelector::Dword;
+            lane_local.dst[0].sdwa_dst = SdwaDstUnused::Pad;
+            if (TryEmitSdwaInteger(lane_local))
+                return;
+        }
         if (!identity || (!plain_move && !float_alu)) {
             info.requires_virtual_execution = true;
             return LogMissingOpcode(inst);
