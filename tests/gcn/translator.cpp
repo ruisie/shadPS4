@@ -94,6 +94,10 @@ static std::vector<u32> TranslateComputeToSpirv(std::span<const u64> raw_gcn_ins
         translator.TranslateInstruction(inst);
     }
     translator.TranslateInstruction(store_inst);
+    translator.ValidateLdsAccesses(program.blocks);
+    if (info.translation_failed) {
+        return {};
+    }
 
     Shader::Optimization::SsaRewritePass(program);
     Shader::Optimization::ResourceTrackingPassStub(program, profile);

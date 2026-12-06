@@ -61,6 +61,10 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
             ir_block->AddBranch(false_block);
         }
     }
+    translator.ValidateLdsAccesses(program.blocks);
+    if (program.info.translation_failed) {
+        return;
+    }
     program.post_order_blocks = Shader::IR::PostOrder(program.blocks.front());
 }
 

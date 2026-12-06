@@ -1223,8 +1223,11 @@ void Translator::EmitFetch(const GcnInst& inst) {
 
 void Translator::LogMissingOpcode(const GcnInst& inst) {
     LOG_ERROR(Render_Recompiler, "Cannot translate {} shader {:#x} at PC {:#x}: {} ({}){}",
-              info.hw_stage, info.pgm_hash, pc - inst.length, magic_enum::enum_name(inst.opcode),
-              u32(inst.opcode), inst.src[0].dpp ? " DPP" : inst.src[0].sdwa ? " SDWA" : "");
+              info.hw_stage, info.pgm_hash, pc >= inst.length ? pc - inst.length : 0,
+              magic_enum::enum_name(inst.opcode), u32(inst.opcode),
+              inst.src[0].dpp    ? " DPP"
+              : inst.src[0].sdwa ? " SDWA"
+                                 : "");
     info.translation_failed = true;
 }
 

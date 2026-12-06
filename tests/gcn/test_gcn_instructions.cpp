@@ -1158,11 +1158,6 @@ TEST_F(GcnTest, lds_wide_native_affine_admission) {
         const Profile profile{};
         Pools pools{};
         auto* block = pools.block_pool.Create(pools.inst_pool);
-        // Match production: the entry block is translated before its prologue.
-        Gcn::Block entry{};
-        entry.begin = 0;
-        entry.num_predecessors = 0;
-        block->cfg_block = &entry;
         Gcn::Translator translator(info, runtime, profile);
         std::vector<Gcn::GcnInst> decoded;
         Gcn::GcnDecodeContext decoder;
@@ -1180,12 +1175,17 @@ TEST_F(GcnTest, lds_wide_native_affine_admission) {
                             : (test.wide128 ? OpcodeDS::DS_READ_B128 : OpcodeDS::DS_READ_B96);
         append(EncodeDs(op, 8, 8, 0) | (test.gds ? (1u << 17) : 0u));
         translator.Translate(block, 0, IR::Condition::True, decoded);
-        EXPECT_EQ(info.translation_failed, !test.valid);
+        translator.EmitPrologue(block);
+        translator.ValidateLdsAccesses(std::span{&block, 1});
+        ASSERT_EQ(info.translation_failed, !test.valid);
+        if (!test.valid) {
+            continue;
+        }
         const auto count = std::ranges::count_if(block->Instructions(), [&](const IR::Inst& inst) {
             return inst.GetOpcode() == (test.store ? IR::Opcode::WriteSharedU32
                                                   : IR::Opcode::LoadSharedU32);
         });
-        EXPECT_EQ(count, test.valid ? (test.wide128 ? 4 : 3) : 0);
+        EXPECT_EQ(count, test.wide128 ? 4 : 3);
     }
 }
 
@@ -1348,19 +1348,23 @@ TEST_F(GcnTest, lds_native_narrow_admission) {
             Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
             translator.TranslateInstruction(decoder.decodeInstruction(slice));
         }
-        EXPECT_EQ(info.translation_failed, !test.valid);
+        translator.ValidateLdsAccesses(std::span{&block, 1});
+        ASSERT_EQ(info.translation_failed, !test.valid);
+        if (!test.valid) {
+            continue;
+        }
         const auto loads = std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
             return inst.GetOpcode() == IR::Opcode::LoadSharedU32;
         });
         const auto stores = std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
             return inst.GetOpcode() == IR::Opcode::WriteSharedU32;
         });
-        EXPECT_EQ(loads, test.valid ? 1 : 0);
-        EXPECT_EQ(stores, test.valid && test.op == OpcodeDS::DS_WRITE_B8 ? 1 : 0);
+        EXPECT_EQ(loads, 1);
+        EXPECT_EQ(stores, test.op == OpcodeDS::DS_WRITE_B8 ? 1 : 0);
     }
 }
 
-TEST_F(GcnTest, lds_wide_native_cfg_admission) {
+TEST(NativeShaderAdmission, LdsWideControlFlow) {
     using namespace Shader;
     // Definitions in the first block, address calculation in the second,
     // and the wide store in the third. M0 is copied through a scalar register.
@@ -1370,14 +1374,37 @@ TEST_F(GcnTest, lds_wide_native_cfg_admission) {
         VOP2(OpcodeVOP2::V_LSHLREV_B32, VOperand8::V4, SOperand9::Const4, VOperand8::V0).Get();
     constexpr u32 branch_next = 0xbf820000u;
     constexpr u32 branch_conditional = 0xbf840001u; // s_cbranch_scc0 +1
+    constexpr u32 branch_back = 0xbf84fffcu;        // back to the store
     constexpr u32 nop = 0xbf800000u;
     constexpr u32 end = 0xbf810000u;
     const u64 store = EncodeDs(OpcodeDS::DS_WRITE_B128, 8, 0, 0);
+    const u64 change_m0 = SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::Const4).Get();
+    struct Case {
+        bool join;
+        bool loop;
+        bool change_m0_in_join;
+        bool change_m0_in_loop;
+        bool valid;
+    };
+    const std::array cases{
+        Case{false, false, false, false, true}, Case{true, false, false, false, true},
+        Case{true, false, true, false, false},  Case{true, true, false, false, true},
+        Case{true, true, false, true, false},
+    };
 
-    for (bool join : {false, true}) {
-        SCOPED_TRACE(join);
-        const std::array<u64, 8> raw{mov_s0, mov_m0, branch_next, shift,
-                                     join ? branch_conditional : branch_next, nop, store, end};
+    for (u32 i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto& test = cases[i];
+        const std::array<u64, 10> raw{mov_s0,
+                                      mov_m0,
+                                      branch_next,
+                                      shift,
+                                      test.join ? branch_conditional : branch_next,
+                                      test.change_m0_in_join ? change_m0 : nop,
+                                      store,
+                                      test.change_m0_in_loop ? change_m0 : nop,
+                                      test.loop ? branch_back : nop,
+                                      end};
         Gcn::GcnDecodeContext decoder;
         std::vector<Gcn::GcnInst> decoded;
         for (u64 value : raw) {
@@ -1398,20 +1425,25 @@ TEST_F(GcnTest, lds_wide_native_cfg_admission) {
         const Profile profile{};
         Pools pools{};
         Gcn::Translator translator(info, runtime, profile);
-        size_t stores = 0;
+        std::vector<IR::Block*> ir_blocks;
         for (auto& block : cfg) {
             auto* ir_block = pools.block_pool.Create(pools.inst_pool);
             block.ir_block = ir_block;
-            ir_block->cfg_block = &block;
+            ir_blocks.push_back(ir_block);
             translator.Translate(ir_block, block.begin, block.cond,
                                  std::span{decoded}.subspan(block.begin_index,
                                                            block.end_index - block.begin_index + 1));
-            stores += std::ranges::count_if(ir_block->Instructions(), [](const IR::Inst& inst) {
-                return inst.GetOpcode() == IR::Opcode::WriteSharedU32;
-            });
         }
-        EXPECT_EQ(info.translation_failed, join);
-        EXPECT_EQ(stores, join ? 0u : 4u);
+        translator.EmitPrologue(ir_blocks.front());
+        for (auto& block : cfg) {
+            for (const auto* target : {block.branch_true, block.branch_false}) {
+                if (target) {
+                    block.ir_block->AddBranch(target->ir_block);
+                }
+            }
+        }
+        translator.ValidateLdsAccesses(ir_blocks);
+        EXPECT_EQ(info.translation_failed, !test.valid);
     }
 }
 

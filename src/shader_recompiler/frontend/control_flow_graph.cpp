@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
-#include <unordered_map>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
@@ -116,7 +115,6 @@ CFG::CFG(Common::ObjectPool<Block>& block_pool_, std::span<const GcnInst> inst_l
     LinkBlocks();
     SplitDivergenceScopes();
     RemoveUnreachableBlocks();
-    IdentifyLinearPredecessors();
 }
 
 void CFG::EmitLabels() {
@@ -383,32 +381,6 @@ void CFG::RemoveUnreachableBlocks() {
             it = blocks.erase(it);
         } else {
             it++;
-        }
-    }
-}
-
-void CFG::IdentifyLinearPredecessors() {
-    // Count actual edges after divergence splitting, rather than relying on
-    // the predecessor counters maintained during the initial graph build.
-    std::unordered_map<const Block*, const Block*> incoming;
-    for (const auto& source : blocks) {
-        for (const auto* target : {source.branch_true, source.branch_false}) {
-            if (!target) {
-                continue;
-            }
-            const auto [it, inserted] = incoming.try_emplace(target, &source);
-            if (!inserted) {
-                it->second = nullptr;
-            }
-        }
-    }
-    for (auto& target : blocks) {
-        const auto it = incoming.find(&target);
-        const auto* source = it != incoming.end() ? it->second : nullptr;
-        // Never propagate from a conditional edge, a join or a backedge.
-        if (source && source->begin < target.begin && source->cond == IR::Condition::True &&
-            source->branch_true == &target && !source->branch_false) {
-            target.linear_predecessor = source;
         }
     }
 }

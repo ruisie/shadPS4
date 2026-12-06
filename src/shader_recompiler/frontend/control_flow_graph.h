@@ -47,8 +47,6 @@ struct Block : Hook {
     EndClass end_class{};
     Block* branch_true{};
     Block* branch_false{};
-    // Unique earlier unconditional predecessor, if any, in the final CFG.
-    const Block* linear_predecessor{};
     IR::Block* ir_block{};
     bool is_dummy{};
 };
@@ -76,7 +74,6 @@ private:
     void LinkBlocks();
     void SplitDivergenceScopes();
     void RemoveUnreachableBlocks();
-    void IdentifyLinearPredecessors();
 
     void AddLabel(Label address) {
         const auto it = std::ranges::find(labels, address);

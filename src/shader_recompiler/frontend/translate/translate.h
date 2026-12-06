@@ -5,6 +5,7 @@
 
 #include <span>
 #include <unordered_map>
+#include <vector>
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/frontend/instruction.h"
 #include "shader_recompiler/info.h"
@@ -69,6 +70,7 @@ public:
     void Translate(IR::Block* block, u32 pc, IR::Condition cond,
                    std::span<const GcnInst> inst_list);
     void TranslateInstruction(const GcnInst& inst);
+    void ValidateLdsAccesses(std::span<IR::Block* const> blocks);
 
     // Instruction categories
     void EmitPrologue(IR::Block* first_block);
@@ -403,6 +405,15 @@ private:
 
     IR::VectorReg GetScratchVgpr(u32 offset);
 
+    struct LdsAccess {
+        const IR::Inst* address;
+        Opcode opcode;
+        u32 pc;
+        u32 offset;
+        u32 size;
+        bool store;
+    };
+
 private:
     IR::IREmitter ir;
     Info& info;
@@ -410,6 +421,7 @@ private:
     const Profile& profile;
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
+    std::vector<LdsAccess> lds_accesses;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     FetchShaderData fetch_data{};
     bool opcode_missing = false;
