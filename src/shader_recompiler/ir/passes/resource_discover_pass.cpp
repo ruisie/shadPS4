@@ -370,7 +370,8 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
 
     MarkReadConstBufferSharpSources(tsharp);
 
-    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw) {
+    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw &&
+        inst.GetOpcode() != IR::Opcode::ImageQueryLodRaw) {
         return;
     }
 
@@ -761,8 +762,9 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     const auto op = inst.GetOpcode();
     const bool effect = IR::HasResourcePredicate(op);
     const bool buffer = IsSelectableBufferLoad(inst) || IsBufferStore(inst) || IsBufferAtomic(inst);
+    const bool sampled = op == IR::Opcode::ImageSampleRaw || op == IR::Opcode::ImageQueryLodRaw;
     const bool image = op == IR::Opcode::ImageRead || op == IR::Opcode::ImageQueryDimensions ||
-                       op == IR::Opcode::ImageSampleRaw || op == IR::Opcode::ImageQueryLod ||
+                       sampled ||
                        op == IR::Opcode::ImageWrite || IsImageAtomicInstruction(inst);
     if (!buffer && !image) {
         return;
@@ -796,7 +798,7 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
         }
     } else if (!add_tuple(handle->Arg(0).TryInst()) ||
                (has_high && !add_tuple(handle->Arg(1).TryInst())) ||
-               (op == IR::Opcode::ImageSampleRaw && !add_tuple(inst.Arg(1).TryInst()))) {
+               (sampled && !add_tuple(inst.Arg(1).TryInst()))) {
         return;
     }
     DescriptorAlternatives plan{tuple_count * 4};
@@ -873,7 +875,7 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
                 image_handle->SetArg(1, values[1]);
             }
             access->SetArg(0, IR::Value{image_handle});
-            if (op == IR::Opcode::ImageSampleRaw) {
+            if (sampled) {
                 access->SetArg(1, values[has_high ? 2 : 1]);
             }
         }
