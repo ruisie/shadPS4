@@ -1063,9 +1063,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring);
     const auto fs = compile(regs.ps_program, true);
-    const bool fragment_lds = std::ranges::any_of(fs.code, [](const auto& inst) {
-        return inst.op == V::Op::LdsRead32 || inst.op == V::Op::LdsWrite32;
-    });
+    const bool fragment_lds = std::ranges::any_of(fs.code, V::IsLanePrivateLdsAccess);
     const u32 fragment_lds_units = regs.ps_program.settings.ps_extra_lds_size;
     if (fragment_lds && (!fragment_lds_units || fragment_lds_units > 127 || regs.num_interp))
         return false;

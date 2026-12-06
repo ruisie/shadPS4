@@ -232,6 +232,12 @@ enum class LdsMode {
     FragmentLanePrivate,
 };
 
+inline bool IsLanePrivateLdsAccess(const Instruction& inst) {
+    return inst.op == Op::LdsRead32 || inst.op == Op::LdsWrite32 ||
+           (inst.op == Op::LdsWideAccess && (inst.imm & (1u << 16)) &&
+            ((inst.imm >> 17) & 3u) < 2);
+}
+
 class WorkgroupState {
 public:
     static constexpr unsigned MaxInvocations = 1024;
@@ -416,7 +422,7 @@ public:
                 break;
             }
             case Op::LdsWideAccess: {
-                if (HasLanePrivateLds())
+                if (HasLanePrivateLds() && !IsLanePrivateLdsAccess(inst))
                     return Status::InvalidProgram;
                 const auto status = StepLdsWide(wave, inst);
                 if (status != Status::Advanced)
@@ -1579,6 +1585,10 @@ private:
         return Status::Advanced;
     }
 
+    Word LdsStateForLane(Word lane) const {
+        return 15u | (HasLanePrivateLds() ? (lane + 1u) << 4u : 0u);
+    }
+
     std::optional<std::size_t> LdsByteLimit(const WaveState& wave) const {
         const auto allocation = lds.size() * sizeof(Word);
         if (!UsesGuestLdsBound() || !wave.exec)
@@ -1719,6 +1729,7 @@ private:
         const Word width = (flags & (1u << 16)) ? 2u : 1u;
         const Word kind = (flags >> 17) & 3u;
         const bool read = kind == 0, atom = kind == 2;
+        const bool lane_private = HasLanePrivateLds();
         const bool rtn = (flags & (1u << 19)) != 0;
         const auto fn = static_cast<AtomicFunction>((flags >> 20) & 15u);
         const bool cmp = atom && fn == AtomicFunction::CmpSwap;
@@ -1753,9 +1764,14 @@ private:
             if (address % (width * 4u) || address + width * 4u > *byte_limit)
                 return Status::MemoryFault;
             addresses[lane] = static_cast<std::size_t>(address / 4u);
-            for (Word k = 0; k < width; ++k)
-                if ((read || atom) && defined[addresses[lane] + k] != 15)
+            const Word expected = LdsStateForLane(lane);
+            for (Word k = 0; k < width; ++k) {
+                const Word state = defined[addresses[lane] + k];
+                if (lane_private && state && state != expected)
+                    return Status::MemoryFault;
+                if ((read || atom) && state != expected)
                     return Status::UndefinedInput;
+            }
             if (!read)
                 values[lane] = get(inst.b, lane);
             if (cmp)
@@ -1766,7 +1782,7 @@ private:
                 if (active & LaneBit(i)) {
                     for (Word j = 0; j < i; ++j)
                         if ((active & LaneBit(j)) && addresses[i] == addresses[j] &&
-                            values[i] != values[j])
+                            (lane_private || values[i] != values[j]))
                             return Status::ConflictingWrites;
                 }
         }
@@ -1784,7 +1800,7 @@ private:
                          : values[lane];
                 for (Word k = 0; k < width; ++k) {
                     lds[at + k] = static_cast<Word>(value >> (k * 32));
-                    defined[at + k] = 15;
+                    defined[at + k] = LdsStateForLane(lane);
                 }
             }
             if (read || rtn)
@@ -1816,9 +1832,6 @@ private:
             return Status::UndefinedInput;
         std::array<std::size_t, Width> addresses{};
         std::array<Word, Width> data{};
-        const auto state_for_lane = [&](Word lane) {
-            return 15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
-        };
         // Validate every active lane and snapshot all operands before writing
         // any memory or aliased destination register.
         for (unsigned lane = 0; lane < Width; ++lane) {
@@ -1831,9 +1844,10 @@ private:
             }
             addresses[lane] = static_cast<std::size_t>(byte_address / sizeof(Word));
             const Word state = defined[addresses[lane]];
-            if (lane_private_lds && state && state != state_for_lane(lane))
+            const Word expected = LdsStateForLane(lane);
+            if (lane_private_lds && state && state != expected)
                 return Status::MemoryFault;
-            if ((read || atomic) && state != state_for_lane(lane))
+            if ((read || atomic) && state != expected)
                 return Status::UndefinedInput;
             if (!read) {
                 data[lane] = wave.vgpr[inst.b][lane];
@@ -1865,7 +1879,7 @@ private:
                 wave.SetVector(inst.dst, lane, previous);
             } else {
                 lds[address] = data[lane];
-                defined[address] = state_for_lane(lane);
+                defined[address] = LdsStateForLane(lane);
             }
         }
         ++wave.pc;

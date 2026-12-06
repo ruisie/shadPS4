@@ -417,6 +417,11 @@ storage require fallback.
 See [CIK pixel-shader resource registers](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf#page=180)
 and [Sea Islands LDS indexed accesses](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=93).
 
+ABI 82 also admits aligned `DS_READ_B64` and `DS_WRITE_B64` in this
+fragment profile. Both dwords must pass the same M0, allocation and owner
+checks before writes are published. Atomics, multi-address operations
+and other widths still require fallback.
+
 ABI 76 applies the guest's M0 bound to normal virtual Compute dispatches as
 well. The CPU, sequential Vulkan, and cooperative Vulkan paths check all
 active LDS byte spans against the allocation and the low 16 bits of M0.

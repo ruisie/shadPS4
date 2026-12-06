@@ -142,6 +142,10 @@ bool lds_byte_limit(uint base, uvec2 mask, out uint limit) {
     return true;
 }
 
+uint lds_state_for_lane(uint lane) {
+    return 15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
+}
+
 uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool read = op == LDS_READ;
     bool is_atomic = op == LDS_ADD;
@@ -164,7 +168,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
         if ((addr & 3u) != 0u || addr / 4u >= byte_limit / 4u) return MEMORY_FAULT;
         addresses[lane] = addr >> 2u;
         uint state = words[lds_base + params.lds_words + addresses[lane]];
-        uint expected = 15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
+        uint expected = lds_state_for_lane(lane);
         if (lane_private_lds && state != 0u && state != expected) return MEMORY_FAULT;
         if ((read || is_atomic) && state != expected) return UNDEFINED_INPUT;
         if (!read) values[lane] = read_v(base, b, lane);
@@ -191,7 +195,7 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
         } else {
             words[address] = values[lane];
             words[address + params.lds_words] =
-                15u | (lane_private_lds ? (lane + 1u) << 4u : 0u);
+                lds_state_for_lane(lane);
         }
     }
     return ADVANCED;
@@ -322,7 +326,8 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
     bool cmp=atom&&fn==1u;
-    if(imm.y!=0u||kind>2u||(atom?fn>13u:(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
+    if(imm.y!=0u||kind>2u||(lane_private_lds&&(width!=2u||kind>=2u))||
+       (atom?fn>13u:(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
     if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
@@ -353,16 +358,18 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
            width*4u>byte_limit-address)return MEMORY_FAULT;
         addresses[lane]=address/4u;
         values[lane]=uvec2(0u);comparisons[lane]=uvec2(0u);
+        uint expected = lds_state_for_lane(lane);
         for(uint k=0u;k<width;++k) {
-            if((read||atom)&&words[lds_base+params.lds_words+addresses[lane]+k]!=15u)
-                return UNDEFINED_INPUT;
+            uint state = words[lds_base + params.lds_words + addresses[lane] + k];
+            if (lane_private_lds && state != 0u && state != expected) return MEMORY_FAULT;
+            if ((read || atom) && state != expected) return UNDEFINED_INPUT;
             if(!read)values[lane][k]=read_v(base,b+k,lane);
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
         }
     }
     if(!read&&!atom)for(uint i=0u;i<64u;++i)if(lane_set(mask,i)) {
         for(uint j=0u;j<i;++j)if(lane_set(mask,j)&&addresses[i]==addresses[j]&&
-           any(notEqual(values[i],values[j])))return CONFLICTING_WRITES;
+           (lane_private_lds||any(notEqual(values[i],values[j]))))return CONFLICTING_WRITES;
     }
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(mask,lane))continue;
@@ -373,7 +380,8 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             if(atom)value=width==2u?atomic_pair(fn,old,value,comparisons[lane]):
                                       uvec2(atomic_value(fn,old.x,value.x,comparisons[lane].x),0u);
             for(uint k=0u;k<width;++k) {
-                words[at+k]=value[k];words[at+params.lds_words+k]=15u;
+                words[at+k] = value[k];
+                words[at+params.lds_words+k] = lds_state_for_lane(lane);
             }
         }
         if(read||rtn)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
@@ -3139,7 +3147,6 @@ uint step_wave(uint w) {
         break;
     }
     case LDS_WIDE: {
-        if (lane_private_lds) return INVALID;
         uint status=step_lds_wide(base,exec_mask,dst,a,b,imm);
         if(status!=ADVANCED)return status;
         break;
@@ -3569,7 +3576,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 81u || buffer_count > 32u ||
+    if (params.version != 82u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
