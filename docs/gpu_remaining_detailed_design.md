@@ -610,18 +610,22 @@ See [Sea Islands SMRD sections 7.1 and 7.2](https://www.amd.com/content/dam/amd/
 
 ### Native wide LDS admission
 
-Native Compute B96/B128 uses a conservative block-local proof of the address
-VGPR and M0. Addresses may be exact nonnegative affine expressions over
+Native Compute B96/B128 uses a conservative proof of the address VGPR and M0
+across a unique forward unconditional predecessor chain. Addresses may be exact nonnegative affine expressions over
 local invocation coordinates with checked 32-bit addition, constant scaling
 and shifts. The non-reentered entry block can seed v0/v1/v2 from the Compute
-prologue; other CFG blocks begin with unknown VGPRs. Relative writes and EXEC
-changes clear the lane-local facts. Require a constant M0, 16-byte alignment
+prologue. The final CFG identifies eligible predecessors by counting actual
+incoming edges after divergence splitting. Only architectural register facts
+cross those edges; each block begins with fresh temporary-value facts.
+Scalar register copies may establish a constant M0. Conditional edges, joins
+and backedges start with unknown registers. Relative writes and EXEC changes
+clear the lane-local facts. Require a constant M0, 16-byte alignment
 for the entire coordinate domain, full-span bounds against both M0 and the
 allocation, and a register tuple inside the known allocation. For stores,
 sort the active coordinate axes by stride and require each stride to separate
 the entire lower-stride span, proving that no two invocations overlap.
 The lowering uses three or four typed U32 shared accesses with the actual
 SSA address, snapshotting the source or read tuple before changing
-destinations. GDS and graphics stay rejected by this native path. Cross-block
-and nonlinear proofs, allocation-edge behavior, invalid/misaligned
+destinations. GDS and graphics stay rejected by this native path. General
+join/loop and nonlinear proofs, allocation-edge behavior, invalid/misaligned
 transactions and GPU validation remain open. The virtual Wave ABI is unchanged.

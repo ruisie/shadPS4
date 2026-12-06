@@ -1189,6 +1189,61 @@ TEST_F(GcnTest, lds_wide_native_affine_admission) {
     }
 }
 
+TEST_F(GcnTest, lds_wide_native_cfg_admission) {
+    using namespace Shader;
+    // Definitions in the first block, address calculation in the second,
+    // and the wide store in the third. M0 is copied through a scalar register.
+    const auto mov_s0 = SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::S0, SOperand8::ConstNeg1).Get();
+    const auto mov_m0 = SOP1(OpcodeSOP1::S_MOV_B32, SOperand7::M0, SOperand8::S0).Get();
+    const auto shift =
+        VOP2(OpcodeVOP2::V_LSHLREV_B32, VOperand8::V4, SOperand9::Const4, VOperand8::V0).Get();
+    constexpr u32 branch_next = 0xbf820000u;
+    constexpr u32 branch_conditional = 0xbf840001u; // s_cbranch_scc0 +1
+    constexpr u32 nop = 0xbf800000u;
+    constexpr u32 end = 0xbf810000u;
+    const u64 store = EncodeDs(OpcodeDS::DS_WRITE_B128, 8, 0, 0);
+
+    for (bool join : {false, true}) {
+        SCOPED_TRACE(join);
+        const std::array<u64, 8> raw{mov_s0, mov_m0, branch_next, shift,
+                                     join ? branch_conditional : branch_next, nop, store, end};
+        Gcn::GcnDecodeContext decoder;
+        std::vector<Gcn::GcnInst> decoded;
+        for (u64 value : raw) {
+            const std::array<u32, 2> words{static_cast<u32>(value), static_cast<u32>(value >> 32)};
+            Gcn::GcnCodeSlice slice(words.data(), words.data() + words.size());
+            decoded.push_back(decoder.decodeInstruction(slice));
+        }
+        Common::ObjectPool<Gcn::Block> cfg_pool{32};
+        Gcn::CFG cfg(cfg_pool, decoded);
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.props.num_allocated_vgprs = 16;
+        runtime.hw.cs.workgroup_size = {64, 1, 1};
+        runtime.hw.cs.shared_memory_size = 1024;
+        const Profile profile{};
+        Pools pools{};
+        Gcn::Translator translator(info, runtime, profile);
+        size_t stores = 0;
+        for (auto& block : cfg) {
+            auto* ir_block = pools.block_pool.Create(pools.inst_pool);
+            block.ir_block = ir_block;
+            ir_block->cfg_block = &block;
+            translator.Translate(ir_block, block.begin, block.cond,
+                                 std::span{decoded}.subspan(block.begin_index,
+                                                           block.end_index - block.begin_index + 1));
+            stores += std::ranges::count_if(ir_block->Instructions(), [](const IR::Inst& inst) {
+                return inst.GetOpcode() == IR::Opcode::WriteSharedU32;
+            });
+        }
+        EXPECT_EQ(info.translation_failed, join);
+        EXPECT_EQ(stores, join ? 0u : 4u);
+    }
+}
+
 TEST_F(GcnTest, lds_returning_dword_atomics) {
     auto runner = gcn_test::Runner::instance().value();
     const std::array<u64, 6> instructions{

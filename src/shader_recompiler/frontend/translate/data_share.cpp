@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -504,8 +505,18 @@ std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::Ve
         return std::nullopt;
     }
     std::array<AddressFact, IR::NumVectorRegs> vgprs{};
+    std::array<AddressFact, IR::NumScalarRegs> sgprs{};
     std::unordered_map<const IR::Inst*, AffineLdsAddress> values;
     std::optional<u32> m0;
+    std::vector<const IR::Block*> chain{&block};
+    for (const auto* cfg = block.cfg_block; cfg && cfg->linear_predecessor;) {
+        const auto* pred = cfg->linear_predecessor;
+        if (!pred->ir_block || pred->begin >= cfg->begin) {
+            break;
+        }
+        chain.push_back(pred->ir_block);
+        cfg = pred;
+    }
     const auto local_id = [&](u32 axis) {
         AffineLdsAddress result{};
         if (dims[axis] > 1) {
@@ -515,9 +526,11 @@ std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::Ve
     };
     // Production emits the Compute prologue after translation. Seed its
     // documented v0/v1/v2 values only for the unique, non-reentered entry.
-    // Other blocks start with no register facts. Direct test translation
-    // can instead obtain the same values from an already emitted prologue.
-    if (block.cfg_block && block.cfg_block->begin == 0 && block.cfg_block->num_predecessors == 0) {
+    // An unconditional forward chain can inherit those definitions.
+    // Other starting blocks have no facts. Direct test translation can
+    // instead obtain the same values from an already emitted prologue.
+    const auto* entry = chain.back()->cfg_block;
+    if (entry && entry->begin == 0 && entry->num_predecessors == 0) {
         for (u32 axis = 0; axis < dims.size(); ++axis) {
             vgprs[axis] = local_id(axis);
         }
@@ -535,68 +548,87 @@ std::optional<WideLdsAddress> ProveWideLdsAddress(const IR::Block& block, IR::Ve
         }
         return std::nullopt;
     };
-    for (const auto& inst : block.Instructions()) {
-        AddressFact fact;
-        switch (inst.GetOpcode()) {
-        case IR::Opcode::GetVectorRegister:
-            fact = vgprs[static_cast<u32>(inst.Arg(0).VectorReg())];
-            break;
-        case IR::Opcode::SetVectorRegister:
-            vgprs[static_cast<u32>(inst.Arg(0).VectorReg())] = lookup(inst.Arg(1));
-            break;
-        case IR::Opcode::GetAttributeU32:
-            if (inst.Arg(0).Attribute() == IR::Attribute::LocalInvocationId &&
-                inst.Arg(1).IsImmediate() && inst.Arg(1).U32() < dims.size()) {
-                fact = local_id(inst.Arg(1).U32());
-            }
-            break;
-        case IR::Opcode::BitCastU32F32:
-        case IR::Opcode::BitCastF32U32:
-            fact = lookup(inst.Arg(0));
-            break;
-        case IR::Opcode::IAdd32:
-        case IR::Opcode::IMul32:
-        case IR::Opcode::ShiftLeftLogical32:
-        case IR::Opcode::BitwiseAnd32: {
-            const auto a = lookup(inst.Arg(0));
-            const auto b = lookup(inst.Arg(1));
-            if (!a || !b) {
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        // Values are local pre-SSA temporaries; only architectural register
+        // facts cross block boundaries.
+        values.clear();
+        for (const auto& inst : (*it)->Instructions()) {
+            AddressFact fact;
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::GetScalarRegister:
+                fact = sgprs[static_cast<u32>(inst.Arg(0).ScalarReg())];
+                break;
+            case IR::Opcode::SetScalarRegister: {
+                const auto value = lookup(inst.Arg(1));
+                sgprs[static_cast<u32>(inst.Arg(0).ScalarReg())] =
+                    value && value->Uniform() ? value : std::nullopt;
                 break;
             }
-            if (inst.GetOpcode() == IR::Opcode::IAdd32) {
-                fact = AddAddress(*a, *b, dims);
-            } else if (inst.GetOpcode() == IR::Opcode::IMul32) {
-                if (a->Uniform()) {
-                    fact = ScaleAddress(*b, a->base, dims);
-                } else if (b->Uniform()) {
-                    fact = ScaleAddress(*a, b->base, dims);
+            case IR::Opcode::GetM0:
+                if (m0) {
+                    fact = AffineLdsAddress{*m0};
                 }
-            } else if (inst.GetOpcode() == IR::Opcode::ShiftLeftLogical32) {
-                if (b->Uniform() && b->base < 32) {
-                    fact = ScaleAddress(*a, 1u << b->base, dims);
+                break;
+            case IR::Opcode::GetVectorRegister:
+                fact = vgprs[static_cast<u32>(inst.Arg(0).VectorReg())];
+                break;
+            case IR::Opcode::SetVectorRegister:
+                vgprs[static_cast<u32>(inst.Arg(0).VectorReg())] = lookup(inst.Arg(1));
+                break;
+            case IR::Opcode::GetAttributeU32:
+                if (inst.Arg(0).Attribute() == IR::Attribute::LocalInvocationId &&
+                    inst.Arg(1).IsImmediate() && inst.Arg(1).U32() < dims.size()) {
+                    fact = local_id(inst.Arg(1).U32());
                 }
-            } else if (a->Uniform() && b->Uniform()) {
-                fact = AffineLdsAddress{a->base & b->base};
+                break;
+            case IR::Opcode::BitCastU32F32:
+            case IR::Opcode::BitCastF32U32:
+                fact = lookup(inst.Arg(0));
+                break;
+            case IR::Opcode::IAdd32:
+            case IR::Opcode::IMul32:
+            case IR::Opcode::ShiftLeftLogical32:
+            case IR::Opcode::BitwiseAnd32: {
+                const auto a = lookup(inst.Arg(0));
+                const auto b = lookup(inst.Arg(1));
+                if (!a || !b) {
+                    break;
+                }
+                if (inst.GetOpcode() == IR::Opcode::IAdd32) {
+                    fact = AddAddress(*a, *b, dims);
+                } else if (inst.GetOpcode() == IR::Opcode::IMul32) {
+                    if (a->Uniform()) {
+                        fact = ScaleAddress(*b, a->base, dims);
+                    } else if (b->Uniform()) {
+                        fact = ScaleAddress(*a, b->base, dims);
+                    }
+                } else if (inst.GetOpcode() == IR::Opcode::ShiftLeftLogical32) {
+                    if (b->Uniform() && b->base < 32) {
+                        fact = ScaleAddress(*a, 1u << b->base, dims);
+                    }
+                } else if (a->Uniform() && b->Uniform()) {
+                    fact = AffineLdsAddress{a->base & b->base};
+                }
+                break;
             }
-            break;
-        }
-        case IR::Opcode::SetM0: {
-            const auto value = lookup(inst.Arg(0));
-            m0 = value && value->Uniform() ? std::optional<u32>{value->base} : std::nullopt;
-            break;
-        }
-        case IR::Opcode::SetExec:
-        case IR::Opcode::VMovRelD:
-            // A changed active mask or a relative write may invalidate
-            // lane-local definitions. Reestablish them explicitly.
-            vgprs.fill(std::nullopt);
-            values.clear();
-            break;
-        default:
-            break;
-        }
-        if (fact) {
-            values.emplace(&inst, *fact);
+            case IR::Opcode::SetM0: {
+                const auto value = lookup(inst.Arg(0));
+                m0 = value && value->Uniform() ? std::optional<u32>{value->base} : std::nullopt;
+                break;
+            }
+            case IR::Opcode::SetExec:
+            case IR::Opcode::VMovRelD:
+                // A changed active mask or a relative write may invalidate
+                // lane-local definitions. Reestablish them explicitly.
+                vgprs.fill(std::nullopt);
+                values.clear();
+                break;
+            default:
+                break;
+            }
+            if (fact) {
+                values.emplace(&inst, *fact);
+            }
         }
     }
     const auto& address = vgprs[static_cast<u32>(reg)];
