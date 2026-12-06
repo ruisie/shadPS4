@@ -189,9 +189,11 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
     if (!spillable) {
         // Do not narrow guest 64-bit atomics merely to reserve optional scratch.
         // Preserve native LDS if it fits and let wave lowering check its budget.
-        ASSERT_MSG(shared_memory_size <= profile.max_shared_memory_size && native_layout &&
-                       native_atomics,
-                   "Guest LDS cannot be spilled without equivalent 64-bit atomics");
+        if (shared_memory_size > profile.max_shared_memory_size || !native_layout ||
+            !native_atomics) {
+            LOG_ERROR(Render_Recompiler, "Guest LDS cannot be spilled without equivalent 64-bit atomics");
+            program.info.translation_failed = true;
+        }
         return;
     }
     auto buffer_types = used_types;
