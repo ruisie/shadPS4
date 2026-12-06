@@ -579,6 +579,7 @@ bool PipelineCache::RefreshGraphicsStages() {
     fetch_shader = nullptr;
 
     Shader::Backend::Bindings binding{};
+    bool stage_failed = false;
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -598,7 +599,9 @@ bool PipelineCache::RefreshGraphicsStages() {
         const auto params = AmdGpu::GetParams(*pgm);
         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
             GetProgram(stage_in, stage_out, params, binding);
-        return true;
+        const bool valid = infos[stage_out_idx] && bool(modules[stage_out_idx]);
+        stage_failed |= !valid;
+        return valid;
     };
 
     infos.fill(nullptr);
@@ -648,7 +651,10 @@ bool PipelineCache::RefreshGraphicsStages() {
                      runtime = fragment_runtime, start]() mutable {
                         auto actual = start;
                         auto ir = Shader::FinishProgram(*prepared, *fragment_pools, runtime, profile);
-                        auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, ir, actual);
+                        std::vector<u32> spv;
+                        if (!ir.info.translation_failed) {
+                            spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, ir, actual);
+                        }
                         return std::tuple{std::move(spv), runtime, actual};
                     });
                 // Both stages own independent IR and descriptors. No guest pointers
@@ -658,6 +664,9 @@ bool PipelineCache::RefreshGraphicsStages() {
                 binding = fragment_end;
                 const auto vertex_start = binding;
                 auto vertex_ir = Shader::FinishProgram(*vertex_prepared, pools, vertex_runtime, profile);
+                if (fragment_spv.empty() || vertex_ir.info.translation_failed) {
+                    return false;
+                }
                 auto vertex_spv = Shader::Backend::SPIRV::EmitSPIRV(
                     profile, vertex_runtime, vertex_ir, binding);
 
@@ -666,6 +675,9 @@ bool PipelineCache::RefreshGraphicsStages() {
                                          const Shader::RuntimeInfo& runtime,
                                          Shader::Backend::Bindings begin, std::vector<u32> spv) {
                     const auto module = FinalizeModule(*info, p.code, 0, std::move(spv));
+                    if (!module) {
+                        return false;
+                    }
                     auto spec = Shader::StageSpecialization(*info, runtime, profile, begin);
                     const auto perm_hash = HashCombine(p.hash, 0);
                     RegisterShaderMeta(*info, spec.fetch_shader_data, spec, perm_hash, 0);
@@ -679,11 +691,14 @@ bool PipelineCache::RefreshGraphicsStages() {
                         fetch_shader = &fetch;
                     }
                     program_cache.try_emplace(p.hash, std::move(program));
+                    return true;
                 };
                 key.mrt_mask = fragment->mrt_mask;
                 key.num_color_attachments = std::bit_width(key.mrt_mask);
-                publish(fragment, params, final_runtime, start, std::move(fragment_spv));
-                publish(vertex, vertex_params, vertex_runtime, vertex_start, std::move(vertex_spv));
+                if (!publish(fragment, params, final_runtime, start, std::move(fragment_spv)) ||
+                    !publish(vertex, vertex_params, vertex_runtime, vertex_start, std::move(vertex_spv))) {
+                    return false;
+                }
                 parallel_vs_fs = true;
             }
         }
@@ -760,6 +775,9 @@ bool PipelineCache::RefreshGraphicsStages() {
         }
     }
 
+    if (stage_failed || !infos[static_cast<u32>(SwStage::Vertex)]) {
+        return false;
+    }
     const auto* vs_info = infos[static_cast<u32>(SwStage::Vertex)];
     if (vs_info && fetch_shader && !instance.IsVertexInputDynamicState()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
@@ -784,7 +802,7 @@ bool PipelineCache::RefreshComputeKey() {
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(infos[0], modules[0], compute_key.value) =
         GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
-    return true;
+    return infos[0] && bool(modules[0]);
 }
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
@@ -797,6 +815,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     const auto shader_profile = info.hw_stage == HwStage::Compute ? profile.ForCompute() : profile;
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, shader_profile, binary);
+    if (info.translation_failed) {
+        LOG_ERROR(Render_Vulkan, "Skipping unsupported {} shader {:#x}", info.hw_stage, info.pgm_hash);
+        return {};
+    }
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(shader_profile, runtime_info, ir_program, binding);
     return FinalizeModule(info, code, perm_idx, std::move(spv));
 }
@@ -816,6 +838,9 @@ vk::ShaderModule PipelineCache::FinalizeModule(Shader::Info& info, std::span<con
         module = CompileSPV(spv, instance.GetDevice());
     }
 
+    if (!module) {
+        return {};
+    }
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
@@ -871,6 +896,10 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     const auto start = binding;
     auto info = std::make_unique<Shader::Info>(hw_stage, sw_stage, params);
     const auto module = CompileModule(*info, runtime_info, params.code, perm_idx, binding, params.binary);
+    if (!module) {
+        binding = start;
+        return {};
+    }
     auto spec = Shader::StageSpecialization(*info, runtime_info, shader_profile, start);
     const auto perm_hash = HashCombine(params.hash, perm_idx);
     RegisterShaderMeta(*info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
