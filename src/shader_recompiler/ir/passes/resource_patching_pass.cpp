@@ -1032,9 +1032,12 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
 // generate one checked dword access for every component.
 static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
     u32 components = 0;
+    u32 width = 4;
     bool floating = false;
     bool wide = false;
     switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadBufferU8: components = 1; width = 1; break;
+    case IR::Opcode::LoadBufferU16: components = 1; width = 2; break;
     case IR::Opcode::LoadBufferU32: components = 1; break;
     case IR::Opcode::LoadBufferU32x2: components = 2; break;
     case IR::Opcode::LoadBufferU32x3: components = 3; break;
@@ -1092,17 +1095,18 @@ static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
     IR::U64 address{ir.Select(swizzle, swizzled, linear)};
     // Match native dword addressing. Runtime ADD_TID outside compute is
     // not supported by the existing native path; mark it out of range.
-    address = ir.BitwiseAnd(address, ir.Imm64(~u64{3}));
+    address = ir.BitwiseAnd(address, ir.Imm64(~u64{width - 1}));
     if (info.sw_stage != SwStage::Compute) {
         address = IR::U64{ir.Select(add_tid, ir.Imm64(u64{1} << 48), address)};
     }
     std::array<IR::Value, 4> words{};
     for (u32 i = 0; i < components; ++i) {
-        const auto byte_offset = ir.IAdd(address, ir.Imm64(u64{i} * 4));
+        const auto byte_offset = ir.IAdd(address, ir.Imm64(u64{i} * width));
         auto* read = &*block.PrependNewInst(point, IR::Opcode::ReadBufferDma,
-                                           {vsharp, byte_offset});
+                                           {vsharp, byte_offset, ir.Imm32(width)});
         const IR::U32 value{read};
-        words[i] = floating ? IR::Value{ir.BitCast<IR::F32>(value)} : IR::Value{value};
+        words[i] = floating ? IR::Value{ir.BitCast<IR::F32>(value)} :
+            width < 4 ? IR::Value{ir.UConvert(width * 8, value)} : IR::Value{value};
     }
     const auto result = components == 1 ? words[0] :
         ir.CompositeConstruct(std::span<const IR::Value>{words.data(), components});
