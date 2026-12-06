@@ -906,12 +906,14 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
     for (u32 retry = 0; retry <= Shader::Virtual::Gpu::MaxRawBuffers * 2 && capture.wave_budget;
          ++retry) {
         capture.changed = false;
-        const auto wave_budget = capture.wave_budget;
         if (ExecuteVirtualGraphics(is_indexed, index_offset, indirect, capture))
             return true;
         if (capture.changed)
             continue;
-        if (!capture.use_static_capture || capture.wave_budget != wave_budget)
+        // Static seeds may describe unreachable resources, even after some
+        // private waves have completed. Retry once with execution-derived
+        // bindings only, retaining the common work budget and observed faults.
+        if (!capture.use_static_capture)
             return false;
         capture.use_static_capture = false;
     }
@@ -3373,9 +3375,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         compiled.code, user_data, cs.settings.tgid_enable, dimensions, compiled.buffer_mask,
         compiled.write_buffer_mask, compiled.image_mask,
         [&](VAddr address, std::span<u32> words) { return ReadVirtualShaderMemory(address, words); });
-    bool seeded = prologue && !prologue->reached_end &&
-                  (!prologue->memory.empty() || !prologue->buffers.empty() ||
-                   !prologue->images.empty());
+    bool seeded = prologue && (!prologue->memory.empty() || !prologue->buffers.empty() ||
+                               !prologue->images.empty());
     auto capture = std::move(prologue).value_or(V::ResourcePrologue{});
     u64 dispatch_budget = 16384;
     for (u32 retry = 0; retry <= G::MaxRawBuffers * 2 && dispatch_budget; ++retry) {
