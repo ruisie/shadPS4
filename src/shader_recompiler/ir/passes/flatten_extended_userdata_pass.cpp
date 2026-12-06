@@ -1003,13 +1003,23 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
             continue;
         }
 
-        IR::Inst* base = inst->Arg(0).Inst();
-        if (auto* inst = base->Arg(0).TryInst();
-            inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
+        IR::Inst* base = inst->Arg(0).TryInst();
+        // Runtime-computed pointers cannot be followed by the CPU SRT walker.
+        // Keep their flat-buffer offset unresolved for the runtime access path.
+        if (!base || base->NumArgs() < 2 || !IsReadConstSource(base->Arg(0)) ||
+            !IsReadConstSource(base->Arg(1))) {
             continue;
         }
-        ASSERT_MSG(IsReadConstSource(base->Arg(0)), "ReadConst base low not from constant memory");
-        ASSERT_MSG(IsReadConstSource(base->Arg(1)), "ReadConst base high not from constant memory");
+        IR::Inst* low = base->Arg(0).Inst();
+        IR::Inst* high = base->Arg(1).Inst();
+        if (low->GetOpcode() == IR::Opcode::GetUserData ||
+            high->GetOpcode() == IR::Opcode::GetUserData) {
+            if (low->GetOpcode() != high->GetOpcode() ||
+                static_cast<u32>(high->Arg(0).ScalarReg()) !=
+                    static_cast<u32>(low->Arg(0).ScalarReg()) + 1) {
+                continue;
+            }
+        }
 
         IR::Inst* ptr_lo = base->Arg(0).Inst();
         ptr_lo = pass_info.DeduplicateInstruction(ptr_lo);
