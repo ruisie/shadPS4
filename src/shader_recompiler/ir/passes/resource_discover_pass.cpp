@@ -591,11 +591,9 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
     inst.ReplaceUsesWithAndRemove(result);
 }
 
-// Split a descriptor assembled from one runtime select into two ordinary
-// resource bindings. All descriptor words must be static sources or share
-// the same condition; never speculate stores/atomics or arbitrary pointers.
-// Sample both candidates in the original control-flow region to preserve
-// implicit derivatives and select the result per guest invocation.
+// A resource may be selected at runtime from several static descriptor
+// tuples. Bind each candidate separately and select only the read result.
+// Do not duplicate guest stores/atomics or move sampling across control flow.
 static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     const auto op = inst.GetOpcode();
     const bool buffer = IsSelectableBufferLoad(inst);
@@ -612,12 +610,12 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
 
     struct Tuple {
         IR::Inst* inst{};
-        std::array<IR::Value, 4> yes{};
-        std::array<IR::Value, 4> no{};
+        std::array<IR::Value, 4> original{};
     };
     std::array<Tuple, 3> tuples{};
     size_t tuple_count = 0;
     IR::Value condition{};
+    const IR::Inst* first_phi{};
     const auto add_tuple = [&](IR::Inst* tuple) {
         if (!tuple || tuple->GetOpcode() != IR::Opcode::CompositeConstructU32x4 ||
             tuple_count >= tuples.size()) {
@@ -627,24 +625,30 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
         entry.inst = tuple;
         for (size_t i = 0; i < 4; ++i) {
             auto value = tuple->Arg(i);
+            entry.original[i] = value;
             auto* source = value.TryInst();
             if (source && source->GetOpcode() == IR::Opcode::SelectU32) {
+                if (first_phi) {
+                    return false;
+                }
                 if (condition.IsEmpty()) {
                     condition = source->Arg(0);
                 } else if (condition != source->Arg(0)) {
                     return false;
                 }
-                entry.yes[i] = source->Arg(1);
-                entry.no[i] = source->Arg(2);
-            } else {
-                entry.yes[i] = entry.no[i] = value;
-            }
-            for (const auto& candidate : {entry.yes[i], entry.no[i]}) {
-                if (candidate.IsEmpty() ||
-                    (!candidate.IsImmediate() &&
-                     (!candidate.TryInst() || !IsSharpSource(candidate.TryInst())))) {
+            } else if (source && source->GetOpcode() == IR::Opcode::Phi) {
+                if (!condition.IsEmpty()) {
                     return false;
                 }
+                if (!first_phi) {
+                    first_phi = source;
+                } else if (source->GetParent() != first_phi->GetParent() ||
+                           source->NumArgs() != first_phi->NumArgs()) {
+                    return false;
+                }
+            } else if (value.IsEmpty() ||
+                       (!value.IsImmediate() && (!source || !IsSharpSource(source)))) {
+                return false;
             }
         }
         return true;
@@ -655,26 +659,86 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
         if (!add_tuple(handle)) {
             return;
         }
-    } else {
-        if (!add_tuple(handle->Arg(0).TryInst()) ||
-            (has_high && !add_tuple(handle->Arg(1).TryInst())) ||
-            (op == IR::Opcode::ImageSampleRaw && !add_tuple(inst.Arg(1).TryInst()))) {
-            return;
-        }
-    }
-    if (condition.IsEmpty()) {
+    } else if (!add_tuple(handle->Arg(0).TryInst()) ||
+               (has_high && !add_tuple(handle->Arg(1).TryInst())) ||
+               (op == IR::Opcode::ImageSampleRaw && !add_tuple(inst.Arg(1).TryInst()))) {
         return;
     }
 
+    if (condition.IsEmpty() && !first_phi) {
+        return;
+    }
+    // Keep descriptor duplication bounded. This covers ordinary conditional
+    // and switch merges without multiplying arbitrary runtime descriptor sets.
+    const size_t num_sides = first_phi ? first_phi->NumArgs() : 2;
+    if (num_sides < 2 || num_sides > 8) {
+        return;
+    }
+
+    using Words = std::array<IR::Value, 4>;
+    using Candidate = std::array<Words, 3>;
+    std::array<Candidate, 8> candidates{};
+    for (size_t side = 0; side < num_sides; ++side) {
+        IR::Block* const pred = first_phi ? first_phi->PhiBlock(side) : nullptr;
+        if (first_phi) {
+            for (size_t prior = 0; prior < side; ++prior) {
+                if (first_phi->PhiBlock(prior) == pred) {
+                    return;
+                }
+            }
+        }
+        for (size_t t = 0; t < tuple_count; ++t) {
+            for (size_t i = 0; i < 4; ++i) {
+                auto value = tuples[t].original[i];
+                const auto* source = value.TryInst();
+                if (source && source->GetOpcode() == IR::Opcode::SelectU32) {
+                    value = source->Arg(side + 1);
+                } else if (source && source->GetOpcode() == IR::Opcode::Phi) {
+                    size_t arg = 0;
+                    while (arg < source->NumArgs() && source->PhiBlock(arg) != pred) {
+                        ++arg;
+                    }
+                    if (arg == source->NumArgs()) {
+                        return;
+                    }
+                    value = source->Arg(arg);
+                    if (!CanRebuildSharpValue(value, 4)) {
+                        return;
+                    }
+                }
+                if (value.IsEmpty() ||
+                    (!value.IsImmediate() &&
+                     (!value.TryInst() || !IsSharpSource(value.TryInst())))) {
+                    return;
+                }
+                candidates[side][t][i] = value;
+            }
+        }
+    }
+
+    IR::Inst* side_index{};
+    if (first_phi) {
+        auto* phi_block = first_phi->GetParent();
+        side_index = &*phi_block->PrependNewInst(phi_block->begin(), IR::Opcode::Phi);
+        side_index->SetFlags(IR::Type::U32);
+        for (size_t side = 0; side < num_sides; ++side) {
+            side_index->AddPhiOperand(first_phi->PhiBlock(side),
+                                      IR::Value{static_cast<u32>(side)});
+        }
+    }
     const auto point = IR::Block::InstructionList::s_iterator_to(inst);
-    const auto clone_load = [&](bool take_yes) {
+    std::unordered_map<const IR::Inst*, IR::Value> rebuilt;
+    const auto clone_load = [&](size_t side) {
         std::array<IR::Value, 3> values{};
         for (size_t t = 0; t < tuple_count; ++t) {
             const auto& entry = tuples[t];
             auto* tuple = &*block.PrependNewInst(point, *entry.inst);
-            const auto& words = take_yes ? entry.yes : entry.no;
             for (size_t i = 0; i < 4; ++i) {
-                tuple->SetArg(i, words[i]);
+                const auto word = candidates[side][t][i];
+                const auto* source = entry.original[i].TryInst();
+                const bool from_phi = source && source->GetOpcode() == IR::Opcode::Phi;
+                tuple->SetArg(i, from_phi ? RebuildSharpValue(block,
+                    IR::Block::InstructionList::s_iterator_to(*tuple), word, rebuilt) : word);
             }
             values[t] = IR::Value{tuple};
         }
@@ -695,10 +759,19 @@ static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
         }
         return IR::Value{load};
     };
-    const auto yes = clone_load(true);
-    const auto no = clone_load(false);
+    std::array<IR::Value, 8> loads{};
+    for (size_t side = 0; side < num_sides; ++side) {
+        loads[side] = clone_load(side);
+    }
     IR::IREmitter ir{block, point};
-    inst.ReplaceUsesWithAndRemove(SelectSideResult(ir, IR::U1{condition}, yes, no));
+    IR::Value result = loads[num_sides - 1];
+    for (size_t side = num_sides - 1; side-- > 0;) {
+        const IR::U1 selected = side_index ?
+            ir.IEqual(IR::U32{side_index}, ir.Imm32(static_cast<u32>(side))) :
+            IR::U1{condition};
+        result = SelectSideResult(ir, selected, loads[side], result);
+    }
+    inst.ReplaceUsesWithAndRemove(result);
 }
 
 ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile) {
