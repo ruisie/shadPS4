@@ -1094,12 +1094,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         const Word selectors = static_cast<Word>(i.imm >> 32);
         const bool sdwa_compare = selectors != 0;
+        const bool invalid_selectors =
+            fp_compare ? fp16_compare || (selectors & ~15u) != SdwaCompareFlag
+                       : i.op != Op::VectorCompare || (selectors >> 8) != 1u ||
+                             (selectors & 7u) > 6 || ((selectors >> 3) & 7u) > 6;
         if ((static_cast<Word>(i.imm) & ~(fp16_compare ? Float16CompareFlag : 0u)) >=
                 (floating ? 65536u : 4096u) ||
-            (sdwa_compare &&
-             (i.op != Op::VectorCompare || (selectors >> 8) != 1u || (selectors & 7u) > 6 ||
-              ((selectors >> 3) & 7u) > 6 ||
-              (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
+            (sdwa_compare && (invalid_selectors ||
+                              (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
                             (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackF16Rtz))
                       : (!compare && !valid_alu)) ||
@@ -1174,15 +1176,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (fp_compare) {
             Mask predicate = 0;
             const Word mode = (i.imm >> 12) & 15u;
-            const auto input = [&](Word bits) {
+            const auto input = [&](Word bits, Word modifier) {
                 return fp16_compare ? Float16::ToFloatBits(Float16::Flush(bits & 65535u, mode & 4u))
-                                    : Float32::FlushInput(bits, mode);
+                                    : Float32::FlushInput(ModifierInput(bits, modifier), mode);
             };
             for (Word lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                const Word a = input(read(ka, i.a, lane));
-                const Word b = input(read(kb, i.b, lane));
+                const Word a = input(read(ka, i.a, lane), selectors & 3u);
+                const Word b = input(read(kb, i.b, lane), (selectors >> 2) & 3u);
                 const auto nan = [](Word x) { return (x & 0x7fffffffu) > 0x7f800000u; };
                 Word relation;
                 if (nan(a) || nan(b))
@@ -1197,8 +1199,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 if (i.imm & relation)
                     predicate |= LaneBit(lane);
             }
-            s.vcc = predicate;
-            s.vcc_defined = 3;
+            if (sdwa_compare && i.dst) {
+                s.SetScalar(i.dst - 1, static_cast<Word>(predicate));
+                s.SetScalar(i.dst, static_cast<Word>(predicate >> 32));
+            } else {
+                s.vcc = predicate;
+                s.vcc_defined = 3;
+            }
             if (i.imm & 16u)
                 s.exec = predicate;
             return next();

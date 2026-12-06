@@ -1277,6 +1277,7 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
 }
 uint sdwa_read(uint value, uint sel, bool sext);
 uint fp16_flush(uint value, bool keep_denormals);
+uint modifier_input(uint x, uint m);
 const uint FLOAT16_COMPARE = 1u << 16u;
 
 uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uint b, uvec2 imm) {
@@ -1288,9 +1289,11 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     bool quad_mask = op == S_ALU && f == ALU_WHOLE_QUAD_MASK;
     bool sdwa_compare = imm.y != 0u;
+    bool invalid_selectors = fp_compare ? fp16_compare || (imm.y & ~15u) != 256u
+                            : op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
+                                  ((imm.y >> 3u) & 7u) > 6u;
     if ((imm.x & ~(fp16_compare ? FLOAT16_COMPARE : 0u)) >= (floating ? 65536u : 4096u) ||
-        (sdwa_compare && (op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
-                          ((imm.y >> 3u) & 7u) > 6u ||
+        (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
         (floating ? f > (fp_compare ? 31u : PACK_F16_RTZ)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
@@ -1329,8 +1332,8 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
                 x = fp16_to_fp32(fp16_flush(x & 65535u, (mode & 4u) != 0u));
                 y = fp16_to_fp32(fp16_flush(y & 65535u, (mode & 4u) != 0u));
             } else {
-                x = fp_flush(x, mode);
-                y = fp_flush(y, mode);
+                x = fp_flush(modifier_input(x, imm.y & 3u), mode);
+                y = fp_flush(modifier_input(y, (imm.y >> 2u) & 3u), mode);
             }
             uint relation;
             if((x&0x7fffffffu)>0x7f800000u||(y&0x7fffffffu)>0x7f800000u)relation=8u;
@@ -1342,7 +1345,13 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
             }
             if((f&relation)!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
         }
-        put_mask(base+VCC,predicate);words[base+VCC_DEFINED]=3u;
+        if (sdwa_compare && dst != 0u) {
+            write_s(base, dst - 1u, predicate.x);
+            write_s(base, dst, predicate.y);
+        } else {
+            put_mask(base + VCC, predicate);
+            words[base + VCC_DEFINED] = 3u;
+        }
         if((f&16u)!=0u)put_mask(base+EXEC,predicate);
         return ADVANCED;
     }
@@ -3818,7 +3827,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 97u || buffer_count > 32u ||
+    if (params.version != 98u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

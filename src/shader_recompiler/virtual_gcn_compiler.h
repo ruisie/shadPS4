@@ -490,6 +490,34 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             continue;
         }
         if(a.sdwa){
+            if (const auto compare = Gcn::DecodeFloatCompare(inst.opcode);
+                compare && !compare->wide && inst.encoding == Gcn::InstEncoding::VOPC) {
+                const auto& mask_dst = inst.dst[1];
+                if (!fp32_mode || *fp32_mode > 15 ||
+                    (mask_dst.field != F::VccLo && !Pair(mask_dst)) ||
+                    a.sdwa_sel != Gcn::SdwaSelector::Dword || b.sdwa_sel != Gcn::SdwaSelector::Dword ||
+                    a.input_modifier.sext || b.input_modifier.sext)
+                    return bad();
+                auto x = a, y = b;
+                const Word mod0 = TakeFloatSignModifier(x);
+                const Word mod1 = TakeFloatSignModifier(y);
+                x.sdwa = false;
+                y.sdwa = false;
+                x.sdwa_sel = Gcn::SdwaSelector::Invalid;
+                y.sdwa_sel = Gcn::SdwaSelector::Invalid;
+                const auto lhs = EncodeOperand(x, true), rhs = EncodeOperand(y, true);
+                if (!lhs || !rhs)
+                    return bad();
+                const Word mask_register = mask_dst.field == F::VccLo ? 0u : mask_dst.code + 1;
+                const Mask flags = compare->predicate | (compare->update_exec ? 16u : 0u) |
+                                   (static_cast<Mask>(lhs->kind) << 8) |
+                                   (static_cast<Mask>(rhs->kind) << 10) |
+                                   (Mask{*fp32_mode} << 12) |
+                                   (Mask{SdwaCompareFlag | mod0 | (mod1 << 2)} << 32);
+                result.code.push_back({Op::FloatCompare, mask_register, lhs->value, rhs->value,
+                                       flags});
+                continue;
+            }
             const auto fn=DecodeModifierFunction(inst.opcode);
             if(!fn||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:

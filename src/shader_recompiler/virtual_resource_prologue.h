@@ -283,7 +283,7 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
             if (SkipsInvocationEffects(inst.op) ||
                 (inst.op == Op::SpecialMove && inst.dst >= 256)) {
-                if (inst.op == Op::VectorCompare && inst.dst) {
+                if ((inst.op == Op::VectorCompare || inst.op == Op::FloatCompare) && inst.dst) {
                     if (inst.dst >= OrdinaryScalarRegisters || !(inst.dst & 1u))
                         return std::nullopt;
                     wave.scalar_defined[inst.dst - 1] = false;

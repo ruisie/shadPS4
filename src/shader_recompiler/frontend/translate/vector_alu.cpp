@@ -34,6 +34,12 @@ static bool ValidSdwaFloat(const InstOperand& source) {
            !source.input_modifier.sext;
 }
 
+static bool ValidSdwaCompareDest(const InstOperand& dst) {
+    return dst.field == OperandField::VccLo ||
+           (dst.field == OperandField::ScalarGPR && (dst.code & 1u) == 0 &&
+            dst.code < ScalarGPRMax);
+}
+
 static bool IsDwordFloatAlu(Opcode opcode) {
     switch (opcode) {
     case Opcode::V_ADD_F32:
@@ -187,10 +193,8 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
 
 bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
     const auto cmp = DecodeIntegerCompare32(inst.opcode);
-    const auto& dst = inst.dst[1];
     if (!cmp || !ValidSdwaInteger(inst.src[0]) || !ValidSdwaInteger(inst.src[1]) ||
-        (dst.field != OperandField::VccLo &&
-         (dst.field != OperandField::ScalarGPR || (dst.code & 1u) || dst.code >= ScalarGPRMax)))
+        !ValidSdwaCompareDest(inst.dst[1]))
         return false;
 
     constexpr std::array conditions{ConditionOp::F,  ConditionOp::LT, ConditionOp::EQ,
@@ -203,6 +207,10 @@ bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
 void Translator::EmitVectorAlu(const GcnInst& inst) {
     const auto& src = inst.src[0];
     if (src.sdwa) {
+        if (const auto cmp = DecodeFloatCompare(inst.opcode);
+            cmp && !cmp->wide && inst.encoding == InstEncoding::VOPC && ValidSdwaFloat(src) &&
+            ValidSdwaFloat(inst.src[1]) && ValidSdwaCompareDest(inst.dst[1]))
+            return EmitFloatCompare(inst, *cmp);
         const auto& dst = inst.dst[0];
         const bool unary = inst.encoding == InstEncoding::VOP1;
         if (IsDwordFloatAlu(inst.opcode) && (unary || inst.encoding == InstEncoding::VOP2) &&
