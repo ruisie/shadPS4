@@ -120,6 +120,7 @@ public:
     [[nodiscard]] U32U64 SharedAtomicAnd(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicOr(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicXor(const U32& address, const U32U64& data, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                              const U32U64& cmp_value, bool is_gds);
 
