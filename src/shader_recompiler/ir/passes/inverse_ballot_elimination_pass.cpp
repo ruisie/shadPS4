@@ -58,6 +58,90 @@ static void TrySimplifyInst(IR::Inst& inst) {
     }
 }
 
+// Recognize the exact nibble expansion emitted by S_WQM_B64. WQM of a
+// ballot, followed by extraction of the current lane, depends on only
+// four lanes. Keeping this in predicate form avoids a wave-wide ballot
+// on graphics devices which expose only 32 physical lanes.
+static bool MatchFourShifts(IR::Value value, IR::Opcode shift, IR::Value& base,
+                            u32& seen, u32 depth = 0) {
+    if (value.IsEmpty() || depth > 4) {
+        return false;
+    }
+    const auto* inst = value.TryInst();
+    if (inst && inst->GetOpcode() == IR::Opcode::BitwiseOr64) {
+        return MatchFourShifts(inst->Arg(0), shift, base, seen, depth + 1) &&
+               MatchFourShifts(inst->Arg(1), shift, base, seen, depth + 1);
+    }
+    u32 amount = 0;
+    if (inst && inst->GetOpcode() == shift) {
+        const auto index = inst->Arg(1);
+        if (!index.IsImmediate()) {
+            return false;
+        }
+        if (index.Type() == IR::Type::U32) {
+            amount = index.U32();
+        } else if (index.Type() == IR::Type::U64 && index.U64() <= 3) {
+            amount = static_cast<u32>(index.U64());
+        } else {
+            return false;
+        }
+        value = inst->Arg(0);
+    }
+    if (amount >= 4 || (seen & (1u << amount)) != 0) {
+        return false;
+    }
+    if (base.IsEmpty()) {
+        base = value;
+    } else if (base != value) {
+        return false;
+    }
+    seen |= 1u << amount;
+    return true;
+}
+
+static IR::Value MatchWholeQuadBallot(IR::Value expanded) {
+    IR::Value low{};
+    u32 seen = 0;
+    if (!MatchFourShifts(expanded, IR::Opcode::ShiftLeftLogical64, low, seen) || seen != 15) {
+        return {};
+    }
+    const auto* masked = low.TryInst();
+    if (!masked || masked->GetOpcode() != IR::Opcode::BitwiseAnd64) {
+        return {};
+    }
+    IR::Value collapsed{};
+    for (u32 i = 0; i < 2; ++i) {
+        const auto arg = masked->Arg(i);
+        if (arg.IsImmediate() && arg.Type() == IR::Type::U64 &&
+            arg.U64() == 0x1111111111111111ULL) {
+            collapsed = masked->Arg(1 - i);
+            break;
+        }
+    }
+    IR::Value ballot{};
+    seen = 0;
+    if (!MatchFourShifts(collapsed, IR::Opcode::ShiftRightLogical64, ballot, seen) || seen != 15) {
+        return {};
+    }
+    const auto* source = ballot.TryInst();
+    if (!source || source->GetOpcode() != IR::Opcode::Ballot) {
+        return {};
+    }
+    return source->Arg(0);
+}
+
+static IR::Value EmitWholeQuadPredicate(IR::Inst& expanded, const IR::U1& predicate) {
+    auto* block = expanded.GetParent();
+    auto point = IR::Block::InstructionList::s_iterator_to(expanded);
+    IR::IREmitter ir{*block, point};
+    const IR::U32 bit{ir.Select(predicate, ir.Imm32(1), ir.Imm32(0))};
+    IR::U32 mask = ir.Imm32(0);
+    for (u32 lane = 0; lane < 4; ++lane) {
+        mask = ir.BitwiseOr(mask, ir.QuadBroadcast(bit, ir.Imm32(lane)));
+    }
+    return ir.INotEqual(mask, ir.Imm32(0));
+}
+
 void InverseBallotEliminationPass(IR::Program& program) {
     std::vector<IR::Inst*> worklist;
     for (IR::Block* const block : program.blocks) {
@@ -96,6 +180,18 @@ void InverseBallotEliminationPass(IR::Program& program) {
         if (prod->GetOpcode() == IR::Opcode::Ballot) {
             inst->ReplaceUsesWithAndRemove(prod->Arg(0));
             continue;
+        }
+
+        if (program.info.hw_stage == HwStage::Fragment) {
+            const auto predicate = MatchWholeQuadBallot(value);
+            if (!predicate.IsEmpty()) {
+                const auto [it, inserted] = inst_map.try_emplace(prod);
+                if (inserted) {
+                    it->second = EmitWholeQuadPredicate(*prod, IR::U1{predicate});
+                }
+                inst->ReplaceUsesWithAndRemove(it->second);
+                continue;
+            }
         }
 
         IR::Block* const block = prod->GetParent();
