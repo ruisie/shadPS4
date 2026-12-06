@@ -312,10 +312,8 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
     vsharp.num_dwords = handle->NumArgs();
     for (size_t i = 0; i < handle->NumArgs(); ++i) {
         vsharp.dwords[i] = handle->Arg(i);
-        if (auto* inst = vsharp.dwords[i].TryInst();
-            inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
-            vsharp.dwords[i] = inst->Arg(0);
-        }
+        // ReadFirstLane is not an identity for a lane-varying descriptor.
+        // The lane elimination pass has already removed provably uniform reads.
     }
 
     // Attempt to "see through" various V# access patterns and have binding reproduce them
@@ -424,10 +422,15 @@ static bool IsSelectableBufferLoad(const IR::Inst& inst) {
 }
 
 static bool IsEntryValue(const IR::Value& value) {
-    return value.IsImmediate() || value.Inst()->GetParent()->ImmPredecessors().empty();
+    return !value.IsEmpty() && (value.IsImmediate() ||
+        (value.TryInst() && value.Inst()->GetParent() &&
+         value.Inst()->GetParent()->ImmPredecessors().empty()));
 }
 
 static bool CanRebuildSharpValue(const IR::Value& value, u32 depth) {
+    if (value.IsEmpty()) {
+        return false;
+    }
     if (IsEntryValue(value)) {
         return true;
     }
@@ -517,11 +520,7 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
     const IR::Inst* first_phi{};
     for (size_t i = 0; i < dwords.size(); ++i) {
         dwords[i] = handle->Arg(i);
-        if (const IR::Inst* const rfl = dwords[i].TryInst();
-            rfl && rfl->GetOpcode() == IR::Opcode::ReadFirstLane) {
-            dwords[i] = rfl->Arg(0);
-        }
-        const IR::Inst* const source = dwords[i].TryInst();
+         const IR::Inst* const source = dwords[i].TryInst();
         if (!source || IsSharpSource(source)) {
             continue;
         }
