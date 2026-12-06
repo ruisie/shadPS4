@@ -404,6 +404,8 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
 
 static bool IsSelectableBufferLoad(const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadBufferU8:
+    case IR::Opcode::LoadBufferU16:
     case IR::Opcode::LoadBufferU32:
     case IR::Opcode::LoadBufferU32x2:
     case IR::Opcode::LoadBufferU32x3:
@@ -598,7 +600,7 @@ static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
 static void SplitSelectedResourceLoad(IR::Block& block, IR::Inst& inst) {
     const auto op = inst.GetOpcode();
     const bool effect = IR::HasResourcePredicate(op);
-    const bool buffer = IsSelectableBufferLoad(inst) || IsBufferStore(inst);
+    const bool buffer = IsSelectableBufferLoad(inst) || IsBufferStore(inst) || IsBufferAtomic(inst);
     const bool image = op == IR::Opcode::ImageRead || op == IR::Opcode::ImageQueryDimensions ||
                        op == IR::Opcode::ImageSampleRaw || op == IR::Opcode::ImageWrite ||
                        IsImageAtomicInstruction(inst);
