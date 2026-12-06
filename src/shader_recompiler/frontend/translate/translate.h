@@ -81,6 +81,8 @@ public:
     void EmitScalarMemory(const GcnInst& inst);
     void EmitVectorAlu(const GcnInst& inst);
     bool TryEmitSdwaInteger(const GcnInst& inst);
+    bool TryEmitSdwaIntegerCompare(const GcnInst& inst);
+    IR::U32 ReadSdwaInteger(const InstOperand& source);
     void EmitVectorInterpolation(const GcnInst& inst);
     void EmitDataShare(const GcnInst& inst);
     void EmitVectorMemory(const GcnInst& inst);

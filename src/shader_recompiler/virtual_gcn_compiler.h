@@ -448,6 +448,47 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return CompileResult{CompileStatus::UnsupportedOperand, pcs[index], {}};
         };
         Instruction op{};
+        if (const auto cmp = Gcn::DecodeIntegerCompare32(inst.opcode);
+            cmp && inst.encoding == Gcn::InstEncoding::VOPC && !a.dpp) {
+            const auto& mask_dst = inst.dst[1];
+            Word mask_register = 0;
+            Mask sdwa = 0;
+            auto lhs_operand = a;
+            auto rhs_operand = b;
+            if (a.sdwa) {
+                const auto select_lhs = static_cast<Word>(a.sdwa_sel);
+                const auto select_rhs = static_cast<Word>(b.sdwa_sel);
+                if (select_lhs > 6 || select_rhs > 6)
+                    return bad();
+                if (mask_dst.field != F::VccLo) {
+                    if (mask_dst.field != F::ScalarGPR || (mask_dst.code & 1u) ||
+                        mask_dst.code >= Gcn::ScalarGPRMax)
+                        return bad();
+                    mask_register = mask_dst.code + 1;
+                }
+                sdwa = (Mask{SdwaCompareFlag | select_lhs | (select_rhs << 3) |
+                             (Word{a.input_modifier.sext} << 6) |
+                             (Word{b.input_modifier.sext} << 7)}
+                        << 32);
+                lhs_operand.sdwa = false;
+                rhs_operand.sdwa = false;
+                lhs_operand.sdwa_sel = Gcn::SdwaSelector::Invalid;
+                rhs_operand.sdwa_sel = Gcn::SdwaSelector::Invalid;
+                lhs_operand.input_modifier.sext = false;
+                rhs_operand.input_modifier.sext = false;
+            } else if (mask_dst.field != F::VccLo) {
+                return bad();
+            }
+            const auto lhs = EncodeOperand(lhs_operand, true);
+            const auto rhs = EncodeOperand(rhs_operand, true);
+            if (!lhs || !rhs)
+                return bad();
+            const auto flags = CompareControl(cmp->predicate, cmp->is_signed, cmp->update_exec,
+                                              lhs->kind, rhs->kind);
+            result.code.push_back({Op::VectorCompare, mask_register, lhs->value, rhs->value,
+                                   sdwa | flags});
+            continue;
+        }
         if(a.sdwa){
             const auto fn=DecodeModifierFunction(inst.opcode);
             if(!fn||
@@ -1288,212 +1329,6 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op={Op::Int64Compare,0,lhs->token,rhs->token,
                 Mask{pred&23u}|(Mask{signed_compare}<<3)|(Mask{lhs->vector}<<5)|
                 (Mask{rhs->vector}<<6)};
-            break;
-        }
-        case Opcode::V_CMP_F_I32:
-        case Opcode::V_CMP_LT_I32:
-        case Opcode::V_CMP_EQ_I32:
-        case Opcode::V_CMP_LE_I32:
-        case Opcode::V_CMP_GT_I32:
-        case Opcode::V_CMP_NE_I32:
-        case Opcode::V_CMP_GE_I32:
-        case Opcode::V_CMP_TRU_I32:
-        case Opcode::V_CMPX_F_I32:
-        case Opcode::V_CMPX_LT_I32:
-        case Opcode::V_CMPX_EQ_I32:
-        case Opcode::V_CMPX_LE_I32:
-        case Opcode::V_CMPX_GT_I32:
-        case Opcode::V_CMPX_NE_I32:
-        case Opcode::V_CMPX_GE_I32:
-        case Opcode::V_CMPX_TRU_I32:
-        case Opcode::V_CMP_F_U32:
-        case Opcode::V_CMP_LT_U32:
-        case Opcode::V_CMP_EQ_U32:
-        case Opcode::V_CMP_LE_U32:
-        case Opcode::V_CMP_GT_U32:
-        case Opcode::V_CMP_NE_U32:
-        case Opcode::V_CMP_GE_U32:
-        case Opcode::V_CMP_TRU_U32:
-        case Opcode::V_CMPX_F_U32:
-        case Opcode::V_CMPX_LT_U32:
-        case Opcode::V_CMPX_EQ_U32:
-        case Opcode::V_CMPX_LE_U32:
-        case Opcode::V_CMPX_GT_U32:
-        case Opcode::V_CMPX_NE_U32:
-        case Opcode::V_CMPX_GE_U32:
-        case Opcode::V_CMPX_TRU_U32: {
-            unsigned predicate{};
-            bool signed_compare{}, update_exec{};
-            switch (inst.opcode) {
-            case Opcode::V_CMP_F_I32:
-                predicate = 0;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_LT_I32:
-                predicate = 1;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_EQ_I32:
-                predicate = 2;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_LE_I32:
-                predicate = 3;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_GT_I32:
-                predicate = 4;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_NE_I32:
-                predicate = 5;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_GE_I32:
-                predicate = 6;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_TRU_I32:
-                predicate = 7;
-                signed_compare = true;
-                update_exec = false;
-                break;
-            case Opcode::V_CMPX_F_I32:
-                predicate = 0;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_LT_I32:
-                predicate = 1;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_EQ_I32:
-                predicate = 2;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_LE_I32:
-                predicate = 3;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_GT_I32:
-                predicate = 4;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_NE_I32:
-                predicate = 5;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_GE_I32:
-                predicate = 6;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_TRU_I32:
-                predicate = 7;
-                signed_compare = true;
-                update_exec = true;
-                break;
-            case Opcode::V_CMP_F_U32:
-                predicate = 0;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_LT_U32:
-                predicate = 1;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_EQ_U32:
-                predicate = 2;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_LE_U32:
-                predicate = 3;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_GT_U32:
-                predicate = 4;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_NE_U32:
-                predicate = 5;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_GE_U32:
-                predicate = 6;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMP_TRU_U32:
-                predicate = 7;
-                signed_compare = false;
-                update_exec = false;
-                break;
-            case Opcode::V_CMPX_F_U32:
-                predicate = 0;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_LT_U32:
-                predicate = 1;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_EQ_U32:
-                predicate = 2;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_LE_U32:
-                predicate = 3;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_GT_U32:
-                predicate = 4;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_NE_U32:
-                predicate = 5;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_GE_U32:
-                predicate = 6;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            case Opcode::V_CMPX_TRU_U32:
-                predicate = 7;
-                signed_compare = false;
-                update_exec = true;
-                break;
-            default:
-                return bad();
-            }
-            const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
-            if (inst.encoding != Gcn::InstEncoding::VOPC || !lhs || !rhs ||
-                inst.dst[1].field != F::VccLo)
-                return bad();
-            op = {Op::VectorCompare, 0, lhs->value, rhs->value,
-                  CompareControl(predicate, signed_compare, update_exec, lhs->kind, rhs->kind)};
             break;
         }
         case Opcode::V_READLANE_B32:

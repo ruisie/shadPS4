@@ -1261,6 +1261,8 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
                         unnormalized,linear,component,border,gather_tap,v1)&&
            texture_lerp(v0,v1,fz,value);
 }
+uint sdwa_read(uint value, uint sel, bool sext);
+
 uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool fp_compare=op==FLOAT_COMPARE;
     bool floating = op == FLOAT_ALU || fp_compare;
@@ -1268,7 +1270,11 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     bool quad_mask = op == S_ALU && f == ALU_WHOLE_QUAD_MASK;
-    if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
+    bool sdwa_compare = imm.y != 0u;
+    if (imm.x >= (floating ? 65536u : 4096u) ||
+        (sdwa_compare && (op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
+                          ((imm.y >> 3u) & 7u) > 6u ||
+                          (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
         (floating ? f > (fp_compare ? 31u : PACK_F16_RTZ)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
@@ -1333,15 +1339,23 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         if (!lane_set(mask,lane)) continue;
         uint lhs = read_operand(base,ka,a,lane,mask), rhs = read_operand(base,kb,b,lane,mask);
         bool bit = false;
-        if (compare) bit = eval_compare(f & 7u,(f & 8u)!=0u,lhs,rhs);
-        else {
+        if (compare) {
+            if (sdwa_compare) {
+                lhs = sdwa_read(lhs, imm.y & 7u, (imm.y & 64u) != 0u);
+                rhs = sdwa_read(rhs, (imm.y >> 3u) & 7u, (imm.y & 128u) != 0u);
+            }
+            bit = eval_compare(f & 7u, (f & 8u) != 0u, lhs, rhs);
+        } else {
             uvec3 value = eval_alu(f,lhs,rhs,lane_set(vcc,lane),true,lane);
             write_v(base,dst,lane,value.x);
             bit = write_vcc && value.y != 0u;
         }
         if (bit) predicate[lane >> 5u] |= 1u << (lane & 31u);
     }
-    if (write_vcc) {
+    if (sdwa_compare && dst != 0u) {
+        write_s(base, dst - 1u, predicate.x);
+        write_s(base, dst, predicate.y);
+    } else if (write_vcc) {
         put_mask(base + VCC,predicate);
         words[base + VCC_DEFINED] = 3u;
     }
@@ -3650,7 +3664,8 @@ void cooperative_step(uint w) {
     uint op = valid_pc ? code[pc * 6u] : 0xffffffffu;
     bool parallel_op = op == V_IMM || op == LANE_ID || op == V_MOVE ||
                        op == V_ADD || op == V_ADD_CARRY || op == V_CMP_EQ ||
-                       op == V_SHIFT_LEFT || op == V_ALU || op == V_COMPARE || op == FLOAT_ALU;
+                       op == V_SHIFT_LEFT || op == V_ALU || op == FLOAT_ALU ||
+                       (op == V_COMPARE && code[pc * 6u + 5u] == 0u);
     rendezvous();
     if ((!lane_private_lds && (op == LDS_READ || op == LDS_WRITE)) || op == BUFFER_READ ||
         op == BUFFER_WRITE || op == BUFFER_ATOMIC) {
@@ -3745,7 +3760,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 93u || buffer_count > 32u ||
+    if (params.version != 94u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

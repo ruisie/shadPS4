@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include "common/assert.h"
 #include "shader_recompiler/frontend/opcodes.h"
 
@@ -22,6 +23,22 @@ enum OperandFieldRange {
     VectorGPRMin = 256,
     VectorGPRMax = 511
 };
+
+struct IntegerCompare32 {
+    u32 predicate;
+    bool is_signed;
+    bool update_exec;
+};
+
+constexpr std::optional<IntegerCompare32> DecodeIntegerCompare32(Opcode opcode) {
+    constexpr u32 first = u32(Opcode::V_CMP_F_I32);
+    constexpr u32 unsigned_bit = u32(Opcode::V_CMP_F_U32) - first;
+    constexpr u32 exec_bit = u32(Opcode::V_CMPX_F_I32) - first;
+    const u32 control = u32(opcode) - first;
+    if (control & ~(unsigned_bit | exec_bit | 7u))
+        return std::nullopt;
+    return IntegerCompare32{control & 7u, !(control & unsigned_bit), bool(control & exec_bit)};
+}
 
 /// These are applied after loading an operand register.
 struct InputModifiers {

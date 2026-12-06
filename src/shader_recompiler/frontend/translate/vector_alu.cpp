@@ -11,39 +11,70 @@
 
 namespace Shader::Gcn {
 
+static std::pair<u32, u32> SdwaField(SdwaSelector selection) {
+    const u32 index = static_cast<u32>(selection);
+    if (selection < SdwaSelector::Word0)
+        return {8, index * 8};
+    if (selection < SdwaSelector::Dword)
+        return {16, (index - static_cast<u32>(SdwaSelector::Word0)) * 16};
+    return {32, 0};
+}
+
+static bool ValidSdwaRegister(const InstOperand& source) {
+    return (source.field == OperandField::VectorGPR || source.field == OperandField::ScalarGPR) &&
+           source.sdwa_sel < SdwaSelector::Invalid && !source.input_modifier.neg_hi;
+}
+
+static bool ValidSdwaInteger(const InstOperand& source) {
+    return ValidSdwaRegister(source) && !source.input_modifier.abs && !source.input_modifier.neg;
+}
+
+static bool ValidSdwaFloat(const InstOperand& source) {
+    return ValidSdwaRegister(source) && source.sdwa_sel == SdwaSelector::Dword &&
+           !source.input_modifier.sext;
+}
+
+static bool IsDwordFloatAlu(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_ADD_F32:
+    case Opcode::V_SUB_F32:
+    case Opcode::V_SUBREV_F32:
+    case Opcode::V_MUL_F32:
+    case Opcode::V_MIN_F32:
+    case Opcode::V_MAX_F32:
+    case Opcode::V_FRACT_F32:
+    case Opcode::V_TRUNC_F32:
+    case Opcode::V_CEIL_F32:
+    case Opcode::V_RNDNE_F32:
+    case Opcode::V_FLOOR_F32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+IR::U32 Translator::ReadSdwaInteger(const InstOperand& source) {
+    const IR::U32 bits = GetSrc(source);
+    const auto [width, offset] = SdwaField(source.sdwa_sel);
+    if (width == 32)
+        return bits;
+    return IR::U32{ir.BitFieldExtract(bits, ir.Imm32(offset), ir.Imm32(width),
+                                     source.input_modifier.sext)};
+}
+
 bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     const auto& dst = inst.dst[0];
     const auto& a = inst.src[0];
     const auto& b = inst.src[1];
     const bool unary = inst.encoding == InstEncoding::VOP1;
-    const auto valid_source = [](const InstOperand& source) {
-        return (source.field == OperandField::VectorGPR ||
-                source.field == OperandField::ScalarGPR) &&
-               source.sdwa_sel < SdwaSelector::Invalid && !source.input_modifier.abs &&
-               !source.input_modifier.neg && !source.input_modifier.neg_hi;
-    };
     if ((!unary && inst.encoding != InstEncoding::VOP2) ||
         dst.field != OperandField::VectorGPR || dst.sdwa_sel == SdwaSelector::Invalid ||
         dst.sdwa_dst == SdwaDstUnused::Invalid || dst.output_modifier.clamp ||
-        dst.output_modifier.multiplier != 0.f || !valid_source(a) || (!unary && !valid_source(b)))
+        dst.output_modifier.multiplier != 0.f || !ValidSdwaInteger(a) ||
+        (!unary && !ValidSdwaInteger(b)))
         return false;
 
-    const auto field = [](SdwaSelector selection) -> std::pair<u32, u32> {
-        const u32 index = static_cast<u32>(selection);
-        if (selection < SdwaSelector::Word0)
-            return {8, index * 8};
-        if (selection < SdwaSelector::Dword)
-            return {16, (index - static_cast<u32>(SdwaSelector::Word0)) * 16};
-        return {32, 0};
-    };
-    const auto read = [&](const InstOperand& source) -> IR::U32 {
-        const IR::U32 bits = GetSrc(source);
-        const auto [width, offset] = field(source.sdwa_sel);
-        if (width == 32)
-            return bits;
-        return IR::U32{ir.BitFieldExtract(bits, ir.Imm32(offset), ir.Imm32(width),
-                                         source.input_modifier.sext)};
-    };
+    const auto read = [&](const InstOperand& source) { return ReadSdwaInteger(source); };
     const auto shift_count = [&](const InstOperand& source) -> IR::U32 {
         return IR::U32{ir.BitwiseAnd(read(source), ir.Imm32(31u))};
     };
@@ -139,7 +170,7 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     }
 
     const IR::VectorReg reg{dst.code};
-    const auto [width, offset] = field(dst.sdwa_sel);
+    const auto [width, offset] = SdwaField(dst.sdwa_sel);
     if (width < 32) {
         if (dst.sdwa_dst == SdwaDstUnused::Preserve) {
             const IR::U32 old_value = ir.GetVectorReg<IR::U32>(reg);
@@ -154,14 +185,39 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
     return true;
 }
 
+bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
+    const auto cmp = DecodeIntegerCompare32(inst.opcode);
+    const auto& dst = inst.dst[1];
+    if (!cmp || !ValidSdwaInteger(inst.src[0]) || !ValidSdwaInteger(inst.src[1]) ||
+        (dst.field != OperandField::VccLo &&
+         (dst.field != OperandField::ScalarGPR || (dst.code & 1u) || dst.code >= ScalarGPRMax)))
+        return false;
+
+    constexpr std::array conditions{ConditionOp::F,  ConditionOp::LT, ConditionOp::EQ,
+                                    ConditionOp::LE, ConditionOp::GT, ConditionOp::LG,
+                                    ConditionOp::GE, ConditionOp::TRU};
+    V_CMP_U32(conditions[cmp->predicate], cmp->is_signed, cmp->update_exec, inst);
+    return true;
+}
+
 void Translator::EmitVectorAlu(const GcnInst& inst) {
     const auto& src = inst.src[0];
     if (src.sdwa) {
-        if (!TryEmitSdwaInteger(inst)) {
-            info.requires_virtual_execution = true;
-            LogMissingOpcode(inst);
+        const auto& dst = inst.dst[0];
+        const bool unary = inst.encoding == InstEncoding::VOP1;
+        if (IsDwordFloatAlu(inst.opcode) && (unary || inst.encoding == InstEncoding::VOP2) &&
+            dst.field == OperandField::VectorGPR && dst.sdwa_sel == SdwaSelector::Dword &&
+            dst.sdwa_dst != SdwaDstUnused::Invalid && ValidSdwaFloat(src) &&
+            (unary || ValidSdwaFloat(inst.src[1]))) {
+            auto plain = inst;
+            plain.src[0].sdwa = false;
+            return EmitVectorAlu(plain);
         }
-        return;
+        if (inst.encoding == InstEncoding::VOPC ? TryEmitSdwaIntegerCompare(inst)
+                                                : TryEmitSdwaInteger(inst))
+            return;
+        info.requires_virtual_execution = true;
+        return LogMissingOpcode(inst);
     }
     if (src.dpp) {
         const auto& dpp = *src.dpp;
@@ -169,7 +225,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         const bool plain_move = inst.opcode == Opcode::V_MOV_B32 &&
                                 inst.encoding == InstEncoding::VOP1 && !src.input_modifier.abs &&
                                 !src.input_modifier.neg && !src.input_modifier.neg_hi;
-        if (!identity || !plain_move) {
+        const bool float_alu = IsDwordFloatAlu(inst.opcode) &&
+                               (inst.encoding == InstEncoding::VOP1 ||
+                                inst.encoding == InstEncoding::VOP2);
+        if (!identity || (!plain_move && !float_alu)) {
             info.requires_virtual_execution = true;
             return LogMissingOpcode(inst);
         }
@@ -1526,8 +1585,9 @@ void Translator::V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const Gc
 }
 
 void Translator::V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst) {
-    const IR::U32 src0{GetSrc(inst.src[0])};
-    const IR::U32 src1{GetSrc(inst.src[1])};
+    const bool sdwa = inst.src[0].sdwa;
+    const IR::U32 src0 = sdwa ? ReadSdwaInteger(inst.src[0]) : GetSrc(inst.src[0]);
+    const IR::U32 src1 = sdwa ? ReadSdwaInteger(inst.src[1]) : GetSrc(inst.src[1]);
     const IR::U1 result = [&] {
         switch (op) {
         case ConditionOp::F:

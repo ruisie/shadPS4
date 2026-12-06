@@ -28,6 +28,7 @@ constexpr unsigned ExportComponents = ExportTargets * 4;
 constexpr unsigned InterpComponents = 32 * 4;
 constexpr Word ExportDoneBit = 1;
 constexpr Word ExportValidMaskBit = 2;
+constexpr Word SdwaCompareFlag = 1u << 8;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
 }
@@ -1084,7 +1085,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                  : (function >= AluFunction::SignExtend8 && function <= AluFunction::WholeQuadMask));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
-        if (i.imm >= (floating ? 65536u : 4096u) ||
+        const Word selectors = static_cast<Word>(i.imm >> 32);
+        const bool sdwa_compare = selectors != 0;
+        if (static_cast<Word>(i.imm) >= (floating ? 65536u : 4096u) ||
+            (sdwa_compare &&
+             (i.op != Op::VectorCompare || (selectors >> 8) != 1u || (selectors & 7u) > 6 ||
+              ((selectors >> 3) & 7u) > 6 ||
+              (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
                             (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackF16Rtz))
                       : (!compare && !valid_alu)) ||
@@ -1213,7 +1220,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 continue;
             const auto a = read(ka, i.a, lane), b = read(kb, i.b, lane);
             if (compare) {
-                if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, a, b))
+                const Word lhs = sdwa_compare ? SdwaRead(a, selectors & 7u, selectors & 64u) : a;
+                const Word rhs =
+                    sdwa_compare ? SdwaRead(b, (selectors >> 3) & 7u, selectors & 128u) : b;
+                if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, lhs, rhs))
                     predicate |= LaneBit(lane);
             } else {
                 const auto result =
@@ -1223,7 +1233,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                     predicate |= LaneBit(lane);
             }
         }
-        if (write_vcc) {
+        if (sdwa_compare && i.dst) {
+            s.SetScalar(i.dst - 1, static_cast<Word>(predicate));
+            s.SetScalar(i.dst, static_cast<Word>(predicate >> 32));
+        } else if (write_vcc) {
             s.vcc = predicate;
             s.vcc_defined = 3;
         }
