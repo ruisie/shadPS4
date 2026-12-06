@@ -55,7 +55,9 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicUMax64:
     case IR::Opcode::BufferAtomicFMax32:
     case IR::Opcode::BufferAtomicInc32:
+    case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec32:
+    case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicAnd32:
     case IR::Opcode::BufferAtomicOr32:
     case IR::Opcode::BufferAtomicXor32:
