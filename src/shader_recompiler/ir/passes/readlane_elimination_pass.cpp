@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <optional>
 #include <unordered_set>
+#include <vector>
 #include "shader_recompiler/ir/ir_emitter.h"
 #include <unordered_map>
 #include <queue>
