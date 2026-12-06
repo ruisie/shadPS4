@@ -54,6 +54,7 @@ const uint GDS_ACCESS = 78u;
 const uint GDS_ACCESS64 = 79u;
 const uint FORMATTED_BUFFER_READ = 80u;
 const uint CHECK_SGPR_PAIR = 81u;
+const uint PACKED_FLOAT16_ALU = 82u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -2469,13 +2470,76 @@ uint fp16_flush(uint value, bool keep_denormals) {
     return keep_denormals || (value & 0x7c00u) != 0u ? value : value & 0x8000u;
 }
 
-uint fp16_eval(uint fn, uint a, uint b, uint mode) {
+bool fp16_infinity(uint value) { return (value & 0x7fffu) == 0x7c00u; }
+
+bool fp16_admissible(uint fn, uint a, uint b, uint c, uint mode) {
     a = fp16_flush(a & 0xffffu, (mode & 4u) != 0u);
     b = fp16_flush(b & 0xffffu, (mode & 4u) != 0u);
-    if (fn == 0u) return fp16_add(a, b, mode);
-    if (fn == 1u) return fp16_add(a, b ^ 0x8000u, mode);
-    if (fn == 2u) return fp16_mul(a, b, mode);
-    if (fn == 5u) return fp16_add(b, a ^ 0x8000u, mode);
+    c = fp16_flush(c & 0xffffu, (mode & 4u) != 0u);
+    if ((a & 0x7fffu) > 0x7c00u || (b & 0x7fffu) > 0x7c00u ||
+        (fn == 6u && (c & 0x7fffu) > 0x7c00u))
+        return false;
+    if (fn == 0u || fn == 1u || fn == 5u)
+        return !fp16_infinity(a) || !fp16_infinity(b) || (((a ^ b) & 0x8000u) != 0u) == (fn != 0u);
+    if ((fn == 2u || fn == 6u) && (fp16_infinity(a) || fp16_infinity(b)))
+        return (a & 0x7fffu) != 0u && (b & 0x7fffu) != 0u &&
+               (fn != 6u || !fp16_infinity(c) || ((a ^ b ^ c) & 0x8000u) == 0u);
+    return true;
+}
+
+uint fp16_exact_significand(uint value, out int exponent) {
+    uint encoded = (value >> 10u) & 31u;
+    exponent = int(max(1u, encoded)) - 25;
+    return (value & 1023u) | (encoded != 0u ? 1024u : 0u);
+}
+
+uint fp16_fma(uint a, uint b, uint c, uint mode) {
+    int exp_a, exp_b, exp_c;
+    uint sig_a = fp16_exact_significand(a, exp_a);
+    uint sig_b = fp16_exact_significand(b, exp_b);
+    uint sig_c = fp16_exact_significand(c, exp_c);
+    uint product = sig_a * sig_b;
+    uint product_sign = (a ^ b) & 0x8000u, addend_sign = c & 0x8000u;
+    uint cancel_sign = (mode & 3u) == 2u ? 0x8000u : 0u;
+    if (product == 0u && sig_c == 0u)
+        return product_sign == addend_sign ? product_sign : cancel_sign;
+    int p_top = max(0, findMSB(product)), c_top = max(0, findMSB(sig_c));
+    int p_exp = exp_a + exp_b + p_top, c_exp = exp_c + c_top;
+    int exponent = product == 0u ? c_exp : sig_c == 0u ? p_exp : max(p_exp, c_exp);
+    const int align_bit = 58;
+    uvec2 p = product == 0u ? uvec2(0u) :
+        fp_jam64(fp_shl64(uvec2(product, 0u), uint(align_bit - p_top)), uint(exponent - p_exp));
+    uvec2 q = sig_c == 0u ? uvec2(0u) :
+        fp_jam64(fp_shl64(uvec2(sig_c, 0u), uint(align_bit - c_top)), uint(exponent - c_exp));
+    bool p_larger = !less_pair(p, q, false);
+    uvec2 magnitude = product_sign == addend_sign ? add_pair(p, q) :
+                     p_larger ? sub_pair(p, q) : sub_pair(q, p);
+    if (empty_mask(magnitude)) return cancel_sign;
+    int top = magnitude.y != 0u ? 32 + findMSB(magnitude.y) : findMSB(magnitude.x);
+    uint sig = top >= 13 ? fp_jam64(magnitude, uint(top - 13)).x :
+                           magnitude.x << uint(13 - top);
+    return fp16_round(p_larger ? product_sign : addend_sign, exponent - align_bit + top + 15, sig, mode);
+}
+
+uint fp16_eval(uint fn, uint a, uint b, uint c, uint mode) {
+    a = fp16_flush(a & 0xffffu, (mode & 4u) != 0u);
+    b = fp16_flush(b & 0xffffu, (mode & 4u) != 0u);
+    c = fp16_flush(c & 0xffffu, (mode & 4u) != 0u);
+    if (fn == 5u) {
+        uint tmp = b;
+        b = a;
+        a = tmp;
+        fn = 1u;
+    }
+    if (fn == 0u || fn == 1u) {
+        if (fn == 1u) b ^= 0x8000u;
+        return fp16_infinity(a) ? a : fp16_infinity(b) ? b : fp16_add(a, b, mode);
+    }
+    if (fn == 2u || fn == 6u) {
+        if (fp16_infinity(a) || fp16_infinity(b)) return ((a ^ b) & 0x8000u) | 0x7c00u;
+        if (fn == 6u) return fp16_infinity(c) ? c : fp16_fma(a, b, c, mode);
+        return fp16_mul(a, b, mode);
+    }
     uint order_a = (a & 0x8000u) != 0u ? a ^ 0xffffu : a | 0x8000u;
     uint order_b = (b & 0x8000u) != 0u ? b ^ 0xffffu : b | 0x8000u;
     uint value = ((order_a < order_b) == (fn == 3u)) ? a : b;
@@ -2497,9 +2561,47 @@ uint step_float16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
         if (!lane_set(mask, lane)) continue;
         uint lhs = read_operand(base, kind, a, lane, mask);
         uint rhs = read_v(base, b, lane);
-        if ((lhs & 0x7c00u) == 0x7c00u || (rhs & 0x7c00u) == 0x7c00u)
+        if (!fp16_admissible(fn, lhs, rhs, 0u, mode))
             return UNDEFINED_INPUT;
-        values[lane] = (read_v(base, dst, lane) & 0xffff0000u) | fp16_eval(fn, lhs, rhs, mode);
+        values[lane] = (read_v(base, dst, lane) & 0xffff0000u) | fp16_eval(fn, lhs, rhs, 0u, mode);
+    }
+    for (uint lane = 0u; lane < 64u; ++lane)
+        if (lane_set(mask, lane)) write_v(base, dst, lane, values[lane]);
+    return ADVANCED;
+}
+
+uint step_packed_float16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint flags = imm.x, fn = flags & 7u, mode = (flags >> 3u) & 15u;
+    uint count = fn == 6u ? 3u : 2u;
+    if (flags >= (1u << 26u) || dst >= 256u || fn > 6u || (count == 2u && imm.y != 0u))
+        return INVALID;
+    uint source[3] = uint[3](a, b, imm.y);
+    uint kinds[3];
+    for (uint k = 0u; k < count; ++k) {
+        kinds[k] = (flags >> (7u + 2u * k)) & 3u;
+        if (kinds[k] == 3u || !valid_operand(kinds[k], source[k], true)) return INVALID;
+    }
+    if (empty_mask(mask)) return ADVANCED;
+    for (uint k = 0u; k < count; ++k)
+        if (!defined_operand(base, kinds[k], source[k], mask)) return UNDEFINED_INPUT;
+    uint values[64];
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(mask, lane)) continue;
+        values[lane] = 0u;
+        for (uint part = 0u; part < 2u; ++part) {
+            uvec3 operands = uvec3(0u);
+            for (uint k = 0u; k < count; ++k) {
+                uint selector = (flags >> (13u + part * 3u + k)) & 1u;
+                uint sign = (flags >> (19u + part * 3u + k)) & 1u;
+                uint raw = read_operand(base, kinds[k], source[k], lane, mask);
+                operands[k] = ((raw >> (16u * selector)) & 0xffffu) ^ (sign << 15u);
+            }
+            if (!fp16_admissible(fn, operands.x, operands.y, operands.z, mode)) return UNDEFINED_INPUT;
+            uint result = fp16_eval(fn, operands.x, operands.y, operands.z, mode);
+            if ((flags & (1u << 25u)) != 0u)
+                result = (result & 0x8000u) != 0u ? 0u : min(result, 0x3c00u);
+            values[lane] |= result << (16u * part);
+        }
     }
     for (uint lane = 0u; lane < 64u; ++lane)
         if (lane_set(mask, lane)) write_v(base, dst, lane, values[lane]);
@@ -2521,8 +2623,9 @@ uint step_wave(uint w) {
         if (status == ADVANCED) words[base + PC] = pc + 1u;
         return status;
     }
-    if (op == FLOAT16_ALU) {
-        uint status = step_float16(base, exec_mask, dst, a, b, imm);
+    if (op == FLOAT16_ALU || op == PACKED_FLOAT16_ALU) {
+        uint status = op == FLOAT16_ALU ? step_float16(base, exec_mask, dst, a, b, imm)
+                                       : step_packed_float16(base, exec_mask, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
         return status;
     }
@@ -4012,7 +4115,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 105u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 106u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

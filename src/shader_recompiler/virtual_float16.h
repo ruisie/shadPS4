@@ -17,7 +17,7 @@ enum class Rounding : Word {
     TowardZero,
 };
 
-enum class Function : Word { Add, Sub, Mul, Min, Max, SubReverse };
+enum class Function : Word { Add, Sub, Mul, Min, Max, SubReverse, Fused };
 
 constexpr Word Sign = 0x8000u;
 constexpr Word Infinity = 0x7c00u;
@@ -26,6 +26,10 @@ constexpr Word Fraction = Hidden - 1;
 
 constexpr bool Finite(Word half) {
     return (half & Infinity) != Infinity;
+}
+
+constexpr bool IsInfinity(Word value) {
+    return (value & 0x7fffu) == Infinity;
 }
 
 constexpr Word Flush(Word half, bool keep_denormals) {
@@ -114,18 +118,89 @@ constexpr Word Mul(Word a, Word b, Word mode) {
                      ShiftJam(product, carry ? 8 : 7), mode);
 }
 
-constexpr Word Evaluate(Function function, Word a, Word b, Word mode) {
+constexpr bool Admissible(Function function, Word a, Word b, Word mode, Word c = 0) {
     a = Flush(a & 0xffffu, mode & 4u);
     b = Flush(b & 0xffffu, mode & 4u);
-    switch (function) {
-    case Function::Add:
-        return Add(a, b, mode);
-    case Function::Sub:
-        return Add(a, b ^ Sign, mode);
-    case Function::SubReverse:
-        return Add(b, a ^ Sign, mode);
-    case Function::Mul:
+    c = Flush(c & 0xffffu, mode & 4u);
+    const auto nan = [](Word value) { return (value & ~Sign) > Infinity; };
+    if (nan(a) || nan(b) || (function == Function::Fused && nan(c)))
+        return false;
+    if (function == Function::Add || function == Function::Sub ||
+        function == Function::SubReverse) {
+        return !IsInfinity(a) || !IsInfinity(b) ||
+               bool((a ^ b) & Sign) == (function != Function::Add);
+    }
+    if (function == Function::Mul || function == Function::Fused) {
+        if (!IsInfinity(a) && !IsInfinity(b))
+            return true;
+        return (a & ~Sign) && (b & ~Sign) &&
+               (function != Function::Fused || !IsInfinity(c) || !((a ^ b ^ c) & Sign));
+    }
+    return true;
+}
+
+constexpr Word Fma(Word a, Word b, Word c, Word mode) {
+    const auto unpack = [](Word value) {
+        const Word exponent = (value & Infinity) >> 10;
+        return std::pair{(value & Fraction) | (exponent ? Hidden : 0u),
+                         (exponent ? static_cast<int>(exponent) : 1) - 25};
+    };
+    const auto [sig_a, exp_a] = unpack(a);
+    const auto [sig_b, exp_b] = unpack(b);
+    const auto [sig_c, exp_c] = unpack(c);
+    const Word product = sig_a * sig_b;
+    const Word product_sign = (a ^ b) & Sign;
+    const Word addend_sign = c & Sign;
+    if (!product && !sig_c)
+        return product_sign == addend_sign ? product_sign : ((mode & 3u) == 2u ? Sign : 0u);
+    const int product_top = product ? static_cast<int>(std::bit_width(product)) - 1 : 0;
+    const int addend_top = sig_c ? static_cast<int>(std::bit_width(sig_c)) - 1 : 0;
+    const int p_exp = exp_a + exp_b + product_top;
+    const int c_exp = exp_c + addend_top;
+    const int exponent = !product ? c_exp : !sig_c ? p_exp : (p_exp > c_exp ? p_exp : c_exp);
+    const auto shift_jam = [](std::uint64_t value, unsigned shift) -> std::uint64_t {
+        if (shift == 0)
+            return value;
+        if (shift >= 64)
+            return value != 0;
+        return (value >> shift) | ((value << (64 - shift)) != 0);
+    };
+    // Close exponents align exactly. Distant terms retain the sticky bit below the guard bits.
+    constexpr int precision = 58;
+    const auto p = product ? shift_jam(std::uint64_t{product} << (precision - product_top),
+                                       static_cast<unsigned>(exponent - p_exp)) : 0;
+    const auto q = sig_c ? shift_jam(std::uint64_t{sig_c} << (precision - addend_top),
+                                     static_cast<unsigned>(exponent - c_exp)) : 0;
+    const auto magnitude = product_sign == addend_sign ? p + q : p >= q ? p - q : q - p;
+    if (!magnitude)
+        return (mode & 3u) == 2u ? Sign : 0;
+    const Word sign = p >= q ? product_sign : addend_sign;
+    const int top = static_cast<int>(std::bit_width(magnitude)) - 1;
+    const auto significand = top >= 13 ? shift_jam(magnitude, static_cast<unsigned>(top - 13))
+                                      : magnitude << (13 - top);
+    return RoundPack(sign, exponent - precision + top + 15, static_cast<Word>(significand), mode);
+}
+
+constexpr Word Evaluate(Function function, Word a, Word b, Word mode, Word c = 0) {
+    a = Flush(a & 0xffffu, mode & 4u);
+    b = Flush(b & 0xffffu, mode & 4u);
+    c = Flush(c & 0xffffu, mode & 4u);
+    if (function == Function::SubReverse) {
+        std::swap(a, b);
+        function = Function::Sub;
+    }
+    if (function == Function::Add || function == Function::Sub) {
+        b ^= function == Function::Sub ? Sign : 0u;
+        return IsInfinity(a) ? a : IsInfinity(b) ? b : Add(a, b, mode);
+    }
+    if (function == Function::Mul || function == Function::Fused) {
+        if (IsInfinity(a) || IsInfinity(b))
+            return ((a ^ b) & Sign) | Infinity;
+        if (function == Function::Fused)
+            return IsInfinity(c) ? c : Fma(a, b, c, mode);
         return Mul(a, b, mode);
+    }
+    switch (function) {
     case Function::Min:
     case Function::Max: {
         const auto key = [](Word half) { return half & Sign ? half ^ 0xffffu : half | Sign; };
@@ -133,8 +208,9 @@ constexpr Word Evaluate(Function function, Word a, Word b, Word mode) {
         const Word value = (less == (function == Function::Min)) ? a : b;
         return Flush(value, mode & 8u);
     }
+    default:
+        return 0;
     }
-    return 0;
 }
 
 constexpr Word ToFloatBits(Word half) {

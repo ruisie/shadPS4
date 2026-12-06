@@ -163,6 +163,7 @@ enum class Op : std::uint8_t {
     GdsAccess64,
     FormattedBufferRead,
     CheckSgprPair,
+    PackedFloat16Alu,
 };
 
 constexpr bool IsGdsAccess(Op op) {
@@ -1085,10 +1086,57 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 continue;
             const Word a = ReadOperand(s, kind, i.a, lane);
             const Word b = s.vgpr[i.b][lane];
-            if (!Float16::Finite(a) || !Float16::Finite(b))
+            if (!Float16::Admissible(function, a, b, mode))
                 return Status::UndefinedInput;
             values[lane] = (s.vgpr[i.dst][lane] & 0xffff0000u) |
                            Float16::Evaluate(function, a, b, mode);
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, values[lane]);
+        return next();
+    }
+    case Op::PackedFloat16Alu: {
+        const Word flags = static_cast<Word>(i.imm);
+        const auto function = static_cast<Float16::Function>(flags & 7u);
+        const Word mode = (flags >> 3) & 15u;
+        const bool fused = function == Float16::Function::Fused;
+        const Word count = fused ? 3 : 2;
+        const std::array source{i.a, i.b, static_cast<Word>(i.imm >> 32)};
+        if (flags >= (1u << 26) || !vr(i.dst) || function > Float16::Function::Fused ||
+            (!fused && source[2]))
+            return Status::InvalidProgram;
+        std::array<OperandKind, 3> kinds{};
+        for (Word k = 0; k < count; ++k) {
+            kinds[k] = static_cast<OperandKind>((flags >> (7 + 2 * k)) & 3u);
+            if (kinds[k] == OperandKind::MaskWord || !OperandValid(kinds[k], source[k]))
+                return Status::InvalidProgram;
+        }
+        if (!active)
+            return next();
+        for (Word k = 0; k < count; ++k) {
+            if (!OperandDefined(s, kinds[k], source[k], active))
+                return Status::UndefinedInput;
+        }
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            for (Word half = 0; half < 2; ++half) {
+                std::array<Word, 3> operands{};
+                for (Word k = 0; k < count; ++k) {
+                    const Word selector = (flags >> (13 + half * 3 + k)) & 1u;
+                    const Word sign = (flags >> (19 + half * 3 + k)) & 1u;
+                    const Word input = ReadOperand(s, kinds[k], source[k], lane);
+                    operands[k] = ((input >> (16 * selector)) & 0xffffu) ^ (sign << 15);
+                }
+                if (!Float16::Admissible(function, operands[0], operands[1], mode, operands[2]))
+                    return Status::UndefinedInput;
+                Word result = Float16::Evaluate(function, operands[0], operands[1], mode, operands[2]);
+                if (flags & (1u << 25))
+                    result = result & Float16::Sign ? 0 : std::min(result, 0x3c00u);
+                values[lane] |= result << (16 * half);
+            }
         }
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))

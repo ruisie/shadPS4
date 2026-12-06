@@ -2064,6 +2064,51 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(*fp32_mode) << 12)};
             break;
         }
+        case Opcode::V_PK_ADD_F16:
+        case Opcode::V_PK_MUL_F16:
+        case Opcode::V_PK_MIN_F16:
+        case Opcode::V_PK_MAX_F16:
+        case Opcode::V_PK_FMA_F16: {
+            using Fn = Float16::Function;
+            const auto fn = inst.opcode == Opcode::V_PK_ADD_F16 ? Fn::Add
+                            : inst.opcode == Opcode::V_PK_MUL_F16 ? Fn::Mul
+                            : inst.opcode == Opcode::V_PK_MIN_F16 ? Fn::Min
+                            : inst.opcode == Opcode::V_PK_MAX_F16 ? Fn::Max
+                                                                 : Fn::Fused;
+            auto target = dst;
+            target.output_modifier.clamp = false;
+            if (inst.encoding != Gcn::InstEncoding::VOP3P || !fp64_mode || *fp64_mode > 15 ||
+                !Vector(target))
+                return bad();
+            const Word count = fn == Fn::Fused ? 3 : 2;
+            Word flags = static_cast<Word>(fn) | (*fp64_mode << 3) |
+                         (Word{dst.output_modifier.clamp} << 25);
+            std::array<Word, 3> operands{};
+            for (Word k = 0; k < count; ++k) {
+                auto source = inst.src[k];
+                flags |= (Word{source.op_sel.op_sel} << (13 + k)) |
+                         (Word{source.op_sel.op_sel_hi} << (16 + k)) |
+                         (Word{source.input_modifier.neg} << (19 + k)) |
+                         (Word{source.input_modifier.neg_hi} << (22 + k));
+                source.op_sel = {};
+                source.input_modifier.neg = false;
+                source.input_modifier.neg_hi = false;
+                const auto operand = EncodeOperand(source, true);
+                if (!operand || operand->kind == OperandKind::MaskWord)
+                    return bad();
+                operands[k] = operand->value;
+                if (operand->kind == OperandKind::Immediate) {
+                    if (source.field != F::ConstZero &&
+                        (source.field < F::ConstFloatPos_0_5 || source.field > F::ConstFloatNeg_4_0))
+                        return bad();
+                    operands[k] = Float16::FromFloatBits(operand->value, Float16::Rounding::NearestEven);
+                }
+                flags |= static_cast<Word>(operand->kind) << (7 + 2 * k);
+            }
+            op = {Op::PackedFloat16Alu, dst.code, operands[0], operands[1],
+                  flags | (Mask{operands[2]} << 32)};
+            break;
+        }
         case Opcode::V_ADD_F16:
         case Opcode::V_SUB_F16:
         case Opcode::V_SUBREV_F16:
