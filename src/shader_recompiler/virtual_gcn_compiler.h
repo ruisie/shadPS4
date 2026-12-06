@@ -461,7 +461,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         };
         Instruction op{};
         if (const auto cmp = Gcn::DecodeIntegerCompare32(inst.opcode);
-            cmp && inst.encoding == Gcn::InstEncoding::VOPC && !a.dpp) {
+            cmp && (inst.encoding == Gcn::InstEncoding::VOPC ||
+                    inst.encoding == Gcn::InstEncoding::VOP3) && !a.dpp) {
             const auto& mask_dst = inst.dst[1];
             Word mask_register = 0;
             Mask sdwa = 0;
@@ -488,6 +489,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 rhs_operand.sdwa_sel = Gcn::SdwaSelector::Invalid;
                 lhs_operand.input_modifier.sext = false;
                 rhs_operand.input_modifier.sext = false;
+            } else if (inst.encoding == Gcn::InstEncoding::VOP3) {
+                if (!Plain(dst) || !Plain(mask_dst))
+                    return bad();
+                if (mask_dst.field != F::VccLo) {
+                    if (!Pair(mask_dst))
+                        return bad();
+                    mask_register = mask_dst.code + 1;
+                    // Reuse the existing full-dword compare encoding with an SGPR pair.
+                    sdwa = Mask{SdwaCompareFlag | 6u | (6u << 3)} << 32;
+                }
             } else if (mask_dst.field != F::VccLo) {
                 return bad();
             }
@@ -598,23 +609,34 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             continue;
         }
         if (const auto compare = Gcn::DecodeFloatCompare(inst.opcode); compare) {
-            if (inst.encoding != Gcn::InstEncoding::VOPC || inst.dst[1].field != F::VccLo)
+            const bool extended = inst.encoding == Gcn::InstEncoding::VOP3;
+            const auto& mask_dst = inst.dst[1];
+            if ((!extended && inst.encoding != Gcn::InstEncoding::VOPC) ||
+                !Plain(mask_dst) || (extended && !Plain(dst)) ||
+                (mask_dst.field != F::VccLo && (!extended || !Pair(mask_dst))))
                 return bad();
             const Mask predicate = compare->predicate | (compare->update_exec ? 16u : 0u);
             if (compare->wide) {
                 const auto lhs = EncodeWideOperand(a), rhs = EncodeWideOperand(b);
-                if (!fp64_mode || *fp64_mode > 15 || !lhs || !rhs)
+                if (mask_dst.field != F::VccLo || !fp64_mode || *fp64_mode > 15 || !lhs || !rhs)
                     return bad();
                 op = {Op::Float64Compare, 0, lhs->token, rhs->token,
                       predicate | (Mask{lhs->vector} << 5) | (Mask{rhs->vector} << 6) |
                           (Mask{*fp64_mode} << 7)};
             } else {
-                const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
+                auto x = a, y = b;
+                const Word mod0 = extended ? TakeFloatSignModifier(x) : 0;
+                const Word mod1 = extended ? TakeFloatSignModifier(y) : 0;
+                const auto lhs = EncodeOperand(x, true), rhs = EncodeOperand(y, true);
                 if (!fp32_mode || *fp32_mode > 15 || !lhs || !rhs)
                     return bad();
-                op = {Op::FloatCompare, 0, lhs->value, rhs->value,
+                const Word mask_register = mask_dst.field == F::VccLo ? 0u : mask_dst.code + 1;
+                const Mask modifiers = (mask_register || mod0 || mod1)
+                                           ? Mask{SdwaCompareFlag | mod0 | (mod1 << 2)} << 32
+                                           : 0;
+                op = {Op::FloatCompare, mask_register, lhs->value, rhs->value,
                       predicate | (Mask{lhs->kind} << 8) | (Mask{rhs->kind} << 10) |
-                          (Mask{*fp32_mode} << 12)};
+                          (Mask{*fp32_mode} << 12) | modifiers};
             }
             result.code.push_back(op);
             continue;
