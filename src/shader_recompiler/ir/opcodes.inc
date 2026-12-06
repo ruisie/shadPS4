@@ -458,7 +458,7 @@ OPCODE(ImageQueryDimensions,                                U32x4,          Opaq
 OPCODE(ImageQueryLodRaw,                                    F32x2,          Opaque,         Opaque,         F32x4, )
 OPCODE(ImageQueryLod,                                       F32x2,          Opaque,         Opaque,                                                         )
 OPCODE(ImageGradient,                                       F32x4,          Opaque,         Opaque,         Opaque,         Opaque,         Opaque,         F32,          )
-OPCODE(ImageGradientDref,                                  F32x4,          Opaque, Opaque, Opaque, Opaque, Opaque, F32, F32, )
+OPCODE(ImageGradientDref,                                  F32x4,          Opaque, Opaque, Opaque, Opaque, Opaque, F32x2, )
 OPCODE(ImageRead,                                           F32x4,          Opaque,         Opaque,         U32,            U32,                            )
 OPCODE(ImageWrite,                                          Void,           Opaque,         Opaque,         U32,            U32,            F32x4 , U1)
 
