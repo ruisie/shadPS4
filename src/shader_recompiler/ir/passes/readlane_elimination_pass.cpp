@@ -54,6 +54,51 @@ static bool IsPossibleToEliminate(IR::Value value, u32 lane) {
     return true;
 }
 
+// Eliminate lane exchanges only when the operand is invariant over every
+// invocation, not merely uniform within the current native subgroup. Restrict
+// the proof to entry-block pure expressions; divergent phi/vector loads are
+// not admitted here.
+static bool IsEntryUniform(IR::Value value, u32 depth = 0) {
+    if (value.IsEmpty() || depth >= 32) {
+        return false;
+    }
+    if (value.IsImmediate()) {
+        return true;
+    }
+    const auto* inst = value.TryInst();
+    if (!inst || !inst->GetParent() || !inst->GetParent()->ImmPredecessors().empty()) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+        return true;
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitwiseNot32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::ShiftRightArithmetic32:
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::INotEqual32:
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+    case IR::Opcode::LogicalNot:
+    case IR::Opcode::SelectU32:
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            if (!IsEntryUniform(inst->Arg(i), depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
 using PhiMap = std::unordered_map<IR::Inst*, IR::Value>;
 
 static IR::Value GetRealValue(PhiMap& phi_map, IR::Value value, u32 lane) {
@@ -106,10 +151,15 @@ void ReadLaneEliminationPass(IR::Program& program) {
     std::vector<IR::Inst*> worklist;
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
-            if (inst.GetOpcode() != IR::Opcode::ReadLane) {
+            const auto op = inst.GetOpcode();
+            if (op != IR::Opcode::ReadLane && op != IR::Opcode::ReadFirstLane) {
                 continue;
             }
-            if (!inst.Arg(1).IsImmediate()) {
+            if (IsEntryUniform(inst.Arg(0))) {
+                inst.ReplaceUsesWith(inst.Arg(0));
+                continue;
+            }
+            if (op != IR::Opcode::ReadLane || !inst.Arg(1).IsImmediate()) {
                 continue;
             }
 
