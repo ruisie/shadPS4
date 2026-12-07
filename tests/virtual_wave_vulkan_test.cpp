@@ -3067,6 +3067,90 @@ static unsigned TestExtendedAlu(Device& device, Vulkan::VirtualWaveReference& vm
     return checks;
 }
 
+static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using Fn=Half16Function;
+    using K=OperandKind;
+    constexpr Word budgets[]={1,3,16};
+    constexpr Word sentinel=0xdeadbeefu;
+    struct Case {
+        Fn fn;
+        Word a,b,c;
+        Word flags,result;
+    };
+    const Case cases[]={
+        {Fn::Shl,0x000f,0x0001,0,0,0xdead8000u},
+        {Fn::Shr,0x0001,0x8000,0,0,0xdead4000u},
+        {Fn::Sar,0x000f,0x8000,0,0,0xdeadffffu},
+        {Fn::Shl,0x00030000,0x00020000,0,(3u<<13)|Half16DestinationHigh,0x0010beefu},
+        {Fn::Min3,0x3c00,0xc000,0x3800,0,0xdeadc000u},
+        {Fn::Max3,0x3c00,0xc000,0x3800,0,0xdead3c00u},
+        {Fn::Med3,0x3c00,0xc000,0x3800,0,0xdead3800u},
+        {Fn::Min3,0x8000,0,0x3c00,0,0xdead8000u},
+        {Fn::Max3,0x8000,0,0xbc00,0,0xdead0000u},
+        {Fn::Med3,0x7c00,0xfc00,0x3c00,0,0xdead3c00u},
+        {Fn::Min3,0x0001,0x0002,0x0003,0,0xdead0000u},
+        {Fn::Min3,0x0001,0x0002,0x0003,(12u<<3),0xdead0001u},
+        {Fn::Max3,0xbc00,0xc000,0xc400,(1u<<17)|Half16Clamp,0xdead3c00u},
+        {Fn::Max3,0xbc00,0xc000,0xc400,Half16Clamp,0xdead0000u},
+        {Fn::Max3,0x4000,0x4200,0x4400,Half16Clamp,0xdead3c00u},
+        {Fn::Med3,0x3c000000,0xbc000000,0x38000000,(7u<<13)|Half16DestinationHigh,0x3800beefu},
+    };
+    unsigned checks=0;
+    for (const auto& test:cases) {
+        for (Word n:{1u,33u,64u,65u}) {
+            WorkgroupState group(n,0);
+            for(auto& wave:group.Waves()) {
+                wave.exec &= LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+                for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane)) {
+                    wave.SetVector(0,lane,sentinel);
+                    if(wave.exec&LaneBit(lane)) {
+                        wave.SetVector(1,lane,test.a);
+                        wave.SetVector(2,lane,test.b);
+                        wave.SetVector(3,lane,test.c);
+                    }
+                }
+            }
+            const bool ternary=Half16Ternary(test.fn);
+            const Word flags=Word(test.fn)|test.flags|(Word(K::Vector)<<7)|
+                             (Word(K::Vector)<<9)|(ternary?Word(K::Vector)<<11:0);
+            const Instruction code[]={
+                {Op::Half16Alu,0,1,2,Mask{flags}|(Mask{ternary?3u:0u}<<32)},
+                {Op::Halt}};
+            checks+=Compare(device,vm,n,code,group,budgets,Status::Halted);
+            for(const auto& wave:group.Waves())
+                for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane))
+                    assert(wave.vgpr[0][lane]==((wave.exec&LaneBit(lane))?test.result:sentinel));
+        }
+    }
+    // Aliasing the destination with one source must read its old value.
+    WorkgroupState alias(64,0);
+    auto& aw=alias.Waves()[0];
+    for(Word lane=0;lane<Width;++lane) {
+        aw.SetVector(0,lane,0xabcd8000u);
+        aw.SetVector(1,lane,15);
+    }
+    const Instruction alias_code[]={
+        {Op::Half16Alu,0,1,0,Word(Fn::Sar)|(Word(K::Vector)<<7)|(Word(K::Vector)<<9)},
+        {Op::Halt}};
+    checks+=Compare(device,vm,64,alias_code,alias,budgets,Status::Halted);
+    for(Word lane=0;lane<Width;++lane)assert(aw.vgpr[0][lane]==0xabcdffffu);
+    // Late NaN detection must not modify earlier lanes.
+    WorkgroupState failed(64,0);
+    for(Word lane=0;lane<Width;++lane) {
+        auto& wave=failed.Waves()[0];
+        wave.SetVector(0,lane,sentinel);
+        wave.SetVector(1,lane,lane==63?0x7e00u:0x3c00u);
+        wave.SetVector(2,lane,0x3800u);
+        wave.SetVector(3,lane,0xbc00u);
+    }
+    const Instruction fault[]={
+        {Op::Half16Alu,0,1,2,Mask{Word(Fn::Med3)|(Word(K::Vector)<<7)|
+            (Word(K::Vector)<<9)|(Word(K::Vector)<<11)}|(Mask{3}<<32)}, {Op::Halt}};
+    checks+=Compare(device,vm,64,fault,failed,budgets,Status::UndefinedInput);
+    for(Word lane=0;lane<Width;++lane)assert(failed.Waves()[0].vgpr[0][lane]==sentinel);
+    return checks;
+}
+
 static unsigned TestPackedIntegerAndDivision(Device& device, Vulkan::VirtualWaveReference& vm) {
     using P = PackedInteger16;
     using K = OperandKind;
@@ -3389,6 +3473,7 @@ int main(int argc, char** argv) {
     const Word short_budget[] = {1, 1, 4};
     checks += TestExtendedAlu(device, vm);
     checks += TestPackedIntegerAndDivision(device, vm);
+    checks += TestSingleHalfOperations(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
     checks += Compare(device, vm, 65, bad, fault, short_budget, Status::MemoryFault);
