@@ -1002,6 +1002,38 @@ struct VirtualStorageImage {
         return result;
     }
 
+    // Compare only raw, flat views of the exact same allocation. Ignore
+    // just the three view-range fields; all other descriptor bits (including
+    // tiling, swizzle, format and the full mip count) must still agree.
+    static std::array<u32, 8> BackingDescriptor(std::array<u32, 8> words) {
+        auto sharp = std::bit_cast<AmdGpu::Image>(words);
+        sharp.base_level = 0;
+        sharp.base_array = 0;
+        sharp.last_array = 0;
+        return std::bit_cast<std::array<u32, 8>>(sharp);
+    }
+
+    bool CanSnapshotSeparately(const VirtualStorageImage& other) const {
+        if (sampled || other.sampled ||
+            BackingDescriptor(descriptor) != BackingDescriptor(other.descriptor))
+            return false;
+        const auto& a = desc.info;
+        const auto& b = other.desc.info;
+        if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
+            a.pixel_format != b.pixel_format || a.type != b.type ||
+            a.resources.levels != b.resources.levels ||
+            a.resources.layers != b.resources.layers || a.size != b.size ||
+            a.pitch != b.pitch || a.tile_mode != b.tile_mode ||
+            a.bank_swizzle != b.bank_swizzle || a.alt_tile != b.alt_tile)
+            return false;
+        using Range = Shader::Virtual::ImageSubresourceRange;
+        const Range lhs{view.base_mip, view.mip_count, view.base_layer, view.layer_count};
+        const Range rhs{other.view.base_mip, other.view.mip_count, other.view.base_layer,
+                        other.view.layer_count};
+        return lhs.CanSnapshotSeparately(rhs, a.resources.levels, a.resources.layers,
+                                         written, other.written);
+    }
+
     bool Accepts(const Shader::Virtual::Instruction& inst) const {
         namespace V = Shader::Virtual;
         if (sampled)
@@ -4464,11 +4496,18 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare) &&
                    (aliased_slots & (1u << (inst.b / 4)));
         });
-        auto entry = !image_written && !atomic
-                         ? VirtualStorageImage::DescribeReadOnly(words, depth)
-                         : std::nullopt;
-        if (!entry && !depth)
-            entry = VirtualStorageImage::Describe(words, image_written, atomic);
+        // Prefer the raw representation when every access to this descriptor
+        // is supported. This enables disjoint storage and read-only array
+        // views to coexist without introducing a second converted layout.
+        auto entry = !depth ? VirtualStorageImage::Describe(words, image_written, atomic)
+                            : std::nullopt;
+        if (entry && std::ranges::any_of(compiled.code, [&](const auto& inst) {
+                return inst.op == V::Op::ImageLoad2D && inst.b < V::ScalarRegisters &&
+                       (aliased_slots & (1u << (inst.b / 4))) && !entry->Accepts(inst);
+            }))
+            entry.reset();
+        if (!entry && !image_written && !atomic)
+            entry = VirtualStorageImage::DescribeReadOnly(words, depth);
         if (!entry)
             return false;
         const auto& info = entry->desc.info;
@@ -4486,7 +4525,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         for (auto previous = images.begin(); previous != images.end(); ++previous)
             if (previous != existing &&
                 overlap(info.guest_address, info.guest_size, previous->desc.info.guest_address,
-                        previous->desc.info.guest_size))
+                        previous->desc.info.guest_size) &&
+                !entry->CanSnapshotSeparately(*previous))
                 return false;
         if (std::ranges::any_of(compiled.code, [&](const auto& inst) {
                 return inst.b == sgpr &&
@@ -4670,6 +4710,19 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!entry.id)
             return false;
         texture_cache.UpdateImage(entry.id);
+    }
+    // Disjoint view admission assumes one physical Vulkan backing. Check
+    // that the cache agrees before downloading any of the private snapshots.
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto& a = images[i];
+            const auto& b = images[j];
+            const auto& ai = a.desc.info;
+            const auto& bi = b.desc.info;
+            if (overlap(ai.guest_address, ai.guest_size, bi.guest_address, bi.guest_size) &&
+                (a.id != b.id || !a.CanSnapshotSeparately(b)))
+                return false;
+        }
     }
     for (const auto& entry : images) {
         auto& image = texture_cache.GetImage(entry.id);
