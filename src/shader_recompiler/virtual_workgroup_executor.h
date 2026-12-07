@@ -158,6 +158,7 @@ inline constexpr Word GdsWrite = 1u << 16;
 inline constexpr Word GdsAtomic = 1u << 17;
 inline constexpr Word GdsReturn = 1u << 18;
 inline constexpr Word GdsFunctionShift = 19;
+inline constexpr Word GdsWaveCounter = 1u << 23;
 inline constexpr Word GdsCompareShift = 24;
 inline constexpr Word GdsWaveBits = 16;
 inline constexpr Word GdsWrittenInPhase = 1u << GdsWaveBits;
@@ -1733,10 +1734,13 @@ private:
         const bool rtn = (inst.imm & GdsReturn) != 0;
         const auto fn = static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u);
         const Word compare = inst.imm >> GdsCompareShift;
+        const bool counter = (inst.imm & GdsWaveCounter) != 0;
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
         if (inst.a >= VectorRegisters || (store ? inst.b > VectorRegisters - width : inst.b != 0) ||
             (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - width) ||
-            (atomic ? !store || (wide && FloatAtomic(fn)) || (inst.imm & (1u << 23)) ||
+            (counter && (wide || !store || !atomic || !rtn || inst.a || inst.b ||
+                         (fn != AtomicFunction::Add && fn != AtomicFunction::Sub))) ||
+            (atomic ? !store || (wide && FloatAtomic(fn)) ||
                           (cmp ? compare > VectorRegisters - width : compare != 0)
                     : inst.imm >= GdsAtomic))
             return Status::InvalidProgram;
@@ -1749,8 +1753,10 @@ private:
             return (wave.vector_defined[reg] & active) == active &&
                    (!wide || (wave.vector_defined[reg + 1] & active) == active);
         };
-        if (!wave.m0_defined || (wave.vector_defined[inst.a] & active) != active ||
-            (store && !defined(inst.b)) || (cmp && !defined(compare)))
+        if (counter && active != wave.exec)
+            return Status::UndefinedInput; // helper-lane counter allocation is not certified
+        if (!wave.m0_defined || (!counter && (wave.vector_defined[inst.a] & active) != active) ||
+            (store && !counter && !defined(inst.b)) || (cmp && !defined(compare)))
             return Status::UndefinedInput;
 
         std::span<Word> snapshot;
@@ -1807,7 +1813,7 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Mask address = Mask{wave.vgpr[inst.a][lane]} + offset;
+            const Mask address = (counter ? 0 : Mask{wave.vgpr[inst.a][lane]}) + offset;
             if ((address & (bytes - 1)) || address + bytes > size)
                 return Status::MemoryFault;
             indices[lane] = static_cast<Word>((base + address) / sizeof(Word));
@@ -1835,7 +1841,7 @@ private:
                                            (all_atomic ? GdsAtomicOnlyInPhase : 0);
                 }
             }
-            values[lane] = store ? read(inst.b, lane) : read_memory(indices[lane]);
+            values[lane] = store && !counter ? read(inst.b, lane) : read_memory(indices[lane]);
             if (atomic && !FloatAtomicAdmissible(fn,snapshot[indices[lane]],
                                                   static_cast<Word>(values[lane])))
                 return Status::UndefinedInput;
@@ -1861,6 +1867,14 @@ private:
             }
             Mask loaded = values[lane];
             Mask stored = loaded;
+            if (counter) {
+                // One allocation per logical Wave64, broadcasting the same
+                // pre-operation value to all participating lanes.
+                if (lane == static_cast<Word>(std::countr_zero(active)))
+                    snapshot[index] = AtomicValue(fn, Word(loaded), std::popcount(active), 0);
+                wave.SetVector(inst.dst, lane, Word(loaded));
+                continue;
+            }
             if (atomic) {
                 loaded = read_memory(index);
                 const Mask comparison = cmp ? read(compare, lane) : 0;
