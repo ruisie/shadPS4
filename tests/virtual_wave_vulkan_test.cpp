@@ -5059,6 +5059,106 @@ static unsigned TestExplicitVectorMasks(Device& device, Vulkan::VirtualWaveRefer
     return checks;
 }
 
+static unsigned TestWideMaskDestinations(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using K=OperandKind;
+    constexpr Mask active=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+    constexpr Mask old_vcc=LaneBit(7)|LaneBit(55);
+    constexpr Mask old_pair=0x123456789abcdef0ull;
+    constexpr Word sentinel=0xdeadbeefu;
+    constexpr Word budgets[]={1,4,8};
+    unsigned checks=0;
+    enum class Family { IntegerCompare, FloatCompare, MadU, MadS, Scale32, Scale64 };
+    for(auto family:{Family::IntegerCompare,Family::FloatCompare,Family::MadU,
+                     Family::MadS,Family::Scale32,Family::Scale64})
+        for(Word token:{0u,1u,17u,103u})
+            for(bool empty:{false,true})for(bool missing:{false,true}) {
+                WorkgroupState group(64,0);
+                auto& wave=group.Waves()[0];
+                wave.exec=empty?0:active;
+                wave.vcc=old_vcc;wave.vcc_defined=3;
+                if(token) {
+                    wave.SetScalar(token-1,Word(old_pair));
+                    wave.SetScalar(token,Word(old_pair>>32));
+                }
+                const bool integer_cmp=family==Family::IntegerCompare;
+                const bool float_cmp=family==Family::FloatCompare;
+                const bool compare=integer_cmp||float_cmp;
+                const bool mad=family==Family::MadU||family==Family::MadS;
+                const bool scale32=family==Family::Scale32;
+                const bool scale64=family==Family::Scale64;
+                const bool signed_mad=family==Family::MadS;
+                const bool wide=!scale32;
+                std::array<Mask,64> expected{};
+                Mask predicate=0;
+                for(Word lane=0;lane<64;++lane) {
+                    wave.SetVector(12,lane,sentinel);
+                    wave.SetVector(13,lane,sentinel);
+                    if(!(active&LaneBit(lane)))continue;
+                    const bool selected=lane==31||lane==32;
+                    Mask a=0,b=0,c=0;
+                    if(integer_cmp) {
+                        a=selected?0xffffffffffffffffull:0;
+                        b=1;
+                        if(selected)predicate|=LaneBit(lane);
+                    } else if(float_cmp) {
+                        a=selected?0xbff0000000000000ull:0x4000000000000000ull;
+                        b=0x3ff0000000000000ull;
+                        if(selected)predicate|=LaneBit(lane);
+                    } else if(mad) {
+                        a=signed_mad?0x7fffffffu:0xffffffffu;
+                        b=2;
+                        c=selected?(signed_mad?0x7fffffffffffffffull:0xffffffffffffffffull):0;
+                        const Mask product=signed_mad?0xfffffffeull:0x1fffffffeull;
+                        expected[lane]=product+c;
+                        if(selected)predicate|=LaneBit(lane);
+                    } else {
+                        b=scale32?0x3f800000u:0x3ff0000000000000ull;
+                        c=scale32?0x40000000u:0x4000000000000000ull;
+                        a=selected?b:c;
+                        expected[lane]=a;
+                    }
+                    wave.SetVector(0,lane,Word(a));
+                    if(wide)wave.SetVector(1,lane,Word(a>>32));
+                    wave.SetVector(2,lane,Word(b));
+                    if(wide)wave.SetVector(3,lane,Word(b>>32));
+                    wave.SetVector(4,lane,Word(c));
+                    if(wide)wave.SetVector(5,lane,Word(c>>32));
+                }
+                if(missing)wave.vector_defined[wide?1:0]&=~LaneBit(63);
+                Instruction op{};
+                if(integer_cmp)op={Op::Int64Compare,token,0,2,4u|32u|64u};
+                else if(float_cmp)op={Op::Float64Compare,token,0,2,1u|32u|64u|(12u<<7)};
+                else if(mad) {
+                    const Word control=Word(K::Vector)|(Word(K::Vector)<<2)|16u|
+                        (signed_mad?32u:0u)|(token<<8);
+                    op={Op::Vector64Mad,12,0,2,Mask{4}|(Mask{control}<<32)};
+                } else if(scale32) {
+                    const Word control=Word(K::Vector)|(Word(K::Vector)<<2)|
+                        (Word(K::Vector)<<4)|(12u<<6)|(token<<16);
+                    op={Op::Float32Divide,12,0,2,Mask{4}|(Mask{control}<<32)};
+                } else if(scale64) {
+                    const Word control=7u|(12u<<3)|(token<<16);
+                    op={Op::Float64Divide,12,0,2,Mask{4}|(Mask{control}<<32)};
+                }
+                const Instruction code[]={op,{Op::Halt}};
+                const auto status=missing&&!empty?Status::UndefinedInput:Status::Halted;
+                checks+=Compare(device,vm,64,code,group,budgets,status);
+                const bool publish=status==Status::Halted;
+                const Mask result=empty?0:predicate;
+                assert(wave.vcc==(publish&&!token?result:old_vcc));
+                if(token) {
+                    const Mask pair=Mask{wave.sgpr[token-1]}|(Mask{wave.sgpr[token]}<<32);
+                    assert(pair==(publish?result:old_pair));
+                }
+                for(Word lane=0;lane<64;++lane) {
+                    const bool written=publish&&!empty&&!compare&&(active&LaneBit(lane));
+                    assert(wave.vgpr[12][lane]==(written?Word(expected[lane]):sentinel));
+                    assert(wave.vgpr[13][lane]==(written&&wide?Word(expected[lane]>>32):sentinel));
+                }
+            }
+    return checks;
+}
+
 static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Fn=Half16Function;
     using K=OperandKind;
@@ -5571,6 +5671,7 @@ int main(int argc, char** argv) {
     checks += TestSingleHalfOperations(device, vm);
     checks += TestHalfUnaryOperations(device, vm);
     checks += TestExplicitVectorMasks(device, vm);
+    checks += TestWideMaskDestinations(device, vm);
     checks += TestQuadSadOperations(device, vm);
     checks += TestExtendedSfuAndPacking(device, vm);
     checks += TestMixedFloatOperations(device, vm);
