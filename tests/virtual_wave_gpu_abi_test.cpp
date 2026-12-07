@@ -228,7 +228,149 @@ static void TestExactImagePairs() {
     }
 }
 
+static void TestComputeReplaySchedule() {
+    // Resident and spilled dispatches use identical absolute group IDs,
+    // while the GPU slot numbers repeat independently in each batch.
+    for (Word groups : {1u,2u,7u,33u}) {
+        for (Word capacity=1;capacity<=groups;++capacity) {
+            for (bool backedge : {false,true}) {
+                const ComputeBatchPlan plan{groups,capacity,11,0,0};
+                auto schedule=ComputeReplaySchedule::Create(plan,4,backedge,groups*44u);
+                assert(schedule);
+                assert(schedule->Interleaved()==(backedge&&groups>1));
+                assert(schedule->Spilled()==(backedge&&capacity<groups));
+                assert(schedule->Remaining()==groups);
+                assert(!schedule->ValidBatch({groups,1}));
+                assert(!schedule->ValidBatch({0,0}));
+                assert(!schedule->Issue(groups));
+                assert(!schedule->Observe(0,Word(Status::Halted)));
+                for (Word round=0;round<4&&!schedule->Done();++round) {
+                    for (Word first=0;first<groups;) {
+                        auto batch=schedule->GetBatch(first);
+                        assert(schedule->ValidBatch(batch));
+                        std::vector<Word> local(batch.count*plan.group_words);
+                        if (schedule->Spilled()&&round) {
+                            assert(schedule->Restore(batch,local));
+                            for (Word k=0;k<batch.count;++k)
+                                for (Word w=0;w<plan.group_words;++w)
+                                    assert(local[k*plan.group_words+w]==
+                                           (first+k)*1000u+w+100u*(round-1));
+                        }
+                        for (Word k=0;k<batch.count;++k) {
+                            const Word group=first+k;
+                            if (schedule->Live(group)) {
+                                assert(schedule->Issue(group));
+                                const auto status=round>=group%4?Status::Halted:Status::BudgetExhausted;
+                                assert(schedule->Observe(group,Word(status)));
+                                assert(!schedule->Observe(group,Word(status)));
+                            }
+                            for (Word w=0;w<plan.group_words;++w)
+                                local[k*plan.group_words+w]=group*1000u+w+100u*round;
+                        }
+                        if (schedule->Spilled()) {
+                            assert(!schedule->Save(batch,std::span{local}.first(local.size()-1)));
+                            assert(schedule->Save(batch,local));
+                        } else {
+                            assert(!schedule->Save(batch,local));
+                        }
+                        first+=batch.count;
+                    }
+                }
+                assert(schedule->Done()&&schedule->Remaining()==0);
+                for (Word g=0;g<groups;++g) {
+                    assert(!schedule->Live(g)&&!schedule->Exhausted(g)&&!schedule->Failed(g));
+                    assert(!schedule->Issue(g));
+                }
+            }
+        }
+    }
+    const ComputeBatchPlan spilled{7,2,11,0,0};
+    assert(!ComputeReplaySchedule::Create(spilled,4,true,7*44u-1));
+    assert(ComputeReplaySchedule::Create(spilled,4,false,0));
+    assert(!ComputeReplaySchedule::Create({0,0,0,0,0},1,true));
+    assert(!ComputeReplaySchedule::Create(spilled,0,true));
+    assert(!ComputeReplaySchedule::Create({1,2,11,0,0},1,true));
+    for (auto status:{Status::InvalidProgram,Status::UndefinedInput,Status::MemoryFault,
+                     Status::ConflictingWrites,Status::BarrierMismatch,Status::ResourceUnavailable}) {
+        auto schedule=ComputeReplaySchedule::Create(spilled,2,true);
+        assert(schedule&&schedule->Issue(0));
+        assert(schedule->Observe(0,Word(status)));
+        assert(schedule->Failed(0)&&!schedule->Live(0)&&!schedule->Exhausted(0));
+        assert(!schedule->Done()&&schedule->Remaining()==7);
+        assert(!schedule->Issue(0));
+        assert(!schedule->Observe(0,Word(Status::Halted)));
+    }
+    auto exhausted=ComputeReplaySchedule::Create(spilled,2,true);
+    assert(exhausted&&exhausted->Issue(0));
+    assert(!exhausted->Observe(0,255));
+    assert(exhausted->Observe(0,Word(Status::BudgetExhausted)));
+    assert(exhausted->Issue(0)&&exhausted->Observe(0,Word(Status::BudgetExhausted)));
+    assert(exhausted->Exhausted(0)&&!exhausted->Live(0));
+    assert(!exhausted->Issue(0));
+    auto acyclic=ComputeReplaySchedule::Create(spilled,3,false);
+    assert(acyclic&&acyclic->Issue(0)&&acyclic->Issue(0)&&acyclic->Issue(0));
+    assert(acyclic->Observe(0,Word(Status::Halted)));
+    assert(!acyclic->Exhausted(0));
+}
+
+static void TestInterleavedPollingWorkgroups() {
+    // Producer is intentionally the last dispatched group. Consumers
+    // must yield while polling the shared counter. A serial-to-completion
+    // scheduler cannot execute this program with a bounded slice budget.
+    constexpr Word group_count=5;
+    constexpr Word producer=group_count-1;
+    constexpr auto S=OperandKind::Scalar;
+    constexpr auto I=OperandKind::Immediate;
+    constexpr auto V=OperandKind::Vector;
+    const Instruction code[]={
+        {Op::ScalarCompare,0,4,producer,CompareControl(0,false,false,S,I)},
+        {Op::BranchScc,0,0,0,7},
+        {Op::BufferRead32,1,0,0,BufferAddress::NoVector},
+        {Op::VectorCompare,0,1,1,CompareControl(0,false,false,V,I)},
+        {Op::BranchVccZero,0,0,0,2},
+        {Op::BufferAtomic32,1,0,0,BufferAddress::NoVector|4u|
+            (Word(AtomicFunction::Add)<<13)},
+        {Op::Halt},
+        {Op::VImm,1,0,0,1},
+        {Op::BufferWrite32,1,0,0,BufferAddress::NoVector},
+        {Op::Halt},
+    };
+    const std::array<Word,4> descriptor{0x1000,0,8,0};
+    for (Word capacity:{1u,2u,5u}) {
+        std::array<Word,2> memory{0,0};
+        RawBufferView buffer{descriptor,memory,0};
+        std::vector<WorkgroupState> groups;
+        for(Word g=0;g<group_count;++g) {
+            groups.emplace_back(1,0);
+            auto& wave=groups.back().Waves()[0];
+            for(Word k=0;k<4;++k)wave.SetScalar(k,descriptor[k]);
+            wave.SetScalar(4,g);
+        }
+        const ComputeBatchPlan plan{group_count,capacity,GroupWords(1,0),0,0};
+        auto schedule=ComputeReplaySchedule::Create(plan,32,true);
+        assert(schedule);
+        for(Word round=0;round<32&&!schedule->Done();++round) {
+            for(Word first=0;first<group_count;) {
+                const auto batch=schedule->GetBatch(first);
+                for(Word k=0;k<batch.count;++k) {
+                    const Word id=first+k;
+                    if(!schedule->Live(id))continue;
+                    assert(schedule->Issue(id));
+                    const auto status=groups[id].Run(code,2,&buffer);
+                    assert(schedule->Observe(id,Word(status)));
+                    assert(!schedule->Failed(id));
+                }
+                first+=batch.count;
+            }
+        }
+        assert(schedule->Done());
+        assert(memory[0]==1&&memory[1]==producer);
+    }
+}
+
 int main() {
+    TestComputeReplaySchedule();
+    TestInterleavedPollingWorkgroups();
     TestReadOnlyBatchCapacity();
     TestDescriptorTable();
     TestDiscoveryTransactions();
