@@ -1316,7 +1316,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         if (floating) {
             const auto f = static_cast<Float32::Function>(i.imm & 255u);
-            const Word mode = static_cast<Word>(i.imm >> 12);
+            const Word mode = static_cast<Word>(i.imm >> 12) & 15u;
             const auto lhs = [&](Word lane) {
                 return Float32::ModifyInput(read(ka, i.a, lane), selectors & 3u);
             };
