@@ -2579,6 +2579,145 @@ static unsigned TestIndependentImageViews(Device& device, Vulkan::VirtualWaveRef
     return checks;
 }
 
+static unsigned TestStorageImageDimensions(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using Layout = ImageSnapshotLayout;
+    using K = ResourceKind;
+    struct Shape {
+        Layout::Kind kind;
+        Word width, height, slices;
+    };
+    const Shape shapes[] = {
+        {Layout::Kind::Image1D, 8, 1, 1},
+        {Layout::Kind::Array1D, 8, 1, 3},
+        {Layout::Kind::Image2D, 8, 4, 1},
+        {Layout::Kind::Array2D, 8, 4, 3},
+        {Layout::Kind::Volume, 8, 4, 4},
+    };
+    enum class Operation { Store, Atomic, BadX, BadY, BadSlice, BadMip, Undefined, WrongArray };
+    const Operation operations[] = {
+        Operation::Store, Operation::Atomic, Operation::BadX, Operation::BadY,
+        Operation::BadSlice, Operation::BadMip, Operation::Undefined, Operation::WrongArray,
+    };
+    constexpr Word lanes[] = {0, 31, 32, 63};
+    unsigned checks = 0;
+    for (const auto& shape : shapes) {
+        const auto layout = Layout::Create(shape.width, shape.height, shape.slices, shape.kind, 3);
+        assert(layout);
+        const bool one_d = layout->Is1D();
+        const bool array = layout->IsArray();
+        const bool volume = shape.kind == Layout::Kind::Volume;
+        const Word coords = one_d ? 1u + Word(array) : 2u + Word(array || volume);
+        for (Word mip : {0u, 1u}) {
+            for (Operation operation : operations) {
+                const bool atomic = operation == Operation::Atomic;
+                if ((atomic && mip) || (operation == Operation::BadY && one_d) ||
+                    (operation == Operation::BadSlice && !array && !volume))
+                    continue;
+                const bool wrong_array = operation == Operation::WrongArray;
+                const bool valid = operation == Operation::Store || atomic;
+                const Word flags = (array != wrong_array ? ImageArrayView : 0u) |
+                                   (atomic ? 0u : ImageMipOperand);
+                std::vector<Word> pixels(layout->words);
+                const auto header = layout->Header();
+                std::ranges::copy(std::span{header}.first(layout->HeaderWords()), pixels.begin());
+                for (Word level = 0; level < layout->levels; ++level)
+                    for (Word z = 0; z < layout->Slices(level); ++z)
+                        for (Word y = 0; y < layout->Height(level); ++y)
+                            for (Word x = 0; x < layout->Width(level); ++x) {
+                                const Word at = *layout->Texel(level, x, y, z);
+                                pixels[at] = 10000 + 1000*level + 100*z + 10*y + x;
+                                pixels[at + 1] = 0x11223344u;
+                                pixels[at + 2] = 0x55667788u;
+                                pixels[at + 3] = 0x99aabbccu;
+                            }
+                auto expected_pixels = pixels;
+                const Gpu::RawBinding bindings[] = {
+                    {{1,2,3,4},0,layout->words,0,K::ImageWriteLow},
+                    {{5,6,7,8},0,layout->words,4,K::ImageWriteHigh},
+                };
+                RawBufferView views[] = {
+                    {bindings[0].descriptor,pixels,0,K::ImageWriteLow},
+                    {bindings[1].descriptor,pixels,4,K::ImageWriteHigh},
+                };
+                WorkgroupState group(64, 0);
+                auto& wave = group.Waves()[0];
+                wave.exec = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+                for (Word k = 0; k < 8; ++k)
+                    wave.SetScalar(k,k+1);
+                for (Word i = 0; i < std::size(lanes); ++i) {
+                    const Word lane = lanes[i];
+                    const Word x = i;
+                    const Word y = one_d ? 0u : i % layout->Height(mip);
+                    const Word z = array || volume ? i % layout->Slices(mip) : 0u;
+                    const Word at = *layout->Texel(mip,x,y,z);
+                    const Word input = atomic ? 100u+i : 777u+i;
+                    // The last active lane supplies the invalid operand.
+                    // Earlier lanes must not modify either the image or VGPRs.
+                    const bool last = i + 1 == std::size(lanes);
+                    wave.SetVector(0,lane,last && operation == Operation::BadX ?
+                                   layout->Width(mip) : x);
+                    Word reg = 1;
+                    if (!one_d)
+                        wave.SetVector(reg++,lane,last && operation == Operation::BadY ?
+                                       layout->Height(mip) : y);
+                    if (array || volume)
+                        wave.SetVector(reg++,lane,last && operation == Operation::BadSlice ?
+                                       layout->Slices(mip) : z);
+                    assert(reg == coords);
+                    if (!atomic && !(last && operation == Operation::Undefined))
+                        wave.SetVector(reg,lane,last && operation == Operation::BadMip ?
+                                       layout->levels : mip);
+                    // Wrong DA may change the minimum register check; keep
+                    // the unused tuple members defined to test the layout gate.
+                    if (wrong_array)
+                        for (Word k=0; k<4; ++k)
+                            wave.SetVector(k,lane,0);
+                    wave.SetVector(8,lane,input);
+                    wave.SetVector(9,lane,0xdeadc0deu);
+                    if (valid)
+                        expected_pixels[at] = atomic ? pixels[at] + input : input;
+                }
+                std::vector<Instruction> code{
+                    {atomic ? Op::ImageAtomic2D : Op::ImageStore2D,8,0,0,
+                     flags | (atomic ? Word(AtomicFunction::Add) | 16u : 1u)},
+                    {Op::ImageLoad2D,9,0,0,(array ? ImageArrayView : 0u) |
+                                            (atomic ? 0u : ImageMipOperand) | 1u},
+                    {Op::Halt},
+                };
+                auto initial = Gpu::PackWorkgroup(64,group,Status::Advanced);
+                assert(Gpu::AppendRawBuffers(initial,bindings,pixels));
+                Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+                assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+                const auto status = valid ? Status::Halted :
+                    operation == Operation::Undefined ? Status::UndefinedInput : Status::MemoryFault;
+                assert(group.Run(code,8,std::span{views}) == status);
+                assert(pixels == expected_pixels);
+                for (Word i=0; i<std::size(lanes); ++i) {
+                    const Word lane = lanes[i], x = i;
+                    const Word y = one_d ? 0u : i % layout->Height(mip);
+                    const Word z = array || volume ? i % layout->Slices(mip) : 0u;
+                    const Word at = *layout->Texel(mip,x,y,z);
+                    if (valid) {
+                        assert(wave.vgpr[9][lane] == expected_pixels[at]);
+                        if (atomic)
+                            assert(wave.vgpr[8][lane] == 10000 + 100*z + 10*y + x);
+                    } else {
+                        assert(wave.vgpr[8][lane] == 777u+i);
+                        assert(wave.vgpr[9][lane] == 0xdeadc0deu);
+                    }
+                }
+                auto expected = Gpu::PackWorkgroup(64,group,status);
+                assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
+                device.Execute(vm,{Gpu::AbiVersion,1,64,0,static_cast<Word>(code.size()),
+                                   8,layout->words,0,2});
+                assert(std::equal(expected.begin(),expected.end(),state.mapped));
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestFormattedBufferStores(Device& device, Vulkan::VirtualWaveReference& vm) {
     struct FormatCase {
         Word format, number, components, stride;
@@ -4242,6 +4381,7 @@ int main(int argc, char** argv) {
     TestFormattedBufferStores(device, vm);
     TestBoundedImageAtomics(device, vm);
     unsigned checks = TestIndependentImageViews(device, vm);
+    checks += TestStorageImageDimensions(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},
