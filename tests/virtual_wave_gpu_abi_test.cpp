@@ -307,6 +307,31 @@ static void TestComputeReplaySchedule() {
     assert(exhausted->Issue(0)&&exhausted->Observe(0,Word(Status::BudgetExhausted)));
     assert(exhausted->Exhausted(0)&&!exhausted->Live(0));
     assert(!exhausted->Issue(0));
+    // A polling workgroup must yield after one in-flight slice. Its
+    // budget is exhausted only once the last GPU result is observed.
+    for (Word capacity : {1u, 2u, 7u}) {
+        const ComputeBatchPlan plan{7,capacity,11,0,0};
+        auto polling=ComputeReplaySchedule::Create(plan,2,true);
+        assert(polling && polling->Interleaved());
+        for (Word g=0;g<plan.groups;++g) {
+            assert(polling->Issue(g));
+            assert(!polling->Live(g));
+            assert(!polling->Issue(g));
+            assert(!polling->Exhausted(g));
+        }
+        for (Word g=0;g<plan.groups;++g) {
+            assert(polling->Observe(g,Word(Status::BudgetExhausted)));
+            assert(polling->Live(g));
+            assert(polling->Issue(g));
+            assert(!polling->Exhausted(g));
+            assert(!polling->Issue(g));
+            assert(polling->Observe(g,Word(Status::BudgetExhausted)));
+            assert(polling->Exhausted(g));
+            assert(!polling->Live(g));
+        }
+        assert(!polling->Done());
+        assert(polling->Remaining()==plan.groups);
+    }
     auto acyclic=ComputeReplaySchedule::Create(spilled,3,false);
     assert(acyclic&&acyclic->Issue(0)&&acyclic->Issue(0)&&acyclic->Issue(0));
     assert(acyclic->Observe(0,Word(Status::Halted)));
