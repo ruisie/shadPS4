@@ -1441,10 +1441,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool division=i.op==Op::Float64Divide;
         using Fn=Float64::DivisionFunction;
         const Word third=Word(i.imm),control=Word(i.imm>>32);
-        const auto fn=static_cast<Fn>(control>>7);
+        const auto fn=static_cast<Fn>(division ? control >> 7 : 0u);
+        const Word modifiers = division ? 0u : control >> 7;
         const bool av=(control&1u)!=0,bv=(control&2u)!=0,cv=(control&4u)!=0;
         const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
-        if((division?fn>Fn::Fixup:control>=128u)||i.dst>=VectorRegisters-1||
+        if((division?fn>Fn::Fixup:modifiers>511u)||i.dst>=VectorRegisters-1||
            !valid_pair(i.a,av)||!valid_pair(i.b,bv)||!valid_pair(third,cv))
             return Status::InvalidProgram;
         if(!active){
@@ -1459,7 +1460,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         std::array<Mask, Width> values{};
         Mask scale_flags = 0;
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Mask x=read(i.a,av,lane),y=read(i.b,bv,lane),z=read(third,cv,lane);
+            const Mask x = Float64::ModifyInput(read(i.a,av,lane), modifiers & 3u),
+                       y = Float64::ModifyInput(read(i.b,bv,lane), (modifiers >> 2) & 3u),
+                       z = Float64::ModifyInput(read(third,cv,lane), (modifiers >> 4) & 3u);
             if (division && fn == Fn::Scale) {
                 const auto result = Float64::DivisionScale(x, y, z);
                 if (!result)
@@ -1479,7 +1482,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             if (division ? !(Float64::Finite(x) && Float64::Finite(y) && Float64::Finite(z))
                          : !Float64::FmaAdmissible(x, y, z, mode))
                 return Status::UndefinedInput;
-            values[lane] = !division ? Float64::Fma(x, y, z, mode)
+            values[lane] = !division ? Float64::ModifyOutput(Float64::Fma(x, y, z, mode), modifiers >> 6, mode)
                            : Float64::Fma(x, y, z, mode | 4u, (s.vcc & LaneBit(lane)) ? 64 : 0);
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
@@ -1525,7 +1528,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                    bv = (i.imm & 16u) != 0;
         const bool integer = Float64::IntegerOperand(fn), narrow = Float64::NarrowResult(fn);
         const auto kind = static_cast<OperandKind>((i.imm >> 10) & 3u);
-        if (i.imm >= (integer ? 4096u : 1024u) || fn > Float64::Function::Ldexp ||
+        const Word modifiers = Word(i.imm >> 32);
+        if (Word(i.imm) >= (integer ? 4096u : 1024u) || fn > Float64::Function::Ldexp ||
+            !Float64::ValidModifiers(fn, modifiers) ||
             i.dst >= VectorRegisters - Word(!narrow) || !WideOperandValid(i.a, av) ||
             (integer ? (bv || !OperandValid(kind, i.b))
                      : binary ? !WideOperandValid(i.b, bv) : (i.b || bv)))
@@ -1539,19 +1544,23 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto read_rhs = [&](Word lane) -> Mask {
             if (integer)
                 return ReadOperand(s, kind, i.b, lane);
-            return binary ? ReadWideOperand(s, i.b, bv, lane) : 0;
+            return binary ? Float64::ModifyInput(ReadWideOperand(s, i.b, bv, lane),
+                                                  (modifiers >> 2) & 3u) : 0;
+        };
+        const auto read_lhs = [&](Word lane) {
+            return Float64::ModifyInput(ReadWideOperand(s, i.a, av, lane), modifiers & 3u);
         };
         const Word mode = (i.imm >> 5) & 15u;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane))) continue;
-            const Mask lhs = ReadWideOperand(s, i.a, av, lane);
+            const Mask lhs = read_lhs(lane);
             const Mask rhs = read_rhs(lane);
             if (!Float64::AluAdmissible(fn, lhs, rhs, mode))
                 return Status::UndefinedInput;
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Mask value = Float64::Eval(fn, ReadWideOperand(s, i.a, av, lane),
-                                            read_rhs(lane), mode);
+            const Mask result = Float64::Eval(fn, read_lhs(lane), read_rhs(lane), mode);
+            const Mask value = narrow ? result : Float64::ModifyOutput(result, modifiers >> 4, mode);
             s.SetVector(i.dst, lane, static_cast<Word>(value));
             if (!narrow)
                 s.SetVector(i.dst + 1, lane, static_cast<Word>(value >> 32));
