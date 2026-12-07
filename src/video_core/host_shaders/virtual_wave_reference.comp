@@ -942,13 +942,26 @@ bool storage_image_format(uint descriptor_word1, out uint component_bytes,
     case 5u: component_bytes = 2u; components = 2u; break;
     case 6u: components = 3u; packed_format = 6u; return number == 7u;
     case 9u: components = 4u; packed_format = 9u;
-        return number == 0u || number == 4u || number == 5u;
+        return number <= 1u || number == 4u || number == 5u;
     case 10u: component_bytes = 1u; components = 4u; break;
     case 12u: component_bytes = 2u; components = 4u; break;
     default: return false;
     }
-    return number == 0u || number == 4u || number == 5u ||
+    return number <= 1u || number == 4u || number == 5u ||
            (number == 7u && component_bytes == 2u);
+}
+
+uint decode_storage_image_field(uint encoded, uint bits, uint number, uint packed_format) {
+    if (bits == 32u || number == 4u) return encoded;
+    uint mask = formatted_field_mask(bits);
+    if (number == 7u)
+        return fp16_to_fp32(packed_format != 0u ? encoded << (15u - bits) : encoded);
+    uint sign_bit = 1u << (bits - 1u);
+    if (number == 5u) return (encoded ^ sign_bit) - sign_bit;
+    bool negative = number == 1u && (encoded & sign_bit) != 0u;
+    uint maximum = number == 1u ? mask >> 1u : mask;
+    uint magnitude = negative ? min(maximum, (0u - encoded) & mask) : encoded;
+    return normalize_buffer_component(magnitude, maximum) | (negative ? 0x80000000u : 0u);
 }
 
 bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
@@ -961,9 +974,7 @@ bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_by
                                          channel, encoded))
             return false;
         uint bits = formatted_field_bits(packed_format, component_bytes, channel);
-        converted[channel] = (number == 4u || number == 5u) ? values[channel] :
-            number == 7u ? fp16_to_fp32(packed_format != 0u ? encoded << (15u - bits) : encoded) :
-            normalize_buffer_component(encoded, formatted_field_mask(bits));
+        converted[channel] = decode_storage_image_field(encoded, bits, number, packed_format);
     }
     values = converted;
     return true;
@@ -3007,7 +3018,8 @@ uint raw32_image_components(uint descriptor_word1) {
     return data == 4u ? 1u : data == 11u ? 2u : data == 14u ? 4u : 0u;
 }
 
-// Match the CPU's total, fixed-size, bit-preserving format set.
+// Match the CPU's fixed-size format set. Partial codecs are admitted
+// only when each physical texel round-trips exactly.
 bool coherent_image_format(uint word1, out uint component_bytes, out uint components,
                            out uint number, out uint packed_format, out bool raw32) {
     components = raw32_image_components(word1);
@@ -3018,9 +3030,7 @@ bool coherent_image_format(uint word1, out uint component_bytes, out uint compon
         packed_format = 0u;
         return true;
     }
-    if (!storage_image_format(word1, component_bytes, components, number, packed_format))
-        return false;
-    return number == 0u || number == 4u || number == 5u;
+    return storage_image_format(word1, component_bytes, components, number, packed_format);
 }
 
 uint coherent_image_bytes(uint word1) {
@@ -3042,15 +3052,6 @@ bool flat_alias_same_backing(uint a, uint b) {
             return false;
     }
     return true;
-}
-
-uint coherent_image_decode_field(uint encoded, uint bits, uint number) {
-    if (bits == 32u || number == 4u) return encoded;
-    if (number == 5u) {
-        uint sign_bit = 1u << (bits - 1u);
-        return (encoded ^ sign_bit) - sign_bit;
-    }
-    return normalize_buffer_component(encoded, formatted_field_mask(bits));
 }
 
 bool coherent_image_transfer(uint from, uint to, uvec4 source, out uvec4 target) {
@@ -3077,7 +3078,7 @@ bool coherent_image_transfer(uint from, uint to, uvec4 source, out uvec4 target)
         uint at = formatted_field_shift(ap, ab, c);
         uint encoded;
         if (!encode_formatted_component(source[c], ab, an, ap, c, encoded) ||
-            coherent_image_decode_field(encoded, bits, an) != source[c])
+            decode_storage_image_field(encoded, bits, an, ap) != source[c])
             return false;
         raw[at / 32u] |= encoded << (at % 32u);
     }
@@ -3086,7 +3087,10 @@ bool coherent_image_transfer(uint from, uint to, uvec4 source, out uvec4 target)
         uint bits = formatted_field_bits(bp, bb, c);
         uint at = formatted_field_shift(bp, bb, c);
         uint encoded = (raw[at / 32u] >> (at % 32u)) & formatted_field_mask(bits);
-        target[c] = coherent_image_decode_field(encoded, bits, bn);
+        target[c] = decode_storage_image_field(encoded, bits, bn, bp);
+        uint reencoded;
+        if (!encode_formatted_component(target[c], bb, bn, bp, c, reencoded) ||
+            reencoded != encoded) return false;
     }
     return true;
 }
