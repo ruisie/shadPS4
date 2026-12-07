@@ -464,6 +464,66 @@ struct VirtualSampledImage {
             std::optional<Tex::LinearFormat> linear;
             bool srgb = false;
             switch (format) {
+            case vk::Format::eR8Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 8, 1);
+                break;
+            case vk::Format::eR8Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 8, 1);
+                break;
+            case vk::Format::eR8G8Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 8, 2);
+                break;
+            case vk::Format::eR8G8Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 8, 2);
+                break;
+            case vk::Format::eR8G8B8A8Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 8, 4);
+                break;
+            case vk::Format::eR8G8B8A8Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 8, 4);
+                break;
+            case vk::Format::eR16Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 16, 1);
+                break;
+            case vk::Format::eR16Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 16, 1);
+                break;
+            case vk::Format::eR16G16Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 16, 2);
+                break;
+            case vk::Format::eR16G16Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 16, 2);
+                break;
+            case vk::Format::eR16G16B16A16Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 16, 4);
+                break;
+            case vk::Format::eR16G16B16A16Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 16, 4);
+                break;
+            case vk::Format::eR32Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 32, 1);
+                break;
+            case vk::Format::eR32Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 32, 1);
+                break;
+            case vk::Format::eR32G32Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 32, 2);
+                break;
+            case vk::Format::eR32G32Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 32, 2);
+                break;
+            case vk::Format::eR32G32B32A32Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 32, 4);
+                break;
+            case vk::Format::eR32G32B32A32Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 32, 4);
+                break;
+            case vk::Format::eA2B10G10R10UintPack32:
+                linear = Tex::A2B10G10R10Uint;
+                break;
+            case vk::Format::eA2B10G10R10SintPack32:
+                linear = Tex::A2B10G10R10Sint;
+                break;
             case vk::Format::eR8Unorm:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
                 break;
@@ -612,6 +672,10 @@ struct VirtualSampledImage {
             return Format{compressed, linear, srgb};
         }
 
+        bool Integer() const {
+            return linear && linear->Integer();
+        }
+
         u64 LayerBytes(u32 width, u32 height) const {
             namespace Tex = Shader::Virtual::Texture;
             if (compressed)
@@ -627,7 +691,7 @@ struct VirtualSampledImage {
                                      : Tex::DecodeLinearImage(*linear, width, height, source,
                                                               destination);
             return decoded && (!srgb || Tex::LinearizeSrgbImage(destination)) &&
-                   Tex::SwizzleRgba32f(destination, mapping);
+                   Tex::SwizzleRgba32f(destination, mapping, Integer());
         }
     };
 
@@ -666,8 +730,7 @@ struct VirtualSampledImage {
             (volume && (sharp.last_array || sharp.NumLayers() != 1)) ||
             sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
             sharp.interlaced || sharp.color_transform ||
-            sharp.GetNumberConversion() != AmdGpu::NumberConversion::None ||
-            (!depth && AmdGpu::IsInteger(AmdGpu::NumberFormat(sharp.num_format))))
+            sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return std::nullopt;
         // Promote only formats understood by the native depth view mapping.
         // Guard before constructing ImageDesc, whose promotion asserts otherwise.
@@ -687,6 +750,7 @@ struct VirtualSampledImage {
         const auto expected = desc.info;
         const auto format = Format::Describe(expected.pixel_format);
         if (!format || (one_d && format->compressed) ||
+            (!depth && format->Integer() != AmdGpu::IsInteger(sharp.GetNumberFmt())) ||
             bool(format->compressed) != bool(expected.props.is_block) ||
             !expected.guest_size || bool(expected.props.is_depth) != depth ||
             expected.size.width != sharp.width + 1 || expected.size.height != sharp.height + 1 ||
@@ -708,7 +772,8 @@ struct VirtualSampledImage {
             (depth || (swizzle == AmdGpu::IdentityMapping &&
             (expected.pixel_format == vk::Format::eR8G8B8A8Unorm ||
              expected.pixel_format == vk::Format::eR8G8B8A8Srgb ||
-             expected.pixel_format == vk::Format::eR32G32B32A32Sfloat)));
+             expected.pixel_format == vk::Format::eR32G32B32A32Sfloat ||
+             (format->Integer() && format->linear->Components() == 4))));
         return VirtualSampledImage{desc, expected, *layout, *format,
                                    view ? view->base_mip : 0, view ? view->base_layer : 0,
                                    swizzle.raw, fixed_border, depth};
@@ -783,6 +848,8 @@ struct VirtualSampledImage {
             header[0] |= Shader::Virtual::ImageSnapshotFixedBorder;
         if (depth)
             header[0] |= Shader::Virtual::ImageSnapshotDepth;
+        if (format.Integer())
+            header[0] |= Shader::Virtual::ImageSnapshotInteger;
         return header;
     }
 
@@ -831,6 +898,8 @@ struct VirtualStorageImage {
     ImageId id{};
     u32 first{};
     std::optional<VirtualSampledImage> sampled;
+    std::optional<Shader::Virtual::Texture::LinearFormat> integer_format;
+    u32 components{};
 
     static u32 RawComponents(vk::Format format) {
         switch (format) {
@@ -872,7 +941,13 @@ struct VirtualStorageImage {
         Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_array = array,
                                               .is_written = written});
         const auto& info = desc.info;
-        const u32 components = RawComponents(info.pixel_format);
+        const auto canonical = VirtualSampledImage::Format::Describe(info.pixel_format);
+        const bool guest_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+        const auto integer = canonical && canonical->Integer() ? canonical->linear : std::nullopt;
+        if (guest_integer != integer.has_value() ||
+            (integer && sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format)))
+            return std::nullopt;
+        const u32 components = integer ? integer->Components() : RawComponents(info.pixel_format);
         const bool integer_scalar = info.pixel_format == vk::Format::eR32Uint ||
                                     info.pixel_format == vk::Format::eR32Sint;
         if (!components || (atomic && !integer_scalar) ||
@@ -887,8 +962,12 @@ struct VirtualStorageImage {
         for (u32 channel = 0; channel < components; ++channel)
             if (selection.Get(channel) != AmdGpu::Channel(channel))
                 return std::nullopt;
-        return VirtualStorageImage{desc, descriptor, *layout, *view,
-                                   components * u32{sizeof(u32)}, written};
+        VirtualStorageImage result{desc, descriptor, *layout, *view,
+                                   integer ? integer->bytes : components * u32{sizeof(u32)},
+                                   written};
+        result.integer_format = integer;
+        result.components = components;
+        return result;
     }
 
     static std::optional<VirtualStorageImage> DescribeReadOnly(
@@ -911,7 +990,7 @@ struct VirtualStorageImage {
         if (bool(inst.imm & V::ImageArrayView) != (layout.kind == Layout::Kind::Array2D) ||
             (inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare)))
             return false;
-        const u32 mask = (1u << (texel_bytes / sizeof(u32))) - 1;
+        const u32 mask = (1u << components) - 1;
         if (inst.op == V::Op::ImageStore2D)
             return (inst.imm & 15u) == mask;
         if (inst.op == V::Op::ImageLoad2D) {
@@ -948,7 +1027,12 @@ struct VirtualStorageImage {
     u64 TransferBytes() const {
         if (sampled)
             return sampled->TransferBytes();
-        return u64{(layout.words - layout.HeaderWords()) / 4} * texel_bytes;
+        u64 bytes = 0;
+        for (u32 mip = 0; mip < layout.levels; ++mip) {
+            bytes = (bytes + 3) & ~u64{3};
+            bytes += layout.Texels(mip) * texel_bytes;
+        }
+        return bytes;
     }
 
     std::vector<vk::BufferImageCopy> Copies(u64 offset) const {
@@ -956,13 +1040,15 @@ struct VirtualStorageImage {
             return sampled->Copies(offset);
         std::vector<vk::BufferImageCopy> copies;
         copies.reserve(layout.levels);
+        u64 relative = 0;
         for (u32 level = 0; level < layout.levels; ++level) {
-            copies.push_back({.bufferOffset = offset,
+            relative = (relative + 3) & ~u64{3};
+            copies.push_back({.bufferOffset = offset + relative,
                               .imageSubresource = {vk::ImageAspectFlagBits::eColor,
                                                    view.base_mip + level, view.base_layer,
                                                    layout.slices},
                               .imageExtent = {layout.Width(level), layout.Height(level), 1}});
-            offset += layout.Texels(level) * texel_bytes;
+            relative += layout.Texels(level) * texel_bytes;
         }
         return copies;
     }
@@ -974,6 +1060,23 @@ struct VirtualStorageImage {
             return false;
         const auto header = layout.Header();
         std::ranges::copy(std::span{header}.first(layout.HeaderWords()), snapshot.begin());
+        if (integer_format) {
+            const auto copies = Copies(0);
+            for (u32 mip = 0; mip < layout.levels; ++mip) {
+                const u64 layer_texels = u64{layout.Width(mip)} * layout.Height(mip);
+                const u64 layer_bytes = layer_texels * texel_bytes;
+                for (u32 layer = 0; layer < layout.Slices(mip); ++layer) {
+                    const auto* source = texels + copies[mip].bufferOffset + layer * layer_bytes;
+                    auto destination = snapshot.subspan(layout.offsets[mip] + layer * layer_texels * 4,
+                                                        layer_texels * 4);
+                    if (!Shader::Virtual::Texture::DecodeLinearImage(
+                            *integer_format, layout.Width(mip), layout.Height(mip),
+                            {source, static_cast<size_t>(layer_bytes)}, destination))
+                        return false;
+                }
+            }
+            return true;
+        }
         auto data = snapshot.subspan(layout.HeaderWords());
         if (texel_bytes == 16) {
             std::memcpy(data.data(), texels, data.size_bytes());
@@ -997,8 +1100,27 @@ struct VirtualStorageImage {
     }
 
     bool Unpack(std::span<const u32> snapshot, u8* texels) const {
-        if (sampled || !MatchesHeader(snapshot))
+        if (sampled || !texels || !MatchesHeader(snapshot))
             return false;
+        if (integer_format) {
+            const auto copies = Copies(0);
+            // All encoded texels are written into private staging storage.
+            // The caller commits no guest writes until every image passes.
+            for (u32 mip = 0; mip < layout.levels; ++mip) {
+                const u64 layer_texels = u64{layout.Width(mip)} * layout.Height(mip);
+                const u64 layer_bytes = layer_texels * texel_bytes;
+                for (u32 layer = 0; layer < layout.Slices(mip); ++layer) {
+                    const auto source = snapshot.subspan(layout.offsets[mip] + layer * layer_texels * 4,
+                                                         layer_texels * 4);
+                    auto* destination = texels + copies[mip].bufferOffset + layer * layer_bytes;
+                    if (!Shader::Virtual::Texture::EncodeLinearIntegerImage(
+                            *integer_format, layout.Width(mip), layout.Height(mip), source,
+                            {destination, static_cast<size_t>(layer_bytes)}))
+                        return false;
+                }
+            }
+            return true;
+        }
         const auto data = snapshot.subspan(layout.HeaderWords());
         if (texel_bytes == 16) {
             std::memcpy(texels, data.data(), data.size_bytes());
