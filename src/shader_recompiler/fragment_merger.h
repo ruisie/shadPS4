@@ -521,6 +521,107 @@ inline Raw EncodeColor(ColorFormat f, float x, unsigned c) {
     return static_cast<Raw>(std::floor(std::clamp(x, 0.f, 1.f) * float(mask) + 0.5f));
 }
 
+// The merger uses four canonical raw channels even for an R or RG
+// attachment. The transfer representation carries the actual component
+// count and packed field widths. Missing RGB is zero and missing alpha
+// is one, just as a native Vulkan attachment is read by the blend unit.
+// Raw words are retained rather than round-tripping through float, so a
+// disabled color write mask preserves signed zero, NaNs and SNORM minima.
+struct ColorAttachmentLayout {
+    ColorFormat format = ColorFormat::None;
+    Raw channels{};
+    Raw bytes_per_pixel{};
+
+    static constexpr std::optional<ColorAttachmentLayout> Describe(ColorFormat format,
+                                                                    Raw channels) {
+        if (!ValidColorFormat(format) || format == ColorFormat::None ||
+            (channels != 1 && channels != 2 && channels != 4))
+            return std::nullopt;
+        Raw bytes = 0;
+        if (format == ColorFormat::Unorm1010102) {
+            if (channels != 4)
+                return std::nullopt;
+            bytes = 4;
+        } else {
+            const Raw component_mask = ColorComponentMask(format, 0);
+            bytes = (component_mask == 255u ? 1u : component_mask == 65535u ? 2u : 4u) *
+                    channels;
+        }
+        return ColorAttachmentLayout{format, channels, bytes};
+    }
+
+    constexpr bool Valid() const {
+        const auto expected = Describe(format, channels);
+        return expected && expected->bytes_per_pixel == bytes_per_pixel;
+    }
+
+    constexpr Raw PresentMask() const {
+        return Valid() ? (1u << channels) - 1u : 0u;
+    }
+
+    constexpr Raw FieldWidth(Raw channel) const {
+        if (format == ColorFormat::Unorm1010102)
+            return channel == 3 ? 2u : 10u;
+        return std::bit_width(ColorComponentMask(format, channel));
+    }
+
+    constexpr Raw FieldOffset(Raw channel) const {
+        if (format == ColorFormat::Unorm1010102)
+            return channel * 10;
+        return channel * FieldWidth(0);
+    }
+
+    static constexpr Raw ReadField(std::span<const std::uint8_t> source, Raw offset, Raw width) {
+        Raw result = 0;
+        for (Raw bit = 0; bit < width; ++bit) {
+            const Raw position = offset + bit;
+            result |= Raw((source[position / 8] >> (position % 8)) & 1u) << bit;
+        }
+        return result;
+    }
+
+    static constexpr void WriteField(std::span<std::uint8_t> destination, Raw offset, Raw width,
+                                     Raw value) {
+        for (Raw bit = 0; bit < width; ++bit) {
+            const Raw position = offset + bit;
+            const Raw mask = 1u << (position % 8);
+            destination[position / 8] = static_cast<std::uint8_t>(
+                (destination[position / 8] & ~mask) | (((value >> bit) & 1u) ? mask : 0));
+        }
+    }
+
+    constexpr Raw DefaultAlpha() const {
+        switch (format) {
+        case ColorFormat::Float32: return 0x3f800000u;
+        case ColorFormat::Float16: return 0x3c00u;
+        case ColorFormat::Snorm8: return 0x7fu;
+        case ColorFormat::Snorm16: return 0x7fffu;
+        default: return ColorComponentMask(format, 3);
+        }
+    }
+
+    constexpr std::optional<RawColor> Decode(std::span<const std::uint8_t> source) const {
+        if (!Valid() || source.size() != bytes_per_pixel)
+            return std::nullopt;
+        RawColor raw{0, 0, 0, DefaultAlpha()};
+        for (Raw c = 0; c < channels; ++c)
+            raw[c] = ReadField(source, FieldOffset(c), FieldWidth(c));
+        return raw;
+    }
+
+    constexpr bool Encode(const RawColor& raw, std::span<std::uint8_t> destination) const {
+        if (!Valid() || destination.size() != bytes_per_pixel)
+            return false;
+        for (Raw c = 0; c < channels; ++c)
+            if (raw[c] > ColorComponentMask(format, c))
+                return false;
+        // No output is changed until all present components are validated.
+        for (Raw c = 0; c < channels; ++c)
+            WriteField(destination, FieldOffset(c), FieldWidth(c), raw[c]);
+        return true;
+    }
+};
+
 // ROP3 index is (brush << 2) | (source << 1) | destination.
 // This gives COPY=0xcc, NOOP=0xaa, XOR=0x66, brush XOR dst=0x5a.
 constexpr Raw Logic(std::uint8_t rop, Raw src, Raw dst, Raw brush) {
