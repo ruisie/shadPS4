@@ -80,6 +80,7 @@ const uint ALU_WHOLE_QUAD_MASK = 49u;
 const uint PAIR_BIT_MASK = 11u;
 const uint IMAGE_SNAPSHOT_FIXED_BORDER = 1u << 30u;
 const uint IMAGE_SNAPSHOT_DEPTH = 1u << 29u;
+const uint IMAGE_SNAPSHOT_INTEGER = 1u << 28u;
 const uint IMAGE_MIP_OPERAND = 1u << 6u;
 const uint IMAGE_ARRAY_VIEW = 1u << 18u;
 const uint IMAGE_GATHER = 1u << 22u;
@@ -2263,7 +2264,7 @@ struct ImageSnapshotLayout {
 
 bool read_image_layout(uint start, uint count, out ImageSnapshotLayout image_layout) {
     if (count < 2u) return false;
-    image_layout.width = words[start] & 0x1fffffffu;
+    image_layout.width = words[start] & 0x0fffffffu;
     image_layout.height = words[start + 1u];
     bool extended = (words[start] & 0x80000000u) != 0u;
     if (extended && count < 4u) return false;
@@ -2275,7 +2276,8 @@ bool read_image_layout(uint start, uint count, out ImageSnapshotLayout image_lay
         (extended && (image_layout.kind == 0u || image_layout.kind > 5u)) ||
         (image_layout.kind >= 4u && image_layout.height != 1u) ||
         (image_layout.kind == 4u && image_layout.slices != 1u) ||
-        ((words[start] & IMAGE_SNAPSHOT_DEPTH) != 0u && image_layout.kind > 1u) ||
+        ((words[start] & IMAGE_SNAPSHOT_DEPTH) != 0u &&
+         (image_layout.kind > 1u || (words[start] & IMAGE_SNAPSHOT_INTEGER) != 0u)) ||
         (image_layout.kind == 3u &&
          (image_layout.width != image_layout.height || image_layout.slices % 6u != 0u)))
         return false;
@@ -2333,6 +2335,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     if(cube&&(unnormalized||explicit_gradients||has_offset))return INVALID;
     if((gather||comparison)&&(cube||volume||one_d))return INVALID;
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
+    bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;
     uint coords=query?1u:one_d?(array?2u:1u):(extended?3u:2u);
     uint derivative_count=explicit_gradients?(volume?6u:one_d?2u:4u):0u;
@@ -2368,7 +2371,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
            ((s0>>15u)&1u)!=uint(unnormalized)||
            (!select_lod&&(min_lod!=0u||lod_bias!=0))||min_lod>max_lod||
            (s2&0x300fc000u)!=0u||mag>1u||min_filter>1u||(unnormalized&&mag!=min_filter)||
-           mip_filter>2u)
+           mip_filter>2u||(integer_snapshot&&(mag!=0u||min_filter!=0u||mip_filter==2u)))
             return INVALID;
         border_ones=border==2u?15u:(border==1u?8u:0u);
         linear_mag=mag==1u;
@@ -2449,7 +2452,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             uint component=comparison?0u:gather?uint(findLSB(dmask)):out_index;
             uint gather_tap=gather?out_index:4u;
             uint first_value,second_value,result;
-            uint border=(border_ones&(1u<<component))!=0u?0x3f800000u:0u;
+            uint border=(border_ones&(1u<<component))!=0u?(integer_snapshot?1u:0x3f800000u):0u;
             if(!sample_volume(start+image_layout.offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
                               volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,offset_q8,
                               unnormalized,linear,seamless_cube,component,border,gather_tap,
@@ -3573,7 +3576,8 @@ uint step_wave(uint w) {
         uint start = buffer_data + first;
         ImageSnapshotLayout image_layout;
         if (!read_image_layout(start, count, image_layout) ||
-            (words[start] & IMAGE_SNAPSHOT_DEPTH) != 0u || image_layout.kind != uint(array_view))
+            (words[start] & (IMAGE_SNAPSHOT_DEPTH | IMAGE_SNAPSHOT_INTEGER)) != 0u ||
+            image_layout.kind != uint(array_view))
             return MEMORY_FAULT;
         uint offsets[64];uvec4 values[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(effect_mask,lane)) {
@@ -4198,7 +4202,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 109u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 110u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
