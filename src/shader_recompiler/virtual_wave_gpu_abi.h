@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 121;
+constexpr Word AbiVersion = 122;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -269,10 +269,12 @@ struct RawBinding {
     ResourceKind kind = ResourceKind::Buffer;
     bool scalar_readable{};
     bool draw_write{};
+    bool read_only{};
 
     std::array<Word, RawBufferHeader> Pack() const {
         return {descriptor[0], descriptor[1], descriptor[2], descriptor[3], first, count,
-                sgpr | (static_cast<Word>(kind) << 8) | (scalar_readable ? 1u << 16 : 0u)};
+                sgpr | (static_cast<Word>(kind) << 8) | (scalar_readable ? 1u << 16 : 0u) |
+                    (read_only ? 1u << 17 : 0u)};
     }
 };
 
@@ -293,7 +295,8 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             (b.draw_write && b.kind != ResourceKind::Buffer &&
              b.kind != ResourceKind::GdsAtomicSnapshot) ||
-            (b.scalar_readable && b.draw_write) ||
+            ((b.scalar_readable || b.read_only) && b.draw_write) ||
+            (b.read_only && b.kind != ResourceKind::Buffer) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
         if (IsGdsSnapshot(b.kind)) {
@@ -349,7 +352,8 @@ inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffe
     if (buffer.data.size() > std::numeric_limits<Word>::max() || buffer.data.size() % multiplier)
         return false;
     const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size() / multiplier),
-                             buffer.sgpr, buffer.kind, buffer.scalar_readable};
+                             buffer.sgpr, buffer.kind, buffer.scalar_readable, false,
+                             buffer.read_only};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }
 
