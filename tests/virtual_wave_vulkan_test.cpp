@@ -5124,7 +5124,7 @@ static unsigned TestWideMaskDestinations(Device& device, Vulkan::VirtualWaveRefe
                     wave.SetVector(4,lane,Word(c));
                     if(wide)wave.SetVector(5,lane,Word(c>>32));
                 }
-                if(missing)wave.vector_defined[wide?1:0]&=~LaneBit(63);
+                if(missing)wave.vector_defined[mad?5:wide?1:0]&=~LaneBit(63);
                 Instruction op{};
                 if(integer_cmp)op={Op::Int64Compare,token,0,2,4u|32u|64u};
                 else if(float_cmp)op={Op::Float64Compare,token,0,2,1u|32u|64u|(12u<<7)};
