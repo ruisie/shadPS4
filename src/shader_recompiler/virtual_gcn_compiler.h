@@ -1935,6 +1935,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_BFE_U32:
         case Opcode::V_BFE_I32:
         case Opcode::V_SAD_U32:
+        case Opcode::V_SAD_U8:
+        case Opcode::V_SAD_U16:
         case Opcode::V_LSHL_ADD_U32:
         case Opcode::V_ADD_LSHL_U32:
         case Opcode::V_ADD3_U32:
@@ -1970,6 +1972,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_SAD_U32:
                 fn = TernaryFunction::SadU;
+                break;
+            case Opcode::V_SAD_U8:
+                fn = TernaryFunction::Sad8;
+                break;
+            case Opcode::V_SAD_U16:
+                fn = TernaryFunction::Sad16;
                 break;
             case Opcode::V_LSHL_ADD_U32:
                 fn = TernaryFunction::ShiftLeftAdd;
@@ -2582,6 +2590,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MUL_HI_I32:
         case Opcode::V_MUL_U32_U24:
         case Opcode::V_MUL_I32_I24:
+        case Opcode::V_MUL_HI_I32_I24:
+        case Opcode::V_MUL_HI_U32_U24:
         case Opcode::V_BFM_B32:
         case Opcode::V_CVT_PK_U16_U32:
         case Opcode::V_CVT_PK_I16_I32:
@@ -2690,6 +2700,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_MUL_I32_I24:
                 function = AluFunction::Mul24S;
+                break;
+            case Opcode::V_MUL_HI_I32_I24:
+                function = AluFunction::MulHigh24S;
+                break;
+            case Opcode::V_MUL_HI_U32_U24:
+                function = AluFunction::MulHigh24U;
                 break;
             case Opcode::V_BFM_B32:
                 function = AluFunction::BitMask;
