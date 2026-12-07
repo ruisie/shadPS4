@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include "shader_recompiler/virtual_float16.h"
 #include "shader_recompiler/virtual_integer_conversion.h"
@@ -40,6 +41,9 @@ enum class Function : Word {
     FloorToI32,
     RoundPlusHalfToI32,
     OffsetI4ToF32,
+    Reciprocal,
+    Sqrt,
+    ReciprocalSqrt,
 };
 static_assert(static_cast<Word>(Function::I32ToF32) == 7);
 static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
@@ -220,6 +224,121 @@ constexpr Word Fma(Word a, Word b, Word c, Word mode) {
     return RoundPack(sign, ep, static_cast<Word>(ShiftJam64(x, 36)), mode);
 }
 
+// Integer-only normalized division and restoring square root. The
+// numerical result is correctly rounded in the selected binary32 mode.
+// The guest approximation table is not part of this candidate.
+constexpr Word Divide(Word numerator, Word denominator, Word mode) {
+    numerator = FlushInput(numerator, mode);
+    denominator = FlushInput(denominator, mode);
+    auto n = Normalize(numerator);
+    const auto d = Normalize(denominator);
+    const Word sign = (numerator ^ denominator) & Sign;
+    if (!d.sig) return sign | Infinity;
+    if (!n.sig) return sign;
+    int exp = n.exp - d.exp + 127;
+    if (n.sig < d.sig) {
+        n.sig <<= 1;
+        --exp;
+    }
+    Word quotient = 0;
+    for (unsigned bit = 0; bit < 27; ++bit) {
+        quotient <<= 1;
+        if (n.sig >= d.sig) {
+            n.sig -= d.sig;
+            quotient |= 1;
+        }
+        if (bit != 26)
+            n.sig <<= 1;
+    }
+    return RoundPack(sign, exp, quotient | Word(n.sig != 0), mode);
+}
+constexpr Word Sqrt(Word input, Word mode) {
+    input = FlushInput(input, mode);
+    if ((input & ~Sign) == 0 || input == Infinity)
+        return input;
+    const auto normalized = Normalize(input);
+    const int exp = normalized.exp - 127;
+    const unsigned odd = static_cast<unsigned>(exp) & 1u;
+    // Read a 54-bit radicand. Root has 24 significand and three GRS
+    // bits, so all restoring remainder/trial values fit in 32 bits.
+    std::uint64_t radicand = std::uint64_t(normalized.sig) << (29 + odd);
+    Word remainder = 0, root = 0;
+    for (unsigned bit = 0; bit < 27; ++bit) {
+        remainder = (remainder << 2) | Word(radicand >> 52);
+        radicand = (radicand << 2) & ((std::uint64_t{1} << 54) - 1);
+        const Word trial = (root << 2) | 1u;
+        root <<= 1;
+        if (remainder >= trial) {
+            remainder -= trial;
+            root |= 1u;
+        }
+    }
+    return RoundPack(0, (exp - int(odd)) / 2 + 127, root | Word(remainder != 0), mode);
+}
+constexpr bool Approximation(Function f) {
+    return f >= Function::Reciprocal && f <= Function::ReciprocalSqrt;
+}
+constexpr bool ApproximationAdmissible(Function f, Word a, Word mode) {
+    a = FlushInput(a, mode);
+    if (f == Function::Reciprocal) {
+        if ((a & ~Sign) == 0 || (a & ~Sign) == Infinity)
+            return true;
+        const Word exp = (a >> 23) & 255u;
+        return exp >= 2 && exp <= 252;
+    }
+    return !(a & ~Sign) || a == Infinity || (Finite(a) && !(a & Sign));
+}
+constexpr Word EvalApproximation(Function f, Word a, Word mode) {
+    a = FlushInput(a, mode);
+    constexpr Word one = 0x3f800000u;
+    if (f == Function::Reciprocal) {
+        if ((a & ~Sign) == Infinity) return a & Sign;
+        return Divide(one, a, mode);
+    }
+    const Word root = Sqrt(a, mode);
+    if (f == Function::Sqrt) return root;
+    if (root == Infinity) return 0;
+    // RSQ is intentionally a two-step numerical candidate, not a claim
+    // of a correctly rounded reciprocal square root or PS4 ROM result.
+    return Divide(one, root, mode);
+}
+
+enum class DivisionFunction : Word { Scale, Fmas, Fixup };
+struct DivisionScaleResult { Word value; bool flag; };
+constexpr bool Normal(Word x) { return (x & Infinity) != 0 && Finite(x); }
+constexpr int Exponent(Word x) { return int((x >> 23) & 255u); }
+constexpr bool DivisionOrdinary(Word denominator, Word numerator) {
+    const int d = Exponent(denominator), n = Exponent(numerator);
+    return Normal(denominator) && Normal(numerator) && d >= 2 && d <= 252 &&
+           n > 24 && n-d > -96 && n-d < 96;
+}
+constexpr std::optional<DivisionScaleResult> DivisionScale(Word input, Word denominator,
+                                                            Word numerator) {
+    if (DivisionOrdinary(denominator, numerator) &&
+        (input == denominator || input == numerator))
+        return DivisionScaleResult{input, false};
+    // Exceptional scaling, flag=true and denormal normalization require
+    // direct guest measurements; no unverified branch is executed.
+    return std::nullopt;
+}
+constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Word numerator) {
+    const Word sign = (denominator ^ numerator) & Sign;
+    if (Normal(denominator) && Normal(numerator) && Normal(quotient)) {
+        const int exp = Exponent(numerator)-Exponent(denominator)-
+                        int((numerator & Fraction) < (denominator & Fraction));
+        if (exp >= -126 && exp < 127)
+            return (quotient & ~Sign) | sign;
+    }
+    const Word d = denominator & ~Sign, n = numerator & ~Sign, q = quotient & ~Sign;
+    if (d > Infinity || n > Infinity || q > Infinity ||
+        (!d && !n) || (d == Infinity && n == Infinity) ||
+        (d && d < 0x00800000u) || (n && n < 0x00800000u))
+        return std::nullopt;
+    if (!d || n == Infinity) return sign | Infinity;
+    if (d == Infinity || !n) return sign;
+    return std::nullopt;
+}
+
 constexpr Word RoundIntegral(Function f, Word value) {
     const Word sign = value & Sign;
     const Word magnitude = value & ~Sign;
@@ -296,7 +415,7 @@ constexpr Word FractionalPart(Word a, Word mode) {
 constexpr bool HasFloatResult(Function f) {
     return f <= Function::RoundEven ||
            (f >= Function::Min && f <= Function::Fract) ||
-           f == Function::FrexpMantissa || f == Function::Ldexp;
+           f == Function::FrexpMantissa || f == Function::Ldexp || Approximation(f);
 }
 constexpr Word ModifyInput(Word bits, Word modifier) {
     if (modifier & 1u)
@@ -321,11 +440,12 @@ constexpr bool ValidModifiers(Function f, Word modifiers) {
     if (modifiers > 127u || (modifiers && !HasFloatResult(f)))
         return false;
     if (f == Function::Ldexp || (f >= Function::Trunc && f <= Function::RoundEven) ||
-        f == Function::Fract || f == Function::FrexpMantissa)
+        f == Function::Fract || f == Function::FrexpMantissa || Approximation(f))
         return !(modifiers & 12u);
     return true;
 }
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
+    if (Approximation(f)) return ApproximationAdmissible(f, a, mode);
     if (IsConversion(f) || f == Function::OffsetI4ToF32)
         return true;
     if (f == Function::Min || f == Function::Max)
@@ -382,6 +502,7 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
 }
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
+    if (Approximation(f)) return EvalApproximation(f, a, mode);
     // GCN 1.0/1.1 preserves half denormals in these conversions. The
     // single-value narrowing conversion takes the FP32 rounding direction.
     if (f == Function::F32ToF16)
