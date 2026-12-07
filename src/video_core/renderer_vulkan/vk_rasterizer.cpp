@@ -478,6 +478,7 @@ struct VirtualSampledImage {
             case vk::Format::eR8G8B8A8Snorm:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 4);
                 break;
+            case vk::Format::eD16Unorm:
             case vk::Format::eR16Unorm:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 1);
                 break;
@@ -505,6 +506,7 @@ struct VirtualSampledImage {
             case vk::Format::eR16G16B16A16Sfloat:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 4);
                 break;
+            case vk::Format::eD32Sfloat:
             case vk::Format::eR32Sfloat:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 1);
                 break;
@@ -633,8 +635,10 @@ struct VirtualSampledImage {
     u32 base_layer;
     u16 swizzle;
     bool fixed_border;
+    bool depth;
 
-    static std::optional<VirtualSampledImage> Describe(const std::array<u32, 8>& descriptor) {
+    static std::optional<VirtualSampledImage> Describe(const std::array<u32, 8>& descriptor,
+                                                       bool depth = false) {
         namespace V = Shader::Virtual;
         const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
         const auto type = sharp.GetType();
@@ -656,17 +660,27 @@ struct VirtualSampledImage {
             sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
             sharp.interlaced || sharp.color_transform ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None ||
-            AmdGpu::IsInteger(AmdGpu::NumberFormat(sharp.num_format)))
+            (!depth && AmdGpu::IsInteger(AmdGpu::NumberFormat(sharp.num_format))))
+            return std::nullopt;
+        // Promote only formats understood by the native depth view mapping.
+        // Guard before constructing ImageDesc, whose promotion asserts otherwise.
+        if (depth && (!image_2d ||
+            !((sharp.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
+               (sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float ||
+                sharp.GetNumberFmt() == AmdGpu::NumberFormat::Uint)) ||
+              (sharp.GetDataFmt() == AmdGpu::DataFormat::Format16 &&
+               sharp.GetNumberFmt() == AmdGpu::NumberFormat::Unorm))))
             return std::nullopt;
         const auto swizzle = sharp.LoadSwizzle();
-        if (!V::Texture::CanSwizzleRgba32f(swizzle.raw))
+        if (!V::Texture::CanSwizzleRgba32f(swizzle.raw) ||
+            (depth && swizzle.Get(0) != AmdGpu::CompSwizzle::Red))
             return std::nullopt;
 
-        Desc desc(sharp, Shader::ImageResource{.is_array = layered});
+        Desc desc(sharp, Shader::ImageResource{.is_depth = depth, .is_array = layered});
         const auto expected = desc.info;
         const auto format = Format::Describe(expected.pixel_format);
         if (!format || bool(format->compressed) != bool(expected.props.is_block) ||
-            !expected.guest_size || expected.props.is_depth ||
+            !expected.guest_size || bool(expected.props.is_depth) != depth ||
             expected.size.width != sharp.width + 1 || expected.size.height != sharp.height + 1 ||
             expected.size.depth != (volume ? slices : 1u) ||
             expected.resources.layers != (layered ? backing_slices : 1u) ||
@@ -681,13 +695,14 @@ struct VirtualSampledImage {
         if (!layout)
             return std::nullopt;
         const bool fixed_border =
-            !cube && !volume && swizzle == AmdGpu::IdentityMapping &&
+            !cube && !volume &&
+            (depth || (swizzle == AmdGpu::IdentityMapping &&
             (expected.pixel_format == vk::Format::eR8G8B8A8Unorm ||
              expected.pixel_format == vk::Format::eR8G8B8A8Srgb ||
-             expected.pixel_format == vk::Format::eR32G32B32A32Sfloat);
+             expected.pixel_format == vk::Format::eR32G32B32A32Sfloat)));
         return VirtualSampledImage{desc, expected, *layout, *format,
                                    view ? view->base_mip : 0, view ? view->base_layer : 0,
-                                   swizzle.raw, fixed_border};
+                                   swizzle.raw, fixed_border, depth};
     }
 
     bool Accepts(const Shader::Virtual::Instruction& inst) const {
@@ -699,6 +714,9 @@ struct VirtualSampledImage {
         const bool cube = layout.kind == Layout::Kind::Cube;
         const bool volume = layout.kind == Layout::Kind::Volume;
         const bool array = layout.kind == Layout::Kind::Array2D;
+        const bool query = inst.imm & 131072u;
+        if (!query && bool(inst.imm & V::ImageDepthCompare) != depth)
+            return false;
         return (cube || bool(inst.imm & V::ImageArrayView) == array) &&
                (!(cube || volume) || !(inst.imm & V::ImageGather)) &&
                (!cube || !(inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)));
@@ -712,7 +730,9 @@ struct VirtualSampledImage {
                image.info.resources.levels == expected.resources.levels &&
                image.info.num_samples == 1 && image.backing->num_samples == 1 &&
                image.backing->image.image_ci.format == expected.pixel_format &&
-               image.info.pixel_format == expected.pixel_format;
+               image.info.pixel_format == expected.pixel_format &&
+               bool(image.info.props.is_depth) == depth &&
+               (!depth || !image.info.props.has_stencil);
     }
 
     // Align the beginning of each mip independently. BC texels need their
@@ -736,7 +756,8 @@ struct VirtualSampledImage {
         for (u32 mip = 0; mip < layout.levels; ++mip) {
             relative = (relative + 15) & ~u64{15};
             copies.push_back({.bufferOffset = offset + relative,
-                              .imageSubresource = {vk::ImageAspectFlagBits::eColor,
+                              .imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth
+                                                         : vk::ImageAspectFlagBits::eColor,
                                                    base_mip + mip, base_layer,
                                                    layered ? layout.slices : 1u},
                               .imageExtent = {layout.Width(mip), layout.Height(mip),
@@ -751,6 +772,8 @@ struct VirtualSampledImage {
         auto header = layout.Header();
         if (fixed_border)
             header[0] |= Shader::Virtual::ImageSnapshotFixedBorder;
+        if (depth)
+            header[0] |= Shader::Virtual::ImageSnapshotDepth;
         return header;
     }
 
@@ -859,8 +882,8 @@ struct VirtualStorageImage {
     }
 
     static std::optional<VirtualStorageImage> DescribeReadOnly(
-        const std::array<u32, 8>& descriptor) {
-        auto sampled = VirtualSampledImage::Describe(descriptor);
+        const std::array<u32, 8>& descriptor, bool depth) {
+        auto sampled = VirtualSampledImage::Describe(descriptor, depth);
         if (!sampled)
             return std::nullopt;
         VirtualStorageImage result{sampled->desc, descriptor, sampled->layout, {}, 0, false};
@@ -875,7 +898,8 @@ struct VirtualStorageImage {
         if (inst.op != V::Op::ImageLoad2D && inst.op != V::Op::ImageStore2D &&
             inst.op != V::Op::ImageAtomic2D)
             return true;
-        if (bool(inst.imm & V::ImageArrayView) != (layout.kind == Layout::Kind::Array2D))
+        if (bool(inst.imm & V::ImageArrayView) != (layout.kind == Layout::Kind::Array2D) ||
+            (inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare)))
             return false;
         const u32 mask = (1u << (texel_bytes / sizeof(u32))) - 1;
         if (inst.op == V::Op::ImageStore2D)
@@ -2691,7 +2715,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         std::ranges::copy_if(captured_buffers, std::back_inserter(written_buffers),
                              &StorageBuffer::written);
-        std::map<std::array<u32, 8>, std::pair<u32, u32>> captured_images;
+        std::map<std::pair<std::array<u32, 8>, bool>, std::pair<u32, u32>> captured_images;
         const auto bind_image = [&](const V::ResourcePrologue::ImageBinding& binding, u32 first,
                                     u32 count, bool writable = false) {
             std::array<u32, 4> low{}, high{};
@@ -2783,14 +2807,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 bind_image(binding, entry->first, entry->layout.words, true);
                 continue;
             }
-            auto sampled = VirtualSampledImage::Describe(binding.descriptor);
+            const bool depth = std::ranges::any_of(program.code, [&](const auto& inst) {
+                return inst.op == V::Op::ImageLoad2D && inst.b == binding.sgpr &&
+                       (inst.imm & V::ImageDepthCompare);
+            });
+            auto sampled = VirtualSampledImage::Describe(binding.descriptor, depth);
             if (!sampled)
                 return false;
             for (const auto& inst : program.code) {
                 if (inst.b == binding.sgpr && !sampled->Accepts(inst))
                     return false;
             }
-            if (const auto found = captured_images.find(binding.descriptor);
+            const auto key = std::pair{binding.descriptor, depth};
+            if (const auto found = captured_images.find(key);
                 found != captured_images.end()) {
                 const auto [first, count] = found->second;
                 bind_image(binding, first, count);
@@ -2829,7 +2858,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             result.storage.resize(first + count);
             if (!sampled->Pack(std::span{result.storage}.subspan(first), read.ref.mapped))
                 return false;
-            captured_images.emplace(binding.descriptor, std::pair{first, count});
+            captured_images.emplace(key, std::pair{first, count});
             bind_image(binding, first, count);
         }
         return result.bindings.size() <= V::Gpu::MaxRawBuffers;
@@ -3770,10 +3799,14 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         // Read-only floating/normalized textures use canonical RGBA32F
         // snapshots, including BC formats, arrays, cube maps and volumes.
         // Integer loads and all writable images retain the raw storage ABI.
+        const bool depth = std::ranges::any_of(compiled.code, [aliased_slots](const auto& inst) {
+            return inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare) &&
+                   (aliased_slots & (1u << (inst.b / 4)));
+        });
         auto entry = !image_written && !atomic
-                         ? VirtualStorageImage::DescribeReadOnly(words)
+                         ? VirtualStorageImage::DescribeReadOnly(words, depth)
                          : std::nullopt;
-        if (!entry)
+        if (!entry && !depth)
             entry = VirtualStorageImage::Describe(words, image_written, atomic);
         if (!entry)
             return false;
