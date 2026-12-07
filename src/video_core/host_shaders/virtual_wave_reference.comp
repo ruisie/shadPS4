@@ -61,6 +61,8 @@ const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
 const uint SCALAR_READABLE = 1u << 16u;
+const uint READ_ONLY_BUFFER = 1u << 17u;
+const uint BUFFER_PERMISSIONS = SCALAR_READABLE | READ_ONLY_BUFFER;
 const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
 const uint GDS_SNAPSHOT_WRITE_BINDING = 12u << 8u;
@@ -553,13 +555,13 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     uint selected = 0xffffffffu;
     for (uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
-        bool equal_desc=(words[at+6u] & ~SCALAR_READABLE)==b;
+        bool equal_desc=(words[at+6u] & ~BUFFER_PERMISSIONS)==b;
         for(uint i=0u;i<4u;++i) {
             if(words[base+SGPR+b+i]!=words[at+i]) equal_desc=false;
         }
         if(equal_desc) { selected=at; break; }
     }
-    if (selected == 0xffffffffu || (!read && (words[selected + 6u] & SCALAR_READABLE) != 0u))
+    if (selected == 0xffffffffu || (!read && (words[selected + 6u] & BUFFER_PERMISSIONS) != 0u))
         return missing_resource();
     uint first=words[selected+4u], count=words[selected+5u];
     if(first>params.buffer_words || count>params.buffer_words-first) return INVALID;
@@ -656,7 +658,7 @@ uint step_scalar_memory_read(uint base, uint dst, uint a, uint b, uvec2 imm) {
         for (uint r = 0u; r < buffer_count; ++r) {
             uint at = buffer_base + r * 7u;
             uint tag = words[at + 6u];
-            if (tag != SCALAR_MEMORY_BINDING && (tag & ~255u) != SCALAR_READABLE)
+            if (tag != SCALAR_MEMORY_BINDING && (tag & ~(255u | READ_ONLY_BUFFER)) != SCALAR_READABLE)
                 continue;
             uvec2 start = uvec2(words[at], words[at + 1u] & 255u);
             if ((start.x & 3u) != 0u || less_pair(requested, start, false))
@@ -750,11 +752,11 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
     uint selected=0xffffffffu;
     for(uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
-        bool equal_desc=(words[at+6u] & ~SCALAR_READABLE)==b;
+        bool equal_desc=(words[at+6u] & ~BUFFER_PERMISSIONS)==b;
         for(uint k=0u;k<4u;++k)if(words[base+SGPR+b+k]!=words[at+k])equal_desc=false;
         if(equal_desc){selected=at;break;}
     }
-    if (selected == 0xffffffffu || (store && (words[selected + 6u] & SCALAR_READABLE) != 0u))
+    if (selected == 0xffffffffu || (store && (words[selected + 6u] & BUFFER_PERMISSIONS) != 0u))
         return missing_resource();
     uint first=words[selected+4u],count=words[selected+5u];
     if(first>params.buffer_words||count>params.buffer_words-first)return INVALID;
@@ -4335,11 +4337,11 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     uint selected=0xffffffffu;
     for(uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
-        bool equal_desc=(words[at+6u] & ~SCALAR_READABLE)==b;
+        bool equal_desc=(words[at+6u] & ~BUFFER_PERMISSIONS)==b;
         for(uint i=0u;i<4u;++i)if(words[base+SGPR+b+i]!=words[at+i])equal_desc=false;
         if(equal_desc){selected=at;break;}
     }
-    if (selected == 0xffffffffu || (!read && (words[selected + 6u] & SCALAR_READABLE) != 0u))
+    if (selected == 0xffffffffu || (!read && (words[selected + 6u] & BUFFER_PERMISSIONS) != 0u))
         return missing_resource();
     uint first=words[selected+4u],count=words[selected+5u];
     if(first>params.buffer_words||count>params.buffer_words-first)return INVALID;
@@ -4635,7 +4637,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 121u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 122u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
