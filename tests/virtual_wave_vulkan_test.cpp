@@ -4472,6 +4472,110 @@ static unsigned TestMixedFloatOperations(Device& device, Vulkan::VirtualWaveRefe
     return checks;
 }
 
+static unsigned TestQuadSadOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using F=QuadSadFunction;
+    using K=OperandKind;
+    constexpr Word budgets[]={1,4,16};
+    constexpr Mask active=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+    constexpr Word sentinel=0x12345678u;
+    unsigned checks=0;
+    for(auto fn:{F::Packed,F::MaskedPacked,F::MaskedWide})
+        for(bool ref_vector:{false,true})
+            for(bool acc_vector:{false,true})
+                for(bool missing:{false,true}) {
+                    WorkgroupState group(64,0);
+                    auto& w=group.Waves()[0];
+                    w.exec=active;
+                    const Word count=QuadSadWords(fn);
+                    const Word dst=acc_vector?8u:0u;
+                    constexpr std::array<Word,4> acc={0xfffeffffu,0x0003fffcu,
+                                                    0xfffffffeu,0x80000000u};
+                    constexpr Word lo=0x827f0301u,hi=0x11ff0004u;
+                    constexpr Word query=0x00010200u;
+                    w.SetScalar(4,lo);
+                    w.SetScalar(5,hi);
+                    for(Word k=0;k<count;++k)
+                        if(!missing||acc_vector||k+1!=count) w.SetScalar(8+k,acc[k]);
+                    for(Word lane=0;lane<64;++lane) {
+                        for(Word k=0;k<count;++k) w.SetVector(dst+k,lane,sentinel);
+                        if(!(active&LaneBit(lane))) continue;
+                        w.SetVector(4,lane,lo);
+                        w.SetVector(5,lane,hi);
+                        w.SetVector(6,lane,query);
+                        if(acc_vector)
+                            for(Word k=0;k<count;++k)
+                                if(!missing||lane!=63||k+1!=count)
+                                    w.SetVector(8+k,lane,acc[k]);
+                    }
+                    // For overlapping destination/accumulator, explicitly invalidate
+                    // the final source word rather than writing a sentinel value.
+                    if(missing&&acc_vector) w.vector_defined[8+count-1]&=~LaneBit(63);
+                    const auto original=w.vgpr;
+                    const Word control=Word(fn)|(Word(ref_vector)<<2)|
+                                       (Word(K::Vector)<<3)|(Word(acc_vector)<<5);
+                    const Instruction code[]={
+                        {Op::VectorQuadSad,dst,4,6,Mask{8}|(Mask{control}<<32)},
+                        {Op::Halt}};
+                    checks+=Compare(device,vm,64,code,group,budgets,
+                                    missing?Status::UndefinedInput:Status::Halted);
+                    constexpr int ref_bytes[]={1,3,127,130,4,0,255,17};
+                    constexpr int query_bytes[]={0,2,1,0};
+                    std::array<Word,4> expected{};
+                    for(Word j=0;j<4;++j) {
+                        Word sum=0;
+                        for(Word k=0;k<4;++k)
+                            if(fn==F::Packed||query_bytes[k])
+                                sum+=Word(std::abs(ref_bytes[j+k]-query_bytes[k]));
+                        if(fn==F::MaskedWide) expected[j]=acc[j]+sum;
+                        else {
+                            const Word shift=(j%2)*16;
+                            const Word old=(acc[j/2]>>shift)&65535u;
+                            expected[j/2]|=((old+sum)%65536u)<<shift;
+                        }
+                    }
+                    for(Word k=0;k<count;++k)
+                        for(Word lane=0;lane<64;++lane)
+                            assert(w.vgpr[dst+k][lane]==(!missing&&(active&LaneBit(lane))?
+                                    expected[k]:original[dst+k][lane]));
+                }
+    for(auto fn:{TernaryFunction::SadHigh8,TernaryFunction::MaskedSad8,TernaryFunction::Lerp8}) {
+        WorkgroupState group(64,0);
+        auto& w=group.Waves()[0];
+        w.exec=active;
+        constexpr Word a=0x00ff0207u,b=0x01000100u,c=0x01000101u;
+        for(Word lane=0;lane<64;++lane) {
+            w.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane)) {
+                w.SetVector(1,lane,a);
+                w.SetVector(2,lane,b);
+                w.SetVector(3,lane,c);
+            }
+        }
+        const Word expected=fn==TernaryFunction::SadHigh8?c+(264u<<16):
+                            fn==TernaryFunction::MaskedSad8?c+2u:0x017f0204u;
+        const Instruction code[]={{Op::VectorTernary,0,1,2,
+            TernaryControl(fn,K::Vector,K::Vector,K::Vector,3)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word lane=0;lane<64;++lane)
+            assert(w.vgpr[0][lane]==((active&LaneBit(lane))?expected:sentinel));
+    }
+    for(bool wide:{false,true}) {
+        WorkgroupState group(64,0);
+        auto& w=group.Waves()[0];
+        w.SetScalar(0,0x10001001u);
+        w.SetScalar(1,0x00000010u);
+        const Instruction code[]={
+            wide?Instruction{Op::PairAlu,4,0,0,Word(PairFunction::QuadMask)}:
+                 Instruction{Op::ScalarAlu,4,0,0,AluControl(AluFunction::QuadMask,K::Scalar,K::Immediate)},
+            {Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        assert(w.sgpr[4]==(wide?0x289u:0x89u));
+        if(wide) assert(w.sgpr[5]==0);
+        assert(w.scc_defined&&w.scc);
+    }
+    return checks;
+}
+
 static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Fn=Half16Function;
     using K=OperandKind;
@@ -4980,6 +5084,7 @@ int main(int argc, char** argv) {
     checks += TestExtendedAlu(device, vm);
     checks += TestPackedIntegerAndDivision(device, vm);
     checks += TestSingleHalfOperations(device, vm);
+    checks += TestQuadSadOperations(device, vm);
     checks += TestExtendedSfuAndPacking(device, vm);
     checks += TestMixedFloatOperations(device, vm);
     checks += TestFloatAtomicMemory(device, vm);
