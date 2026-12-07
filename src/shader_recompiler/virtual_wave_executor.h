@@ -371,6 +371,7 @@ enum class AluFunction : unsigned {
     ConditionalMove,
     MulHigh24U,
     MulHigh24S,
+    QuadMask,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
@@ -398,6 +399,7 @@ enum class PairFunction : unsigned {
     BitClear,
     BitSet,
     SignedFlbit,
+    QuadMask,
 };
 static_assert(static_cast<Word>(PairFunction::PopZero) == 6);
 static_assert(static_cast<Word>(PairFunction::Ff0) == 7);
@@ -624,6 +626,15 @@ inline Word ReverseBits32(Word value) {
     return result;
 }
 
+// Compress each four-bit quad to one scalar bit, unlike S_WQM which
+// expands every nonempty quad to four bits in the original lane positions.
+constexpr Word CompressQuadMask(Word mask) {
+    Word result = 0;
+    for (Word quad = 0; quad < 8; ++quad)
+        result |= Word(((mask >> (quad * 4)) & 15u) != 0) << quad;
+    return result;
+}
+
 constexpr Word ExpandQuadMask(Word mask) {
     return ((mask | (mask >> 1) | (mask >> 2) | (mask >> 3)) & 0x11111111u) * 15u;
 }
@@ -715,6 +726,9 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {a & ~(1u << (b & 31u)), false, false};
     case AluFunction::BitSet:
         return {a | (1u << (b & 31u)), false, false};
+    case AluFunction::QuadMask:
+        result = CompressQuadMask(a);
+        break;
     case AluFunction::WholeQuadMask:
         result = ExpandQuadMask(a);
         break;
@@ -1715,13 +1729,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool vector = floating || i.op == Op::VectorAlu || i.op == Op::VectorCompare;
         const bool compare = fp_compare || i.op == Op::ScalarCompare || i.op == Op::VectorCompare;
         const auto function = static_cast<AluFunction>(i.imm & 255u);
-        const bool quad_mask = i.op == Op::ScalarAlu && function == AluFunction::WholeQuadMask;
+        const bool quad_mask = i.op == Op::ScalarAlu &&
+            (function == AluFunction::WholeQuadMask || function == AluFunction::QuadMask);
         const bool valid_alu =
             function <= (vector ? AluFunction::MaskCountHi : AluFunction::Ff0) ||
             (vector
                  ? (function == AluFunction::PackU16 || function == AluFunction::PackS16 ||
                     function == AluFunction::MulHigh24U || function == AluFunction::MulHigh24S)
-                 : (function >= AluFunction::SignExtend8 && function <= AluFunction::ConditionalMove));
+                 : ((function >= AluFunction::SignExtend8 && function <= AluFunction::ConditionalMove) ||
+                    function == AluFunction::QuadMask));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         const Word selectors = static_cast<Word>(i.imm >> 32);
@@ -2273,11 +2289,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool bit_set = f == PairFunction::BitClear || f == PairFunction::BitSet;
         const bool binary = shift || extract;
         const bool make_mask = f == PairFunction::BitMask;
-        const bool writes_pair = binary || bit_set || make_mask || f == PairFunction::ReverseBits;
+        const bool quad_mask = f == PairFunction::QuadMask;
+        const bool writes_pair = binary || bit_set || make_mask || quad_mask || f == PairFunction::ReverseBits;
         const bool lhs_valid =
             make_mask ? width_kind != OperandKind::Vector && OperandValid(width_kind, i.a)
                       : mask_source_valid(i.a);
-        if (i.imm >= (make_mask ? 4096u : 1024u) || f > PairFunction::SignedFlbit || !lhs_valid ||
+        if (i.imm >= (make_mask ? 4096u : 1024u) || f > PairFunction::QuadMask || !lhs_valid ||
+            (quad_mask && (i.b != 0 || kind != OperandKind::Immediate)) ||
             (writes_pair ? !(sp(i.dst) || i.dst == 128 || i.dst == 129) : !sr(i.dst)) ||
             ((binary || bit_set || make_mask) && (kind == OperandKind::Vector || !OperandValid(kind, i.b))) ||
             (shift && kind == OperandKind::MaskWord && i.b >= 4)) {
@@ -2306,6 +2324,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                         : f == PairFunction::Shr
                             ? a >> count
                             : std::bit_cast<Mask>(std::bit_cast<std::int64_t>(a) >> count);
+            } else if (quad_mask) {
+                value = CompressQuadMask(static_cast<Word>(a)) |
+                        (CompressQuadMask(static_cast<Word>(a >> 32)) << 8);
             } else {
                 value = Mask{ReverseBits32(static_cast<Word>(a >> 32))} |
                         (Mask{ReverseBits32(static_cast<Word>(a))} << 32);
@@ -2320,7 +2341,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 s.SetScalar(i.dst, static_cast<Word>(value));
                 s.SetScalar(i.dst + 1, static_cast<Word>(value >> 32));
             }
-            if (binary) {
+            if (binary || quad_mask) {
                 s.scc = value != 0;
                 s.scc_defined = true;
             }
