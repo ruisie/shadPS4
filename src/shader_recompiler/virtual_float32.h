@@ -291,6 +291,40 @@ constexpr Word FractionalPart(Word a, Word mode) {
         return 0;
     return Add(a, floor ^ Sign, mode);
 }
+// Floating VOP3 modifiers are applied in guest order. Integer-valued
+// sources and results must not be reinterpreted as binary32.
+constexpr bool HasFloatResult(Function f) {
+    return f <= Function::RoundEven ||
+           (f >= Function::Min && f <= Function::Fract) ||
+           f == Function::FrexpMantissa || f == Function::Ldexp;
+}
+constexpr Word ModifyInput(Word bits, Word modifier) {
+    if (modifier & 1u)
+        bits &= ~Sign;
+    if (modifier & 2u)
+        bits ^= Sign;
+    return bits;
+}
+constexpr Word ModifyOutput(Word result, Word modifier, Word mode) {
+    const Word scale = modifier & 3u;
+    if (scale && Finite(result))
+        result = Scale(result, scale == 1 ? 1u : scale == 2 ? 2u : ~Word{0}, mode);
+    if (modifier & 4u) {
+        if (result & Sign)
+            return 0;
+        if (result > 0x3f800000u)
+            return 0x3f800000u;
+    }
+    return result;
+}
+constexpr bool ValidModifiers(Function f, Word modifiers) {
+    if (modifiers > 127u || (modifiers && !HasFloatResult(f)))
+        return false;
+    if (f == Function::Ldexp || (f >= Function::Trunc && f <= Function::RoundEven) ||
+        f == Function::Fract || f == Function::FrexpMantissa)
+        return !(modifiers & 12u);
+    return true;
+}
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
     if (IsConversion(f) || f == Function::OffsetI4ToF32)
         return true;
