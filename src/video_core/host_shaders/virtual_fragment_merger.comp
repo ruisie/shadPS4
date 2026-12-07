@@ -68,11 +68,20 @@ float decode_depth(uint format, uint z) {
     return format == 1u ? float(z) / 65535.0 : uintBitsToFloat(z);
 }
 uint component_mask(uint format, uint c) {
-    if (format == 3u) return 0xffffffffu;
-    if (format == 4u || format == 5u || format == 8u) return 65535u;
+    if (format == 3u || format == 13u || format == 14u) return 0xffffffffu;
+    if (format == 4u || format == 5u || format == 8u || format == 11u || format == 12u) return 65535u;
     if (format == 6u) return c == 3u ? 3u : 1023u;
-    if (format == 1u || format == 2u || format == 7u) return 255u;
+    if (format == 1u || format == 2u || format == 7u || format == 9u || format == 10u) return 255u;
     return 0u;
+}
+bool integer_color(uint format) { return format >= 9u && format <= 14u; }
+bool encode_integer_color(uint format, uint value, uint c, out uint result) {
+    uint mask = component_mask(format, c);
+    result = value & mask;
+    if (mask == 0xffffffffu) return true;
+    if (format == 9u || format == 11u) return value == result;
+    uint sign_bit = (mask + 1u) >> 1u;
+    return ((result ^ sign_bit) - sign_bit) == value;
 }
 uint round_shift_even(uint v, uint shift) {
     uint q = v >> shift;
@@ -232,6 +241,20 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
         uint mask = written & data[target + 2u];
         uint color_format = data[target];
         if (color_format == 0u || mask == 0u || !color_allowed) continue;
+        if (integer_color(color_format)) {
+            if (flag(data[target + 1u], 0u)) return INVALID_STATE;
+            for (uint c = 0u; c < 4u; ++c) {
+                if ((mask & (1u << c)) == 0u) continue;
+                uint bits;
+                if (!encode_integer_color(color_format, data[export_at + 1u + c], c, bits))
+                    return INVALID_EXPORT;
+                if (flag(data[target + 1u], 3u))
+                    bits = logic_op(data[target + 3u], bits, colors[t][c], data[target + 4u + c]) &
+                           component_mask(color_format, c);
+                colors[t][c] = bits;
+            }
+            continue;
+        }
         vec4 src = read_color(export_at + 1u), dst;
         for (uint c = 0u; c < 4u; ++c) dst[c] = decode_color(color_format, colors[t][c], c);
         if (!finite_color(src) || (flag(data[target + 1u], 0u) && !finite_color(dst)))
@@ -258,7 +281,7 @@ void main() {
     uint dest = index * OUTPUT_WORDS;
     output_words[dest] = INVALID_STATE;
     uint length = uint(data.length());
-    if (params.version != 2u || params.reserved0 != 0u || params.reserved1 != 0u ||
+    if (params.version != 3u || params.reserved0 != 0u || params.reserved1 != 0u ||
         params.reserved2 != 0u || length < CONFIG_WORDS ||
         params.samples > (length - CONFIG_WORDS) / SAMPLE_WORDS) return;
     uint event_base = CONFIG_WORDS + params.samples * SAMPLE_WORDS;
