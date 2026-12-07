@@ -544,8 +544,8 @@ struct FormattedBufferLayout {
 };
 
 // Storage image formats whose canonical four-dword representation can
-// round-trip without losing physical bits. SNORM's duplicate -1 encoding,
-// NaN payload changes and shared-exponent formats need separate policies.
+// round-trip without losing physical bits. Reject SNORM's redundant -1
+// encoding and nonfinite narrow float encodings during physical capture.
 struct StorageImageFormat {
     FormattedBufferLayout format;
 
@@ -556,8 +556,8 @@ struct StorageImageFormat {
                            data == 10u || data == 12u;
         const bool integer = number == 4u || number == 5u;
         const bool packed = (data == 6u && number == 7u) ||
-                            (data == 9u && (number == 0u || integer));
-        if (!(packed || (plain && (number == 0u || number == 7u || integer))))
+                            (data == 9u && (number <= 1u || integer));
+        if (!(packed || (plain && (number <= 1u || number == 7u || integer))))
             return std::nullopt;
         const auto layout = FormattedBufferLayout::Decode(data | (number << 4u), 0);
         if (!layout || (!packed && number == 7u && layout->component_bytes != 2u))
@@ -577,13 +577,10 @@ struct StorageImageFormat {
         const auto encoded = format.Encode(value, channel);
         if (!encoded)
             return std::nullopt;
-        if (Integer())
-            return value; // Encode already proved that the exact integer fits.
-        if (format.number == 7u)
-            return format.packed_format ? FormattedBufferLayout::DecodeUnsignedFloat(
-                *encoded, format.FieldBits(channel)) : Float16::ToQuietFloatBits(*encoded);
-        return FormattedBufferLayout::Normalize(*encoded,
-            FormattedBufferLayout::FieldMask(format.FieldBits(channel)));
+        // Decode the exact field rather than duplicating conversion rules.
+        std::array<Word,4> raw{};
+        format.Store(raw, 0, channel, *encoded);
+        return format.Read(raw, 0, channel);
     }
 
     // Transfer bytes are explicitly little-endian, independent of the
@@ -686,7 +683,7 @@ struct CoherentImageCodec {
     bool raw32{};
 
     static std::optional<CoherentImageCodec> Decode(Word word1) {
-        const Word bytes = FlatImageSnapshot::ReinterpretableBytes(word1);
+        const Word bytes = FlatImageSnapshot::CoherentBytes(word1);
         if (!bytes)
             return std::nullopt;
         const Word data = (word1 >> 20u) & 63u;
