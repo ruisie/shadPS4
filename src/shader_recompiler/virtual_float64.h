@@ -148,6 +148,30 @@ constexpr Bits Scale(Bits input, Word exponent, Word mode) {
     const int bounded = delta > 4096 ? 4096 : delta < -4096 ? -4096 : delta;
     return RoundPack(input & Sign, exp + bounded, sig << 3, mode);
 }
+// Modifier fields are independent of the FP64 arithmetic encoding.
+constexpr Bits ModifyInput(Bits value, Word modifier) {
+    if (modifier & 1u) value &= ~Sign;
+    if (modifier & 2u) value ^= Sign;
+    return value;
+}
+constexpr Bits ModifyOutput(Bits value, Word modifier, Word mode) {
+    const Word scale = modifier & 3u;
+    if (scale && Finite(value))
+        value = Scale(value, scale == 1 ? 1u : scale == 2 ? 2u : ~Word{0}, mode);
+    if (modifier & 4u) {
+        if (value & Sign) return 0;
+        constexpr Bits one = Bits{1023} << 52;
+        return value > one ? one : value;
+    }
+    return value;
+}
+constexpr bool ValidModifiers(Function fn, Word modifiers) {
+    if (modifiers > 127u)
+        return false;
+    if ((!IsBinary(fn) || IntegerOperand(fn)) && (modifiers & 12u))
+        return false;
+    return !NarrowResult(fn) || !(modifiers & 112u);
+}
 constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     a=Flush(a,mode);
     if (f == Function::Ldexp)
