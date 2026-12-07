@@ -382,6 +382,75 @@ TEST(VirtualGcn, DecodesLevelZeroTextureGather) {
     }
 }
 
+TEST(VirtualGcn, DecodesSelectedMipTextureGatherForms) {
+    using namespace Shader::Gcn;
+    struct Case {
+        Word opcode;
+        Word flags;
+        bool depth;
+        bool bias;
+        bool offset;
+        bool explicit_lod;
+    };
+    constexpr Case cases[] = {
+        {64, 65536u, false, false, false, false},
+        {68, 32768u, false, false, false, true},
+        {69, 65536u | ImageShaderLodBias, false, true, false, false},
+        {72, 65536u, true, false, false, false},
+        {76, 32768u, true, false, false, true},
+        {77, 65536u | ImageShaderLodBias, true, true, false, false},
+        {80, 65536u | ImageTexelOffset, false, false, true, false},
+        {84, 32768u | ImageTexelOffset, false, false, true, true},
+        {85, 65536u | ImageShaderLodBias | ImageTexelOffset, false, true, true, false},
+        {88, 65536u | ImageTexelOffset, true, false, true, false},
+        {92, 32768u | ImageTexelOffset, true, false, true, true},
+        {93, 65536u | ImageShaderLodBias | ImageTexelOffset, true, true, true, false},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.opcode);
+        const Word dmask = test.depth ? 1u : 4u;
+        const u32 raw[] = {0xf0000000u | (dmask << 8) | (test.opcode << 18),
+                           0x00400800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        auto program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.code[0].op, Op::ImageLoad2D);
+        const Word base = dmask | 16u | ImageGather |
+                          (test.depth ? ImageDepthCompare : 0u) | (8u << 8);
+        EXPECT_EQ(program.code[0].imm, base | test.flags);
+        EXPECT_EQ(program.image_mask, 1u);
+        EXPECT_EQ(program.write_image_mask, 0u);
+
+        // The uniform compute profile has no implicit quad derivatives.
+        // A non-biased gather still has the single-mip fallback.
+        auto compute = CompileVirtualProgram(decoded, 12, false);
+        if (test.bias) {
+            EXPECT_FALSE(compute);
+        } else {
+            ASSERT_TRUE(compute);
+            EXPECT_EQ(compute.code[0].imm, base | (test.flags & ~65536u));
+        }
+        decoded[0].control.mimg.da = true;
+        program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.code[0].imm, base | test.flags | ImageArrayView);
+        const Word count = 3u + Word(test.depth) + Word(test.bias) +
+                           Word(test.offset) + Word(test.explicit_lod);
+        decoded[0].src[0].code = VectorRegisters - count;
+        EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+        ++decoded[0].src[0].code;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].src[0].code = 0;
+        decoded[0].control.mimg.dmask = 3;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].control.mimg.dmask = dmask;
+        decoded[0].control.mimg.unrm = true;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+    }
+}
+
 TEST(VirtualGcn, DecodesDepthComparisonSampleForms) {
     using namespace Shader::Gcn;
     struct Case {
