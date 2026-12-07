@@ -3176,6 +3176,91 @@ static unsigned TestExtendedSfuAndPacking(Device& device, Vulkan::VirtualWaveRef
     return checks;
 }
 
+static unsigned TestGuestPcOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Mask base=0x00000030fffffff8ull;
+    constexpr Word steps[]={1,2,4,16};
+    constexpr Word executable=7;
+    std::vector<Instruction> code{
+        {Op::ScalarPcImmediate,0,0,0,base+4},
+        {Op::ScalarIndirectPc,2,4,executable,base+8},
+        {Op::ScalarIndirectPc,NoPcLink,6,executable,0},
+        {Op::VImm,0,0,0,999},
+        {Op::Halt},
+        {Op::SMovePair,8,0,0,0},
+        {Op::ScalarIndirectPc,NoPcLink,2,executable,0},
+    };
+    constexpr Word offsets[]={0,4,8,12,20,24,28};
+    for(Word k=0;k<executable;++k)
+        code.push_back({Op::GuestPcEntry,k,0,0,base+offsets[k]});
+    unsigned checks=0;
+    for(Word n:{1u,32u,33u,64u,65u,128u}) {
+        for(bool empty_exec:{false,true}) {
+            WorkgroupState group(n,0);
+            for(auto& wave:group.Waves()) {
+                if(empty_exec)wave.exec=0;
+                wave.SetScalar(4,Word(base+24));
+                wave.SetScalar(5,Word((base+24)>>32));
+                wave.SetScalar(6,Word(base+20));
+                wave.SetScalar(7,Word((base+20)>>32));
+            }
+            checks+=Compare(device,vm,n,code,group,steps,Status::Halted);
+            for(const auto& wave:group.Waves()) {
+                assert(wave.sgpr[0]==Word(base+4));
+                assert(wave.sgpr[1]==Word((base+4)>>32));
+                assert(wave.sgpr[2]==Word(base+8));
+                assert(wave.sgpr[3]==Word((base+8)>>32));
+                assert(wave.sgpr[8]==Word(base+4));
+                assert(wave.sgpr[9]==Word((base+4)>>32));
+            }
+        }
+    }
+    for(Mask bad:{base+2,base+16,base+32,base-4}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.SetScalar(4,Word(bad));
+        wave.SetScalar(5,Word(bad>>32));
+        wave.SetScalar(2,0x12345678u);
+        wave.SetScalar(3,0xabcdef01u);
+        checks+=Compare(device,vm,64,code,group,steps,Status::MemoryFault);
+        assert(wave.sgpr[2]==0x12345678u&&wave.sgpr[3]==0xabcdef01u);
+    }
+    for(Word variant=0;variant<7;++variant) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.SetScalar(4,Word(base+24));
+        if(variant!=0)wave.SetScalar(5,Word((base+24)>>32));
+        wave.SetScalar(2,0x12345678u);
+        wave.SetScalar(3,0xabcdef01u);
+        auto invalid=code;
+        if(variant==1)invalid[1].a=5;
+        if(variant==2)invalid[1].dst=3;
+        if(variant==3)invalid[1].b=executable-1;
+        if(variant==4)invalid[executable+5].dst=1;
+        if(variant==5)invalid[executable+5].a=1;
+        if(variant==6)invalid[executable+5].op=Op::Nop;
+        checks+=Compare(device,vm,64,invalid,group,steps,
+                       variant?Status::InvalidProgram:Status::UndefinedInput);
+        assert(wave.sgpr[2]==0x12345678u&&wave.sgpr[3]==0xabcdef01u);
+    }
+    // A link destination may alias the target pair; evaluate the target
+    // first, then commit both link words. A map entry is not executable.
+    {
+        const Instruction alias[]={
+            {Op::ScalarIndirectPc,0,0,2,base+4},{Op::Halt},
+            {Op::GuestPcEntry,0,0,0,base},{Op::GuestPcEntry,1,0,0,base+4}};
+        WorkgroupState group(64,0);
+        group.Waves()[0].SetScalar(0,Word(base+4));
+        group.Waves()[0].SetScalar(1,Word((base+4)>>32));
+        checks+=Compare(device,vm,64,alias,group,steps,Status::Halted);
+        assert(group.Waves()[0].sgpr[0]==Word(base+4));
+        auto malformed=alias[2];
+        WorkgroupState invalid(64,0);
+        checks+=Compare(device,vm,64,std::span{&malformed,1},invalid,steps,
+                       Status::InvalidProgram);
+    }
+    return checks;
+}
+
 static unsigned TestFloatAtomicMemory(Device& device, Vulkan::VirtualWaveReference& vm) {
     const auto bits=[](float x){return std::bit_cast<Word>(x);};
     constexpr Word budgets[]={1,2,8};
@@ -3759,6 +3844,7 @@ int main(int argc, char** argv) {
     checks += TestExtendedSfuAndPacking(device, vm);
     checks += TestMixedFloatOperations(device, vm);
     checks += TestFloatAtomicMemory(device, vm);
+    checks += TestGuestPcOperations(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
     checks += Compare(device, vm, 65, bad, fault, short_budget, Status::MemoryFault);
