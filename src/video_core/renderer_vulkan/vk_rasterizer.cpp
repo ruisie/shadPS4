@@ -1235,7 +1235,7 @@ struct VirtualStorageImage {
                 (!converted_format && desc.info.pixel_format != vk::Format::eR32G32B32A32Sfloat))
                 return false;
             const auto sampling = VirtualSampledImage::Describe(descriptor);
-            return sampling && sampling->swizzle == AmdGpu::IdentityMapping &&
+            return sampling && sampling->swizzle == AmdGpu::IdentityMapping.raw &&
                    sampling->Accepts(inst);
         }
         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
