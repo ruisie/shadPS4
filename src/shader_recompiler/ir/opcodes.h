@@ -133,7 +133,11 @@ constexpr u8 NUM_ARGS[]{
     case Opcode::BufferAtomicOr64:
     case Opcode::BufferAtomicXor32:
     case Opcode::BufferAtomicXor64:
+    case Opcode::BufferAtomicRSub32:
+    case Opcode::BufferAtomicMaskOr32:
     case Opcode::BufferAtomicSwap32:
+    case Opcode::BufferAtomicRSub64:
+    case Opcode::BufferAtomicMaskOr64:
     case Opcode::BufferAtomicSwap64:
     case Opcode::BufferAtomicCmpSwap32:
     case Opcode::BufferAtomicCmpSwap64:
