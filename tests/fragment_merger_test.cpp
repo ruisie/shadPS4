@@ -146,7 +146,95 @@ static void TestColorAttachmentLayouts() {
     assert((rg_bytes == std::array<std::uint8_t, 2>{255, 128}));
 }
 
+static void TestIntegerAttachments() {
+    using F = ColorFormat;
+    constexpr std::array formats{F::Uint8,F::Sint8,F::Uint16,F::Sint16,F::Uint32,F::Sint32};
+    for (auto format : formats) {
+        const Raw mask = ColorComponentMask(format,0);
+        for (Raw channels : {1u,2u,4u}) {
+            const auto layout = ColorAttachmentLayout::Describe(format,channels);
+            assert(layout && layout->Valid());
+            std::array<std::uint8_t,16> bytes{};
+            auto region = std::span(bytes).first(layout->bytes_per_pixel);
+            assert(layout->Decode(region));
+            if (channels < 4)
+                assert((*layout->Decode(region))[3] == 1);
+            for (Raw bit=0;bit<layout->bytes_per_pixel*8;++bit) {
+                bytes.fill(0);
+                bytes[bit/8]=static_cast<std::uint8_t>(1u<<(bit%8));
+                auto raw=layout->Decode(region);
+                assert(raw);
+                std::array<std::uint8_t,16> copy{};
+                assert(layout->Encode(*raw,std::span(copy).first(region.size())));
+                assert(std::equal(region.begin(),region.end(),copy.begin()));
+            }
+        }
+        assert(EncodeIntegerColor(format,0,0)==0);
+        if (SignedColor(format) && mask != 0xffffffffu) {
+            const Raw sign=(mask+1)>>1;
+            assert(EncodeIntegerColor(format,sign-1,0)==sign-1);
+            assert(EncodeIntegerColor(format,0u-sign,0)==sign);
+            assert(EncodeIntegerColor(format,0xffffffffu,0)==mask);
+            assert(!EncodeIntegerColor(format,sign,0));
+            assert(!EncodeIntegerColor(format,0u-sign-1,0));
+        } else if (mask != 0xffffffffu) {
+            assert(EncodeIntegerColor(format,mask,0)==mask);
+            assert(!EncodeIntegerColor(format,mask+1,0));
+        } else {
+            assert(EncodeIntegerColor(format,0x7fc00001u,0)==0x7fc00001u);
+            assert(EncodeIntegerColor(format,0xffffffffu,0)==0xffffffffu);
+        }
+
+        MergerState state;
+        state.targets[0].format=format;
+        state.targets[0].write_mask=5;
+        SampleState sample;
+        sample.colors[0]={0,1,2,3};
+        ShaderResult shader;
+        shader.integer_targets=1;
+        shader.integer_colors[0]={1,2,3,4};
+        shader.written[0]=15;
+        const SampleInput input{0.5f,true,true};
+        assert(Finish(state,input,Admit(state,input,sample),shader,sample).status==
+               MergeStatus::Success);
+        assert((sample.colors[0]==RawColor{1,1,3,3}));
+        const auto saved=sample;
+        shader.integer_targets=0;
+        assert(Finish(state,input,Admit(state,input,sample),shader,sample).status==
+               MergeStatus::InvalidExport);
+        assert(sample.colors==saved.colors);
+        shader.integer_targets=1;
+        if (mask!=0xffffffffu) {
+            shader.integer_colors[0][2]=mask+1;
+            assert(Finish(state,input,Admit(state,input,sample),shader,sample).status==
+                   MergeStatus::InvalidExport);
+            assert(sample.colors==saved.colors);
+        }
+    }
+    MergerState state;
+    state.targets[0].format=F::Uint32;
+    state.targets[0].write_mask=15;
+    state.targets[1].format=F::Sint8;
+    state.targets[1].write_mask=15;
+    SampleState sample;
+    ShaderResult shader;
+    shader.integer_targets=3;
+    shader.written[0]=shader.written[1]=15;
+    shader.integer_colors[0]={0x7fc00001u,0xffffffffu,0x80000000u,0x01000001u};
+    shader.integer_colors[1]={0,127,0xffffff80u,128};
+    const SampleInput input{0.5f,true,true};
+    assert(Finish(state,input,Admit(state,input,sample),shader,sample).status==
+           MergeStatus::InvalidExport);
+    assert(sample.colors[0]==RawColor{});
+    shader.integer_colors[1][3]=0xffffffffu;
+    assert(Finish(state,input,Admit(state,input,sample),shader,sample).status==
+           MergeStatus::Success);
+    assert(sample.colors[0]==shader.integer_colors[0]);
+    assert((sample.colors[1]==RawColor{0,127,128,255}));
+}
+
 int main() {
+    TestIntegerAttachments();
     TestColorAttachmentLayouts();
     TestEqaaMapping();
     AlphaCoverageProfile profile;
