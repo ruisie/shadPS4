@@ -3184,8 +3184,7 @@ bool flat_alias_texel(FlatAliasView source, FlatAliasView target, uvec4 coord,
 // the final canonical texel to each overlapping view, including read-only
 // descriptor aliases; this never grants the latter store permission.
 bool flat_alias_publish(uint source_header, uvec2 effect_mask, uint offsets[64],
-                        uvec4 coordinates[64], uvec4 values[64], uint count,
-                        bool atomic, bool publish) {
+                        uvec4 coordinates[64], uvec4 after[64], bool publish) {
     FlatAliasView source;
     if (!flat_alias_view(source_header, source)) return false;
     for (uint r = 0u; r + 1u < buffer_count; ++r) {
@@ -3235,10 +3234,7 @@ bool flat_alias_publish(uint source_header, uvec2 effect_mask, uint offsets[64],
             } else {
                 for (uint c = 0u; c < 4u; ++c)
                     if (words[at + c] != converted[c]) return false;
-                if (!atomic) {
-                    for (uint c = 0u; c < count; ++c) before[c] = values[lane][c];
-                    if (!coherent_image_transfer(from, to, before, converted)) return false;
-                }
+                if (!coherent_image_transfer(from, to, after[lane], converted)) return false;
             }
         }
     }
@@ -5018,24 +5014,41 @@ uint step_wave(uint w) {
             for(uint k=0u;k<n;++k)values[lane][k]=read_v(base,dst+k,lane);
             if (converted_format && !canonicalize_storage_image(values[lane], payload,
                     component_bytes, components, number, packed_format)) return UNDEFINED_INPUT;
-            if(atom&&!float_atomic_admissible(fn,words[offsets[lane]],values[lane].x))
-                return UNDEFINED_INPUT;
             if(!atom)for(uint other=0u;other<lane;++other)
                 if(lane_set(effect_mask,other)&&offsets[lane]==offsets[other]&&
                    any(notEqual(values[lane],values[other])))return CONFLICTING_WRITES;
         }
-        bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
-        if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, values, n, atom, false))
-            return MEMORY_FAULT;
-        for(uint lane=0u;lane<64u;++lane)if(lane_set(effect_mask,lane)) {
-            uint offset=offsets[lane];
-            if(atom) {
-                uint old=words[offset];
-                words[offset]=atomic_value(fn,old,values[lane][0],values[lane][1]);
-                if(rtn)write_v(base,dst,lane,old);
-            } else for(uint k=0u;k<n;++k)words[offset+k]=values[lane][k];
+        // Resolve lane-ordered atomics into private results before any
+        // shared snapshot or returning destination can be changed.
+        uvec4 after[64];
+        uint atomic_old[64];
+        for (uint lane=0u;lane<64u;++lane) {
+            if (!lane_set(effect_mask,lane)) continue;
+            for (uint c=0u;c<4u;++c) after[lane][c]=words[offsets[lane]+c];
+            if (atom) {
+                for (uint prior=lane;prior>0u;) {
+                    --prior;
+                    if (lane_set(effect_mask,prior)&&offsets[prior]==offsets[lane]) {
+                        after[lane]=after[prior];
+                        break;
+                    }
+                }
+                atomic_old[lane]=after[lane].x;
+                if (!float_atomic_admissible(fn,atomic_old[lane],values[lane].x))
+                    return UNDEFINED_INPUT;
+                after[lane].x=atomic_value(fn,atomic_old[lane],values[lane].x,values[lane].y);
+            } else {
+                for (uint c=0u;c<n;++c) after[lane][c]=values[lane][c];
+            }
         }
-        if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, values, n, atom, true))
+        bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
+        if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, after, false))
+            return MEMORY_FAULT;
+        for (uint lane=0u;lane<64u;++lane) if (lane_set(effect_mask,lane)) {
+            for (uint c=0u;c<4u;++c) words[offsets[lane]+c]=after[lane][c];
+            if (rtn) write_v(base,dst,lane,atomic_old[lane]);
+        }
+        if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, after, true))
             return MEMORY_FAULT;
         break;
     }
