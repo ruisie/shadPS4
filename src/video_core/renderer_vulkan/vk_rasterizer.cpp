@@ -3852,6 +3852,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const bool needs_buffer_atomic64 = std::ranges::any_of(
         compiled.code, [](const auto& inst) { return inst.op == V::Op::BufferAtomic64; });
     const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {
+        if (inst.op == V::Op::FloatAlu)
+            return V::Float32::Approximation(static_cast<V::Float32::Function>(inst.imm & 255u));
+        if (inst.op == V::Op::Float32Divide)
+            return true;
         if (inst.op != V::Op::Float64Alu) {
             return false;
         }
