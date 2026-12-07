@@ -634,6 +634,80 @@ struct ReadOnlyBufferSet {
                (lo_a + 1)->descriptor == (lo_b + 1)->descriptor;
     }
 
+    // An instruction can propagate a store to another view without granting
+    // that view permission to issue stores. Verify the entire returned image
+    // set before publishing anything to the draw's shared coherence domain.
+    bool ValidateImageAliases(std::span<const Word> actual) const {
+        using Kind = Virtual::ResourceKind;
+        using Flat = Virtual::FlatImageSnapshot;
+        struct Alias {
+            const Gpu::RawBinding* binding;
+            Flat::Descriptor backing;
+            Flat view;
+            bool writable;
+        };
+        std::vector<Alias> aliases;
+        for (std::size_t i = 0; i < bindings.size(); ++i) {
+            const auto& b = bindings[i];
+            if (!b.image_alias || (b.kind != Kind::ImageLow && b.kind != Kind::ImageWriteLow))
+                continue;
+            const auto key = DrawExactCoherence::Image(b, bindings[i + 1]);
+            const auto before = storage.subspan(b.first, b.count);
+            const auto after = actual.subspan(b.first, b.count);
+            const auto view = Flat::FromDescriptor(key.descriptor, before);
+            if (!view || !std::ranges::equal(before.first(view->layout.HeaderWords()),
+                                             after.first(view->layout.HeaderWords())))
+                return false;
+            const auto backing = Flat::BackingDescriptor(key.descriptor);
+            const bool writable = b.kind == Kind::ImageWriteLow;
+            auto found = std::ranges::find_if(aliases, [&](const auto& alias) {
+                return alias.binding->first == b.first && alias.binding->count == b.count;
+            });
+            if (found != aliases.end()) {
+                if (found->backing != backing ||
+                    found->view.range.base_mip != view->range.base_mip ||
+                    found->view.range.base_layer != view->range.base_layer ||
+                    found->view.range.layer_count != view->range.layer_count)
+                    return false;
+                found->writable |= writable;
+                continue;
+            }
+            aliases.push_back({&b, backing, *view, writable});
+        }
+        for (std::size_t i = 0; i < aliases.size(); ++i) {
+            const auto& a = aliases[i];
+            const auto ab = actual.subspan(a.binding->first, a.binding->count);
+            // A read-only view may change only at the physical texels also
+            // exposed by a writable view of this exact raw backing.
+            std::vector<Word> expected;
+            if (!a.writable) {
+                const auto original = storage.subspan(a.binding->first, a.binding->count);
+                expected.assign(original.begin(), original.end());
+            }
+            for (std::size_t j = 0; j < aliases.size(); ++j) {
+                if (i == j)
+                    continue;
+                const auto& b = aliases[j];
+                if (a.backing != b.backing)
+                    continue;
+                const auto bb = actual.subspan(b.binding->first, b.binding->count);
+                if (!a.view.VisitOverlap(b.view, [&](auto lhs, auto rhs) {
+                        if (!std::ranges::equal(ab.subspan(lhs.first, lhs.count),
+                                                bb.subspan(rhs.first, rhs.count)))
+                            return false;
+                        if (!a.writable && b.writable)
+                            std::ranges::copy(bb.subspan(rhs.first, rhs.count),
+                                              expected.begin() + lhs.first);
+                        return true;
+                    }))
+                    return false;
+            }
+            if (!a.writable && !std::ranges::equal(expected, ab))
+                return false;
+        }
+        return true;
+    }
+
     bool Valid() const {
         if (bindings.empty())
             return storage.empty() && resource_updates.empty();
@@ -645,7 +719,8 @@ struct ReadOnlyBufferSet {
             return false;
         using Kind = Virtual::ResourceKind;
         for (const auto& b : bindings) {
-            if ((b.draw_write || b.kind == Kind::ImageWriteLow || b.kind == Kind::ImageWriteHigh) &&
+            if ((b.draw_write || b.image_alias || b.kind == Kind::ImageWriteLow ||
+                 b.kind == Kind::ImageWriteHigh) &&
                 (resource_updates.data() != storage.data() ||
                  resource_updates.size() != storage.size()))
                 return false;
@@ -670,7 +745,7 @@ struct ReadOnlyBufferSet {
     // interval and all immutable headers before publishing any output.
     // Output order is binding order, not storage-address order.
     bool AcceptOutput(std::span<const Word> actual, std::span<Word> output = {}) const {
-        if (!Valid() || actual.size() != storage.size())
+        if (!Valid() || actual.size() != storage.size() || !ValidateImageAliases(actual))
             return false;
         const auto writable = [](const auto& b) {
             return b.kind == Virtual::ResourceKind::TessFactors ||
@@ -680,11 +755,17 @@ struct ReadOnlyBufferSet {
         const auto image = [](const auto& b) {
             return b.kind == Virtual::ResourceKind::ImageWriteLow;
         };
-        const auto draw_write = [&](const auto& b) { return b.draw_write || image(b); };
+        const auto derived_image = [](const auto& b) {
+            return b.image_alias && b.kind == Virtual::ResourceKind::ImageLow;
+        };
+        const auto draw_write = [&](const auto& b) {
+            return b.draw_write || image(b) || derived_image(b);
+        };
         const auto header = [&](const auto& b) {
             if (b.draw_write)
                 return 0u;
-            return image(b) && (storage[b.first] & Virtual::ImageSnapshotLayout::Extended) ? 4u : 2u;
+            return (image(b) || derived_image(b)) &&
+                           (storage[b.first] & Virtual::ImageSnapshotLayout::Extended) ? 4u : 2u;
         };
         std::vector<const Gpu::RawBinding*> surfaces;
         std::size_t count = 0;
@@ -707,14 +788,19 @@ struct ReadOnlyBufferSet {
                         return false;
                     continue;
                 }
-                if (image(binding) && SameImageMapping(binding, other))
+                if ((image(binding) || derived_image(binding)) && SameImageMapping(binding, other))
                     continue;
                 return false;
             }
             if (draw_write(binding)) {
-                already_present = std::ranges::any_of(surfaces, [&](const auto* surface) {
+                auto existing = std::ranges::find_if(surfaces, [&](const auto* surface) {
                     return surface->first == binding.first && surface->count == binding.count;
                 });
+                already_present = existing != surfaces.end();
+                // A read-only SGPR alias can precede the actual writer.
+                // Retain the writer as the publication source.
+                if (already_present && image(binding) && derived_image(**existing))
+                    *existing = &binding;
             } else {
                 count += binding.count;
             }
@@ -1219,7 +1305,7 @@ struct CpuDrawBackend {
         std::vector<Virtual::RawBufferView> views;
         for (const auto& b : resources.bindings)
             views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr,
-                             b.kind, b.scalar_readable, 0, b.read_only});
+                             b.kind, b.scalar_readable, 0, b.read_only, b.image_alias});
         const auto status = state.Run(code, budget, std::span{views});
         if (status != Virtual::Status::Halted || !resources.AcceptOutput(storage, factors))
             return std::nullopt;
