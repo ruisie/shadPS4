@@ -2696,12 +2696,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
 
     R::DrawBufferCoherence buffer_coherence;
+    R::DrawExactCoherence exact_coherence;
     struct Snapshot {
         std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
         std::vector<u32> storage;
         std::optional<u32> context;
         Snapshot* shared{};
         const R::DrawBufferCoherence* coherence{};
+        const R::DrawExactCoherence* exact_coherence{};
+        std::vector<u32> exact_image_offsets;
         const V::CompileResult* record_program{};
         std::optional<V::ResourcePrologue> record_prologue;
 
@@ -2709,7 +2712,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto& owner = shared ? *shared : *this;
             return {owner.bindings, owner.storage,
                     writes_resources ? std::span<u32>{owner.storage} : std::span<u32>{},
-                    context, coherence};
+                    context, coherence, exact_coherence};
         }
     };
     // The subdraw vector is fully populated before snapshots are acquired.
@@ -2967,6 +2970,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         u64{V::Gpu::MaxGraphicsSnapshotWords} * sizeof(u32), limits.maxStorageBufferRange / 2);
     std::vector<u32> gds_snapshot;
     const Snapshot* gds_owner = nullptr;
+    std::map<std::array<u32, 8>, u64> exact_image_ids;
     const auto read_memory = [&](VAddr address, std::span<u32> words) {
         return !overlaps_storage_buffer(address, words.size_bytes()) &&
                std::ranges::none_of(planes, [&](const auto& plane) {
@@ -2980,10 +2984,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                               std::span<const R::VertexInvocation> invocations = {},
                               bool indirect_record = false) {
         result.coherence = &buffer_coherence;
+        result.exact_coherence = &exact_coherence;
         const auto register_access = [&](VAddr address, u64 bytes, bool writes,
-                                         R::DrawAccessKind kind = R::DrawAccessKind::Isolated) {
+                                         R::DrawAccessKind kind = R::DrawAccessKind::Isolated,
+                                         u64 identity = 0) {
             return !has_resource_writes ||
-                   guest_accesses.Register(context, address, bytes, writes, kind);
+                   guest_accesses.Register(context, address, bytes, writes, kind, identity);
+        };
+        const auto register_image = [&](const VirtualStorageImage& image, bool writes) {
+            auto [it, inserted] = exact_image_ids.try_emplace(
+                image.descriptor, static_cast<u64>(exact_image_ids.size()) + 1);
+            const auto& info = image.desc.info;
+            return register_access(info.guest_address, info.guest_size, writes,
+                                   R::DrawAccessKind::ExactImage, it->second);
         };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
@@ -3030,11 +3043,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             }
         }
         if (program.uses_gds) {
-            if (program.writes_gds) {
-                if (gds_owner && gds_owner != &result)
-                    return false;
+            // GDS has a single guest address space. Independently packed
+            // stages share its private words through the exact domain;
+            // only one owner needs to upload the final contents.
+            if (program.writes_gds && !gds_owner)
                 gds_owner = &result;
-            }
             if (gds_snapshot.empty()) {
                 const auto* gds = buffer_cache.GetGdsBuffer();
                 if (!gds)
@@ -3258,8 +3271,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
                 const auto& info = entry->desc.info;
                 if (!IsMapped(info.guest_address, info.guest_size) ||
-                    !register_access(info.guest_address, info.guest_size, true) ||
-                    overlaps_storage_image(info.guest_address, info.guest_size) ||
+                    !register_image(*entry, true) ||
+                    overlaps_storage_buffer(info.guest_address, info.guest_size) ||
                     std::ranges::any_of(planes, [&](const auto& plane) {
                         return plane_overlaps(info.guest_address, info.guest_size, plane);
                     }))
@@ -3300,6 +3313,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 result.storage.resize(entry->first + entry->layout.words);
                 if (!entry->Pack(std::span{result.storage}.subspan(entry->first), read.ref.mapped))
                     return false;
+                result.exact_image_offsets.push_back(entry->first);
                 written_images.push_back({std::move(*entry), &result});
             }
         }
@@ -3313,6 +3327,55 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return inst.op == V::Op::ImageLoad2D && inst.b == binding.sgpr &&
                        (inst.imm & V::ImageDepthCompare);
             });
+            // Raw loads of the same complete storage descriptor use the
+            // writable image's canonical format, including absent channels.
+            // Filtered/depth/format-converted views retain isolated snapshots.
+            if (!depth) {
+                auto raw = VirtualStorageImage::Describe(binding.descriptor, true, false);
+                if (raw && std::ranges::all_of(program.code, [&](const auto& inst) {
+                        return inst.b != binding.sgpr || raw->Accepts(inst);
+                    })) {
+                    const auto key = std::pair{binding.descriptor, false};
+                    const auto found = captured_images.find(key);
+                    if (found != captured_images.end()) {
+                        bind_image(binding, found->second.first, found->second.second);
+                        continue;
+                    }
+                    const auto& info = raw->desc.info;
+                    if (result.storage.size() > max_bytes / sizeof(u32) ||
+                        raw->layout.words > max_bytes / sizeof(u32) - result.storage.size() ||
+                        !IsMapped(info.guest_address, info.guest_size) ||
+                        !register_image(*raw, false) ||
+                        overlaps_storage_buffer(info.guest_address, info.guest_size) ||
+                        std::ranges::any_of(planes, [&](const auto& plane) {
+                            return plane_overlaps(info.guest_address, info.guest_size, plane);
+                        }))
+                        return false;
+                    const auto id = texture_cache.FindImage(raw->desc, true);
+                    if (!id)
+                        return false;
+                    texture_cache.UpdateImage(id);
+                    auto& image = texture_cache.GetImage(id);
+                    if (!raw->Matches(image))
+                        return false;
+                    GraphicsStaging read{pool, pool.Request(raw->TransferBytes(),
+                        VideoCore::MemoryType::HostCached, 16, true)};
+                    if (!read.ref.mapped)
+                        return false;
+                    const auto copies = raw->Copies(read.ref.offset);
+                    runtime.DownloadImage(&image, read.ref.buffer, copies);
+                    host_read();
+                    read.ref.Invalidate();
+                    const u32 first = static_cast<u32>(result.storage.size());
+                    result.storage.resize(first + raw->layout.words);
+                    if (!raw->Pack(std::span{result.storage}.subspan(first), read.ref.mapped))
+                        return false;
+                    result.exact_image_offsets.push_back(first);
+                    captured_images.emplace(key, std::pair{first, raw->layout.words});
+                    bind_image(binding, first, raw->layout.words);
+                    continue;
+                }
+            }
             auto sampled = VirtualSampledImage::Describe(binding.descriptor, depth);
             if (!sampled)
                 return false;
@@ -3534,6 +3597,42 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     buffer_coherence.Seal();
+    // Register exact-layout resources after all vector allocations finish.
+    // Read-only aliases never gain permission to issue a storage instruction.
+    for (auto* snapshot : snapshots) {
+        if (snapshot->shared)
+            continue;
+        for (std::size_t i = 0; i < snapshot->bindings.size(); ++i) {
+            const auto& binding = snapshot->bindings[i];
+            const auto kind = binding.kind;
+            const bool gds = kind == V::ResourceKind::GdsSnapshot ||
+                             kind == V::ResourceKind::GdsAtomicSnapshot;
+            const bool image = kind == V::ResourceKind::ImageLow ||
+                               kind == V::ResourceKind::ImageWriteLow;
+            if (!gds && (!image ||
+                std::ranges::find(snapshot->exact_image_offsets, binding.first) ==
+                    snapshot->exact_image_offsets.end()))
+                continue;
+            if (binding.first > snapshot->storage.size() ||
+                binding.count > snapshot->storage.size() - binding.first)
+                return false;
+            auto words = std::span{snapshot->storage}.subspan(binding.first, binding.count);
+            if (gds) {
+                if (!exact_coherence.Register(R::DrawExactCoherence::Gds(), words,
+                        kind == V::ResourceKind::GdsAtomicSnapshot, 0))
+                    return false;
+                continue;
+            }
+            if (i + 1 >= snapshot->bindings.size() || words.empty())
+                return false;
+            const auto& high = snapshot->bindings[i + 1];
+            const u32 header = (words.front() & V::ImageSnapshotLayout::Extended) ? 4 : 2;
+            if (!exact_coherence.Register(R::DrawExactCoherence::Image(binding, high),
+                    words, kind == V::ResourceKind::ImageWriteLow, header))
+                return false;
+        }
+    }
+    exact_coherence.Seal();
 
     // Resolve every cache entry before taking references, since the slot
     // storage may grow when an additional attachment is created.
