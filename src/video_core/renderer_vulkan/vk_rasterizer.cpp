@@ -1053,10 +1053,41 @@ struct VirtualStorageImage {
         return words;
     }
 
+    static std::array<u32, 8> RawBackingDescriptor(std::array<u32, 8> words) {
+        return Shader::Virtual::FlatImageSnapshot::RawBackingDescriptor(words);
+    }
+
+    static vk::Format RawCacheFormat(vk::Format format) {
+        switch (RawComponents(format)) {
+        case 1: return vk::Format::eR32Uint;
+        case 2: return vk::Format::eR32G32Uint;
+        case 4: return vk::Format::eR32G32B32A32Uint;
+        default: return format;
+        }
+    }
+
+    static bool SameRaw32Format(vk::Format a, vk::Format b) {
+        const u32 components = RawComponents(a);
+        return components && components == RawComponents(b);
+    }
+
+    bool CanReinterpretRaw32() const {
+        const auto count = Shader::Virtual::FlatImageSnapshot::Raw32Components(descriptor);
+        return !sampled && count && count == RawComponents(desc.info.pixel_format) &&
+               components == count && texel_bytes == count * sizeof(u32);
+    }
+
+    bool ExactCacheFormat() const {
+        return !CanReinterpretRaw32();
+    }
+
     static bool SamePhysicalLayout(const VideoCore::ImageInfo& a,
-                                   const VideoCore::ImageInfo& b) {
+                                   const VideoCore::ImageInfo& b,
+                                   bool allow_raw32_reinterpretation = false) {
         if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
-            a.pixel_format != b.pixel_format || a.type != b.type || a.size != b.size ||
+            (a.pixel_format != b.pixel_format &&
+             (!allow_raw32_reinterpretation || !SameRaw32Format(a.pixel_format, b.pixel_format))) ||
+            a.type != b.type || a.size != b.size ||
             a.resources.levels != b.resources.levels ||
             a.resources.layers != b.resources.layers || a.num_bits != b.num_bits ||
             a.num_samples != b.num_samples || a.pitch != b.pitch ||
@@ -1082,8 +1113,9 @@ struct VirtualStorageImage {
         return !sampled && !other.sampled &&
                VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor)) &&
                VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(other.descriptor)) &&
-               BackingDescriptor(descriptor) == BackingDescriptor(other.descriptor) &&
-               SamePhysicalLayout(desc.info, other.desc.info);
+               RawBackingDescriptor(descriptor) == RawBackingDescriptor(other.descriptor) &&
+               SamePhysicalLayout(desc.info, other.desc.info,
+                                  CanReinterpretRaw32() && other.CanReinterpretRaw32());
     }
 
     bool CanSnapshotTogether(const VirtualStorageImage& other) const {
@@ -1157,14 +1189,14 @@ struct VirtualStorageImage {
         if (sampled)
             return sampled->Matches(image);
         const auto& expected = desc.info;
-        return image.backing && image.info.guest_address == expected.guest_address &&
-               image.info.guest_size == expected.guest_size && image.info.size == expected.size &&
-               image.info.type == expected.type &&
-               image.info.resources.levels == expected.resources.levels &&
-               image.info.resources.layers == expected.resources.layers &&
+        const bool raw32 = CanReinterpretRaw32();
+        const auto backing_format_matches = [&](vk::Format format) {
+            return format == expected.pixel_format ||
+                   (raw32 && SameRaw32Format(format, expected.pixel_format));
+        };
+        return image.backing && SamePhysicalLayout(expected, image.info, raw32) &&
                image.info.num_samples == 1 && image.backing->num_samples == 1 &&
-               image.info.pixel_format == expected.pixel_format &&
-               image.backing->image.image_ci.format == expected.pixel_format &&
+               backing_format_matches(image.backing->image.image_ci.format) &&
                !image.info.meta_info.cmask_addr && !image.info.meta_info.fmask_addr &&
                !image.info.meta_info.htile_addr;
     }
@@ -3165,12 +3197,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
                 return !writes && register_access(info.guest_address, info.guest_size, false);
             }
-            const auto key = ImageBackingKey{VirtualStorageImage::BackingDescriptor(descriptor),
-                                             info.pixel_format};
+            const bool raw32 = V::FlatImageSnapshot::Raw32Components(descriptor) ==
+                                   VirtualStorageImage::RawComponents(info.pixel_format) &&
+                               VirtualStorageImage::RawComponents(info.pixel_format) != 0;
+            const auto key = ImageBackingKey{
+                raw32 ? VirtualStorageImage::RawBackingDescriptor(descriptor)
+                      : VirtualStorageImage::BackingDescriptor(descriptor),
+                raw32 ? VirtualStorageImage::RawCacheFormat(info.pixel_format) : info.pixel_format};
             const auto [backing, added] = flat_image_backings.try_emplace(
                 key, ImageBackingEntry{static_cast<u64>(flat_image_backings.size()) + 1, id});
             if (backing->second.second != id ||
-                !VirtualStorageImage::SamePhysicalLayout(info, texture_cache.GetImage(id).info))
+                !VirtualStorageImage::SamePhysicalLayout(info, texture_cache.GetImage(id).info,
+                                                         raw32 && !sampled))
                 return false;
             const auto [exact, inserted] = exact_image_ids.try_emplace(
                 std::pair{descriptor, sampled}, static_cast<u64>(exact_image_ids.size()) + 1);
@@ -3476,7 +3514,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                !entry->Accepts(inst);
                     }))
                     return false;
-                entry->id = texture_cache.FindImage(entry->desc, true);
+                entry->id = texture_cache.FindImage(entry->desc, entry->ExactCacheFormat());
                 if (!entry->id)
                     return false;
                 texture_cache.UpdateImage(entry->id);
@@ -3534,7 +3572,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                             return plane_overlaps(info.guest_address, info.guest_size, plane);
                         }))
                         return false;
-                    const auto id = texture_cache.FindImage(raw->desc, true);
+                    const auto id = texture_cache.FindImage(raw->desc, raw->ExactCacheFormat());
                     if (!id)
                         return false;
                     texture_cache.UpdateImage(id);
@@ -4708,8 +4746,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(words));
         const auto overlaps_view = [&](const auto& alias) {
             if (!view || alias.descriptor == words || !(image_written || alias.written) ||
-                VirtualStorageImage::BackingDescriptor(alias.descriptor) !=
-                    VirtualStorageImage::BackingDescriptor(words))
+                VirtualStorageImage::RawBackingDescriptor(alias.descriptor) !=
+                    VirtualStorageImage::RawBackingDescriptor(words))
                 return false;
             const auto peer = VirtualFlatImageView::Describe(
                 std::bit_cast<AmdGpu::Image>(alias.descriptor));
@@ -4719,7 +4757,9 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                              view->base_layer, view->layer_count};
             const V::ImageSubresourceRange b{peer->base_mip, peer->mip_count,
                                              peer->base_layer, peer->layer_count};
-            return a.Overlaps(b);
+            const bool reinterpretation = V::FlatImageSnapshot::Raw32Components(words) &&
+                ((alias.descriptor[1] ^ words[1]) & (15u << 26u));
+            return a.Overlaps(b) || reinterpretation;
         };
         const bool coherent = std::ranges::any_of(capture.images, overlaps_view);
         if (coherent && depth)
@@ -4929,7 +4969,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     for (auto& entry : images) {
         if (!IsMapped(entry.desc.info.guest_address, entry.desc.info.guest_size))
             return false;
-        entry.id = texture_cache.FindImage(entry.desc, true);
+        entry.id = texture_cache.FindImage(entry.desc, entry.ExactCacheFormat());
         if (!entry.id)
             return false;
         texture_cache.UpdateImage(entry.id);
@@ -4944,7 +4984,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             const auto& bi = b.desc.info;
             if (overlap(ai.guest_address, ai.guest_size, bi.guest_address, bi.guest_size) &&
                 (a.id != b.id || !a.CanSnapshotTogether(b) ||
-                 !VirtualStorageImage::SamePhysicalLayout(ai, texture_cache.GetImage(a.id).info)))
+                 !VirtualStorageImage::SamePhysicalLayout(ai, texture_cache.GetImage(a.id).info,
+                                                          a.CanReinterpretRaw32())))
                 return false;
         }
     }
