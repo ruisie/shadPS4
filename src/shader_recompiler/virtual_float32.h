@@ -57,6 +57,8 @@ enum class Function : Word {
     Log2Clamp,
     SinTurns,
     CosTurns,
+    PackUnorm16,
+    PackSnorm16,
 };
 static_assert(static_cast<Word>(Function::I32ToF32) == 7);
 static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
@@ -554,6 +556,49 @@ constexpr Word EvalExtendedApproximation(Function f, Word a, Word mode) {
     return result;
 }
 
+// Shared normalized packing. Quantize the exact binary32 significand
+// directly, rather than rounding a floating product before rounding to
+// integer. The maximum is limited to the 16-bit storage formats.
+constexpr Word QuantizeUnitMagnitude(Word magnitude, Word maximum) {
+    if (magnitude >= 0x3f800000u)
+        return maximum;
+    const Word exponent = (magnitude >> 23) & 255u;
+    if (!exponent)
+        return 0;
+    const Word shift = 150u - exponent;
+    if (shift >= 64)
+        return 0;
+    const std::uint64_t product = std::uint64_t{(magnitude & Fraction) | 0x800000u} * maximum;
+    const auto quotient = product >> shift;
+    const auto remainder = product & ((std::uint64_t{1} << shift) - 1);
+    const auto midpoint = std::uint64_t{1} << (shift - 1);
+    return static_cast<Word>(quotient + (remainder > midpoint ||
+                                         (remainder == midpoint && (quotient & 1u))));
+}
+constexpr Word QuantizeNormalized(Word value, Word maximum, bool signed_format) {
+    if (IsNan(value) || (!signed_format && (value & Sign)))
+        return 0;
+    const Word magnitude = QuantizeUnitMagnitude(value & ~Sign, maximum);
+    return (value & Sign) ? 0u - magnitude : magnitude;
+}
+constexpr Word PackNormalized16(Word a, Word b, bool signed_format) {
+    const Word maximum = signed_format ? 32767u : 65535u;
+    return (QuantizeNormalized(a, maximum, signed_format) & 65535u) |
+           ((QuantizeNormalized(b, maximum, signed_format) & 65535u) << 16);
+}
+constexpr Word PackByte(Word a, Word selector, Word old) {
+    Word byte = 0;
+    if (!IsNan(a) && !(a & Sign)) {
+        byte = a >= 0x437f0000u ? 255u :
+               IntegerConversion::FromFloat(RoundIntegral(Function::RoundEven, a), false);
+    }
+    const Word shift = (selector & 3u) * 8;
+    return (old & ~(255u << shift)) | (byte << shift);
+}
+constexpr bool IsNormalizedPack(Function f) {
+    return f == Function::PackUnorm16 || f == Function::PackSnorm16;
+}
+
 constexpr bool HasFloatResult(Function f) {
     return f <= Function::RoundEven ||
            (f >= Function::Min && f <= Function::Fract) ||
@@ -580,6 +625,8 @@ constexpr Word ModifyOutput(Word result, Word modifier, Word mode) {
     return result;
 }
 constexpr bool ValidModifiers(Function f, Word modifiers) {
+    if (IsNormalizedPack(f))
+        return modifiers <= 15u; // source ABS/NEG only, result is packed bits
     if (modifiers > 127u || (modifiers && !HasFloatResult(f)))
         return false;
     if (f == Function::Ldexp || (f >= Function::Trunc && f <= Function::RoundEven) ||
@@ -589,6 +636,7 @@ constexpr bool ValidModifiers(Function f, Word modifiers) {
     return true;
 }
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
+    if (IsNormalizedPack(f)) return !IsNan(a) && !IsNan(b);
     if (ExtendedApproximation(f)) return ExtendedApproximationAdmissible(f, a, mode);
     if (Approximation(f)) return ApproximationAdmissible(f, a, mode);
     if (f == Function::LegacyMul) return LegacyMultiplyAdmissible(a,b,mode);
@@ -655,6 +703,7 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
 }
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
+    if (IsNormalizedPack(f)) return PackNormalized16(a, b, f == Function::PackSnorm16);
     if (ExtendedApproximation(f)) return EvalExtendedApproximation(f, a, mode);
     if (Approximation(f)) return EvalApproximation(f, a, mode);
     if (f == Function::LegacyMul) return LegacyMultiply(a,b,mode);
