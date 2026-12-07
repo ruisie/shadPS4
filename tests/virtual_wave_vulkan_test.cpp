@@ -1968,6 +1968,145 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                     0x40200000u, 0, 0, half});
     }
 
+    // Integer image words are not floating-point values even when their
+    // bit pattern looks like infinity, NaN, a denormal or negative zero.
+    // Preserve them through point sampling, gather, loads and swizzled
+    // border substitution, and reject any request to interpolate them.
+    struct IntegerImageCase {
+        Word flags;
+        Word sampler0;
+        Word sampler1;
+        Word sampler2;
+        Word dmask;
+        Word x;
+        Word y;
+        Word layer;
+        Word mip;
+        bool array;
+        bool integer_marker;
+        std::optional<std::array<Word, 4>> expected;
+        Status failure = Status::InvalidProgram;
+    };
+    const auto check_integer_image = [&](const IntegerImageCase& test) {
+        const Word header = 2u | ImageSnapshotFixedBorder |
+                            (test.integer_marker ? ImageSnapshotInteger : 0u) |
+                            (test.array ? ImageSnapshotLayout::Extended : 0u);
+        std::vector<Word> pixels{header, 2};
+        if (test.array)
+            pixels.insert(pixels.end(), {2, 1});
+        constexpr std::array<std::array<Word, 4>, 4> values{{
+            {0x7fc12345u, 0xffffffffu, 0x00000001u, 0x80000000u},
+            {0x7f800000u, 0x80000001u, 0xdeadbeefu, 0u},
+            {0x00000001u, 0x80000000u, 0x7fffffffu, 1u},
+            {0xff800000u, 0u, 0x12345678u, 0x7f812345u},
+        }};
+        if (test.array)
+            for (Word i = 0; i < 4; ++i)
+                pixels.insert(pixels.end(), {11, 22, 33, 44});
+        for (const auto& value : values)
+            pixels.insert(pixels.end(), value.begin(), value.end());
+        if (test.array)
+            pixels.insert(pixels.end(), {0, 1, 2, 3});
+        pixels.insert(pixels.end(), {0x01234567u, 0xfedcba98u, 0x80000000u, 1});
+        const Word count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[8] = test.sampler0;
+        user[9] = test.sampler1;
+        user[10] = test.sampler2;
+        user[11] = 2u << 30;
+        for (Word i = 0; i < user.size(); ++i)
+            wave.SetScalar(i, user[i]);
+        Word at = 0;
+        if (test.flags & ImageTexelOffset)
+            wave.SetVector(at++, 0, 63u << 8);
+        wave.SetVector(at++, 0, test.x);
+        wave.SetVector(at++, 0, test.y);
+        if (test.array)
+            wave.SetVector(at++, 0, test.layer);
+        if (test.flags & (64u | 32768u))
+            wave.SetVector(at++, 0, test.mip);
+        constexpr Word sentinel = 0xccccccccu;
+        for (Word reg = 8; reg < 12; ++reg)
+            wave.SetVector(reg, 0, sentinel);
+        const Word outputs = (test.flags & ImageGather) ? 4u : std::popcount(test.dmask);
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 8, 0, 0,
+             test.flags | test.dmask | (test.array ? ImageArrayView : 0u) |
+             ((test.flags & 16u) ? (8u << 8) : 0u)},
+            {Op::Export, 0, (1u << outputs) - 1, 1, 0x0b0a0908u},
+            {Op::Halt},
+        };
+        const auto original = pixels;
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        assert(result.has_value() == test.expected.has_value());
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) ==
+               (test.expected ? Status::Halted : test.failure));
+        assert(pixels == original);
+        if (test.expected) {
+            const auto target = R::ReadTarget(*result, 1, 0, 0);
+            assert(target);
+            for (Word reg = 0; reg < outputs; ++reg) {
+                assert(target->values[reg] == (*test.expected)[reg]);
+                assert(wave.vgpr[8 + reg][0] == (*test.expected)[reg]);
+            }
+        }
+        for (Word reg = test.expected ? outputs : 0; reg < 4; ++reg)
+            assert(wave.vgpr[8 + reg][0] == sentinel);
+    };
+    {
+        constexpr Word quarter = 0x3e800000u;
+        constexpr Word lz = 16u | 128u;
+        constexpr Word lod = 16u | 32768u;
+        constexpr Word gather = lz | ImageGather;
+        constexpr Word point_mip = 1u << 26;
+        constexpr Word max_lod = 256u << 12;
+        constexpr Word clamp = 2u | (2u << 3);
+        constexpr std::array<Word, 4> first{0x7fc12345u, 0xffffffffu, 1u, 0x80000000u};
+        constexpr std::array<Word, 4> last{0xff800000u, 0, 0x12345678u, 0x7f812345u};
+        constexpr std::array<Word, 4> mip{0x01234567u, 0xfedcba98u, 0x80000000u, 1};
+        for (bool array : {false, true}) {
+            const Word layer = array ? one : 0u;
+            const Word raw_layer = array ? 1u : 0u;
+            check_integer_image({0, 0, 0, 0, 15, 0, 0, raw_layer, 0, array, true, first});
+            check_integer_image({0, 0, 0, 0, 15, 1, 1, raw_layer, 0, array, true, last});
+            check_integer_image({64u, 0, 0, 0, 15, 0, 0, raw_layer, 1, array, true, mip});
+            check_integer_image({lz, clamp, 0, 0, 15, quarter, quarter, layer, 0,
+                                 array, true, first});
+            check_integer_image({lz, clamp, 0, 0, 10, quarter, quarter, layer, 0,
+                                 array, true, std::array{0xffffffffu, 0x80000000u, 0u, 0u}});
+            check_integer_image({lod, clamp, max_lod, point_mip, 15, half, half, layer, one,
+                                 array, true, mip});
+            check_integer_image({gather, clamp, 0, 0, 1, half, half, layer, 0, array, true,
+                                 std::array{1u, 0xff800000u, 0x7f800000u, 0x7fc12345u}});
+            check_integer_image({gather, clamp, 0, 0, 2, half, half, layer, 0, array, true,
+                                 std::array{0x80000000u, 0u, 0x80000001u, 0xffffffffu}});
+            check_integer_image({lz, clamp, 0, 1u << 20, 15, half, half, layer, 0,
+                                 array, true, std::nullopt});
+            check_integer_image({lz, clamp, 0, 1u << 22, 15, half, half, layer, 0,
+                                 array, true, std::nullopt});
+            check_integer_image({lod, clamp, max_lod, 2u << 26, 15, half, half, layer, half,
+                                 array, true, std::nullopt});
+            // The same white border uses integer 1 or floating 1.0 depending
+            // on the snapshot representation, not on the bit pattern sampled.
+            for (bool integer : {false, true}) {
+                const Word border = integer ? 1u : one;
+                check_integer_image({lz, 6u | (2u << 3), 0, 0, 15, 0xbf000000u,
+                                     half, layer, 0, array, integer,
+                                     std::array{border, border, border, border}});
+            }
+        }
+    }
+
     // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
     // Distinct face and mip values make wrong face/LOD selection observable.
     {
