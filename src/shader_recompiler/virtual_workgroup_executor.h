@@ -543,6 +543,50 @@ struct FormattedBufferLayout {
     }
 };
 
+// Storage image formats whose canonical four-dword representation can
+// round-trip without losing physical bits. SNORM's duplicate -1 encoding,
+// NaN payload changes and shared-exponent formats need separate policies.
+struct StorageImageFormat {
+    FormattedBufferLayout format;
+
+    static std::optional<StorageImageFormat> Decode(Word descriptor_word1) {
+        const Word data = (descriptor_word1 >> 20u) & 63u;
+        const Word number = (descriptor_word1 >> 26u) & 15u;
+        const bool plain = data == 1u || data == 2u || data == 3u || data == 5u ||
+                           data == 10u || data == 12u;
+        if (!plain || (number != 0u && number != 7u))
+            return std::nullopt;
+        const auto layout = FormattedBufferLayout::Decode(data | (number << 4u), 0);
+        if (!layout || (number == 7u && layout->component_bytes != 2u))
+            return std::nullopt;
+        return StorageImageFormat{*layout};
+    }
+
+    std::optional<Word> Canonical(Word value, Word channel) const {
+        const auto encoded = format.Encode(value, channel);
+        if (!encoded)
+            return std::nullopt;
+        if (format.number == 7u)
+            return Float16::ToQuietFloatBits(*encoded);
+        return FormattedBufferLayout::Normalize(*encoded,
+            FormattedBufferLayout::FieldMask(format.FieldBits(channel)));
+    }
+
+    bool Convert(std::array<Word, 4>& values, Word mask) const {
+        if (mask != (1u << format.components) - 1u)
+            return false;
+        auto converted = values;
+        for (Word channel = 0; channel < format.components; ++channel) {
+            const auto value = Canonical(values[channel], channel);
+            if (!value)
+                return false;
+            converted[channel] = *value;
+        }
+        values = converted;
+        return true;
+    }
+};
+
 enum class LdsMode {
     Reference,
     GuestWorkgroup,
@@ -1355,6 +1399,9 @@ private:
         }
         bool image_alias = false;
         auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias);
+        const auto format = StorageImageFormat::Decode(wave.sgpr[inst.b + 1]);
+        if (format && atomic)
+            return Status::InvalidProgram;
         const auto layout = ImageSnapshotLayout::Decode(data);
         using Kind = ImageSnapshotLayout::Kind;
         if (!layout || (data[0] & (ImageSnapshotDepth | ImageSnapshotInteger)) ||
@@ -1388,6 +1435,8 @@ private:
             coordinates[lane] = {mip, x, y, layer};
             for (Word k = 0; k < count; ++k)
                 values[lane][k] = wave.vgpr[inst.dst + k][lane];
+            if (format && !format->Convert(values[lane], static_cast<Word>(payload)))
+                return Status::UndefinedInput;
             if (atomic && !FloatAtomicAdmissible(fn,data[*offset],values[lane][0]))
                 return Status::UndefinedInput;
             if (!atomic) {
