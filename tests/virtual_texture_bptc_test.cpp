@@ -127,10 +127,195 @@ void TestImages() {
         CHECK(!DecodeBlock(format,std::span{bytes}.first(17),out));
     }
 }
+// Independent byte encoders and expected values for the uncompressed
+// snapshot path. Test every normalized/half input value rather than only
+// the endpoints, and test each packed field in isolation.
+using Encoding = ComponentEncoding;
+
+Word FloatBits(float value) {
+    return std::bit_cast<Word>(value);
+}
+
+void StoreLittle(std::span<std::uint8_t> bytes, Word value) {
+    CHECK(bytes.size() <= sizeof(Word));
+    for (unsigned i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<std::uint8_t>(value >> (8 * i));
+}
+
+std::array<Word, 4> DecodeSingle(const LinearFormat& format, Word packed) {
+    std::array<std::uint8_t, 4> bytes{};
+    CHECK(format.bytes <= bytes.size());
+    StoreLittle(std::span{bytes}.first(format.bytes), packed);
+    std::array<Word, 4> result{};
+    CHECK(DecodeLinearImage(format, 1, 1, std::span{bytes}.first(format.bytes), result));
+    return result;
+}
+
+void TestNormalizedLinear() {
+    for (const unsigned bits : {8u, 16u}) {
+        const auto unorm = PlainFormat(Encoding::Unorm, bits, 1);
+        const auto snorm = PlainFormat(Encoding::Snorm, bits, 1);
+        const unsigned count = 1u << bits;
+        const int sign = static_cast<int>(count / 2);
+        for (unsigned raw = 0; raw < count; ++raw) {
+            auto u = DecodeSingle(unorm, raw);
+            auto s = DecodeSingle(snorm, raw);
+            const float expected_u =
+                static_cast<float>(static_cast<double>(raw) / (count - 1));
+            const int signed_raw = raw < static_cast<unsigned>(sign)
+                                       ? static_cast<int>(raw)
+                                       : static_cast<int>(raw) - static_cast<int>(count);
+            const float expected_s = static_cast<float>(
+                std::max(-1.0, static_cast<double>(signed_raw) / (sign - 1)));
+            CHECK((u == std::array<Word, 4>{FloatBits(expected_u), 0, 0, FloatBits(1.f)}));
+            CHECK((s == std::array<Word, 4>{FloatBits(expected_s), 0, 0, FloatBits(1.f)}));
+        }
+    }
+    const auto rg = PlainFormat(Encoding::Unorm, 8, 2);
+    const std::array<std::uint8_t, 8> texels{0, 255, 255, 0, 64, 128, 192, 16};
+    std::array<Word, 16> image{};
+    CHECK(DecodeLinearImage(rg, 2, 2, texels, image));
+    for (unsigned pixel = 0; pixel < 4; ++pixel) {
+        CHECK(image[pixel * 4] == FloatBits(float(texels[pixel * 2]) / 255.f));
+        CHECK(image[pixel * 4 + 1] == FloatBits(float(texels[pixel * 2 + 1]) / 255.f));
+        CHECK(image[pixel * 4 + 2] == 0);
+        CHECK(image[pixel * 4 + 3] == FloatBits(1.f));
+    }
+    auto swizzled = image;
+    CHECK(SwizzleRgba32f(swizzled, 0x1545u));
+    for (unsigned pixel = 0; pixel < 4; ++pixel) {
+        CHECK(swizzled[pixel * 4] == image[pixel * 4 + 1]);
+        CHECK(swizzled[pixel * 4 + 1] == image[pixel * 4]);
+        CHECK(swizzled[pixel * 4 + 2] == image[pixel * 4 + 1]);
+        CHECK(swizzled[pixel * 4 + 3] == FloatBits(1.f));
+    }
+}
+
+void TestFloatLinear() {
+    const auto half = PlainFormat(Encoding::Float16, 16, 1);
+    for (unsigned raw = 0; raw < 65536; ++raw) {
+        const auto result = DecodeSingle(half, raw);
+        CHECK(ExactHalf(std::bit_cast<float>(result[0])) == raw);
+        CHECK(result[1] == 0 && result[2] == 0 && result[3] == FloatBits(1.f));
+    }
+    const auto rgba = PlainFormat(Encoding::Float32, 32, 4);
+    constexpr std::array<Word, 8> expected{
+        0x80000000u, 0x7fc12345u, 0x00000001u, 0x7f800000u,
+        0xff800000u, 0x7f812345u, 0x3f800000u, 0xbf800000u};
+    std::array<std::uint8_t, 32> bytes{};
+    for (unsigned i = 0; i < expected.size(); ++i)
+        StoreLittle(std::span{bytes}.subspan(i * 4, 4), expected[i]);
+    std::array<Word, 8> result{};
+    CHECK(DecodeLinearImage(rgba, 2, 1, bytes, result));
+    CHECK(result == expected);
+}
+
+void TestPackedNormalizedLinear() {
+    // Explicit expected channel positions; do not derive the test from the
+    // production field descriptors.
+    struct PackedCase {
+        LinearFormat format;
+        std::array<unsigned, 4> shifts;
+        std::array<unsigned, 4> widths;
+        bool snorm;
+    };
+    constexpr std::array<PackedCase, 6> cases{{
+        {R5G6B5Unorm, {11, 5, 0, 0}, {5, 6, 5, 0}, false},
+        {A1R5G5B5Unorm, {10, 5, 0, 15}, {5, 5, 5, 1}, false},
+        {R5G5B5A1Unorm, {11, 6, 1, 0}, {5, 5, 5, 1}, false},
+        {B4G4R4A4Unorm, {4, 8, 12, 0}, {4, 4, 4, 4}, false},
+        {A2B10G10R10Unorm, {0, 10, 20, 30}, {10, 10, 10, 2}, false},
+        {A2B10G10R10Snorm, {0, 10, 20, 30}, {10, 10, 10, 2}, true},
+    }};
+    for (const auto& entry : cases) {
+        CHECK(entry.format.Valid());
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            if (!entry.widths[channel])
+                continue;
+            const unsigned count = 1u << entry.widths[channel];
+            const int sign = static_cast<int>(count / 2);
+            for (unsigned raw = 0; raw < count; ++raw) {
+                const auto result = DecodeSingle(entry.format, raw << entry.shifts[channel]);
+                for (unsigned c = 0; c < 4; ++c) {
+                    float expected = !entry.widths[c] && c == 3 ? 1.f : 0.f;
+                    if (c == channel) {
+                        const int signed_raw = raw < static_cast<unsigned>(sign)
+                                                   ? static_cast<int>(raw)
+                                                   : static_cast<int>(raw) - int(count);
+                        expected = entry.snorm
+                                       ? float(std::max(-1.0, double(signed_raw) / (sign - 1)))
+                                       : float(double(raw) / (count - 1));
+                    }
+                    CHECK(result[c] == FloatBits(expected));
+                }
+            }
+        }
+    }
+}
+
+void TestPackedFloatLinear() {
+    for (unsigned channel = 0; channel < 3; ++channel) {
+        const unsigned bits = channel == 2 ? 10 : 11;
+        const unsigned shift = channel == 2 ? 22 : channel * 11;
+        const unsigned fraction_bits = bits - 5;
+        for (unsigned raw = 0; raw < (1u << bits); ++raw) {
+            const auto result = DecodeSingle(B10G11R11Float, raw << shift);
+            const unsigned exponent = raw >> fraction_bits;
+            const unsigned mantissa = raw & ((1u << fraction_bits) - 1);
+            const unsigned expected_half = (exponent << 10) |
+                                           (mantissa << (10 - fraction_bits));
+            CHECK(ExactHalf(std::bit_cast<float>(result[channel])) == expected_half);
+            for (unsigned c = 0; c < 4; ++c)
+                if (c != channel)
+                    CHECK(result[c] == (c == 3 ? FloatBits(1.f) : 0u));
+        }
+    }
+    for (unsigned exponent = 0; exponent < 32; ++exponent) {
+        for (unsigned mantissa = 0; mantissa < 512; ++mantissa) {
+            const Word encoded = (exponent << 27) | (mantissa << 18) |
+                                 ((511 - mantissa) << 9) | mantissa;
+            const auto result = DecodeSingle(E5B9G9R9Float, encoded);
+            const double scale = std::ldexp(1.0, int(exponent) - 24);
+            CHECK(result[0] == FloatBits(float(mantissa * scale)));
+            CHECK(result[1] == FloatBits(float((511 - mantissa) * scale)));
+            CHECK(result[2] == result[0]);
+            CHECK(result[3] == FloatBits(1.f));
+        }
+    }
+}
+
+void TestLinearRejection() {
+    auto format = PlainFormat(Encoding::Unorm, 8, 4);
+    const std::array<std::uint8_t, 4> bytes{1, 2, 3, 4};
+    std::array<Word, 4> output{7, 8, 9, 10};
+    const auto before = output;
+    CHECK(!DecodeLinearImage(format, 1, 1, std::span{bytes}.first(3), output));
+    CHECK(!DecodeLinearImage(format, 1, 1, bytes, std::span{output}.first(3)));
+    CHECK(!DecodeLinearImage(format, 0, 1, bytes, output));
+    CHECK(!DecodeLinearImage(format, 16385, 1, bytes, output));
+    format.fields[1].offset = 7;
+    CHECK(!DecodeLinearImage(format, 1, 1, bytes, output));
+    format.fields[1].offset = 32;
+    CHECK(!DecodeLinearImage(format, 1, 1, bytes, output));
+    format = PlainFormat(Encoding::Float32, 16, 2);
+    CHECK(!DecodeLinearImage(format, 1, 1, bytes, output));
+    format = E5B9G9R9Float;
+    format.fields[2].encoding = Encoding::Unorm;
+    CHECK(!DecodeLinearImage(format, 1, 1, bytes, output));
+    CHECK(output == before);
+    CHECK(!PlainFormat(Encoding::Unorm, 8, 5).Valid());
+    CHECK(!PlainFormat(Encoding::Float32, 32, 3).Valid());
+}
+
 int main() {
     // Validate conversion for every binary16 encoding, including signed zeros,
     // infinities and NaN payloads (the decoder's format conversion is bitwise).
     for (unsigned h=0;h<65536;++h) CHECK(ExactHalf(Bptc::HalfToFloat(h))==h);
     TestBC6(); TestBC7(); TestImages();
+    TestNormalizedLinear();
+    TestFloatLinear();
+    TestPackedNormalizedLinear();
+    TestPackedFloatLinear();
+    TestLinearRejection();
     std::cout << "PASS: BC6H 14 modes x 2 x 512; BC7 8 modes x 512; 65536 binary16 patterns; reserved modes; image bounds and sRGB\n";
 }
