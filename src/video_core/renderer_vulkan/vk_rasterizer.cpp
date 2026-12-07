@@ -2695,11 +2695,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return true;
     };
 
+    R::DrawBufferCoherence buffer_coherence;
     struct Snapshot {
         std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
         std::vector<u32> storage;
         std::optional<u32> context;
         Snapshot* shared{};
+        const R::DrawBufferCoherence* coherence{};
         const V::CompileResult* record_program{};
         std::optional<V::ResourcePrologue> record_prologue;
 
@@ -2707,7 +2709,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto& owner = shared ? *shared : *this;
             return {owner.bindings, owner.storage,
                     writes_resources ? std::span<u32>{owner.storage} : std::span<u32>{},
-                    context};
+                    context, coherence};
         }
     };
     // The subdraw vector is fully populated before snapshots are acquired.
@@ -2977,10 +2979,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                               const R::VertexStage* vertex_stage = nullptr,
                               std::span<const R::VertexInvocation> invocations = {},
                               bool indirect_record = false) {
-        const auto register_access = [&](VAddr address, u64 bytes, bool writes) {
-            // Every independently captured stage or indirect record has private
-            // storage. Reject aliases even if only the fragment stage writes.
-            return !has_resource_writes || guest_accesses.Register(context, address, bytes, writes);
+        result.coherence = &buffer_coherence;
+        const auto register_access = [&](VAddr address, u64 bytes, bool writes,
+                                         R::DrawAccessKind kind = R::DrawAccessKind::Isolated) {
+            return !has_resource_writes ||
+                   guest_accesses.Register(context, address, bytes, writes, kind);
         };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
@@ -3088,8 +3091,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const u64 copy_bytes = Common::AlignUp(bytes + prefix, sizeof(u32));
             if (!sharp.Valid() || !address || sharp.swizzle_enable || sharp.cache_swizzle ||
                 sharp.add_tid_enable || !bytes || texture_cache.IsMeta(address) ||
-                overlaps_storage_buffer(copy_address, copy_bytes) ||
-                !register_access(copy_address, copy_bytes, writes)) {
+                !register_access(copy_address, copy_bytes, writes,
+                    !prefix && bytes % sizeof(u32) == 0 ? R::DrawAccessKind::LinearBuffer
+                                                       : R::DrawAccessKind::Isolated)) {
                 return false;
             }
             if ((writes && (prefix || bytes % sizeof(u32))) ||
@@ -3489,6 +3493,47 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             patch_work.push_back(std::move(work));
         }
     }
+
+    // Bind all stable stage-local raw storage before executing a shader.
+    // The initial overlap must agree byte-for-byte, and unaligned views
+    // never join the mutable coherence domain.
+    std::vector<Snapshot*> snapshots{&vertex_buffers, &fragment_buffers, &local_buffers,
+                                     &hull_buffers, &geometry_buffers};
+    for (auto& subdraw : subdraws)
+        snapshots.push_back(&subdraw.buffers);
+    for (auto* snapshot : snapshots) {
+        if (snapshot->shared)
+            continue;
+        for (const auto& binding : snapshot->bindings) {
+            if (binding.kind != V::ResourceKind::Buffer)
+                continue;
+            const auto sharp = std::bit_cast<AmdGpu::Buffer>(binding.descriptor);
+            const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
+            if (sharp.base_address % sizeof(u32) || bytes % sizeof(u32))
+                continue;
+            if (binding.first > snapshot->storage.size() ||
+                binding.count > snapshot->storage.size() - binding.first ||
+                u64{binding.count} * sizeof(u32) != bytes ||
+                !buffer_coherence.Register(sharp.base_address,
+                    std::span{snapshot->storage}.subspan(binding.first, binding.count),
+                    binding.draw_write))
+                return false;
+        }
+    }
+    // Scalar memory captures must not bypass the raw buffer coherence
+    // rules. A scalar-readable alias of a mutable interval is not a
+    // stable source of dynamically discovered descriptors.
+    for (auto* snapshot : snapshots) {
+        if (snapshot->shared)
+            continue;
+        for (auto& binding : snapshot->bindings) {
+            if (binding.kind == V::ResourceKind::Buffer && binding.scalar_readable &&
+                buffer_coherence.HasWritableAlias(R::ReadOnlyBufferSet::BufferBase(binding),
+                                                  binding.count))
+                binding.scalar_readable = false;
+        }
+    }
+    buffer_coherence.Seal();
 
     // Resolve every cache entry before taking references, since the slot
     // storage may grow when an additional attachment is created.
