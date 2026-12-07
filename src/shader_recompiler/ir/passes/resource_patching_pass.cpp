@@ -4,6 +4,7 @@
 #include <array>
 #include <limits>
 #include <span>
+#include <vector>
 #include "core/emulator_settings.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -1151,6 +1152,211 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     }
 }
 
+// Runtime formatted V# loads share the raw DMA path. The format table
+// describes the guest layout; host descriptor specialization is not needed.
+struct RuntimeBufferFormat {
+    AmdGpu::DataFormat data;
+    u32 bytes;
+    u32 components;
+};
+
+constexpr std::array RuntimeBufferFormats{
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format8, 1, 1},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format16, 2, 1},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format8_8, 2, 2},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32, 4, 1},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format16_16, 4, 2},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format10_11_11, 4, 3},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format11_11_10, 4, 3},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format10_10_10_2, 4, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format2_10_10_10, 4, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format8_8_8_8, 4, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32_32, 8, 2},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format16_16_16_16, 8, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32_32_32, 12, 3},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32_32_32_32, 16, 4},
+};
+
+static bool SupportsRuntimeFormat(const RuntimeBufferFormat& layout,
+                                  AmdGpu::NumberFormat number) {
+    using DF = AmdGpu::DataFormat;
+    using NF = AmdGpu::NumberFormat;
+    const auto data = AmdGpu::RemapDataFormat(layout.data);
+    const auto remapped = AmdGpu::RemapNumberFormat(number, layout.data);
+    const bool byte = data == DF::Format8 || data == DF::Format8_8 ||
+                      data == DF::Format8_8_8_8;
+    const bool half = data == DF::Format16 || data == DF::Format16_16 ||
+                      data == DF::Format16_16_16_16;
+    if (number == NF::SnormNz && !byte && !half) {
+        return false;
+    }
+    if (byte || half || data == DF::Format2_10_10_10) {
+        return remapped == NF::Unorm || remapped == NF::Snorm ||
+               remapped == NF::Uint || remapped == NF::Sint ||
+               (half && remapped == NF::Float);
+    }
+    if (data == DF::Format10_11_11) {
+        return remapped == NF::Float;
+    }
+    return remapped == NF::Uint || remapped == NF::Sint || remapped == NF::Float;
+}
+
+static std::array<IR::F32, 4> DecodeRuntimeFormatWords(
+    IR::IREmitter& ir, const RuntimeBufferFormat& layout, AmdGpu::NumberFormat number,
+    const std::array<IR::U32, 4>& raw) {
+    using DF = AmdGpu::DataFormat;
+    const auto data = AmdGpu::RemapDataFormat(layout.data);
+    const auto nf = AmdGpu::RemapNumberFormat(number, layout.data);
+    const auto conversion = AmdGpu::MapNumberConversion(number, layout.data);
+    const auto zero = ir.Imm32(0.f);
+    std::array<IR::F32, 4> decoded{zero, zero, zero, zero};
+    const auto extract = [&](const IR::Value& vector, u32 first, u32 count) {
+        for (u32 i = 0; i < count; ++i) {
+            decoded[first + i] = IR::F32{ir.CompositeExtract(vector, i)};
+        }
+    };
+    switch (data) {
+    case DF::Format8:
+    case DF::Format8_8:
+    case DF::Format8_8_8_8:
+        extract(ir.Unpack4x8(nf, raw[0]), 0, layout.components);
+        break;
+    case DF::Format16:
+    case DF::Format16_16:
+        extract(ir.Unpack2x16(nf, raw[0]), 0, layout.components);
+        break;
+    case DF::Format16_16_16_16:
+        extract(ir.Unpack2x16(nf, raw[0]), 0, 2);
+        extract(ir.Unpack2x16(nf, raw[1]), 2, 2);
+        break;
+    case DF::Format10_11_11:
+        extract(ir.Unpack10_11_11(nf, raw[0]), 0, 3);
+        break;
+    case DF::Format2_10_10_10:
+        extract(ir.Unpack2_10_10_10(nf, raw[0]), 0, 4);
+        break;
+    case DF::Format32:
+    case DF::Format32_32:
+    case DF::Format32_32_32:
+    case DF::Format32_32_32_32:
+        for (u32 i = 0; i < layout.components; ++i) {
+            decoded[i] = ir.BitCast<IR::F32>(raw[i]);
+        }
+        break;
+    default:
+        UNREACHABLE();
+    }
+    for (u32 i = 0; i < layout.components; ++i) {
+        decoded[i] = ApplyReadNumberConversion(ir, decoded[i], conversion);
+    }
+    // Restore guest component order after the remapped packed-format decode.
+    const auto order = AmdGpu::HostChannelOrder(layout.data);
+    return {decoded[order[0]], decoded[order[1]], decoded[order[2]], decoded[order[3]]};
+}
+
+static bool LowerRuntimeFormattedLoad(IR::Inst& inst, IR::IREmitter& ir,
+                                      const IR::U64& byte_address, const IR::U32& dw3) {
+    const auto flags = inst.Flags<IR::BufferInstInfo>();
+    const bool instruction_typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
+    const auto data = instruction_typed ? ir.Imm32(static_cast<u32>(flags.inst_data_fmt.Value()))
+        : ir.BitFieldExtract(dw3, ir.Imm32(15), ir.Imm32(4));
+    const auto number = instruction_typed ? ir.Imm32(static_cast<u32>(flags.inst_num_fmt.Value()))
+        : ir.BitFieldExtract(dw3, ir.Imm32(12), ir.Imm32(3));
+
+    struct Alternative {
+        const RuntimeBufferFormat* layout;
+        AmdGpu::NumberFormat number;
+        IR::U1 predicate;
+    };
+    std::vector<Alternative> alternatives;
+    IR::U32 byte_count = ir.Imm32(0);
+    IR::U32 component_count = ir.Imm32(1);
+    IR::U1 integer = ir.Imm1(false);
+    for (const auto& layout : RuntimeBufferFormats) {
+        if (instruction_typed && layout.data != flags.inst_data_fmt.Value()) {
+            continue;
+        }
+        for (u32 n = 0; n < 8; ++n) {
+            const auto nf = static_cast<AmdGpu::NumberFormat>(n);
+            if ((instruction_typed && nf != flags.inst_num_fmt.Value()) ||
+                !SupportsRuntimeFormat(layout, nf)) {
+                continue;
+            }
+            const auto predicate = instruction_typed ? ir.Imm1(true) : ir.LogicalAnd(
+                ir.IEqual(data, ir.Imm32(static_cast<u32>(layout.data))),
+                ir.IEqual(number, ir.Imm32(n)));
+            alternatives.push_back({&layout, nf, predicate});
+            byte_count = IR::U32{ir.Select(predicate, ir.Imm32(layout.bytes), byte_count)};
+            component_count = IR::U32{ir.Select(predicate, ir.Imm32(layout.components),
+                                                component_count)};
+            integer = IR::U1{ir.Select(predicate,
+                ir.Imm1(AmdGpu::IsInteger(AmdGpu::RemapNumberFormat(nf, layout.data))), integer)};
+        }
+    }
+    if (alternatives.empty()) {
+        return false;
+    }
+    // Read at most four words. Unused words have width zero and never
+    // touch the page table. In particular, an 8-bit format must not cause
+    // speculative dword reads beyond the descriptor's byte extent.
+    const auto first_width = ir.UMin(byte_count, ir.Imm32(4));
+    const auto align_mask = ir.ISub(ir.UMax(first_width, ir.Imm32(1)), ir.Imm32(1));
+    const IR::U64 address = ir.BitwiseAnd(byte_address,
+        ir.BitwiseNot(IR::U64{ir.UConvert(64, align_mask)}));
+    auto& block = *inst.GetParent();
+    const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+    const auto vsharp = inst.Arg(0);
+    std::array<IR::U32, 4> raw{};
+    for (u32 i = 0; i < raw.size(); ++i) {
+        const IR::U32 width = i == 0 ? first_width : IR::U32{ir.Select(
+            ir.IGreaterThan(byte_count, ir.Imm32(4 * i), false),
+            ir.Imm32(4), ir.Imm32(0))};
+        const auto offset = ir.IAdd(address, ir.Imm64(u64{i} * 4));
+        auto* read = &*block.PrependNewInst(point, IR::Opcode::ReadBufferDma,
+                                           {vsharp, offset, width});
+        raw[i] = IR::U32{read};
+    }
+    const auto zero = ir.Imm32(0.f);
+    std::array<IR::F32, 4> values{zero, zero, zero, zero};
+    for (const auto& alternative : alternatives) {
+        const auto decoded = DecodeRuntimeFormatWords(ir, *alternative.layout,
+                                                       alternative.number, raw);
+        for (u32 i = 0; i < values.size(); ++i) {
+            values[i] = IR::F32{ir.Select(alternative.predicate, decoded[i], values[i])};
+        }
+    }
+    if (instruction_typed) {
+        inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(values[0], values[1],
+                                                           values[2], values[3]));
+        return true;
+    }
+
+    // DstSelLoad normalizes channel selectors modulo the component count.
+    // RawOne and numeric One must remain distinct for floating results.
+    const auto one_bits = ir.Imm32(std::bit_cast<float>(u32{1}));
+    const IR::F32 one{ir.Select(integer, one_bits, ir.Imm32(1.f))};
+    const auto valid = ir.INotEqual(byte_count, ir.Imm32(0));
+    std::array<IR::F32, 4> result{};
+    for (u32 i = 0; i < result.size(); ++i) {
+        const auto selector = ir.BitFieldExtract(dw3, ir.Imm32(i * 3), ir.Imm32(3));
+        const auto channel = ir.IGreaterThanEqual(selector, ir.Imm32(4), false);
+        const auto index = ir.IMod(ir.BitwiseAnd(selector, ir.Imm32(3)), component_count);
+        IR::F32 selected = zero;
+        for (u32 c = 0; c < values.size(); ++c) {
+            selected = IR::F32{ir.Select(ir.IEqual(index, ir.Imm32(c)), values[c], selected)};
+        }
+        const IR::F32 reserved{ir.Select(ir.IEqual(component_count, ir.Imm32(1)),
+                                         values[0], zero)};
+        IR::F32 constant{ir.Select(ir.IEqual(selector, ir.Imm32(3)), reserved, zero)};
+        constant = IR::F32{ir.Select(ir.IEqual(selector, ir.Imm32(2)), one_bits, constant)};
+        constant = IR::F32{ir.Select(ir.IEqual(selector, ir.Imm32(1)), one, constant)};
+        result[i] = IR::F32{ir.Select(valid, ir.Select(channel, selected, constant), zero)};
+    }
+    inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(result[0], result[1],
+                                                       result[2], result[3]));
+    return true;
+}
+
 // Runtime V# loads use the same guarded page-table path as scalar buffer
 // reads. Preserve the descriptor's stride, swizzle and thread-id addressing;
 // generate one checked dword access for every component.
@@ -1159,6 +1365,7 @@ static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
     u32 width = 4;
     bool floating = false;
     bool wide = false;
+    const bool formatted = inst.GetOpcode() == IR::Opcode::LoadBufferFormatF32;
     switch (inst.GetOpcode()) {
     case IR::Opcode::LoadBufferU8: components = 1; width = 1; break;
     case IR::Opcode::LoadBufferU16: components = 1; width = 2; break;
@@ -1171,6 +1378,7 @@ static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
     case IR::Opcode::LoadBufferF32x2: components = 2; floating = true; break;
     case IR::Opcode::LoadBufferF32x3: components = 3; floating = true; break;
     case IR::Opcode::LoadBufferF32x4: components = 4; floating = true; break;
+    case IR::Opcode::LoadBufferFormatF32: break;
     default: return false;
     }
     const auto vsharp = inst.Arg(0);
@@ -1217,12 +1425,14 @@ static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
         ir.IAdd(ir.IMul(index_low, element_size), offset_low));
     const IR::U64 linear = ir.IAdd(ir.IMul(index, stride), offset);
     IR::U64 address{ir.Select(swizzle, swizzled, linear)};
-    // Match native dword addressing. Runtime ADD_TID outside compute is
-    // not supported by the existing native path; mark it out of range.
-    address = ir.BitwiseAnd(address, ir.Imm64(~u64{width - 1}));
+    // Runtime ADD_TID outside compute remains outside the admitted path.
     if (info.sw_stage != SwStage::Compute) {
         address = IR::U64{ir.Select(add_tid, ir.Imm64(u64{1} << 48), address)};
     }
+    if (formatted) {
+        return LowerRuntimeFormattedLoad(inst, ir, address, dw3);
+    }
+    address = ir.BitwiseAnd(address, ir.Imm64(~u64{width - 1}));
     std::array<IR::Value, 4> words{};
     for (u32 i = 0; i < components; ++i) {
         const auto byte_offset = ir.IAdd(address, ir.Imm64(u64{i} * width));
