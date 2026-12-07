@@ -352,6 +352,11 @@ struct ReadOnlyBufferSet {
         return true;
     }
 
+    bool ParallelReadOnly() const {
+        return resource_updates.empty() && Valid() &&
+               std::ranges::all_of(bindings, Gpu::ParallelReadOnlyBinding);
+    }
+
     bool Contains(Word sgpr, Virtual::ResourceKind kind = Virtual::ResourceKind::Buffer) const {
         return std::ranges::any_of(bindings,
                                    [=](const auto& b) { return b.sgpr == sgpr && b.kind == kind; });
@@ -747,6 +752,22 @@ struct CpuDrawBackend {
         const Word n = state.InvocationCount();
         return Gpu::PackWorkgroup(n, state, status);
     }
+    std::optional<std::vector<std::vector<Word>>> ExecuteReadOnlyBatch(
+        std::span<WorkgroupState> groups, std::span<const Virtual::Instruction> code,
+        Word budget, ReadOnlyBufferSet resources) {
+        if (groups.empty() || !resources.ParallelReadOnly())
+            return std::nullopt;
+        std::vector<std::vector<Word>> results;
+        results.reserve(groups.size());
+        for (auto& group : groups) {
+            auto packed = Execute(group, code, budget, resources);
+            if (!packed)
+                return std::nullopt;
+            results.push_back(std::move(*packed));
+        }
+        return results;
+    }
+
     Fragment::BatchResult Merge(const Fragment::MergerState& merger,
                                 std::span<Fragment::SampleState> framebuffer,
                                 std::span<const Fragment::OrderedSampleEvent> events) {
@@ -1035,29 +1056,72 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
     std::vector<VertexOutput> outputs;
     outputs.reserve(plan.vertices.size());
     Word waves = 0;
+    // Vertex waves have disjoint outputs and immutable shared resources.
+    // Preserve the exact guest wave boundaries and output order. A backend
+    // supporting batched dispatch can process equal-size waves in parallel.
+    constexpr std::size_t max_batch_waves = 16;
     while (outputs.size() < plan.vertices.size()) {
-        const auto invocations = NextVertexWave(std::span{plan.vertices}.subspan(outputs.size()));
-        const Word count = static_cast<Word>(invocations.size());
-        auto group = PrepareVertexWave(invocations, vs);
-        if (!group)
-            return fail(DrawStatus::ShaderFailed);
-        const auto packed = backend.Execute(*group, vs.code, limits.instructions, vs.resources);
-        if (!packed)
-            return fail(DrawStatus::ShaderFailed);
-        for (Word lane = 0; lane < count; ++lane) {
-            const auto pos = ReadTarget(*packed, count, lane, 12);
-            if (!pos || pos->written != 15)
+        const auto remaining = std::span{plan.vertices}.subspan(outputs.size());
+        const auto first = NextVertexWave(remaining);
+        if (first.empty())
+            return fail(DrawStatus::InvalidInput);
+        const Word count = static_cast<Word>(first.size());
+        std::vector<WorkgroupState> groups;
+        std::vector<std::span<const VertexInvocation>> inputs;
+        std::size_t consumed = 0;
+        const bool batchable = vs.resources.ParallelReadOnly();
+        do {
+            const auto next = NextVertexWave(remaining.subspan(consumed));
+            if (next.size() != count)
+                break;
+            auto group = PrepareVertexWave(next, vs);
+            if (!group)
                 return fail(DrawStatus::ShaderFailed);
-            VertexOutput out{invocations[lane].identity, pos->values, {}};
-            for (Word target : vs.parameters) {
-                const auto p = ReadTarget(*packed, count, lane, target);
-                if (!p)
-                    return fail(DrawStatus::ShaderFailed);
-                out.parameters.push_back(*p);
+            groups.push_back(std::move(*group));
+            inputs.push_back(next);
+            consumed += next.size();
+        } while (batchable && consumed < remaining.size() && groups.size() < max_batch_waves);
+
+        std::optional<std::vector<std::vector<Word>>> packed;
+        if constexpr (requires {
+                          backend.ExecuteReadOnlyBatch(std::span<WorkgroupState>{groups}, vs.code,
+                                                       limits.instructions, vs.resources);
+                      }) {
+            if (batchable && groups.size() > 1)
+                packed = backend.ExecuteReadOnlyBatch(groups, vs.code, limits.instructions, vs.resources);
+            else {
+                auto result = backend.Execute(groups.front(), vs.code, limits.instructions, vs.resources);
+                if (result)
+                    packed = std::vector<std::vector<Word>>{std::move(*result)};
             }
-            outputs.push_back(std::move(out));
+        } else {
+            std::vector<std::vector<Word>> results;
+            for (auto& group : groups) {
+                auto result = backend.Execute(group, vs.code, limits.instructions, vs.resources);
+                if (!result)
+                    return fail(DrawStatus::ShaderFailed);
+                results.push_back(std::move(*result));
+            }
+            packed = std::move(results);
         }
-        ++waves;
+        if (!packed || packed->size() != inputs.size())
+            return fail(DrawStatus::ShaderFailed);
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            for (Word lane = 0; lane < count; ++lane) {
+                const auto pos = ReadTarget((*packed)[i], count, lane, 12);
+                if (!pos || pos->written != 15)
+                    return fail(DrawStatus::ShaderFailed);
+                VertexOutput out{inputs[i][lane].identity, pos->values, {}};
+                for (Word target : vs.parameters) {
+                    const auto p = ReadTarget((*packed)[i], count, lane, target);
+                    if (!p)
+                        return fail(DrawStatus::ShaderFailed);
+                    out.parameters.push_back(*p);
+                }
+                outputs.push_back(std::move(out));
+            }
+            ++waves;
+        }
     }
     return {DrawStatus::Success, std::move(outputs), waves};
 }
