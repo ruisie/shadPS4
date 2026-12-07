@@ -2699,12 +2699,20 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         std::vector<Shader::Virtual::Gpu::RawBinding> bindings;
         std::vector<u32> storage;
         std::optional<u32> context;
+        Snapshot* shared{};
+        const V::CompileResult* record_program{};
+        std::optional<V::ResourcePrologue> record_prologue;
 
         R::ReadOnlyBufferSet View(bool writes_resources = false) {
-            return {bindings, storage, writes_resources ? std::span<u32>{storage} : std::span<u32>{},
+            auto& owner = shared ? *shared : *this;
+            return {owner.bindings, owner.storage,
+                    writes_resources ? std::span<u32>{owner.storage} : std::span<u32>{},
                     context};
         }
     };
+    // The subdraw vector is fully populated before snapshots are acquired.
+    // Canonical owners remain address-stable until the final writeback.
+    std::vector<Snapshot*> record_snapshots;
     struct StorageBuffer {
         VAddr address;
         u64 bytes;
@@ -2967,7 +2975,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto snapshot = [&](u32 context, const V::CompileResult& program,
                               std::span<const u32> user_data, Snapshot& result, u64 max_bytes,
                               const R::VertexStage* vertex_stage = nullptr,
-                              std::span<const R::VertexInvocation> invocations = {}) {
+                              std::span<const R::VertexInvocation> invocations = {},
+                              bool indirect_record = false) {
         const auto register_access = [&](VAddr address, u64 bytes, bool writes) {
             // Every independently captured stage or indirect record has private
             // storage. Reject aliases even if only the fragment stage writes.
@@ -3003,6 +3012,20 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 +
                     program.uses_gds > V::Gpu::MaxRawBuffers)
             return false;
+        const bool share_record = indirect_record && writes_resources(program);
+        if (share_record) {
+            // Record-local resource discovery remains independent. Only
+            // identical backing/permissions within the same compiled stage
+            // may share mutable bytes. Cross-stage aliases are still rejected.
+            const auto peer = std::ranges::find_if(record_snapshots,[&](const Snapshot* candidate) {
+                return candidate->record_program == &program && candidate->record_prologue &&
+                       candidate->record_prologue->SameResourceSnapshot(*prologue);
+            });
+            if (peer != record_snapshots.end()) {
+                result.shared = *peer;
+                return true;
+            }
+        }
         if (program.uses_gds) {
             if (program.writes_gds) {
                 if (gds_owner && gds_owner != &result)
@@ -3337,7 +3360,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             captured_images.emplace(key, std::pair{first, count});
             bind_image(binding, first, count);
         }
-        return result.bindings.size() <= V::Gpu::MaxRawBuffers;
+        if (result.bindings.size() > V::Gpu::MaxRawBuffers)
+            return false;
+        if (share_record) {
+            result.record_program = &program;
+            result.record_prologue = std::move(prologue);
+            record_snapshots.push_back(&result);
+        }
+        return true;
     };
     using Shader::HwStage;
     const auto vertex_stage = geometry ? HwStage::Export : HwStage::Vertex;
@@ -3353,7 +3383,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             stage.user_data = std::span{draw.user_data}.first(vertex_user.size());
             if (!snapshot(capture.Context(vertex_stage, draw.record), vs, stage.user_data,
                           draw.buffers, remaining, &stage,
-                          draw.plan.vertices))
+                          draw.plan.vertices, true))
                 return false;
             remaining -= draw.buffers.storage.size() * sizeof(u32);
             stage.resources = draw.buffers.View(writes_resources(vs));
@@ -3400,7 +3430,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             for (auto& subdraw : subdraws) {
                 const auto user = std::span{subdraw.user_data}.first(ls_user.size());
                 if (!snapshot(capture.Context(HwStage::Local, subdraw.record), ls, user,
-                              subdraw.buffers, remaining))
+                              subdraw.buffers, remaining, nullptr, {}, true))
                     return false;
                 remaining -= subdraw.buffers.storage.size() * sizeof(u32);
             }
