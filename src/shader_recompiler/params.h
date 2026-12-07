@@ -17,6 +17,7 @@ struct ShaderParams {
     std::span<const u32, NumShaderUserData> user_data;
     std::span<const u32> code;
     u64 hash;
+    std::span<const u32> binary{}; // Complete shader payload, excluding the metadata header.
 
     VAddr Base() const noexcept {
         return reinterpret_cast<VAddr>(code.data());

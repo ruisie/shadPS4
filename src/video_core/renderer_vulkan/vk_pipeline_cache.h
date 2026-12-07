@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <deque>
+
+#include <future>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
@@ -40,27 +43,25 @@ class ShaderCache;
 
 struct Program {
     struct Module {
-        vk::ShaderModule module;
+        vk::ShaderModule module{};
+        std::unique_ptr<Shader::Info> info;
         Shader::StageSpecialization spec;
     };
-    static constexpr size_t MaxPermutations = 8;
-    using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
+    // Stable module/metadata addresses even when new permutations are inserted.
+    std::deque<Module> modules;
 
-    Shader::Info info;
-    ModuleList modules{};
-
-    Program() = default;
-    Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
-        : info{stage, l_stage, params} {}
-
-    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
-        modules.emplace_back(module, std::move(spec));
+    void AddPermut(vk::ShaderModule module, std::unique_ptr<Shader::Info> info,
+                   Shader::StageSpecialization&& spec) {
+        spec.info = info.get();
+        modules.push_back({module, std::move(info), std::move(spec)});
     }
 
-    void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx) {
-        modules.resize(std::max(modules.size(), perm_idx + 1)); // <-- beware of realloc
-        modules[perm_idx] = {module, std::move(spec)};
+    void InsertPermut(vk::ShaderModule module, std::unique_ptr<Shader::Info> info,
+                      Shader::StageSpecialization&& spec, size_t perm_idx) {
+        modules.resize(std::max(modules.size(), perm_idx + 1));
+        ASSERT(!modules[perm_idx].module);
+        spec.info = info.get();
+        modules[perm_idx] = {module, std::move(info), std::move(spec)};
     }
 };
 
@@ -78,10 +79,6 @@ public:
 
     void WarmUp();
     void Sync();
-
-    bool LoadComputePipeline(Serialization::Archive& ar);
-    bool LoadGraphicsPipeline(Serialization::Archive& ar);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
 
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
 
@@ -102,6 +99,16 @@ public:
     }
 
 private:
+    using PreloadedCompute = std::pair<ComputePipelineKey, std::unique_ptr<ComputePipeline>>;
+    using PreloadedGraphics = std::pair<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>>;
+    using PreloadedPipeline = std::variant<PreloadedCompute, PreloadedGraphics>;
+    using PreloadJobs = std::deque<std::future<PreloadedPipeline>>;
+
+    bool LoadComputePipeline(Serialization::Archive& ar, PreloadJobs& jobs);
+    bool LoadGraphicsPipeline(Serialization::Archive& ar, PreloadJobs& jobs);
+    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
+    void CompletePreloadJob(PreloadJobs& jobs);
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
@@ -112,7 +119,10 @@ private:
                                                    std::string_view ext);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+                                   Shader::Backend::Bindings& binding,
+                                   std::span<const u32> binary);
+    vk::ShaderModule FinalizeModule(Shader::Info& info, std::span<const u32> code,
+                                    size_t perm_idx, std::vector<u32> spv);
     const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::HwStage stage, Shader::SwStage l_stage);
 
     [[nodiscard]] bool IsPipelineCacheDirty() const {

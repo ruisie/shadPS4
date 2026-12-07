@@ -3,6 +3,7 @@
 
 #include "ajm.h"
 #include "ajm_aac.h"
+#include "ajm_aac_pcm_range.h"
 #include "ajm_result.h"
 
 #include <aacdecoder_lib.h>
@@ -10,15 +11,11 @@
 #include "externals/aacdec/fdk-aac/libAACdec/src/aacdecoder.h"
 
 #include <algorithm> // std::transform
+#include <cstring>
 #include <iterator>  // std::back_inserter
 #include <limits>
 
 namespace Libraries::Ajm {
-
-std::span<const s16> AjmAacDecoder::GetOuputPcm(u32 skipped_pcm, u32 max_pcm) const {
-    const auto pcm_data = std::span(m_pcm_buffer).subspan(skipped_pcm);
-    return pcm_data.subspan(0, std::min<u32>(pcm_data.size(), max_pcm));
-}
 
 template <>
 size_t AjmAacDecoder::WriteOutputSamples<float>(SparseOutputBuffer& out, std::span<const s16> pcm) {
@@ -35,7 +32,7 @@ size_t AjmAacDecoder::WriteOutputSamples<float>(SparseOutputBuffer& out, std::sp
 }
 
 AjmAacDecoder::AjmAacDecoder(AjmFormatEncoding format, AjmAacCodecFlags flags, u32 channels)
-    : m_format(format), m_flags(flags), m_channels(channels), m_pcm_buffer(1024 * 8),
+    : m_format(format), m_flags(flags), m_channels(channels), m_pcm_buffer(2048 * 8),
       m_skip_frames(True(flags & AjmAacCodecFlags::EnableNondelayOutput) ? 0 : 2) {
     m_resample_buffer.reserve(m_pcm_buffer.size());
 }
@@ -62,14 +59,29 @@ static UINT g_freq[] = {
 };
 
 void AjmAacDecoder::Reset() {
+    if (m_decoder) {
+        aacDecoder_Close(m_decoder);
+        m_decoder = nullptr;
+    }
     if (!m_init_params) {
         return;
     }
-    if (m_decoder) {
-        aacDecoder_Close(m_decoder);
+    if ((m_init_params->config_type != ConfigType::ADTS &&
+         m_init_params->config_type != ConfigType::RAW) ||
+        (m_init_params->config_type == ConfigType::RAW &&
+         m_init_params->sampling_freq_type >= std::size(g_freq)) ||
+        m_channels > 8 ||
+        (m_format != AjmFormatEncoding::S16 && m_format != AjmFormatEncoding::S32 &&
+         m_format != AjmFormatEncoding::Float)) {
+        LOG_ERROR(Lib_Ajm, "Invalid AAC decoder configuration");
+        return;
     }
 
     m_decoder = aacDecoder_Open(TransportTypeFromConfigType(m_init_params->config_type), 1);
+    if (!m_decoder) {
+        LOG_ERROR(Lib_Ajm, "AAC decoder allocation failed");
+        return;
+    }
     if (m_init_params->config_type == ConfigType::RAW) {
         // Manually configure the decoder
         // Things may be incorrect due to limited documentation
@@ -102,20 +114,36 @@ void AjmAacDecoder::Reset() {
         }
 
         UCHAR changed = 1;
-        CAacDecoder_Init(m_decoder, &asc, AC_CM_ALLOC_MEM, &changed);
+        const auto status = CAacDecoder_Init(m_decoder, &asc, AC_CM_ALLOC_MEM, &changed);
+        if (status != AAC_DEC_OK) {
+            LOG_ERROR(Lib_Ajm, "AAC RAW configuration failed: {:#x}", static_cast<u32>(status));
+            aacDecoder_Close(m_decoder);
+            m_decoder = nullptr;
+            return;
+        }
     }
     m_skip_frames = True(m_flags & AjmAacCodecFlags::EnableNondelayOutput) ? 0 : 2;
 }
 
 void AjmAacDecoder::Initialize(const void* buffer, u32 buffer_size) {
-    ASSERT(buffer_size == 8);
-    m_init_params = *reinterpret_cast<const InitializeParameters*>(buffer);
+    m_init_params.reset();
+    if (buffer && buffer_size == sizeof(InitializeParameters)) {
+        InitializeParameters params{};
+        std::memcpy(&params, buffer, sizeof(params));
+        m_init_params = params;
+    } else {
+        LOG_ERROR(Lib_Ajm, "Invalid AAC initialization parameters");
+    }
     Reset();
 }
 
 void AjmAacDecoder::GetInfo(void* out_info) const {
-    const auto* const info = aacDecoder_GetStreamInfo(m_decoder);
+    const auto* const info = m_decoder ? aacDecoder_GetStreamInfo(m_decoder) : nullptr;
     auto* codec_info = reinterpret_cast<AjmSidebandDecM4aacCodecInfo*>(out_info);
+    if (!info) {
+        *codec_info = {};
+        return;
+    }
     *codec_info = {
         .heaac = info->aot == AOT_SBR || info->aot == AOT_PS || info->extAot == AOT_SBR ||
                  info->extAot == AOT_PS,
@@ -123,13 +151,16 @@ void AjmAacDecoder::GetInfo(void* out_info) const {
 }
 
 AjmSidebandFormat AjmAacDecoder::GetFormat() const {
-    const auto* const info = aacDecoder_GetStreamInfo(m_decoder);
+    const auto* const info = m_decoder ? aacDecoder_GetStreamInfo(m_decoder) : nullptr;
+    if (!info || info->numChannels <= 0 || info->numChannels > 8) {
+        return {.sample_encoding = m_format};
+    }
     return {
         .num_channels = static_cast<u32>(info->numChannels),
         .channel_mask = GetChannelMask(info->numChannels),
-        .sampl_freq = static_cast<u32>(info->sampleRate),
+        .sampl_freq = static_cast<u32>(std::max(info->sampleRate, 0)),
         .sample_encoding = m_format,
-        .bitrate = static_cast<u32>(info->bitRate),
+        .bitrate = static_cast<u32>(std::max(info->bitRate, 0)),
     };
 }
 
@@ -138,29 +169,44 @@ u32 AjmAacDecoder::GetMinimumInputSize() const {
 }
 
 u32 AjmAacDecoder::GetNextFrameSize(const AjmInstanceGapless& gapless) const {
-    const auto* const info = aacDecoder_GetStreamInfo(m_decoder);
-    if (info->aacSamplesPerFrame <= 0) {
+    const auto* const info = m_decoder ? aacDecoder_GetStreamInfo(m_decoder) : nullptr;
+    if (!info || m_skip_frames != 0) {
         return 0;
     }
-    const auto skip_samples = std::min<u32>(gapless.current.skip_samples, info->frameSize);
-    const auto samples =
-        gapless.init.total_samples != 0
-            ? std::min<u32>(gapless.current.total_samples, info->frameSize - skip_samples)
-            : info->frameSize - skip_samples;
-    return samples * info->numChannels * GetPCMSize(m_format);
+    const auto remaining = gapless.init.total_samples != 0
+        ? std::optional<u32>{gapless.current.total_samples} : std::nullopt;
+    const auto pcm = GetAacPcmRange(info->frameSize, info->numChannels,
+                                    gapless.current.skip_samples, remaining, m_pcm_buffer.size());
+    return pcm ? static_cast<u32>(pcm->count * GetPCMSize(m_format)) : 0;
 }
 
 DecoderResult AjmAacDecoder::ProcessData(std::span<u8>& input, SparseOutputBuffer& output,
                                          AjmInstanceGapless& gapless) {
     DecoderResult result{};
+    if (!m_decoder) {
+        result.result = ORBIS_AJM_RESULT_NOT_INITIALIZED;
+        return result;
+    }
+    if (input.empty()) {
+        result.result = ORBIS_AJM_RESULT_PARTIAL_INPUT;
+        return result;
+    }
+    if (input.size() > std::numeric_limits<UINT>::max()) {
+        result.result = ORBIS_AJM_RESULT_INVALID_PARAMETER;
+        return result;
+    }
 
-    // Discard the previous contents of the internal buffer and replace them with new ones
-    aacDecoder_SetParam(m_decoder, AAC_TPDEC_CLEAR_BUFFER, 1);
+    // Discard the previous contents of the internal buffer and replace them with new ones.
+    auto ret = aacDecoder_SetParam(m_decoder, AAC_TPDEC_CLEAR_BUFFER, 1);
     UCHAR* buffers[] = {input.data()};
     const UINT sizes[] = {static_cast<UINT>(input.size())};
     UINT valid = sizes[0];
-    aacDecoder_Fill(m_decoder, buffers, sizes, &valid);
-    auto ret = aacDecoder_DecodeFrame(m_decoder, m_pcm_buffer.data(), m_pcm_buffer.size(), 0);
+    if (ret == AAC_DEC_OK) {
+        ret = aacDecoder_Fill(m_decoder, buffers, sizes, &valid);
+    }
+    if (ret == AAC_DEC_OK) {
+        ret = aacDecoder_DecodeFrame(m_decoder, m_pcm_buffer.data(), m_pcm_buffer.size(), 0);
+    }
 
     switch (ret) {
     case AAC_DEC_OK:
@@ -176,34 +222,42 @@ DecoderResult AjmAacDecoder::ProcessData(std::span<u8>& input, SparseOutputBuffe
     }
 
     const auto* const info = aacDecoder_GetStreamInfo(m_decoder);
-    auto bytes_used = info->numTotalBytes;
+    const auto remaining = gapless.init.total_samples != 0
+        ? std::optional<u32>{gapless.current.total_samples} : std::nullopt;
+    const auto pcm_range = info
+        ? GetAacPcmRange(info->frameSize, info->numChannels, gapless.current.skip_samples,
+                         remaining, m_pcm_buffer.size())
+        : std::nullopt;
+    if (!pcm_range || info->numTotalBytes == 0 || info->numTotalBytes > input.size()) {
+        LOG_ERROR(Lib_Ajm, "Invalid AAC decoder output size or input consumption");
+        result.result = ORBIS_AJM_RESULT_CODEC_ERROR | ORBIS_AJM_RESULT_FATAL;
+        return result;
+    }
 
     result.frames_decoded += 1;
-    input = input.subspan(bytes_used);
+    input = input.subspan(info->numTotalBytes);
 
     if (m_skip_frames > 0) {
         --m_skip_frames;
         return result;
     }
 
-    u32 skip_samples = 0;
-    if (gapless.current.skip_samples > 0) {
-        skip_samples = std::min<u16>(info->frameSize, gapless.current.skip_samples);
-        gapless.current.skip_samples -= skip_samples;
-    }
-
-    const auto max_samples =
-        gapless.init.total_samples != 0 ? gapless.current.total_samples : info->aacSamplesPerFrame;
-
+    gapless.current.skip_samples -= pcm_range->skipped_frames;
     size_t pcm_written = 0;
-    auto pcm = GetOuputPcm(skip_samples * info->numChannels, max_samples * info->numChannels);
+    const auto pcm = std::span<const s16>{m_pcm_buffer}.subspan(pcm_range->offset,
+                                                               pcm_range->count);
     switch (m_format) {
     case AjmFormatEncoding::S16:
         pcm_written = output.Write(pcm);
         break;
-    case AjmFormatEncoding::S32:
-        UNREACHABLE_MSG("NOT IMPLEMENTED");
+    case AjmFormatEncoding::S32: {
+        std::vector<s32> pcm32;
+        pcm32.reserve(pcm.size());
+        std::transform(pcm.begin(), pcm.end(), std::back_inserter(pcm32),
+                       [](s16 sample) { return s32(sample) * 65536; });
+        pcm_written = output.Write(std::span(pcm32));
         break;
+    }
     case AjmFormatEncoding::Float:
         pcm_written = WriteOutputSamples<float>(output, pcm);
         break;

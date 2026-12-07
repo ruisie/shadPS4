@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <future>
+#include <tuple>
 #include <ranges>
 
 #include "common/hash.h"
@@ -126,7 +128,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
         info.hw.gs.output_vertices = regs.vgt_gs_max_vert_out;
         info.hw.gs.num_invocations =
             regs.vgt_gs_instance_cnt.IsEnabled() ? regs.vgt_gs_instance_cnt.count : 1;
-        if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHsEsGs) {
+        if (regs.stage_enable.Stages() == AmdGpu::ShaderStageEnable::LsHsEsGs) {
             info.hw.gs.in_primitive = [&]() {
                 switch (regs.tess_config.topology) {
                 case AmdGpu::TessellationTopology::Point:
@@ -292,6 +294,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                                      cs_pgm.num_thread_z.full};
         info.hw.cs.tgid_enable = {cs_pgm.IsTgidEnabled(0), cs_pgm.IsTgidEnabled(1),
                                   cs_pgm.IsTgidEnabled(2)};
+        info.hw.cs.tg_size_en = cs_pgm.settings.tg_size_enable;
         info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
         break;
     }
@@ -314,12 +317,15 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
         info.sw.tcs.num_threads = regs.ls_hs_config.hs_output_control_points;
         info.sw.tcs.tess_type = regs.tess_config.type;
         info.sw.tcs.offchip_lds_enable = regs.hs_program.settings.oc_lds_en;
+        info.sw.tcs.dynamic_hs = regs.stage_enable.dynamic_hs;
         break;
     }
     case SwStage::TessellationEval: {
         info.sw.tes.tess_type = regs.tess_config.type;
         info.sw.tes.tess_topology = regs.tess_config.topology;
         info.sw.tes.tess_partitioning = regs.tess_config.partitioning;
+        info.sw.tes.offchip_lds_enable =
+            (stage == HwStage::Vertex ? regs.vs_program : regs.es_program).settings.oc_lds_en;
         break;
     }
     default:
@@ -365,6 +371,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .support_fp64_signed_zero_inf_nan_preserve =
             bool(vk12_props.shaderSignedZeroInfNanPreserveFloat64),
         .supports_image_load_store_lod = instance_.IsImageLoadStoreLodSupported(),
+        .supports_image_min_lod = instance_.IsShaderResourceMinLodSupported(),
         .supports_native_cube_calc = instance_.IsAmdGcnShaderSupported(),
         .supports_trinary_minmax = instance_.IsAmdShaderTrinaryMinMaxSupported(),
         .supports_buffer_fp32_atomic_min_max =
@@ -379,6 +386,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_amd_shader_explicit_vertex_parameter =
             instance_.IsAmdShaderExplicitVertexParameterSupported(),
         .supports_fragment_shader_barycentric = instance_.IsFragmentShaderBarycentricSupported(),
+        .supports_fragment_quad_control = instance_.IsFragmentQuadControlSupported(),
         .supports_shader_subgroup_clock = instance_.IsShaderSubgroupClockSupported(),
         .needs_manual_interpolation = instance.IsFragmentShaderBarycentricSupported() &&
                                       instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
@@ -390,13 +398,26 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),
         .support_bda = instance_.IsBufferDeviceAddressSupported(),
+        .direct_memory_access_enabled = EmulatorSettings.IsDirectMemoryAccessEnabled(),
+        .force_compute_wave64 = instance.IsSubgroupSize64Supported(),
+        .supports_compute_subgroup_arithmetic = instance.IsComputeSubgroupArithmeticSupported(),
+        .supports_fragment_subgroup_arithmetic = instance.IsFragmentSubgroupArithmeticSupported(),
+        .supports_vertex_subgroup_arithmetic = instance.IsVertexSubgroupArithmeticSupported(),
+        .supports_tess_control_subgroup_arithmetic =
+            instance.IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits::eTessellationControl),
+        .supports_tess_eval_subgroup_arithmetic =
+            instance.IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits::eTessellationEvaluation),
+        .supports_geometry_subgroup_arithmetic =
+            instance.IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits::eGeometry),
+        .supports_fragment_stores_and_atomics = instance.IsFragmentStoresAndAtomicsSupported(),
+        .supports_vertex_pipeline_stores_and_atomics =
+            instance.IsVertexPipelineStoresAndAtomicsSupported(),
     };
-    WarmUp();
-
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    WarmUp();
 }
 
 PipelineCache::~PipelineCache() = default;
@@ -559,6 +580,7 @@ bool PipelineCache::RefreshGraphicsStages() {
     fetch_shader = nullptr;
 
     Shader::Backend::Bindings binding{};
+    bool stage_failed = false;
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -578,82 +600,185 @@ bool PipelineCache::RefreshGraphicsStages() {
         const auto params = AmdGpu::GetParams(*pgm);
         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
             GetProgram(stage_in, stage_out, params, binding);
-        return true;
+        const bool valid = infos[stage_out_idx] && bool(modules[stage_out_idx]);
+        stage_failed |= !valid;
+        return valid;
     };
 
     infos.fill(nullptr);
     modules.fill(nullptr);
 
-    bind_stage(HwStage::Fragment, SwStage::Fragment);
+    // Guest-memory discovery remains on the command processor. Once descriptors
+    // are flattened, finish the fragment IR passes and SPIR-V emission on an
+    // independent worker while preparing the vertex shader. The vertex backend
+    // still starts at the actual ending descriptor binding of the fragment.
+    bool parallel_vs_fs = false;
+    if (regs.stage_enable.Stages() == AmdGpu::ShaderStageEnable::VgtStages::Vs &&
+        regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Fragment)) &&
+        regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Vertex))) {
+        const auto* fs = regs.ProgramForStage(static_cast<u32>(HwStage::Fragment));
+        const auto* vs = regs.ProgramForStage(static_cast<u32>(HwStage::Vertex));
+        if (fs && vs && fs->Address<u32*>() && vs->Address<u32*>()) {
+            const auto params = AmdGpu::GetParams(*fs);
+            const auto vertex_params = AmdGpu::GetParams(*vs);
+            if (params.hash != vertex_params.hash && !program_cache.contains(params.hash) &&
+                !program_cache.contains(vertex_params.hash)) {
+                auto fragment = std::make_unique<Shader::Info>(HwStage::Fragment, SwStage::Fragment, params);
+                auto vertex = std::make_unique<Shader::Info>(HwStage::Vertex, SwStage::Vertex, vertex_params);
+                auto fragment_runtime = BuildRuntimeInfo(HwStage::Fragment, SwStage::Fragment);
+                auto vertex_runtime = BuildRuntimeInfo(HwStage::Vertex, SwStage::Vertex);
+                auto fragment_pools = std::make_unique<Shader::Pools>();
+                LOG_INFO(Render_Vulkan, "Compiling fragment and vertex shaders {:#x}, {:#x}",
+                         params.hash, vertex_params.hash);
+                DumpShader(params.code, params.hash, HwStage::Fragment, 0, "bin");
+                DumpShader(vertex_params.code, vertex_params.hash, HwStage::Vertex, 0, "bin");
+                // Decode only from an owned snapshot on the worker. Resource discovery
+                // and guest-memory reads stay on the submitting thread.
+                const auto vertex_payload = vertex_params.binary.empty()
+                                                ? vertex_params.code : vertex_params.binary;
+                std::vector<u32> vertex_binary(vertex_payload.begin(), vertex_payload.end());
+                auto vertex_decode = std::async(std::launch::async | std::launch::deferred,
+                    [binary = std::move(vertex_binary), count = vertex_params.code.size(),
+                     &info = *vertex]() {
+                        const std::span<const u32> payload{binary};
+                        return Shader::DecodeProgram(payload.first(count), info, payload);
+                    });
+                auto prepared = Shader::PrepareProgram(params.code, *fragment_pools, *fragment,
+                                                        fragment_runtime, profile, params.binary);
+                auto vertex_prepared = vertex_decode.get();
+                const auto start = binding;
+                auto job = std::async(std::launch::async | std::launch::deferred,
+                    [this, prepared = std::move(prepared), &fragment_pools,
+                     runtime = fragment_runtime, start]() mutable {
+                        auto actual = start;
+                        auto ir = Shader::FinishProgram(*prepared, *fragment_pools, runtime, profile);
+                        std::vector<u32> spv;
+                        if (!ir.info.translation_failed) {
+                            spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, ir, actual);
+                        }
+                        return std::tuple{std::move(spv), runtime, actual};
+                    });
+                // Both stages own independent IR and descriptors. No guest pointers
+                // are dereferenced by the worker; only this thread runs preparation.
+                Shader::PrepareDecodedProgram(*vertex_prepared, pools, vertex_runtime, profile);
+                auto [fragment_spv, final_runtime, fragment_end] = job.get();
+                binding = fragment_end;
+                const auto vertex_start = binding;
+                auto vertex_ir = Shader::FinishProgram(*vertex_prepared, pools, vertex_runtime, profile);
+                if (fragment_spv.empty() || vertex_ir.info.translation_failed) {
+                    return false;
+                }
+                auto vertex_spv = Shader::Backend::SPIRV::EmitSPIRV(
+                    profile, vertex_runtime, vertex_ir, binding);
 
-    const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
-    key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
-    key.num_color_attachments = std::bit_width(key.mrt_mask);
-
-    switch (regs.stage_enable.raw) {
-    case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
-        if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
-            return false;
+                const auto publish = [&](std::unique_ptr<Shader::Info>& info,
+                                         const Shader::ShaderParams& p,
+                                         const Shader::RuntimeInfo& runtime,
+                                         Shader::Backend::Bindings begin, std::vector<u32> spv) {
+                    const auto module = FinalizeModule(*info, p.code, 0, std::move(spv));
+                    if (!module) {
+                        return false;
+                    }
+                    auto spec = Shader::StageSpecialization(*info, runtime, profile, begin);
+                    const auto perm_hash = HashCombine(p.hash, 0);
+                    RegisterShaderMeta(*info, spec.fetch_shader_data, spec, perm_hash, 0);
+                    auto program = std::make_unique<Program>();
+                    const auto stage = static_cast<u32>(info->sw_stage);
+                    infos[stage] = info.get();
+                    modules[stage] = module;
+                    key.stage_hashes[stage] = perm_hash;
+                    program->AddPermut(module, std::move(info), std::move(spec));
+                    if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
+                        fetch_shader = &fetch;
+                    }
+                    program_cache.try_emplace(p.hash, std::move(program));
+                    return true;
+                };
+                key.mrt_mask = fragment->mrt_mask;
+                key.num_color_attachments = std::bit_width(key.mrt_mask);
+                if (!publish(fragment, params, final_runtime, start, std::move(fragment_spv)) ||
+                    !publish(vertex, vertex_params, vertex_runtime, vertex_start, std::move(vertex_spv))) {
+                    return false;
+                }
+                parallel_vs_fs = true;
+            }
         }
-        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
-            return false;
-        }
-        if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
-            return false;
-        }
-        break;
-    case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
-        if (!instance.IsTessellationSupported()) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
-            return false;
-        }
-        break;
-    case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
-        if (!instance.IsTessellationSupported()) {
-            return false;
-        }
-        if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
-            return false;
-        }
-        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
-            return false;
-        }
-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
-            return false;
-        }
-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
-            return false;
-        }
-        break;
-    case AmdGpu::ShaderStageEnable::VgtStages::Vs:
-        bind_stage(HwStage::Vertex, SwStage::Vertex);
-        break;
-    default:
-        LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
-        return false;
     }
 
+    if (!parallel_vs_fs) {
+        bind_stage(HwStage::Fragment, SwStage::Fragment);
+        const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
+        key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
+        key.num_color_attachments = std::bit_width(key.mrt_mask);
+
+        switch (regs.stage_enable.Stages()) {
+        case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
+            if (!instance.IsGeometryStageSupported()) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+                return false;
+            }
+            if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+                return false;
+            }
+            if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+                return false;
+            }
+            break;
+        case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
+            if (!instance.IsTessellationSupported()) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+                return false;
+            }
+            break;
+        case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
+            if (!instance.IsTessellationSupported()) {
+                return false;
+            }
+            if (!instance.IsGeometryStageSupported()) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+                return false;
+            }
+            if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+                LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+                return false;
+            }
+            if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+                return false;
+            }
+            if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+                return false;
+            }
+            break;
+        case AmdGpu::ShaderStageEnable::VgtStages::Vs:
+            bind_stage(HwStage::Vertex, SwStage::Vertex);
+            break;
+        default:
+            LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
+            return false;
+        }
+    }
+
+    if (stage_failed || !infos[static_cast<u32>(SwStage::Vertex)]) {
+        return false;
+    }
     const auto* vs_info = infos[static_cast<u32>(SwStage::Vertex)];
     if (vs_info && fetch_shader && !instance.IsVertexInputDynamicState()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
@@ -678,18 +803,29 @@ bool PipelineCache::RefreshComputeKey() {
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(infos[0], modules[0], compute_key.value) =
         GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
-    return true;
+    return infos[0] && bool(modules[0]);
 }
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding) {
+                                              Shader::Backend::Bindings& binding,
+                                              std::span<const u32> binary) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const auto shader_profile = info.hw_stage == HwStage::Compute ? profile.ForCompute() : profile;
+    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, shader_profile, binary);
+    if (info.translation_failed) {
+        LOG_ERROR(Render_Vulkan, "Skipping unsupported {} shader {:#x}", info.hw_stage, info.pgm_hash);
+        return {};
+    }
+    auto spv = Shader::Backend::SPIRV::EmitSPIRV(shader_profile, runtime_info, ir_program, binding);
+    return FinalizeModule(info, code, perm_idx, std::move(spv));
+}
+
+vk::ShaderModule PipelineCache::FinalizeModule(Shader::Info& info, std::span<const u32> code,
+                                               size_t perm_idx, std::vector<u32> spv) {
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -703,14 +839,16 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         module = CompileSPV(spv, instance.GetDevice());
     }
 
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
-
+    if (!module) {
+        return {};
+    }
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
+    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     return module;
 }
 
@@ -718,69 +856,98 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(hw_stage, sw_stage);
+    const auto shader_profile = hw_stage == HwStage::Compute ? profile.ForCompute() : profile;
     auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
     if (new_program) {
-        it_pgm.value() = std::make_unique<Program>(hw_stage, sw_stage, params);
-        auto& program = it_pgm.value();
-        auto start = binding;
-        const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
-        auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, start);
-        const auto perm_hash = HashCombine(params.hash, 0);
-
-        RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
-        program->AddPermut(module, std::move(spec));
-        if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
+        it_pgm.value() = std::make_unique<Program>();
+    }
+    auto& program = *it_pgm.value();
+    // Rebuild the candidate specialization using that permutation's own SRT
+    // and resource layout. A different permutation may discover different
+    // descriptors or require different auxiliary buffers.
+    for (size_t index = 0; index < program.modules.size(); ++index) {
+        auto& candidate = program.modules[index];
+        if (!candidate.module || !candidate.info ||
+            candidate.info->hw_stage != hw_stage || candidate.info->sw_stage != sw_stage) {
+            continue;
+        }
+        // Reject incompatible runtime state before executing its SRT walker.
+        // Tessellation constants need to be read to complete the comparison.
+        if (sw_stage != SwStage::TessellationControl &&
+            sw_stage != SwStage::TessellationEval &&
+            candidate.spec.runtime_info != runtime_info) {
+            continue;
+        }
+        auto& info = *candidate.info;
+        info.pgm_base = params.Base();
+        info.user_data = params.user_data;
+        info.RefreshFlatBuf();
+        const auto spec = Shader::StageSpecialization(info, runtime_info, shader_profile, binding);
+        if (candidate.spec != spec) {
+            continue;
+        }
+        info.AddBindings(binding);
+        if (auto& fetch = candidate.spec.fetch_shader_data; !fetch.Empty()) {
             fetch_shader = &fetch;
         }
-        return std::make_tuple(&program->info, module, perm_hash);
+        return {&info, candidate.module, HashCombine(params.hash, index)};
     }
 
-    auto& program = it_pgm.value();
-    auto& info = program->info;
-    info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
-    info.user_data = params.user_data;
-    info.RefreshFlatBuf();
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-
-    size_t perm_idx = program->modules.size();
-    u64 perm_hash = HashCombine(params.hash, perm_idx);
-
-    vk::ShaderModule module{};
-
-    const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-    if (it == program->modules.end()) {
-        auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
-
-        RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
-        program->AddPermut(module, std::move(spec));
-    } else {
-        info.AddBindings(binding);
-        module = it->module;
-        perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = HashCombine(params.hash, perm_idx);
+    const size_t perm_idx = program.modules.size();
+    const auto start = binding;
+    auto info = std::make_unique<Shader::Info>(hw_stage, sw_stage, params);
+    const auto module = CompileModule(*info, runtime_info, params.code, perm_idx, binding, params.binary);
+    if (!module) {
+        binding = start;
+        return {};
     }
-    if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
+    auto spec = Shader::StageSpecialization(*info, runtime_info, shader_profile, start);
+    const auto perm_hash = HashCombine(params.hash, perm_idx);
+    RegisterShaderMeta(*info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+    program.AddPermut(module, std::move(info), std::move(spec));
+    auto& inserted = program.modules.back();
+    if (auto& fetch = inserted.spec.fetch_shader_data; !fetch.Empty()) {
         fetch_shader = &fetch;
     }
-    return std::make_tuple(&program->info, module, perm_hash);
+    return {inserted.info.get(), module, perm_hash};
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    // Debug UI can request replacement from the presentation thread. Only
+    // the GPU command processor may mutate draw scheduler state or caches.
+    if (std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+        std::optional<vk::ShaderModule> result;
+        liverpool->SendCommand<true>([&] { result = ReplaceShader(module, spv_code); });
+        return result;
+    }
+    // Vulkan shader modules must outlive all in-flight pipeline creations.
+    for (const auto& [_, pipeline] : graphics_pipelines) {
+        pipeline->WaitForCreation();
+    }
+    for (const auto& [_, pipeline] : compute_pipelines) {
+        pipeline->WaitForCreation();
+    }
+    scheduler.Finish();
+    scheduler.InvalidateBoundPipelines();
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
+                const auto replacement = CompileSPV(spv_code, d);
+                if (!replacement) {
+                    return std::nullopt;
+                }
                 d.destroyShaderModule(m.module);
-                m.module = CompileSPV(spv_code, d);
+                m.module = replacement;
                 new_module = m.module;
             }
         }
     }
-    if (module_related_pipelines.contains(module)) {
-        auto& pipeline_keys = module_related_pipelines[module];
+    if (new_module && module_related_pipelines.contains(module)) {
+        auto pipeline_keys = std::move(module_related_pipelines[module]);
+        module_related_pipelines.erase(module);
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
@@ -790,6 +957,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                 compute_pipelines.erase(compute_key);
             }
         }
+        // Newly rebuilt pipelines will register under the replacement module.
     }
     return new_module;
 }

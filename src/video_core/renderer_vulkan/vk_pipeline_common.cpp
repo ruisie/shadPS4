@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <semaphore>
+#include <system_error>
 #include <boost/container/static_vector.hpp>
 
 #include "shader_recompiler/resource.h"
@@ -17,7 +19,51 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
     : instance{instance_}, scheduler{scheduler_}, desc_heap{desc_heap_}, profile{profile_},
       is_compute{is_compute_} {}
 
-Pipeline::~Pipeline() = default;
+namespace {
+std::counting_semaphore<4> creation_slots{4};
+struct CreationSlot {
+    ~CreationSlot() {
+        creation_slots.release();
+    }
+};
+} // namespace
+
+Pipeline::~Pipeline() {
+    WaitForCreation();
+}
+
+void Pipeline::StartCreation(std::function<vk::UniquePipeline()> create, bool preloading) {
+    // Warm-up already runs in a bounded worker set. Runtime jobs overlap only the
+    // preparation of the current command; no missing pipeline can skip a draw.
+    if (preloading || !creation_slots.try_acquire()) {
+        pipeline = create();
+        return;
+    }
+    try {
+        pending_creation = std::async(std::launch::async, [create] {
+            CreationSlot slot;
+            return create();
+        });
+    } catch (const std::system_error&) {
+        creation_slots.release();
+        pipeline = create();
+    } catch (...) {
+        creation_slots.release();
+        throw;
+    }
+}
+
+void Pipeline::WaitForCreation() const noexcept {
+    std::scoped_lock lock{creation_mutex};
+    if (pending_creation.valid()) {
+        pipeline = pending_creation.get();
+    }
+}
+
+vk::Pipeline Pipeline::Handle() const noexcept {
+    WaitForCreation();
+    return *pipeline;
+}
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,
                              const Shader::PushData& push_data) const {

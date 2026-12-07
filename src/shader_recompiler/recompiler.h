@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <memory>
+#include <optional>
 #include "common/object_pool.h"
+#include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
 
@@ -27,8 +30,30 @@ struct Pools {
     }
 };
 
+// The frontend and resource discovery may read guest memory. The prepared
+// result owns its CFG and decoded instructions, and the subsequent IR passes
+// need only this state and the already-flattened descriptors.
+struct PreparedProgram {
+    explicit PreparedProgram(Info& info) : program{info} {}
+    IR::Program program;
+    Common::ObjectPool<Gcn::Block> gcn_blocks{64};
+    std::optional<Gcn::CFG> cfg;
+};
+
+[[nodiscard]] std::unique_ptr<PreparedProgram> DecodeProgram(
+    std::span<const u32> code, Info& info, std::span<const u32> binary = {});
+void PrepareDecodedProgram(PreparedProgram& prepared, Pools& pools,
+                           RuntimeInfo& runtime_info, const Profile& profile);
+
+[[nodiscard]] std::unique_ptr<PreparedProgram> PrepareProgram(
+    const std::span<const u32>& code, Pools& pools, Info& info,
+    RuntimeInfo& runtime_info, const Profile& profile, std::span<const u32> binary = {});
+[[nodiscard]] IR::Program FinishProgram(PreparedProgram& prepared, Pools& pools,
+                                        RuntimeInfo& runtime_info, const Profile& profile);
+
 [[nodiscard]] IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools,
                                            Info& info, RuntimeInfo& runtime_info,
-                                           const Profile& profile);
+                                           const Profile& profile,
+                                           std::span<const u32> binary = {});
 
 } // namespace Shader

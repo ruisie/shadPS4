@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+Integration build requested for 6865b5cee4e543658f4518e8828d3c44ed11d234
+Retry the existing Build and Release workflow after enabling Actions.
+
+Windows build retry for 14854aeaf27b27ba823e4e3fd5d4a8970296e4db

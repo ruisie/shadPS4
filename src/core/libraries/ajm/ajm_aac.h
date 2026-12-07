@@ -54,7 +54,6 @@ private:
 
     template <class T>
     size_t WriteOutputSamples(SparseOutputBuffer& output, std::span<const s16> pcm);
-    std::span<const s16> GetOuputPcm(u32 skipped_pcm, u32 max_pcm) const;
 
     const AjmFormatEncoding m_format;
     const AjmAacCodecFlags m_flags;

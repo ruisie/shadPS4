@@ -37,6 +37,14 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::BufferAtomicIAdd32:
     case IR::Opcode::BufferAtomicIAdd64:
+    case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicAnd64:
+    case IR::Opcode::BufferAtomicOr64:
+    case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicCmpSwap64:
+    case IR::Opcode::BufferAtomicRSub64:
+    case IR::Opcode::BufferAtomicMaskOr64:
+    case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicISub32:
     case IR::Opcode::BufferAtomicSMin32:
     case IR::Opcode::BufferAtomicSMin64:
@@ -49,10 +57,14 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicUMax64:
     case IR::Opcode::BufferAtomicFMax32:
     case IR::Opcode::BufferAtomicInc32:
+    case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec32:
+    case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicAnd32:
     case IR::Opcode::BufferAtomicOr32:
     case IR::Opcode::BufferAtomicXor32:
+    case IR::Opcode::BufferAtomicRSub32:
+    case IR::Opcode::BufferAtomicMaskOr32:
     case IR::Opcode::BufferAtomicSwap32:
     case IR::Opcode::BufferAtomicCmpSwap32:
     case IR::Opcode::BufferAtomicFCmpSwap32:
@@ -86,10 +98,13 @@ inline bool IsDataRingInstruction(const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::DataAppend:
     case IR::Opcode::DataConsume:
+    case IR::Opcode::SerialOrderedCount:
         return true;
+    case IR::Opcode::LoadSharedU8:
     case IR::Opcode::LoadSharedU16:
     case IR::Opcode::LoadSharedU32:
     case IR::Opcode::LoadSharedU64:
+    case IR::Opcode::WriteSharedU8:
     case IR::Opcode::WriteSharedU16:
     case IR::Opcode::WriteSharedU32:
     case IR::Opcode::WriteSharedU64:
@@ -117,7 +132,13 @@ inline bool IsDataRingInstruction(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicInc64:
     case IR::Opcode::SharedAtomicDec32:
     case IR::Opcode::SharedAtomicDec64:
+    case IR::Opcode::SharedAtomicRSub32:
+    case IR::Opcode::SharedAtomicMaskOr32:
+    case IR::Opcode::SharedAtomicSwap32:
     case IR::Opcode::SharedAtomicCmpSwap32:
+    case IR::Opcode::SharedAtomicRSub64:
+    case IR::Opcode::SharedAtomicMaskOr64:
+    case IR::Opcode::SharedAtomicSwap64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         return inst.Flags<bool>(); // is_gds
     default:
@@ -174,6 +195,7 @@ inline bool IsImageInstruction(const IR::Inst& inst) {
     case IR::Opcode::ImageWrite:
     case IR::Opcode::ImageQueryDimensions:
     case IR::Opcode::ImageQueryLod:
+    case IR::Opcode::ImageQueryLodRaw:
     case IR::Opcode::ImageSampleRaw:
         return true;
     default:

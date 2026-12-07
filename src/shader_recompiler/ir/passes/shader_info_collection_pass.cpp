@@ -21,6 +21,8 @@ static void AddFlatbuf(Info& info) {
 static void RecordSharedMemInfo(Info& info, const IR::Inst& inst, IR::Type type) {
     auto alignment = [&]() {
         switch (type) {
+        case IR::Type::U8:
+            return 1;
         case IR::Type::U16:
             return 2;
         case IR::Type::U32:
@@ -70,6 +72,10 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
         info.uses_patches |= 1U << IR::GenericPatchIndex(patch);
         break;
     }
+    case IR::Opcode::LoadSharedU8:
+    case IR::Opcode::WriteSharedU8:
+        RecordSharedMemInfo(info, inst, IR::Type::U8);
+        break;
     case IR::Opcode::LoadSharedU16:
     case IR::Opcode::WriteSharedU16:
         RecordSharedMemInfo(info, inst, IR::Type::U16);
@@ -87,6 +93,9 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::SharedAtomicAnd32:
     case IR::Opcode::SharedAtomicOr32:
     case IR::Opcode::SharedAtomicXor32:
+    case IR::Opcode::SharedAtomicRSub32:
+    case IR::Opcode::SharedAtomicMaskOr32:
+    case IR::Opcode::SharedAtomicSwap32:
     case IR::Opcode::SharedAtomicCmpSwap32:
         RecordSharedMemInfo(info, inst, IR::Type::U32);
         break;
@@ -101,6 +110,9 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::SharedAtomicAnd64:
     case IR::Opcode::SharedAtomicOr64:
     case IR::Opcode::SharedAtomicXor64:
+    case IR::Opcode::SharedAtomicRSub64:
+    case IR::Opcode::SharedAtomicMaskOr64:
+    case IR::Opcode::SharedAtomicSwap64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         info.uses_shared_int64_atomics = true;
         [[fallthrough]];
@@ -159,6 +171,12 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::ImageWrite:
         info.has_storage_images = true;
         break;
+    case IR::Opcode::FragmentLdsStore:
+        info.uses_group_quad = true;
+        [[fallthrough]];
+    case IR::Opcode::FragmentLdsLoad:
+        info.uses_fragment_lds = true;
+        break;
     case IR::Opcode::QuadBroadcast:
         info.uses_group_quad = true;
         break;
@@ -166,10 +184,29 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::ShuffleXor:
         info.uses_group_shuffle = true;
         break;
-    case IR::Opcode::ReadLane:
     case IR::Opcode::ReadFirstLane:
-    case IR::Opcode::WriteLane:
         info.uses_group_ballot = true;
+        [[fallthrough]];
+    case IR::Opcode::ReadLane:
+        info.uses_group_shuffle = true;
+        break;
+    case IR::Opcode::WriteLane:
+        info.uses_lane_id = true;
+        break;
+    case IR::Opcode::GroupAny:
+        info.uses_group_vote = true;
+        break;
+    case IR::Opcode::GroupIAdd32:
+    case IR::Opcode::GroupSMin32:
+    case IR::Opcode::GroupUMin32:
+    case IR::Opcode::GroupSMax32:
+    case IR::Opcode::GroupUMax32:
+    case IR::Opcode::GroupBitwiseAnd32:
+    case IR::Opcode::GroupBitwiseOr32:
+    case IR::Opcode::GroupBitwiseXor32:
+        if (info.hw_stage != HwStage::Compute || profile.subgroup_size == 64) {
+            info.uses_group_arithmetic = true;
+        }
         break;
     case IR::Opcode::Discard:
     case IR::Opcode::DiscardCond:
@@ -202,11 +239,27 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
         break;
     }
     case IR::Opcode::BufferAtomicIAdd64:
+    case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicAnd64:
+    case IR::Opcode::BufferAtomicOr64:
+    case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicCmpSwap64:
+    case IR::Opcode::BufferAtomicRSub64:
+    case IR::Opcode::BufferAtomicMaskOr64:
+    case IR::Opcode::BufferAtomicSwap64:
+    case IR::Opcode::BufferAtomicInc64:
+    case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicSMax64:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMax64:
     case IR::Opcode::BufferAtomicUMin64:
         info.uses_buffer_int64_atomics = true;
+        break;
+    case IR::Opcode::SerialOrderedCount:
+        // The lowering pass registers scratch and LocalInvocationIndex for
+        // the workgroup path. Native single-wave emission uses ballot.
+        info.uses_group_ballot = true;
+        info.uses_lane_id = true;
         break;
     case IR::Opcode::DataAppend:
     case IR::Opcode::DataConsume:
@@ -233,6 +286,11 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
             info.uses_dma = true;
         }
         break;
+    case IR::Opcode::ReadBufferDma:
+    case IR::Opcode::ReadConstBufferDma:
+        info.readconst_types |= Info::ReadConstType::DynamicBuffer;
+        info.uses_dma = true;
+        break;
     case IR::Opcode::PackUfloat10_11_11:
         info.uses_pack_10_11_11 = true;
         break;
@@ -252,7 +310,19 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !profile.support_bda) {
+    if (info.uses_buffer_int64_atomics && !profile.supports_buffer_int64_atomics) {
+        LOG_WARNING(Render_Recompiler, "Shader {:#x} requires unsupported 64-bit buffer atomics",
+                    info.pgm_hash);
+        info.translation_failed = true;
+    }
+    if (!profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                         info.sw_stage == SwStage::Compute)) {
+        if (info.uses_dma) {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x} requires runtime resource addressing; DMA is disabled or unsupported",
+                        info.pgm_hash);
+            info.translation_failed = true;
+        }
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }

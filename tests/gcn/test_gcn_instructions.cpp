@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <cmath>
 #include <unordered_map>
 #include <utility>
@@ -809,4 +810,27 @@ TEST_F(GcnTest, floor_f64_literal_is_high_dword) {
     ASSERT_TRUE(result_hi.has_value());
     EXPECT_EQ(*result_lo, 0U);
     EXPECT_EQ(*result_hi, 0xc0080000U);
+}
+
+TEST_F(GcnTest, scalar_ff1_b64_scans_all_bits_independent_of_subgroup) {
+    const auto runner = gcn_test::Runner::instance();
+    if (!runner) {
+        GTEST_SKIP() << runner.error().message;
+    }
+    const std::array<u64, 2> insts{
+        SOP1(OpcodeSOP1::S_FF1_I32_B64, SOperand7::S2, SOperand8::S0).Get(),
+        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S2).Get(),
+    };
+    const auto spirv = TranslateToSpirv(std::span<const u64>{insts});
+    for (const auto [mask, expected] : {std::pair{u64{0}, u32{0xffffffffu}},
+                                       std::pair{u64{1}, u32{0}},
+                                       std::pair{u64{1} << 31, u32{31}},
+                                       std::pair{u64{1} << 32, u32{32}},
+                                       std::pair{u64{1} << 63, u32{63}},
+                                       std::pair{(u64{1} << 63) | (u64{1} << 7), u32{7}}}) {
+        const std::array<u32, 4> input{u32(mask), u32(mask >> 32), 0, 0};
+        const auto result = (*runner)->run<u32>(spirv, input);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, expected);
+    }
 }

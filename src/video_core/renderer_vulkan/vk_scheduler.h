@@ -379,6 +379,14 @@ public:
     /// Ends current rendering scope.
     void EndRendering();
 
+    /// Avoid rebinding an unchanged graphics or compute pipeline on this command buffer.
+    void BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline);
+
+    /// External passes that bind directly must invalidate this cache.
+    void InvalidateBoundPipelines() {
+        bound_pipelines.fill(vk::Pipeline{});
+    }
+
     /// Starts a new session.
     void BeginSession();
 
@@ -480,6 +488,7 @@ private:
     std::condition_variable_any priority_pending_ops_cv;
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
+    std::array<vk::Pipeline, 2> bound_pipelines{};
     bool is_rendering = false;
     tracy::VkCtxScope* profiler_scope{};
 };

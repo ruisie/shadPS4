@@ -436,6 +436,7 @@ void GcnDecodeContext::decodeLiteralConstant(InstEncoding encoding, GcnCodeSlice
 void GcnDecodeContext::decodeSubDwordAddressing(InstEncoding encoding, GcnCodeSlice& code) {
     // Find if the instruction contains SDWA (it's legal only as src0)
     if (m_instruction.src[0].field == OperandField::Sdwa) {
+        m_instruction.src[0].sdwa = true;
         m_instruction.src[0].code = code.readu32();
         m_instruction.length += sizeof(u32);
 
@@ -532,14 +533,7 @@ void GcnDecodeContext::decodeDataParallelPrimitive(InstEncoding encoding, GcnCod
             m_instruction.src[1].input_modifier.neg = true;
         }
 
-        auto op = dpp.GetOperation();
-        LOG_ERROR(
-            Render_Recompiler,
-            "unhandled DPP operation: {} ({:#x}), value {}, bc {}, row_mask {:#b}, bank_mask {:#b}",
-            magic_enum::enum_name(op.op), u32(op.op), op.value, bool(dpp.bc), u8(dpp.row_mask),
-            u8(dpp.bank_mask));
-
-        m_instruction.src[0].dpp = op;
+        m_instruction.src[0].dpp = dpp.GetOperation();
     }
 }
 

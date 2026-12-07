@@ -73,55 +73,6 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
 
-    const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
-        .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
-        .pVertexBindingDivisors = sdata.divisors.data(),
-    };
-
-    const vk::PipelineVertexInputStateCreateInfo vertex_input_info = {
-        .pNext = sdata.divisors.empty() ? nullptr : &divisor_state,
-        .vertexBindingDescriptionCount = static_cast<u32>(sdata.vertex_bindings.size()),
-        .pVertexBindingDescriptions = sdata.vertex_bindings.data(),
-        .vertexAttributeDescriptionCount = static_cast<u32>(sdata.vertex_attributes.size()),
-        .pVertexAttributeDescriptions = sdata.vertex_attributes.data(),
-    };
-
-    const auto topology = LiverpoolToVK::PrimitiveType(key.prim_type);
-    const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
-        .topology = topology,
-    };
-
-    const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
-    const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
-    const vk::PipelineTessellationStateCreateInfo tessellation_state = {
-        .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
-    };
-
-    vk::StructureChain raster_chain = {
-        vk::PipelineRasterizationStateCreateInfo{
-            .depthClampEnable = key.depth_clamp_enable &&
-                                (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
-            .rasterizerDiscardEnable = false,
-            .polygonMode = LiverpoolToVK::PolygonMode(key.polygon_mode),
-            .lineWidth = 1.0f,
-        },
-        vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT{
-            .provokingVertexMode = key.provoking_vtx_last == AmdGpu::ProvokingVtxLast::First
-                                       ? vk::ProvokingVertexModeEXT::eFirstVertex
-                                       : vk::ProvokingVertexModeEXT::eLastVertex,
-        },
-        vk::PipelineRasterizationDepthClipStateCreateInfoEXT{
-            .depthClipEnable = key.depth_clip_enable,
-        },
-    };
-
-    if (!instance.IsProvokingVertexSupported()) {
-        raster_chain.unlink<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT>();
-    }
-    if (!instance.IsDepthClipEnableSupported()) {
-        raster_chain.unlink<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
-    }
-
     if (!preloading) {
         const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
         sdata.multisampling = {
@@ -131,298 +82,368 @@ GraphicsPipeline::GraphicsPipeline(
                 fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
         };
     }
-    sdata.multisampling.pSampleMask = &key.sample_mask;
+    sdata.multisampling.pSampleMask = nullptr;
 
-    const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control = {
-        .negativeOneToOne = key.clip_space == AmdGpu::ClipSpace::MinusWToW,
-    };
-
-    const vk::PipelineViewportStateCreateInfo viewport_info = {
-        .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
-    };
-
-    boost::container::static_vector<vk::DynamicState, 32> dynamic_states = {
-        vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
-        vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
-        vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
-        vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
-        vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
-        vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
-        vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
-        vk::DynamicState::eFrontFace,          vk::DynamicState::eRasterizerDiscardEnable,
-        vk::DynamicState::eLineWidth,          vk::DynamicState::ePrimitiveRestartEnable,
-    };
-
-    if (instance.IsDepthBoundsSupported()) {
-        dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
-        dynamic_states.push_back(vk::DynamicState::eDepthBounds);
+    // Snapshot all creation inputs before the command processor can mutate guest state.
+    std::array<vk::ShaderModule, MaxShaderStages> stage_modules{};
+    std::array<bool, MaxShaderStages> present{};
+    std::ranges::copy(modules, stage_modules.begin());
+    for (size_t i = 0; i < present.size(); ++i) {
+        present[i] = infos[i] != nullptr;
     }
-    if (instance.IsDynamicColorWriteMaskSupported()) {
-        dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
-    }
-    if (instance.IsVertexInputDynamicState()) {
-        dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
-    } else if (!sdata.vertex_bindings.empty()) {
-        dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
-    }
-
-    const vk::PipelineDynamicStateCreateInfo dynamic_info = {
-        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
-
-    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
-        shader_stages;
-    auto stage = u32(Shader::SwStage::Vertex);
-    if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eVertex,
-            .module = modules[stage],
-            .pName = "main",
-        });
-    }
-    stage = u32(Shader::SwStage::Geometry);
-    if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eGeometry,
-            .module = modules[stage],
-            .pName = "main",
-        });
-    }
-    stage = u32(Shader::SwStage::TessellationControl);
-    if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = modules[stage],
-            .pName = "main",
-        });
-    } else if (is_rect_list || is_quad_list) {
-        const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
-        if (!preloading) {
-            const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+    const bool needs_tessellation = key.prim_type == AmdGpu::PrimitiveType::RectList ||
+                                    key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    if (!preloading) {
+        const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+        if (needs_tessellation && !present[u32(Shader::SwStage::TessellationControl)]) {
+            const auto type = key.prim_type == AmdGpu::PrimitiveType::QuadList
+                                  ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
             sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
         }
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = CompileSPV(sdata.tcs, instance.GetDevice()),
-            .pName = "main",
-        });
-    }
-    stage = u32(Shader::SwStage::TessellationEval);
-    if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = modules[stage],
-            .pName = "main",
-        });
-    } else if (is_rect_list || is_quad_list) {
-        if (!preloading) {
-            const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+        if (needs_tessellation && !present[u32(Shader::SwStage::TessellationEval)]) {
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                 AuxShaderType::PassthroughTES, fs_info);
         }
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = CompileSPV(sdata.tes, instance.GetDevice()),
-            .pName = "main",
-        });
-    }
-    stage = u32(Shader::SwStage::Fragment);
-    if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = modules[stage],
-            .pName = "main",
-        });
-    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
-        if (!preloading) {
-            const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
-
+        if (!present[u32(Shader::SwStage::Fragment)] && fs_info.clip_distance_emulation) {
+            const auto& vs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs;
             sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
         }
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = CompileSPV(sdata.fragment, instance.GetDevice()),
-            .pName = "main",
-        });
     }
 
-    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
-        .requiredSubgroupSize = 64,
-    };
-    for (auto& stage : shader_stages) {
-        stage.pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr;
-    }
-
-    const auto depth_format =
-        instance.GetSupportedFormat(LiverpoolToVK::DepthFormat(key.z_format, key.stencil_format),
-                                    vk::FormatFeatureFlagBits2::eDepthStencilAttachment);
-    std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats;
-    for (s32 i = 0; i < key.num_color_attachments; ++i) {
-        const auto& col_buf = key.color_buffers[i];
-        const auto format = LiverpoolToVK::SurfaceFormat(AmdGpu::DataFormat(col_buf.data_format),
-                                                         AmdGpu::NumberFormat(col_buf.num_format));
-        const auto color_format =
-            instance.GetSupportedFormat(format, vk::FormatFeatureFlagBits2::eColorAttachment);
-        if (!instance.IsFormatSupported(color_format,
-                                        vk::FormatFeatureFlagBits2::eColorAttachment)) {
-            LOG_WARNING(Render_Vulkan,
-                        "color buffer format {} does not support COLOR_ATTACHMENT_BIT",
-                        vk::to_string(color_format));
-        }
-        color_formats[i] = color_format;
-    }
-
-    std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
-    std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 num_samples) {
-        return num_samples ? LiverpoolToVK::NumSamples(num_samples, instance.GetColorSampleCounts())
-                           : vk::SampleCountFlagBits::e1;
-    });
-    const vk::AttachmentSampleCountInfoAMD mixed_samples = {
-        .colorAttachmentCount = key.num_color_attachments,
-        .pColorAttachmentSamples = color_samples.data(),
-        .depthStencilAttachmentSamples =
-            LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
-    };
-
-    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
-        .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
-        .colorAttachmentCount = key.num_color_attachments,
-        .pColorAttachmentFormats = color_formats.data(),
-        .depthAttachmentFormat = key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid
-                                     ? depth_format
-                                     : vk::Format::eUndefined,
-        .stencilAttachmentFormat = key.stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid
-                                       ? depth_format
-                                       : vk::Format::eUndefined,
-    };
-
-    std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
-    for (u32 i = 0; i < key.num_color_attachments; i++) {
-        const auto& control = key.blend_controls[i];
-
-        const auto src_color = LiverpoolToVK::BlendFactor(control.color_src_factor);
-        const auto dst_color = LiverpoolToVK::BlendFactor(control.color_dst_factor);
-        const auto color_blend = LiverpoolToVK::BlendOp(control.color_func);
-
-        const auto src_alpha = control.separate_alpha_blend
-                                   ? LiverpoolToVK::BlendFactor(control.alpha_src_factor)
-                                   : src_color;
-        const auto dst_alpha = control.separate_alpha_blend
-                                   ? LiverpoolToVK::BlendFactor(control.alpha_dst_factor)
-                                   : dst_color;
-        const auto alpha_blend =
-            control.separate_alpha_blend ? LiverpoolToVK::BlendOp(control.alpha_func) : color_blend;
-
-        attachments[i] = vk::PipelineColorBlendAttachmentState{
-            .blendEnable = control.enable,
-            .srcColorBlendFactor = src_color,
-            .dstColorBlendFactor = dst_color,
-            .colorBlendOp = color_blend,
-            .srcAlphaBlendFactor = src_alpha,
-            .dstAlphaBlendFactor = dst_alpha,
-            .alphaBlendOp = alpha_blend,
-            .colorWriteMask =
-                instance.IsDynamicColorWriteMaskSupported()
-                    ? vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
-                    : key.write_masks[i],
+    StartCreation([&instance, device, pipeline_cache, layout_handle = *pipeline_layout,
+                   key = key, sdata = sdata, stage_modules, present, debug_str]() mutable {
+        const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
+            .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
+            .pVertexBindingDivisors = sdata.divisors.data(),
         };
 
-        // The shader squares its color output for this attachment (see PsColorBuffer), so the
-        // factors must not scale the operands again.
-        if (key.color_buffers[i].blend_self_scale) {
-            LOG_WARNING(
-                Render_Vulkan,
-                "Emulating scaled min/max blend with squared shader output on attachment {}", i);
-            attachments[i].srcColorBlendFactor = vk::BlendFactor::eOne;
-            attachments[i].dstColorBlendFactor = vk::BlendFactor::eOne;
+        const vk::PipelineVertexInputStateCreateInfo vertex_input_info = {
+            .pNext = sdata.divisors.empty() ? nullptr : &divisor_state,
+            .vertexBindingDescriptionCount = static_cast<u32>(sdata.vertex_bindings.size()),
+            .pVertexBindingDescriptions = sdata.vertex_bindings.data(),
+            .vertexAttributeDescriptionCount = static_cast<u32>(sdata.vertex_attributes.size()),
+            .pVertexAttributeDescriptions = sdata.vertex_attributes.data(),
+        };
+
+        const auto topology = LiverpoolToVK::PrimitiveType(key.prim_type);
+        const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
+            .topology = topology,
+        };
+
+        const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
+        const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
+        const vk::PipelineTessellationStateCreateInfo tessellation_state = {
+            .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
+        };
+
+        vk::StructureChain raster_chain = {
+            vk::PipelineRasterizationStateCreateInfo{
+                .depthClampEnable = key.depth_clamp_enable &&
+                                    (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
+                .rasterizerDiscardEnable = false,
+                .polygonMode = LiverpoolToVK::PolygonMode(key.polygon_mode),
+                .lineWidth = 1.0f,
+            },
+            vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT{
+                .provokingVertexMode = key.provoking_vtx_last == AmdGpu::ProvokingVtxLast::First
+                                           ? vk::ProvokingVertexModeEXT::eFirstVertex
+                                           : vk::ProvokingVertexModeEXT::eLastVertex,
+            },
+            vk::PipelineRasterizationDepthClipStateCreateInfoEXT{
+                .depthClipEnable = key.depth_clip_enable,
+            },
+        };
+
+        if (!instance.IsProvokingVertexSupported()) {
+            raster_chain.unlink<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT>();
+        }
+        if (!instance.IsDepthClipEnableSupported()) {
+            raster_chain.unlink<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
         }
 
-        // On GCN GPU there is an additional mask which allows to control color components exported
-        // from a pixel shader. A situation possible, when the game may mask out the alpha channel,
-        // while it is still need to be used in blending ops. For such cases, HW will default alpha
-        // to 1 and perform the blending, while shader normally outputs 0 in the last component.
-        // Unfortunatelly, Vulkan doesn't provide any control on blend inputs, so below we detecting
-        // such cases and override alpha value in order to emulate HW behaviour.
-        const auto has_alpha_masked_out =
-            (key.cb_shader_mask.GetMask(i) & AmdGpu::ColorBufferMask::ComponentA) == 0;
-        const auto has_src_alpha_in_src_blend = src_color == vk::BlendFactor::eSrcAlpha ||
-                                                src_color == vk::BlendFactor::eOneMinusSrcAlpha;
-        const auto has_src_alpha_in_dst_blend = dst_color == vk::BlendFactor::eSrcAlpha ||
-                                                dst_color == vk::BlendFactor::eOneMinusSrcAlpha;
-        if (has_alpha_masked_out && has_src_alpha_in_src_blend) {
-            attachments[i].srcColorBlendFactor = src_color == vk::BlendFactor::eSrcAlpha
-                                                     ? vk::BlendFactor::eOne
-                                                     : vk::BlendFactor::eZero; // 1-A
+        sdata.multisampling.pSampleMask = &key.sample_mask;
+
+        const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control = {
+            .negativeOneToOne = key.clip_space == AmdGpu::ClipSpace::MinusWToW,
+        };
+
+        const vk::PipelineViewportStateCreateInfo viewport_info = {
+            .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
+        };
+
+        boost::container::static_vector<vk::DynamicState, 32> dynamic_states = {
+            vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
+            vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
+            vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
+            vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
+            vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
+            vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
+            vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
+            vk::DynamicState::eFrontFace,          vk::DynamicState::eRasterizerDiscardEnable,
+            vk::DynamicState::eLineWidth,          vk::DynamicState::ePrimitiveRestartEnable,
+        };
+
+        if (instance.IsDepthBoundsSupported()) {
+            dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
+            dynamic_states.push_back(vk::DynamicState::eDepthBounds);
         }
-        if (has_alpha_masked_out && has_src_alpha_in_dst_blend) {
-            attachments[i].dstColorBlendFactor = dst_color == vk::BlendFactor::eSrcAlpha
-                                                     ? vk::BlendFactor::eOne
-                                                     : vk::BlendFactor::eZero; // 1-A
+        if (instance.IsDynamicColorWriteMaskSupported()) {
+            dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
+        }
+        if (instance.IsVertexInputDynamicState()) {
+            dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
+        } else if (!sdata.vertex_bindings.empty()) {
+            dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
         }
 
-        const auto num_format = AmdGpu::NumberFormat(key.color_buffers[i].num_format);
+        const vk::PipelineDynamicStateCreateInfo dynamic_info = {
+            .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+            .pDynamicStates = dynamic_states.data(),
+        };
 
-        auto& attachment = attachments[i];
-        LiverpoolToVK::NormalizeMinMaxBlend(attachment.colorBlendOp, attachment.srcColorBlendFactor,
-                                            attachment.dstColorBlendFactor, num_format);
-        LiverpoolToVK::NormalizeMinMaxBlend(attachment.alphaBlendOp, attachment.srcAlphaBlendFactor,
-                                            attachment.dstAlphaBlendFactor, num_format);
-
-        const auto color_scaled_min_max =
-            (attachment.colorBlendOp == vk::BlendOp::eMin ||
-             attachment.colorBlendOp == vk::BlendOp::eMax) &&
-            (attachment.srcColorBlendFactor != vk::BlendFactor::eOne ||
-             attachment.dstColorBlendFactor != vk::BlendFactor::eOne);
-        const auto alpha_scaled_min_max =
-            (attachment.alphaBlendOp == vk::BlendOp::eMin ||
-             attachment.alphaBlendOp == vk::BlendOp::eMax) &&
-            (attachment.srcAlphaBlendFactor != vk::BlendFactor::eOne ||
-             attachment.dstAlphaBlendFactor != vk::BlendFactor::eOne);
-        if (control.enable && (color_scaled_min_max || alpha_scaled_min_max)) {
-            LOG_WARNING(
-                Render_Vulkan,
-                "Unimplemented use of min/max blend op with blend factor not equal to one.");
+        boost::container::static_vector<vk::ShaderModule, 3> auxiliary_modules;
+        const auto compile_auxiliary = [&](const std::vector<u32>& code) {
+            const auto module = CompileSPV(code, device);
+            auxiliary_modules.push_back(module);
+            return module;
+        };
+        boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
+            shader_stages;
+        auto stage = u32(Shader::SwStage::Vertex);
+        if (present[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex,
+                .module = stage_modules[stage],
+                .pName = "main",
+            });
         }
-    }
+        stage = u32(Shader::SwStage::Geometry);
+        if (present[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eGeometry,
+                .module = stage_modules[stage],
+                .pName = "main",
+            });
+        }
+        stage = u32(Shader::SwStage::TessellationControl);
+        if (present[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eTessellationControl,
+                .module = stage_modules[stage],
+                .pName = "main",
+            });
+        } else if (is_rect_list || is_quad_list) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eTessellationControl,
+                .module = compile_auxiliary(sdata.tcs),
+                .pName = "main",
+            });
+        }
+        stage = u32(Shader::SwStage::TessellationEval);
+        if (present[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
+                .module = stage_modules[stage],
+                .pName = "main",
+            });
+        } else if (is_rect_list || is_quad_list) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
+                .module = compile_auxiliary(sdata.tes),
+                .pName = "main",
+            });
+        }
+        stage = u32(Shader::SwStage::Fragment);
+        if (present[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment,
+                .module = stage_modules[stage],
+                .pName = "main",
+            });
+        } else if (!sdata.fragment.empty()) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment,
+                .module = compile_auxiliary(sdata.fragment),
+                .pName = "main",
+            });
+        }
 
-    const vk::PipelineColorBlendStateCreateInfo color_blending = {
-        .logicOpEnable =
-            instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
-        .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
-        .attachmentCount = key.num_color_attachments,
-        .pAttachments = attachments.data(),
-        .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
-    };
+        // Graphics shaders are translated for the native subgroup size. Requiring wave64
+        // here would mismatch their generated SPIR-V and may be unsupported for these stages.
 
-    // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
-    // In practice, we use dynamic state for all of it.
-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+        const auto depth_format =
+            instance.GetSupportedFormat(LiverpoolToVK::DepthFormat(key.z_format, key.stencil_format),
+                                        vk::FormatFeatureFlagBits2::eDepthStencilAttachment);
+        std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats;
+        for (s32 i = 0; i < key.num_color_attachments; ++i) {
+            const auto& col_buf = key.color_buffers[i];
+            const auto format = LiverpoolToVK::SurfaceFormat(AmdGpu::DataFormat(col_buf.data_format),
+                                                             AmdGpu::NumberFormat(col_buf.num_format));
+            const auto color_format =
+                instance.GetSupportedFormat(format, vk::FormatFeatureFlagBits2::eColorAttachment);
+            if (!instance.IsFormatSupported(color_format,
+                                            vk::FormatFeatureFlagBits2::eColorAttachment)) {
+                LOG_WARNING(Render_Vulkan,
+                            "color buffer format {} does not support COLOR_ATTACHMENT_BIT",
+                            vk::to_string(color_format));
+            }
+            color_formats[i] = color_format;
+        }
 
-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
-        .stageCount = static_cast<u32>(shader_stages.size()),
-        .pStages = shader_stages.data(),
-        .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
-        .pInputAssemblyState = &input_assembly,
-        .pTessellationState = &tessellation_state,
-        .pViewportState = &viewport_info,
-        .pRasterizationState = &raster_chain.get(),
-        .pMultisampleState = &sdata.multisampling,
-        .pDepthStencilState =
-            !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
-        .pColorBlendState = &color_blending,
-        .pDynamicState = &dynamic_info,
-        .layout = *pipeline_layout,
-    };
+        std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
+        std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 num_samples) {
+            return num_samples ? LiverpoolToVK::NumSamples(num_samples, instance.GetColorSampleCounts())
+                               : vk::SampleCountFlagBits::e1;
+        });
+        const vk::AttachmentSampleCountInfoAMD mixed_samples = {
+            .colorAttachmentCount = key.num_color_attachments,
+            .pColorAttachmentSamples = color_samples.data(),
+            .depthStencilAttachmentSamples =
+                LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
+        };
 
-    auto [pipeline_result, pipe] =
-        device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
-               vk::to_string(pipeline_result));
-    pipeline = std::move(pipe);
-    SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+        const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+            .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
+            .colorAttachmentCount = key.num_color_attachments,
+            .pColorAttachmentFormats = color_formats.data(),
+            .depthAttachmentFormat = key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid
+                                         ? depth_format
+                                         : vk::Format::eUndefined,
+            .stencilAttachmentFormat = key.stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid
+                                           ? depth_format
+                                           : vk::Format::eUndefined,
+        };
+
+        std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
+        for (u32 i = 0; i < key.num_color_attachments; i++) {
+            const auto& control = key.blend_controls[i];
+
+            const auto src_color = LiverpoolToVK::BlendFactor(control.color_src_factor);
+            const auto dst_color = LiverpoolToVK::BlendFactor(control.color_dst_factor);
+            const auto color_blend = LiverpoolToVK::BlendOp(control.color_func);
+
+            const auto src_alpha = control.separate_alpha_blend
+                                       ? LiverpoolToVK::BlendFactor(control.alpha_src_factor)
+                                       : src_color;
+            const auto dst_alpha = control.separate_alpha_blend
+                                       ? LiverpoolToVK::BlendFactor(control.alpha_dst_factor)
+                                       : dst_color;
+            const auto alpha_blend =
+                control.separate_alpha_blend ? LiverpoolToVK::BlendOp(control.alpha_func) : color_blend;
+
+            attachments[i] = vk::PipelineColorBlendAttachmentState{
+                .blendEnable = control.enable,
+                .srcColorBlendFactor = src_color,
+                .dstColorBlendFactor = dst_color,
+                .colorBlendOp = color_blend,
+                .srcAlphaBlendFactor = src_alpha,
+                .dstAlphaBlendFactor = dst_alpha,
+                .alphaBlendOp = alpha_blend,
+                .colorWriteMask =
+                    instance.IsDynamicColorWriteMaskSupported()
+                        ? vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
+                        : key.write_masks[i],
+            };
+
+            // The shader squares its color output for this attachment (see PsColorBuffer), so the
+            // factors must not scale the operands again.
+            if (key.color_buffers[i].blend_self_scale) {
+                LOG_WARNING(
+                    Render_Vulkan,
+                    "Emulating scaled min/max blend with squared shader output on attachment {}", i);
+                attachments[i].srcColorBlendFactor = vk::BlendFactor::eOne;
+                attachments[i].dstColorBlendFactor = vk::BlendFactor::eOne;
+            }
+
+            // On GCN GPU there is an additional mask which allows to control color components exported
+            // from a pixel shader. A situation possible, when the game may mask out the alpha channel,
+            // while it is still need to be used in blending ops. For such cases, HW will default alpha
+            // to 1 and perform the blending, while shader normally outputs 0 in the last component.
+            // Unfortunatelly, Vulkan doesn't provide any control on blend inputs, so below we detecting
+            // such cases and override alpha value in order to emulate HW behaviour.
+            const auto has_alpha_masked_out =
+                (key.cb_shader_mask.GetMask(i) & AmdGpu::ColorBufferMask::ComponentA) == 0;
+            const auto has_src_alpha_in_src_blend = src_color == vk::BlendFactor::eSrcAlpha ||
+                                                    src_color == vk::BlendFactor::eOneMinusSrcAlpha;
+            const auto has_src_alpha_in_dst_blend = dst_color == vk::BlendFactor::eSrcAlpha ||
+                                                    dst_color == vk::BlendFactor::eOneMinusSrcAlpha;
+            if (has_alpha_masked_out && has_src_alpha_in_src_blend) {
+                attachments[i].srcColorBlendFactor = src_color == vk::BlendFactor::eSrcAlpha
+                                                         ? vk::BlendFactor::eOne
+                                                         : vk::BlendFactor::eZero; // 1-A
+            }
+            if (has_alpha_masked_out && has_src_alpha_in_dst_blend) {
+                attachments[i].dstColorBlendFactor = dst_color == vk::BlendFactor::eSrcAlpha
+                                                         ? vk::BlendFactor::eOne
+                                                         : vk::BlendFactor::eZero; // 1-A
+            }
+
+            const auto num_format = AmdGpu::NumberFormat(key.color_buffers[i].num_format);
+
+            auto& attachment = attachments[i];
+            LiverpoolToVK::NormalizeMinMaxBlend(attachment.colorBlendOp, attachment.srcColorBlendFactor,
+                                                attachment.dstColorBlendFactor, num_format);
+            LiverpoolToVK::NormalizeMinMaxBlend(attachment.alphaBlendOp, attachment.srcAlphaBlendFactor,
+                                                attachment.dstAlphaBlendFactor, num_format);
+
+            const auto color_scaled_min_max =
+                (attachment.colorBlendOp == vk::BlendOp::eMin ||
+                 attachment.colorBlendOp == vk::BlendOp::eMax) &&
+                (attachment.srcColorBlendFactor != vk::BlendFactor::eOne ||
+                 attachment.dstColorBlendFactor != vk::BlendFactor::eOne);
+            const auto alpha_scaled_min_max =
+                (attachment.alphaBlendOp == vk::BlendOp::eMin ||
+                 attachment.alphaBlendOp == vk::BlendOp::eMax) &&
+                (attachment.srcAlphaBlendFactor != vk::BlendFactor::eOne ||
+                 attachment.dstAlphaBlendFactor != vk::BlendFactor::eOne);
+            if (control.enable && (color_scaled_min_max || alpha_scaled_min_max)) {
+                LOG_WARNING(
+                    Render_Vulkan,
+                    "Unimplemented use of min/max blend op with blend factor not equal to one.");
+            }
+        }
+
+        const vk::PipelineColorBlendStateCreateInfo color_blending = {
+            .logicOpEnable =
+                instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
+            .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
+            .attachmentCount = key.num_color_attachments,
+            .pAttachments = attachments.data(),
+            .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
+        };
+
+        // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
+        // In practice, we use dynamic state for all of it.
+        constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+
+        const vk::GraphicsPipelineCreateInfo pipeline_info = {
+            .pNext = &pipeline_rendering_ci,
+            .stageCount = static_cast<u32>(shader_stages.size()),
+            .pStages = shader_stages.data(),
+            .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
+            .pInputAssemblyState = &input_assembly,
+            .pTessellationState = &tessellation_state,
+            .pViewportState = &viewport_info,
+            .pRasterizationState = &raster_chain.get(),
+            .pMultisampleState = &sdata.multisampling,
+            .pDepthStencilState =
+                !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
+            .pColorBlendState = &color_blending,
+            .pDynamicState = &dynamic_info,
+            .layout = layout_handle,
+        };
+
+        auto [pipeline_result, pipe] =
+            device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+        ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+                   vk::to_string(pipeline_result));
+        for (const auto module : auxiliary_modules) {
+            device.destroyShaderModule(module);
+        }
+        SetObjectName(device, *pipe, "Graphics Pipeline {}", debug_str);
+        return std::move(pipe);
+    }, preloading);
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;

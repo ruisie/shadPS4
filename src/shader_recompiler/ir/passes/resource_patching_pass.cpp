@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <limits>
+#include <span>
+#include <vector>
+#include "core/emulator_settings.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -28,6 +32,16 @@ IR::Type BufferDataType(const IR::Inst& inst, const Profile& profile) {
     case IR::Opcode::LoadBufferU64:
     case IR::Opcode::StoreBufferU64:
     case IR::Opcode::BufferAtomicIAdd64:
+    case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicAnd64:
+    case IR::Opcode::BufferAtomicOr64:
+    case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicCmpSwap64:
+    case IR::Opcode::BufferAtomicRSub64:
+    case IR::Opcode::BufferAtomicMaskOr64:
+    case IR::Opcode::BufferAtomicSwap64:
+    case IR::Opcode::BufferAtomicInc64:
+    case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicSMax64:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMax64:
@@ -56,6 +70,16 @@ u32 BufferAddressShift(const IR::Inst& inst, AmdGpu::DataFormat data_format) {
     case IR::Opcode::LoadBufferU64:
     case IR::Opcode::StoreBufferU64:
     case IR::Opcode::BufferAtomicIAdd64:
+    case IR::Opcode::BufferAtomicISub64:
+    case IR::Opcode::BufferAtomicAnd64:
+    case IR::Opcode::BufferAtomicOr64:
+    case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicCmpSwap64:
+    case IR::Opcode::BufferAtomicRSub64:
+    case IR::Opcode::BufferAtomicMaskOr64:
+    case IR::Opcode::BufferAtomicSwap64:
+    case IR::Opcode::BufferAtomicInc64:
+    case IR::Opcode::BufferAtomicDec64:
     case IR::Opcode::BufferAtomicSMax64:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMax64:
@@ -169,11 +193,13 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
         return static_cast<SharpLocation>(inst->Arg(0).ScalarReg());
     } else if (inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
         location = inst->Flags<IR::BufferInstInfo>().flatbuf_off_dw;
-    } else {
+    } else if (inst->GetOpcode() == IR::Opcode::ReadConst) {
         location = inst->Flags<SharpLocation>();
+    } else {
+        return UNKNOWN_LOCATION;
     }
     if (location == 0) {
-        LOG_WARNING(Render_Recompiler, "Sharp source was not flatenned");
+        LOG_WARNING(Render_Recompiler, "Sharp source was not flattened");
         return UNKNOWN_LOCATION;
     }
     return location;
@@ -195,7 +221,10 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
             }
         }
     }
-    if (sharp_fetch.summary != Summary::Invalid) {
+    // A contiguous fetch is valid only when every descriptor word comes from memory.
+    // In particular, immediate word zero must not be replaced by flatbuf[0].
+    if (sharp_fetch.summary != Summary::Invalid && sharp.num_dwords != 0 &&
+        sharp_fetch.load_mask == ((1u << sharp.num_dwords) - 1)) {
         const u32 base = sharp_fetch.offsets[0];
         for (u32 i = 1; i < sharp.num_dwords; ++i) {
             if (sharp_fetch.offsets[i] - base != i) {
@@ -299,17 +328,18 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
         case IR::Opcode::ImageSampleRaw: {
             IR::F32 fmaskx = ir.BitCast<IR::F32>(ir.Imm32(0x76543210));
             IR::F32 fmasky = ir.BitCast<IR::F32>(ir.Imm32(0xfedcba98));
-            inst.ReplaceUsesWith(ir.CompositeConstruct(fmaskx, fmasky));
+            inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(fmaskx, fmasky));
             return;
         }
+        case IR::Opcode::ImageQueryLodRaw:
         case IR::Opcode::ImageQueryLod:
-            inst.ReplaceUsesWith(ir.Imm32(1));
+            inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(ir.Imm32(1.f), ir.Imm32(1.f)));
             return;
         case IR::Opcode::ImageQueryDimensions: {
             IR::Value dims = ir.CompositeConstruct(ir.Imm32(static_cast<u32>(image.width)),  // x
                                                    ir.Imm32(static_cast<u32>(image.height)), // y
                                                    ir.Imm32(1), ir.Imm32(1)); // depth, mip
-            inst.ReplaceUsesWith(dims);
+            inst.ReplaceUsesWithAndRemove(dims);
 
             // Track FMask resource to do specialization.
             descriptors.Add(FMaskResource{
@@ -326,7 +356,8 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
 
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw ||
+        inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
         auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
         const u32 sampler_binding = descriptors.Add(SamplerResource{
             .sharp_fetch = ConstructSharpFetch<AmdGpu::Sampler>(resource.sharps[1]),
@@ -457,6 +488,15 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
 
+    if (inst.GetOpcode() == IR::Opcode::SerialOrderedCount) {
+        inst.SetArg(0, IR::Value{binding});
+        descriptors.Add(BufferResource{
+            .used_types = IR::Type::U32,
+            .buffer_type = BufferType::OrderedCountDispatch,
+        });
+        return;
+    }
+
     if (inst.GetOpcode() == IR::Opcode::DataAppend || inst.GetOpcode() == IR::Opcode::DataConsume) {
         RemoveAppendBufferLaneOffset(inst);
         const IR::Value replacement =
@@ -479,10 +519,31 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         inst.ReplaceUsesWith(ir.BufferAtomicIAdd(handle, address_dwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicIAdd64:
+        buffer.used_types |= IR::Type::U64;
         inst.ReplaceUsesWith(ir.BufferAtomicIAdd(handle, address_qwords, IR::U64{inst.Arg(1)}, {}));
         break;
+    case IR::Opcode::SharedAtomicSMin64:
+    case IR::Opcode::SharedAtomicUMin64: {
+        buffer.used_types |= IR::Type::U64;
+        const bool is_signed = inst.GetOpcode() == IR::Opcode::SharedAtomicSMin64;
+        inst.ReplaceUsesWith(ir.BufferAtomicIMin(handle, address_qwords,
+                                               IR::U64{inst.Arg(1)}, is_signed, {}));
+        break;
+    }
+    case IR::Opcode::SharedAtomicSMax64:
+    case IR::Opcode::SharedAtomicUMax64: {
+        buffer.used_types |= IR::Type::U64;
+        const bool is_signed = inst.GetOpcode() == IR::Opcode::SharedAtomicSMax64;
+        inst.ReplaceUsesWith(ir.BufferAtomicIMax(handle, address_qwords,
+                                               IR::U64{inst.Arg(1)}, is_signed, {}));
+        break;
+    }
     case IR::Opcode::SharedAtomicISub32:
         inst.ReplaceUsesWith(ir.BufferAtomicISub(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicISub64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicISub(handle, address_qwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicSMin32:
     case IR::Opcode::SharedAtomicUMin32: {
@@ -499,33 +560,85 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         break;
     }
     case IR::Opcode::SharedAtomicFMin32: {
+        buffer.used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
         inst.ReplaceUsesWith(ir.BufferAtomicFMin(handle, address_dwords, inst.Arg(1), {}));
         break;
     }
     case IR::Opcode::SharedAtomicFMax32: {
+        buffer.used_types |= profile.supports_buffer_fp32_atomic_min_max ? IR::Type::F32 : IR::Type::U32;
         inst.ReplaceUsesWith(ir.BufferAtomicFMax(handle, address_dwords, inst.Arg(1), {}));
         break;
     }
     case IR::Opcode::SharedAtomicInc32:
-        inst.ReplaceUsesWith(ir.BufferAtomicInc(handle, address_dwords, {}));
+        inst.ReplaceUsesWith(ir.BufferAtomicInc(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicInc64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicInc(handle, address_qwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicDec32:
-        inst.ReplaceUsesWith(ir.BufferAtomicDec(handle, address_dwords, {}));
+        inst.ReplaceUsesWith(ir.BufferAtomicDec(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicDec64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicDec(handle, address_qwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicAnd32:
         inst.ReplaceUsesWith(ir.BufferAtomicAnd(handle, address_dwords, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicAnd64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicAnd(handle, address_qwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicOr32:
         inst.ReplaceUsesWith(ir.BufferAtomicOr(handle, address_dwords, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicOr64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicOr(handle, address_qwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicXor32:
         inst.ReplaceUsesWith(ir.BufferAtomicXor(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicXor64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicXor(handle, address_qwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicRSub32:
+        inst.ReplaceUsesWith(ir.BufferAtomicRSub(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicMaskOr32:
+        inst.ReplaceUsesWith(ir.BufferAtomicMaskOr(handle, address_dwords, inst.Arg(1), inst.Arg(2), {}));
+        break;
+    case IR::Opcode::SharedAtomicRSub64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicRSub(handle, address_qwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicMaskOr64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicMaskOr(handle, address_qwords, inst.Arg(1), inst.Arg(2), {}));
+        break;
+    case IR::Opcode::SharedAtomicSwap32:
+        inst.ReplaceUsesWith(ir.BufferAtomicSwap(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicSwap64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicSwap(handle, address_qwords, inst.Arg(1), {}));
         break;
     case IR::Opcode::SharedAtomicCmpSwap32:
         // Args are (address, value, cmp_value)
         inst.ReplaceUsesWith(
             ir.BufferAtomicCmpSwap(handle, address_dwords, inst.Arg(1), inst.Arg(2), {}));
         break;
+    case IR::Opcode::SharedAtomicCmpSwap64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicCmpSwap(handle, address_qwords, inst.Arg(1), inst.Arg(2), {}));
+        break;
+    case IR::Opcode::LoadSharedU8: {
+        inst.ReplaceUsesWith(ir.LoadBufferU8(handle, offset, {}));
+        buffer.used_types |= IR::Type::U8;
+        break;
+    }
     case IR::Opcode::LoadSharedU16: {
         inst.ReplaceUsesWith(ir.LoadBufferU16(handle, address_words, {}));
         buffer.used_types |= IR::Type::U16;
@@ -537,6 +650,12 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::LoadSharedU64: {
         inst.ReplaceUsesWith(ir.LoadBufferU64(handle, address_qwords, {}));
         buffer.used_types |= IR::Type::U64;
+        break;
+    }
+    case IR::Opcode::WriteSharedU8: {
+        ir.StoreBufferU8(handle, offset, IR::U8{inst.Arg(1)}, {});
+        inst.Invalidate();
+        buffer.used_types |= IR::Type::U8;
         break;
     }
     case IR::Opcode::WriteSharedU16: {
@@ -692,8 +811,9 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         // The offsets are six-bit signed integers: X=[5:0], Y=[13:8], and Z=[21:16].
         IR::Value arg = get_addr_reg(addr_reg++);
         if (const IR::Inst* offset_inst = arg.TryInst()) {
-            ASSERT(offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32);
-            arg = offset_inst->Arg(0);
+            arg = offset_inst->GetOpcode() == IR::Opcode::BitCastF32U32
+                      ? offset_inst->Arg(0)
+                      : IR::Value{ir.BitCast<IR::U32>(IR::F32{arg})};
         }
 
         const auto read = [&](u32 off) -> IR::U32 {
@@ -723,7 +843,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     }();
     const IR::F32 bias = inst_info.has_bias ? get_addr_reg(addr_reg++) : IR::F32{};
     const IR::F32 dref = inst_info.is_depth ? get_addr_reg(addr_reg++) : IR::F32{};
-    const auto [derivatives_dx, derivatives_dy] = [&] -> std::pair<IR::Value, IR::Value> {
+    auto [derivatives_dx, derivatives_dy] = [&] -> std::pair<IR::Value, IR::Value> {
         if (!inst_info.has_derivatives) {
             return {};
         }
@@ -781,6 +901,29 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         return coord;
     };
 
+    // Normalize spatial gradients using the same dimensions as coordinates.
+    // Array layers and cube face selectors are not spatial coordinates.
+    if (unnormalized && !is_msaa && inst_info.has_derivatives) {
+        const u32 n = view_type == AmdGpu::ImageType::Color1D ||
+                      view_type == AmdGpu::ImageType::Color1DArray ? 1 :
+                      view_type == AmdGpu::ImageType::Color3D ? 3 : 2;
+        const auto normalize = [&](const IR::Value& derivative) -> IR::Value {
+            const auto scale = [&](u32 i) {
+                return ir.ConvertUToF(32, 32, IR::U32{ir.CompositeExtract(dimensions, i)});
+            };
+            if (n == 1) {
+                return ir.FPDiv(IR::F32{derivative}, scale(0));
+            }
+            std::array<IR::Value, 3> components{};
+            for (u32 i = 0; i < n; ++i) {
+                components[i] = ir.FPDiv(IR::F32{ir.CompositeExtract(derivative, i)}, scale(i));
+            }
+            return ir.CompositeConstruct(std::span<const IR::Value>{components.data(), n});
+        };
+        derivatives_dx = normalize(derivatives_dx);
+        derivatives_dy = normalize(derivatives_dy);
+    }
+
     // Now we can load body components as noted in Table 8.9 Image Opcodes with Sampler
     const IR::Value coords = [&] -> IR::Value {
         switch (view_type) {
@@ -788,12 +931,21 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             addr_reg = addr_reg + 1;
             return get_coord(addr_reg - 1, 0);
         case AmdGpu::ImageType::Color1DArray: // x, slice
+            addr_reg += 2;
+            return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_addr_reg(addr_reg - 1));
         case AmdGpu::ImageType::Color2D:      // x, y
         case AmdGpu::ImageType::Color2DMsaa:  // x, y
             addr_reg = addr_reg + 2;
             return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_coord(addr_reg - 1, 1));
         case AmdGpu::ImageType::Color2DArray: // x, y, slice
         case AmdGpu::ImageType::Cube:         // x, y, face
+            addr_reg += 3;
+            return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
+                                         get_addr_reg(addr_reg - 1));
+        case AmdGpu::ImageType::Color2DMsaaArray:
+            addr_reg += 3;
+            return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
+                ir.ConvertFToU(32, get_addr_reg(addr_reg - 1)));
         case AmdGpu::ImageType::Color3D:      // x, y, z
             addr_reg = addr_reg + 3;
             return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
@@ -821,6 +973,10 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             return ir.ImageGather(handle, coords, offset, inst_info);
         }
         if (inst_info.has_derivatives) {
+            if (inst_info.is_depth) {
+                return ir.ImageGradientDref(handle, coords, derivatives_dx, derivatives_dy,
+                                            offset, lod_clamp, dref, inst_info);
+            }
             return ir.ImageGradient(handle, coords, derivatives_dx, derivatives_dy, offset,
                                     lod_clamp, inst_info);
         }
@@ -828,10 +984,17 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             if (explicit_lod) {
                 return ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, inst_info);
             }
+            if (inst_info.has_lod_clamp) {
+                return ir.ImageSampleDrefImplicitLodMin(handle, coords, dref, bias, offset,
+                                                        lod_clamp, inst_info);
+            }
             return ir.ImageSampleDrefImplicitLod(handle, coords, dref, bias, offset, inst_info);
         }
         if (explicit_lod) {
             return ir.ImageSampleExplicitLod(handle, coords, lod, offset, inst_info);
+        }
+        if (inst_info.has_lod_clamp) {
+            return ir.ImageSampleImplicitLodMin(handle, coords, bias, offset, lod_clamp, inst_info);
         }
         return ir.ImageSampleImplicitLod(handle, coords, bias, offset, inst_info);
     }();
@@ -854,12 +1017,61 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     const auto& image_res = info.images[binding_index];
     auto image = image_res.GetSharp(info);
 
+    // The view type picks which address registers get used below. Keep all of them alive so the
+    // resources the shader needs, like the flatbuf, are the same for every view type.
+    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    const bool is_sample = inst.GetOpcode() == IR::Opcode::ImageSampleRaw;
+    if (inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
+        const auto body = inst.Arg(2);
+        const auto view = image.GetViewType(image_res.is_array);
+        const auto x = ir.CompositeExtract(body, 0);
+        const auto y = ir.CompositeExtract(body, 1);
+        IR::Value coords;
+        switch (view) {
+        case AmdGpu::ImageType::Color1D:
+        case AmdGpu::ImageType::Color1DArray:
+            coords = x;
+            break;
+        case AmdGpu::ImageType::Color2D:
+        case AmdGpu::ImageType::Color2DArray:
+            coords = ir.CompositeConstruct(x, y);
+            break;
+        case AmdGpu::ImageType::Cube:
+            // The backend represents cube textures as 2D arrays. Face/layer
+            // is not a coordinate of OpImageQueryLod.
+            coords = ir.CompositeConstruct(
+                ir.FPSub(IR::F32{x}, ir.Imm32(1.f)),
+                ir.FPSub(IR::F32{y}, ir.Imm32(1.f)));
+            break;
+        case AmdGpu::ImageType::Color3D:
+            coords = ir.CompositeConstruct(x, y, ir.CompositeExtract(body, 2));
+            break;
+        default:
+            LOG_ERROR(Render_Recompiler, "LOD query on unsupported image view {}", view);
+            info.translation_failed = true;
+            return;
+        }
+        if (image_res.is_written || info.sw_stage != SwStage::Fragment) {
+            LOG_ERROR(Render_Recompiler, "LOD query needs a sampled image and fragment derivatives");
+            info.translation_failed = true;
+            return;
+        }
+        ir.KeepAlive(body);
+        inst.ReplaceUsesWithAndRemove(ir.ImageQueryLod(image_handle, coords,
+                                                       inst.Flags<IR::TextureInstInfo>()));
+        return;
+    }
+    for (u32 arg = is_sample ? 2 : 1; arg <= (is_sample ? 5 : 1); ++arg) {
+        if (inst.Arg(arg).TryInst()) {
+            ir.KeepAlive(inst.Arg(arg));
+        }
+    }
+
     // Sample instructions must be handled separately using address register data.
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (is_sample) {
         return PatchImageSampleArgs(inst, info, image_res, image);
     }
 
-    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     auto inst_info = inst.Flags<IR::TextureInstInfo>();
     const auto view_type = image.GetViewType(image_res.is_array);
 
@@ -940,6 +1152,302 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     }
 }
 
+// Runtime formatted V# loads share the raw DMA path. The format table
+// describes the guest layout; host descriptor specialization is not needed.
+struct RuntimeBufferFormat {
+    AmdGpu::DataFormat data;
+    u32 bytes;
+    u32 components;
+};
+
+constexpr std::array RuntimeBufferFormats{
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format8, 1, 1},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format16, 2, 1},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format8_8, 2, 2},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32, 4, 1},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format16_16, 4, 2},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format10_11_11, 4, 3},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format11_11_10, 4, 3},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format10_10_10_2, 4, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format2_10_10_10, 4, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format8_8_8_8, 4, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32_32, 8, 2},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format16_16_16_16, 8, 4},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32_32_32, 12, 3},
+    RuntimeBufferFormat{AmdGpu::DataFormat::Format32_32_32_32, 16, 4},
+};
+
+static bool SupportsRuntimeFormat(const RuntimeBufferFormat& layout,
+                                  AmdGpu::NumberFormat number) {
+    using DF = AmdGpu::DataFormat;
+    using NF = AmdGpu::NumberFormat;
+    const auto data = AmdGpu::RemapDataFormat(layout.data);
+    const auto remapped = AmdGpu::RemapNumberFormat(number, layout.data);
+    const bool byte = data == DF::Format8 || data == DF::Format8_8 ||
+                      data == DF::Format8_8_8_8;
+    const bool half = data == DF::Format16 || data == DF::Format16_16 ||
+                      data == DF::Format16_16_16_16;
+    if (number == NF::SnormNz && !byte && !half) {
+        return false;
+    }
+    if (byte || half || data == DF::Format2_10_10_10) {
+        return remapped == NF::Unorm || remapped == NF::Snorm ||
+               remapped == NF::Uint || remapped == NF::Sint ||
+               (half && remapped == NF::Float);
+    }
+    if (data == DF::Format10_11_11) {
+        return remapped == NF::Float;
+    }
+    return remapped == NF::Uint || remapped == NF::Sint || remapped == NF::Float;
+}
+
+static std::array<IR::F32, 4> DecodeRuntimeFormatWords(
+    IR::IREmitter& ir, const RuntimeBufferFormat& layout, AmdGpu::NumberFormat number,
+    const std::array<IR::U32, 4>& raw) {
+    using DF = AmdGpu::DataFormat;
+    const auto data = AmdGpu::RemapDataFormat(layout.data);
+    const auto nf = AmdGpu::RemapNumberFormat(number, layout.data);
+    const auto conversion = AmdGpu::MapNumberConversion(number, layout.data);
+    const auto zero = ir.Imm32(0.f);
+    std::array<IR::F32, 4> decoded{zero, zero, zero, zero};
+    const auto extract = [&](const IR::Value& vector, u32 first, u32 count) {
+        for (u32 i = 0; i < count; ++i) {
+            decoded[first + i] = IR::F32{ir.CompositeExtract(vector, i)};
+        }
+    };
+    switch (data) {
+    case DF::Format8:
+    case DF::Format8_8:
+    case DF::Format8_8_8_8:
+        extract(ir.Unpack4x8(nf, raw[0]), 0, layout.components);
+        break;
+    case DF::Format16:
+    case DF::Format16_16:
+        extract(ir.Unpack2x16(nf, raw[0]), 0, layout.components);
+        break;
+    case DF::Format16_16_16_16:
+        extract(ir.Unpack2x16(nf, raw[0]), 0, 2);
+        extract(ir.Unpack2x16(nf, raw[1]), 2, 2);
+        break;
+    case DF::Format10_11_11:
+        extract(ir.Unpack10_11_11(nf, raw[0]), 0, 3);
+        break;
+    case DF::Format2_10_10_10:
+        extract(ir.Unpack2_10_10_10(nf, raw[0]), 0, 4);
+        break;
+    case DF::Format32:
+    case DF::Format32_32:
+    case DF::Format32_32_32:
+    case DF::Format32_32_32_32:
+        for (u32 i = 0; i < layout.components; ++i) {
+            decoded[i] = ir.BitCast<IR::F32>(raw[i]);
+        }
+        break;
+    default:
+        UNREACHABLE();
+    }
+    for (u32 i = 0; i < layout.components; ++i) {
+        decoded[i] = ApplyReadNumberConversion(ir, decoded[i], conversion);
+    }
+    // Restore guest component order after the remapped packed-format decode.
+    const auto order = AmdGpu::HostChannelOrder(layout.data);
+    return {decoded[order[0]], decoded[order[1]], decoded[order[2]], decoded[order[3]]};
+}
+
+static bool LowerRuntimeFormattedLoad(IR::Inst& inst, IR::IREmitter& ir,
+                                      const IR::U64& byte_address, const IR::U32& dw3) {
+    const auto flags = inst.Flags<IR::BufferInstInfo>();
+    const bool instruction_typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
+    const auto data = instruction_typed ? ir.Imm32(static_cast<u32>(flags.inst_data_fmt.Value()))
+        : ir.BitFieldExtract(dw3, ir.Imm32(15), ir.Imm32(4));
+    const auto number = instruction_typed ? ir.Imm32(static_cast<u32>(flags.inst_num_fmt.Value()))
+        : ir.BitFieldExtract(dw3, ir.Imm32(12), ir.Imm32(3));
+
+    struct Alternative {
+        const RuntimeBufferFormat* layout;
+        AmdGpu::NumberFormat number;
+        IR::U1 predicate;
+    };
+    std::vector<Alternative> alternatives;
+    IR::U32 byte_count = ir.Imm32(0);
+    IR::U32 component_count = ir.Imm32(1);
+    IR::U1 integer = ir.Imm1(false);
+    for (const auto& layout : RuntimeBufferFormats) {
+        if (instruction_typed && layout.data != flags.inst_data_fmt.Value()) {
+            continue;
+        }
+        for (u32 n = 0; n < 8; ++n) {
+            const auto nf = static_cast<AmdGpu::NumberFormat>(n);
+            if ((instruction_typed && nf != flags.inst_num_fmt.Value()) ||
+                !SupportsRuntimeFormat(layout, nf)) {
+                continue;
+            }
+            const auto predicate = instruction_typed ? ir.Imm1(true) : ir.LogicalAnd(
+                ir.IEqual(data, ir.Imm32(static_cast<u32>(layout.data))),
+                ir.IEqual(number, ir.Imm32(n)));
+            alternatives.push_back({&layout, nf, predicate});
+            byte_count = IR::U32{ir.Select(predicate, ir.Imm32(layout.bytes), byte_count)};
+            component_count = IR::U32{ir.Select(predicate, ir.Imm32(layout.components),
+                                                component_count)};
+            integer = IR::U1{ir.Select(predicate,
+                ir.Imm1(AmdGpu::IsInteger(AmdGpu::RemapNumberFormat(nf, layout.data))), integer)};
+        }
+    }
+    if (alternatives.empty()) {
+        return false;
+    }
+    // Read at most four words. Unused words have width zero and never
+    // touch the page table. In particular, an 8-bit format must not cause
+    // speculative dword reads beyond the descriptor's byte extent.
+    const auto first_width = ir.UMin(byte_count, ir.Imm32(4));
+    const auto align_mask = ir.ISub(ir.UMax(first_width, ir.Imm32(1)), ir.Imm32(1));
+    const IR::U64 address = ir.BitwiseAnd(byte_address,
+        ir.BitwiseNot(IR::U64{ir.UConvert(64, align_mask)}));
+    auto& block = *inst.GetParent();
+    const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+    const auto vsharp = inst.Arg(0);
+    std::array<IR::U32, 4> raw{};
+    for (u32 i = 0; i < raw.size(); ++i) {
+        const IR::U32 width = i == 0 ? first_width : IR::U32{ir.Select(
+            ir.IGreaterThan(byte_count, ir.Imm32(4 * i), false),
+            ir.Imm32(4), ir.Imm32(0))};
+        const auto offset = ir.IAdd(address, ir.Imm64(u64{i} * 4));
+        auto* read = &*block.PrependNewInst(point, IR::Opcode::ReadBufferDma,
+                                           {vsharp, offset, width});
+        raw[i] = IR::U32{read};
+    }
+    const auto zero = ir.Imm32(0.f);
+    std::array<IR::F32, 4> values{zero, zero, zero, zero};
+    for (const auto& alternative : alternatives) {
+        const auto decoded = DecodeRuntimeFormatWords(ir, *alternative.layout,
+                                                       alternative.number, raw);
+        for (u32 i = 0; i < values.size(); ++i) {
+            values[i] = IR::F32{ir.Select(alternative.predicate, decoded[i], values[i])};
+        }
+    }
+    if (instruction_typed) {
+        inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(values[0], values[1],
+                                                           values[2], values[3]));
+        return true;
+    }
+
+    // DstSelLoad normalizes channel selectors modulo the component count.
+    // RawOne and numeric One must remain distinct for floating results.
+    const auto one_bits = ir.Imm32(std::bit_cast<float>(u32{1}));
+    const IR::F32 one{ir.Select(integer, one_bits, ir.Imm32(1.f))};
+    const auto valid = ir.INotEqual(byte_count, ir.Imm32(0));
+    std::array<IR::F32, 4> result{};
+    for (u32 i = 0; i < result.size(); ++i) {
+        const auto selector = ir.BitFieldExtract(dw3, ir.Imm32(i * 3), ir.Imm32(3));
+        const auto channel = ir.IGreaterThanEqual(selector, ir.Imm32(4), false);
+        const auto index = ir.IMod(ir.BitwiseAnd(selector, ir.Imm32(3)), component_count);
+        IR::F32 selected = zero;
+        for (u32 c = 0; c < values.size(); ++c) {
+            selected = IR::F32{ir.Select(ir.IEqual(index, ir.Imm32(c)), values[c], selected)};
+        }
+        const IR::F32 reserved{ir.Select(ir.IEqual(component_count, ir.Imm32(1)),
+                                         values[0], zero)};
+        IR::F32 constant{ir.Select(ir.IEqual(selector, ir.Imm32(3)), reserved, zero)};
+        constant = IR::F32{ir.Select(ir.IEqual(selector, ir.Imm32(2)), one_bits, constant)};
+        constant = IR::F32{ir.Select(ir.IEqual(selector, ir.Imm32(1)), one, constant)};
+        result[i] = IR::F32{ir.Select(valid, ir.Select(channel, selected, constant), zero)};
+    }
+    inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(result[0], result[1],
+                                                       result[2], result[3]));
+    return true;
+}
+
+// Runtime V# loads use the same guarded page-table path as scalar buffer
+// reads. Preserve the descriptor's stride, swizzle and thread-id addressing;
+// generate one checked dword access for every component.
+static bool LowerRuntimeBufferLoad(IR::Inst& inst, const Info& info) {
+    u32 components = 0;
+    u32 width = 4;
+    bool floating = false;
+    bool wide = false;
+    const bool formatted = inst.GetOpcode() == IR::Opcode::LoadBufferFormatF32;
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadBufferU8: components = 1; width = 1; break;
+    case IR::Opcode::LoadBufferU16: components = 1; width = 2; break;
+    case IR::Opcode::LoadBufferU32: components = 1; break;
+    case IR::Opcode::LoadBufferU32x2: components = 2; break;
+    case IR::Opcode::LoadBufferU32x3: components = 3; break;
+    case IR::Opcode::LoadBufferU32x4: components = 4; break;
+    case IR::Opcode::LoadBufferU64: components = 2; wide = true; break;
+    case IR::Opcode::LoadBufferF32: components = 1; floating = true; break;
+    case IR::Opcode::LoadBufferF32x2: components = 2; floating = true; break;
+    case IR::Opcode::LoadBufferF32x3: components = 3; floating = true; break;
+    case IR::Opcode::LoadBufferF32x4: components = 4; floating = true; break;
+    case IR::Opcode::LoadBufferFormatF32: break;
+    default: return false;
+    }
+    const auto vsharp = inst.Arg(0);
+    if (vsharp.Type() != IR::Type::U32x4) {
+        return false;
+    }
+    const auto flags = inst.Flags<IR::BufferInstInfo>();
+    auto& block = *inst.GetParent();
+    const auto point = IR::Block::InstructionList::s_iterator_to(inst);
+    IR::IREmitter ir{block, point};
+    const IR::U32 dw1{ir.CompositeExtract(vsharp, 1u)};
+    const IR::U32 dw3{ir.CompositeExtract(vsharp, 3u)};
+    const auto field = [&](const IR::U32& value, u32 offset, u32 size) {
+        return ir.BitFieldExtract(value, ir.Imm32(offset), ir.Imm32(size));
+    };
+    const auto u64_value = [&](const IR::U32& value) {
+        return IR::U64{ir.UConvert(64, value)};
+    };
+    const auto stride = u64_value(field(dw1, 16, 14));
+    const auto swizzle = ir.INotEqual(field(dw1, 31, 1), ir.Imm32(0u));
+    const auto add_tid = ir.INotEqual(field(dw3, 23, 1), ir.Imm32(0u));
+    IR::U64 index = flags.index_enable ? u64_value(IR::GetBufferIndexArg(&inst))
+                                       : ir.Imm64(u64{0});
+    if (info.sw_stage == SwStage::Compute) {
+        index = ir.IAdd(index, IR::U64{ir.Select(add_tid, u64_value(ir.LaneId()),
+                                               ir.Imm64(u64{0}))});
+    }
+    IR::U64 offset = ir.IAdd(u64_value(IR::GetBufferSOffsetArg(&inst)),
+                             ir.Imm64(u64{flags.inst_offset.Value()}));
+    if (flags.voffset_enable) {
+        offset = ir.IAdd(offset, u64_value(IR::GetBufferVOffsetArg(&inst)));
+    }
+    const IR::U32 index_shift = ir.IAdd(field(dw3, 21, 2), ir.Imm32(3u));
+    const IR::U32 element_shift = ir.IAdd(field(dw3, 19, 2), ir.Imm32(1u));
+    const IR::U64 index_stride = ir.ShiftLeftLogical(ir.Imm64(u64{1}), index_shift);
+    const IR::U64 element_size = ir.ShiftLeftLogical(ir.Imm64(u64{1}), element_shift);
+    const IR::U64 index_high = ir.ShiftRightLogical(index, index_shift);
+    const IR::U64 offset_high = ir.ShiftRightLogical(offset, element_shift);
+    const IR::U64 index_low = ir.BitwiseAnd(index, ir.ISub(index_stride, ir.Imm64(u64{1})));
+    const IR::U64 offset_low = ir.BitwiseAnd(offset, ir.ISub(element_size, ir.Imm64(u64{1})));
+    const IR::U64 swizzled = ir.IAdd(
+        ir.IMul(ir.IAdd(ir.IMul(index_high, stride), ir.IMul(offset_high, element_size)),
+                index_stride),
+        ir.IAdd(ir.IMul(index_low, element_size), offset_low));
+    const IR::U64 linear = ir.IAdd(ir.IMul(index, stride), offset);
+    IR::U64 address{ir.Select(swizzle, swizzled, linear)};
+    // Runtime ADD_TID outside compute remains outside the admitted path.
+    if (info.sw_stage != SwStage::Compute) {
+        address = IR::U64{ir.Select(add_tid, ir.Imm64(u64{1} << 48), address)};
+    }
+    if (formatted) {
+        return LowerRuntimeFormattedLoad(inst, ir, address, dw3);
+    }
+    address = ir.BitwiseAnd(address, ir.Imm64(~u64{width - 1}));
+    std::array<IR::Value, 4> words{};
+    for (u32 i = 0; i < components; ++i) {
+        const auto byte_offset = ir.IAdd(address, ir.Imm64(u64{i} * width));
+        auto* read = &*block.PrependNewInst(point, IR::Opcode::ReadBufferDma,
+                                           {vsharp, byte_offset, ir.Imm32(width)});
+        const IR::U32 value{read};
+        words[i] = floating ? IR::Value{ir.BitCast<IR::F32>(value)} :
+            width < 4 ? IR::Value{ir.UConvert(width * 8, value)} : IR::Value{value};
+    }
+    const auto result = components == 1 ? words[0] :
+        ir.CompositeConstruct(std::span<const IR::Value>{words.data(), components});
+    inst.ReplaceUsesWithAndRemove(wide ? IR::Value{ir.PackUint2x32(result)} : result);
+    return true;
+}
+
 void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resources,
                           const Profile& profile) {
     // Iterate over discovered resources and patch them after finding the sharp.
@@ -947,9 +1455,53 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     Descriptors descriptors{info};
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
+        // Only lower constant-buffer loads whose descriptor cannot be flattened.
+        // Honor the existing explicit DMA opt-in and BDA capability checks.
+        if (inst.GetOpcode() == IR::Opcode::ReadConstBuffer &&
+            profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                            info.sw_stage == SwStage::Compute) &&
+            ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
+            inst.ReplaceOpcode(IR::Opcode::ReadConstBufferDma);
+            inst.SetFlags(u64{0});
+            continue;
+        }
+        if (IsBufferInstruction(inst) &&
+            profile.CanUseRuntimeAddressing(info.sw_stage == SwStage::Fragment,
+                                            info.sw_stage == SwStage::Compute) &&
+            ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid &&
+            LowerRuntimeBufferLoad(inst, info)) {
+            continue;
+        }
         if (IsBufferInstruction(inst)) {
+            if (ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary ==
+                SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
+                LOG_ERROR(Render_Recompiler, "Unresolved runtime buffer descriptor for {}", inst.GetOpcode());
+                info.translation_failed = true;
+                return;
+            }
             PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {
+            const bool invalid_image = ConstructSharpFetch<AmdGpu::Image>(usage.sharps[0]).summary ==
+                                       SharpFetch<AmdGpu::Image>::Summary::Invalid;
+            const bool invalid_sampler = (inst.GetOpcode() == IR::Opcode::ImageSampleRaw ||
+                                          inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) &&
+                ConstructSharpFetch<AmdGpu::Sampler>(usage.sharps[1]).summary ==
+                    SharpFetch<AmdGpu::Sampler>::Summary::Invalid;
+            if (invalid_image || invalid_sampler) {
+                LOG_ERROR(Render_Recompiler, "Unresolved runtime image/sampler descriptor for {}", inst.GetOpcode());
+                info.translation_failed = true;
+                return;
+            }
+            if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+                const auto flags = inst.Flags<IR::TextureInstInfo>();
+                if (flags.has_lod_clamp && (!profile.supports_image_min_lod || flags.is_gather)) {
+                    LOG_ERROR(Render_Recompiler, "Image minimum LOD operand unsupported by host");
+                    info.translation_failed = true;
+                    return;
+                }
+            }
             PatchImageSharp(usage, info, descriptors, profile);
         }
     }
@@ -961,6 +1513,9 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             PatchBufferArgs(inst, info);
         } else if (IsImageInstruction(inst)) {
             PatchImageArgs(inst, info);
+            if (info.translation_failed) {
+                return;
+            }
         } else if (IsDataRingInstruction(inst)) {
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }

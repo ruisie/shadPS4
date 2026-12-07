@@ -21,15 +21,6 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     info = &info_;
     const auto debug_str = GetDebugString();
 
-    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
-        .requiredSubgroupSize = 64,
-    };
-    const vk::PipelineShaderStageCreateInfo shader_ci = {
-        .pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr,
-        .stage = vk::ShaderStageFlagBits::eCompute,
-        .module = module,
-        .pName = "main",
-    };
 
     u32 binding{};
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
@@ -102,16 +93,32 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     pipeline_layout = std::move(layout);
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
 
-    const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
-        .stage = shader_ci,
-        .layout = *pipeline_layout,
-    };
-    auto [pipeline_result, pipe] =
-        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
-               vk::to_string(pipeline_result));
-    pipeline = std::move(pipe);
-    SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+    StartCreation([device, pipeline_cache, module, layout_handle = *pipeline_layout,
+                   require_wave64 = instance.IsSubgroupSize64Supported(),
+                   serial_ordered_count = info_.serial_ordered_count, debug_str] {
+        const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
+            .requiredSubgroupSize = 64,
+        };
+        const vk::PipelineShaderStageCreateInfo shader_ci = {
+            .pNext = require_wave64 ? &subgroup_size_ci : nullptr,
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = module,
+            .pName = "main",
+        };
+
+        const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+            .flags = serial_ordered_count ? vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eDispatchBase}
+                                          : vk::PipelineCreateFlags{},
+            .stage = shader_ci,
+            .layout = layout_handle,
+        };
+        auto [pipeline_result, pipe] =
+            device.createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+        ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+                   vk::to_string(pipeline_result));
+        SetObjectName(device, *pipe, "Compute Pipeline {}", debug_str);
+        return std::move(pipe);
+    }, preloading);
 }
 
 ComputePipeline::~ComputePipeline() = default;

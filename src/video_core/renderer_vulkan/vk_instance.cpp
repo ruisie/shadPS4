@@ -220,7 +220,12 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR>();
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR
+#if defined(VK_KHR_shader_quad_control) && defined(VK_KHR_shader_maximal_reconvergence)
+        , vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+        vk::PhysicalDeviceShaderQuadControlFeaturesKHR
+#endif
+        >();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -238,7 +243,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 32> enabled_extensions;
+    boost::container::static_vector<const char*, 40> enabled_extensions;
     const auto add_extension = [&](std::string_view extension) -> bool {
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
@@ -316,6 +321,16 @@ bool Instance::CreateDevice() {
         fragment_shader_barycentric =
             add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
     }
+#if defined(VK_KHR_shader_quad_control) && defined(VK_KHR_shader_maximal_reconvergence)
+    // VK_KHR_shader_quad_control depends on maximal reconvergence. Query both
+    // feature bits before requesting either feature on the created device.
+    fragment_quad_control =
+        feature_chain.get<vk::PhysicalDeviceShaderQuadControlFeaturesKHR>().shaderQuadControl &&
+        feature_chain.get<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>()
+            .shaderMaximalReconvergence &&
+        add_extension(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME) &&
+        add_extension(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+#endif
     provoking_vertex = add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     shader_stencil_export = add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     image_load_store_lod = add_extension(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
@@ -437,6 +452,7 @@ bool Instance::CreateDevice() {
                 .shaderFloat64 = features.shaderFloat64,
                 .shaderInt64 = features.shaderInt64,
                 .shaderInt16 = features.shaderInt16,
+                .shaderResourceMinLod = features.shaderResourceMinLod,
                 .sparseBinding = features.sparseBinding,
                 .sparseResidencyBuffer = features.sparseResidencyBuffer,
             },
@@ -548,6 +564,14 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderClockFeaturesKHR{
             .shaderSubgroupClock = shader_clock_features.shaderSubgroupClock,
         },
+#if defined(VK_KHR_shader_quad_control) && defined(VK_KHR_shader_maximal_reconvergence)
+        vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR{
+            .shaderMaximalReconvergence = fragment_quad_control,
+        },
+        vk::PhysicalDeviceShaderQuadControlFeaturesKHR{
+            .shaderQuadControl = fragment_quad_control,
+        },
+#endif
     };
 
     if (!custom_border_color) {
@@ -602,6 +626,12 @@ bool Instance::CreateDevice() {
     if (!shader_clock) {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
     }
+#if defined(VK_KHR_shader_quad_control) && defined(VK_KHR_shader_maximal_reconvergence)
+    if (!fragment_quad_control) {
+        device_chain.unlink<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>();
+        device_chain.unlink<vk::PhysicalDeviceShaderQuadControlFeaturesKHR>();
+    }
+#endif
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {

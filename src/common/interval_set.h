@@ -86,6 +86,27 @@ public:
         Coalesce(at, m);
     }
 
+    /// Removes a half-open range, preserving the metadata of surviving pieces.
+    void Subtract(u64 start, u64 end) {
+        if (start >= end) {
+            return;
+        }
+        auto [first, last] = OverlapRun(start, end);
+        if (first == last) {
+            return;
+        }
+        IV out[2];
+        std::size_t count = 0;
+        if (first->start < start) {
+            out[count++] = first->SubRange(first->start, start);
+        }
+        const auto prev = std::prev(last);
+        if (prev->end > end) {
+            out[count++] = prev->SubRange(std::max(prev->start, end), prev->end);
+        }
+        Splice(first, last, out, count);
+    }
+
     /// Returns immutable iterator to an interval that contains provided address.
     const_iterator Find(u64 addr) const {
         auto it = std::ranges::upper_bound(intervals, addr, {}, &IV::end);

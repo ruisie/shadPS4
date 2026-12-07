@@ -93,13 +93,24 @@ EmitContext::~EmitContext() = default;
 
 Id EmitContext::Def(const IR::Value& value) {
     if (!value.IsImmediate()) {
-        return value.Inst()->Definition<Id>();
+        auto* inst = value.Inst();
+        if (const auto it = fragment_helper_operands.find(inst); it != fragment_helper_operands.end()) {
+            return it->second;
+        }
+        if (const auto it = masked_values.find(inst); it != masked_values.end()) {
+            return OpLoad(it->second.first, it->second.second);
+        }
+        return inst->Definition<Id>();
     }
     switch (value.Type()) {
     case IR::Type::Void:
         return Id{};
     case IR::Type::U1:
         return value.U1() ? true_value : false_value;
+    case IR::Type::U8:
+        return Constant(U8, static_cast<u32>(value.U8()));
+    case IR::Type::U16:
+        return Constant(U16, static_cast<u32>(value.U16()));
     case IR::Type::U32:
         return ConstU32(value.U32());
     case IR::Type::U64:
@@ -295,9 +306,17 @@ void EmitContext::DefineWorkgroupIndex() {
     const Id workgroup_x{OpCompositeExtract(U32[1], workgroup_id_val, 0)};
     const Id workgroup_y{OpCompositeExtract(U32[1], workgroup_id_val, 1)};
     const Id workgroup_z{OpCompositeExtract(U32[1], workgroup_id_val, 2)};
-    const Id num_workgroups{OpLoad(U32[3], num_workgroups_id)};
-    const Id num_workgroups_x{OpCompositeExtract(U32[1], num_workgroups, 0)};
-    const Id num_workgroups_y{OpCompositeExtract(U32[1], num_workgroups, 1)};
+    Id num_workgroups_x, num_workgroups_y;
+    if (info.serial_ordered_count) {
+        num_workgroups_x = OpLoad(U32[1], EmitBufferAccess(
+            ordered_count_dispatch_index, ConstU32(0), PointerType::U32));
+        num_workgroups_y = OpLoad(U32[1], EmitBufferAccess(
+            ordered_count_dispatch_index, ConstU32(1), PointerType::U32));
+    } else {
+        const Id num_workgroups{OpLoad(U32[3], num_workgroups_id)};
+        num_workgroups_x = OpCompositeExtract(U32[1], num_workgroups, 0);
+        num_workgroups_y = OpCompositeExtract(U32[1], num_workgroups, 1);
+    }
     workgroup_index_id =
         OpIAdd(U32[1], OpIAdd(U32[1], workgroup_x, OpIMul(U32[1], workgroup_y, num_workgroups_x)),
                OpIMul(U32[1], workgroup_z, OpIMul(U32[1], num_workgroups_x, num_workgroups_y)));
@@ -860,6 +879,8 @@ void EmitContext::DefineBuffers() {
             bda_pagetable_index = buffers.size();
         } else if (desc.buffer_type == BufferType::FaultBuffer) {
             fault_buffer_index = buffers.size();
+        } else if (desc.buffer_type == BufferType::OrderedCountDispatch) {
+            ordered_count_dispatch_index = buffers.size();
         }
 
         // Define aliases depending on the shader usage.
@@ -1044,6 +1065,14 @@ void EmitContext::DefineImagesAndSamplers() {
 }
 
 void EmitContext::DefineSharedMemory() {
+    if (info.uses_fragment_lds) {
+        ASSERT(info.hw_stage == HwStage::Fragment);
+        const Id array = TypeArray(U32[1], ConstU32(FragmentLdsBytes / sizeof(u32)));
+        fragment_lds = DefineVariable(array, std::nullopt, spv::StorageClass::Private,
+                                      ConstantNull(array));
+        fragment_lds_u32_pointer = TypePointer(spv::StorageClass::Private, U32[1]);
+        Name(fragment_lds, "quad_lds");
+    }
     if (info.hw_stage != HwStage::Compute) {
         return;
     }
@@ -1224,6 +1253,22 @@ Id EmitContext::DefineGetBdaPointer() {
     Name(func, "get_bda_pointer");
     AddLabel();
 
+    // All scalar DMA consumers share this gate. Never index the page table
+    // or form a physical pointer from an unaligned/out-of-range guest address.
+    const auto low_ok = OpLogicalNot(U1[1], OpULessThan(U1[1], address,
+                                                       Constant(U64, u64{0x400000})));
+    const auto high_ok = OpULessThan(U1[1], address, Constant(U64, (u64{1} << 40) - 3));
+    const auto aligned = OpIEqual(U1[1], OpBitwiseAnd(U64, address, Constant(U64, u64{3})),
+                                  u64_zero_value);
+    const auto valid = OpLogicalAnd(U1[1], aligned, OpLogicalAnd(U1[1], low_ok, high_ok));
+    const auto invalid_label = OpLabel();
+    const auto valid_label = OpLabel();
+    OpSelectionMerge(valid_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(valid, valid_label, invalid_label);
+    AddLabel(invalid_label);
+    OpReturnValue(u64_zero_value);
+    AddLabel(valid_label);
+
     const auto fault_label{OpLabel()};
     const auto available_label{OpLabel()};
     const auto merge_label{OpLabel()};
@@ -1250,9 +1295,10 @@ Id EmitContext::DefineGetBdaPointer() {
     const auto page_mask{OpShiftLeftLogical(U32[1], u32_one_value, page_mod32)};
     const auto fault_ptr{
         OpAccessChain(fault_pointer_type, fault_buffer_id, u32_zero_value, page_div32)};
-    const auto fault_value{OpLoad(U32[1], fault_ptr)};
-    const auto fault_value_masked{OpBitwiseOr(U32[1], fault_value, page_mask)};
-    OpStore(fault_ptr, fault_value_masked);
+    // Different invocations can fault on different pages in the same word.
+    // Atomic OR preserves every reported bit.
+    OpAtomicOr(U32[1], fault_ptr, ConstU32(static_cast<u32>(spv::Scope::Device)),
+               u32_zero_value, page_mask);
 
     // Return null pointer
     const auto fallback_result{u64_zero_value};
@@ -1283,11 +1329,12 @@ Id EmitContext::DefineReadConst(bool dynamic) {
     AddLabel();
 
     const auto base_lo{OpUConvert(U64, OpCompositeExtract(U32[1], base, 0))};
-    const auto base_hi{OpUConvert(U64, OpCompositeExtract(U32[1], base, 1))};
+    const auto base_hi{OpUConvert(U64, OpBitwiseAnd(U32[1],
+        OpCompositeExtract(U32[1], base, 1), ConstU32(0xffffu)))};
     const auto base_shift{OpShiftLeftLogical(U64, base_hi, ConstU32(32U))};
     const auto base_addr{OpBitwiseOr(U64, base_lo, base_shift)};
-    const auto offset_bytes{OpShiftLeftLogical(U32[1], offset, ConstU32(2U))};
-    const auto addr{OpIAdd(U64, base_addr, OpUConvert(U64, offset_bytes))};
+    const auto offset_bytes{OpShiftLeftLogical(U64, OpUConvert(U64, offset), ConstU32(2U))};
+    const auto addr{OpIAdd(U64, base_addr, offset_bytes)};
 
     const auto result = EmitDwordMemoryRead(addr, [&]() {
         if (dynamic) {
@@ -1297,6 +1344,100 @@ Id EmitContext::DefineReadConst(bool dynamic) {
         }
     });
 
+    OpReturnValue(result);
+    OpFunctionEnd();
+    return func;
+}
+
+Id EmitContext::DefineReadConstBufferDma() {
+    const auto func_type{TypeFunction(U32[1], U32[4], U64, U32[1])};
+    const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
+    const auto vsharp{OpFunctionParameter(U32[4])};
+    const auto offset{OpFunctionParameter(U64)};
+    const auto width{OpFunctionParameter(U32[1])};
+    Name(func, "read_const_buffer_dma");
+    const auto entry_label{AddLabel()};
+
+    // Use the range the bound buffer would have had (AmdGpu::Buffer::GetSize): num_records bytes,
+    // or num_records elements of stride bytes. Dwords past it read 0. 64-bit math, so a V# with
+    // num_records = 0xffffffff doesn't wrap.
+    const auto dword1{OpCompositeExtract(U32[1], vsharp, 1)};
+    const auto num_records{OpUConvert(U64, OpCompositeExtract(U32[1], vsharp, 2))};
+    const auto stride{
+        OpUConvert(U64, OpBitFieldUExtract(U32[1], dword1, ConstU32(16U), ConstU32(14U)))};
+    const auto size{OpSelect(U64, OpIEqual(U1[1], stride, u64_zero_value), num_records,
+                             OpIMul(U64, stride, num_records))};
+    // A zero width disables an unused word without touching the page table.
+    const auto valid_width{OpLogicalOr(U1[1], OpIEqual(U1[1], width, ConstU32(1)),
+        OpLogicalOr(U1[1], OpIEqual(U1[1], width, ConstU32(2)),
+                    OpIEqual(U1[1], width, ConstU32(4))))};
+    const auto tail{OpUConvert(U64, OpISub(U32[1], width, u32_one_value))};
+    const auto last_byte{OpIAdd(U64, offset, tail)};
+    const auto in_range{OpLogicalAnd(U1[1], valid_width,
+        OpLogicalAnd(U1[1], OpULessThan(U1[1], offset, size),
+            OpLogicalAnd(U1[1], OpUGreaterThanEqual(U1[1], last_byte, offset),
+                                OpULessThan(U1[1], last_byte, size))))};
+
+    // Validate both the descriptor type and the complete dword address before DMA.
+    // The backing page table covers the 40-bit guest address space.
+    const auto base_lo{OpBitwiseAnd(U32[1], OpCompositeExtract(U32[1], vsharp, 0), ConstU32(~3U))};
+    const auto base_hi{OpBitwiseAnd(U32[1], dword1, ConstU32(0xffU))};
+    const auto base{OpBitwiseOr(U64, OpUConvert(U64, base_lo),
+                                OpShiftLeftLogical(U64, OpUConvert(U64, base_hi), ConstU32(32U)))};
+    const auto address{OpIAdd(U64, base, offset)};
+    const auto last_address{OpIAdd(U64, address, tail)};
+    const auto address_low_valid{OpLogicalNot(U1[1], OpULessThan(U1[1], address,
+                                                                Constant(U64, u64{0x400000})))};
+    const auto address_high_valid{OpULessThan(U1[1], last_address,
+                                              Constant(U64, u64{1} << 40))};
+    const auto type{OpBitFieldUExtract(U32[1], OpCompositeExtract(U32[1], vsharp, 3),
+                                       ConstU32(30U), ConstU32(2U))};
+    const auto valid_type{OpIEqual(U1[1], type, u32_zero_value)};
+    const auto valid_address{OpLogicalAnd(U1[1], address_low_valid,
+        OpLogicalAnd(U1[1], address_high_valid,
+            OpLogicalAnd(U1[1], OpUGreaterThanEqual(U1[1], address, base),
+                                OpUGreaterThanEqual(U1[1], last_address, address))))};
+    const auto valid{OpLogicalAnd(U1[1], in_range,
+                                  OpLogicalAnd(U1[1], valid_address, valid_type))};
+
+    const auto read_label{OpLabel()};
+    const auto read_end_label{OpLabel()};
+    const auto merge_label{OpLabel()};
+    OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(valid, read_label, merge_label);
+
+    AddLabel(read_label);
+    // BDA page-table entries require dword alignment. Subword reads use
+    // an aligned word and extract only the bytes admitted by the bounds check.
+    const auto aligned{OpBitwiseAnd(U64, address, Constant(U64, ~u64{3}))};
+    const auto lane{OpBitwiseAnd(U32[1], OpUConvert(U32[1], address), ConstU32(3))};
+    const auto shift{OpShiftLeftLogical(U32[1], lane, ConstU32(3))};
+    const auto low{EmitDwordMemoryRead(aligned, [&] { return u32_zero_value; })};
+    const auto shifted{OpShiftRightLogical(U32[1], low, shift)};
+    const auto crosses{OpUGreaterThan(U1[1], OpIAdd(U32[1], lane, width), ConstU32(4))};
+    const auto low_label{last_label};
+    const auto high_label{OpLabel()};
+    const auto assembled_label{OpLabel()};
+    OpSelectionMerge(assembled_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(crosses, high_label, assembled_label);
+    AddLabel(high_label);
+    const auto high{EmitDwordMemoryRead(OpIAdd(U64, aligned, Constant(U64, u64{4})),
+                                       [&] { return u32_zero_value; })};
+    const auto high_shift{OpBitwiseAnd(U32[1], OpISub(U32[1], ConstU32(32), shift),
+                                      ConstU32(31))};
+    const auto combined{OpBitwiseOr(U32[1], shifted, OpShiftLeftLogical(U32[1], high, high_shift))};
+    const auto high_end{last_label};
+    OpBranch(assembled_label);
+    AddLabel(assembled_label);
+    const auto assembled{OpPhi(U32[1], shifted, low_label, combined, high_end)};
+    const auto bits{OpShiftLeftLogical(U32[1], width, ConstU32(3))};
+    const auto value{OpBitFieldUExtract(U32[1], assembled, u32_zero_value, bits)};
+    OpBranch(read_end_label);
+    AddLabel(read_end_label);
+    OpBranch(merge_label);
+
+    AddLabel(merge_label);
+    const auto result{OpPhi(U32[1], value, read_end_label, u32_zero_value, entry_label)};
     OpReturnValue(result);
     OpFunctionEnd();
     return func;
@@ -1322,6 +1463,9 @@ void EmitContext::DefineFunctions() {
     if (True(info.readconst_types & Info::ReadConstType::Dynamic)) {
         LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses dynamic ReadConst", info.pgm_hash);
         read_const_dynamic = DefineReadConst(true);
+    }
+    if (True(info.readconst_types & Info::ReadConstType::DynamicBuffer)) {
+        read_const_buffer_dma = DefineReadConstBufferDma();
     }
 }
 

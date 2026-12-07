@@ -36,6 +36,8 @@ enum class AtomicOp : u32 {
     CmpSwap,
     Add,
     Sub,
+    Rsub,
+    MaskOr,
     Smin,
     Umin,
     Smax,
@@ -71,6 +73,10 @@ public:
 
     // Instruction categories
     void EmitPrologue(IR::Block* first_block);
+    void EnableLinearQuadLds(bool dynamic = false) {
+        linear_quad_lds = true;
+        dynamic_quad_lds = dynamic;
+    }
     void EmitFetch(const GcnInst& inst);
     void EmitExport(const GcnInst& inst);
     void EmitFlowControl(const GcnInst& inst);
@@ -280,6 +286,9 @@ public:
     void V_MED3_F32(const GcnInst& inst);
     void V_MED3_U32(bool is_signed, const GcnInst& inst);
     void V_SAD(const GcnInst& inst);
+    void V_PACKED_SAD(const GcnInst& inst);
+    void V_QUAD_SAD(const GcnInst& inst);
+    void V_LERP_U8(const GcnInst& inst);
     void V_SAD_U32(const GcnInst& inst);
     void V_CVT_PK_U16_U32(const GcnInst& inst);
     void V_CVT_PK_I16_I32(const GcnInst& inst);
@@ -338,12 +347,15 @@ public:
     // DS
     template <typename T = IR::U32>
     void DS_OP(const GcnInst& inst, AtomicOp op, bool rtn);
-    void DS_OP_F32(const GcnInst& inst, AtomicOp op);
+    template <typename T = IR::U32>
+    void DS_EXCHANGE_PAIR(const GcnInst& inst, bool stride64);
+    void DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn);
     void DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
     void DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
     void DS_SWIZZLE_B32(const GcnInst& inst);
     void DS_APPEND(const GcnInst& inst);
     void DS_CONSUME(const GcnInst& inst);
+    void DS_ORDERED_COUNT(const GcnInst& inst);
     void DS_CMPST(int bit_size, bool rtn, const GcnInst& inst);
 
     // Buffer Memory
@@ -373,6 +385,9 @@ private:
     template <typename T = IR::U64>
     [[nodiscard]] T GetSrc64(const InstOperand& operand);
     [[nodiscard]] IR::F32 GetSrcMix(const InstOperand& operand);
+    [[nodiscard]] IR::F32 DecodeHalf(const IR::U32& bits);
+    [[nodiscard]] IR::U32 EncodeHalf(const IR::F32& value, AmdGpu::FpRoundMode mode);
+    [[nodiscard]] IR::U32 EncodeHalf(const IR::F32& value);
     template <typename T = IR::U32, bool is_signed = false>
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
@@ -396,6 +411,8 @@ private:
     void LogMissingOpcode(const GcnInst& inst);
 
     IR::VectorReg GetScratchVgpr(u32 offset);
+    void WriteLinearQuadLds(const IR::U32& addr, const IR::U32& data);
+    IR::U32 ReadLinearQuadLds(const IR::U32& addr);
 
 private:
     IR::IREmitter ir;
@@ -404,6 +421,14 @@ private:
     const Profile& profile;
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
+    bool linear_quad_lds{};
+    bool dynamic_quad_lds{};
+    struct QuadLdsWrite {
+        IR::U32 address;
+        IR::U32 data;
+        IR::U32 active;
+    };
+    std::vector<QuadLdsWrite> quad_lds_stores;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     FetchShaderData fetch_data{};
     bool opcode_missing = false;

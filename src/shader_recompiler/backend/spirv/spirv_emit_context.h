@@ -100,6 +100,7 @@ public:
     }
 
     template <typename... Args>
+        requires(sizeof...(Args) >= 2)
     [[nodiscard]] Id ConstU32(Args&&... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
         static_assert(size >= 2);
@@ -113,6 +114,7 @@ public:
     }
 
     template <typename... Args>
+        requires(sizeof...(Args) >= 2)
     [[nodiscard]] Id ConstS32(Args&&... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
         static_assert(size >= 2);
@@ -126,6 +128,7 @@ public:
     }
 
     template <typename... Args>
+        requires(sizeof...(Args) >= 2)
     [[nodiscard]] Id ConstF32(Args... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
         static_assert(size >= 2);
@@ -340,6 +343,10 @@ public:
         }
     };
 
+    // A private mirror of the guest's 64 KiB LDS for quad-local fragment access.
+    static constexpr u32 FragmentLdsBytes = 64 * 1024;
+    Id fragment_lds{};
+    Id fragment_lds_u32_pointer{};
     SharedDefinition shared_guest_def;
     SharedDefinition shared_scratch_def;
 
@@ -394,10 +401,16 @@ public:
     boost::container::small_vector<TextureDefinition, 8> images;
     boost::container::small_vector<Id, 4> samplers;
     std::unordered_map<u32, Id> first_to_last_label_map;
+    // Only populated by the predicated compute backend: SSA values survive
+    // physical reconvergence points, but inactive lanes do not update them.
+    std::unordered_map<const IR::Inst*, std::pair<Id, Id>> masked_values;
+    // Per-instruction overrides used only during converged fragment evaluation.
+    std::unordered_map<const IR::Inst*, Id> fragment_helper_operands;
 
     size_t flatbuf_index{};
     size_t bda_pagetable_index{};
     size_t fault_buffer_index{};
+    size_t ordered_count_dispatch_index{};
     Id physical_pointer_type_u32;
 
     Id sampler_type{};
@@ -430,6 +443,7 @@ public:
 
     Id read_const{};
     Id read_const_dynamic{};
+    Id read_const_buffer_dma{};
 
 private:
     void DefineArithmeticTypes();
@@ -455,6 +469,7 @@ private:
     Id DefineGetBdaPointer();
 
     Id DefineReadConst(bool dynamic);
+    Id DefineReadConstBufferDma();
 
     Id GetBufferSize(u32 sharp_idx);
 };

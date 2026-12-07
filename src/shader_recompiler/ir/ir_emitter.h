@@ -36,6 +36,7 @@ public:
     [[nodiscard]] Dest BitCast(const Source& value);
 
     U1 ConditionRef(const U1& value);
+    void KeepAlive(const Value& value);
 
     void Prologue();
     void Epilogue();
@@ -43,7 +44,7 @@ public:
     void Discard(const U1& cond);
     void DebugPrint(const char* fmt, boost::container::small_vector<Value, 5> args);
 
-    void Barrier();
+    void Barrier(bool compiler_inserted = false);
     void WorkgroupMemoryBarrier();
     void DeviceMemoryBarrier();
     void SubgroupBarrier();
@@ -104,6 +105,9 @@ public:
     [[nodiscard]] U32 LoadSharedU32Scratch(const U32& offset);
     [[nodiscard]] U64 LoadSharedU64Scratch(const U32& offset);
     void WriteSharedU32Scratch(const U32& value, const U32& offset);
+    void AtomicOrSharedU32Scratch(const U32& offset, const U32& value);
+    [[nodiscard]] U32 FragmentLdsLoad(const U32& address);
+    void FragmentLdsStore(const U32& address, const U32& value, const U1& active);
 
     [[nodiscard]] U32U64 SharedAtomicIAdd(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicISub(const U32& address, const U32U64& data, bool is_gds);
@@ -116,13 +120,17 @@ public:
     [[nodiscard]] U32U64 SharedAtomicAnd(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicOr(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicXor(const U32& address, const U32U64& data, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicRSub(const U32& address, const U32U64& value, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicMaskOr(const U32& address, const U32U64& mask,
+                                           const U32U64& value, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                              const U32U64& cmp_value, bool is_gds);
 
     template <typename T = U32>
-    [[nodiscard]] T SharedAtomicInc(const U32& address, bool is_gds);
+    [[nodiscard]] T SharedAtomicInc(const U32& address, const T& limit, bool is_gds);
     template <typename T = U32>
-    [[nodiscard]] T SharedAtomicDec(const U32& address, bool is_gds);
+    [[nodiscard]] T SharedAtomicDec(const U32& address, const T& limit, bool is_gds);
 
     [[nodiscard]] U32 ReadConst(const Value& base, const U32& offset);
     [[nodiscard]] U32 ReadConstBuffer(const Value& handle, const U32& index, BufferInstInfo info);
@@ -162,15 +170,19 @@ public:
     [[nodiscard]] Value BufferAtomicFMax(const Value& handle, const Value& address,
                                          const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicInc(const Value& handle, const Value& address,
-                                        BufferInstInfo info);
+                                        const Value& limit, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicDec(const Value& handle, const Value& address,
-                                        BufferInstInfo info);
+                                        const Value& limit, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicAnd(const Value& handle, const Value& address,
                                         const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicOr(const Value& handle, const Value& address,
                                        const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicXor(const Value& handle, const Value& address,
                                         const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicRSub(const Value& handle, const Value& address,
+                                         const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicMaskOr(const Value& handle, const Value& address,
+                                           const Value& mask, const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicSwap(const Value& handle, const Value& address,
                                          const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicCmpSwap(const Value& handle, const Value& address,
@@ -182,6 +194,7 @@ public:
 
     [[nodiscard]] U32 DataAppend(const U32& gds_dw_offset);
     [[nodiscard]] U32 DataConsume(const U32& gds_dw_offset);
+    [[nodiscard]] U32 SerialOrderedCount(const U32& offset, const U32& value, bool swap);
     [[nodiscard]] U32 LaneId();
     [[nodiscard]] U32 WaveId();
     [[nodiscard]] U32 SubgroupId();
@@ -189,6 +202,7 @@ public:
     [[nodiscard]] U32 Shuffle(const U32& value, const U32& index);
     [[nodiscard]] U32 ShuffleXor(const U32& value, const U32& mask);
     [[nodiscard]] U32 ReadFirstLane(const U32& value);
+    [[nodiscard]] U32 ReadFirstLane(const U32& value, const U1& exec);
     [[nodiscard]] U32 ReadLane(const U32& value, const U32& lane);
     [[nodiscard]] U32 WriteLane(const U32& value, const U32& write_value, const U32& lane);
     [[nodiscard]] U64 Ballot(const U1& bit);
@@ -248,9 +262,11 @@ public:
     [[nodiscard]] F32 FPLog2(const F32& value);
     [[nodiscard]] F32 FPPow(const F32& x, const F32& y);
     [[nodiscard]] F32 FPLdexp(const F32& value, const U32& exp);
+    [[nodiscard]] F64 FPLdexp(const F64& value, const U32& exp);
     [[nodiscard]] F32F64 FPRecip(const F32F64& value);
     [[nodiscard]] F32F64 FPRecipSqrt(const F32F64& value);
     [[nodiscard]] F32 FPSqrt(const F32& value);
+    [[nodiscard]] F64 FPSqrt64(const F64& value);
     [[nodiscard]] F32F64 FPSaturate(const F32F64& value);
     [[nodiscard]] F32F64 FPClamp(const F32F64& value, const F32F64& min_value,
                                  const F32F64& max_value);
@@ -404,9 +420,23 @@ public:
                                                    const F32& dref, const F32& lod,
                                                    const Value& offset, TextureInstInfo info);
 
+    [[nodiscard]] Value ImageSampleImplicitLodMin(const Value& handle, const Value& coords,
+                                                  const F32& bias, const Value& offset,
+                                                  const F32& min_lod, TextureInstInfo info);
+    [[nodiscard]] Value ImageSampleDrefImplicitLodMin(const Value& handle, const Value& coords,
+                                                      const F32& dref, const F32& bias,
+                                                      const Value& offset, const F32& min_lod,
+                                                      TextureInstInfo info);
+    [[nodiscard]] Value ImageGradientDref(const Value& handle, const Value& coords,
+                                          const Value& dx, const Value& dy, const Value& offset,
+                                          const F32& lod_clamp, const F32& dref,
+                                          TextureInstInfo info);
+
     [[nodiscard]] Value ImageQueryDimension(const Value& handle, const U32& lod,
                                             const U1& skip_mips, TextureInstInfo info);
 
+    [[nodiscard]] Value ImageQueryLodRaw(const Value& handle, const Value& sampler,
+                                         const Value& coords, TextureInstInfo info);
     [[nodiscard]] Value ImageQueryLod(const Value& handle, const Value& coords,
                                       TextureInstInfo info);
     [[nodiscard]] Value ImageGather(const Value& handle, const Value& coords, const Value& offset,

@@ -131,6 +131,7 @@ private:
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
 
     void ResetBindings(bool is_compute);
+    void DispatchOrderedWorkgroups(const std::array<u32, 3>& dimensions);
 
     void FlushPeriodically();
 
@@ -189,6 +190,7 @@ private:
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
     Shader::PushData push_data;
+    std::array<u32, 3> ordered_dispatch_dimensions{};
 
     bool attachment_feedback_loop{};
     bool needs_barrier{};

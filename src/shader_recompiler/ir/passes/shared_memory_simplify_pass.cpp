@@ -25,6 +25,9 @@ static bool Requires64BitSharedAtomic(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicAnd64:
     case IR::Opcode::SharedAtomicOr64:
     case IR::Opcode::SharedAtomicXor64:
+    case IR::Opcode::SharedAtomicRSub64:
+    case IR::Opcode::SharedAtomicMaskOr64:
+    case IR::Opcode::SharedAtomicSwap64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         return true;
     default:
@@ -82,34 +85,10 @@ void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
             }
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
             const IR::U32 offset{inst.Arg(0)};
-            if (False(atomic_types & IR::Type::U16)) {
-                switch (inst.GetOpcode()) {
-                case IR::Opcode::LoadSharedU16: {
-                    const IR::U32 dword_offset{ir.BitwiseAnd(offset, ir.Imm32(~3U))};
-                    const IR::U32 dword_value{ir.LoadShared(32, false, dword_offset)};
-                    const IR::U32 bit_offset{
-                        ir.IMul(ir.BitwiseAnd(offset, ir.Imm32(2U)), ir.Imm32(8U))};
-                    const IR::U32 value{ir.BitFieldExtract(dword_value, bit_offset, ir.Imm32(16U))};
-                    inst.ReplaceUsesWithAndRemove(ir.UConvert(16, value));
-                    continue;
-                }
-                case IR::Opcode::WriteSharedU16: {
-                    const IR::U32 value{ir.UConvert(32, IR::U16{inst.Arg(1)})};
-                    const IR::U32 bit_offset{
-                        ir.IMul(ir.BitwiseAnd(offset, ir.Imm32(2U)), ir.Imm32(8U))};
-                    const IR::U32 dword_offset{ir.BitwiseAnd(offset, ir.Imm32(~3U))};
-                    const IR::U32 dword_value{
-                        ir.LoadShared(32, false, ir.BitwiseAnd(offset, dword_offset))};
-                    const IR::U32 new_dword_value{
-                        ir.BitFieldInsert(dword_value, value, bit_offset, ir.Imm32(16U))};
-                    ir.WriteShared(32, new_dword_value, dword_offset);
-                    inst.Invalidate();
-                    continue;
-                }
-                default:
-                    break;
-                }
-            }
+            // Preserve subword memory operations. A dword load/modify/store
+            // can lose a neighboring halfword written by another invocation.
+            // The storage pass keeps the original access width when native
+            // shared-memory aliasing is unavailable.
             if (False(atomic_types & IR::Type::U64)) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::LoadSharedU64: {

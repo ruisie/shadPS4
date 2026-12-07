@@ -44,7 +44,7 @@ public:
 
     iterator PrependNewInst(iterator insertion_point, const Inst& base_inst);
     iterator PrependNewInst(iterator insertion_point, Opcode op,
-                            std::initializer_list<Value> args = {}, u32 flags = 0);
+                            std::initializer_list<Value> args = {}, u64 flags = 0);
 
     void AddBranch(Block* block);
 
@@ -136,6 +136,7 @@ public:
     SsaState ssa_state;
     const Shader::Gcn::Block* cfg_block{};
     U1 branch_cond{};
+    std::vector<U1> jump_table_conds; ///< One ConditionRef per Gcn::JumpTable target.
 
     Common::ObjectPool<Inst>* inst_pool;
     InstructionList instructions;

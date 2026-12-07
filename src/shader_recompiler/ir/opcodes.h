@@ -93,6 +93,76 @@ constexpr u8 NUM_ARGS[]{
     return Detail::META_TABLE[static_cast<size_t>(op)].arg_types[arg_index];
 }
 
+// The last operand is an explicit per-invocation side-effect predicate.
+ // Keeping it in the normal operand list preserves SSA uses and cloning.
+[[nodiscard]] constexpr bool HasResourcePredicate(Opcode op) noexcept {
+    switch (op) {
+    case Opcode::StoreBufferU8:
+    case Opcode::StoreBufferU16:
+    case Opcode::StoreBufferU32:
+    case Opcode::StoreBufferU32x2:
+    case Opcode::StoreBufferU32x3:
+    case Opcode::StoreBufferU32x4:
+    case Opcode::StoreBufferU64:
+    case Opcode::StoreBufferF32:
+    case Opcode::StoreBufferF32x2:
+    case Opcode::StoreBufferF32x3:
+    case Opcode::StoreBufferF32x4:
+    case Opcode::StoreBufferFormatF32:
+    case Opcode::BufferAtomicIAdd32:
+    case Opcode::BufferAtomicIAdd64:
+    case Opcode::BufferAtomicISub32:
+    case Opcode::BufferAtomicISub64:
+    case Opcode::BufferAtomicSMin32:
+    case Opcode::BufferAtomicSMin64:
+    case Opcode::BufferAtomicUMin32:
+    case Opcode::BufferAtomicUMin64:
+    case Opcode::BufferAtomicFMin32:
+    case Opcode::BufferAtomicSMax32:
+    case Opcode::BufferAtomicSMax64:
+    case Opcode::BufferAtomicUMax32:
+    case Opcode::BufferAtomicUMax64:
+    case Opcode::BufferAtomicFMax32:
+    case Opcode::BufferAtomicInc32:
+    case Opcode::BufferAtomicInc64:
+    case Opcode::BufferAtomicDec32:
+    case Opcode::BufferAtomicDec64:
+    case Opcode::BufferAtomicAnd32:
+    case Opcode::BufferAtomicAnd64:
+    case Opcode::BufferAtomicOr32:
+    case Opcode::BufferAtomicOr64:
+    case Opcode::BufferAtomicXor32:
+    case Opcode::BufferAtomicXor64:
+    case Opcode::BufferAtomicRSub32:
+    case Opcode::BufferAtomicMaskOr32:
+    case Opcode::BufferAtomicSwap32:
+    case Opcode::BufferAtomicRSub64:
+    case Opcode::BufferAtomicMaskOr64:
+    case Opcode::BufferAtomicSwap64:
+    case Opcode::BufferAtomicCmpSwap32:
+    case Opcode::BufferAtomicCmpSwap64:
+    case Opcode::BufferAtomicFCmpSwap32:
+    case Opcode::ImageWrite:
+    case Opcode::ImageAtomicIAdd32:
+    case Opcode::ImageAtomicSMin32:
+    case Opcode::ImageAtomicUMin32:
+    case Opcode::ImageAtomicSMax32:
+    case Opcode::ImageAtomicUMax32:
+    case Opcode::ImageAtomicFMax32:
+    case Opcode::ImageAtomicFMin32:
+    case Opcode::ImageAtomicInc32:
+    case Opcode::ImageAtomicDec32:
+    case Opcode::ImageAtomicAnd32:
+    case Opcode::ImageAtomicOr32:
+    case Opcode::ImageAtomicXor32:
+    case Opcode::ImageAtomicExchange32:
+    case Opcode::ImageAtomicCmpSwap32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /// Get the name of an opcode
 [[nodiscard]] std::string_view NameOf(Opcode op);
 
@@ -112,5 +182,5 @@ struct fmt::formatter<Shader::IR::Opcode> {
 template <>
 struct magic_enum::customize::enum_range<Shader::IR::Opcode> {
     static constexpr int min = static_cast<int>(Shader::IR::Opcode::Phi);
-    static constexpr int max = static_cast<int>(Shader::IR::Opcode::GroupAny);
+    static constexpr int max = static_cast<int>(Shader::IR::Opcode::GroupBitwiseXor32);
 };

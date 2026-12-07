@@ -120,7 +120,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     const auto discard_buffer_cache = True(flags & DownloadMemoryFlags::DiscardBufferCache);
     ASSERT(!(is_sync && is_priority));
 
-    u32 copy_size = 0;
+    u64 copy_size = 0;
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
     for (u32 mip = 0; mip < image_mips; ++mip) {
         const u32 width = std::max(image.info.size.width >> mip, 1u);
@@ -143,24 +143,24 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
             .imageOffset = {0, 0, 0},
             .imageExtent = {extent_width, extent_height, depth},
         });
-        copy_size += mip_size;
+        copy_size = std::max(copy_size, u64{mip_offset} + mip_size);
     }
     if (buffer_copies.empty()) {
         return;
     }
-    ASSERT(copy_size <= image.info.guest_size);
+    ASSERT(copy_size <= image_size);
+    const auto ticket = buffer_cache.BeginImageReadback(image_addr, copy_size);
+    if (!ticket) {
+        return;
+    }
     const auto download =
         runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, !is_sync);
 
     tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
 
-    const auto write_data = [this, image_addr, copy_size, download, discard_buffer_cache, is_sync] {
+    const auto write_data = [this, image_addr, ticket, download, discard_buffer_cache, is_sync] {
         download.Invalidate();
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr), download.mapped,
-                                                  copy_size);
-        if (discard_buffer_cache) {
-            buffer_cache.UnmarkRegionAsGpuModified(image_addr, copy_size, true);
-        }
+        buffer_cache.CompleteImageReadback(ticket, image_addr, download.mapped, discard_buffer_cache);
         if (!is_sync) {
             runtime.GetStagingPool().FreeDeferred(download);
         }
@@ -237,6 +237,10 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
             }
             // Ensure image is reuploaded when accessed again.
             image.flags |= ImageFlagBits::GpuDirty;
+            if (const ImageId depth_id = GetAssociatedDepth(image)) {
+                // The image is a stencil plane, its contents live in the depth image.
+                slot_images[depth_id].flags |= ImageFlagBits::StencilDirty;
+            }
             next_end = std::max<VAddr>(next_end, next + image.info.guest_size);
         });
         next = next_end > next ? next_end : end;
@@ -722,6 +726,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     if (desc.type == BindingType::Storage) {
+        buffer_cache.InvalidateImageReadbacks(image.info.guest_address, image.info.guest_size);
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
@@ -741,12 +746,16 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
     }
 
     auto& registered = it->second;
-    if (registered.type != info.type || registered.owner_uid != info.owner_uid) {
+    if (registered.type != info.type) {
         registered = info;
         return;
     }
 
-    // Preserve the current clear state when the same render target is rebound.
+    // Preserve the current clear state when the surface is rebound, by another image too.
+    if (registered.owner_uid != info.owner_uid) {
+        registered.owner_uid = info.owner_uid;
+        registered.clear_mask |= info.clear_mask;
+    }
     registered.owner_id = info.owner_id;
     registered.num_samples = info.num_samples;
 }
@@ -760,6 +769,7 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
 
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    buffer_cache.InvalidateImageReadbacks(image.info.guest_address, image.info.guest_size);
     image.flags |= ImageFlagBits::GpuModified;
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
@@ -802,6 +812,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    buffer_cache.InvalidateImageReadbacks(image.info.guest_address, image.info.guest_size);
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
@@ -928,6 +939,45 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     runtime.UploadImage(&image, buffer, image_copies);
+}
+
+void TextureCache::RefreshStencil(Image& image) {
+    if (False(image.flags & ImageFlagBits::StencilDirty)) {
+        return;
+    }
+    image.flags &= ~ImageFlagBits::StencilDirty;
+    if (image.info.num_samples > 1) {
+        return;
+    }
+
+    // Describe the stencil plane as an 8-bit image of the same dimensions.
+    ImageInfo info = image.info;
+    info.tile_mode = info.stencil_tile_mode;
+    info.array_mode = AmdGpu::GetArrayMode(info.tile_mode);
+    info.num_bits = 8;
+    info.guest_address = info.stencil_addr;
+    info.guest_size = info.stencil_size;
+    info.mips_layout[0].size = info.stencil_size;
+
+    const auto [in_buffer, in_offset] =
+        buffer_cache.ObtainBufferForImage(info.guest_address, info.guest_size);
+    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, info);
+    const auto& mip = info.mips_layout[0];
+    const vk::BufferImageCopy copy = {
+        .bufferOffset = offset,
+        .bufferRowLength = mip.pitch,
+        .bufferImageHeight = mip.height,
+        .imageSubresource{
+            .aspectMask = vk::ImageAspectFlagBits::eStencil,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = info.resources.layers,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {std::min<u32>(mip.pitch, info.size.width),
+                        std::min<u32>(mip.height, info.size.height), 1},
+    };
+    runtime.UploadImage(&image, buffer, {&copy, 1});
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,

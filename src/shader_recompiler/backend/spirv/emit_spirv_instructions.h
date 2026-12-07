@@ -23,6 +23,7 @@ class EmitContext;
 // Microinstruction emitters
 Id EmitPhi(EmitContext& ctx, IR::Inst* inst);
 void EmitVoid(EmitContext& ctx);
+void EmitKeepAlive(EmitContext& ctx);
 Id EmitConditionRef(EmitContext& ctx, const IR::Value& value);
 void EmitGetScc(EmitContext& ctx);
 void EmitGetExec(EmitContext& ctx);
@@ -65,6 +66,8 @@ void EmitGetMaskLaneVariable(EmitContext& ctx);
 void EmitSetScc(EmitContext& ctx);
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset);
 Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index);
+Id EmitReadConstBufferDma(EmitContext& ctx, Id vsharp, Id index);
+Id EmitReadBufferDma(EmitContext& ctx, Id vsharp, Id byte_offset, Id width);
 Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
 Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
 Id EmitLoadBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
@@ -92,6 +95,7 @@ void EmitStoreBufferFormatF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
 Id EmitBufferAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicIAdd64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicISub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicISub64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicSMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicSMin64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicUMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
@@ -102,13 +106,25 @@ Id EmitBufferAtomicSMax64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
 Id EmitBufferAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicUMax64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitBufferAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
+Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit);
+Id EmitBufferAtomicInc64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit);
+Id EmitBufferAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit);
+Id EmitBufferAtomicDec64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id limit);
 Id EmitBufferAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicAnd64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicOr64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicXor32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicXor64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicRSub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicMaskOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id mask, Id value);
+Id EmitBufferAtomicRSub64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicMaskOr64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id mask, Id value);
 Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicSwap64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
+                             Id cmp_value);
+Id EmitBufferAtomicCmpSwap64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
                              Id cmp_value);
 Id EmitBufferAtomicFCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
                               Id cmp_value);
@@ -137,9 +153,13 @@ Id EmitUndefU32x4(EmitContext& ctx);
 Id EmitUndefF32(EmitContext& ctx);
 Id EmitUndefF32x2(EmitContext& ctx);
 Id EmitUndefU64(EmitContext& ctx);
+Id EmitFragmentLdsLoad(EmitContext& ctx, Id address);
+void EmitFragmentLdsStore(EmitContext& ctx, Id address, Id value, Id active);
+Id EmitLoadSharedU8(EmitContext& ctx, IR::Inst* inst, Id offset);
 Id EmitLoadSharedU16(EmitContext& ctx, IR::Inst* inst, Id offset);
 Id EmitLoadSharedU32(EmitContext& ctx, IR::Inst* inst, Id offset);
 Id EmitLoadSharedU64(EmitContext& ctx, IR::Inst* inst, Id offset);
+void EmitWriteSharedU8(EmitContext& ctx, IR::Inst* inst, Id offset, Id value);
 void EmitWriteSharedU16(EmitContext& ctx, IR::Inst* inst, Id offset, Id value);
 void EmitWriteSharedU32(EmitContext& ctx, IR::Inst* inst, Id offset, Id value);
 void EmitWriteSharedU64(EmitContext& ctx, IR::Inst* inst, Id offset, Id value);
@@ -157,16 +177,22 @@ Id EmitSharedAtomicSMin64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicFMin32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicAnd32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicAnd64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicOr32(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicOr32(EmitContext& ctx, IR::Inst* inst, Id offset, Id value);
 Id EmitSharedAtomicOr64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicXor32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicXor64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicInc32(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicInc64(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset);
+Id EmitSharedAtomicInc32(EmitContext& ctx, Id offset, Id limit);
+Id EmitSharedAtomicInc64(EmitContext& ctx, Id offset, Id limit);
+Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset, Id limit);
+Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset, Id limit);
 Id EmitSharedAtomicISub32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicRSub32(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicMaskOr32(EmitContext& ctx, Id offset, Id mask, Id value);
+Id EmitSharedAtomicRSub64(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicMaskOr64(EmitContext& ctx, Id offset, Id mask, Id value);
+Id EmitSharedAtomicSwap32(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicSwap64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value);
 Id EmitSharedAtomicCmpSwap64(EmitContext& ctx, Id offset, Id value, Id cmp_value);
 
@@ -265,12 +291,14 @@ Id EmitFPCos(EmitContext& ctx, Id value);
 Id EmitFPExp2(EmitContext& ctx, Id value);
 Id EmitFPPow(EmitContext& ctx, Id x, Id y);
 Id EmitFPLdexp(EmitContext& ctx, Id value, Id exp);
+Id EmitFPLdexp64(EmitContext& ctx, Id value, Id exp);
 Id EmitFPLog2(EmitContext& ctx, Id value);
 Id EmitFPRecip32(EmitContext& ctx, Id value);
 Id EmitFPRecip64(EmitContext& ctx, Id value);
 Id EmitFPRecipSqrt32(EmitContext& ctx, Id value);
 Id EmitFPRecipSqrt64(EmitContext& ctx, Id value);
 Id EmitFPSqrt(EmitContext& ctx, Id value);
+Id EmitFPSqrt64(EmitContext& ctx, Id value);
 Id EmitFPSaturate32(EmitContext& ctx, Id value);
 Id EmitFPSaturate64(EmitContext& ctx, Id value);
 Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value);
@@ -447,11 +475,18 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
                                   Id bias, const IR::Value& offset);
 Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
                                   Id lod, const IR::Value& offset);
+Id EmitImageSampleImplicitLodMin(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
+                                 Id bias, const IR::Value& offset, Id min_lod);
+Id EmitImageSampleDrefImplicitLodMin(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
+                                     Id dref, Id bias, const IR::Value& offset, Id min_lod);
+Id EmitImageGradientDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
+                         Id dx, Id dy, const IR::Value& offset, Id depth_lod);
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                    const IR::Value& offset);
 Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                        const IR::Value& offset, Id dref);
 Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod, bool skip_mips);
+Id EmitImageQueryLodRaw(EmitContext& ctx, IR::Inst* inst, u32 handle, Id sampler, Id coords);
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords);
 Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id derivatives_dx,
                      Id derivatives_dy, const IR::Value& offset, const IR::Value& lod_clamp);
@@ -484,15 +519,25 @@ Id EmitSubgroupId(EmitContext& ctx);
 Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index);
 Id EmitShuffle(EmitContext& ctx, Id value, Id index);
 Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask);
-Id EmitReadFirstLane(EmitContext& ctx, Id value);
+Id EmitReadFirstLane(EmitContext& ctx, Id value, Id exec);
 Id EmitReadLane(EmitContext& ctx, Id value, Id lane);
-Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane);
+Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, Id lane);
 Id EmitBallot(EmitContext& ctx, Id bit);
 Id EmitBallotFindLsb(EmitContext& ctx, Id mask);
 Id EmitInverseBallot(EmitContext& ctx, Id mask);
 Id EmitGroupAny(EmitContext& ctx, Id bit);
+Id EmitGroupIAdd32(EmitContext& ctx, Id value);
+Id EmitGroupSMin32(EmitContext& ctx, Id value);
+Id EmitGroupUMin32(EmitContext& ctx, Id value);
+Id EmitGroupSMax32(EmitContext& ctx, Id value);
+Id EmitGroupUMax32(EmitContext& ctx, Id value);
+Id EmitGroupBitwiseAnd32(EmitContext& ctx, Id value);
+Id EmitGroupBitwiseOr32(EmitContext& ctx, Id value);
+Id EmitGroupBitwiseXor32(EmitContext& ctx, Id value);
 Id EmitDataAppend(EmitContext& ctx, Id gds_dw_offset, Id exec);
 Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec);
+Id EmitSerialOrderedCount(EmitContext& ctx, IR::Inst* inst, u32 handle, Id offset,
+                          Id value, Id exec);
 
 void EmitEmitVertex(EmitContext& ctx);
 void EmitEmitPrimitive(EmitContext& ctx);

@@ -74,8 +74,11 @@ set(NGS2_TEST_SOURCES
     # Tests
     test_ngs2.cpp
 )
+list(TRANSFORM SHADER_RECOMPILER PREPEND ${CMAKE_SOURCE_DIR}/ OUTPUT_VARIABLE SHADER_RECOMPILER_SOURCES)
+
 set(GCN_TEST_SOURCES
     # Under test
+    ${SHADER_RECOMPILER_SOURCES}
     ${CMAKE_SOURCE_DIR}/src/core/emulator_settings.cpp
     ${CMAKE_SOURCE_DIR}/src/core/emulator_state.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/emit_spirv.cpp
@@ -98,11 +101,13 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/control_flow_graph.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/format.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/decode.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/decode.h
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/fetch_shader.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/fetch_shader.h
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/instruction.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/translate/data_share.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/translate/export.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/translate/translate.cpp
@@ -152,6 +157,8 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/common/logging/classes.cpp
     ${CMAKE_SOURCE_DIR}/src/common/logging/log.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ntapi.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/decoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/signal_context.cpp
 
     # Stubs that replace dependencies
     stubs/common_stub.cpp
@@ -168,7 +175,22 @@ set(GCN_TEST_SOURCES
     gcn/translator.cpp
 
     # Tests
+    common/test_lru_cache.cpp
+    common/test_stable_stub_registry.cpp
+    common/test_aac_pcm_range.cpp
+    common/test_sparse_output_buffer.cpp
+    common/test_serdes.cpp
+    common/test_readback_range.cpp
+    common/test_shader_profile.cpp
+    common/test_range_generation.cpp
+    common/test_interval_subtract.cpp
+    common/test_pm4_type0.cpp
+    common/test_pm4_ring_packet.cpp
+    common/test_ordered_dispatch.cpp
     gcn/test_gcn_instructions.cpp
+    gcn/test_control_flow_graph.cpp
+    gcn/test_image_address_liveness.cpp
+    gcn/test_quad_broadcast_hoisting.cpp
 )
 
 add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})
@@ -213,6 +235,8 @@ target_link_libraries(shadps4_gcn_test PRIVATE
     SDL3::SDL3
     spdlog::spdlog
     half::half
+    xbyak::xbyak
+    Zydis::Zydis
 )
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/div_ceil.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/fault_manager.h"
@@ -147,7 +148,7 @@ void FaultManager::ProcessFaultBuffer() {
         .bufferMemoryBarrierCount = 1,
         .pBufferMemoryBarriers = &pre_barrier,
     });
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
+    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fault_process_pipeline_layout, 0,
                                 writes);
     // 1 bit per page, 32 pages per workgroup
@@ -164,10 +165,22 @@ void FaultManager::ProcessFaultBuffer() {
     scheduler.DeferOperation([this, mapped, area = current_area] {
         fault_ranges.Clear();
         const u64* fault_buf = std::bit_cast<const u64*>(mapped);
-        const u32 fault_count = fault_buf[0];
-        for (u32 i = 1; i <= fault_count; ++i) {
-            fault_ranges.Add(fault_buf[i], sparse_pagesize);
-            LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", fault_buf[i]);
+        // The shader's atomic counter can exceed the number of entries it stored.
+        const u64 reported_count = fault_buf[0];
+        const u64 fault_count = std::min<u64>(reported_count, MaxPageFaults - 1);
+        for (u64 i = 1; i <= fault_count; ++i) {
+            const u64 address = fault_buf[i];
+            // Guest virtual address zero is not mapped (system-managed VA starts at
+            // 0x400000). Do not instantiate a buffer for an invalid DMA fault.
+            if (address == 0 || address % sparse_pagesize != 0 ||
+                address / sparse_pagesize >= sparse_num_pages) {
+                continue;
+            }
+            if (buffer_cache.IsFullyUnmapped(address, sparse_pagesize)) {
+                continue;
+            }
+            fault_ranges.Add(address, sparse_pagesize);
+            LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", address);
         }
         fault_ranges.ForEach([&](VAddr start, VAddr end) {
             ASSERT_MSG((end - start) <= std::numeric_limits<u32>::max(),

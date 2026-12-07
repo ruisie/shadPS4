@@ -4,6 +4,7 @@
 #include "common/io_file.h"
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
+#include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -271,8 +272,6 @@ void Translator::EmitPrologue(IR::Block* first_block) {
                         ir.GetAttributeU32(IR::Attribute::PackedHullInvocationInfo));
 
         if (runtime_info.sw.tcs.offchip_lds_enable) {
-            // No off-chip tessellation has been observed yet. If this survives dead code elim,
-            // revisit
             ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::OffChipLdsBase));
         }
         ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::TessFactorsBufferBase));
@@ -292,6 +291,13 @@ void Translator::EmitPrologue(IR::Block* first_block) {
         ir.SetVectorReg(IR::VectorReg::V2, ir.Imm32(0u));
         // V3 is the actual PrimitiveID as intended by the shader author.
         ir.SetVectorReg(IR::VectorReg::V3, ir.GetAttributeU32(IR::Attribute::PrimitiveId));
+        if (runtime_info.sw.tes.offchip_lds_enable) {
+            // As VS, the streamout config SGPR precedes the off-chip base
+            if (runtime_info.hw_stage == HwStage::Vertex) {
+                ++dst_sreg;
+            }
+            ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::OffChipLdsBase));
+        }
         break;
     case SwStage::Compute:
         ir.SetVectorReg(dst_vreg++, ir.GetAttributeU32(IR::Attribute::LocalInvocationId, 0));
@@ -306,6 +312,19 @@ void Translator::EmitPrologue(IR::Block* first_block) {
         }
         if (runtime_info.hw.cs.tgid_enable[2]) {
             ir.SetScalarReg(dst_sreg++, ir.GetAttributeU32(IR::Attribute::WorkgroupId, 2));
+        }
+        if (runtime_info.hw.cs.tg_size_en) {
+            const auto [x, y, z] = runtime_info.hw.cs.workgroup_size;
+            const u32 waves = (x * y * z + 63) / 64;
+            ASSERT(waves > 0 && waves < 64);
+            const auto wave = ir.ShiftRightLogical(
+                ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex), ir.Imm32(6));
+            const auto term = ir.IAdd(wave, ir.IMul(
+                ir.GetAttributeU32(IR::Attribute::WorkgroupIndex), ir.Imm32(waves)));
+            auto value = ir.BitFieldInsert(ir.Imm32(waves), term, ir.Imm32(6), ir.Imm32(11));
+            const auto first = ir.Select(ir.IEqual(wave, ir.Imm32(0)), ir.Imm32(1), ir.Imm32(0));
+            value = ir.BitFieldInsert(value, IR::U32{first}, ir.Imm32(31), ir.Imm32(1));
+            ir.SetScalarReg(dst_sreg++, IR::U32{value});
         }
         break;
     case SwStage::Geometry:
@@ -484,6 +503,119 @@ T Translator::GetSrc(const InstOperand& operand) {
 template IR::U32 Translator::GetSrc<IR::U32>(const InstOperand&);
 template IR::F32 Translator::GetSrc<IR::F32>(const InstOperand&);
 
+// Decode the raw binary16 encoding using integer operations. Every finite
+// binary16 value is representable in binary32; even a half subnormal
+// becomes a normal float. Avoid host FP16 denormal and conversion modes.
+IR::F32 Translator::DecodeHalf(const IR::U32& bits) {
+    const IR::U32 sign = ir.ShiftLeftLogical(ir.BitwiseAnd(bits, ir.Imm32(0x8000u)),
+                                            ir.Imm32(16));
+    const auto exponent = ir.BitFieldExtract(bits, ir.Imm32(10), ir.Imm32(5));
+    const auto fraction = ir.BitwiseAnd(bits, ir.Imm32(0x3ffu));
+    const auto zero = ir.IEqual(fraction, ir.Imm32(0));
+    const auto subnormal = ir.IEqual(exponent, ir.Imm32(0));
+    const auto special = ir.IEqual(exponent, ir.Imm32(31));
+    const IR::U32 ordinary = ir.BitwiseOr(
+        ir.ShiftLeftLogical(ir.IAdd(exponent, ir.Imm32(112)), ir.Imm32(23)),
+        ir.ShiftLeftLogical(fraction, ir.Imm32(13)));
+    const IR::U32 inf_nan = ir.BitwiseOr(ir.Imm32(0x7f800000u),
+                                         ir.ShiftLeftLogical(fraction, ir.Imm32(13)));
+    // Guard the zero case before FindUMsb and all dynamic shifts.
+    const IR::U32 safe_fraction{ir.Select(zero, ir.Imm32(1), fraction)};
+    const auto top = ir.FindUMsb(safe_fraction);
+    const auto normalization = ir.ISub(ir.Imm32(23), top);
+    const auto sub_fraction = ir.BitwiseAnd(ir.ShiftLeftLogical(safe_fraction, normalization),
+                                            ir.Imm32(0x7fffffu));
+    const auto sub_exponent = ir.ShiftLeftLogical(ir.IAdd(top, ir.Imm32(103)), ir.Imm32(23));
+    IR::U32 tiny = ir.BitwiseOr(sub_exponent, sub_fraction);
+    if (!(static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) & 1u)) {
+        tiny = ir.Imm32(0);
+    }
+    tiny = IR::U32{ir.Select(zero, ir.Imm32(0), tiny)};
+    const IR::U32 finite{ir.Select(subnormal, tiny, ordinary)};
+    const IR::U32 magnitude{ir.Select(special, inf_nan, finite)};
+    return ir.BitCast<IR::F32>(ir.BitwiseOr(sign, magnitude));
+}
+
+// Convert the FP32 result to binary16 with explicit GCN rounding. All
+// dynamic shifts are bounded, including when an input is a NaN or infinity.
+// This conversion is independent of the Vulkan driver's FP16 feature bits.
+IR::U32 Translator::EncodeHalf(const IR::F32& value, AmdGpu::FpRoundMode mode) {
+    const auto raw = ir.BitCast<IR::U32>(value);
+    const IR::U32 sign = ir.BitFieldExtract(raw, ir.Imm32(31), ir.Imm32(1));
+    const auto exponent = ir.BitFieldExtract(raw, ir.Imm32(23), ir.Imm32(8));
+    const auto fraction = ir.BitwiseAnd(raw, ir.Imm32(0x7fffffu));
+    const auto negative = ir.INotEqual(sign, ir.Imm32(0));
+    const auto nonzero = ir.INotEqual(ir.BitwiseAnd(raw, ir.Imm32(0x7fffffffu)), ir.Imm32(0));
+    const auto special = ir.IEqual(exponent, ir.Imm32(255));
+    const auto nan = ir.INotEqual(fraction, ir.Imm32(0));
+    const auto toward_infinity = [&]() -> IR::U1 {
+        switch (mode) {
+        case AmdGpu::FpRoundMode::PlusInf: return ir.LogicalNot(negative);
+        case AmdGpu::FpRoundMode::MinInf: return negative;
+        default: return ir.Imm1(false);
+        }
+    }();
+
+    // The normal and subnormal paths share a round-to-integer primitive.
+    // shift in [1, 31]; remainder never uses a shift by the word width.
+    const auto round = [&](const IR::U32& significand, const IR::U32& shift) -> IR::U32 {
+        const auto unit = ir.ShiftLeftLogical(ir.Imm32(1), shift);
+        const auto mask = ir.ISub(unit, ir.Imm32(1));
+        const auto remainder = ir.BitwiseAnd(significand, mask);
+        const IR::U32 truncated = ir.ShiftRightLogical(significand, shift);
+        IR::U1 increment;
+        if (mode == AmdGpu::FpRoundMode::NearestEven) {
+            const auto halfway = ir.ShiftRightLogical(unit, ir.Imm32(1));
+            const auto odd = ir.INotEqual(ir.BitwiseAnd(truncated, ir.Imm32(1)), ir.Imm32(0));
+            increment = ir.LogicalOr(ir.IGreaterThan(remainder, halfway, false),
+                                    ir.LogicalAnd(ir.IEqual(remainder, halfway), odd));
+        } else {
+            increment = ir.LogicalAnd(toward_infinity, ir.INotEqual(remainder, ir.Imm32(0)));
+        }
+        return ir.IAdd(truncated, IR::U32{ir.Select(increment, ir.Imm32(1), ir.Imm32(0))});
+    };
+
+    const IR::U32 significand = ir.BitwiseOr(fraction, ir.Imm32(0x800000u));
+    // For binary32 exponent 113..142 the half result is normal. Carry
+    // from the rounded fraction naturally increments the half exponent.
+    const IR::U32 normal = ir.IAdd(
+        ir.ShiftLeftLogical(ir.ISub(exponent, ir.Imm32(113)), ir.Imm32(10)),
+        round(significand, ir.Imm32(13)));
+    const auto overflow = ir.LogicalOr(ir.IGreaterThan(exponent, ir.Imm32(142), false),
+                                      ir.IGreaterThanEqual(normal, ir.Imm32(0x7c00u), false));
+    const IR::U32 overflow_value = mode == AmdGpu::FpRoundMode::NearestEven
+        ? ir.Imm32(0x7c00u)
+        : IR::U32{ir.Select(toward_infinity, ir.Imm32(0x7c00u), ir.Imm32(0x7bffu))};
+    const IR::U32 large{ir.Select(overflow, overflow_value, normal)};
+
+    // Half subnormals have a fixed quantum of 2^-24. Exponents 102..112
+    // can round to nonzero in nearest-even; smaller nonzero values only
+    // round up in a directed mode. A carry can produce the smallest normal.
+    const auto shift = ir.UMin(ir.UMax(ir.ISub(ir.Imm32(126), exponent), ir.Imm32(1)),
+                              ir.Imm32(31));
+    const IR::U32 rounded = round(significand, shift);
+    const auto tiny_increment = ir.LogicalAnd(nonzero, toward_infinity);
+    const IR::U32 tiny{ir.Select(tiny_increment, ir.Imm32(1), ir.Imm32(0))};
+    IR::U32 small{ir.Select(ir.ILessThan(exponent, ir.Imm32(102), false), tiny, rounded)};
+    if (!(static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) & 2u)) {
+        small = IR::U32{ir.Select(ir.ILessThan(small, ir.Imm32(0x400), false),
+                                  ir.Imm32(0), small)};
+    }
+    const IR::U32 finite{ir.Select(ir.ILessThan(exponent, ir.Imm32(113), false), small, large)};
+    // Retain sign and the high payload bits; quiet NaNs so a discarded
+    // payload can never turn a NaN into an infinity.
+    const IR::U32 payload = ir.BitwiseOr(ir.ShiftRightLogical(fraction, ir.Imm32(13)),
+                                        ir.Imm32(0x200u));
+    const IR::U32 exceptional{ir.Select(nan, ir.BitwiseOr(ir.Imm32(0x7c00u), payload),
+                                        ir.Imm32(0x7c00u))};
+    const IR::U32 result{ir.Select(special, exceptional, finite)};
+    return ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(15)), result);
+}
+
+IR::U32 Translator::EncodeHalf(const IR::F32& value) {
+    return EncodeHalf(value, runtime_info.props.fp_round_mode16_64);
+}
+
 template <typename T, bool is_signed>
 T Translator::GetSrc16(const InstOperand& operand) {
     constexpr bool is_float = std::is_same_v<T, IR::F32>;
@@ -496,47 +628,24 @@ T Translator::GetSrc16(const InstOperand& operand) {
         }
     };
 
-    const auto number_format = []() -> AmdGpu::NumberFormat {
+    const auto extract = [&](const IR::U32& word) -> T {
+        const auto bits = ir.BitFieldExtract(word, ir.Imm32(operand.op_sel.op_sel ? 16u : 0u),
+                                             ir.Imm32(16u), !is_float && is_signed);
         if constexpr (is_float) {
-            return AmdGpu::NumberFormat::Float;
+            return DecodeHalf(bits);
         } else {
-            return AmdGpu::NumberFormat::Uint;
-        }
-    }();
-
-    const auto bitcast_to_u = [&](auto value) -> IR::U32 {
-        if constexpr (is_float) {
-            return ir.BitCast<IR::U32>(value);
-        } else {
-            return value;
+            return bits;
         }
     };
-
-    const auto cast = [&](auto value) -> T {
-        if constexpr (is_float) {
-            return value;
-        } else {
-            return ir.BitFieldExtract(ir.BitCast<IR::U32>(value), ir.Imm32(0), ir.Imm32(16),
-                                      is_signed);
-        }
-    };
-
-    const auto op_sel = operand.op_sel.op_sel;
 
     T value{};
     switch (operand.field) {
-    case OperandField::ScalarGPR: {
-        const auto f = ir.GetScalarReg<T>(IR::ScalarReg(operand.code));
-        value = cast(IR::F32{
-            ir.CompositeExtract(ir.Unpack2x16(number_format, bitcast_to_u(f)), op_sel ? 1 : 0)});
+    case OperandField::ScalarGPR:
+        value = extract(ir.GetScalarReg<IR::U32>(IR::ScalarReg(operand.code)));
         break;
-    }
-    case OperandField::VectorGPR: {
-        const auto v = ir.GetVectorReg<T>(IR::VectorReg(operand.code));
-        value = cast(IR::F32{
-            ir.CompositeExtract(ir.Unpack2x16(number_format, bitcast_to_u(v)), op_sel ? 1 : 0)});
+    case OperandField::VectorGPR:
+        value = extract(ir.GetVectorReg<IR::U32>(IR::VectorReg(operand.code)));
         break;
-    }
     case OperandField::ConstZero:
         value = get_imm(0U);
         break;
@@ -585,13 +694,7 @@ T Translator::GetSrc16(const InstOperand& operand) {
         value = get_imm(0U);
         break;
     case OperandField::VccLo:
-        if constexpr (is_float) {
-            value = IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(number_format, ir.GetVccLo()), op_sel ? 1 : 0)};
-        } else {
-            value = cast(IR::F32{ir.CompositeExtract(
-                ir.Unpack2x16(number_format, bitcast_to_u(ir.GetVccLo())), op_sel ? 1 : 0)});
-        }
+        value = extract(ir.GetVccLo());
         break;
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
@@ -638,13 +741,9 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
             } else {
                 return ir.GetVectorReg<IR::F32>(value);
             }
-        } else if (operand.op_sel.op_sel) {
-            return IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, getter_u), 1)};
-        } else {
-            return IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, getter_u), 0)};
         }
+        return DecodeHalf(ir.BitFieldExtract(getter_u,
+            ir.Imm32(operand.op_sel.op_sel ? 16u : 0u), ir.Imm32(16)));
     };
 
     IR::F32 value{};
@@ -867,27 +966,17 @@ pk_type<T> Translator::GetSrcPk(const InstOperand& operand) {
         }
     };
 
-    constexpr auto number_format = [&]() {
-        if constexpr (is_float) {
-            return AmdGpu::NumberFormat::Float;
-        } else {
-            return AmdGpu::NumberFormat::Uint;
-        }
-    }();
-
-    const auto cast = [&](auto value) -> T {
-        if constexpr (is_float) {
-            return value;
-        } else {
-            return ir.BitFieldExtract(ir.BitCast<IR::U32>(value), ir.Imm32(0), ir.Imm32(16),
-                                      is_signed);
-        }
-    };
-
-    const auto extract = [&](auto value) -> pk_type<T> {
-        auto v_unpacked = ir.Unpack2x16(number_format, value);
-        return {cast(IR::F32{ir.CompositeExtract(v_unpacked, operand.op_sel.op_sel)}),
-                cast(IR::F32{ir.CompositeExtract(v_unpacked, operand.op_sel.op_sel_hi)})};
+    const auto extract = [&](const IR::U32& word) -> pk_type<T> {
+        const auto half = [&](bool high) -> T {
+            const auto bits = ir.BitFieldExtract(word, ir.Imm32(high ? 16u : 0u),
+                                                 ir.Imm32(16), !is_float && is_signed);
+            if constexpr (is_float) {
+                return DecodeHalf(bits);
+            } else {
+                return bits;
+            }
+        };
+        return {half(operand.op_sel.op_sel), half(operand.op_sel.op_sel_hi)};
     };
 
     pk_type<T> value{};
@@ -1005,6 +1094,17 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
         return ir.SetVccLo(result);
     case OperandField::VccHi:
         return ir.SetVccHi(result);
+    case OperandField::ExecLo:
+    case OperandField::ExecHi: {
+        const auto old = ir.UnpackUint2x32(ir.Ballot(ir.GetExec()));
+        const IR::U32 value = result.Type() == IR::Type::F32
+            ? ir.BitCast<IR::U32>(IR::F32{result}) : IR::U32{result};
+        const IR::U32 lo = operand.field == OperandField::ExecLo
+            ? value : IR::U32{ir.CompositeExtract(old, 0)};
+        const IR::U32 hi = operand.field == OperandField::ExecHi
+            ? value : IR::U32{ir.CompositeExtract(old, 1)};
+        return ir.SetExec(ir.InverseBallot(ir.PackUint2x32(ir.CompositeConstruct(lo, hi))));
+    }
     case OperandField::M0:
         return ir.SetM0(result);
     default:
@@ -1038,7 +1138,7 @@ void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
 
     const auto cast = [&](auto value) -> IR::U32 {
         if (value.Type() == IR::Type::F32) {
-            return ir.UConvert(32, ir.BitCast<IR::U16>(IR::F16{ir.FPConvert(16, value)}));
+            return EncodeHalf(IR::F32{value});
         } else if (value.Type() == IR::Type::U32) {
             return value;
         } else {
@@ -1084,7 +1184,7 @@ void Translator::SetDst64(const InstOperand& operand, const IR::U64F64& value_ra
             if (runtime_info.props.dx10_clamp) {
                 value_untyped = ir.FPSaturate(value_untyped);
             } else {
-                value_untyped = ir.FPClamp(value_untyped, ir.Imm32(0.f), ir.Imm32(1.f));
+                value_untyped = ir.FPClamp(value_untyped, ir.Imm64(0.0), ir.Imm64(1.0));
             }
         }
     }
@@ -1151,12 +1251,13 @@ void Translator::SetDstPk(const InstOperand& operand, const pk_type<T>& value) {
 
     IR::U32 value_raw{};
     if constexpr (std::is_same_v<T, IR::F32>) {
-        value_raw =
-            ir.Pack2x16(AmdGpu::NumberFormat::Float, ir.CompositeConstruct(v.first, v.second));
+        value_raw = ir.BitwiseOr(EncodeHalf(v.first),
+                                  ir.ShiftLeftLogical(EncodeHalf(v.second), ir.Imm32(16)));
     } else {
-        value_raw = ir.Pack2x16(AmdGpu::NumberFormat::Uint,
-                                ir.CompositeConstruct(ir.BitCast<IR::F32, IR::U32>(v.first),
-                                                      ir.BitCast<IR::F32, IR::U32>(v.second)));
+        const auto lo = ir.BitwiseAnd(v.first, ir.Imm32(0xffffu));
+        const auto hi = ir.ShiftLeftLogical(ir.BitwiseAnd(v.second, ir.Imm32(0xffffu)),
+                                            ir.Imm32(16u));
+        value_raw = ir.BitwiseOr(lo, hi);
     }
     SetDst(operand, value_raw);
 }
@@ -1239,7 +1340,10 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
     }
     ir = IR::IREmitter{*block, block->begin()};
     pc = start_pc;
-    for (const auto& inst : inst_list) {
+    const Gcn::Block* cfg_block = block->cfg_block;
+    const bool is_jump_table = cfg_block && cfg_block->end_class == EndClass::IndirectBranch;
+    for (u32 i = 0; i < inst_list.size(); i++) {
+        const auto& inst = inst_list[i];
         pc += inst.length;
 
         // Special case for emitting fetch shader.
@@ -1249,11 +1353,33 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
             EmitFetch(inst);
             continue;
         }
+        // Preserve both destination SGPRs of the proven static table load.
+        if (is_jump_table && cfg_block->begin_index + i == cfg_block->jump_table.load_index) {
+            const auto& table = cfg_block->jump_table;
+            const IR::U32 index = ir.GetScalarReg(IR::ScalarReg(table.index_reg));
+            IR::U32 lo = ir.Imm32(static_cast<u32>(table.offsets.back()));
+            IR::U32 hi = ir.Imm32(static_cast<u32>(table.offsets.back() >> 32));
+            for (size_t j = table.targets.size() - 1; j-- > 0;) {
+                const auto match = ir.IEqual(index, ir.Imm32(table.targets[j].first));
+                lo = IR::U32{ir.Select(match, ir.Imm32(static_cast<u32>(table.offsets[j])), lo)};
+                hi = IR::U32{ir.Select(match, ir.Imm32(static_cast<u32>(table.offsets[j] >> 32)), hi)};
+            }
+            ir.SetScalarReg(IR::ScalarReg(inst.dst[0].code), lo);
+            ir.SetScalarReg(IR::ScalarReg(inst.dst[0].code + 1), hi);
+            continue;
+        }
 
         TranslateInstruction(inst);
     }
     if (cond != IR::Condition::True && cond != IR::Condition::False) {
         block->branch_cond = ir.ConditionRef(ir.Condition(cond));
+    }
+    if (is_jump_table) {
+        const auto& table = cfg_block->jump_table;
+        const IR::U32 offset = ir.GetScalarReg(IR::ScalarReg(table.index_reg));
+        for (const auto& [value, _] : table.targets) {
+            block->jump_table_conds.push_back(ir.ConditionRef(ir.IEqual(offset, ir.Imm32(value))));
+        }
     }
 }
 

@@ -178,6 +178,11 @@ public:
         return fragment_shader_barycentric;
     }
 
+    /// Returns true when quad control and its reconvergence dependency are enabled.
+    bool IsFragmentQuadControlSupported() const {
+        return fragment_quad_control;
+    }
+
     /// Returns true when VK_AMD_shader_explicit_vertex_parameter is supported.
     bool IsAmdShaderExplicitVertexParameterSupported() const {
         return amd_shader_explicit_vertex_parameter;
@@ -247,9 +252,11 @@ public:
         return vk12_features.bufferDeviceAddress;
     }
 
-    /// Returns true if the subgroup size can be set to match guest subgroup size
+    /// Returns true if a compute pipeline may require the guest's subgroup size.
     bool IsSubgroupSize64Supported() const {
-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
+               vk13_props.maxSubgroupSize >= 64 &&
+               bool(vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute);
     }
 
     /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
@@ -355,7 +362,40 @@ public:
         return vk11_props.subgroupSize;
     }
 
+    bool IsComputeSubgroupArithmeticSupported() const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
+               bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute);
+    }
+
+    bool IsFragmentSubgroupArithmeticSupported() const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
+               bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
+    }
+
+    bool IsVertexSubgroupArithmeticSupported() const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
+               bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
+    }
+
+    bool IsFragmentStoresAndAtomicsSupported() const {
+        return features.fragmentStoresAndAtomics;
+    }
+
+    bool IsVertexPipelineStoresAndAtomicsSupported() const {
+        return features.vertexPipelineStoresAndAtomics;
+    }
+
+    bool IsStageSubgroupArithmeticSupported(vk::ShaderStageFlagBits stage) const {
+        return bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic) &&
+               bool(vk11_props.subgroupSupportedStages & stage);
+    }
+
     /// Returns the maximum size of compute shared memory.
+    std::array<u32, 3> MaxComputeWorkgroupCounts() const {
+        const auto& counts = properties.limits.maxComputeWorkGroupCount;
+        return {counts[0], counts[1], counts[2]};
+    }
+
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;
     }
@@ -460,6 +500,10 @@ public:
     }
 
     /// Returns whether shaderStorageImageMultisample is supported.
+    bool IsShaderResourceMinLodSupported() const {
+        return features.shaderResourceMinLod;
+    }
+
     bool IsMultisampleStorageImageSupported() const {
         return features.shaderStorageImageMultisample;
     }
@@ -529,6 +573,7 @@ private:
     u32 queue_family_index{0};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
+    bool fragment_quad_control{};
     bool amd_shader_explicit_vertex_parameter{};
     bool depth_clip_control{};
     bool depth_clip_enable{};

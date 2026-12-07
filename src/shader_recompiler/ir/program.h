@@ -19,6 +19,9 @@ struct Program {
     BlockList post_order_blocks;
     std::vector<Gcn::GcnInst> ins_list;
     u32 next_reg_index{};
+    bool masked_wave64{};
+    bool scheduled_wave64{};
+    bool masked_fragment_lds{};
     Info& info;
 };
 

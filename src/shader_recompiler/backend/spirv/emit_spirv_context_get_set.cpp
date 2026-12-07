@@ -54,20 +54,32 @@ Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
 
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     const u32 flatbuf_off_dw = inst->Flags<u32>();
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !ctx.profile.support_bda) {
+    if (flatbuf_off_dw != 0) {
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
-    if (flatbuf_off_dw == 0) {
+    if (ctx.info.uses_dma && ctx.profile.support_bda) {
         return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_dynamic, addr, offset);
-    } else {
-        return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
+    // Offset zero is the unresolved marker, not a valid scalar-load location.
+    // Do not substitute SGPR0 as an arbitrary pointer or descriptor dword.
+    // This is a diagnostic fallback, not successful emulation of the read.
+    return ctx.u32_zero_value;
 }
 
 Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
     const Id ptr{ctx.EmitBufferAccess(handle, index, PointerType::U32)};
     const Id result{ctx.OpLoad(ctx.U32[1], ptr)};
     return result;
+}
+
+Id EmitReadConstBufferDma(EmitContext& ctx, Id vsharp, Id index) {
+    const Id offset = ctx.OpShiftLeftLogical(ctx.U64, ctx.OpUConvert(ctx.U64, index),
+                                            ctx.ConstU32(2u));
+    return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_buffer_dma, vsharp, offset, ctx.ConstU32(4));
+}
+
+Id EmitReadBufferDma(EmitContext& ctx, Id vsharp, Id byte_offset, Id width) {
+    return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_buffer_dma, vsharp, byte_offset, width);
 }
 
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {

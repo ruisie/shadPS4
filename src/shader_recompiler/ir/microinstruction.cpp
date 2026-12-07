@@ -10,7 +10,7 @@
 
 namespace Shader::IR {
 
-Inst::Inst(IR::Opcode op_, u32 flags_) noexcept : op{op_}, flags{flags_} {
+Inst::Inst(IR::Opcode op_, u64 flags_) noexcept : op{op_}, flags{flags_} {
     if (op == Opcode::Phi) {
         std::construct_at(&phi_args);
     } else {
@@ -37,6 +37,7 @@ Inst::~Inst() {
 
 bool Inst::MayHaveSideEffects() const noexcept {
     switch (op) {
+    case Opcode::KeepAlive:
     case Opcode::Barrier:
     case Opcode::WorkgroupMemoryBarrier:
     case Opcode::DeviceMemoryBarrier:
@@ -63,6 +64,14 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::StoreBufferFormatF32:
     case Opcode::BufferAtomicIAdd32:
     case Opcode::BufferAtomicIAdd64:
+    case Opcode::BufferAtomicISub64:
+    case Opcode::BufferAtomicAnd64:
+    case Opcode::BufferAtomicOr64:
+    case Opcode::BufferAtomicXor64:
+    case Opcode::BufferAtomicCmpSwap64:
+    case Opcode::BufferAtomicRSub64:
+    case Opcode::BufferAtomicMaskOr64:
+    case Opcode::BufferAtomicSwap64:
     case Opcode::BufferAtomicISub32:
     case Opcode::BufferAtomicSMin32:
     case Opcode::BufferAtomicSMin64:
@@ -75,13 +84,19 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::BufferAtomicUMax64:
     case Opcode::BufferAtomicFMax32:
     case Opcode::BufferAtomicInc32:
+    case Opcode::BufferAtomicInc64:
     case Opcode::BufferAtomicDec32:
+    case Opcode::BufferAtomicDec64:
     case Opcode::BufferAtomicAnd32:
     case Opcode::BufferAtomicOr32:
     case Opcode::BufferAtomicXor32:
+    case Opcode::BufferAtomicRSub32:
+    case Opcode::BufferAtomicMaskOr32:
     case Opcode::BufferAtomicSwap32:
     case Opcode::BufferAtomicCmpSwap32:
     case Opcode::BufferAtomicFCmpSwap32:
+    case Opcode::FragmentLdsStore:
+    case Opcode::WriteSharedU8:
     case Opcode::WriteSharedU16:
     case Opcode::WriteSharedU32:
     case Opcode::WriteSharedU64:
@@ -109,7 +124,13 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::SharedAtomicAnd64:
     case Opcode::SharedAtomicOr64:
     case Opcode::SharedAtomicXor64:
+    case Opcode::SharedAtomicRSub32:
+    case Opcode::SharedAtomicMaskOr32:
+    case Opcode::SharedAtomicSwap32:
     case Opcode::SharedAtomicCmpSwap32:
+    case Opcode::SharedAtomicRSub64:
+    case Opcode::SharedAtomicMaskOr64:
+    case Opcode::SharedAtomicSwap64:
     case Opcode::SharedAtomicCmpSwap64:
     case Opcode::ImageWrite:
     case Opcode::ImageAtomicIAdd32:
@@ -129,6 +150,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::DebugPrint:
     case Opcode::EmitVertex:
     case Opcode::EmitPrimitive:
+    case Opcode::SerialOrderedCount:
         return true;
     default:
         return false;

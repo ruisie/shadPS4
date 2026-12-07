@@ -65,8 +65,15 @@ enum class DppCtrl : u16 {
     DppRowShl = 0x101,
     DppRowShr = 0x111,
     DppRowRor = 0x121,
+    DppWaveShl = 0x130,
+    DppWaveRol = 0x134,
+    DppWaveShr = 0x138,
+    DppWaveRor = 0x13c,
     DppRowMirror = 0x140,
     DppRowHalfMirror = 0x141,
+    DppRowBroadcast15 = 0x142,
+    DppRowBroadcast31 = 0x143,
+    Invalid = 0xffff,
 };
 
 struct DppOperation {
@@ -75,6 +82,7 @@ struct DppOperation {
     bool bc;
     u8 row_mask;
     u8 bank_mask;
+    bool fetch_inactive = false;
 };
 
 struct InstOperand {
@@ -86,6 +94,7 @@ struct InstOperand {
     OperandSelection op_sel = {};
     SdwaDstUnused sdwa_dst = SdwaDstUnused::Invalid;
     SdwaSelector sdwa_sel = SdwaSelector::Invalid;
+    bool sdwa = false;
     std::optional<DppOperation> dpp = {};
     u32 code = 0xFFFFFFFF;
 };
@@ -319,22 +328,25 @@ struct Dpp {
     u32 row_mask : 4;
 
     DppOperation GetOperation() const {
-        if (dpp_ctrl >= u32(DppCtrl::DppQuadPerm) && dpp_ctrl < 0x100) {
-            return {DppCtrl::DppQuadPerm, u16(dpp_ctrl & 0xFF), bool(bc), u8(row_mask),
-                    u8(bank_mask)};
-        } else if (dpp_ctrl >= u32(DppCtrl::DppRowShl) && dpp_ctrl < 0x110) {
-            return {DppCtrl::DppRowShl, u16(dpp_ctrl & 0xF), bool(bc), u8(row_mask), u8(bank_mask)};
-        } else if (dpp_ctrl >= u32(DppCtrl::DppRowShr) && dpp_ctrl < 0x120) {
-            return {DppCtrl::DppRowShr, u16(dpp_ctrl & 0xF), bool(bc), u8(row_mask), u8(bank_mask)};
-        } else if (dpp_ctrl >= u32(DppCtrl::DppRowRor) && dpp_ctrl < 0x130) {
-            return {DppCtrl::DppRowRor, u16(dpp_ctrl & 0xF), bool(bc), u8(row_mask), u8(bank_mask)};
-        } else if (dpp_ctrl == u32(DppCtrl::DppRowMirror)) {
-            return {DppCtrl::DppRowMirror, 0, bool(bc), u8(row_mask), u8(bank_mask)};
-        } else if (dpp_ctrl == u32(DppCtrl::DppRowHalfMirror)) {
-            return {DppCtrl::DppRowHalfMirror, 0, bool(bc), u8(row_mask), u8(bank_mask)};
-        } else {
-            UNREACHABLE_MSG("malformed dpp_ctrl");
+        DppCtrl op = DppCtrl::Invalid;
+        u16 value = 0;
+        if (dpp_ctrl < 0x100) {
+            op = DppCtrl::DppQuadPerm;
+            value = u16(dpp_ctrl);
+        } else if (dpp_ctrl >= 0x101 && dpp_ctrl <= 0x10f) {
+            op = DppCtrl::DppRowShl;
+            value = u16(dpp_ctrl & 15u);
+        } else if (dpp_ctrl >= 0x111 && dpp_ctrl <= 0x11f) {
+            op = DppCtrl::DppRowShr;
+            value = u16(dpp_ctrl & 15u);
+        } else if (dpp_ctrl >= 0x121 && dpp_ctrl <= 0x12f) {
+            op = DppCtrl::DppRowRor;
+            value = u16(dpp_ctrl & 15u);
+        } else if (dpp_ctrl == 0x130 || dpp_ctrl == 0x134 || dpp_ctrl == 0x138 ||
+                   dpp_ctrl == 0x13c || (dpp_ctrl >= 0x140 && dpp_ctrl <= 0x143)) {
+            op = static_cast<DppCtrl>(dpp_ctrl);
         }
+        return {op, value, bool(bc), u8(row_mask), u8(bank_mask), bool(fi)};
     }
 };
 

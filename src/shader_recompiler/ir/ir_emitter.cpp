@@ -86,6 +86,10 @@ U1 IREmitter::ConditionRef(const U1& value) {
     return Inst<U1>(Opcode::ConditionRef, value);
 }
 
+void IREmitter::KeepAlive(const Value& value) {
+    Inst(Opcode::KeepAlive, value);
+}
+
 void IREmitter::Prologue() {
     Inst(Opcode::Prologue);
 }
@@ -102,8 +106,8 @@ void IREmitter::Discard(const U1& cond) {
     Inst(Opcode::DiscardCond, cond);
 }
 
-void IREmitter::Barrier() {
-    Inst(Opcode::Barrier);
+void IREmitter::Barrier(bool compiler_inserted) {
+    Inst(Opcode::Barrier, Flags{compiler_inserted});
 }
 
 void IREmitter::SubgroupBarrier() {
@@ -295,6 +299,8 @@ Value IREmitter::LoadShared(int bit_size, bool is_signed, const U32& offset, boo
                             bool is_scratch) {
     SharedMemory::Flags flags{is_gds, is_scratch};
     switch (bit_size) {
+    case 8:
+        return Inst<U8>(Opcode::LoadSharedU8, Flags{flags}, offset);
     case 16:
         return Inst<U16>(Opcode::LoadSharedU16, Flags{flags}, offset);
     case 32:
@@ -310,6 +316,9 @@ void IREmitter::WriteShared(int bit_size, const Value& value, const U32& offset,
                             bool is_scratch) {
     SharedMemory::Flags flags{is_gds, is_scratch};
     switch (bit_size) {
+    case 8:
+        Inst(Opcode::WriteSharedU8, Flags{flags}, offset, value);
+        break;
     case 16:
         Inst(Opcode::WriteSharedU16, Flags{flags}, offset, value);
         break;
@@ -334,6 +343,19 @@ U64 IREmitter::LoadSharedU64Scratch(const U32& offset) {
 
 void IREmitter::WriteSharedU32Scratch(const U32& value, const U32& offset) {
     WriteShared(32, value, offset, false, true);
+}
+
+U32 IREmitter::FragmentLdsLoad(const U32& address) {
+    return Inst<U32>(Opcode::FragmentLdsLoad, address);
+}
+
+void IREmitter::FragmentLdsStore(const U32& address, const U32& value, const U1& active) {
+    Inst(Opcode::FragmentLdsStore, address, value, active);
+}
+
+void IREmitter::AtomicOrSharedU32Scratch(const U32& offset, const U32& value) {
+    const SharedMemory::Flags flags{false, true};
+    Inst<U32>(Opcode::SharedAtomicOr32, Flags{flags}, offset, value);
 }
 
 U32U64 IREmitter::SharedAtomicIAdd(const U32& address, const U32U64& data, bool is_gds) {
@@ -437,6 +459,39 @@ U32U64 IREmitter::SharedAtomicISub(const U32& address, const U32U64& data, bool 
     }
 }
 
+U32U64 IREmitter::SharedAtomicRSub(const U32& address, const U32U64& value, bool is_gds) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicRSub32, Flags{is_gds}, address, value);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicRSub64, Flags{is_gds}, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+U32U64 IREmitter::SharedAtomicMaskOr(const U32& address, const U32U64& mask, const U32U64& value, bool is_gds) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicMaskOr32, Flags{is_gds}, address, mask, value);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicMaskOr64, Flags{is_gds}, address, mask, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+U32U64 IREmitter::SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicSwap32, Flags{is_gds}, address, value);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicSwap64, Flags{is_gds}, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
 U32U64 IREmitter::SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                       const U32U64& cmp_value, bool is_gds) {
     switch (value.Type()) {
@@ -450,23 +505,23 @@ U32U64 IREmitter::SharedAtomicCmpSwap(const U32& address, const U32U64& value,
 }
 
 template <>
-U32 IREmitter::SharedAtomicInc(const U32& address, bool is_gds) {
-    return Inst<U32>(Opcode::SharedAtomicInc32, Flags{is_gds}, address);
+U32 IREmitter::SharedAtomicInc(const U32& address, const U32& limit, bool is_gds) {
+    return Inst<U32>(Opcode::SharedAtomicInc32, Flags{is_gds}, address, limit);
 }
 
 template <>
-U64 IREmitter::SharedAtomicInc(const U32& address, bool is_gds) {
-    return Inst<U64>(Opcode::SharedAtomicInc64, Flags{is_gds}, address);
+U64 IREmitter::SharedAtomicInc(const U32& address, const U64& limit, bool is_gds) {
+    return Inst<U64>(Opcode::SharedAtomicInc64, Flags{is_gds}, address, limit);
 }
 
 template <>
-U32 IREmitter::SharedAtomicDec(const U32& address, bool is_gds) {
-    return Inst<U32>(Opcode::SharedAtomicDec32, Flags{is_gds}, address);
+U32 IREmitter::SharedAtomicDec(const U32& address, const U32& limit, bool is_gds) {
+    return Inst<U32>(Opcode::SharedAtomicDec32, Flags{is_gds}, address, limit);
 }
 
 template <>
-U64 IREmitter::SharedAtomicDec(const U32& address, bool is_gds) {
-    return Inst<U64>(Opcode::SharedAtomicDec64, Flags{is_gds}, address);
+U64 IREmitter::SharedAtomicDec(const U32& address, const U64& limit, bool is_gds) {
+    return Inst<U64>(Opcode::SharedAtomicDec64, Flags{is_gds}, address, limit);
 }
 
 U32 IREmitter::ReadConst(const Value& base, const U32& offset) {
@@ -599,7 +654,14 @@ Value IREmitter::BufferAtomicIAdd(const Value& handle, const Value& address, con
 
 Value IREmitter::BufferAtomicISub(const Value& handle, const Value& address, const Value& value,
                                   BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicISub32, Flags{info}, handle, address, value);
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicISub32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicISub64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicIMin(const Value& handle, const Value& address, const Value& value,
@@ -640,37 +702,110 @@ Value IREmitter::BufferAtomicFMax(const Value& handle, const Value& address, con
     return Inst(Opcode::BufferAtomicFMax32, Flags{info}, handle, address, value);
 }
 
-Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address, BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicInc32, Flags{info}, handle, address);
+Value IREmitter::BufferAtomicInc(const Value& handle, const Value& address,
+                                 const Value& limit, BufferInstInfo info) {
+    switch (limit.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicInc32, Flags{info}, handle, address, limit);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicInc64, Flags{info}, handle, address, limit);
+    default:
+        ThrowInvalidType(limit.Type());
+    }
 }
 
-Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address, BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicDec32, Flags{info}, handle, address);
+Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address,
+                                 const Value& limit, BufferInstInfo info) {
+    switch (limit.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicDec32, Flags{info}, handle, address, limit);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicDec64, Flags{info}, handle, address, limit);
+    default:
+        ThrowInvalidType(limit.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicAnd(const Value& handle, const Value& address, const Value& value,
                                  BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicAnd32, Flags{info}, handle, address, value);
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicAnd32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicAnd64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicOr(const Value& handle, const Value& address, const Value& value,
                                 BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicOr32, Flags{info}, handle, address, value);
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicOr32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicOr64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicXor(const Value& handle, const Value& address, const Value& value,
                                  BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicXor32, Flags{info}, handle, address, value);
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicXor32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicXor64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+Value IREmitter::BufferAtomicRSub(const Value& handle, const Value& address, const Value& value, BufferInstInfo info) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicRSub32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicRSub64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+Value IREmitter::BufferAtomicMaskOr(const Value& handle, const Value& address, const Value& mask, const Value& value, BufferInstInfo info) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicMaskOr32, Flags{info}, handle, address, mask, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicMaskOr64, Flags{info}, handle, address, mask, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicSwap(const Value& handle, const Value& address, const Value& value,
                                   BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicSwap32, Flags{info}, handle, address, value);
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicSwap32, Flags{info}, handle, address, value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicSwap64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicCmpSwap(const Value& handle, const Value& address, const Value& vdata,
                                      const Value& cmp_value, BufferInstInfo info) {
-    return Inst(Opcode::BufferAtomicCmpSwap32, Flags{info}, handle, address, vdata, cmp_value);
+    switch (vdata.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicCmpSwap32, Flags{info}, handle, address, vdata, cmp_value);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicCmpSwap64, Flags{info}, handle, address, vdata, cmp_value);
+    default:
+        ThrowInvalidType(vdata.Type());
+    }
 }
 
 Value IREmitter::BufferAtomicFCmpSwap(const Value& handle, const Value& address, const Value& vdata,
@@ -684,6 +819,12 @@ U32 IREmitter::DataAppend(const U32& gds_dw_offset) {
 
 U32 IREmitter::DataConsume(const U32& gds_dw_offset) {
     return Inst<U32>(Opcode::DataConsume, gds_dw_offset, GetExec());
+}
+
+U32 IREmitter::SerialOrderedCount(const U32& offset, const U32& value, bool swap) {
+    // Resource patching replaces the placeholder handle with the GDS descriptor.
+    return Inst<U32>(Opcode::SerialOrderedCount, Flags{u32(swap)}, Imm32(0), offset,
+                     value, GetExec());
 }
 
 U32 IREmitter::LaneId() {
@@ -711,7 +852,11 @@ U32 IREmitter::ShuffleXor(const U32& value, const U32& mask) {
 }
 
 U32 IREmitter::ReadFirstLane(const U32& value) {
-    return Inst<U32>(Opcode::ReadFirstLane, value);
+    return ReadFirstLane(value, Imm1(true));
+}
+
+U32 IREmitter::ReadFirstLane(const U32& value, const U1& exec) {
+    return Inst<U32>(Opcode::ReadFirstLane, value, exec);
 }
 
 U32 IREmitter::ReadLane(const U32& value, const U32& lane) {
@@ -1181,6 +1326,10 @@ F32 IREmitter::FPLdexp(const F32& value, const U32& exp) {
     return Inst<F32>(Opcode::FPLdexp, value, exp);
 }
 
+F64 IREmitter::FPLdexp(const F64& value, const U32& exp) {
+    return Inst<F64>(Opcode::FPLdexp64, value, exp);
+}
+
 F32 IREmitter::FPLog2(const F32& value) {
     return Inst<F32>(Opcode::FPLog2, value);
 }
@@ -1213,6 +1362,10 @@ F32F64 IREmitter::FPRecipSqrt(const F32F64& value) {
 
 F32 IREmitter::FPSqrt(const F32& value) {
     return Inst<F32>(Opcode::FPSqrt, value);
+}
+
+F64 IREmitter::FPSqrt64(const F64& value) {
+    return Inst<F64>(Opcode::FPSqrt64, value);
 }
 
 F32F64 IREmitter::FPSaturate(const F32F64& value) {
@@ -1917,6 +2070,8 @@ U32U64 IREmitter::ConvertFToU(size_t bitsize, const F32F64& value) {
         switch (value.Type()) {
         case Type::F32:
             return Inst<U32>(Opcode::ConvertU32F32, value);
+        case Type::F64:
+            return Inst<U32>(Opcode::ConvertU32F64, value);
         default:
             ThrowInvalidType(value.Type());
         }
@@ -2183,6 +2338,29 @@ Value IREmitter::ImageSampleDrefExplicitLod(const Value& handle, const Value& co
     return Inst(Opcode::ImageSampleDrefExplicitLod, Flags{info}, handle, coords, dref, lod, offset);
 }
 
+Value IREmitter::ImageSampleImplicitLodMin(const Value& handle, const Value& coords,
+                                            const F32& bias, const Value& offset,
+                                            const F32& min_lod, TextureInstInfo info) {
+    return Inst(Opcode::ImageSampleImplicitLodMin, Flags{info}, handle, coords, bias, offset,
+                min_lod);
+}
+
+Value IREmitter::ImageSampleDrefImplicitLodMin(const Value& handle, const Value& coords,
+                                                const F32& dref, const F32& bias,
+                                                const Value& offset, const F32& min_lod,
+                                                TextureInstInfo info) {
+    return Inst(Opcode::ImageSampleDrefImplicitLodMin, Flags{info}, handle, coords, dref, bias,
+                offset, min_lod);
+}
+
+Value IREmitter::ImageGradientDref(const Value& handle, const Value& coords,
+                                  const Value& dx, const Value& dy, const Value& offset,
+                                  const F32& lod_clamp, const F32& dref, TextureInstInfo info) {
+    const auto depth_lod = CompositeConstruct(dref, lod_clamp.IsEmpty() ? Imm32(0.f) : lod_clamp);
+    return Inst(Opcode::ImageGradientDref, Flags{info}, handle, coords, dx, dy, offset,
+                depth_lod);
+}
+
 Value IREmitter::ImageGather(const Value& handle, const Value& coords, const Value& offset,
                              TextureInstInfo info) {
     return Inst(Opcode::ImageGather, Flags{info}, handle, coords, offset);
@@ -2196,6 +2374,11 @@ Value IREmitter::ImageGatherDref(const Value& handle, const Value& coords, const
 Value IREmitter::ImageQueryDimension(const Value& handle, const IR::U32& lod,
                                      const IR::U1& skip_mips, TextureInstInfo info) {
     return Inst(Opcode::ImageQueryDimensions, Flags{info}, handle, lod, skip_mips);
+}
+
+Value IREmitter::ImageQueryLodRaw(const Value& handle, const Value& sampler,
+                                 const Value& coords, TextureInstInfo info) {
+    return Inst(Opcode::ImageQueryLodRaw, Flags{info}, handle, sampler, coords);
 }
 
 Value IREmitter::ImageQueryLod(const Value& handle, const Value& coords, TextureInstInfo info) {

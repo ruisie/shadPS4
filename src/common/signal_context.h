@@ -13,6 +13,11 @@ void* GetRip(void* ctx);
 
 void IncrementRip(void* ctx, u64 length);
 
+// Recover a faulting read in an x64 JIT without altering executable code.
+// Only the two explicitly supported SRT walker destinations are admitted.
+enum class WalkerReadRegister : u8 { Rdi, R10 };
+bool SkipWalkerRead(void* ctx, WalkerReadRegister reg, u8 length);
+
 bool IsWriteError(void* ctx);
 bool IsExecuteError(void* ctx);
 

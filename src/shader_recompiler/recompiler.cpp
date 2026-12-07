@@ -36,6 +36,66 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
 void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
                           RuntimeInfo& runtime_info, const Profile& profile) {
     Gcn::Translator translator{program.info, runtime_info, profile};
+    if (program.info.hw_stage == HwStage::Fragment) {
+        const auto& entry = *cfg.begin();
+        // A write in the entry block executes exactly once and dominates every
+        // reachable read, including reads in divergent branches or loops. Gather
+        // the four quad lanes at the write site, not in a possibly inactive reader.
+        bool new_form = false;
+        bool supported = true;
+        bool linear = entry.begin == 0 && entry.num_predecessors == 0;
+        for (const auto& block : cfg) {
+            for (u32 i = block.begin_index; i <= block.end_index; ++i) {
+                const auto& inst = program.ins_list[i];
+                const bool in_entry = &block == &entry;
+                if (in_entry) {
+                    linear &= !inst.IsCmpx() &&
+                                 inst.opcode != Gcn::Opcode::S_AND_SAVEEXEC_B64 &&
+                                 inst.opcode != Gcn::Opcode::S_ORN2_SAVEEXEC_B64;
+                    for (u32 j = 0; j < std::min<size_t>(inst.dst_count, inst.dst.size()); ++j) {
+                        linear &= inst.dst[j].field != Gcn::OperandField::ExecLo &&
+                                     inst.dst[j].field != Gcn::OperandField::ExecHi;
+                    }
+                }
+                switch (inst.opcode) {
+                case Gcn::Opcode::DS_WRITE2_B32:
+                case Gcn::Opcode::DS_WRITE2ST64_B32:
+                case Gcn::Opcode::DS_WRITE_B64:
+                case Gcn::Opcode::DS_WRITE2_B64:
+                case Gcn::Opcode::DS_WRITE2ST64_B64:
+                    new_form = true;
+                    linear &= in_entry;
+                    supported &= !inst.control.ds.gds;
+                    break;
+                case Gcn::Opcode::DS_READ2_B32:
+                case Gcn::Opcode::DS_READ2ST64_B32:
+                case Gcn::Opcode::DS_READ_B64:
+                case Gcn::Opcode::DS_READ2_B64:
+                case Gcn::Opcode::DS_READ2ST64_B64:
+                    new_form = true;
+                    supported &= !inst.control.ds.gds;
+                    break;
+                case Gcn::Opcode::DS_WRITE_B32:
+                    new_form |= ((inst.control.ds.offset1 << 8) | inst.control.ds.offset0) % 256 != 0;
+                    linear &= in_entry;
+                    supported &= !inst.control.ds.gds;
+                    break;
+                case Gcn::Opcode::DS_READ_B32:
+                    new_form |= ((inst.control.ds.offset1 << 8) | inst.control.ds.offset0) % 256 != 0;
+                    supported &= !inst.control.ds.gds;
+                    break;
+                case Gcn::Opcode::DS_SWIZZLE_B32:
+                    break;
+                default:
+                    supported &= inst.category != Gcn::InstCategory::DataShare;
+                    break;
+                }
+            }
+        }
+        if (new_form && supported) {
+            translator.EnableLinearQuadLds(!linear);
+        }
+    }
     for (auto& block : cfg) {
         const u32 start = block.begin_index;
         const u32 size = block.end_index - start + 1;
@@ -47,7 +107,9 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         program.blocks.push_back(ir_block);
     }
     translator.EmitPrologue(program.blocks.front());
-    ASSERT_MSG(!program.info.translation_failed, "Shader translation has failed");
+    if (program.info.translation_failed) {
+        return;
+    }
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
         if (block.branch_true) {
@@ -57,6 +119,12 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         if (block.branch_false) {
             auto* false_block = block.branch_false->ir_block;
             ir_block->AddBranch(false_block);
+        }
+        for (const auto& [_, target] : block.jump_table.targets) {
+            if (std::ranges::find(ir_block->imm_successors, target->ir_block) ==
+                ir_block->imm_successors.end()) {
+                ir_block->AddBranch(target->ir_block);
+            }
         }
     }
     program.post_order_blocks = Shader::IR::PostOrder(program.blocks.front());
@@ -133,13 +201,20 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
         } else {
             new_block->branch_cond = block->branch_cond;
         }
+        for (const auto& cond : block->jump_table_conds) {
+            if (const auto* inst = cond.TryInst()) {
+                new_block->jump_table_conds.emplace_back(IR::Value{inst_map.at(inst)});
+            } else {
+                new_block->jump_table_conds.push_back(cond);
+            }
+        }
     }
 
     return new_program;
 }
 
-IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
-                             RuntimeInfo& runtime_info, const Profile& profile) {
+std::unique_ptr<PreparedProgram> DecodeProgram(std::span<const u32> code, Info& info,
+                                               std::span<const u32> binary) {
     // Ensure first instruction is expected.
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] != token_mov_vcchi) {
@@ -150,19 +225,30 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Gcn::GcnDecodeContext decoder;
 
     // Decode and save instructions
-    IR::Program program{info};
+    auto prepared = std::make_unique<PreparedProgram>(info);
+    auto& program = prepared->program;
     program.ins_list.reserve(code.size());
     while (!slice.atEnd()) {
         program.ins_list.emplace_back(decoder.decodeInstruction(slice));
     }
 
-    // Clear any previous pooled data.
-    pools.ReleaseContents();
+    // Resolve static jump tables before dropping the input binary span.
+    auto& cfg = prepared->cfg.emplace(prepared->gcn_blocks, program.ins_list,
+                                      binary.empty() ? code : binary);
+    cfg.code = {};
+    return prepared;
+}
 
-    // Create control flow graph
-    Common::ObjectPool<Gcn::Block> gcn_block_pool{64};
-    Gcn::CFG cfg{gcn_block_pool, program.ins_list};
+void PrepareDecodedProgram(PreparedProgram& prepared, Pools& pools,
+                           RuntimeInfo& runtime_info, const Profile& profile) {
+    auto& program = prepared.program;
+    auto& cfg = *prepared.cfg;
+    auto& info = program.info;
+    pools.ReleaseContents();
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
+    if (info.translation_failed) {
+        return;
+    }
 
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
     // it with expensive discard in PS.
@@ -186,6 +272,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::SsaRewritePass(program);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::ReadLaneEliminationPass(program);
+    Shader::Optimization::WaveReductionPass(program, profile);
     if (info.sw_stage == SwStage::TessellationControl) {
         Shader::Optimization::TessellationPreprocess(program, runtime_info);
         Shader::Optimization::HullShaderTransform(program, runtime_info);
@@ -199,9 +286,31 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::FlattenExtendedUserdataPass(program);
     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
+}
+
+std::unique_ptr<PreparedProgram> PrepareProgram(const std::span<const u32>& code,
+                                                Pools& pools, Info& info,
+                                                RuntimeInfo& runtime_info, const Profile& profile,
+                                                std::span<const u32> binary) {
+    auto prepared = DecodeProgram(code, info, binary);
+    PrepareDecodedProgram(*prepared, pools, runtime_info, profile);
+    return prepared;
+}
+
+IR::Program FinishProgram(PreparedProgram& prepared, Pools& pools,
+                          RuntimeInfo& runtime_info, const Profile& profile) {
+    auto& program = prepared.program;
+    auto& cfg = *prepared.cfg;
+    auto& info = program.info;
+    if (info.translation_failed) {
+        return std::move(program);
+    }
     Shader::Optimization::LowerBufferFormatToRaw(program);
     Shader::Optimization::SharedMemorySimplifyPass(program, profile);
     Shader::Optimization::SharedMemoryToStoragePass(program, runtime_info, profile);
+    if (info.translation_failed) {
+        return std::move(program);
+    }
     Shader::Optimization::LowerUserClipPlanes(program, runtime_info);
     Shader::Optimization::PhiSimplificationPass(program);
     Shader::Optimization::InverseBallotEliminationPass(program);
@@ -226,13 +335,23 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
     Shader::Optimization::DeadCodeEliminationPass(program);
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
+    if (info.translation_failed) {
+        return std::move(program);
+    }
     Shader::Optimization::LowerHardwareIntrinsics(program);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::DeadCodeEliminationPass(program);
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
 
-    return program;
+    return std::move(program);
+}
+
+IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
+                             RuntimeInfo& runtime_info, const Profile& profile,
+                             std::span<const u32> binary) {
+    auto prepared = PrepareProgram(code, pools, info, runtime_info, profile, binary);
+    return FinishProgram(*prepared, pools, runtime_info, profile);
 }
 
 } // namespace Shader
