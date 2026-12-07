@@ -216,6 +216,91 @@ constexpr Word Evaluate(Function function, Word a, Word b, Word mode, Word c = 0
 // Scale a binary16 significand by an integral power of two without
 // passing through a host floating-point operation. The exponent operand is
 // a signed 16-bit value; all intermediate exponent arithmetic fits int32.
+// Normalize finite nonzero binary16 magnitudes into an eleven-bit
+// significand and a signed biased exponent. This works for subnormals
+// without requiring the host's half-float feature or FP control modes.
+constexpr std::pair<Word, int> Normalize(Word value) {
+    const Word field = (value & Infinity) >> 10;
+    Word significand = (value & Fraction) | (field ? Hidden : 0u);
+    int exponent = field ? static_cast<int>(field) : 1;
+    if (significand)
+        while (significand < Hidden) {
+            significand <<= 1;
+            --exponent;
+        }
+    return {significand, exponent};
+}
+
+enum class UnaryFunction : Word { Reciprocal, Sqrt };
+
+constexpr bool UnaryAdmissible(UnaryFunction fn, Word value, Word mode) {
+    value = Flush(value & 0xffffu, mode & 4u);
+    if ((value & ~Sign) > Infinity)
+        return false;
+    return fn == UnaryFunction::Reciprocal ||
+           !(value & Sign) || !(value & ~Sign);
+}
+
+// Exact binary16 division of one by a nonzero magnitude using a
+// restoring integer quotient with guard/round/sticky bits. Guest
+// reciprocal approximation tolerance is a separate verification gate.
+constexpr Word Reciprocal(Word value, Word mode) {
+    value = Flush(value & 0xffffu, mode & 4u);
+    const Word sign = value & Sign;
+    if (!(value & ~Sign))
+        return sign | Infinity;
+    if (IsInfinity(value))
+        return sign;
+    const auto [denominator, biased] = Normalize(value);
+    Word remainder = Hidden;
+    int exponent = 30 - biased;
+    if (remainder < denominator) {
+        remainder <<= 1;
+        --exponent;
+    }
+    Word quotient = 0;
+    for (Word bit = 0; bit < 14; ++bit) {
+        quotient <<= 1;
+        if (remainder >= denominator) {
+            remainder -= denominator;
+            quotient |= 1;
+        }
+        if (bit != 13)
+            remainder <<= 1;
+    }
+    return RoundPack(sign, exponent, quotient | Word(remainder != 0), mode);
+}
+
+// The radicand has at most 28 bits, including the exponent parity.
+// Fourteen restoring steps deliver the 11 significant and three
+// rounding bits; unlike binary32 conversion this cannot double round.
+constexpr Word Sqrt(Word value, Word mode) {
+    value = Flush(value & 0xffffu, mode & 4u);
+    if (!(value & ~Sign) || value == Infinity)
+        return value;
+    const auto [significand, biased] = Normalize(value);
+    const int exponent = biased - 15;
+    const Word odd = static_cast<Word>(exponent) & 1u;
+    Word radicand = significand << (16 + odd);
+    Word remainder = 0, root = 0;
+    for (Word bit = 0; bit < 14; ++bit) {
+        remainder = (remainder << 2) | (radicand >> 26);
+        radicand = (radicand << 2) & ((1u << 28) - 1);
+        const Word trial = (root << 2) | 1u;
+        root <<= 1;
+        if (remainder >= trial) {
+            remainder -= trial;
+            root |= 1u;
+        }
+    }
+    return RoundPack(0, (exponent - static_cast<int>(odd)) / 2 + 15,
+                     root | Word(remainder != 0), mode);
+}
+
+constexpr Word EvaluateUnary(UnaryFunction fn, Word value, Word mode) {
+    return fn == UnaryFunction::Reciprocal ? Reciprocal(value, mode) : Sqrt(value, mode);
+}
+
 constexpr Word Ldexp(Word value, Word exponent_bits, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
     if (!(value & ~Sign) || IsInfinity(value))
