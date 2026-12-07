@@ -404,7 +404,7 @@ struct GraphicsStaging {
 // Image snapshots expose view-relative coordinates to the virtual Wave64
 // executors. Keep the physical subresource range separate from that layout so
 // downloads and uploads never touch mip levels or layers outside the view.
-struct Virtual2DImageView {
+struct VirtualFlatImageView {
     u32 base_mip;
     u32 mip_count;
     u32 base_layer;
@@ -412,10 +412,14 @@ struct Virtual2DImageView {
     u32 width;
     u32 height;
 
-    static std::optional<Virtual2DImageView> Describe(const AmdGpu::Image& sharp) {
+    static std::optional<VirtualFlatImageView> Describe(const AmdGpu::Image& sharp) {
         const auto type = sharp.GetType();
-        const bool array = type == AmdGpu::ImageType::Color2DArray;
-        if (type != AmdGpu::ImageType::Color2D && !array)
+        const bool one_d = type == AmdGpu::ImageType::Color1D ||
+                           type == AmdGpu::ImageType::Color1DArray;
+        const bool array = type == AmdGpu::ImageType::Color2DArray ||
+                           type == AmdGpu::ImageType::Color1DArray;
+        if ((!one_d && type != AmdGpu::ImageType::Color2D && !array) ||
+            (one_d && sharp.height != 0))
             return std::nullopt;
         const u32 backing_levels = sharp.NumLevels();
         const u32 backing_layers = sharp.NumLayers();
@@ -433,7 +437,7 @@ struct Virtual2DImageView {
         // Resource min_lod is not rebased by the virtual sampling ABI.
         if (sharp.min_lod && (base_mip || base_layer || layers != backing_layers))
             return std::nullopt;
-        return Virtual2DImageView{
+        return VirtualFlatImageView{
             base_mip, backing_levels - base_mip, base_layer, layers,
             std::max(1u, static_cast<u32>(sharp.width + 1) >> base_mip),
             std::max(1u, static_cast<u32>(sharp.height + 1) >> base_mip)};
@@ -642,17 +646,20 @@ struct VirtualSampledImage {
         namespace V = Shader::Virtual;
         const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
         const auto type = sharp.GetType();
-        const bool array = type == AmdGpu::ImageType::Color2DArray;
+        const bool one_d = type == AmdGpu::ImageType::Color1D ||
+                           type == AmdGpu::ImageType::Color1DArray;
+        const bool array = type == AmdGpu::ImageType::Color2DArray ||
+                           type == AmdGpu::ImageType::Color1DArray;
         const bool volume = type == AmdGpu::ImageType::Color3D;
         const bool cube = type == AmdGpu::ImageType::Cube;
         const bool layered = array || cube;
-        const bool image_2d = type == AmdGpu::ImageType::Color2D || array;
-        const auto view = image_2d ? Virtual2DImageView::Describe(sharp) : std::nullopt;
+        const bool image_flat = type == AmdGpu::ImageType::Color2D || array || one_d;
+        const auto view = image_flat ? VirtualFlatImageView::Describe(sharp) : std::nullopt;
         const u32 backing_slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
         const u32 slices = view ? view->layer_count : backing_slices;
-        if (!sharp.Valid() || !sharp.Address() || (!image_2d && !volume && !cube) ||
-            (image_2d && !view) || !slices || backing_slices > 16384 ||
-            (!image_2d && (sharp.base_level || sharp.base_array)) ||
+        if (!sharp.Valid() || !sharp.Address() || (!image_flat && !volume && !cube) ||
+            (image_flat && !view) || !slices || backing_slices > 16384 ||
+            (!image_flat && (sharp.base_level || sharp.base_array)) ||
             (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
                                            sharp.width + 1, sharp.height + 1, slices))) ||
             (cube && sharp.NumViewLayers(true) != slices) ||
@@ -664,7 +671,7 @@ struct VirtualSampledImage {
             return std::nullopt;
         // Promote only formats understood by the native depth view mapping.
         // Guard before constructing ImageDesc, whose promotion asserts otherwise.
-        if (depth && (!image_2d ||
+        if (depth && (!image_flat || one_d ||
             !((sharp.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
                (sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float ||
                 sharp.GetNumberFmt() == AmdGpu::NumberFormat::Uint)) ||
@@ -679,15 +686,17 @@ struct VirtualSampledImage {
         Desc desc(sharp, Shader::ImageResource{.is_depth = depth, .is_array = layered});
         const auto expected = desc.info;
         const auto format = Format::Describe(expected.pixel_format);
-        if (!format || bool(format->compressed) != bool(expected.props.is_block) ||
+        if (!format || (one_d && format->compressed) ||
+            bool(format->compressed) != bool(expected.props.is_block) ||
             !expected.guest_size || bool(expected.props.is_depth) != depth ||
             expected.size.width != sharp.width + 1 || expected.size.height != sharp.height + 1 ||
             expected.size.depth != (volume ? slices : 1u) ||
             expected.resources.layers != (layered ? backing_slices : 1u) ||
             expected.resources.levels != sharp.NumLevels() || expected.num_samples != 1)
             return std::nullopt;
-        const auto kind = cube ? Layout::Kind::Cube : array ? Layout::Kind::Array2D
-                                  : volume ? Layout::Kind::Volume : Layout::Kind::Image2D;
+        const auto kind = one_d ? (array ? Layout::Kind::Array1D : Layout::Kind::Image1D)
+                          : cube ? Layout::Kind::Cube : array ? Layout::Kind::Array2D
+                          : volume ? Layout::Kind::Volume : Layout::Kind::Image2D;
         const auto layout = Layout::Create(view ? view->width : u32(sharp.width + 1),
                                            view ? view->height : u32(sharp.height + 1),
                                            slices, kind,
@@ -713,12 +722,12 @@ struct VirtualSampledImage {
             return true;
         const bool cube = layout.kind == Layout::Kind::Cube;
         const bool volume = layout.kind == Layout::Kind::Volume;
-        const bool array = layout.kind == Layout::Kind::Array2D;
+        const bool array = layout.IsArray();
         const bool query = inst.imm & 131072u;
         if (!query && bool(inst.imm & V::ImageDepthCompare) != depth)
             return false;
         return (cube || bool(inst.imm & V::ImageArrayView) == array) &&
-               (!(cube || volume) || !(inst.imm & V::ImageGather)) &&
+               (!(cube || volume || layout.Is1D()) || !(inst.imm & V::ImageGather)) &&
                (!cube || !(inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)));
     }
 
@@ -751,7 +760,7 @@ struct VirtualSampledImage {
         std::vector<vk::BufferImageCopy> copies;
         copies.reserve(layout.levels);
         const bool volume = layout.kind == Layout::Kind::Volume;
-        const bool layered = layout.kind == Layout::Kind::Array2D || layout.kind == Layout::Kind::Cube;
+        const bool layered = layout.IsArray() || layout.kind == Layout::Kind::Cube;
         u64 relative = 0;
         for (u32 mip = 0; mip < layout.levels; ++mip) {
             relative = (relative + 15) & ~u64{15};
@@ -816,7 +825,7 @@ struct VirtualStorageImage {
     Desc desc;
     std::array<u32, 8> descriptor;
     Layout layout;
-    Virtual2DImageView view;
+    VirtualFlatImageView view;
     u32 texel_bytes;
     bool written;
     ImageId id{};
@@ -847,11 +856,12 @@ struct VirtualStorageImage {
         const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
         const auto type = sharp.GetType();
         const bool array = type == AmdGpu::ImageType::Color2DArray;
-        if (!sharp.Valid() || !sharp.Address() ||
+        if ((type != AmdGpu::ImageType::Color2D && !array) ||
+            !sharp.Valid() || !sharp.Address() ||
             sharp.compression_en || sharp.interlaced || sharp.color_transform ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return std::nullopt;
-        const auto view = Virtual2DImageView::Describe(sharp);
+        const auto view = VirtualFlatImageView::Describe(sharp);
         if (!view)
             return std::nullopt;
         auto layout = Layout::Create(view->width, view->height, view->layer_count,
