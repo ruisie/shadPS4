@@ -61,6 +61,19 @@ inline Word TakeFloatSignModifier(Gcn::InstOperand& operand) {
     return modifier;
 }
 
+inline std::optional<Word> TakeFloatOutputModifier(Gcn::InstOperand& operand) {
+    const float scale = operand.output_modifier.multiplier;
+    Word code;
+    if (scale == 0.f) code = 0;
+    else if (scale == 2.f) code = 1;
+    else if (scale == 4.f) code = 2;
+    else if (scale == 0.5f) code = 3;
+    else return std::nullopt;
+    code |= Word(operand.output_modifier.clamp) << 2;
+    operand.output_modifier = {};
+    return code;
+}
+
 inline bool Scalar(const Gcn::InstOperand& op) {
     return Plain(op) && op.field == Gcn::OperandField::ScalarGPR && op.code <= Gcn::ScalarGPRMax;
 }
@@ -2001,19 +2014,27 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                             inst.opcode == Opcode::V_MIN3_F32 ? Fn::Min3 :
                             inst.opcode == Opcode::V_MAX3_F32 ? Fn::Max3 :
                             inst.opcode == Opcode::V_MED3_F32 ? Fn::Median3 : Fn::MultiplyAdd;
-            const auto lhs = EncodeOperand(a, true);
-            auto rhs = EncodeOperand(b, true);
+            auto x = a, y = b, z = inst.src[2], target = dst;
+            const Word mx = TakeFloatSignModifier(x);
+            Word my = TakeFloatSignModifier(y);
+            Word mz = inst.opcode == Opcode::V_MAC_F32 ? 0 : TakeFloatSignModifier(z);
+            const auto mo = TakeFloatOutputModifier(target);
+            const auto lhs = EncodeOperand(x, true);
+            auto rhs = EncodeOperand(y, true);
             auto third = inst.opcode == Opcode::V_MAC_F32
                              ? std::optional{EncodedOperand{OperandKind::Vector, Word(dst.code)}}
-                             : EncodeOperand(inst.src[2], true);
-            if (inst.opcode == Opcode::V_MADMK_F32)
+                             : EncodeOperand(z, true);
+            if (inst.opcode == Opcode::V_MADMK_F32) {
                 std::swap(rhs, third);
-            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst) || !lhs || !rhs || !third)
+                std::swap(my, mz);
+            }
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(target) || !lhs || !rhs || !third || !mo)
                 return bad();
             const Word control = static_cast<Word>(lhs->kind) |
                                  (static_cast<Word>(rhs->kind) << 2) |
                                  (static_cast<Word>(third->kind) << 4) | (*fp32_mode << 6) |
-                                 (static_cast<Word>(fn) << 10);
+                                 (static_cast<Word>(fn) << 10) | (mx << 13) | (my << 15) |
+                                 (mz << 17) | (*mo << 19);
             op = {Op::FloatFma, dst.code, lhs->value, rhs->value,
                   Mask{third->value} | (Mask{control} << 32)};
             break;
@@ -2213,15 +2234,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             default: fn = Fn::OffsetI4ToF32; break;
             }
             const bool binary = fn == Fn::Min || fn == Fn::Max || fn == Fn::Ldexp;
-            const auto lhs = EncodeOperand(a, true);
-            const auto rhs = binary ? EncodeOperand(b, true)
+            auto x = a, y = b, target = dst;
+            const Word mx = TakeFloatSignModifier(x);
+            const Word my = binary ? TakeFloatSignModifier(y) : 0u;
+            const auto mo = TakeFloatOutputModifier(target);
+            const auto lhs = EncodeOperand(x, true);
+            const auto rhs = binary ? EncodeOperand(y, true)
                                     : std::optional{EncodedOperand{OperandKind::Immediate, 0}};
-            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst) || !lhs || !rhs ||
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(target) || !lhs || !rhs || !mo ||
                 (fn == Fn::OffsetI4ToF32 && lhs->kind != OperandKind::Immediate))
+                return bad();
+            const Word modifiers = mx | (my << 2) | (*mo << 4);
+            if (!Float32::ValidModifiers(fn, modifiers))
                 return bad();
             op = {Op::FloatAlu, dst.code, lhs->value, rhs->value,
                   static_cast<Mask>(fn) | (static_cast<Mask>(lhs->kind) << 8) |
-                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12)};
+                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12) |
+                      (Mask{modifiers} << 32)};
             break;
         }
         case Opcode::V_TRUNC_F32:
@@ -2323,19 +2352,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_SUB_F32:
         case Opcode::V_SUBREV_F32:
         case Opcode::V_MUL_F32: {
-            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst))
+            if (!fp32_mode || *fp32_mode > 15)
                 return bad();
             const auto f = inst.opcode == Opcode::V_ADD_F32   ? Float32::Function::Add
                            : inst.opcode == Opcode::V_MUL_F32 ? Float32::Function::Mul
                                                               : Float32::Function::Sub;
             const bool reverse = inst.opcode == Opcode::V_SUBREV_F32;
-            const auto lhs = EncodeOperand(reverse ? b : a, true);
-            const auto rhs = EncodeOperand(reverse ? a : b, true);
-            if (!lhs || !rhs)
+            auto x = reverse ? b : a, y = reverse ? a : b, target = dst;
+            const Word mx = TakeFloatSignModifier(x), my = TakeFloatSignModifier(y);
+            const auto mo = TakeFloatOutputModifier(target);
+            const auto lhs = EncodeOperand(x, true), rhs = EncodeOperand(y, true);
+            if (!lhs || !rhs || !mo || !Vector(target))
                 return bad();
             op = {Op::FloatAlu, dst.code, lhs->value, rhs->value,
                   static_cast<Mask>(f) | (static_cast<Mask>(lhs->kind) << 8) |
-                      (static_cast<Mask>(rhs->kind) << 10) | (static_cast<Mask>(*fp32_mode) << 12)};
+                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12) |
+                      (Mask{mx | (my << 2) | (*mo << 4)} << 32)};
             break;
         }
         case Opcode::V_ADD_I32:
