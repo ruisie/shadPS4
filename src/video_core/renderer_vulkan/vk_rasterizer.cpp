@@ -401,6 +401,45 @@ struct GraphicsStaging {
     }
 };
 
+// Image snapshots expose view-relative coordinates to the virtual Wave64
+// executors. Keep the physical subresource range separate from that layout so
+// downloads and uploads never touch mip levels or layers outside the view.
+struct Virtual2DImageView {
+    u32 base_mip;
+    u32 mip_count;
+    u32 base_layer;
+    u32 layer_count;
+    u32 width;
+    u32 height;
+
+    static std::optional<Virtual2DImageView> Describe(const AmdGpu::Image& sharp) {
+        const auto type = sharp.GetType();
+        const bool array = type == AmdGpu::ImageType::Color2DArray;
+        if (type != AmdGpu::ImageType::Color2D && !array)
+            return std::nullopt;
+        const u32 backing_levels = sharp.NumLevels();
+        const u32 backing_layers = sharp.NumLayers();
+        const u32 base_mip = sharp.base_level;
+        const u32 base_layer = sharp.base_array;
+        const u32 last_layer = sharp.last_array;
+        // Do not use NumViewLevels/NumViewLayers alone: they clamp invalid
+        // descriptors to one subresource, which would alias the backing.
+        if (!backing_levels || backing_levels != sharp.last_level + 1 ||
+            base_mip >= backing_levels || base_layer > last_layer ||
+            last_layer >= backing_layers ||
+            (!array && (base_layer || last_layer || backing_layers != 1)))
+            return std::nullopt;
+        const u32 layers = last_layer - base_layer + 1;
+        // Resource min_lod is not rebased by the virtual sampling ABI.
+        if (sharp.min_lod && (base_mip || base_layer || layers != backing_layers))
+            return std::nullopt;
+        return Virtual2DImageView{
+            base_mip, backing_levels - base_mip, base_layer, layers,
+            std::max(1u, static_cast<u32>(sharp.width + 1) >> base_mip),
+            std::max(1u, static_cast<u32>(sharp.height + 1) >> base_mip)};
+    }
+};
+
 struct VirtualStorageImage {
     using Desc = VideoCore::TextureCache::ImageDesc;
     using Layout = Shader::Virtual::ImageSnapshotLayout;
@@ -410,6 +449,7 @@ struct VirtualStorageImage {
     Desc desc;
     std::array<u32, 8> descriptor;
     Layout layout;
+    Virtual2DImageView view;
     u32 texel_bytes;
     bool written;
     ImageId id{};
@@ -440,17 +480,15 @@ struct VirtualStorageImage {
         const auto type = sharp.GetType();
         const bool array = type == AmdGpu::ImageType::Color2DArray;
         if (!sharp.Valid() || !sharp.Address() ||
-            (type != AmdGpu::ImageType::Color2D && !array) || sharp.base_level || sharp.base_array ||
-            sharp.NumLevels() != sharp.last_level + 1 ||
-            (array ? sharp.last_array + 1 > sharp.NumLayers()
-                   : sharp.last_array || sharp.NumLayers() != 1) ||
             sharp.compression_en || sharp.interlaced || sharp.color_transform ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return std::nullopt;
-        auto layout = Layout::Create(sharp.width + 1, sharp.height + 1,
-                                     array ? sharp.last_array + 1 : 1,
+        const auto view = Virtual2DImageView::Describe(sharp);
+        if (!view)
+            return std::nullopt;
+        auto layout = Layout::Create(view->width, view->height, view->layer_count,
                                      array ? Layout::Kind::Array2D : Layout::Kind::Image2D,
-                                     sharp.NumLevels());
+                                     view->mip_count);
         if (!layout)
             return std::nullopt;
         Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_array = array,
@@ -461,16 +499,18 @@ struct VirtualStorageImage {
                                     info.pixel_format == vk::Format::eR32Sint;
         if (!components || (atomic && !integer_scalar) ||
             info.props.is_depth || info.props.is_block || !info.guest_size ||
-            info.size.width != layout->width || info.size.height != layout->height ||
+            info.size.width != sharp.width + 1 || info.size.height != sharp.height + 1 ||
             info.size.depth != 1 || info.num_samples != 1 ||
-            info.resources.layers != sharp.NumLayers() || info.resources.levels != layout->levels ||
+            info.resources.layers != sharp.NumLayers() ||
+            info.resources.levels != sharp.NumLevels() ||
             info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
             return std::nullopt;
         const auto selection = sharp.DstSelect();
         for (u32 channel = 0; channel < components; ++channel)
             if (selection.Get(channel) != AmdGpu::Channel(channel))
                 return std::nullopt;
-        return VirtualStorageImage{desc, descriptor, *layout, components * u32{sizeof(u32)}, written};
+        return VirtualStorageImage{desc, descriptor, *layout, *view,
+                                   components * u32{sizeof(u32)}, written};
     }
 
     bool Accepts(const Shader::Virtual::Instruction& inst) const {
@@ -521,7 +561,8 @@ struct VirtualStorageImage {
         copies.reserve(layout.levels);
         for (u32 level = 0; level < layout.levels; ++level) {
             copies.push_back({.bufferOffset = offset,
-                              .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0,
+                              .imageSubresource = {vk::ImageAspectFlagBits::eColor,
+                                                   view.base_mip + level, view.base_layer,
                                                    layout.slices},
                               .imageExtent = {layout.Width(level), layout.Height(level), 1}});
             offset += layout.Texels(level) * texel_bytes;
@@ -2372,7 +2413,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 continue;
             }
             const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
-            // A layer-zero array view may expose only a prefix of the backing layers.
+            // Canonical snapshots contain only the descriptor's visible subresources.
             const auto type = sharp.GetType();
             const bool array = type == AmdGpu::ImageType::Color2DArray;
             const bool volume = type == AmdGpu::ImageType::Color3D;
@@ -2380,16 +2421,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const bool layered = array || cube;
             const bool extended = layered || volume;
             const u32 backing_slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
-            const u32 slices = array ? sharp.last_array + 1 : backing_slices;
+            const bool image_2d = type == AmdGpu::ImageType::Color2D || array;
+            const auto view = image_2d ? Virtual2DImageView::Describe(sharp) : std::nullopt;
+            const u32 slices = view ? view->layer_count : backing_slices;
             if (!sharp.Valid() || !sharp.Address() ||
-                (type != AmdGpu::ImageType::Color2D && !extended) || !slices ||
+                (!image_2d && !extended) || (image_2d && !view) || !slices ||
                 backing_slices > 16384 ||
-                sharp.base_level || sharp.base_array ||
+                (!image_2d && (sharp.base_level || sharp.base_array)) ||
                 (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
                                                sharp.width + 1, sharp.height + 1, slices))) ||
-                (array  ? slices > backing_slices || (slices != backing_slices && sharp.min_lod)
-                 : cube ? sharp.NumViewLayers(true) != slices
-                        : sharp.last_array || sharp.NumLayers() != 1) ||
+                (cube && sharp.NumViewLayers(true) != slices) ||
+                (volume && (sharp.last_array || sharp.NumLayers() != 1)) ||
                 sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
                 sharp.interlaced || sharp.color_transform ||
                 sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
@@ -2416,8 +2458,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (overlaps_storage_image(expected.guest_address, expected.guest_size) ||
                 overlaps_storage_buffer(expected.guest_address, expected.guest_size))
                 return false;
-            const u32 width = sharp.width + 1, height = sharp.height + 1;
-            const u32 levels = sharp.NumLevels();
+            const u32 backing_width = sharp.width + 1, backing_height = sharp.height + 1;
+            const u32 backing_levels = sharp.NumLevels();
+            const u32 width = view ? view->width : backing_width;
+            const u32 height = view ? view->height : backing_height;
+            const u32 levels = view ? view->mip_count : backing_levels;
+            const u32 base_mip = view ? view->base_mip : 0;
+            const u32 base_layer = view ? view->base_layer : 0;
             if (!levels || levels > 15)
                 return false;
             const auto depth_at = [&](u32 mip) {
@@ -2431,9 +2478,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const u64 remaining = max_bytes / 4 - result.storage.size();
             if (needed > remaining || !expected.guest_size ||
                 !IsMapped(expected.guest_address, expected.guest_size) || expected.props.is_depth ||
-                expected.size.width != width || expected.size.height != height ||
+                expected.size.width != backing_width || expected.size.height != backing_height ||
                 expected.size.depth != (volume ? slices : 1u) ||
-                expected.resources.layers != (layered ? backing_slices : 1u))
+                expected.resources.layers != (layered ? backing_slices : 1u) ||
+                expected.resources.levels != backing_levels)
                 return false;
             namespace Tex = V::Texture;
             std::optional<Tex::BlockFormat> compressed;
@@ -2518,7 +2566,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!image.backing || image.info.guest_address != expected.guest_address ||
                 image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
                 image.info.resources.layers != (layered ? backing_slices : 1u) ||
-                image.info.resources.levels != levels || image.info.num_samples != 1 ||
+                image.info.resources.levels != backing_levels || image.info.num_samples != 1 ||
                 image.backing->num_samples != 1 ||
                 image.backing->image.image_ci.format != expected.pixel_format ||
                 image.info.pixel_format != expected.pixel_format)
@@ -2529,7 +2577,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 staging_bytes = (staging_bytes + 15) & ~u64{15};
                 const u32 w = std::max(1u, width >> mip), h = std::max(1u, height >> mip);
                 copies.push_back({.bufferOffset = staging_bytes,
-                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0,
+                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor,
+                                                       base_mip + mip, base_layer,
                                                        layered ? slices : 1u},
                                   .imageExtent = {w, h, volume ? depth_at(mip) : 1u}});
                 staging_bytes += transfer_size(w, h) * depth_at(mip);
