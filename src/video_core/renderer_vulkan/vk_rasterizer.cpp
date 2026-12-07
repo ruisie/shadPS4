@@ -1228,15 +1228,26 @@ struct VirtualStorageImage {
                 return true;
             if (!sampled)
                 return (inst.imm & 15u & ~mask) == 0;
-            // Full RGBA normalized/floating storage has the same four
-            // canonical components as a sampled view. Keep one mutable
-            // snapshot rather than a converted, stale texture copy.
-            if (components != 4 || integer_format ||
-                (!converted_format && desc.info.pixel_format != vk::Format::eR32G32B32A32Sfloat))
+            // A sampled access to the actual components of a mutable
+            // floating/normalized image uses the same canonical values.
+            // Do not expose the raw ABI's absent-channel padding as a
+            // sampler-selected constant or silently remap a channel.
+            if (integer_format || (inst.imm & 15u & ~mask) != 0)
+                return false;
+            const bool raw_float = desc.info.pixel_format == vk::Format::eR32Sfloat ||
+                                   desc.info.pixel_format == vk::Format::eR32G32Sfloat ||
+                                   desc.info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
+            if (!converted_format && !raw_float)
                 return false;
             const auto sampling = VirtualSampledImage::Describe(descriptor);
-            return sampling && sampling->swizzle == AmdGpu::IdentityMapping.raw &&
-                   sampling->Accepts(inst);
+            if (!sampling || !sampling->Accepts(inst))
+                return false;
+            for (u32 c = 0; c < components; ++c) {
+                if ((inst.imm & (1u << c)) &&
+                    ((sampling->swizzle >> (4u * c)) & 15u) != 4u + c)
+                    return false;
+            }
+            return true;
         }
         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
         if (V::FloatAtomic(fn))
