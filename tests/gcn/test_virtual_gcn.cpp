@@ -1764,3 +1764,102 @@ TEST(VirtualGcn, VirtualShaderEngineRegisterFields) {
         }
     }
 }
+
+TEST(VirtualGcn, LowersRelativeLdsSourceTwoInstructions) {
+    using namespace Shader::Gcn;
+    struct Case { Opcode opcode; AtomicFunction fn; bool wide; };
+    const Case cases[]={
+        {Opcode::DS_ADD_SRC2_U32,AtomicFunction::Add,false},
+        {Opcode::DS_SUB_SRC2_U32,AtomicFunction::Sub,false},
+        {Opcode::DS_RSUB_SRC2_U32,AtomicFunction::RSub,false},
+        {Opcode::DS_INC_SRC2_U32,AtomicFunction::Inc,false},
+        {Opcode::DS_DEC_SRC2_U32,AtomicFunction::Dec,false},
+        {Opcode::DS_MIN_SRC2_I32,AtomicFunction::MinS,false},
+        {Opcode::DS_MAX_SRC2_I32,AtomicFunction::MaxS,false},
+        {Opcode::DS_MIN_SRC2_U32,AtomicFunction::MinU,false},
+        {Opcode::DS_MAX_SRC2_U32,AtomicFunction::MaxU,false},
+        {Opcode::DS_AND_SRC2_B32,AtomicFunction::And,false},
+        {Opcode::DS_OR_SRC2_B32,AtomicFunction::Or,false},
+        {Opcode::DS_XOR_SRC2_B32,AtomicFunction::Xor,false},
+        {Opcode::DS_WRITE_SRC2_B32,AtomicFunction::Swap,false},
+        {Opcode::DS_ADD_SRC2_U64,AtomicFunction::Add,true},
+        {Opcode::DS_SUB_SRC2_U64,AtomicFunction::Sub,true},
+        {Opcode::DS_RSUB_SRC2_U64,AtomicFunction::RSub,true},
+        {Opcode::DS_INC_SRC2_U64,AtomicFunction::Inc,true},
+        {Opcode::DS_DEC_SRC2_U64,AtomicFunction::Dec,true},
+        {Opcode::DS_MIN_SRC2_I64,AtomicFunction::MinS,true},
+        {Opcode::DS_MAX_SRC2_I64,AtomicFunction::MaxS,true},
+        {Opcode::DS_MIN_SRC2_U64,AtomicFunction::MinU,true},
+        {Opcode::DS_MAX_SRC2_U64,AtomicFunction::MaxU,true},
+        {Opcode::DS_AND_SRC2_B64,AtomicFunction::And,true},
+        {Opcode::DS_OR_SRC2_B64,AtomicFunction::Or,true},
+        {Opcode::DS_XOR_SRC2_B64,AtomicFunction::Xor,true},
+        {Opcode::DS_WRITE_SRC2_B64,AtomicFunction::Swap,true},
+        {Opcode::DS_MIN_SRC2_F32,AtomicFunction::MinF,false},
+        {Opcode::DS_MAX_SRC2_F32,AtomicFunction::MaxF,false},
+    };
+    for(const auto& test:cases) {
+        for(Word offset:{0u,4u,0x3ffeu,0x4000u,0x7ffeu}) {
+            GcnInst ds{};
+            ds.opcode=test.opcode;
+            ds.encoding=InstEncoding::DS;
+            ds.length=8;
+            ds.src[0].field=OperandField::VectorGPR;
+            ds.src[0].code=7;
+            ds.control.ds.offset0=offset&255u;
+            ds.control.ds.offset1=offset>>8;
+            GcnInst end{};
+            end.opcode=Opcode::S_ENDPGM;
+            end.length=4;
+            std::array source{ds,end};
+            const auto compiled=CompileVirtualProgram(source);
+            ASSERT_TRUE(compiled);
+            ASSERT_EQ(compiled.code.size(),2u);
+            EXPECT_EQ(compiled.code[0].op,Op::LdsSource2);
+            EXPECT_EQ(compiled.code[0].a,7u);
+            EXPECT_EQ(compiled.code[0].dst,0u);
+            EXPECT_EQ(compiled.code[0].b,0u);
+            EXPECT_EQ(compiled.code[0].imm,offset|(test.wide?LdsSource2Wide:0u)|
+                       (Word(test.fn)<<LdsSource2FunctionShift));
+            EXPECT_FALSE(compiled.uses_gds);
+            source[0].control.ds.gds=true;
+            EXPECT_FALSE(CompileVirtualProgram(source));
+            source[0].control.ds.gds=false;
+            source[0].control.ds.offset1|=128u;
+            EXPECT_FALSE(CompileVirtualProgram(source));
+        }
+    }
+}
+
+TEST(VirtualGcn, LowersGdsWaveCounters) {
+    using namespace Shader::Gcn;
+    for(bool append:{false,true}) {
+        for(Word offset:{0u,4u,0x1234u,0xfffcu}) {
+            GcnInst ds{};
+            ds.opcode=append?Opcode::DS_APPEND:Opcode::DS_CONSUME;
+            ds.encoding=InstEncoding::DS;
+            ds.length=8;
+            ds.dst[0].field=OperandField::VectorGPR;
+            ds.dst[0].code=9;
+            ds.control.ds.gds=true;
+            ds.control.ds.offset0=offset&255u;
+            ds.control.ds.offset1=offset>>8;
+            GcnInst end{};
+            end.opcode=Opcode::S_ENDPGM;
+            end.length=4;
+            std::array source{ds,end};
+            const auto compiled=CompileVirtualProgram(source);
+            ASSERT_TRUE(compiled);
+            ASSERT_EQ(compiled.code.size(),2u);
+            EXPECT_TRUE(compiled.uses_gds&&compiled.writes_gds);
+            EXPECT_EQ(compiled.code[0].op,Op::GdsAccess32);
+            EXPECT_EQ(compiled.code[0].dst,9u);
+            EXPECT_EQ(compiled.code[0].a,0u);
+            EXPECT_EQ(compiled.code[0].b,0u);
+            EXPECT_EQ(compiled.code[0].imm,offset|GdsWrite|GdsAtomic|GdsReturn|
+                GdsWaveCounter|(Word(append?AtomicFunction::Add:AtomicFunction::Sub)<<GdsFunctionShift));
+            source[0].control.ds.gds=false;
+            EXPECT_FALSE(CompileVirtualProgram(source));
+        }
+    }
+}
