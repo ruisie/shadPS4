@@ -955,11 +955,14 @@ struct VirtualStorageImage {
                                      view->mip_count);
         if (!layout)
             return std::nullopt;
-        Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic, .is_array = array,
-                                              .is_written = written});
+        const bool guest_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+        // The replay kernel modifies a raw snapshot, not a native storage
+        // image atomic. Preserve the float view instead of requesting an
+        // integer-atomic compatibility reinterpretation from the cache.
+        Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic && guest_integer,
+                                              .is_array = array, .is_written = written});
         const auto& info = desc.info;
         const auto canonical = VirtualSampledImage::Format::Describe(info.pixel_format);
-        const bool guest_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
         const auto integer = canonical && canonical->Integer() ? canonical->linear : std::nullopt;
         if (guest_integer != integer.has_value() ||
             (integer && sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format)))
@@ -967,7 +970,8 @@ struct VirtualStorageImage {
         const u32 components = integer ? integer->Components() : RawComponents(info.pixel_format);
         const bool integer_scalar = info.pixel_format == vk::Format::eR32Uint ||
                                     info.pixel_format == vk::Format::eR32Sint;
-        if (!components || (atomic && !integer_scalar) ||
+        const bool float_scalar = info.pixel_format == vk::Format::eR32Sfloat;
+        if (!components || (atomic && !integer_scalar && !float_scalar) ||
             info.props.is_depth || info.props.is_block || !info.guest_size ||
             info.size.width != sharp.width + 1 || info.size.height != sharp.height + 1 ||
             info.size.depth != 1 || info.num_samples != 1 ||
@@ -1017,6 +1021,8 @@ struct VirtualStorageImage {
             return (!sampled || filterable) && (query || (inst.imm & 15u & ~mask) == 0);
         }
         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
+        if (V::FloatAtomic(fn))
+            return desc.info.pixel_format == vk::Format::eR32Sfloat;
         if (fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS)
             return desc.info.pixel_format == vk::Format::eR32Sint;
         if (fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU ||
