@@ -2752,6 +2752,188 @@ static void TestStencilWriteback(Device& device, std::span<const Word> stencil_s
     }
 }
 
+static unsigned TestExtendedAlu(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using F = Float32::Function;
+    using T = Float32::Ternary;
+    using K = OperandKind;
+    constexpr Word budgets[] = {1, 3, 16};
+    constexpr Mask active = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+    unsigned checks = 0;
+    constexpr Word one = 0x3f800000u, half = 0x3f000000u, two = 0x40000000u;
+    constexpr Word sentinel = 0x12345678u;
+    const auto control = [](F fn, K a, K b, Word mode, Word modifiers = 0) {
+        return Mask{static_cast<Word>(fn) | (static_cast<Word>(a) << 8) |
+                    (static_cast<Word>(b) << 10) | (mode << 12)} |
+               (Mask{modifiers} << 32);
+    };
+    struct Case32 {
+        F fn;
+        Word lhs;
+        Word rhs;
+        Word result;
+        Word modifiers;
+    };
+    constexpr Case32 cases[] = {
+        {F::Min, one, two, one, 0},
+        {F::Max, one, two, two, 0},
+        {F::Min, 0x80000000u, 0, 0x80000000u, 0},
+        {F::Max, 0x80000000u, 0, 0, 0},
+        {F::Fract, 0xbfc00000u, 0, half, 0},
+        {F::FrexpExponent, 0x41000000u, 0, 4, 0},
+        {F::FrexpMantissa, 0x41000000u, 0, half, 0},
+        {F::Ldexp, one, 0xffffffffu, half, 0},
+        {F::Ldexp, one, 0x7fffffffu, 0x7f800000u, 0},
+        {F::FloorToI32, 0xbfc00000u, 0, 0xfffffffeu, 0},
+        {F::RoundPlusHalfToI32, 0xbfc00000u, 0, 0xffffffffu, 0},
+        {F::Add, 0xbf000000u, half, one, 1},
+        {F::Add, half, half, two, 16},
+        {F::Add, one, one, one, 64},
+        {F::Sub, half, one, 0, 64},
+        {F::Mul, one, one, half, 48},
+        {F::Mul, 0xbf000000u, two, one, 1 | 64},
+    };
+    for (const auto& test : cases) {
+        for (const K rhs : {K::Vector, K::Scalar, K::Immediate}) {
+            WorkgroupState group(64, 0);
+            auto& wave = group.Waves()[0];
+            wave.exec = active;
+            wave.SetScalar(1, test.rhs);
+            for (Word lane = 0; lane < 64; ++lane) {
+                wave.SetVector(0, lane, (active & LaneBit(lane)) ? test.lhs : sentinel);
+                if (active & LaneBit(lane))
+                    wave.SetVector(1, lane, test.rhs);
+            }
+            const Instruction code[] = {
+                {Op::FloatAlu, 0, 0, rhs == K::Immediate ? test.rhs : 1u,
+                 control(test.fn, K::Vector, rhs, 12, test.modifiers)},
+                {Op::Halt},
+            };
+            checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+            for (Word lane = 0; lane < 64; ++lane)
+                assert(wave.vgpr[0][lane] == ((active & LaneBit(lane)) ? test.result : sentinel));
+            assert(wave.exec == active);
+        }
+    }
+    for (const bool bad_modifier : {false, true}) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = active;
+        for (Word lane = 0; lane < 64; ++lane) {
+            wave.SetVector(0, lane, sentinel);
+            if (active & LaneBit(lane))
+                wave.SetVector(1, lane, lane == 63 ? 0x7fc00001u : one);
+        }
+        const Instruction code[] = {
+            {Op::FloatAlu, 0, 1, 0, control(bad_modifier ? F::FloorToI32 : F::Fract,
+                                            K::Vector, K::Immediate, 12, bad_modifier ? 64 : 0)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets,
+                          bad_modifier ? Status::InvalidProgram : Status::UndefinedInput);
+        for (Word lane = 0; lane < 64; ++lane) assert(wave.vgpr[0][lane] == sentinel);
+    }
+    struct Case3 {
+        T fn;
+        Word result;
+        Word modifiers;
+    };
+    constexpr Case3 ternary[] = {
+        {T::Fused, 0x40400000u, 0},
+        {T::MultiplyAdd, 0x40400000u, 0},
+        {T::Min3, one, 0},
+        {T::Max3, two, 0},
+        {T::Median3, one, 0},
+        {T::MultiplyAdd, one, 4u << 6},
+        {T::Max3, 0x40800000u, 1u << 6},
+    };
+    for (const auto& test : ternary) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = active;
+        for (Word lane = 0; lane < 64; ++lane) {
+            wave.SetVector(0, lane, (active & LaneBit(lane)) ? one : sentinel);
+            if (active & LaneBit(lane)) {
+                wave.SetVector(1, lane, two);
+                wave.SetVector(2, lane, one);
+            }
+        }
+        const Word packed = 42u | (12u << 6) | (static_cast<Word>(test.fn) << 10) |
+                            (test.modifiers << 13);
+        const Instruction code[] = {
+            {Op::FloatFma, 0, 0, 1, Mask{2} | (Mask{packed} << 32)},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        for (Word lane = 0; lane < 64; ++lane)
+            assert(wave.vgpr[0][lane] == ((active & LaneBit(lane)) ? test.result : sentinel));
+    }
+    using D = Float64::Function;
+    struct Case64 {
+        D fn;
+        Mask input;
+        Word integer;
+        Mask result;
+    };
+    constexpr Mask double_one = 0x3ff0000000000000ull, double_half = 0x3fe0000000000000ull;
+    constexpr Case64 doubles[] = {
+        {D::Fract, 0xbff8000000000000ull, 0, double_half},
+        {D::FrexpExponent, double_one, 0, 1},
+        {D::FrexpExponent, 1, 0, 0xfffffbceull},
+        {D::FrexpMantissa, double_one, 0, double_half},
+        {D::Ldexp, double_one, 0xffffffffu, double_half},
+        {D::Ldexp, double_one, 0x7fffffffu, 0x7ff0000000000000ull},
+        {D::Ldexp, 0x0010000000000000ull, 0xffffffffu, 0x0008000000000000ull},
+    };
+    for (const auto& test : doubles) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = active;
+        for (Word lane = 0; lane < 64; ++lane) {
+            wave.SetVector(0, lane, sentinel);
+            wave.SetVector(1, lane, sentinel);
+            if (active & LaneBit(lane)) {
+                wave.SetVector(2, lane, Word(test.input));
+                wave.SetVector(3, lane, Word(test.input >> 32));
+                wave.SetVector(4, lane, test.integer);
+            }
+        }
+        const bool integer = Float64::IntegerOperand(test.fn);
+        const Word packed = Float64::EncodeFunction(test.fn) | 8u | (12u << 5) |
+                            (integer ? static_cast<Word>(K::Vector) << 10 : 0u);
+        const Instruction code[] = {
+            {Op::Float64Alu, 0, 2, integer ? 4u : 0u, packed},
+            {Op::Halt},
+        };
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        for (Word lane = 0; lane < 64; ++lane) {
+            const bool enabled = (active & LaneBit(lane)) != 0;
+            assert(wave.vgpr[0][lane] == (enabled ? Word(test.result) : sentinel));
+            assert(wave.vgpr[1][lane] ==
+                   (enabled && !Float64::NarrowResult(test.fn) ? Word(test.result >> 32) : sentinel));
+        }
+    }
+    for (const bool defined : {false, true}) {
+        for (const bool condition : {false, true}) {
+            WorkgroupState group(64, 0);
+            auto& wave = group.Waves()[0];
+            wave.exec = 0;
+            wave.scc = condition;
+            wave.scc_defined = defined;
+            wave.SetScalar(0, sentinel);
+            const Instruction code[] = {
+                {Op::ScalarAlu, 0, 0xffffff80u, 0,
+                 AluControl(AluFunction::ConditionalMove, K::Immediate, K::Immediate)},
+                {Op::Halt},
+            };
+            checks += Compare(device, vm, 64, code, group, budgets,
+                              defined ? Status::Halted : Status::UndefinedInput);
+            assert(wave.sgpr[0] == (defined && condition ? 0xffffff80u : sentinel));
+            assert(wave.scc == condition && wave.scc_defined == defined);
+        }
+    }
+    return checks;
+}
+
 int main(int argc, char** argv) {
     const bool dedicated_draw_kernel = argc == 13;
     const int attachment_argc = dedicated_draw_kernel ? 12 : argc;
@@ -2803,6 +2985,7 @@ int main(int argc, char** argv) {
         assert(group.LdsValue(0) == n);
     }
     const Word short_budget[] = {1, 1, 4};
+    checks += TestExtendedAlu(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
     checks += Compare(device, vm, 65, bad, fault, short_budget, Status::MemoryFault);
