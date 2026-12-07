@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 130;
+constexpr Word AbiVersion = 131;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -278,11 +278,12 @@ struct RawBinding {
     bool scalar_readable{};
     bool draw_write{};
     bool read_only{};
+    bool image_alias{};
 
     std::array<Word, RawBufferHeader> Pack() const {
         return {descriptor[0], descriptor[1], descriptor[2], descriptor[3], first, count,
                 sgpr | (static_cast<Word>(kind) << 8) | (scalar_readable ? 1u << 16 : 0u) |
-                    (read_only ? 1u << 17 : 0u)};
+                    (read_only ? 1u << 17 : 0u) | (image_alias ? 1u << 18 : 0u)};
     }
 };
 
@@ -339,6 +340,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
              b.kind != ResourceKind::GdsAtomicSnapshot) ||
             ((b.scalar_readable || b.read_only) && b.draw_write) ||
             (b.read_only && b.kind != ResourceKind::Buffer) ||
+            (b.image_alias && !IsImageSnapshot(b.kind)) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
         if (IsGdsSnapshot(b.kind)) {
@@ -385,6 +387,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
         std::array<Word, 8> descriptor;
         Word first;
         Word count;
+        bool image_alias;
     };
     std::vector<ImageTuple> images;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
@@ -397,16 +400,18 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             return false;
         const auto& hi = bindings[++i];
         if (hi.kind != (writable ? ResourceKind::ImageWriteHigh : ResourceKind::ImageHigh) ||
-            hi.sgpr != lo.sgpr + 4 || hi.first != lo.first || hi.count != lo.count)
+            hi.sgpr != lo.sgpr + 4 || hi.first != lo.first || hi.count != lo.count ||
+            hi.image_alias != lo.image_alias)
             return false;
-        ImageTuple image{lo.sgpr, {}, lo.first, lo.count};
+        ImageTuple image{lo.sgpr, {}, lo.first, lo.count, lo.image_alias};
         std::ranges::copy(lo.descriptor, image.descriptor.begin());
         std::ranges::copy(hi.descriptor, image.descriptor.begin() + 4);
         const auto previous = std::ranges::find_if(images, [&](const ImageTuple& other) {
             return other.sgpr == image.sgpr && other.descriptor == image.descriptor;
         });
         if (previous != images.end()) {
-            if (previous->first != image.first || previous->count != image.count)
+            if (previous->first != image.first || previous->count != image.count ||
+                previous->image_alias != image.image_alias)
                 return false;
         } else {
             images.push_back(image);
@@ -437,7 +442,7 @@ inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffe
         return false;
     const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size() / multiplier),
                              buffer.sgpr, buffer.kind, buffer.scalar_readable, false,
-                             buffer.read_only};
+                             buffer.read_only, buffer.image_alias};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }
 
