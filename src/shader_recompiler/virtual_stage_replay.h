@@ -300,6 +300,7 @@ struct FragmentExportLayout {
     Word packed_unorm16_targets{}, packed_snorm16_targets{};
     bool valid_mask_required{};
     Word integer_targets{}, packed_uint16_targets{}, packed_sint16_targets{};
+    bool stencil_test_ref{}, stencil_op_ref{};
     // Guest EXP register enable bits are intersected with the configured
     // export format, then mapped to attachment component order. Keep the
     // defaults identical to the previous ABGR32/identity profile.
@@ -336,7 +337,8 @@ struct FragmentExportLayout {
                packed_uint16_targets | packed_sint16_targets;
     }
     constexpr Word Components() const {
-        return (depth ? 1u : 0u) | (sample_mask ? 4u : 0u);
+        return (depth ? 1u : 0u) | ((stencil_test_ref || stencil_op_ref) ? 2u : 0u) |
+               (sample_mask ? 4u : 0u);
     }
 };
 
@@ -466,6 +468,17 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         if (!std::isfinite(value))
             return std::nullopt;
         result.depth = value;
+    }
+    if (layout.stencil_test_ref || layout.stencil_op_ref) {
+        // Uncompressed MRTZ.G contains the reference as integer bits.
+        // Values outside the eight-bit stencil domain remain unverified.
+        const Word value = depth->values[1];
+        if (value > 255)
+            return std::nullopt;
+        if (layout.stencil_test_ref)
+            result.stencil_test_ref = static_cast<std::uint8_t>(value);
+        if (layout.stencil_op_ref)
+            result.stencil_op_ref = static_cast<std::uint8_t>(value);
     }
     if (layout.sample_mask) {
         const Word mask_index = sample & ((1u << layout.mask_log2_samples) - 1u);
