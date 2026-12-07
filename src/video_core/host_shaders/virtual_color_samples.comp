@@ -4,7 +4,11 @@
 #version 450
 
 layout(local_size_x = 64) in;
-#if defined(PACKED_COLOR)
+#if RAW_NARROW_BITS == 8
+layout(set = 0, binding = 0, r8ui) uniform uimage2DMS target;
+#elif RAW_NARROW_BITS == 16
+layout(set = 0, binding = 0, r16ui) uniform uimage2DMS target;
+#elif defined(PACKED_COLOR)
 layout(set = 0, binding = 0, r32ui) uniform uimage2DMS target;
 #elif RAW_COLOR_BITS == 16
 layout(set = 0, binding = 0, rgba16ui) uniform uimage2DMS target;
@@ -31,7 +35,16 @@ void main() {
                            params.origin_y + pixel / params.width);
     for (uint s = 0; s < params.samples; ++s) {
         uint index = pixel * params.samples + s;
-#if defined(PACKED_COLOR)
+#if RAW_NARROW_BITS == 8 || RAW_NARROW_BITS == 16
+        // Each sample owns a separate 32-bit staging word. Do not pack
+        // neighboring pixels into a shared SSBO word: that would create
+        // cross-invocation read-modify-write races on odd image widths.
+        const uint mask = (1u << RAW_NARROW_BITS) - 1u;
+        if (params.upload != 0u)
+            imageStore(target, position, int(s), uvec4(colors[index] & mask, 0u, 0u, 0u));
+        else
+            colors[index] = imageLoad(target, position, int(s)).r & mask;
+#elif defined(PACKED_COLOR)
         if (params.upload != 0u)
             imageStore(target, position, int(s), uvec4(colors[index], 0u, 0u, 0u));
         else
