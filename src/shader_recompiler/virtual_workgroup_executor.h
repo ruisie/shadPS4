@@ -343,24 +343,6 @@ struct FormattedBufferLayout {
 
     // Round an exact binary32 significand times the integer normalization
     // maximum to nearest-even without host floating-point or denormal modes.
-    static Word EncodeNormalizedMagnitude(Word bits, Word maximum) {
-        if (bits >= 0x3f800000u)
-            return maximum;
-        const Word exponent = (bits >> 23) & 255u;
-        if (!exponent)
-            return 0;
-        const Word shift = 150u - exponent;
-        if (shift >= 64)
-            return 0;
-        const Mask product = Mask{(bits & 0x7fffffu) | 0x800000u} * maximum;
-        const Mask quotient = product >> shift;
-        const Mask remainder = product & ((Mask{1} << shift) - 1);
-        const Mask halfway = Mask{1} << (shift - 1);
-        return static_cast<Word>(quotient +
-                                 (remainder > halfway ||
-                                  (remainder == halfway && (quotient & 1))));
-    }
-
     std::optional<Word> Encode(Word value) const {
         if (component_bytes == 4)
             return value;
@@ -391,7 +373,7 @@ struct FormattedBufferLayout {
         if (number == 0 && (value & 0x80000000u))
             return 0;
         const Word maximum = number == 0 ? mask : mask >> 1;
-        const Word quantized = EncodeNormalizedMagnitude(magnitude, maximum);
+        const Word quantized = Float32::QuantizeUnitMagnitude(magnitude, maximum);
         return (number == 1 && (value & 0x80000000u) ? 0u - quantized : quantized) & mask;
     }
 
