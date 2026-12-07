@@ -3,6 +3,7 @@
 #include <cassert>
 #include <iostream>
 #include "shader_recompiler/virtual_graphics_draw.h"
+#include "shader_recompiler/virtual_resource_prologue.h"
 #include "shader_recompiler/virtual_texture_decode.h"
 
 namespace R = Shader::Replay;
@@ -411,7 +412,48 @@ static void CheckImageAliasPublication() {
     assert(storage == actual);
 }
 
+static void CheckRecordSnapshotIdentity() {
+    ResourcePrologue a{}, b{};
+    assert(a.CaptureBuffer({0,{0x1000,0,16,0},true}));
+    assert(a.CaptureBuffer({4,{0x2000,0,16,0},false}));
+    assert(a.CaptureImage({8,{1,2,3,4,5,6,7,8},true,true},true));
+    a.memory = {{0x3000,{1,2,3,4}}};
+    b=a;
+    std::ranges::reverse(b.buffers);
+    b.sgpr[100]=42;
+    b.defined[100]=true;
+    b.reached_end=true;
+    assert(a.SameResourceSnapshot(b));
+    b.buffers[0].written=true;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    b.buffers[0].descriptor[0]+=16;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    b.images[0].atomic=false;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    b.images[0].written=false;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    b.images[0].descriptor[6]++;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    b.memory[0].words[2]++;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    b.memory[0].address+=4;
+    assert(!a.SameResourceSnapshot(b));
+    b=a;
+    assert(b.CaptureBuffer({12,{0x4000,0,16,0},false}));
+    assert(!a.SameResourceSnapshot(b));
+    ResourcePrologue empty{};
+    assert(empty.SameResourceSnapshot(ResourcePrologue{}));
+    assert(!empty.SameResourceSnapshot(a));
+}
+
 int main() {
+    CheckRecordSnapshotIdentity();
     CheckSharedBufferWritePermissions();
     CheckImageAliasPublication();
     CheckDrawResourceAccesses();
@@ -620,6 +662,30 @@ int main() {
     for (const auto& sample : batch_frame)
         assert(sample.colors[0] == (F::RawColor{255, 191, 128, 255}));
 
+    // Records sharing a canonical mutable resource must observe the prior
+    // record's writes even though descriptor-fault contexts are independent.
+    const std::array<Word,4> counter_descriptor{0x1000,0,16,0};
+    std::array<Word,4> counter{11,22,33,44};
+    const Gpu::RawBinding counter_binding{counter_descriptor,0,4,0,
+        ResourceKind::Buffer,false,true};
+    std::vector<Instruction> counter_vs{
+        {Op::VImm,20,0,0,1},
+        {Op::BufferAtomic32,20,0,0,BufferAddress::NoVector|
+            (Word(AtomicFunction::Add)<<13)}
+    };
+    counter_vs.insert(counter_vs.end(),std::begin(vs),std::end(vs));
+    R::VertexStage record_a{counter_vs,counter_descriptor,parameters,3,1,2,
+        {std::span{&counter_binding,1},counter,counter,100u}};
+    auto record_b=record_a;
+    record_b.resources.capture_context=108u;
+    const R::TriangleDrawSubmission counter_draws[]={{plan,record_a},{plan,record_b}};
+    auto counter_frame=framebuffer;
+    for(auto& sample:counter_frame)sample.depth=bits(1.f);
+    const auto counter_result=R::ExecuteTriangleDrawBatch(
+        counter_draws,fragment,raster,batch_merger,counter_frame,backend);
+    assert(counter_result.status==R::DrawStatus::Success);
+    assert(counter[0]==11+2*plan.vertices.size());
+    assert(counter[1]==22&&counter[2]==33&&counter[3]==44);
     const auto before_failure = batch_frame;
     auto undefined_vertex = next_vertex;
     undefined_vertex.user_data = {};
