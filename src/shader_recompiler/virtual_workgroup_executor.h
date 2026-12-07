@@ -1515,26 +1515,35 @@ private:
         const auto status = ResolveScalarRead(wave, inst, read);
         if (status != Status::Advanced)
             return status;
-        const Word* data = nullptr;
-        for (const auto& buffer : buffers) {
-            if (buffer.kind != ResourceKind::ScalarMemory &&
-                (buffer.kind != ResourceKind::Buffer || !buffer.scalar_readable))
-                continue;
-            const Mask start = buffer.descriptor[0] | (Mask{buffer.descriptor[1] & 255u} << 32);
-            if ((start & 3) || read.address < start)
-                continue;
-            const Mask index = (read.address - start) / sizeof(Word);
-            if (index > buffer.data.size() || read.width > buffer.data.size() - index)
-                continue;
-            const Word* candidate = buffer.data.data() + index;
-            if (data && candidate != data)
+        // Resolve each dword independently: a single guest scalar load can
+        // cross adjacent captured intervals or differently sized aliases.
+        // Compare overlapping immutable views rather than host pointers.
+        // All words must resolve before the first destination is touched.
+        std::array<Word, 16> values{};
+        for (Word i = 0; i < read.width; ++i) {
+            const Mask address = read.address + Mask{i} * sizeof(Word);
+            std::optional<Word> value;
+            for (const auto& buffer : buffers) {
+                if (buffer.kind != ResourceKind::ScalarMemory &&
+                    (buffer.kind != ResourceKind::Buffer || !buffer.scalar_readable))
+                    continue;
+                const Mask start = buffer.descriptor[0] | (Mask{buffer.descriptor[1] & 255u} << 32);
+                if ((start & 3) || address < start)
+                    continue;
+                const Mask index = (address - start) / sizeof(Word);
+                if (index >= buffer.data.size())
+                    continue;
+                const Word candidate = buffer.data[index];
+                if (value && *value != candidate)
+                    return Status::MemoryFault;
+                value = candidate;
+            }
+            if (!value)
                 return Status::MemoryFault;
-            data = candidate;
+            values[i] = *value;
         }
-        if (!data)
-            return Status::MemoryFault;
         for (Word i = 0; i < read.width; ++i)
-            wave.SetScalar(inst.dst + i, data[i]);
+            wave.SetScalar(inst.dst + i, values[i]);
         ++wave.pc;
         return Status::Advanced;
     }
