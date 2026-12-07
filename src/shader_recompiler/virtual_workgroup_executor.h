@@ -39,7 +39,21 @@ enum class AtomicFunction : Word {
     Inc,
     Dec,
     RSub,
+    MinF,
+    MaxF,
 };
+
+constexpr bool FloatAtomic(AtomicFunction fn) {
+    return fn == AtomicFunction::MinF || fn == AtomicFunction::MaxF;
+}
+constexpr bool FloatAtomicOperand(Word bits) {
+    const Word magnitude = bits & 0x7fffffffu;
+    // Denormal handling and NaN selection differ across GCN modes.
+    return magnitude == 0 || (magnitude >= 0x00800000u && magnitude <= 0x7f800000u);
+}
+constexpr bool FloatAtomicAdmissible(AtomicFunction fn, Word old, Word value) {
+    return !FloatAtomic(fn) || (FloatAtomicOperand(old) && FloatAtomicOperand(value));
+}
 
 inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
     switch (fn) {
@@ -71,6 +85,11 @@ inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
         return old >= value ? 0 : old + 1;
     case AtomicFunction::Dec:
         return old == 0 || old > value ? value : old - 1;
+    case AtomicFunction::MinF:
+    case AtomicFunction::MaxF: {
+        const bool less = Float32::OrderedKey(old) < Float32::OrderedKey(value);
+        return less == (fn == AtomicFunction::MinF) ? old : value;
+    }
     }
     return old;
 }
@@ -105,6 +124,9 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
         return old >= value ? 0 : old + 1;
     case AtomicFunction::Dec:
         return old == 0 || old > value ? value : old - 1;
+    case AtomicFunction::MinF:
+    case AtomicFunction::MaxF:
+        break; // no binary64 form in this 32-bit opcode
     }
     return old;
 }
@@ -1223,7 +1245,7 @@ private:
         if (inst.a > VectorRegisters - (coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (has_mip || payload > 31 || fn > AtomicFunction::Dec)
+            (atomic ? (has_mip || payload > 31 || fn == AtomicFunction::RSub)
                     : (payload != 1 && payload != 3 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
@@ -1261,6 +1283,8 @@ private:
             offsets[lane] = *offset;
             for (Word k = 0; k < count; ++k)
                 values[lane][k] = wave.vgpr[inst.dst + k][lane];
+            if (atomic && !FloatAtomicAdmissible(fn,data[*offset],values[lane][0]))
+                return Status::UndefinedInput;
             if (!atomic) {
                 for (Word other = 0; other < lane; ++other)
                     if ((active & LaneBit(other)) && offsets[other] == offsets[lane] &&
@@ -1712,7 +1736,7 @@ private:
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
         if (inst.a >= VectorRegisters || (store ? inst.b > VectorRegisters - width : inst.b != 0) ||
             (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - width) ||
-            (atomic ? !store || fn > AtomicFunction::RSub || (inst.imm & (1u << 23)) ||
+            (atomic ? !store || (wide && FloatAtomic(fn)) || (inst.imm & (1u << 23)) ||
                           (cmp ? compare > VectorRegisters - width : compare != 0)
                     : inst.imm >= GdsAtomic))
             return Status::InvalidProgram;
@@ -1812,6 +1836,9 @@ private:
                 }
             }
             values[lane] = store ? read(inst.b, lane) : read_memory(indices[lane]);
+            if (atomic && !FloatAtomicAdmissible(fn,snapshot[indices[lane]],
+                                                  static_cast<Word>(values[lane])))
+                return Status::UndefinedInput;
             if (store && !atomic) {
                 for (Word other = 0; other < lane; ++other) {
                     if ((active & LaneBit(other)) && indices[other] == indices[lane] &&
@@ -2011,7 +2038,7 @@ private:
         const BufferAddress address{inst.imm};
         if (inst.dst > VectorRegisters - operands || !address.Valid(inst.a) ||
             inst.b > ScalarRegisters - 4 || (!atomic && (address.control & (31u << 13))) ||
-            (atomic && fn > AtomicFunction::Dec)) {
+            (atomic && (fn == AtomicFunction::RSub || (wide && FloatAtomic(fn))))) {
             return Status::InvalidProgram;
         }
         const Mask active = read ? wave.exec : wave.exec & wave.export_lanes;
@@ -2061,6 +2088,9 @@ private:
                 values[lane] = read_value(inst.dst, lane);
             if (cmp)
                 comparisons[lane] = read_value(inst.dst + width, lane);
+            if (atomic && !FloatAtomicAdmissible(fn,buffer.data[addresses[lane]],
+                                                  static_cast<Word>(values[lane])))
+                return Status::UndefinedInput;
         }
         if (!read && !atomic) {
             for (unsigned lane = 0; lane < Width; ++lane) {
@@ -2276,7 +2306,7 @@ private:
         const bool cmp = atom && fn == AtomicFunction::CmpSwap;
         const Word compare_reg = flags >> 24;
         if (inst.imm > std::numeric_limits<Word>::max() || kind > 2 ||
-            (atom ? fn > AtomicFunction::RSub : ((flags >> 19) != 0)) || (!cmp && compare_reg) ||
+            (atom ? (width == 2 && FloatAtomic(fn)) : ((flags >> 19) != 0)) || (!cmp && compare_reg) ||
             inst.a >= VectorRegisters || ((!read) && inst.b > VectorRegisters - width) ||
             ((read || rtn) && inst.dst > VectorRegisters - width) ||
             (cmp && compare_reg > VectorRegisters - width))
@@ -2316,6 +2346,9 @@ private:
                 values[lane] = get(inst.b, lane);
             if (cmp)
                 comparisons[lane] = get(compare_reg, lane);
+            if (atom && !FloatAtomicAdmissible(fn,lds[addresses[lane]],
+                                                static_cast<Word>(values[lane])))
+                return Status::UndefinedInput;
         }
         if (!read && !atom) {
             for (Word i = 0; i < Width; ++i)
