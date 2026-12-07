@@ -86,6 +86,14 @@ inline bool Pair(const Gcn::InstOperand& op) {
     return Scalar(op) && (op.code & 1u) == 0 && op.code < Gcn::ScalarGPRMax;
 }
 
+inline std::optional<Word> EncodeVectorMask(const Gcn::InstOperand& operand) {
+    if (operand.field == Gcn::OperandField::VccLo && Plain(operand))
+        return 0u;
+    if (Pair(operand) && VectorMaskTokenValid(operand.code + 1))
+        return operand.code + 1;
+    return std::nullopt;
+}
+
 inline std::optional<Word> Immediate(const Gcn::InstOperand& op) {
     if (!Plain(op)) {
         return std::nullopt;
@@ -661,9 +669,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Mask predicate = compare->predicate | (compare->update_exec ? 16u : 0u);
             if (compare->wide) {
                 const auto lhs = EncodeWideOperand(a), rhs = EncodeWideOperand(b);
-                if (mask_dst.field != F::VccLo || !fp64_mode || *fp64_mode > 15 || !lhs || !rhs)
+                const auto mask = EncodeVectorMask(mask_dst);
+                if (!mask || !fp64_mode || *fp64_mode > 15 || !lhs || !rhs)
                     return bad();
-                op = {Op::Float64Compare, 0, lhs->token, rhs->token,
+                op = {Op::Float64Compare, *mask, lhs->token, rhs->token,
                       predicate | (Mask{lhs->vector} << 5) | (Mask{rhs->vector} << 6) |
                           (Mask{*fp64_mode} << 7)};
             } else {
@@ -1573,10 +1582,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool signed_compare=opcode>=first&&opcode<=first+23;
             const Word pred=opcode-static_cast<Word>(signed_compare?Opcode::V_CMP_F_I64:
                                                                    Opcode::V_CMP_F_U64);
-            if(!lhs||!rhs||inst.dst[1].field!=F::VccLo||
-               (inst.encoding!=Gcn::InstEncoding::VOPC&&inst.encoding!=Gcn::InstEncoding::VOP3))
+            const auto mask = EncodeVectorMask(inst.dst[1]);
+            if(!lhs||!rhs||!mask||
+               (inst.encoding!=Gcn::InstEncoding::VOPC&&inst.encoding!=Gcn::InstEncoding::VOP3)||
+               (inst.encoding==Gcn::InstEncoding::VOPC&&*mask))
                 return bad();
-            op={Op::Int64Compare,0,lhs->token,rhs->token,
+            op={Op::Int64Compare,*mask,lhs->token,rhs->token,
                 Mask{pred&23u}|(Mask{signed_compare}<<3)|(Mask{lhs->vector}<<5)|
                 (Mask{rhs->vector}<<6)};
             break;
@@ -2294,13 +2305,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                             inst.opcode == Opcode::V_DIV_FMAS_F32 ? Fn::Fmas : Fn::Fixup;
             const auto lhs=EncodeOperand(a,true),rhs=EncodeOperand(b,true),
                        third=EncodeOperand(inst.src[2],true);
-            if(!fp32_mode||*fp32_mode>15||!Vector(dst)||!lhs||!rhs||!third||
-               (fn==Fn::Scale&&inst.dst[1].field!=F::VccLo))
+            const auto mask = fn==Fn::Scale ? EncodeVectorMask(inst.dst[1]) : std::optional<Word>{0};
+            if(!fp32_mode||*fp32_mode>15||!Vector(dst)||!lhs||!rhs||!third||!mask)
                 return bad();
             const Word control=static_cast<Word>(lhs->kind)|
                                (static_cast<Word>(rhs->kind)<<2)|
                                (static_cast<Word>(third->kind)<<4)|
-                               (*fp32_mode<<6)|(static_cast<Word>(fn)<<10);
+                               (*fp32_mode<<6)|(static_cast<Word>(fn)<<10)|(*mask<<16);
             op={Op::Float32Divide,dst.code,lhs->value,rhs->value,
                 Mask{third->value}|(Mask{control}<<32)};
             break;
@@ -2312,11 +2323,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto fn=inst.opcode==Opcode::V_DIV_SCALE_F64?Fn::Scale:
                           inst.opcode==Opcode::V_DIV_FMAS_F64?Fn::Fmas:Fn::Fixup;
             const auto lhs=EncodeWideOperand(a),rhs=EncodeWideOperand(b),third=EncodeWideOperand(inst.src[2]);
+            const auto mask = fn==Fn::Scale ? EncodeVectorMask(inst.dst[1]) : std::optional<Word>{0};
             if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
-               !lhs||!rhs||!third||
-               (fn==Fn::Scale&&inst.dst[1].field!=F::VccLo))return bad();
+               !lhs||!rhs||!third||!mask)return bad();
             const Word control=Word(lhs->vector)|(Word(rhs->vector)<<1)|(Word(third->vector)<<2)|(*fp64_mode<<3)|
-                               (static_cast<Word>(fn)<<7);
+                               (static_cast<Word>(fn)<<7)|(*mask<<16);
             op={Op::Float64Divide,dst.code,lhs->token,rhs->token,
                 Mask{third->token}|(Mask{control}<<32)};
             break;
@@ -2864,12 +2875,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MAD_I64_I32: {
             const auto lhs=EncodeOperand(a,true),rhs=EncodeOperand(b,true);
             const auto third=EncodeWideOperand(inst.src[2],false);
-            if(!lhs||!rhs||!third||!Vector(dst)||dst.code>=VectorRegisters-1||
-               inst.dst[1].field!=F::VccLo)return bad();
+            const auto mask = EncodeVectorMask(inst.dst[1]);
+            if(!lhs||!rhs||!third||!Vector(dst)||dst.code>=VectorRegisters-1||!mask)return bad();
             const Word control=static_cast<Word>(lhs->kind)|
                                (static_cast<Word>(rhs->kind)<<2)|
                                (Word(third->vector)<<4)|
-                               (Word(inst.opcode==Opcode::V_MAD_I64_I32)<<5);
+                               (Word(inst.opcode==Opcode::V_MAD_I64_I32)<<5)|(*mask<<8);
             op={Op::Vector64Mad,dst.code,lhs->value,rhs->value,
                 Mask{third->token}|(Mask{control}<<32)};
             break;
@@ -3133,16 +3144,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!Vector(dst) || !lhs || !rhs)
                 return bad();
             if (VectorMaskFunction(function) && inst.encoding == Gcn::InstEncoding::VOP3) {
-                const auto token = [](const Gcn::InstOperand& operand) -> std::optional<Word> {
-                    if (operand.field == F::VccLo && Plain(operand))
-                        return 0u;
-                    if (Pair(operand) && VectorMaskTokenValid(operand.code + 1))
-                        return operand.code + 1;
-                    return std::nullopt;
-                };
-                const auto input = VectorMaskReads(function) ? token(inst.src[2]) :
+                const auto input = VectorMaskReads(function) ? EncodeVectorMask(inst.src[2]) :
                                                                std::optional<Word>{0};
-                const auto output = writes_vcc ? token(inst.dst[1]) : std::optional<Word>{0};
+                const auto output = writes_vcc ? EncodeVectorMask(inst.dst[1]) : std::optional<Word>{0};
                 if (!input || !output)
                     return bad();
                 op = {Op::VectorMaskAlu, dst.code, lhs->value, rhs->value,
