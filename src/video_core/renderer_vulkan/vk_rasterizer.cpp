@@ -4242,7 +4242,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||
                inst.op == V::Op::LdsWrite32 || inst.op == V::Op::LdsWideAccess ||
-               inst.op == V::Op::LdsTransfer || V::IsGdsAccess(inst.op) ||
+               inst.op == V::Op::LdsTransfer || inst.op == V::Op::LdsSource2 || V::IsGdsAccess(inst.op) ||
                inst.op == V::Op::BufferAtomic32 ||
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
