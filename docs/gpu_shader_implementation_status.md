@@ -607,3 +607,30 @@ results. CPU and Vulkan use the operand signs and leave the destination
 unchanged if any active lane requires unimplemented handling. NaN payloads,
 denormal handling, exceptional scale selection and guest exception status
 remain open.
+
+
+## December 7 implementation batch (verification pending)
+
+- Wave ABI 120: FP64 source sign modifiers and result scaling/clamp;
+  independent packed 16-bit integer ALU; ordinary FP32 division sequence;
+  reciprocal and square-root numerical candidates; scalar conditional moves;
+  signed/unsigned halfword comparisons; legacy FP32 multiply, multiply-add,
+  min and max; high 24-bit multiplication; and packed unsigned SAD.
+- Fragment merger ABI 3: preserve raw signed and unsigned integer color
+  exports through replay, component selection, packing, CPU and Vulkan
+  merging, and attachment copies. Packed signed/unsigned 16-bit exports
+  are interpreted as integers, never as binary32 values.
+- Integer attachment blending and out-of-range narrow integer exports are
+  not admitted. EQAA integer averaging is rejected.
+- FP32 reciprocal, sqrt and division candidates are not certified guest
+  approximations. Exceptional scaling and FMAS with a true division flag
+  are not admitted; automatic compute selection remains guarded.
+- Regression cases cover signed zero, finite arithmetic, FP64 modifiers,
+  packed halves, active lanes on either side of lane 32, failure atomicity,
+  and preservation of integer bit patterns that would represent NaNs if
+  reinterpreted as floats.
+
+The implementation and regression sources are committed. The compiler,
+SPIR-V validation, CPU/Vulkan differential tests, opcode ledger regeneration,
+GTX 1660 Ti execution and PS4 comparison have not been run for this batch.
+The graphics admission remains experimental.
