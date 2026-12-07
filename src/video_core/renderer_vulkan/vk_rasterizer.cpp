@@ -1127,8 +1127,19 @@ struct VirtualStorageImage {
         if (inst.op == V::Op::ImageLoad2D) {
             const bool sampled = inst.imm & 16u;
             const bool query = inst.imm & 131072u;
-            const bool filterable = !written && desc.info.pixel_format == vk::Format::eR32G32B32A32Sfloat;
-            return (!sampled || filterable) && (query || (inst.imm & 15u & ~mask) == 0);
+            if (query)
+                return true;
+            if (!sampled)
+                return (inst.imm & 15u & ~mask) == 0;
+            // Full RGBA normalized/floating storage has the same four
+            // canonical components as a sampled view. Keep one mutable
+            // snapshot rather than a converted, stale texture copy.
+            if (components != 4 || integer_format ||
+                (!converted_format && desc.info.pixel_format != vk::Format::eR32G32B32A32Sfloat))
+                return false;
+            const auto sampling = VirtualSampledImage::Describe(descriptor);
+            return sampling && sampling->swizzle == AmdGpu::IdentityMapping.raw &&
+                   sampling->Accepts(inst);
         }
         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
         if (V::FloatAtomic(fn))
@@ -4740,11 +4751,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return a.Overlaps(b);
         };
         const bool coherent = std::ranges::any_of(capture.images, overlaps_view);
-        if (coherent && (depth || std::ranges::any_of(compiled.code, [&](const auto& inst) {
-                return inst.op == V::Op::ImageLoad2D && (inst.imm & 16u) &&
-                       inst.b < V::ScalarRegisters && (aliased_slots & (1u << (inst.b / 4)));
-            })))
-            return false; // Converted/filtered mutable aliases need a separate contract.
+        if (coherent && depth)
+            return false; // Depth comparisons require a distinct representation.
         auto entry = !image_written && !atomic && !coherent
                          ? VirtualStorageImage::DescribeReadOnly(words, depth)
                          : std::nullopt;
