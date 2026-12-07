@@ -1488,27 +1488,38 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto fn = Float64::DecodeFunction(i.imm);
         const bool binary = Float64::IsBinary(fn), av = (i.imm & 8u) != 0,
                    bv = (i.imm & 16u) != 0;
-        const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
-        if(i.imm>=1024u||fn>Float64::Function::Max||i.dst>=VectorRegisters-1||
-           !valid_pair(i.a,av)||(binary?!valid_pair(i.b,bv):(i.b||bv)))
+        const bool integer = Float64::IntegerOperand(fn), narrow = Float64::NarrowResult(fn);
+        const auto kind = static_cast<OperandKind>((i.imm >> 10) & 3u);
+        if (i.imm >= (integer ? 4096u : 1024u) || fn > Float64::Function::Ldexp ||
+            i.dst >= VectorRegisters - Word(!narrow) || !WideOperandValid(i.a, av) ||
+            (integer ? (bv || !OperandValid(kind, i.b))
+                     : binary ? !WideOperandValid(i.b, bv) : (i.b || bv)))
             return Status::InvalidProgram;
-        if(!active)return next();
-        const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
-        if(!defined(i.a,av)||(binary&&!defined(i.b,bv)))return Status::UndefinedInput;
-        const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
+        if (!active)
+            return next();
+        if (!WideOperandDefined(s, i.a, av, active) ||
+            (integer ? !OperandDefined(s, kind, i.b, active)
+                     : binary && !WideOperandDefined(s, i.b, bv, active)))
+            return Status::UndefinedInput;
+        const auto read_rhs = [&](Word lane) -> Mask {
+            if (integer)
+                return ReadOperand(s, kind, i.b, lane);
+            return binary ? ReadWideOperand(s, i.b, bv, lane) : 0;
+        };
         const Word mode = (i.imm >> 5) & 15u;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane))) continue;
-            const Mask lhs = read(i.a, av, lane);
-            const Mask rhs = binary ? read(i.b, bv, lane) : 0;
+            const Mask lhs = ReadWideOperand(s, i.a, av, lane);
+            const Mask rhs = read_rhs(lane);
             if (!Float64::AluAdmissible(fn, lhs, rhs, mode))
                 return Status::UndefinedInput;
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Mask value=Float64::Eval(fn,read(i.a,av,lane),
-                binary?read(i.b,bv,lane):0,mode);
-            s.SetVector(i.dst,lane,static_cast<Word>(value));
-            s.SetVector(i.dst+1,lane,static_cast<Word>(value>>32));
+            const Mask value = Float64::Eval(fn, ReadWideOperand(s, i.a, av, lane),
+                                            read_rhs(lane), mode);
+            s.SetVector(i.dst, lane, static_cast<Word>(value));
+            if (!narrow)
+                s.SetVector(i.dst + 1, lane, static_cast<Word>(value >> 32));
         }
         return next();
     }
