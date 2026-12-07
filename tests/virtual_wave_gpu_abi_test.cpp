@@ -649,7 +649,7 @@ static void TestStorageImageFormatCodec() {
 
     // No silent conversion for formats whose physical encoding cannot yet
     // be reconstructed exactly or whose component order is remapped.
-    for (Word number : {1u,2u,3u,4u,5u,6u,9u,10u,11u,12u,13u})
+    for (Word number : {1u,2u,3u,6u,9u,10u,11u,12u,13u})
         assert(!describe(10,number));
     for (Word data : {0u,4u,7u,8u,11u,13u,14u,16u,19u,34u,35u,44u})
         assert(!describe(data,0));
@@ -673,6 +673,54 @@ static void TestStorageImageFormatCodec() {
     assert(!r8->Convert(values,3) && values==before);
     assert(r8->Convert(values,1));
     assert(values[0]==0x3f008081u);
+}
+
+static void TestNarrowIntegerImageCodec() {
+    for (Word data : {1u,2u,3u,5u,9u,10u,12u})
+        for (Word number : {4u,5u}) {
+            const auto codec=StorageImageFormat::Decode((data<<20)|(number<<26));
+            assert(codec && codec->Integer());
+            const auto& format=codec->format;
+            for (Word channel=0;channel<format.components;++channel) {
+                const Word bits=format.FieldBits(channel);
+                const Word limit=1u<<bits, sign=limit>>1;
+                for (Word code=0;code<limit;++code) {
+                    std::array<Word,4> raw{};
+                    format.Store(raw,0,channel,code);
+                    std::array<std::uint8_t,16> bytes{};
+                    for (Word i=0;i<format.Bytes();++i)
+                        bytes[i]=static_cast<std::uint8_t>(raw[i/4]>>((i%4)*8));
+                    const auto decoded=codec->DecodeTexel(std::span{bytes}.first(format.Bytes()));
+                    assert(decoded);
+                    const Word value=number==5u?(code^sign)-sign:code;
+                    assert((*decoded)[channel]==value);
+                    assert(codec->Canonical(value,channel)==value);
+                    const auto encoded=codec->EncodeTexel(*decoded);
+                    assert(encoded && *encoded==bytes);
+                }
+                if(number==4u) {
+                    assert(!codec->Canonical(limit,channel));
+                    assert(!codec->Canonical(~Word{0},channel));
+                } else {
+                    assert(!codec->Canonical(sign,channel));
+                    assert(!codec->Canonical(0u-sign-1u,channel));
+                    assert(codec->Canonical(0u-sign,channel)==0u-sign);
+                    assert(codec->Canonical(sign-1u,channel)==sign-1u);
+                }
+            }
+            auto pixels=std::array<Word,4>{0,0,0,format.components==4?0u:1u};
+            assert(codec->EncodeTexel(pixels));
+            const auto before=pixels;
+            pixels[format.components-1]=0x40000000u;
+            const auto malformed=pixels;
+            assert(!codec->Convert(pixels,(1u<<format.components)-1u));
+            assert(pixels==malformed);
+            pixels=before;
+            if(format.components<4) {
+                pixels[3]=0x3f800000u;
+                assert(!codec->EncodeTexel(pixels));
+            }
+        }
 }
 
 static void TestRaw32ImageBackingKeys() {
@@ -748,6 +796,7 @@ static void TestRaw32ImageBackingKeys() {
 
 int main() {
     TestRaw32ImageBackingKeys();
+    TestNarrowIntegerImageCodec();
     TestStorageImageFormatCodec();
     TestFlatImageDescriptorMapping();
     TestImageAliasBindingPermissions();
