@@ -46,16 +46,18 @@ static Id SharedAtomicB32(EmitContext& ctx, Id offset, Id value, AtomicFunc atom
 
 // GCN INC/DEC wrap at the supplied unsigned limit, unlike SPIR-V
 // AtomicIIncrement/Decrement. Retry compare/exchange when another lane wins.
-Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
-                 Id limit, bool increment) {
+// All non-native read/modify/write atomics must retry against the actual
+// observed word. A load followed by a separate store loses updates when
+// multiple guest lanes address the same LDS/GDS/buffer location.
+template <typename Transform>
+Id AtomicTransform(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
+                   Transform&& transform) {
     const auto zero = ctx.ConstantNull(type);
-    const auto one = type == ctx.U64 ? ctx.Constant(ctx.U64, u64{1}) : ctx.u32_one_value;
     const auto initial = ctx.OpAtomicIAdd(type, pointer, scope, semantics, zero);
     const auto header = ctx.OpLabel();
     const auto body = ctx.OpLabel();
     const auto retry = ctx.OpLabel();
     const auto done = ctx.OpLabel();
-    // Private storage is per invocation and avoids an unresolved SSA backedge.
     const auto expected_var = ctx.DefineVariable(type, std::nullopt, spv::StorageClass::Private,
                                                  zero);
     ctx.OpStore(expected_var, initial);
@@ -65,12 +67,7 @@ Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
     ctx.OpBranch(body);
     ctx.AddLabel(body);
     const auto expected = ctx.OpLoad(type, expected_var);
-    const auto at_limit = increment ? ctx.OpUGreaterThanEqual(ctx.U1[1], expected, limit) :
-        ctx.OpLogicalOr(ctx.U1[1], ctx.OpIEqual(ctx.U1[1], expected, zero),
-                        ctx.OpUGreaterThan(ctx.U1[1], expected, limit));
-    const auto changed = increment ? ctx.OpIAdd(type, expected, one) :
-                                     ctx.OpISub(type, expected, one);
-    const auto desired = ctx.OpSelect(type, at_limit, increment ? zero : limit, changed);
+    const auto desired = transform(expected);
     const auto actual = ctx.OpAtomicCompareExchange(type, pointer, scope, semantics,
                                                     semantics, desired, expected);
     ctx.OpStore(expected_var, actual);
@@ -80,6 +77,21 @@ Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
     ctx.AddLabel(done);
     return actual;
 }
+
+Id BoundedAtomic(EmitContext& ctx, Id type, Id pointer, Id scope, Id semantics,
+                 Id limit, bool increment) {
+    const auto zero = ctx.ConstantNull(type);
+    const auto one = type == ctx.U64 ? ctx.Constant(ctx.U64, u64{1}) : ctx.u32_one_value;
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        const auto at_limit = increment ? ctx.OpUGreaterThanEqual(ctx.U1[1], expected, limit) :
+            ctx.OpLogicalOr(ctx.U1[1], ctx.OpIEqual(ctx.U1[1], expected, zero),
+                            ctx.OpUGreaterThan(ctx.U1[1], expected, limit));
+        const auto changed = increment ? ctx.OpIAdd(type, expected, one) :
+                                         ctx.OpISub(type, expected, one);
+        return ctx.OpSelect(type, at_limit, increment ? zero : limit, changed);
+    });
+}
+
 
 Id SharedAtomicU32IncDec(EmitContext& ctx, Id offset, AtomicIncDecFunc atomic_func) {
     const Id pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32);
@@ -250,6 +262,46 @@ Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicISub);
 }
 
+Id EmitSharedAtomicRSub32(EmitContext& ctx, Id offset, Id value) {
+    const auto pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32);
+    const auto [scope, semantics] = SharedAtomicArgs(ctx);
+    const auto type = ctx.U32[1];
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        return ctx.OpISub(type, value, expected);
+    });
+}
+
+Id EmitSharedAtomicMaskOr32(EmitContext& ctx, Id offset, Id mask, Id value) {
+    const auto pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U32);
+    const auto [scope, semantics] = SharedAtomicArgs(ctx);
+    const auto type = ctx.U32[1];
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        const auto preserved = ctx.OpBitwiseAnd(type, expected, ctx.OpNot(type, mask));
+        const auto replacement = ctx.OpBitwiseAnd(type, value, mask);
+        return ctx.OpBitwiseOr(type, preserved, replacement);
+    });
+}
+
+Id EmitSharedAtomicRSub64(EmitContext& ctx, Id offset, Id value) {
+    const auto pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U64);
+    const auto [scope, semantics] = SharedAtomicArgs(ctx);
+    const auto type = ctx.U64;
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        return ctx.OpISub(type, value, expected);
+    });
+}
+
+Id EmitSharedAtomicMaskOr64(EmitContext& ctx, Id offset, Id mask, Id value) {
+    const auto pointer = ctx.EmitSharedMemoryAccess(offset, PointerType::U64);
+    const auto [scope, semantics] = SharedAtomicArgs(ctx);
+    const auto type = ctx.U64;
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        const auto preserved = ctx.OpBitwiseAnd(type, expected, ctx.OpNot(type, mask));
+        const auto replacement = ctx.OpBitwiseAnd(type, value, mask);
+        return ctx.OpBitwiseOr(type, preserved, replacement);
+    });
+}
+
 Id EmitSharedAtomicSwap32(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicB32(ctx, offset, value, &Sirit::Module::OpAtomicExchange);
 }
@@ -384,6 +436,46 @@ Id EmitBufferAtomicXor32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addres
 
 Id EmitBufferAtomicXor64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU64(ctx, handle, address, value, &Sirit::Module::OpAtomicXor);
+}
+
+Id EmitBufferAtomicRSub32(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
+    const auto pointer = ctx.EmitBufferAccess(handle, address, PointerType::U32);
+    const auto [scope, semantics] = BufferAtomicArgs(ctx);
+    const auto type = ctx.U32[1];
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        return ctx.OpISub(type, value, expected);
+    });
+}
+
+Id EmitBufferAtomicMaskOr32(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id mask, Id value) {
+    const auto pointer = ctx.EmitBufferAccess(handle, address, PointerType::U32);
+    const auto [scope, semantics] = BufferAtomicArgs(ctx);
+    const auto type = ctx.U32[1];
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        const auto preserved = ctx.OpBitwiseAnd(type, expected, ctx.OpNot(type, mask));
+        const auto replacement = ctx.OpBitwiseAnd(type, value, mask);
+        return ctx.OpBitwiseOr(type, preserved, replacement);
+    });
+}
+
+Id EmitBufferAtomicRSub64(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
+    const auto pointer = ctx.EmitBufferAccess(handle, address, PointerType::U64);
+    const auto [scope, semantics] = BufferAtomicArgs(ctx);
+    const auto type = ctx.U64;
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        return ctx.OpISub(type, value, expected);
+    });
+}
+
+Id EmitBufferAtomicMaskOr64(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id mask, Id value) {
+    const auto pointer = ctx.EmitBufferAccess(handle, address, PointerType::U64);
+    const auto [scope, semantics] = BufferAtomicArgs(ctx);
+    const auto type = ctx.U64;
+    return AtomicTransform(ctx, type, pointer, scope, semantics, [&](Id expected) {
+        const auto preserved = ctx.OpBitwiseAnd(type, expected, ctx.OpNot(type, mask));
+        const auto replacement = ctx.OpBitwiseAnd(type, value, mask);
+        return ctx.OpBitwiseOr(type, preserved, replacement);
+    });
 }
 
 Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
