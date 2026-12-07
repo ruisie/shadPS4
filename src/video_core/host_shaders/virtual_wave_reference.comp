@@ -928,16 +928,19 @@ bool encode_formatted_component(uint value,uint component_bytes,uint number,
 // buffers. Canonicalize at instruction time, not at final writeback, so
 // a subsequent load/alias sees the physical format's rounded value.
 bool storage_image_format(uint descriptor_word1, out uint component_bytes,
-                          out uint components, out uint number) {
+                          out uint components, out uint number, out uint packed_format) {
     uint data = (descriptor_word1 >> 20u) & 63u;
     number = (descriptor_word1 >> 26u) & 15u;
     component_bytes = 0u;
     components = 0u;
+    packed_format = 0u;
     switch (data) {
     case 1u: component_bytes = 1u; components = 1u; break;
     case 2u: component_bytes = 2u; components = 1u; break;
     case 3u: component_bytes = 1u; components = 2u; break;
     case 5u: component_bytes = 2u; components = 2u; break;
+    case 6u: components = 3u; packed_format = 6u; return number == 7u;
+    case 9u: components = 4u; packed_format = 9u; return number == 0u;
     case 10u: component_bytes = 1u; components = 4u; break;
     case 12u: component_bytes = 2u; components = 4u; break;
     default: return false;
@@ -946,16 +949,18 @@ bool storage_image_format(uint descriptor_word1, out uint component_bytes,
 }
 
 bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
-                                uint components, uint number) {
+                                uint components, uint number, uint packed_format) {
     if (mask != (1u << components) - 1u) return false;
     uvec4 converted = values;
     for (uint channel = 0u; channel < components; ++channel) {
         uint encoded;
-        if (!encode_formatted_component(values[channel], component_bytes, number, 0u,
+        if (!encode_formatted_component(values[channel], component_bytes, number, packed_format,
                                          channel, encoded))
             return false;
-        converted[channel] = number == 7u ? fp16_to_fp32(encoded) :
-            normalize_buffer_component(encoded, formatted_field_mask(component_bytes * 8u));
+        uint bits = formatted_field_bits(packed_format, component_bytes, channel);
+        converted[channel] = number == 7u ?
+            fp16_to_fp32(packed_format != 0u ? encoded << (15u - bits) : encoded) :
+            normalize_buffer_component(encoded, formatted_field_mask(bits));
     }
     values = converted;
     return true;
@@ -4710,7 +4715,7 @@ uint step_wave(uint w) {
         bool cmp=atom&&fn==1u,rtn=atom&&(payload&16u)!=0u;
         uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
         if(imm.y!=0u||a>256u-minimum_coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
-           (atom?(has_mip||payload>31u||fn==13u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
+           (atom?(has_mip||payload>31u||fn==13u):(payload!=1u&&payload!=3u&&payload!=7u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
         for (uint k = 0u; k < minimum_coords; ++k)
@@ -4720,10 +4725,11 @@ uint step_wave(uint w) {
         uint first, count;
         uint binding_header;
         if (!find_image_storage(base, b, true, first, count, binding_header)) return missing_resource();
-        uint component_bytes, components, number;
+        uint component_bytes, components, number, packed_format;
         bool converted_format = storage_image_format(words[base + SGPR + b + 1u],
-                                                      component_bytes, components, number);
-        if (converted_format && atom) return INVALID;
+            component_bytes, components, number, packed_format);
+        if ((converted_format && atom) || (!converted_format && !atom && payload == 7u))
+            return INVALID;
         uint start = buffer_data + first;
         ImageSnapshotLayout image_layout;
         if (!read_image_layout(start, count, image_layout) ||
@@ -4755,7 +4761,7 @@ uint step_wave(uint w) {
             values[lane]=uvec4(0);
             for(uint k=0u;k<n;++k)values[lane][k]=read_v(base,dst+k,lane);
             if (converted_format && !canonicalize_storage_image(values[lane], payload,
-                    component_bytes, components, number)) return UNDEFINED_INPUT;
+                    component_bytes, components, number, packed_format)) return UNDEFINED_INPUT;
             if(atom&&!float_atomic_admissible(fn,words[offsets[lane]],values[lane].x))
                 return UNDEFINED_INPUT;
             if(!atom)for(uint other=0u;other<lane;++other)
