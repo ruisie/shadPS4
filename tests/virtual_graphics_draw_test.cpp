@@ -724,6 +724,52 @@ int main() {
     assert(result.sample_events==256&&result.passed==256);
     const F::RawColor expected{64,191,128,255};
     for(const auto& pixel:framebuffer)assert(pixel.colors[0]==expected&&pixel.depth==bits(0.5f));
+    // Same raster and fragment program, but physical depth and color
+    // surfaces have fewer slots than the logical coverage count. The
+    // explicit profile captures complete coverage-to-slot assignments.
+    for(Word color_slots:{1u,2u,4u})for(Word anchor_slots:{1u,2u,4u}) {
+        F::EqaaFrame eqaa;
+        eqaa.width=8;eqaa.height=8;eqaa.coverage=4;
+        F::EqaaMap colors,anchors;
+        colors.fill(F::UndefinedEqaaSlot);
+        anchors.fill(F::UndefinedEqaaSlot);
+        for(Word c=0;c<4;++c) {
+            colors[c]=c%color_slots;
+            anchors[c]=c%anchor_slots;
+        }
+        eqaa.colors[0]={color_slots,std::vector<F::EqaaMap>(64,colors),
+                      std::vector<F::RawColor>(64*color_slots)};
+        eqaa.depth={anchor_slots,std::vector<F::EqaaMap>(64,anchors),
+                    std::vector<F::EqaaAnchor>(64*anchor_slots,{bits(1.f),0})};
+        const auto initial=eqaa;
+        const F::EqaaEpoch epoch{0,result.sample_events,{}};
+        const auto draw=R::ExecuteEqaaTriangleDraw(plan,vertex,fragment,raster,merger,
+            eqaa,std::span{&epoch,1},backend);
+        assert(draw.status==R::DrawStatus::Success&&draw.passed==result.passed);
+        assert(draw.sample_events==result.sample_events&&draw.vertex_waves==result.vertex_waves);
+        for(const auto& color:eqaa.colors[0].storage)assert(color==expected);
+        for(const auto& depth:eqaa.depth.storage)assert(depth.depth==bits(0.5f));
+        const auto expanded=eqaa.Expand(merger);
+        assert(expanded&&expanded->size()==framebuffer.size());
+        for(Word i=0;i<expanded->size();++i) {
+            assert((*expanded)[i].colors==framebuffer[i].colors);
+            assert((*expanded)[i].depth==framebuffer[i].depth);
+        }
+        const auto resolved=F::ResolveEqaaPlane(eqaa,0,F::ColorFormat::Unorm8);
+        assert(resolved&&resolved->size()==64);
+        for(const auto& color:*resolved)assert(color==expected);
+        eqaa=initial;
+        auto invalid=epoch;
+        invalid.event_count--;
+        assert(R::ExecuteEqaaTriangleDraw(plan,vertex,fragment,raster,merger,
+            eqaa,std::span{&invalid,1},backend).status==R::DrawStatus::MergeFailed);
+        assert(eqaa==initial);
+        auto invalid_raster=raster;
+        invalid_raster.width++;
+        assert(R::ExecuteEqaaTriangleDraw(plan,vertex,fragment,invalid_raster,merger,
+            eqaa,std::span{&epoch,1},backend).status==R::DrawStatus::InvalidInput);
+        assert(eqaa==initial);
+    }
     // Compare full sample-rate replay with independently dispatched pixel-rate
     // draws that evaluate interpolation at each fixed sample position.
     const Instruction sample_fs[] = {
