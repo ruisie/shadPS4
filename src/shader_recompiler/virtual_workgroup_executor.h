@@ -158,6 +158,15 @@ inline constexpr Word GdsWrite = 1u << 16;
 inline constexpr Word GdsAtomic = 1u << 17;
 inline constexpr Word GdsReturn = 1u << 18;
 inline constexpr Word GdsFunctionShift = 19;
+// Relative LDS source-two encodings carry a signed 15-bit dword
+// displacement, one width bit and an AtomicFunction. The alternate
+// address-derived displacement form is deliberately not encoded.
+inline constexpr Word LdsSource2Wide = 1u << 15;
+inline constexpr Word LdsSource2FunctionShift = 16;
+constexpr std::int32_t LdsSource2Displacement(Word flags) {
+    return static_cast<std::int32_t>(flags & 0x3fffu) -
+           static_cast<std::int32_t>(flags & 0x4000u);
+}
 inline constexpr Word GdsWaveCounter = 1u << 23;
 inline constexpr Word GdsCompareShift = 24;
 inline constexpr Word GdsWaveBits = 16;
@@ -723,6 +732,12 @@ public:
             }
             case Op::LdsTransfer: {
                 const auto status = StepLdsTransfer(wave, inst);
+                if (status != Status::Advanced)
+                    return status;
+                break;
+            }
+            case Op::LdsSource2: {
+                const auto status = StepLdsSource2(wave, inst);
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -2302,6 +2317,83 @@ private:
                         wave.SetVector(inst.dst + part * regs + reg, lane, value);
                     }
                 }
+            }
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
+    // LDS source-two operations read a second LDS word, not a VGPR.
+    // Validate the complete wave and snapshot the source values before
+    // applying destination atomics in logical lane order. Reject an
+    // inter-lane source/destination overlap whose result would depend on
+    // undocumented GCN memory arbitration.
+    Status StepLdsSource2(WaveState& wave, const Instruction& inst) {
+        const Word flags = static_cast<Word>(inst.imm);
+        const Word width = flags & LdsSource2Wide ? 2u : 1u;
+        const auto fn = static_cast<AtomicFunction>((flags >> LdsSource2FunctionShift) & 15u);
+        if (inst.imm >> 20 || inst.dst || inst.b || inst.a >= VectorRegisters ||
+            HasLanePrivateLds() || fn == AtomicFunction::CmpSwap ||
+            (width == 2 && FloatAtomic(fn)))
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if ((wave.vector_defined[inst.a] & active) != active)
+            return Status::UndefinedInput;
+        const auto limit = LdsByteLimit(wave);
+        if (!limit)
+            return Status::UndefinedInput;
+        const auto displacement = std::int64_t{LdsSource2Displacement(flags)} * 4;
+        std::array<Word, Width> destination{}, source{};
+        std::array<Mask, Width> operand{};
+        const auto read = [&](Word address) {
+            return Mask{lds[address]} | (width == 2 ? Mask{lds[address + 1]} << 32 : 0);
+        };
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const std::int64_t a = wave.vgpr[inst.a][lane];
+            const std::int64_t b = a + displacement;
+            if (a % (width * 4u) || b < 0 || b % (width * 4u) ||
+                a + width * 4u > *limit || b + width * 4u > *limit)
+                return Status::MemoryFault;
+            destination[lane] = static_cast<Word>(a / 4);
+            source[lane] = static_cast<Word>(b / 4);
+            for (Word k = 0; k < width; ++k) {
+                if ((defined[source[lane] + k] & 15u) != 15u ||
+                    (fn != AtomicFunction::Swap && (defined[destination[lane] + k] & 15u) != 15u))
+                    return Status::UndefinedInput;
+            }
+            operand[lane] = read(source[lane]);
+            if (!FloatAtomicAdmissible(fn, lds[destination[lane]], Word(operand[lane])))
+                return Status::UndefinedInput;
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            for (Word other = 0; other < Width; ++other) {
+                if (!(active & LaneBit(other)) || lane == other)
+                    continue;
+                if (destination[lane] == source[other])
+                    return Status::ConflictingWrites;
+                if (fn == AtomicFunction::Swap && destination[lane] == destination[other] &&
+                    operand[lane] != operand[other])
+                    return Status::ConflictingWrites;
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Word at = destination[lane];
+            const Mask old = read(at);
+            const Mask result = width == 2 ? AtomicValue64(fn, old, operand[lane], 0) :
+                AtomicValue(fn, Word(old), Word(operand[lane]), 0);
+            for (Word k = 0; k < width; ++k) {
+                lds[at+k] = static_cast<Word>(result >> (k*32));
+                defined[at+k] = 15u;
             }
         }
         ++wave.pc;
