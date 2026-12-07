@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include "shader_recompiler/virtual_workgroup_executor.h"
 
@@ -160,7 +161,124 @@ static void TestBoundedImageAtomics() {
     }
 }
 
+static void TestUnequalPackedBufferFormats() {
+    constexpr Word identity=4u|(5u<<3)|(6u<<6)|(7u<<9);
+    for(Word format:{6u,7u,8u,9u}) {
+        const Word components=format<=7?3:4;
+        for(Word number:{0u,1u,4u,5u,7u}) {
+            const auto layout=FormattedBufferLayout::Decode(format|(number<<4),0);
+            const bool valid=format<=7?number==7:number!=7;
+            assert(bool(layout)==valid);
+            if(!layout)continue;
+            assert(layout->Bytes()==4&&layout->components==components);
+            assert(layout->FieldShift(components)==32);
+            assert(layout->SupportsStore(components));
+            assert(!layout->SupportsStore(components-1));
+            for(Word k=0;k<components;++k) {
+                const Word bits=layout->FieldBits(k);
+                const Word mask=FormattedBufferLayout::FieldMask(bits);
+                const Word shift=layout->FieldShift(k);
+                // Exhaust every encoded field independently. Other fields
+                // must retain their original bytes during a store.
+                for(Word v=0;v<=mask;++v) {
+                    std::array<Word,1> storage{0xa5a5a5a5u};
+                    layout->Store(storage,0,k,v);
+                    assert(storage[0]==((0xa5a5a5a5u&~(mask<<shift))|(v<<shift)));
+                    const Word value=layout->Read(storage,0,k);
+                    const auto back=layout->Encode(value,k);
+                    if(number==7 && (v>>(bits-5))==31u) {
+                        assert(!back);
+                        continue;
+                    }
+                    const Word canonical=number==1&&v==(1u<<(bits-1))?v+1:v;
+                    assert(back&&*back==canonical);
+                }
+            }
+            auto raw=FormattedBufferLayout::Decode(0,(format<<15)|(number<<12)|identity);
+            assert(raw&&raw->packed_format==format);
+            const std::array<Word,1> storage{0xd2e341a5u};
+            for(Word k=0;k<components;++k)
+                assert(raw->Read(storage,0,k)==layout->Read(storage,0,k));
+        }
+    }
+    // Mini-float ties must round directly at the target field precision.
+    for(Word bits:{10u,11u}) {
+        const Word fraction_bits=bits-5,one=15u<<fraction_bits;
+        const float unit=std::ldexp(1.f,-int(fraction_bits));
+        assert(FormattedBufferLayout::EncodeUnsignedFloat(FloatBits(1.f+unit/2),bits)==one);
+        assert(FormattedBufferLayout::EncodeUnsignedFloat(FloatBits(1.f+1.5f*unit),bits)==one+2);
+        assert(FormattedBufferLayout::EncodeUnsignedFloat(FloatBits(0.f),bits)==0);
+        assert(FormattedBufferLayout::EncodeUnsignedFloat(FloatBits(-0.f),bits)==0);
+        assert(!FormattedBufferLayout::EncodeUnsignedFloat(FloatBits(-1.f),bits));
+        assert(!FormattedBufferLayout::EncodeUnsignedFloat(0x7f800000u,bits));
+        assert(!FormattedBufferLayout::EncodeUnsignedFloat(FloatBits(65536.f),bits));
+    }
+}
+
+static void TestFloatAtomicTransactions() {
+    const std::array<Word,6> inputs{0xff800000u,FloatBits(-3.f),0x80000000u,
+                                   0,FloatBits(3.f),0x7f800000u};
+    for(auto fn:{AtomicFunction::MinF,AtomicFunction::MaxF}) {
+        for(Word old:inputs)for(Word value:inputs) {
+            const auto expected=fn==AtomicFunction::MinF?
+                std::min(Float32::OrderedKey(old),Float32::OrderedKey(value)):
+                std::max(Float32::OrderedKey(old),Float32::OrderedKey(value));
+            const Word result=AtomicValue(fn,old,value,0);
+            assert(Float32::OrderedKey(result)==expected);
+        }
+        for(Word resource_kind=0;resource_kind<3;++resource_kind) {
+            for(Word failure=0;failure<4;++failure) {
+                WorkgroupState group(64,4);
+                auto& wave=group.Waves()[0];
+                const Word initial=failure==2?0x7fc00000u:FloatBits(2.f);
+                const Word second=failure==1?0x7fc00000u:
+                                  failure==3?1u:FloatBits(-3.f);
+                assert(group.InitializeLds(0,initial));
+                wave.exec=LaneBit(0)|LaneBit(63);
+                const std::array<Word,4> descriptor{0x1000,0,4,0};
+                std::array<Word,1> buffer{initial};
+                std::array<Word,6> image{1,1,initial,0,0,1};
+                RawBufferView buffer_view{descriptor,buffer,0};
+                RawBufferView image_views[]={
+                    {{1,2,3,4},image,0,ResourceKind::ImageWriteLow},
+                    {{5,6,7,8},image,4,ResourceKind::ImageWriteHigh}};
+                if(resource_kind==2)
+                    for(Word r=0;r<8;++r)wave.SetScalar(r,r+1);
+                else
+                    for(Word r=0;r<4;++r)wave.SetScalar(r,descriptor[r]);
+                for(Word lane:{0u,63u}) {
+                    wave.SetVector(0,lane,0);
+                    wave.SetVector(1,lane,0);
+                    wave.SetVector(2,lane,lane==0?FloatBits(1.f):second);
+                    wave.SetVector(3,lane,0xdeadbeefu);
+                }
+                const Instruction operation=resource_kind==0?
+                    Instruction{Op::LdsWideAccess,3,0,2,(2u<<17)|(1u<<19)|(Word(fn)<<20)}:
+                    resource_kind==1?
+                    Instruction{Op::BufferAtomic32,2,0,0,BufferAddress::NoVector|
+                                      (Word(fn)<<13)|(1u<<17)}:
+                    Instruction{Op::ImageAtomic2D,2,0,0,Word(fn)|16u};
+                const Instruction code[]={operation,{Op::Halt}};
+                const std::span<RawBufferView> resources=resource_kind==0?
+                    std::span<RawBufferView>{}:resource_kind==1?
+                    std::span<RawBufferView>{&buffer_view,1}:std::span<RawBufferView>{image_views};
+                assert(group.Run(code,4,resources)==
+                       (failure?Status::UndefinedInput:Status::Halted));
+                const Word actual=resource_kind==0?group.LdsValue(0):
+                                  resource_kind==1?buffer[0]:image[2];
+                const Word intermediate=AtomicValue(fn,initial,FloatBits(1.f),0);
+                assert(actual==(failure?initial:AtomicValue(fn,intermediate,second,0)));
+                const Word dst=resource_kind==0?3:2;
+                assert(wave.vgpr[dst][0]==(failure?(dst==3?0xdeadbeefu:FloatBits(1.f)):initial));
+                assert(wave.vgpr[dst][63]==(failure?(dst==3?0xdeadbeefu:second):intermediate));
+            }
+        }
+    }
+}
+
 int main() {
+    TestUnequalPackedBufferFormats();
+    TestFloatAtomicTransactions();
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();
