@@ -2449,6 +2449,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MIN_LEGACY_F32:
         case Opcode::V_MAX_LEGACY_F32:
         case Opcode::V_RCP_F32:
+        case Opcode::V_RCP_IFLAG_F32:
+        case Opcode::V_RCP_CLAMP_F32:
+        case Opcode::V_RCP_LEGACY_F32:
+        case Opcode::V_RSQ_CLAMP_F32:
+        case Opcode::V_RSQ_LEGACY_F32:
+        case Opcode::V_EXP_F32:
+        case Opcode::V_LOG_F32:
+        case Opcode::V_LOG_CLAMP_F32:
+        case Opcode::V_SIN_F32:
+        case Opcode::V_COS_F32:
         case Opcode::V_SQRT_F32:
         case Opcode::V_RSQ_F32:
         case Opcode::V_MIN_F32:
@@ -2466,7 +2476,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::V_MUL_LEGACY_F32: fn = Fn::LegacyMul; break;
             case Opcode::V_MIN_LEGACY_F32: fn = Fn::LegacyMin; break;
             case Opcode::V_MAX_LEGACY_F32: fn = Fn::LegacyMax; break;
-            case Opcode::V_RCP_F32: fn = Fn::Reciprocal; break;
+            case Opcode::V_RCP_F32:
+            case Opcode::V_RCP_IFLAG_F32: fn = Fn::Reciprocal; break;
+            case Opcode::V_RCP_CLAMP_F32: fn = Fn::ReciprocalClamp; break;
+            case Opcode::V_RCP_LEGACY_F32: fn = Fn::ReciprocalLegacy; break;
+            case Opcode::V_RSQ_CLAMP_F32: fn = Fn::ReciprocalSqrtClamp; break;
+            case Opcode::V_RSQ_LEGACY_F32: fn = Fn::ReciprocalSqrtLegacy; break;
+            case Opcode::V_EXP_F32: fn = Fn::Exp2; break;
+            case Opcode::V_LOG_F32: fn = Fn::Log2; break;
+            case Opcode::V_LOG_CLAMP_F32: fn = Fn::Log2Clamp; break;
+            case Opcode::V_SIN_F32: fn = Fn::SinTurns; break;
+            case Opcode::V_COS_F32: fn = Fn::CosTurns; break;
             case Opcode::V_SQRT_F32: fn = Fn::Sqrt; break;
             case Opcode::V_RSQ_F32: fn = Fn::ReciprocalSqrt; break;
             case Opcode::V_MIN_F32: fn = Fn::Min; break;
