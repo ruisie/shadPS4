@@ -2696,32 +2696,61 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_SAMPLE_B_O:
         case Opcode::IMAGE_SAMPLE_LZ_O:
         case Opcode::IMAGE_GATHER4_LZ:
-        case Opcode::IMAGE_GATHER4_LZ_O: {
+        case Opcode::IMAGE_GATHER4_LZ_O:
+        case Opcode::IMAGE_SAMPLE_C:
+        case Opcode::IMAGE_SAMPLE_C_D:
+        case Opcode::IMAGE_SAMPLE_C_L:
+        case Opcode::IMAGE_SAMPLE_C_B:
+        case Opcode::IMAGE_SAMPLE_C_LZ:
+        case Opcode::IMAGE_SAMPLE_C_O:
+        case Opcode::IMAGE_SAMPLE_C_D_O:
+        case Opcode::IMAGE_SAMPLE_C_L_O:
+        case Opcode::IMAGE_SAMPLE_C_B_O:
+        case Opcode::IMAGE_SAMPLE_C_LZ_O:
+        case Opcode::IMAGE_GATHER4_C_LZ:
+        case Opcode::IMAGE_GATHER4_C_LZ_O: {
             const auto opcode = inst.opcode;
             const bool gather =
-                opcode == Opcode::IMAGE_GATHER4_LZ || opcode == Opcode::IMAGE_GATHER4_LZ_O;
+                opcode == Opcode::IMAGE_GATHER4_LZ || opcode == Opcode::IMAGE_GATHER4_LZ_O ||
+                opcode == Opcode::IMAGE_GATHER4_C_LZ || opcode == Opcode::IMAGE_GATHER4_C_LZ_O;
+            const bool comparison =
+                opcode == Opcode::IMAGE_SAMPLE_C || opcode == Opcode::IMAGE_SAMPLE_C_D ||
+                opcode == Opcode::IMAGE_SAMPLE_C_L || opcode == Opcode::IMAGE_SAMPLE_C_B ||
+                opcode == Opcode::IMAGE_SAMPLE_C_LZ || opcode == Opcode::IMAGE_SAMPLE_C_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_D_O || opcode == Opcode::IMAGE_SAMPLE_C_L_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_B_O || opcode == Opcode::IMAGE_SAMPLE_C_LZ_O ||
+                opcode == Opcode::IMAGE_GATHER4_C_LZ || opcode == Opcode::IMAGE_GATHER4_C_LZ_O;
             const bool explicit_mip = opcode == Opcode::IMAGE_LOAD_MIP;
             const bool explicit_lod =
-                opcode == Opcode::IMAGE_SAMPLE_L || opcode == Opcode::IMAGE_SAMPLE_L_O;
+                opcode == Opcode::IMAGE_SAMPLE_L || opcode == Opcode::IMAGE_SAMPLE_L_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_L || opcode == Opcode::IMAGE_SAMPLE_C_L_O;
             const bool explicit_gradients =
-                opcode == Opcode::IMAGE_SAMPLE_D || opcode == Opcode::IMAGE_SAMPLE_D_O;
+                opcode == Opcode::IMAGE_SAMPLE_D || opcode == Opcode::IMAGE_SAMPLE_D_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_D || opcode == Opcode::IMAGE_SAMPLE_C_D_O;
             const bool sample_bias =
-                opcode == Opcode::IMAGE_SAMPLE_B || opcode == Opcode::IMAGE_SAMPLE_B_O;
+                opcode == Opcode::IMAGE_SAMPLE_B || opcode == Opcode::IMAGE_SAMPLE_B_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_B || opcode == Opcode::IMAGE_SAMPLE_C_B_O;
             const bool level_zero =
-                gather || opcode == Opcode::IMAGE_SAMPLE_LZ || opcode == Opcode::IMAGE_SAMPLE_LZ_O;
+                gather || opcode == Opcode::IMAGE_SAMPLE_LZ || opcode == Opcode::IMAGE_SAMPLE_LZ_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_LZ || opcode == Opcode::IMAGE_SAMPLE_C_LZ_O;
             const bool offset =
                 opcode == Opcode::IMAGE_SAMPLE_O || opcode == Opcode::IMAGE_SAMPLE_D_O ||
                 opcode == Opcode::IMAGE_SAMPLE_L_O || opcode == Opcode::IMAGE_SAMPLE_B_O ||
-                opcode == Opcode::IMAGE_SAMPLE_LZ_O || opcode == Opcode::IMAGE_GATHER4_LZ_O;
+                opcode == Opcode::IMAGE_SAMPLE_LZ_O || opcode == Opcode::IMAGE_GATHER4_LZ_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_O || opcode == Opcode::IMAGE_SAMPLE_C_D_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_L_O || opcode == Opcode::IMAGE_SAMPLE_C_B_O ||
+                opcode == Opcode::IMAGE_SAMPLE_C_LZ_O || opcode == Opcode::IMAGE_GATHER4_C_LZ_O;
             const bool sampled = opcode != Opcode::IMAGE_LOAD && !explicit_mip;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (image.da ? 3u : 2u) -
                              Word(explicit_mip || explicit_lod || sample_bias) - Word(offset) -
+                             Word(comparison) -
                              (explicit_gradients ? 4u : 0u) ||
                 (explicit_gradients && image.unrm) ||
                 (gather && (image.unrm || std::popcount(Word(image.dmask)) != 1)) ||
+                (comparison && (image.unrm || (gather && image.dmask != 1))) ||
                 (sample_bias && (!allow_interpolation || image.unrm)) || !image.dmask ||
                 dst.code > VectorRegisters - (gather ? 4u : std::popcount(Word(image.dmask))) ||
                 image.r128 || image.tfe || image.lwe || image.glc || image.slc)
@@ -2736,14 +2765,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (explicit_lod ? 32768u : 0u) |
                       (allow_interpolation &&
                                (opcode == Opcode::IMAGE_SAMPLE ||
-                                opcode == Opcode::IMAGE_SAMPLE_O || sample_bias) &&
+                                opcode == Opcode::IMAGE_SAMPLE_O ||
+                                opcode == Opcode::IMAGE_SAMPLE_C ||
+                                opcode == Opcode::IMAGE_SAMPLE_C_O || sample_bias) &&
                                !image.unrm
                            ? 65536u
                            : 0u) |
                       (image.da ? 262144u : 0u) |
                       (explicit_gradients ? ImageExplicitGradients : 0u) |
                       (sample_bias ? ImageShaderLodBias : 0u) | (offset ? ImageTexelOffset : 0u) |
-                      (gather ? ImageGather : 0u) | (Mask{sampler} << 8)};
+                      (gather ? ImageGather : 0u) |
+                      (comparison ? ImageDepthCompare : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:
