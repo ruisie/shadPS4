@@ -4517,17 +4517,22 @@ uint step_wave(uint w) {
         bool rtn = (imm.x & GDS_RETURN) != 0u;
         uint fn = (imm.x >> 19u) & 15u;
         uint compare = imm.x >> 24u;
+        bool counter = (imm.x & (1u << 23u)) != 0u;
         bool cmp = atom && fn == 1u;
         if (a >= 256u || (store ? b > 256u - width : b != 0u) ||
             (store && !rtn ? dst != 0u : dst > 256u - width) || imm.y != 0u ||
-            (atom ? !store || (wide&&float_atomic(fn)) || (imm.x & (1u << 23u)) != 0u ||
+            (counter && (wide || !store || !atom || !rtn || a!=0u || b!=0u ||
+                         (fn!=2u && fn!=3u))) ||
+            (atom ? !store || (wide&&float_atomic(fn)) ||
                         (cmp ? compare > 256u - width : compare != 0u)
                   : imm.x >= GDS_ATOMIC))
             return INVALID;
+        uvec2 original_exec=exec_mask;
         if (store) exec_mask &= get_mask(base + EXPORT_LANES);
         if (empty_mask(exec_mask)) break;
-        if (words[base + M0_DEFINED] == 0u || !defined_mask(base, a, exec_mask) ||
-            (store && (!defined_mask(base, b, exec_mask) ||
+        if (counter && any(notEqual(exec_mask,original_exec))) return UNDEFINED_INPUT;
+        if (words[base + M0_DEFINED] == 0u || (!counter && !defined_mask(base, a, exec_mask)) ||
+            (store && !counter && (!defined_mask(base, b, exec_mask) ||
                        (wide && !defined_mask(base, b + 1u, exec_mask)))) ||
             (cmp && (!defined_mask(base, compare, exec_mask) ||
                      (wide && !defined_mask(base, compare + 1u, exec_mask)))))
@@ -4575,7 +4580,7 @@ uint step_wave(uint w) {
         uint access = atom ? GDS_ATOMIC_ACCESS : store ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
-            uint address = read_v(base, a, lane);
+            uint address = counter ? 0u : read_v(base, a, lane);
             if (address > 0xffffffffu - offset) return MEMORY_FAULT;
             address += offset;
             if ((address & (bytes - 1u)) != 0u || address > size || bytes > size - address)
@@ -4606,7 +4611,7 @@ uint step_wave(uint w) {
                                            (store ? GDS_WRITTEN_IN_PHASE : 0u) |
                                            (all_atomic ? GDS_ATOMIC_ONLY_IN_PHASE : 0u);
                 }
-                values[lane][k] = store ? read_v(base, b + k, lane) : words[index];
+                values[lane][k] = store && !counter ? read_v(base, b + k, lane) : words[index];
             }
             if(atom&&!float_atomic_admissible(fn,words[indices[lane]],values[lane].x))
                 return UNDEFINED_INPUT;
@@ -4629,6 +4634,15 @@ uint step_wave(uint w) {
                 if (tracked) words[index + k + count] = next_access[lane][k];
             }
             uvec2 loaded = values[lane], stored = loaded;
+            if (counter) {
+                uint first_lane=exec_mask.x!=0u?uint(findLSB(exec_mask.x)):
+                                                32u+uint(findLSB(exec_mask.y));
+                if(lane==first_lane)
+                    words[index]=atomic_value(fn,loaded.x,
+                        uint(bitCount(exec_mask.x)+bitCount(exec_mask.y)),0u);
+                write_v(base,dst,lane,loaded.x);
+                continue;
+            }
             if (atom) {
                 loaded = uvec2(words[index], wide ? words[index + 1u] : 0u);
                 uvec2 comparison = uvec2(cmp ? read_v(base, compare, lane) : 0u,
@@ -5114,7 +5128,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 127u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 128u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
