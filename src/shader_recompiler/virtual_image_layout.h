@@ -17,6 +17,7 @@ struct ImageSnapshotLayout {
     using U64 = std::uint64_t;
     static constexpr U32 Extended = 1u << 31;
     static constexpr U32 FixedBorder = 1u << 30;
+    static constexpr U32 Depth = 1u << 29;
     static constexpr U32 MaxLevels = 15;
 
     enum class Kind : U32 { Image2D, Array2D, Volume, Cube };
@@ -90,11 +91,12 @@ struct ImageSnapshotLayout {
         const bool extended = (data[0] & Extended) != 0;
         if (extended && (data.size() < 4 || !data[3]))
             return std::nullopt;
-        ImageSnapshotLayout layout{data[0] & ~(Extended | FixedBorder), data[1],
+        ImageSnapshotLayout layout{data[0] & ~(Extended | FixedBorder | Depth), data[1],
                                    extended ? data[2] : 1u,
                                    extended ? static_cast<Kind>(data[3]) : Kind::Image2D,
                                    0, static_cast<U32>(data.size()), {}};
-        if (!layout.ValidDimensions())
+        if (!layout.ValidDimensions() ||
+            ((data[0] & Depth) && layout.kind != Kind::Image2D && layout.kind != Kind::Array2D))
             return std::nullopt;
         const U32 max_levels = layout.MaxMipCount();
         U64 offset = layout.HeaderWords();
