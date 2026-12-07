@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <utility>
 #include "shader_recompiler/virtual_compute_inputs.h"
