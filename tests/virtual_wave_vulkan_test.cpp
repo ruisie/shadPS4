@@ -2396,6 +2396,139 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
     return 1;
 }
 
+static unsigned TestFormattedBufferStores(Device& device, Vulkan::VirtualWaveReference& vm) {
+    struct FormatCase {
+        Word format, number, components, stride;
+        std::array<Word,4> inputs;
+        std::array<Word,4> expected;
+    };
+    const auto bits=[](float value){return std::bit_cast<Word>(value);};
+    const FormatCase cases[]={
+        {10,0,4,4,{bits(0.5f),bits(1.f),bits(-1.f),bits(0.f)},{0x0000ff80u}},
+        {3,1,2,4,{bits(-1.f),bits(0.5f)},{0xa5a54081u}},
+        {5,7,2,4,{bits(-0.5f),bits(1.f)},{0x3c00b800u}},
+        {12,4,4,8,{1,256,65535,42},{0x01000001u,0x002affffu}},
+        {12,5,4,8,{0xffff8000u,0xffffffffu,0x7fffu,0},{0xffff8000u,0x00007fffu}},
+        {13,4,3,12,{0x12345678u,0x87654321u,0xffffffffu},{0x12345678u,0x87654321u,0xffffffffu}},
+        {14,7,4,16,{bits(1.f),0x80000000u,bits(0.25f),bits(-2.f)},
+            {bits(1.f),0x80000000u,bits(0.25f),bits(-2.f)}},
+    };
+    unsigned checks=0;
+    for(const auto& test:cases) {
+        for(Word n:{1u,32u,33u,64u,65u,128u}) {
+            const Word words_per_element=test.stride/4;
+            std::vector<Word> data(n*words_per_element,0xa5a5a5a5u);
+            const std::array<Word,4> descriptor{0x1000,test.stride<<16,n,0};
+            const Gpu::RawBinding binding{descriptor,0,Word(data.size()),0,
+                                          ResourceKind::Buffer,false,true};
+            RawBufferView view{descriptor,data,0};
+            WorkgroupState group(n,0);
+            Word index=0;
+            for(auto& wave:group.Waves()) {
+                for(Word r=0;r<4;++r)wave.SetScalar(r,descriptor[r]);
+                for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane)) {
+                    wave.SetVector(0,lane,index++);
+                    for(Word c=0;c<test.components;++c)
+                        wave.SetVector(4+c,lane,test.inputs[c]);
+                }
+            }
+            const Mask flags=BufferAddress::Indexed | (Mask{test.components-1}<<13) |
+                (Mask{test.format|(test.number<<4)}<<BufferFormatShift);
+            const Instruction code[]={
+                {Op::FormattedBufferRead,4,0,0,flags|BufferTransferStore},
+                {Op::FormattedBufferRead,8,0,0,flags},
+                {Op::Halt}};
+            auto initial=Gpu::PackWorkgroup(n,group,Status::Advanced);
+            assert(Gpu::AppendRawBuffers(initial,std::span{&binding,1},data));
+            Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+            assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+            assert(group.Run(code,32,&view)==Status::Halted);
+            for(Word i=0;i<n;++i)
+                for(Word w=0;w<words_per_element;++w)
+                    assert(data[i*words_per_element+w]==test.expected[w]);
+            auto expected=Gpu::PackWorkgroup(n,group,Status::Halted);
+            assert(Gpu::AppendRawBuffers(expected,std::span{&binding,1},data));
+            device.Execute(vm,{Gpu::AbiVersion,1,n,0,std::size(code),32,Word(data.size()),0,1});
+            assert(std::equal(expected.begin(),expected.end(),state.mapped));
+            ++checks;
+        }
+    }
+
+    // Test failures before any lane can publish a packed write.
+    for(Word mode=0;mode<4;++mode) {
+        WorkgroupState group(2,0);
+        const std::array<Word,4> descriptor{0x1000,0,4,0};
+        std::array<Word,1> data{0x11223344u};
+        auto& wave=group.Waves()[0];
+        for(Word r=0;r<4;++r)wave.SetScalar(r,descriptor[r]);
+        wave.SetVector(0,0,0);
+        wave.SetVector(0,1,mode==0?0u:mode==1?4u:2u);
+        wave.SetVector(4,0,1);
+        wave.SetVector(4,1,mode==2?65536u:2u);
+        const Instruction code[]={
+            {Op::FormattedBufferRead,4,0,0,
+             (Mask{2u|(4u<<4)}<<BufferFormatShift)|BufferTransferStore},
+            {Op::Halt}};
+        const Gpu::RawBinding binding{descriptor,0,1,0,ResourceKind::Buffer,
+                                      false,mode!=3,mode==3};
+        RawBufferView view{descriptor,data,0,ResourceKind::Buffer,false,0,mode==3};
+        const auto expected_status=mode==0?Status::ConflictingWrites:
+                                   mode==2?Status::InvalidProgram:Status::MemoryFault;
+        auto initial=Gpu::PackWorkgroup(2,group,Status::Advanced);
+        assert(Gpu::AppendRawBuffers(initial,std::span{&binding,1},data));
+        Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+        assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+        assert(group.Run(code,8,&view)==expected_status);
+        assert(data[0]==0x11223344u);
+        auto expected=Gpu::PackWorkgroup(2,group,expected_status);
+        assert(Gpu::AppendRawBuffers(expected,std::span{&binding,1},data));
+        device.Execute(vm,{Gpu::AbiVersion,1,2,0,std::size(code),8,1,0,1});
+        assert(std::equal(expected.begin(),expected.end(),state.mapped));
+        ++checks;
+    }
+    return checks;
+}
+
+static unsigned TestBoundedImageAtomics(Device& device, Vulkan::VirtualWaveReference& vm) {
+    unsigned checks=0;
+    for(auto fn:{AtomicFunction::Inc,AtomicFunction::Dec}) {
+        for(bool returns:{false,true}) {
+            for(Word n:{1u,33u,64u,65u}) {
+                WorkgroupState group(n,0);
+                for(auto& wave:group.Waves()) {
+                    for(Word r=0;r<8;++r)wave.SetScalar(r,r+1);
+                    for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane)) {
+                        wave.SetVector(0,lane,0);
+                        wave.SetVector(1,lane,0);
+                        wave.SetVector(2,lane,7);
+                    }
+                }
+                std::array<Word,6> data{1,1,3,0,0,1};
+                const Gpu::RawBinding bindings[]={
+                    {{1,2,3,4},0,6,0,ResourceKind::ImageWriteLow},
+                    {{5,6,7,8},0,6,4,ResourceKind::ImageWriteHigh}};
+                RawBufferView views[]={
+                    {{1,2,3,4},data,0,ResourceKind::ImageWriteLow},
+                    {{5,6,7,8},data,4,ResourceKind::ImageWriteHigh}};
+                const Instruction code[]={
+                    {Op::ImageAtomic2D,2,0,0,Word(fn)|(returns?16u:0u)},
+                    {Op::Halt}};
+                auto initial=Gpu::PackWorkgroup(n,group,Status::Advanced);
+                assert(Gpu::AppendRawBuffers(initial,bindings,data));
+                Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+                assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+                assert(group.Run(code,16,std::span{views})==Status::Halted);
+                auto expected=Gpu::PackWorkgroup(n,group,Status::Halted);
+                assert(Gpu::AppendRawBuffers(expected,bindings,data));
+                device.Execute(vm,{Gpu::AbiVersion,1,n,0,std::size(code),16,6,0,2});
+                assert(std::equal(expected.begin(),expected.end(),state.mapped));
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static std::vector<Word> ReadSpirv(const char* path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     assert(file);
@@ -3234,6 +3367,8 @@ int main(int argc, char** argv) {
     TestMerger(device, gpu_merger);
     TestIntegerMerger(device, gpu_merger);
     TestImageWrites(device, vm);
+    TestFormattedBufferStores(device, vm);
+    TestBoundedImageAtomics(device, vm);
     unsigned checks = 0;
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
