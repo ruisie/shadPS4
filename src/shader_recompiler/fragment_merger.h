@@ -337,6 +337,9 @@ struct MergerState {
     bool disable_color_on_pass{};
     Color blend_constant{};
     std::array<ColorTarget, TargetCount> targets{};
+    // The ordinary Vulkan path tests the stored attachment depth. Keep the
+    // incoming-depth candidate available to explicitly configured tests.
+    bool depth_bounds_stored{};
 };
 
 // A measured profile describes one register configuration, including the
@@ -778,11 +781,12 @@ inline DepthOutcome DepthStencil(const MergerState& state, const SampleInput& in
     const float z = shader && shader->depth ? *shader->depth : input.depth;
     const Raw raw = EncodeDepth(state.depth_format, z);
     const float effective = DecodeDepth(state.depth_format, raw);
+    const float stored = DecodeDepth(state.depth_format, sample.depth);
+    const float bound_depth = state.depth_bounds_stored ? stored : effective;
     const bool bounds =
-        !state.depth_bounds || (effective >= state.min_depth && effective <= state.max_depth);
+        !state.depth_bounds || (bound_depth >= state.min_depth && bound_depth <= state.max_depth);
     const bool dp =
-        bounds && (!state.depth_test || Test(state.depth_compare, effective,
-                                             DecodeDepth(state.depth_format, sample.depth)));
+        bounds && (!state.depth_test || Test(state.depth_compare, effective, stored));
     if (commit) {
         if (state.stencil_test) {
             sample.stencil = ApplyStencil(!sp   ? face.fail
