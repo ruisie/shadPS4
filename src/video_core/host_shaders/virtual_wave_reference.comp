@@ -58,6 +58,7 @@ const uint PACKED_FLOAT16_ALU = 82u;
 const uint PACKED_INTEGER16_ALU = 83u;
 const uint FLOAT32_DIVIDE = 84u;
 const uint HALF16_ALU = 85u;
+const uint MIXED_FLOAT_ALU = 86u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -1304,6 +1305,7 @@ const uint FP_RCP=27u, FP_SQRT=28u, FP_RSQ=29u;
 const uint FP_LEGACY_MUL=30u, FP_LEGACY_MIN=31u, FP_LEGACY_MAX=32u;
 const uint FP_RCP_CLAMP=33u, FP_RCP_LEGACY=34u, FP_RSQ_CLAMP=35u, FP_RSQ_LEGACY=36u;
 const uint FP_EXP2=37u, FP_LOG2=38u, FP_LOG2_CLAMP=39u, FP_SIN_TURNS=40u, FP_COS_TURNS=41u;
+const uint FP_PACK_UNORM16=42u, FP_PACK_SNORM16=43u;
 
 uint fp_divide(uint numerator,uint denominator,uint mode) {
     numerator=fp_flush(numerator,mode);denominator=fp_flush(denominator,mode);
@@ -1518,7 +1520,28 @@ uint fp_eval_extended_approximation(uint f,uint a,uint mode) {
         return legacy&&reciprocal?value&0x80000000u:(value&0x80000000u)|0x7f7fffffu;
     return value;
 }
+bool fp_is_normalized_pack(uint f) {
+    return f==FP_PACK_UNORM16||f==FP_PACK_SNORM16;
+}
+uint fp_quantize_normalized(uint value,uint maximum,bool signed_format) {
+    if(fp_nan(value)||(!signed_format&&(value&0x80000000u)!=0u))return 0u;
+    uint magnitude=encode_normalized_magnitude(value&0x7fffffffu,maximum);
+    return (value&0x80000000u)!=0u?0u-magnitude:magnitude;
+}
+uint fp_pack_normalized16(uint a,uint b,bool signed_format) {
+    uint maximum=signed_format?32767u:65535u;
+    return (fp_quantize_normalized(a,maximum,signed_format)&65535u)|
+          ((fp_quantize_normalized(b,maximum,signed_format)&65535u)<<16u);
+}
+uint fp_pack_byte(uint a,uint selector,uint old_value) {
+    uint byte_value=0u;
+    if(!fp_nan(a)&&(a&0x80000000u)==0u)
+        byte_value=a>=0x437f0000u?255u:fp32_to_int(fp_round_integral(6u,a),false);
+    uint shift=(selector&3u)*8u;
+    return (old_value&~(255u<<shift))|(byte_value<<shift);
+}
 bool fp_valid_modifiers(uint f,uint modifiers) {
+    if(fp_is_normalized_pack(f))return modifiers<=15u;
     bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP||fp_approximation(f)||(f>=FP_LEGACY_MUL&&f<=FP_LEGACY_MAX)||fp_extended_approximation(f);
     if(modifiers>127u||(modifiers!=0u&&!float_result))return false;
     if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT||fp_approximation(f)||fp_extended_approximation(f))&&
@@ -1526,6 +1549,7 @@ bool fp_valid_modifiers(uint f,uint modifiers) {
     return true;
 }
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
+    if(fp_is_normalized_pack(f))return !fp_nan(a)&&!fp_nan(b);
     if(fp_extended_approximation(f))return fp_extended_approximation_valid(f,a,mode);
     if(fp_approximation(f))return fp_approximation_admissible(f,a,mode);
     if(f==FP_LEGACY_MUL)return fp_legacy_mul_valid(a,b,mode);
@@ -1558,6 +1582,7 @@ uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     return fp_flush_output(fn==2u?a:fn==3u?c:b,mode);
 }
 uint fp_eval(uint f,uint a,uint b,uint mode) {
+    if(fp_is_normalized_pack(f))return fp_pack_normalized16(a,b,f==FP_PACK_SNORM16);
     if(fp_extended_approximation(f))return fp_eval_extended_approximation(f,a,mode);
     if(fp_approximation(f))return fp_eval_approximation(f,a,mode);
     if(f==FP_LEGACY_MUL)return fp_legacy_mul(a,b,mode);
@@ -1905,7 +1930,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
-        (floating ? f > (fp_compare ? 31u : FP_COS_TURNS)
+        (floating ? f > (fp_compare ? 31u : FP_PACK_SNORM16)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (quad_mask && (b != 0u || kb != 0u)) ||
@@ -3307,6 +3332,55 @@ uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     return ADVANCED;
 }
 
+uint step_mixed_float(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint flags=imm.x,output_kind=flags&3u;
+    uint fp32_mode=(flags>>2u)&15u,fp16_mode=(flags>>6u)&15u;
+    uint half_input=(flags>>16u)&7u,high_input=(flags>>19u)&7u;
+    uint absolute=(flags>>22u)&7u,negate=(flags>>25u)&7u;
+    bool saturate=(flags&(1u<<28u))!=0u;
+    if((flags>>29u)!=0u||output_kind>2u||dst>=256u||
+       (high_input&~half_input)!=0u||(output_kind!=0u&&saturate))return INVALID;
+    uint sources[3]=uint[3](a,b,imm.y),kinds[3];
+    for(uint k=0u;k<3u;++k) {
+        kinds[k]=(flags>>(10u+2u*k))&3u;
+        if(kinds[k]==3u||!valid_operand(kinds[k],sources[k],true))return INVALID;
+    }
+    if(empty_mask(mask))return ADVANCED;
+    if(output_kind!=0u&&!defined_mask(base,dst,mask))return UNDEFINED_INPUT;
+    for(uint k=0u;k<3u;++k)
+        if(!defined_operand(base,kinds[k],sources[k],mask))return UNDEFINED_INPUT;
+    uint values[64];
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        uvec3 operands=uvec3(0u);
+        for(uint k=0u;k<3u;++k) {
+            uint value=read_operand(base,kinds[k],sources[k],lane,mask);
+            if((half_input&(1u<<k))!=0u) {
+                value>>=(high_input&(1u<<k))!=0u?16u:0u;
+                value=fp16_to_fp32(fp16_flush(value&65535u,(fp16_mode&4u)!=0u));
+            }
+            if((absolute&(1u<<k))!=0u)value&=0x7fffffffu;
+            if((negate&(1u<<k))!=0u)value^=0x80000000u;
+            operands[k]=fp_flush(value,fp32_mode);
+            if(!fp_finite(operands[k]))return UNDEFINED_INPUT;
+        }
+        uint product=fp_mul(operands.x,operands.y,fp32_mode);
+        if(!fp_finite(product))return UNDEFINED_INPUT;
+        uint result=fp_add(fp_flush(product,fp32_mode),operands.z,fp32_mode);
+        if(saturate)result=fp_modify_output(result,4u,fp32_mode);
+        if(output_kind!=0u) {
+            if(!fp_finite(result))return UNDEFINED_INPUT;
+            uint half_value=fp16_flush(fp32_to_fp16(result,fp16_mode&3u),(fp16_mode&8u)!=0u);
+            uint shift=output_kind==2u?16u:0u;
+            result=(read_v(base,dst,lane)&~(65535u<<shift))|(half_value<<shift);
+        }
+        values[lane]=result;
+    }
+    for(uint lane=0u;lane<64u;++lane)
+        if(lane_set(mask,lane))write_v(base,dst,lane,values[lane]);
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -3320,6 +3394,11 @@ uint step_wave(uint w) {
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
+    if (op == MIXED_FLOAT_ALU) {
+        uint status=step_mixed_float(base,exec_mask,dst,a,b,imm);
+        if(status==ADVANCED)words[base+PC]=pc+1u;
         return status;
     }
     if (op == HALF16_ALU) {
@@ -3388,7 +3467,7 @@ uint step_wave(uint w) {
     case VECTOR_TERNARY: {
         uint c=imm.x,control=imm.y,fn=control>>6u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>25u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||fn>26u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
@@ -3430,6 +3509,7 @@ uint step_wave(uint w) {
                 case 21u:v=(x<<(y&31u))|z;break;
                 case 22u:v=(x&y)|z;break;
                 case 23u:v=x|y|z;break;
+                case 26u:v=fp_pack_byte(x,y,z);break;
                 case 24u:
                 case 25u: {
                     uint width=fn==24u?8u:16u;
@@ -4556,7 +4636,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if ((floating ? !fp_valid_modifiers(f,imm.y) : imm.y != 0u) ||
         imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > FP_COS_TURNS : (!cmp && !valid_vector_alu(f))) ||
+        (floating ? f > FP_PACK_SNORM16 : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
@@ -4905,7 +4985,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 125u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 126u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
