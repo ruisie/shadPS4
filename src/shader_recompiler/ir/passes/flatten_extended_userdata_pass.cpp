@@ -170,6 +170,12 @@ struct PassInfo {
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
 
+    // Diagnostics for guest shaders with offsets that cannot be resolved on the CPU.
+    u64 shader_hash{};
+    u32 unsupported_offsets{};
+    u32 unresolved_flatbuf_offsets{};
+    u32 skipped_pointers{};
+
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
         if (it != pointer_uses.end()) {
@@ -522,6 +528,11 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
             c.mov(reg, ptr[rsi + (offset << 2)]);
             return true;
         }
+        ++pass_info.unresolved_flatbuf_offsets;
+        LOG_WARNING(Render_Recompiler,
+                    "[SRT_DIAG] shader={:#018x} unresolved flatbuffer offset opcode={} inst={}",
+                    pass_info.shader_hash, magic_enum::enum_name(inst->GetOpcode()),
+                    static_cast<const void*>(inst));
         return false;
     case IR::Opcode::IAdd32:
         ABORT_ON_FAILURE(EmitComputeOffsetIAdd32(c, reg, pass_info, inst));
@@ -560,18 +571,24 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
         ABORT_ON_FAILURE(EmitComputeOffsetBitFieldUExtract(c, reg, pass_info, inst));
         return true;
     default:
-        LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {}",
-                  magic_enum::enum_name(inst->GetOpcode()));
+        ++pass_info.unsupported_offsets;
+        LOG_ERROR(Render_Recompiler,
+                  "[SRT_DIAG] shader={:#018x} unsupported offset opcode={} args={} inst={}",
+                  pass_info.shader_hash, magic_enum::enum_name(inst->GetOpcode()), inst->NumArgs(),
+                  static_cast<const void*>(inst));
         return false;
     }
 }
 
 static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const IR::Value& off_dw) {
-    c.push(rdi);
     if (off_dw.IsImmediate()) {
+        c.push(rdi);
         c.mov(rdi, ptr[rdi + (off_dw.U32() << 2)]);
     } else {
+        // Do not emit a push before an offset computation that can fail:
+        // VisitPointer returns without PopPtr on that failure path.
         ABORT_ON_FAILURE(ComputeOffset(c, r10d, pass_info, off_dw));
+        c.push(rdi);
         c.shl(r10d, 2);
         c.mov(r10d, r10d);
         c.mov(rdi, ptr[rdi + r10]);
@@ -594,7 +611,12 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
 
     if (!PushPtr(c, pass_info, off_dw)) {
-        LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+        ++pass_info.skipped_pointers;
+        LOG_ERROR(Render_Recompiler,
+                  "[SRT_DIAG] shader={:#018x} failed pointer traversal subtree={} offset={}",
+                  pass_info.shader_hash, magic_enum::enum_name(subtree->GetOpcode()),
+                  off_dw.IsImmediate() ? "immediate"
+                                       : magic_enum::enum_name(off_dw.Inst()->GetOpcode()));
         return;
     }
     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
@@ -610,7 +632,12 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
             c.mov(r10d, ptr[rdi + (src_off_dw.U32() << 2)]);
         } else {
             if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
-                LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+                ++pass_info.skipped_pointers;
+                LOG_ERROR(Render_Recompiler,
+                          "[SRT_DIAG] shader={:#018x} failed resource offset opcode={} use={}",
+                          pass_info.shader_hash,
+                          magic_enum::enum_name(src_off_dw.Inst()->GetOpcode()),
+                          magic_enum::enum_name(use->GetOpcode()));
                 continue;
             }
             c.shl(r10d, 2);
@@ -669,6 +696,15 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     }
 
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
+    if (pass_info.unsupported_offsets || pass_info.unresolved_flatbuf_offsets ||
+        pass_info.skipped_pointers) {
+        LOG_WARNING(Render_Recompiler,
+                    "[SRT_DIAG] shader={:#018x} stage={} unsupported={} unresolved={} skipped={} "
+                    "flattened_dwords={}",
+                    pass_info.shader_hash, info.hw_stage, pass_info.unsupported_offsets,
+                    pass_info.unresolved_flatbuf_offsets, pass_info.skipped_pointers,
+                    pass_info.dst_off_dw);
+    }
 }
 
 static bool IsReadConstSource(const IR::Value base) {
@@ -746,6 +782,7 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
 void FlattenExtendedUserdataPass(IR::Program& program) {
     auto& post_order = program.post_order_blocks;
     PassInfo pass_info;
+    pass_info.shader_hash = program.info.pgm_hash;
 
     // traverse at end and assign offsets to duplicate readconsts, using
     // vn_to_inst as the source
