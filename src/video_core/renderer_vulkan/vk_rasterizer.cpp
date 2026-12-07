@@ -1019,7 +1019,8 @@ struct VirtualStorageImage {
         const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
         if (fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS)
             return desc.info.pixel_format == vk::Format::eR32Sint;
-        if (fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU)
+        if (fn == V::AtomicFunction::MinU || fn == V::AtomicFunction::MaxU ||
+            fn == V::AtomicFunction::Inc || fn == V::AtomicFunction::Dec)
             return desc.info.pixel_format == vk::Format::eR32Uint;
         return desc.info.pixel_format == vk::Format::eR32Sint ||
                desc.info.pixel_format == vk::Format::eR32Uint;
