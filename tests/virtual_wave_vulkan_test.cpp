@@ -4884,6 +4884,181 @@ static unsigned TestQuadSadOperations(Device& device, Vulkan::VirtualWaveReferen
     return checks;
 }
 
+static unsigned TestHalfUnaryOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using F=Half16Function;
+    using K=OperandKind;
+    constexpr Word budgets[]={1,4,8};
+    constexpr Mask active=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+    constexpr Word sentinel=0xdeadbeefu;
+    struct Case { F fn; Word input,mode,result; };
+    const Case cases[]={
+        {F::Reciprocal,0x3c00,0,0x3c00},
+        {F::Reciprocal,0x4000,0,0x3800},
+        {F::Reciprocal,0x4200,0,0x3555},
+        {F::Reciprocal,0x4200,1,0x3556},
+        {F::Reciprocal,0xc200,2,0xb556},
+        {F::Reciprocal,0xc200,1,0xb555},
+        {F::Reciprocal,0x0000,0,0x7c00},
+        {F::Reciprocal,0x8000,0,0xfc00},
+        {F::Reciprocal,0x7c00,0,0x0000},
+        {F::Reciprocal,0xfc00,0,0x8000},
+        {F::Reciprocal,0x0001,12,0x7c00},
+        {F::Reciprocal,0x0001,15,0x7bff},
+        {F::Reciprocal,0x8001,13,0xfbff},
+        {F::Reciprocal,0x7bff,12,0x0100},
+        {F::Reciprocal,0x7bff,4,0},
+        {F::Sqrt,0x3c00,0,0x3c00},
+        {F::Sqrt,0x4400,0,0x4000},
+        {F::Sqrt,0x4000,0,0x3da8},
+        {F::Sqrt,0x4000,1,0x3da9},
+        {F::Sqrt,0x4000,2,0x3da8},
+        {F::Sqrt,0x0001,12,0x0c00},
+        {F::Sqrt,0x0001,0,0},
+        {F::Sqrt,0x8001,0,0x8000},
+        {F::Sqrt,0x7c00,0,0x7c00},
+        {F::Sqrt,0x8000,0,0x8000},
+    };
+    unsigned checks=0;
+    for(const auto& test:cases)for(bool high:{false,true}) {
+        WorkgroupState group(64,0);
+        auto& w=group.Waves()[0];
+        w.exec=active;
+        for(Word lane=0;lane<64;++lane) {
+            w.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane))
+                w.SetVector(1,lane,high?(test.input<<16)|0x7e00u:test.input|0x7e000000u);
+        }
+        const Word flags=Half16FunctionBits(test.fn)|(test.mode<<3)|
+            (Word(K::Vector)<<7)|(high?((1u<<13)|Half16DestinationHigh):0);
+        const Instruction code[]={{Op::Half16Alu,0,1,0,flags},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        const Word result=high?(test.result<<16)|(sentinel&65535u):
+                               (sentinel&0xffff0000u)|test.result;
+        for(Word lane=0;lane<64;++lane)
+            assert(w.vgpr[0][lane]==((active&LaneBit(lane))?result:sentinel));
+    }
+    // Undefined source, negative square root, NaN, and noncanonical
+    // unused operand encodings must leave the entire destination intact.
+    for(Word scenario=0;scenario<8;++scenario) {
+        WorkgroupState group(64,0);
+        auto& w=group.Waves()[0];w.exec=active;
+        for(Word lane=0;lane<64;++lane) {
+            w.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane))w.SetVector(1,lane,0x4400u);
+        }
+        Word flags=Half16FunctionBits(F::Sqrt)|(Word(K::Vector)<<7),b=0,third=0;
+        Status status=Status::UndefinedInput;
+        switch(scenario) {
+        case 0:w.SetVector(1,63,0xbc00u);break;
+        case 1:w.SetVector(1,63,0x7e01u);break;
+        case 2:w.vector_defined[1]&=~LaneBit(63);break;
+        case 3:w.vector_defined[0]&=~LaneBit(63);break;
+        case 4:b=1;status=Status::InvalidProgram;break;
+        case 5:flags|=1u<<14;status=Status::InvalidProgram;break;
+        case 6:third=2;status=Status::InvalidProgram;break;
+        case 7:flags|=1u<<21;status=Status::InvalidProgram;break;
+        }
+        const Instruction code[]={{Op::Half16Alu,0,1,b,Mask{flags}|(Mask{third}<<32)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,status);
+        for(Word lane=0;lane<64;++lane)assert(w.vgpr[0][lane]==sentinel);
+    }
+    return checks;
+}
+
+static unsigned TestExplicitVectorMasks(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using F=AluFunction;
+    using K=OperandKind;
+    constexpr Mask active=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+    constexpr Mask initial_mask=LaneBit(31)|LaneBit(32);
+    constexpr Word sentinel=0xdeadbeefu;
+    constexpr Word budgets[]={1,4,16};
+    unsigned checks=0;
+    for(auto fn:{F::AddU,F::SubU,F::AddC,F::SubB,F::Select}) {
+        for(Word input:{0u,1u,17u,103u}) {
+            if(!VectorMaskReads(fn)&&input)continue;
+            for(Word output:{0u,1u,17u,103u}) {
+                if(!VectorMaskWrites(fn)&&output)continue;
+                for(bool empty:{false,true})for(bool missing:{false,true}) {
+                    WorkgroupState group(64,0);
+                    auto& w=group.Waves()[0];
+                    w.exec=empty?0:active;
+                    w.vcc=initial_mask;w.vcc_defined=3;
+                    for(Word token:{1u,17u,103u}) {
+                        w.SetScalar(token-1,Word(initial_mask));
+                        w.SetScalar(token,Word(initial_mask>>32));
+                    }
+                    if(missing&&VectorMaskReads(fn)) {
+                        if(!input)w.vcc_defined=1;
+                        else w.scalar_defined[input]=false;
+                    }
+                    for(Word lane=0;lane<64;++lane) {
+                        w.SetVector(0,lane,sentinel);
+                        if(!(active&LaneBit(lane)))continue;
+                        w.SetVector(1,lane,lane<32?0xffffffffu:0);
+                        w.SetVector(2,lane,lane&1u?1u:0);
+                    }
+                    const auto old_s=w.sgpr;
+                    const auto old_defined=w.scalar_defined;
+                    const auto old_vcc=w.vcc;
+                    const auto old_vcc_defined=w.vcc_defined;
+                    const auto status=missing&&VectorMaskReads(fn)&&!empty?
+                                      Status::UndefinedInput:Status::Halted;
+                    const Instruction code[]={{Op::VectorMaskAlu,0,1,2,
+                        VectorMaskAluControl(fn,K::Vector,K::Vector,input,output)},{Op::Halt}};
+                    checks+=Compare(device,vm,64,code,group,budgets,status);
+                    Mask result_mask=0;
+                    for(Word lane=0;lane<64;++lane) {
+                        Word expected=sentinel;
+                        if(status==Status::Halted&&!empty&&(active&LaneBit(lane))) {
+                            const Word a=lane<32?0xffffffffu:0;
+                            const Word b=lane&1u?1u:0;
+                            const Word carry=(initial_mask&LaneBit(lane))?1u:0u;
+                            if(fn==F::Select)expected=carry?b:a;
+                            else if(fn==F::AddU||fn==F::AddC) {
+                                const Mask sum=Mask{a}+b+(fn==F::AddC?carry:0u);
+                                expected=Word(sum);
+                                if(sum>>32)result_mask|=LaneBit(lane);
+                            } else {
+                                const Mask sub=Mask{b}+(fn==F::SubB?carry:0u);
+                                expected=Word(Mask{a}-sub);
+                                if(Mask{a}<sub)result_mask|=LaneBit(lane);
+                            }
+                        }
+                        assert(w.vgpr[0][lane]==expected);
+                    }
+                    const bool publish=status==Status::Halted&&VectorMaskWrites(fn);
+                    assert(w.vcc==(publish&&!output?result_mask:old_vcc));
+                    assert(w.vcc_defined==(publish&&!output?3:old_vcc_defined));
+                    for(Word token:{1u,17u,103u}) {
+                        const bool changed=publish&&output==token;
+                        assert(w.sgpr[token-1]==(changed?Word(result_mask):old_s[token-1]));
+                        assert(w.sgpr[token]==(changed?Word(result_mask>>32):old_s[token]));
+                        assert(w.scalar_defined[token-1]==(changed||old_defined[token-1]));
+                        assert(w.scalar_defined[token]==(changed||old_defined[token]));
+                    }
+                }
+            }
+        }
+    }
+    // Arbitrary mask register numbers, output for SELECT, input for
+    // flag-free add and reserved control bits are malformed.
+    const Mask invalid_controls[]={
+        VectorMaskAluControl(F::AddC,K::Vector,K::Vector,2,1),
+        VectorMaskAluControl(F::AddC,K::Vector,K::Vector,1,105),
+        VectorMaskAluControl(F::Select,K::Vector,K::Vector,1,1),
+        VectorMaskAluControl(F::AddU,K::Vector,K::Vector,1,1),
+        VectorMaskAluControl(F::And,K::Vector,K::Vector,0,0),
+        VectorMaskAluControl(F::AddU,K::Vector,K::Vector,0,1)|(Mask{1}<<48),
+    };
+    for(Mask control:invalid_controls) {
+        WorkgroupState group(64,0);
+        group.Waves()[0].exec=0;
+        const Instruction code[]={{Op::VectorMaskAlu,0,1,2,control},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::InvalidProgram);
+    }
+    return checks;
+}
+
 static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Fn=Half16Function;
     using K=OperandKind;
@@ -5394,6 +5569,8 @@ int main(int argc, char** argv) {
     checks += TestExtendedAlu(device, vm);
     checks += TestPackedIntegerAndDivision(device, vm);
     checks += TestSingleHalfOperations(device, vm);
+    checks += TestHalfUnaryOperations(device, vm);
+    checks += TestExplicitVectorMasks(device, vm);
     checks += TestQuadSadOperations(device, vm);
     checks += TestExtendedSfuAndPacking(device, vm);
     checks += TestMixedFloatOperations(device, vm);
