@@ -794,7 +794,120 @@ static void TestRaw32ImageBackingKeys() {
     }
 }
 
+static void TestCoherentImageTexelCodecs() {
+    using Flat = FlatImageSnapshot;
+    struct FormatCase {
+        Word data;
+        Word number;
+        Word bytes;
+    };
+    // The physical codec does not depend on the shader's numerical
+    // interpretation, channel count or normalization.
+    std::vector<FormatCase> cases;
+    for (const auto [data, bytes] : std::array<std::array<Word,2>,7>{{
+             {1,1},{2,2},{3,2},{5,4},{9,4},{10,4},{12,8}}})
+        for (Word number : {0u,4u,5u})
+            cases.push_back({data,number,bytes});
+    for (const auto [data, bytes] : std::array<std::array<Word,2>,3>{{
+             {4,4},{11,8},{14,16}}})
+        for (Word number : {4u,5u,7u})
+            cases.push_back({data,number,bytes});
+    const auto word = [](FormatCase f) { return (f.data << 20u) | (f.number << 26u); };
+    const auto descriptor = [&](FormatCase f) {
+        return Flat::Descriptor{0x100u,word(f),3u|(3u<<14u),
+            (13u<<28u)|(2u<<16u),2u,2u<<13u,0u,0u};
+    };
+
+    for (const auto& a : cases) {
+        const auto from = CoherentImageCodec::Decode(word(a));
+        assert(from && from->Bytes()==a.bytes);
+        const auto key = Flat::CoherentBackingDescriptor(descriptor(a));
+        assert(Flat::CoherentBackingDescriptor(key)==key);
+        for (const auto& b : cases) {
+            const bool compatible = a.bytes == b.bytes;
+            const auto to = CoherentImageCodec::Decode(word(b));
+            const auto transfer = CoherentImageTransfer::Describe(word(a),word(b));
+            assert(to && transfer.has_value()==compatible);
+            assert((key==Flat::CoherentBackingDescriptor(descriptor(b)))==compatible);
+            if (!compatible)
+                continue;
+            // Enumerate every 8-bit value, then exercise every bit
+            // independently and combined across the entire physical texel.
+            const auto check = [&](const std::array<std::uint8_t,16>& physical) {
+                const auto raw = std::span{physical}.first(a.bytes);
+                const auto av = from->Decode(raw);
+                const auto bv = to->Decode(raw);
+                assert(av && bv);
+                assert(from->Encode(*av)==physical);
+                assert(to->Encode(*bv)==physical);
+                assert(transfer->Texel(*av)==bv);
+                assert(transfer->Equal(*av,*bv));
+                std::array<Word,4> copy{};
+                assert(transfer->Valid(*av));
+                transfer->CopyValidated(*av,copy);
+                assert(copy==*bv);
+                auto changed=*bv;
+                changed[0]^=1u;
+                assert(!transfer->Equal(*av,changed));
+                assert(!transfer->Equal(std::span{*av}.first(3),*bv));
+                assert(!transfer->Valid(std::span{*av}.first(3)));
+            };
+            for (Word bit=0;bit<a.bytes*8;++bit) {
+                std::array<std::uint8_t,16> physical{};
+                physical[bit/8]=static_cast<std::uint8_t>(1u<<(bit%8));
+                check(physical);
+                for (Word k=0;k<a.bytes;++k)physical[k]^=255u;
+                check(physical);
+            }
+            for (Word pattern=0;pattern<256;++pattern) {
+                std::array<std::uint8_t,16> physical{};
+                for (Word k=0;k<a.bytes;++k)
+                    physical[k]=static_cast<std::uint8_t>(pattern+37u*k);
+                check(physical);
+            }
+        }
+    }
+
+    // Independent, explicit physical values: these are not floating
+    // numeric casts. R32 bits become four adjacent 8-bit components.
+    const auto rgba = CoherentImageTransfer::Describe(4u<<20u|4u<<26u,10u<<20u);
+    assert(rgba);
+    const std::array<Word,4> bits{0xff800100u,0,0,1};
+    const auto normalized = rgba->Texel(bits);
+    assert(normalized && (*normalized)[0]==0 && (*normalized)[1]==0x3b808081u &&
+           (*normalized)[2]==0x3f008081u && (*normalized)[3]==0x3f800000u);
+    const auto signed8 = CoherentImageTransfer::Describe(4u<<20u|4u<<26u,10u<<20u|5u<<26u);
+    assert(signed8);
+    const std::array<Word,4> signed_expected{0,1,0xffffff80u,0xffffffffu};
+    assert(signed8->Texel(bits)==signed_expected);
+    const auto reversed = CoherentImageTransfer::Describe(10u<<20u|5u<<26u,4u<<20u|7u<<26u);
+    assert(reversed && reversed->Texel(signed_expected)==bits);
+    // Reject a noncanonical normalized component and nonphysical padding.
+    auto malformed=*normalized;
+    malformed[1]=0x3f000000u;
+    const auto back = CoherentImageTransfer::Describe(10u<<20u,4u<<20u|4u<<26u);
+    assert(back && !back->Texel(malformed));
+    auto wrong_padding=bits;
+    wrong_padding[3]=0x3f800000u;
+    assert(!rgba->Texel(wrong_padding));
+
+    // Different physical layouts with the same number of bytes are not
+    // admitted unless every possible code can be preserved.
+    for (Word unsupported : {2u<<20u|7u<<26u,10u<<20u|1u<<26u,
+                             6u<<20u|7u<<26u,7u<<20u|7u<<26u,
+                             8u<<20u,10u<<20u|9u<<26u,35u<<20u})
+        assert(!CoherentImageCodec::Decode(unsupported));
+    for (Word data=0;data<64;++data)for (Word number=0;number<16;++number) {
+        const Word w=(data<<20u)|(number<<26u);
+        const auto expected=std::ranges::find_if(cases,[&](const auto& f) {
+            return f.data==data && f.number==number;
+        });
+        assert(Flat::ReinterpretableBytes(w)==(expected==cases.end()?0u:expected->bytes));
+    }
+}
+
 int main() {
+    TestCoherentImageTexelCodecs();
     TestRaw32ImageBackingKeys();
     TestNarrowIntegerImageCodec();
     TestStorageImageFormatCodec();
