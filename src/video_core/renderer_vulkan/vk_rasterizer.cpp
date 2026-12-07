@@ -2485,17 +2485,98 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             namespace Tex = V::Texture;
             std::optional<Tex::BlockFormat> compressed;
+            std::optional<Tex::LinearFormat> linear;
             bool srgb = false;
-            u32 bpp = 0;
             switch (expected.pixel_format) {
-            case vk::Format::eR8G8B8A8Srgb:
-                srgb = true;
-                [[fallthrough]];
+            case vk::Format::eR8Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
+                break;
+            case vk::Format::eR8Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 1);
+                break;
+            case vk::Format::eR8G8Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 2);
+                break;
+            case vk::Format::eR8G8Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 2);
+                break;
             case vk::Format::eR8G8B8A8Unorm:
-                bpp = 4;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 4);
+                break;
+            case vk::Format::eR8G8B8A8Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 4);
+                break;
+            case vk::Format::eR16Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 1);
+                break;
+            case vk::Format::eR16Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 1);
+                break;
+            case vk::Format::eR16Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 1);
+                break;
+            case vk::Format::eR16G16Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 2);
+                break;
+            case vk::Format::eR16G16Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 2);
+                break;
+            case vk::Format::eR16G16Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 2);
+                break;
+            case vk::Format::eR16G16B16A16Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 4);
+                break;
+            case vk::Format::eR16G16B16A16Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 4);
+                break;
+            case vk::Format::eR16G16B16A16Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 4);
+                break;
+            case vk::Format::eR32Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 1);
+                break;
+            case vk::Format::eR32G32Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 2);
                 break;
             case vk::Format::eR32G32B32A32Sfloat:
-                bpp = 16;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 4);
+                break;
+            case vk::Format::eR8Srgb:
+                srgb = true;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
+                break;
+            case vk::Format::eR8G8Srgb:
+                srgb = true;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 2);
+                break;
+            case vk::Format::eR8G8B8A8Srgb:
+                srgb = true;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 4);
+                break;
+            case vk::Format::eR5G6B5UnormPack16:
+                linear = Tex::R5G6B5Unorm;
+                break;
+            case vk::Format::eA1R5G5B5UnormPack16:
+                linear = Tex::A1R5G5B5Unorm;
+                break;
+            case vk::Format::eR5G5B5A1UnormPack16:
+                linear = Tex::R5G5B5A1Unorm;
+                break;
+            case vk::Format::eB4G4R4A4UnormPack16:
+                linear = Tex::B4G4R4A4Unorm;
+                break;
+            case vk::Format::eA2B10G10R10UnormPack32:
+                linear = Tex::A2B10G10R10Unorm;
+                break;
+            case vk::Format::eA2B10G10R10SnormPack32:
+                linear = Tex::A2B10G10R10Snorm;
+                break;
+            case vk::Format::eB10G11R11UfloatPack32:
+                linear = Tex::B10G11R11Float;
+                break;
+            case vk::Format::eE5B9G9R9UfloatPack32:
+                linear = Tex::E5B9G9R9Float;
                 break;
             case vk::Format::eBc1RgbSrgbBlock:
                 srgb = true;
@@ -2548,8 +2629,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             default:
                 return false;
             }
-            if (bool(compressed) != bool(expected.props.is_block))
+            if (bool(compressed) != bool(expected.props.is_block) ||
+                bool(compressed) == bool(linear) ||
+                (linear && (!linear->Valid() ||
+                            AmdGpu::IsInteger(AmdGpu::NumberFormat(sharp.num_format)))))
                 return false;
+            const u32 bpp = linear ? linear->bytes : 0;
             const auto transfer_size = [&](u32 w, u32 h) -> u64 {
                 return compressed ? u64{(w + 3) / 4} * ((h + 3) / 4) * Tex::BlockBytes(*compressed)
                                   : u64{w} * h * bpp;
@@ -2593,8 +2678,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             host_read();
             read.ref.Invalidate();
             const u32 first = static_cast<u32>(result.storage.size());
+            // Retain the already-admitted border profile. New component
+            // layouts need a separate check of missing-channel border rules.
             const bool fixed_border =
-                !cube && !volume && !compressed && swizzle == AmdGpu::IdentityMapping;
+                !cube && !volume && swizzle == AmdGpu::IdentityMapping &&
+                (expected.pixel_format == vk::Format::eR8G8B8A8Unorm ||
+                 expected.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+                 expected.pixel_format == vk::Format::eR32G32B32A32Sfloat);
             result.storage.push_back(width | (extended ? 0x80000000u : 0u) |
                                      (fixed_border ? V::ImageSnapshotFixedBorder : 0u));
             result.storage.push_back(height);
@@ -2619,12 +2709,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                 std::span<const u8>{layer_src, static_cast<size_t>(layer_bytes)},
                                 rgba))
                             return false;
-                    } else if (bpp == 16) {
-                        std::memcpy(result.storage.data() + dest, layer_src, texel_count * bpp);
-                    } else {
-                        for (u64 i = 0; i < texel_count * 4; ++i)
-                            result.storage[dest + i] =
-                                std::bit_cast<u32>(static_cast<float>(layer_src[i]) / 255.f);
+                    } else if (!Tex::DecodeLinearImage(
+                                   *linear, copy.imageExtent.width, copy.imageExtent.height,
+                                   std::span<const u8>{layer_src, static_cast<size_t>(layer_bytes)},
+                                   rgba)) {
+                        return false;
                     }
                     if ((srgb && !Tex::LinearizeSrgbImage(rgba)) ||
                         !Tex::SwizzleRgba32f(rgba, swizzle.raw))
