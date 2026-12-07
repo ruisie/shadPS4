@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <limits>
+#include <vector>
 #include "shader_recompiler/logical_wave_layout.h"
 #include "shader_recompiler/virtual_wave_gpu_abi.h"
 
@@ -48,6 +50,145 @@ inline std::optional<ComputeBatchPlan> PlanComputeBatches(std::array<Word, 3> di
     return ComputeBatchPlan{static_cast<Word>(groups), static_cast<Word>(capacity), group_words,
                             resource_offset, resource_offset + resource_bytes};
 }
+
+// A bounded host scheduler for workgroups that communicate through atomics
+// and polling loops. S_BARRIER remains workgroup-local. Round-robin
+// time slicing offers one possible forward-progress schedule, not a new
+// guest-wide barrier or a claim about PS4 workgroup residency.
+class ComputeReplaySchedule {
+public:
+    struct Batch {
+        Word first{};
+        Word count{};
+    };
+
+    static constexpr std::uint64_t MaxCheckpointBytes = 256ull * 1024 * 1024;
+
+    static std::optional<ComputeReplaySchedule> Create(
+        const ComputeBatchPlan& plan, Word slices, bool has_backedge,
+        std::uint64_t checkpoint_limit = MaxCheckpointBytes) {
+        if (!plan.groups || !plan.capacity || plan.capacity > plan.groups ||
+            !plan.group_words || !slices)
+            return std::nullopt;
+        ComputeReplaySchedule schedule;
+        schedule.plan = plan;
+        schedule.slice_limit = slices;
+        schedule.interleaved = has_backedge && plan.groups > 1;
+        if (schedule.interleaved && plan.capacity < plan.groups) {
+            const std::uint64_t bytes_per_group = std::uint64_t{plan.group_words} * sizeof(Word);
+            if (plan.groups > checkpoint_limit / bytes_per_group)
+                return std::nullopt;
+            const std::uint64_t words = std::uint64_t{plan.groups} * plan.group_words;
+            if (words > std::numeric_limits<std::size_t>::max() / sizeof(Word))
+                return std::nullopt;
+            schedule.checkpoint.resize(static_cast<std::size_t>(words));
+        }
+        schedule.remaining = plan.groups;
+        schedule.states.resize(plan.groups);
+        return schedule;
+    }
+
+    bool Interleaved() const { return interleaved; }
+    bool Spilled() const { return !checkpoint.empty(); }
+    bool Done() const { return remaining == 0; }
+    Word Remaining() const { return remaining; }
+    Word SliceLimit() const { return slice_limit; }
+
+    Batch GetBatch(Word first) const {
+        return {first, plan.Count(first)};
+    }
+    bool ValidBatch(Batch batch) const {
+        return batch.count && batch.first < plan.groups &&
+               batch.first % plan.capacity == 0 && batch.count == plan.Count(batch.first);
+    }
+
+    bool Live(Word absolute) const {
+        return absolute < states.size() && states[absolute].status != Status::Halted &&
+               states[absolute].issued < slice_limit && !states[absolute].failed;
+    }
+    bool BatchLive(Batch batch) const {
+        if (!ValidBatch(batch))
+            return false;
+        for (Word i = 0; i < batch.count; ++i)
+            if (Live(batch.first + i))
+                return true;
+        return false;
+    }
+
+    bool Issue(Word absolute) {
+        if (!Live(absolute))
+            return false;
+        ++states[absolute].issued;
+        return true;
+    }
+
+    // All observed group results must correspond to an issued GPU slice.
+    // ResourceUnavailable is retained as an ordinary failure, so the
+    // caller can capture descriptors and restart the entire dispatch.
+    bool Observe(Word absolute, Word status) {
+        if (absolute >= states.size() || status > static_cast<Word>(Status::ResourceUnavailable))
+            return false;
+        auto& group = states[absolute];
+        if (!group.issued || group.observed >= group.issued || group.status == Status::Halted ||
+            group.failed)
+            return false;
+        group.observed = group.issued;
+        group.status = static_cast<Status>(status);
+        if (group.status == Status::Halted) {
+            --remaining;
+            return true;
+        }
+        group.failed = group.status != Status::Advanced &&
+                       group.status != Status::BudgetExhausted;
+        return true;
+    }
+
+    bool Exhausted(Word absolute) const {
+        return absolute < states.size() && states[absolute].status != Status::Halted &&
+               !states[absolute].failed && states[absolute].issued >= slice_limit;
+    }
+    bool Failed(Word absolute) const {
+        return absolute >= states.size() || states[absolute].failed;
+    }
+
+    std::span<Word> Checkpoint(Batch batch) {
+        if (!Spilled() || !ValidBatch(batch))
+            return {};
+        return std::span{checkpoint}.subspan(
+            std::size_t{batch.first} * plan.group_words,
+            std::size_t{batch.count} * plan.group_words);
+    }
+
+    bool Save(Batch batch, std::span<const Word> words) {
+        auto dest = Checkpoint(batch);
+        if (dest.empty() || dest.size() != words.size())
+            return false;
+        std::ranges::copy(words, dest.begin());
+        return true;
+    }
+
+    bool Restore(Batch batch, std::span<Word> words) {
+        const auto source = Checkpoint(batch);
+        if (source.empty() || source.size() != words.size())
+            return false;
+        std::ranges::copy(source, words.begin());
+        return true;
+    }
+
+private:
+    struct Group {
+        Status status{Status::Advanced};
+        Word issued{};
+        Word observed{};
+        bool failed{};
+    };
+    ComputeBatchPlan plan;
+    Word slice_limit{};
+    Word remaining{};
+    bool interleaved{};
+    std::vector<Group> states;
+    std::vector<Word> checkpoint;
+};
 
 struct ComputeInputs {
     std::array<Word, 3> local_size{};
