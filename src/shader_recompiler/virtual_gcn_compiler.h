@@ -473,6 +473,27 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return CompileResult{CompileStatus::UnsupportedOperand, pcs[index], {}};
         };
         Instruction op{};
+        if (const auto cmp = Gcn::DecodeIntegerCompare16(inst.opcode); cmp) {
+            const auto& mask_dst = inst.dst[1];
+            auto x=a,y=b;
+            const Word sx=x.op_sel.op_sel?5u:4u, sy=y.op_sel.op_sel?5u:4u;
+            x.op_sel.op_sel=false;y.op_sel.op_sel=false;
+            const auto lhs=EncodeOperand(x,true),rhs=EncodeOperand(y,true);
+            if(!lhs||!rhs||!Plain(mask_dst)||
+               (inst.encoding!=Gcn::InstEncoding::VOPC&&inst.encoding!=Gcn::InstEncoding::VOP3))
+                return bad();
+            if(mask_dst.field!=F::VccLo &&
+               (inst.encoding!=Gcn::InstEncoding::VOP3||!Pair(mask_dst)))
+                return bad();
+            const Word mask_register=mask_dst.field==F::VccLo?0u:mask_dst.code+1;
+            const Word selectors=SdwaCompareFlag|sx|(sy<<3)|
+                                 (Word(cmp->is_signed)<<6)|(Word(cmp->is_signed)<<7);
+            op={Op::VectorCompare,mask_register,lhs->value,rhs->value,
+                CompareControl(cmp->predicate,cmp->is_signed,false,lhs->kind,rhs->kind)|
+                (Mask{selectors}<<32)};
+            result.code.push_back(op);
+            continue;
+        }
         if (const auto cmp = Gcn::DecodeIntegerCompare32(inst.opcode);
             cmp && (inst.encoding == Gcn::InstEncoding::VOPC ||
                     inst.encoding == Gcn::InstEncoding::VOP3) && !a.dpp) {
@@ -737,6 +758,19 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word flags=inst.opcode==Opcode::V_MOVRELS_B32?3u:
                 inst.opcode==Opcode::V_MOVRELD_B32?5u:7u;
             op = {Op::RelativeMove, dst.code, a.code, relative_limits.vector, flags};
+            break;
+        }
+        case Opcode::S_CMOV_B32: {
+            const auto src=EncodeOperand(a,false);
+            if(!Scalar(dst)||!src) return bad();
+            op={Op::ScalarAlu,dst.code,src->value,0,
+                AluControl(AluFunction::ConditionalMove,src->kind,OperandKind::Immediate)};
+            break;
+        }
+        case Opcode::S_CMOV_B64: {
+            const auto src=MaskSource(a),dest=MaskSource(dst,true);
+            if(!src||!dest) return bad();
+            op={Op::MaskAlu,*dest,*src,130,static_cast<Mask>(MaskFunction::ConditionalMove)};
             break;
         }
         case Opcode::S_MOV_B32: {
