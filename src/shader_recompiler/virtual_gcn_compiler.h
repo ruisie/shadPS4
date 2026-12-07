@@ -2022,10 +2022,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::V_FMA_F64: {
-            const auto lhs=EncodeWideOperand(a),rhs=EncodeWideOperand(b),third=EncodeWideOperand(inst.src[2]);
-            if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
-               !lhs||!rhs||!third)return bad();
-            const Word control=Word(lhs->vector)|(Word(rhs->vector)<<1)|(Word(third->vector)<<2)|(*fp64_mode<<3);
+            auto x = a, y = b, z = inst.src[2], target = dst;
+            const Word mx = TakeFloatSignModifier(x), my = TakeFloatSignModifier(y),
+                       mz = TakeFloatSignModifier(z);
+            const auto mo = TakeFloatOutputModifier(target);
+            const auto lhs=EncodeWideOperand(x),rhs=EncodeWideOperand(y),third=EncodeWideOperand(z);
+            if(!fp64_mode||*fp64_mode>15||!Vector(target)||dst.code>=VectorRegisters-1||
+               !lhs||!rhs||!third||!mo)return bad();
+            const Word modifiers = mx | (my << 2) | (mz << 4) | (*mo << 6);
+            const Word control=Word(lhs->vector)|(Word(rhs->vector)<<1)|(Word(third->vector)<<2)|
+                               (*fp64_mode<<3)|(modifiers<<7);
             op={Op::Float64Fma,dst.code,lhs->token,rhs->token,
                 Mask{third->token}|(Mask{control}<<32)};
             break;
@@ -2354,21 +2360,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           inst.opcode==Opcode::V_FREXP_MANT_F64?Fn::FrexpMantissa:
                           inst.opcode==Opcode::V_LDEXP_F64?Fn::Ldexp:Fn::RoundEven;
             const bool binary = Float64::IsBinary(fn), integer = Float64::IntegerOperand(fn);
-            const auto lhs = EncodeWideOperand(a);
-            if (!fp64_mode || *fp64_mode > 15 || !Vector(dst) ||
-                dst.code >= VectorRegisters - Word(!Float64::NarrowResult(fn)) || !lhs)
+            auto x = a, y = b, target = dst;
+            const Word mx = TakeFloatSignModifier(x);
+            const Word my = binary && !integer ? TakeFloatSignModifier(y) : 0;
+            const auto mo = TakeFloatOutputModifier(target);
+            const auto lhs = EncodeWideOperand(x);
+            if (!fp64_mode || *fp64_mode > 15 || !Vector(target) ||
+                dst.code >= VectorRegisters - Word(!Float64::NarrowResult(fn)) || !lhs || !mo)
+                return bad();
+            const Word modifiers = mx | (my << 2) | (*mo << 4);
+            if (!Float64::ValidModifiers(fn, modifiers))
                 return bad();
             Word rhs_token = 0;
             Mask control = Float64::EncodeFunction(fn) | (Mask{lhs->vector} << 3) |
-                           (Mask{*fp64_mode} << 5);
+                           (Mask{*fp64_mode} << 5) | (Mask{modifiers} << 32);
             if (integer) {
-                const auto rhs = EncodeOperand(b, true);
+                const auto rhs = EncodeOperand(y, true);
                 if (!rhs)
                     return bad();
                 rhs_token = rhs->value;
                 control |= static_cast<Mask>(rhs->kind) << 10;
             } else if (binary) {
-                const auto rhs = EncodeWideOperand(b);
+                const auto rhs = EncodeWideOperand(y);
                 if (!rhs)
                     return bad();
                 rhs_token = rhs->token;
