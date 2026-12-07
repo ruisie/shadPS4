@@ -1174,13 +1174,79 @@ uint fp16_to_fp32(uint half_bits) {
     uint top = uint(findMSB(fraction));
     return sign | ((top + 103u) << 23u) | ((fraction << (23u - top)) & 0x7fffffu);
 }
+const uint FP_MIN=18u, FP_MAX=19u, FP_FRACT=20u, FP_FREXP_EXP=21u, FP_FREXP_MANT=22u;
+const uint FP_LDEXP=23u, FP_FLOOR_I32=24u, FP_RPI_I32=25u, FP_OFFSET_I4=26u;
+
+uint fp_ordered_key(uint x) {
+    return (x&0x80000000u)!=0u?~x:x^0x80000000u;
+}
+bool fp_nan(uint x) { return (x&0x7fffffffu)>0x7f800000u; }
+uint fp_flush_output(uint x,uint mode) {
+    return (mode&8u)==0u&&(x&0x7f800000u)==0u?x&0x80000000u:x;
+}
+uint fp_scale(uint a,uint exponent,uint mode) {
+    a=fp_flush(a,mode);
+    uint sig;int exp;
+    fp_normalize(a,sig,exp);
+    if(sig==0u)return a&0x80000000u;
+    int scale=clamp(int(exponent),-512,512);
+    return fp_round(a&0x80000000u,exp+scale,sig<<3u,mode);
+}
+bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
+    if((f>=7u&&f<=17u)||f==FP_OFFSET_I4)return true;
+    if(f==FP_MIN||f==FP_MAX)return !fp_nan(a)&&!fp_nan(b);
+    if(f==FP_LDEXP)return fp_finite(a);
+    if(f==FP_FLOOR_I32||f==FP_RPI_I32) {
+        if(!fp_finite(a))return false;
+        a=fp_flush(a,mode);
+        return (a&0x7fffffffu)<0x4f000000u||a==0xcf000000u;
+    }
+    return fp_finite(a)&&fp_finite(b);
+}
+bool fp_valid_ternary(uint fn,uint a,uint b,uint c,uint mode) {
+    if(fn>=2u&&fn<=4u)return !fp_nan(a)&&!fp_nan(b)&&!fp_nan(c);
+    if(!fp_finite(a)||!fp_finite(b)||!fp_finite(c))return false;
+    if(fn==1u)return fp_finite(fp_mul(fp_flush(a,mode),fp_flush(b,mode),mode));
+    return fn==0u;
+}
+uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
+    if(fn==0u)return fp_fma(a,b,c,mode);
+    a=fp_flush(a,mode);b=fp_flush(b,mode);c=fp_flush(c,mode);
+    if(fn==1u)return fp_add(fp_flush(fp_mul(a,b,mode),mode),c,mode);
+    if(fp_ordered_key(b)<fp_ordered_key(a)){uint t=a;a=b;b=t;}
+    if(fp_ordered_key(c)<fp_ordered_key(b)){uint t=b;b=c;c=t;}
+    if(fp_ordered_key(b)<fp_ordered_key(a)){uint t=a;a=b;b=t;}
+    return fp_flush_output(fn==2u?a:fn==3u?c:b,mode);
+}
 uint fp_eval(uint f,uint a,uint b,uint mode) {
     if (f == F32_TO_F16) return fp32_to_fp16(a, mode & 3u);
     if (f == F16_TO_F32) return fp16_to_fp32(a);
     if (f == PACK_F16_RTZ) return fp32_to_fp16(a, 3u) | (fp32_to_fp16(b, 3u) << 16u);
     if(f==7u||f==8u)return int_to_fp32(a,f==7u,mode);
     if(f==9u||f==10u)return fp32_to_int(a,f==9u);
-    if(f>=11u)return int_to_fp32((a>>(8u*(f-11u)))&255u,false,0u);
+    if(f>=11u&&f<=14u)return int_to_fp32((a>>(8u*(f-11u)))&255u,false,0u);
+    if(f==FP_OFFSET_I4)return fp_scale(int_to_fp32(((a&15u)^8u)-8u,true,0u),0xfffffffcu,12u);
+    if(f==FP_LDEXP)return fp_scale(a,b,mode);
+    a=fp_flush(a,mode);
+    if(f==FP_MIN||f==FP_MAX) {
+        b=fp_flush(b,mode);
+        bool less=fp_ordered_key(a)<fp_ordered_key(b);
+        return fp_flush_output(less!=(f==FP_MAX)?a:b,mode);
+    }
+    if(f==FP_FREXP_EXP||f==FP_FREXP_MANT) {
+        uint sig;int exp;fp_normalize(a,sig,exp);
+        if(f==FP_FREXP_EXP)return sig==0u?0u:uint(exp-126);
+        return (a&0x80000000u)|(sig==0u?0u:(126u<<23u)|(sig&0x7fffffu));
+    }
+    if(f==FP_FRACT) {
+        uint floor_value=fp_round_integral(5u,a);
+        return floor_value==a?0u:fp_add(a,floor_value^0x80000000u,mode);
+    }
+    if(f==FP_FLOOR_I32||f==FP_RPI_I32) {
+        if(f==FP_RPI_I32&&(a&0x7fffffffu)<0x4b000000u)
+            a=fp_add(a,0x3f000000u,mode);
+        return fp32_to_int(fp_round_integral(5u,a),true);
+    }
     a=fp_flush(a,mode);
     if(f>=3u)return fp_round_integral(f,a);
     b=fp_flush(b,mode);
@@ -1492,7 +1558,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     if ((imm.x & ~(fp16_compare ? FLOAT16_COMPARE : 0u)) >= (floating ? 65536u : 4096u) ||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
-        (floating ? f > (fp_compare ? 31u : PACK_F16_RTZ)
+        (floating ? f > (fp_compare ? 31u : FP_OFFSET_I4)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (quad_mask && (b != 0u || kb != 0u)) ||
@@ -1554,9 +1620,10 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     }
     if (floating) {
         for(uint lane=0u;lane<64u;++lane) {
-            if(f<=6u && lane_set(mask,lane) &&
-               (!fp_finite(read_operand(base,ka,a,lane,mask)) ||
-                !fp_finite(read_operand(base,kb,b,lane,mask)))) return UNDEFINED_INPUT;
+            if(lane_set(mask,lane) &&
+               !fp_valid_operands(f,read_operand(base,ka,a,lane,mask),
+                                  read_operand(base,kb,b,lane,mask),imm.x>>12u))
+                return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane) {
             if(lane_set(mask,lane)) write_v(base,dst,lane,fp_eval(f,
@@ -2824,20 +2891,20 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT_FMA: {
-        uint c=imm.x,control=imm.y,mode=control>>6u;
+        uint c=imm.x,control=imm.y,mode=(control>>6u)&15u,fn=control>>10u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||mode>15u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||fn>4u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
            !defined_operand(base,kc,c,exec_mask))return UNDEFINED_INPUT;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
-            if(!fp_finite(read_operand(base,ka,a,lane,exec_mask))||
-               !fp_finite(read_operand(base,kb,b,lane,exec_mask))||
-               !fp_finite(read_operand(base,kc,c,lane,exec_mask)))return UNDEFINED_INPUT;
+            if(!fp_valid_ternary(fn,read_operand(base,ka,a,lane,exec_mask),
+                                 read_operand(base,kb,b,lane,exec_mask),
+                                 read_operand(base,kc,c,lane,exec_mask),mode))return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane))
-            write_v(base,dst,lane,fp_fma(read_operand(base,ka,a,lane,exec_mask),
+            write_v(base,dst,lane,fp_ternary(fn,read_operand(base,ka,a,lane,exec_mask),
                 read_operand(base,kb,b,lane,exec_mask),read_operand(base,kc,c,lane,exec_mask),mode));
         break;
     }
@@ -3861,7 +3928,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     bool floating = op == FLOAT_ALU;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > PACK_F16_RTZ : (!cmp && !valid_vector_alu(f))) ||
+        (floating ? f > FP_OFFSET_I4 : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
@@ -3870,9 +3937,10 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
          (needs_flag && words[base + VCC_DEFINED] != 3u))) return UNDEFINED_INPUT;
     if (floating) {
         for(uint lane=0u;lane<64u;++lane) {
-            if(f<=6u && lane_set(mask,lane) &&
-               (!fp_finite(read_operand(base,ka,a,lane,mask)) ||
-                !fp_finite(read_operand(base,kb,b,lane,mask)))) return UNDEFINED_INPUT;
+            if(lane_set(mask,lane) &&
+               !fp_valid_operands(f,read_operand(base,ka,a,lane,mask),
+                                  read_operand(base,kb,b,lane,mask),imm.x>>12u))
+                return UNDEFINED_INPUT;
         }
     }
     return ADVANCED;
@@ -4203,7 +4271,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 111u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 112u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
