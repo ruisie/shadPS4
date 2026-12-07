@@ -1670,9 +1670,11 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         (!compare && dst >= (vector ? 256u : quad_mask ? 133u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
     if(op==S_ALU&&f==50u) {
-        if(ka!=0u||kb!=0u||b!=0u)return INVALID;
+        if(kb!=0u||b!=0u)return INVALID;
         if(words[base+SCC_DEFINED]==0u)return UNDEFINED_INPUT;
-        if(words[base+SCC]!=0u)write_scalar_word(base,dst,a,mask,valid);
+        if(words[base+SCC]==0u)return ADVANCED;
+        if(!defined_operand(base,ka,a,mask))return UNDEFINED_INPUT;
+        write_scalar_word(base,dst,read_operand(base,ka,a,0u,mask),mask,valid);
         return ADVANCED;
     }
     bool needs_flag = !floating && !compare && (f == 4u || f == 5u || f == 22u);
@@ -1789,15 +1791,20 @@ uvec2 read_mask_source(uint base,uint reg,uvec2 mask) {
 }
 uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm) {
     uint f = imm.x;
-    bool save = f >=12u;
-    if (imm.y!=0u || f>19u || !mask_source_valid(a) || !mask_source_valid(b) ||
+    bool save = f >=12u && f <=19u;
+    if (imm.y!=0u || f>20u || !mask_source_valid(a) || !mask_source_valid(b) ||
+        (f==20u&&b!=130u) ||
         (save ? dst>=127u : !(dst<127u || dst==128u || dst==129u))) return INVALID;
+    if(f==20u) {
+        if(words[base+SCC_DEFINED]==0u)return UNDEFINED_INPUT;
+        if(words[base+SCC]==0u)return ADVANCED;
+    }
     if (!mask_source_defined(base,a) || !mask_source_defined(base,b) ||
         (f==11u && words[base+SCC_DEFINED]==0u)) return UNDEFINED_INPUT;
     uvec2 lhs=read_mask_source(base,a,mask), rhs=save?mask:read_mask_source(base,b,mask);
     uvec2 value=uvec2(0u);
     switch(f) {
-    case 0u: value=lhs; break;
+    case 0u: case 20u: value=lhs; break;
     case 1u: case 12u: value=lhs&rhs; break;
     case 2u: case 13u: value=lhs|rhs; break;
     case 3u: case 14u: value=lhs^rhs; break;
@@ -1820,7 +1827,7 @@ uint step_mask(uint base,uvec2 mask,uvec2 valid,uint dst,uint a,uint b,uvec2 imm
         put_mask(base+VCC,value); words[base+VCC_DEFINED]=3u;
     } else if(dst==129u) put_mask(base+EXEC,value);
     else { write_s(base,dst,value.x); write_s(base,dst+1u,value.y); }
-    if(f!=0u && f!=11u) {
+    if(f!=0u && f!=11u && f!=20u) {
         words[base+SCC]=uint(!empty_mask(value)); words[base+SCC_DEFINED]=1u;
     }
     return ADVANCED;
@@ -4574,7 +4581,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 118u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 119u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
