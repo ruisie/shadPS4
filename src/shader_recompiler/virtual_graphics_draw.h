@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include "shader_recompiler/virtual_image_layout.h"
+#include "shader_recompiler/virtual_workgroup_executor.h"
 #include "shader_recompiler/fragment_clip_replay.h"
 #include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/tessellation_geometry.h"
@@ -329,9 +330,11 @@ public:
                 return false;
             // Compare all shared texels before admitting the new mapping.
             // A stale cache read must not be silently reconciled by a write.
-            if (!flat->VisitOverlap(*prior.flat, [&](auto a, auto b) {
-                    return std::ranges::equal(words.subspan(a.first, a.count),
-                                              prior.words.subspan(b.first, b.count));
+            const auto transfer = Virtual::CoherentImageTransfer::Describe(
+                key.descriptor[1], prior.key.descriptor[1]);
+            if (!transfer || !flat->VisitOverlap(*prior.flat, [&](auto a, auto b) {
+                    return transfer->Equal(words.subspan(a.first, a.count),
+                                           prior.words.subspan(b.first, b.count));
                 }))
                 return false;
         }
@@ -346,6 +349,31 @@ public:
             return m.key == key && m.writable && m.header == header &&
                    m.words.data() == local.data() && m.words.size() == local.size();
         });
+    }
+
+    // Preflight every cross-format destination before any shared draw
+    // storage or unrelated buffer output is changed.
+    bool CanPublishPayload(const Key& key, std::span<const Word> payload, Word header) const {
+        if (!sealed)
+            return false;
+        const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
+            return m.key == key && m.writable && m.header == header &&
+                   m.words.size() - header == payload.size();
+        });
+        if (source == mappings.end())
+            return false;
+        for (const auto& m : mappings) {
+            if (m.key == key || !source->view || !m.view ||
+                source->view->backing != m.view->backing)
+                continue;
+            const auto transfer = Virtual::CoherentImageTransfer::Describe(
+                source->key.descriptor[1], m.key.descriptor[1]);
+            if (!transfer || !source->flat->VisitOverlap(*m.flat, [&](auto a, auto) {
+                    return transfer->Valid(payload.subspan(a.first - header, a.count));
+                }))
+                return false;
+        }
+        return true;
     }
 
     void Publish(const Key& key, std::span<const Word> payload, Word header) const {
@@ -368,11 +396,12 @@ public:
             if (!source->view || !m.view ||
                 source->view->backing != m.view->backing)
                 continue;
+            const auto transfer = Virtual::CoherentImageTransfer::Describe(
+                source->key.descriptor[1], m.key.descriptor[1]);
             (void)source->flat->VisitOverlap(*m.flat, [&](auto a, auto b) {
                 const auto from = payload.subspan(a.first - header, a.count);
                 auto to = m.words.subspan(b.first, b.count);
-                if (from.data() != to.data())
-                    std::ranges::copy(from, to.begin());
+                transfer->CopyValidated(from, to);
                 return true;
             });
         }
@@ -641,6 +670,7 @@ struct ReadOnlyBufferSet {
         struct Alias {
             const Gpu::RawBinding* binding;
             Flat::Descriptor backing;
+            Word format_word;
             Flat view;
             bool writable;
         };
@@ -656,13 +686,13 @@ struct ReadOnlyBufferSet {
             if (!view || !std::ranges::equal(before.first(view->layout.HeaderWords()),
                                              after.first(view->layout.HeaderWords())))
                 return false;
-            const auto backing = Flat::RawBackingDescriptor(key.descriptor);
+            const auto backing = Flat::CoherentBackingDescriptor(key.descriptor);
             const bool writable = b.kind == Kind::ImageWriteLow;
             auto found = std::ranges::find_if(aliases, [&](const auto& alias) {
                 return alias.binding->first == b.first && alias.binding->count == b.count;
             });
             if (found != aliases.end()) {
-                if (found->backing != backing ||
+                if (found->backing != backing || found->format_word != key.descriptor[1] ||
                     found->view.range.base_mip != view->range.base_mip ||
                     found->view.range.base_layer != view->range.base_layer ||
                     found->view.range.layer_count != view->range.layer_count)
@@ -670,7 +700,7 @@ struct ReadOnlyBufferSet {
                 found->writable |= writable;
                 continue;
             }
-            aliases.push_back({&b, backing, *view, writable});
+            aliases.push_back({&b, backing, key.descriptor[1], *view, writable});
         }
         for (std::size_t i = 0; i < aliases.size(); ++i) {
             const auto& a = aliases[i];
@@ -689,13 +719,14 @@ struct ReadOnlyBufferSet {
                 if (a.backing != b.backing)
                     continue;
                 const auto bb = actual.subspan(b.binding->first, b.binding->count);
-                if (!a.view.VisitOverlap(b.view, [&](auto lhs, auto rhs) {
-                        if (!std::ranges::equal(ab.subspan(lhs.first, lhs.count),
-                                                bb.subspan(rhs.first, rhs.count)))
+                const auto transfer = Virtual::CoherentImageTransfer::Describe(
+                    b.format_word, a.format_word);
+                if (!transfer || !a.view.VisitOverlap(b.view, [&](auto lhs, auto rhs) {
+                        const auto source = bb.subspan(rhs.first, rhs.count);
+                        if (!transfer->Equal(source, ab.subspan(lhs.first, lhs.count)))
                             return false;
                         if (!a.writable && b.writable)
-                            std::ranges::copy(bb.subspan(rhs.first, rhs.count),
-                                              expected.begin() + lhs.first);
+                            transfer->CopyValidated(source, std::span{expected}.subspan(lhs.first, lhs.count));
                         return true;
                     }))
                     return false;
@@ -840,9 +871,14 @@ struct ReadOnlyBufferSet {
         if (exact_coherence) {
             for (const auto* surface : surfaces) {
                 const auto key = exact_key(*surface);
-                if (key && !exact_coherence->CanPublish(*key,
-                        storage.subspan(surface->first, surface->count), header(*surface)))
-                    return false;
+                if (key) {
+                    const Word prefix = header(*surface);
+                    if (!exact_coherence->CanPublish(*key,
+                            storage.subspan(surface->first, surface->count), prefix) ||
+                        !exact_coherence->CanPublishPayload(*key,
+                            actual.subspan(surface->first + prefix, surface->count - prefix), prefix))
+                        return false;
+                }
             }
         }
         for (const auto* surface : surfaces) {
