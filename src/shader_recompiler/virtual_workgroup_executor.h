@@ -554,9 +554,10 @@ struct StorageImageFormat {
         const Word number = (descriptor_word1 >> 26u) & 15u;
         const bool plain = data == 1u || data == 2u || data == 3u || data == 5u ||
                            data == 10u || data == 12u;
+        const bool integer = number == 4u || number == 5u;
         const bool packed = (data == 6u && number == 7u) ||
-                            (data == 9u && number == 0u);
-        if (!(packed || (plain && (number == 0u || number == 7u))))
+                            (data == 9u && (number == 0u || integer));
+        if (!(packed || (plain && (number == 0u || number == 7u || integer))))
             return std::nullopt;
         const auto layout = FormattedBufferLayout::Decode(data | (number << 4u), 0);
         if (!layout || (!packed && number == 7u && layout->component_bytes != 2u))
@@ -564,10 +565,20 @@ struct StorageImageFormat {
         return StorageImageFormat{*layout};
     }
 
+    bool Integer() const {
+        return format.number == 4u || format.number == 5u;
+    }
+
+    Word MissingComponent(Word channel) const {
+        return channel == 3 ? (Integer() ? 1u : 0x3f800000u) : 0u;
+    }
+
     std::optional<Word> Canonical(Word value, Word channel) const {
         const auto encoded = format.Encode(value, channel);
         if (!encoded)
             return std::nullopt;
+        if (Integer())
+            return value; // Encode already proved that the exact integer fits.
         if (format.number == 7u)
             return format.packed_format ? FormattedBufferLayout::DecodeUnsignedFloat(
                 *encoded, format.FieldBits(channel)) : Float16::ToQuietFloatBits(*encoded);
@@ -585,7 +596,7 @@ struct StorageImageFormat {
         std::array<Word, 4> raw{}, reencoded{};
         for (Word i = 0; i < bytes.size(); ++i)
             raw[i / 4] |= Word{bytes[i]} << ((i % 4) * 8);
-        std::array<Word, 4> result{0, 0, 0, 0x3f800000u};
+        std::array<Word, 4> result{0, 0, 0, MissingComponent(3)};
         for (Word c = 0; c < format.components; ++c) {
             result[c] = format.Read(raw, 0, c);
             const auto encoded = format.Encode(result[c], c);
@@ -615,7 +626,7 @@ struct StorageImageFormat {
                 return std::nullopt;
         }
         for (Word c = format.components; c < 4; ++c)
-            if (words[c] != (c == 3 ? 0x3f800000u : 0u))
+            if (words[c] != MissingComponent(c))
                 return std::nullopt;
         std::array<std::uint8_t, 16> bytes{};
         for (Word i = 0; i < format.Bytes(); ++i)
