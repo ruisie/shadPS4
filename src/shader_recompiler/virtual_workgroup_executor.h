@@ -1036,21 +1036,19 @@ private:
     static std::span<Word> FindImageStorage(std::span<RawBufferView> resources,
                                             const WaveState& wave, Word sgpr, bool writable) {
         std::span<Word> data;
-        for (auto& lo : resources) {
+        for (std::size_t i = 0; i + 1 < resources.size(); ++i) {
+            const auto& lo = resources[i];
             const bool read_only = lo.kind == ResourceKind::ImageLow;
             if ((!read_only && lo.kind != ResourceKind::ImageWriteLow) ||
                 (writable && read_only) || lo.sgpr != sgpr ||
                 !std::equal(lo.descriptor.begin(), lo.descriptor.end(), wave.sgpr.begin() + sgpr))
                 continue;
+            const auto& hi = resources[i + 1];
             const auto high_kind =
                 read_only ? ResourceKind::ImageHigh : ResourceKind::ImageWriteHigh;
-            const auto hi = std::ranges::find_if(resources, [&](const RawBufferView& entry) {
-                return entry.kind == high_kind && entry.sgpr == sgpr + 4 &&
-                       entry.data.data() == lo.data.data() && entry.data.size() == lo.data.size() &&
-                       std::equal(entry.descriptor.begin(), entry.descriptor.end(),
-                                  wave.sgpr.begin() + sgpr + 4);
-            });
-            if (hi == resources.end())
+            if (hi.kind != high_kind || hi.sgpr != sgpr + 4 ||
+                hi.data.data() != lo.data.data() || hi.data.size() != lo.data.size() ||
+                !std::equal(hi.descriptor.begin(), hi.descriptor.end(), wave.sgpr.begin() + sgpr + 4))
                 continue;
             if (!data.empty() && (data.data() != lo.data.data() || data.size() != lo.data.size()))
                 return {};
