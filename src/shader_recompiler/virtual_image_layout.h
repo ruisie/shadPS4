@@ -20,13 +20,21 @@ struct ImageSnapshotLayout {
     static constexpr U32 Depth = 1u << 29;
     static constexpr U32 MaxLevels = 15;
 
-    enum class Kind : U32 { Image2D, Array2D, Volume, Cube };
+    enum class Kind : U32 { Image2D, Array2D, Volume, Cube, Image1D, Array1D };
 
     U32 width, height, slices;
     Kind kind;
     U32 levels;
     U32 words;
     std::array<U32, MaxLevels> offsets;
+
+    bool Is1D() const {
+        return kind == Kind::Image1D || kind == Kind::Array1D;
+    }
+
+    bool IsArray() const {
+        return kind == Kind::Array2D || kind == Kind::Array1D;
+    }
 
     U32 HeaderWords() const {
         return kind == Kind::Image2D ? 2 : 4;
@@ -61,7 +69,9 @@ struct ImageSnapshotLayout {
 
     bool ValidDimensions() const {
         return width && height && slices && width <= 16384 && height <= 16384 && slices <= 16384 &&
-               kind <= Kind::Cube && (kind != Kind::Image2D || slices == 1) &&
+               kind <= Kind::Array1D &&
+               ((kind != Kind::Image2D && kind != Kind::Image1D) || slices == 1) &&
+               (!Is1D() || height == 1) &&
                (kind != Kind::Cube || (width == height && slices % 6 == 0));
     }
 
