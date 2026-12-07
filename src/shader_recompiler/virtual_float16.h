@@ -213,6 +213,42 @@ constexpr Word Evaluate(Function function, Word a, Word b, Word mode, Word c = 0
     }
 }
 
+// Scale a binary16 significand by an integral power of two without
+// passing through a host floating-point operation. The exponent operand is
+// a signed 16-bit value; all intermediate exponent arithmetic fits int32.
+constexpr Word Ldexp(Word value, Word exponent_bits, Word mode) {
+    value = Flush(value & 0xffffu, mode & 4u);
+    if (!(value & ~Sign) || IsInfinity(value))
+        return value;
+    const int power = static_cast<int>(exponent_bits & 32767u) -
+                      static_cast<int>(exponent_bits & 32768u);
+    const Word field = (value & Infinity) >> 10;
+    Word significand = (value & Fraction) | (field ? Hidden : 0u);
+    int exponent = field ? static_cast<int>(field) : 1;
+    while (significand < Hidden) {
+        significand <<= 1;
+        --exponent;
+    }
+    return RoundPack(value & Sign, exponent + power, significand << 3, mode);
+}
+
+// Compare separate and fused multiply-add candidates. Do not select a
+// rounding model for guest MAD in a case where the results differ.
+constexpr bool UnambiguousMad(Word a, Word b, Word c, Word mode, Word& result) {
+    if (!Admissible(Function::Mul, a, b, mode) ||
+        !Admissible(Function::Fused, a, b, mode, c))
+        return false;
+    const Word product = Evaluate(Function::Mul, a, b, mode);
+    if (!Admissible(Function::Add, product, c, mode))
+        return false;
+    const Word separate = Evaluate(Function::Add, product, c, mode);
+    const Word fused = Evaluate(Function::Fused, a, b, mode, c);
+    if (separate != fused)
+        return false;
+    result = separate;
+    return true;
+}
+
 constexpr Word ToFloatBits(Word half) {
     const Word sign = (half & 0x8000u) << 16;
     const Word exponent = (half >> 10) & 31u;
