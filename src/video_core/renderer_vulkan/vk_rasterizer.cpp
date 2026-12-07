@@ -28,6 +28,8 @@
 #include "video_core/host_shaders/virtual_color16_samples_comp.h"
 #include "video_core/host_shaders/virtual_color32_samples_comp.h"
 #include "video_core/host_shaders/virtual_color_packed_samples_comp.h"
+#include "video_core/host_shaders/virtual_color_raw8_samples_comp.h"
+#include "video_core/host_shaders/virtual_color_raw16_samples_comp.h"
 #include "video_core/host_shaders/virtual_color_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth16_samples_comp.h"
 #include "video_core/host_shaders/virtual_depth16_write_frag.h"
@@ -1762,19 +1764,24 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto color_layout = F::ColorAttachmentLayout::Describe(target.format, channels);
         if (!color_layout || AmdGpu::NumComponents(AmdGpu::DataFormat(cb.info.format)) != channels)
             return false;
-        const u32 bytes_per_pixel = color_layout->bytes_per_pixel;
-        // The current multisample kernels transfer 32/64/128-bit RGBA
-        // values. Narrow views require separate storage image kernels.
-        if (multisampled && channels != 4)
-            return false;
+        const u32 texel_bytes = color_layout->bytes_per_pixel;
+        // Use a dword per narrow multisample texel to avoid sharing SSBO
+        // words across invocations. Single-sample copies stay tightly packed.
+        const u32 bytes_per_pixel = multisampled ? std::max(4u, texel_bytes) : texel_bytes;
         auto sample_view_format = desc.info.pixel_format;
         if (multisampled) {
-            if (bytes_per_pixel == 8 && !instance.IsStorageImageExtendedFormatsSupported())
+            if ((texel_bytes < 4 || texel_bytes == 8) &&
+                !instance.IsStorageImageExtendedFormatsSupported())
                 return false;
             if (desc.info.pixel_format != vk::Format::eR8G8B8A8Unorm) {
-                sample_view_format = bytes_per_pixel == 16 ? vk::Format::eR32G32B32A32Uint
-                                     : bytes_per_pixel == 8 ? vk::Format::eR16G16B16A16Uint
-                                                            : vk::Format::eR32Uint;
+                switch (texel_bytes) {
+                case 1: sample_view_format = vk::Format::eR8Uint; break;
+                case 2: sample_view_format = vk::Format::eR16Uint; break;
+                case 4: sample_view_format = vk::Format::eR32Uint; break;
+                case 8: sample_view_format = vk::Format::eR16G16B16A16Uint; break;
+                case 16: sample_view_format = vk::Format::eR32G32B32A32Uint; break;
+                default: return false;
+                }
             }
             if (!instance.IsFormatSupported(sample_view_format,
                                             vk::FormatFeatureFlagBits2::eStorageImage))
@@ -3359,6 +3366,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 case vk::Format::eR32G32B32A32Uint:
                     module = VIRTUAL_COLOR32_SAMPLES_COMP;
                     break;
+                case vk::Format::eR8Uint:
+                    module = VIRTUAL_COLOR_RAW8_SAMPLES_COMP;
+                    break;
+                case vk::Format::eR16Uint:
+                    module = VIRTUAL_COLOR_RAW16_SAMPLES_COMP;
+                    break;
                 case vk::Format::eR32Uint:
                     module = VIRTUAL_COLOR_PACKED_SAMPLES_COMP;
                     break;
@@ -3462,7 +3475,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     std::memcpy(&sample.depth, src, sizeof(u32));
                 }
             } else {
-                const auto color = plane.color_layout.Decode({src, plane.bytes_per_pixel});
+                const auto color = plane.color_layout.Decode({src, plane.color_layout.bytes_per_pixel});
                 if (!color)
                     return false;
                 sample.colors[plane.target] = *color;
@@ -3570,7 +3583,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     std::memcpy(dst, &sample.depth, sizeof(u32));
                 }
             } else if (!plane.color_layout.Encode(sample.colors[plane.target],
-                                                  {dst, plane.bytes_per_pixel})) {
+                                                  {dst, plane.color_layout.bytes_per_pixel})) {
                 return false;
             }
         }
