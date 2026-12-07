@@ -3137,6 +3137,68 @@ static void TestIntegerMerger(Device& device,Vulkan::VirtualFragmentMerger& gpu)
     for(Word i=0;i<actual.size();++i)assert(actual[i].colors==initial[i].colors);
 }
 
+// Every workgroup has private scalar/vector/LDS state but shares a single
+// immutable image snapshot table. Verify both complete and faulted batches.
+static void TestParallelReadOnlyResources(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word groups = 6, invocations = 65;
+    const Instruction code[] = {
+        {Op::ImageLoad2D, 4, 0, 0, 1}, {Op::Halt}};
+    const Word storage[] = {2, 1, 10, 0, 0, 1, 20, 0, 0, 1,
+                            2, 1, 30, 0, 0, 1, 40, 0, 0, 1};
+    std::vector<Gpu::RawBinding> bindings{
+        {{1,2,3,4},0,10,0,ResourceKind::ImageLow},
+        {{5,6,7,8},0,10,4,ResourceKind::ImageHigh},
+        {{9,10,11,12},10,10,0,ResourceKind::ImageLow},
+        {{13,14,15,16},10,10,4,ResourceKind::ImageHigh}};
+    const Word stride = Gpu::GroupWords(invocations, 0);
+    for (bool fault : {false, true}) {
+        std::vector<Word> initial;
+        for (Word g = 0; g < groups; ++g) {
+            WorkgroupState group(invocations, 0);
+            for (Word w = 0; w < group.Waves().size(); ++w) {
+                auto& wave = group.Waves()[w];
+                for (Word k = 0; k < 8; ++k)
+                    wave.SetScalar(k, k + 1 + 8 * (g % 2));
+                if (fault && g == 3 && w == 1)
+                    wave.SetScalar(7, 99);
+                for (Word lane = 0; lane < Width; ++lane) {
+                    if (!(wave.valid & LaneBit(lane)))
+                        continue;
+                    wave.SetVector(0, lane, (lane + g) % 2);
+                    wave.SetVector(1, lane, 0);
+                }
+            }
+            auto packed = Gpu::PackWorkgroup(invocations, group, Status::Advanced);
+            assert(packed.size() == stride);
+            initial.insert(initial.end(), packed.begin(), packed.end());
+        }
+        assert(Gpu::AppendRawBuffers(initial, bindings, storage));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        device.Execute(vm, {Gpu::AbiVersion, groups, invocations, 0, std::size(code),
+                            16, std::size(storage), Gpu::ParallelReadOnlyGroups,
+                            static_cast<Word>(bindings.size()), 0, Word(fault)});
+        const std::span<const Word> output{state.mapped, initial.size()};
+        assert(std::equal(initial.begin() + groups * stride, initial.end(),
+                          output.begin() + groups * stride));
+        for (Word g = 0; g < groups; ++g) {
+            auto group = output.subspan(g * stride, stride);
+            if (fault && g == 3) {
+                assert(group[0] == Word(Status::ResourceUnavailable));
+                const auto wave = Gpu::ResourceFaultWave(group, invocations);
+                assert(!wave.empty() && wave[Gpu::Sgpr + 7] == 99);
+                continue;
+            }
+            assert(group[0] == Word(Status::Halted));
+            for (Word lane = 0; lane < invocations; ++lane) {
+                const Word offset = Gpu::HeaderWords + lane / Width * Gpu::WaveWords;
+                const Word expected = 10 + (g % 2) * 20 + ((lane + g) % 2) * 10;
+                assert(group[offset + Gpu::Vgpr + 4 * Width + lane % Width] == expected);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     const bool dedicated_draw_kernel = argc == 13;
     const int attachment_argc = dedicated_draw_kernel ? 12 : argc;
@@ -3163,6 +3225,7 @@ int main(int argc, char** argv) {
     }
     Vulkan::VirtualWaveReference vm;
     Check(vm.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, spirv));
+    TestParallelReadOnlyResources(device, vm);
     Vulkan::VirtualFragmentRaster raster;
     Check(raster.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, raster_spirv));
     TestRaster(device, raster);
