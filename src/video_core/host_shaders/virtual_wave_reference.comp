@@ -709,8 +709,45 @@ uint normalize_buffer_component(uint magnitude, uint maximum) {
     return ((exponent - 1u) << 23u) + fraction;
 }
 
+uint formatted_field_bits(uint packed_format,uint component_bytes,uint channel) {
+    switch(packed_format) {
+    case 6u:return channel==2u?10u:11u;
+    case 7u:return channel==0u?10u:11u;
+    case 8u:return channel==0u?2u:10u;
+    case 9u:return channel==3u?2u:10u;
+    default:return component_bytes*8u;
+    }
+}
+uint formatted_field_shift(uint packed_format,uint component_bytes,uint channel) {
+    uint shift=0u;
+    for(uint k=0u;k<channel;++k)
+        shift+=formatted_field_bits(packed_format,component_bytes,k);
+    return shift;
+}
+uint formatted_field_mask(uint bits) {
+    return bits==32u?0xffffffffu:(1u<<bits)-1u;
+}
+bool encode_unsigned_float_field(uint value,uint bits,out uint encoded) {
+    uint magnitude=value&0x7fffffffu;
+    encoded=0u;
+    if(magnitude==0u)return true;
+    if((value&0x80000000u)!=0u||magnitude>=0x7f800000u)return false;
+    uint mantissa=bits-5u,exponent=(magnitude>>23u)&255u;
+    if(exponent==0u)return true;
+    if(exponent>=143u)return false;
+    uint shift=23u-mantissa+(exponent<113u?113u-exponent:0u);
+    if(shift>=32u)return true;
+    uint sig=(magnitude&0x7fffffu)|0x800000u;
+    uint quotient=sig>>shift,remainder=sig&((1u<<shift)-1u);
+    uint midpoint=1u<<(shift-1u);
+    uint rounded=quotient+uint(remainder>midpoint||
+                              (remainder==midpoint&&(quotient&1u)!=0u));
+    encoded=exponent>=113u?((exponent-113u)<<mantissa)+rounded:rounded;
+    return encoded<(31u<<mantissa);
+}
 uint read_formatted_buffer(uint first, uint address, uint channel, uint component_bytes,
-                           uint components, uint number, uint swizzle, bool typed) {
+                           uint components, uint number, uint swizzle, bool typed,
+                           uint packed_format) {
     uint select = typed ? 4u + channel : (swizzle >> (channel * 3u)) & 7u;
     if (select == 3u) select = components == 1u ? 4u : 0u;
     if (select < 4u) {
@@ -719,13 +756,15 @@ uint read_formatted_buffer(uint first, uint address, uint channel, uint componen
     }
     uint component = typed ? select - 4u : (select - 4u) % components;
     if (component >= components) return 0u;
-    uint at = address + component * component_bytes;
+    uint at = packed_format!=0u?address:address+component*component_bytes;
     uint raw = words[buffer_data + first + at / 4u];
-    if (component_bytes == 4u) return raw;
-    uint bits = component_bytes * 8u;
-    uint mask = (1u << bits) - 1u;
-    uint value = (raw >> ((at & 3u) * 8u)) & mask;
-    if (number == 7u) return fp16_to_fp32(value);
+    uint bits=formatted_field_bits(packed_format,component_bytes,component);
+    if (bits == 32u) return raw;
+    uint mask=formatted_field_mask(bits);
+    uint shift=packed_format!=0u?formatted_field_shift(packed_format,component_bytes,component):
+                                  (at&3u)*8u;
+    uint value=(raw>>shift)&mask;
+    if(number==7u)return fp16_to_fp32(packed_format!=0u?value<<(15u-bits):value);
     bool negative = (number == 1u || number == 5u) && (value & (1u << (bits - 1u))) != 0u;
     if (number == 4u || number == 5u) return negative ? value | ~mask : value;
     uint maximum = number == 0u ? mask : mask >> 1u;
@@ -772,13 +811,15 @@ uint encode_normalized_magnitude(uint bits, uint maximum) {
                            (remainder == halfway && (sticky || (quotient & 1u) != 0u)));
 }
 
-bool encode_formatted_component(uint value, uint component_bytes, uint number, out uint encoded) {
-    if (component_bytes == 4u) {
+bool encode_formatted_component(uint value,uint component_bytes,uint number,
+                                uint packed_format,uint channel,out uint encoded) {
+    uint bits=formatted_field_bits(packed_format,component_bytes,channel);
+    if(packed_format!=0u&&number==7u)return encode_unsigned_float_field(value,bits,encoded);
+    if (bits == 32u) {
         encoded = value;
         return true;
     }
-    uint bits = component_bytes * 8u;
-    uint mask = (1u << bits) - 1u;
+    uint mask=formatted_field_mask(bits);
     if (number == 4u) {
         encoded = value & mask;
         return encoded == value;
@@ -806,7 +847,14 @@ bool encode_formatted_component(uint value, uint component_bytes, uint number, o
 }
 
 void write_formatted_component(uint first, uint address, uint channel,
-                               uint component_bytes, uint value) {
+                               uint component_bytes, uint packed_format,uint value) {
+    if(packed_format!=0u) {
+        uint target=buffer_data+first+address/4u;
+        uint shift=formatted_field_shift(packed_format,component_bytes,channel);
+        uint mask=formatted_field_mask(formatted_field_bits(packed_format,component_bytes,channel));
+        words[target]=(words[target]&~(mask<<shift))|((value&mask)<<shift);
+        return;
+    }
     uint at = address + channel * component_bytes;
     uint target = buffer_data + first + at / 4u;
     if (component_bytes == 4u) {
@@ -860,7 +908,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         return ADVANCED;
     }
     uint component_bytes = subword ? transfer_width : 4u;
-    uint components = width, number = 0u, swizzle = 0u;
+    uint components = width, number = 0u, swizzle = 0u, packed_format=0u;
     bool typed = false;
     if (formatted) {
         uint descriptor = words[selected + 3u];
@@ -870,14 +918,24 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         swizzle = descriptor & 4095u;
         const uint sizes[16] = uint[16](0u,1u,2u,1u,4u,2u,0u,0u,0u,0u,1u,4u,2u,4u,4u,0u);
         const uint counts[16] = uint[16](0u,1u,1u,2u,1u,2u,0u,0u,0u,0u,4u,2u,4u,3u,4u,0u);
-        component_bytes = sizes[format];
-        components = counts[format];
-        if (component_bytes == 0u || (!typed && format_encoding != 0u) ||
-            (number != 4u && number != 5u && !(number == 7u && component_bytes >= 2u) &&
-             !(number <= 1u && component_bytes <= 2u))) return INVALID;
+        if(!typed&&format_encoding!=0u)return INVALID;
+        if(format>=6u&&format<=9u) {
+            bool floating=format<=7u;
+            if(floating?number!=7u:(number!=0u&&number!=1u&&number!=4u&&number!=5u))
+                return INVALID;
+            packed_format=format;
+            component_bytes=4u;
+            components=floating?3u:4u;
+        } else {
+            component_bytes = sizes[format];
+            components = counts[format];
+            if (component_bytes == 0u ||
+                (number != 4u && number != 5u && !(number == 7u && component_bytes >= 2u) &&
+                 !(number <= 1u && component_bytes <= 2u))) return INVALID;
+        }
         if (store && !formatted_store_supported(width, components, swizzle, typed)) return INVALID;
     }
-    uint bytes = components * component_bytes;
+    uint bytes = packed_format!=0u?4u:components*component_bytes;
     if ((imm.x & BUFFER_INDEXED) != 0u
             ? stride == 0u || stride % component_bytes != 0u || (imm.x & 4095u) + bytes > stride
             : stride != 0u) return INVALID;
@@ -912,12 +970,12 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
             if (store && formatted) {
                 uint encoded;
                 if (!encode_formatted_component(read_v(base, dst + k, lane), component_bytes,
-                                                number, encoded)) return INVALID;
+                                                number,packed_format,k,encoded)) return INVALID;
                 values[lane * 4u + k] = encoded;
             } else {
                 values[lane * 4u + k] = store ? read_v(base, dst + k, lane) & value_mask
                     : formatted ? read_formatted_buffer(first, address, k, component_bytes,
-                                                        components, number, swizzle, typed)
+                                                        components, number, swizzle, typed,packed_format)
                                 : words[buffer_data + first + address / 4u + k];
             }
         }
@@ -927,7 +985,8 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         for(uint other=0u;other<lane;++other) {
             if(!lane_set(mask,other))continue;
             for(uint k=0u;k<width;++k)for(uint j=0u;j<width;++j)
-                if (addresses[lane] + k * component_bytes == addresses[other] + j * component_bytes &&
+                if ((packed_format!=0u?(addresses[lane]==addresses[other]&&k==j):
+                        addresses[lane]+k*component_bytes==addresses[other]+j*component_bytes) &&
                     values[lane * 4u + k] != values[other * 4u + j])
                     return CONFLICTING_WRITES;
         }
@@ -943,7 +1002,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         }
         for(uint k=0u;k<width;++k) {
             if (store && formatted)
-                write_formatted_component(first, address, k, component_bytes, values[lane * 4u + k]);
+                write_formatted_component(first,address,k,component_bytes,packed_format,values[lane*4u+k]);
             else if(store)words[target+k]=values[lane*4u+k];
             else write_v(base,dst+k,lane,values[lane*4u+k]);
         }
