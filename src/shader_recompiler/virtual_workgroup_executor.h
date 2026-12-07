@@ -244,6 +244,8 @@ struct RawBufferView {
     bool scalar_readable{};
     Word gds_group{};
     bool read_only{};
+    // The renderer proved a flat, raw representation of a shared physical image.
+    bool image_alias{};
 };
 
 struct BufferAddress {
@@ -1224,8 +1226,10 @@ private:
     }
 
     static std::span<Word> FindImageStorage(std::span<RawBufferView> resources,
-                                            const WaveState& wave, Word sgpr, bool writable) {
+                                            const WaveState& wave, Word sgpr, bool writable,
+                                            bool* image_alias = nullptr) {
         std::span<Word> data;
+        bool coherent = false;
         for (std::size_t i = 0; i + 1 < resources.size(); ++i) {
             const auto& lo = resources[i];
             const bool read_only = lo.kind == ResourceKind::ImageLow;
@@ -1236,15 +1240,85 @@ private:
             const auto& hi = resources[i + 1];
             const auto high_kind =
                 read_only ? ResourceKind::ImageHigh : ResourceKind::ImageWriteHigh;
-            if (hi.kind != high_kind || hi.sgpr != sgpr + 4 ||
+            if (hi.kind != high_kind || hi.sgpr != sgpr + 4 || hi.image_alias != lo.image_alias ||
                 hi.data.data() != lo.data.data() || hi.data.size() != lo.data.size() ||
                 !std::equal(hi.descriptor.begin(), hi.descriptor.end(), wave.sgpr.begin() + sgpr + 4))
                 continue;
-            if (!data.empty() && (data.data() != lo.data.data() || data.size() != lo.data.size()))
+            if (!data.empty() && (data.data() != lo.data.data() || data.size() != lo.data.size() ||
+                                  coherent != lo.image_alias))
                 return {};
             data = lo.data;
+            coherent = lo.image_alias;
         }
+        if (image_alias)
+            *image_alias = coherent;
         return data;
+    }
+
+    struct ImageAliasTarget {
+        std::span<Word> words;
+        FlatImageSnapshot snapshot;
+    };
+
+    static std::optional<std::vector<ImageAliasTarget>> ImageAliasTargets(
+        std::span<RawBufferView> resources, std::span<Word> source,
+        const FlatImageSnapshot::Descriptor& descriptor) {
+        const auto backing = FlatImageSnapshot::BackingDescriptor(descriptor);
+        const auto source_view = FlatImageSnapshot::FromDescriptor(descriptor, source);
+        if (!source_view)
+            return std::nullopt;
+        std::vector<ImageAliasTarget> targets;
+        for (std::size_t i = 0; i + 1 < resources.size(); ++i) {
+            const auto& lo = resources[i];
+            if (!lo.image_alias || (lo.kind != ResourceKind::ImageLow &&
+                                    lo.kind != ResourceKind::ImageWriteLow))
+                continue;
+            const auto& hi = resources[i + 1];
+            FlatImageSnapshot::Descriptor candidate{};
+            std::ranges::copy(lo.descriptor, candidate.begin());
+            std::ranges::copy(hi.descriptor, candidate.begin() + 4);
+            if (FlatImageSnapshot::BackingDescriptor(candidate) != backing)
+                continue;
+            const auto high_kind = lo.kind == ResourceKind::ImageLow
+                                      ? ResourceKind::ImageHigh : ResourceKind::ImageWriteHigh;
+            if (hi.kind != high_kind || !hi.image_alias || hi.sgpr != lo.sgpr + 4 ||
+                hi.data.data() != lo.data.data() || hi.data.size() != lo.data.size())
+                return std::nullopt;
+            const auto target = FlatImageSnapshot::FromDescriptor(candidate, lo.data);
+            if (!target)
+                return std::nullopt;
+            if (lo.data.data() == source.data()) {
+                if (lo.data.size() != source.size() || candidate != descriptor)
+                    return std::nullopt;
+                continue;
+            }
+            const auto overlaps_host = [](std::span<Word> a, std::span<Word> b) {
+                const auto x = reinterpret_cast<std::uintptr_t>(a.data());
+                const auto y = reinterpret_cast<std::uintptr_t>(b.data());
+                return x <= y ? y - x < a.size_bytes() : x - y < b.size_bytes();
+            };
+            if (overlaps_host(source, lo.data))
+                return std::nullopt;
+            bool duplicate = false;
+            for (const auto& peer : targets) {
+                if (peer.words.data() == lo.data.data() && peer.words.size() == lo.data.size()) {
+                    if (peer.snapshot.range.base_mip != target->range.base_mip ||
+                        peer.snapshot.range.base_layer != target->range.base_layer ||
+                        peer.snapshot.range.layer_count != target->range.layer_count)
+                        return std::nullopt;
+                    duplicate = true;
+                } else if (overlaps_host(peer.words, lo.data)) {
+                    return std::nullopt;
+                }
+            }
+            if (duplicate)
+                continue;
+            if (!source_view->VisitOverlap(*target, [](auto, auto) { return true; }))
+                return std::nullopt;
+            if (source_view->range.Overlaps(target->range))
+                targets.push_back({lo.data, *target});
+        }
+        return targets;
     }
 
     static Status StepImageWrite(WaveState& wave, const Instruction& inst,
@@ -1279,7 +1353,8 @@ private:
             if (!wave.scalar_defined[inst.b + k])
                 return Status::UndefinedInput;
         }
-        auto data = FindImageStorage(resources, wave, inst.b, true);
+        bool image_alias = false;
+        auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias);
         const auto layout = ImageSnapshotLayout::Decode(data);
         using Kind = ImageSnapshotLayout::Kind;
         if (!layout || (data[0] & (ImageSnapshotDepth | ImageSnapshotInteger)) ||
@@ -1296,6 +1371,7 @@ private:
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
         std::array<Word, Width> offsets{};
+        std::array<std::array<Word, 4>, Width> coordinates{};
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
@@ -1309,6 +1385,7 @@ private:
             if (!offset)
                 return Status::MemoryFault;
             offsets[lane] = *offset;
+            coordinates[lane] = {mip, x, y, layer};
             for (Word k = 0; k < count; ++k)
                 values[lane][k] = wave.vgpr[inst.dst + k][lane];
             if (atomic && !FloatAtomicAdmissible(fn,data[*offset],values[lane][0]))
@@ -1318,6 +1395,36 @@ private:
                     if ((active & LaneBit(other)) && offsets[other] == offsets[lane] &&
                         values[other] != values[lane])
                         return Status::ConflictingWrites;
+            }
+        }
+        // Plan every target offset and verify the current shared texels
+        // before mutating the source. A malformed alias cannot leave a
+        // partially executed instruction or a partially updated VGPR.
+        struct Publication {
+            std::span<Word> words;
+            std::array<std::optional<Word>, Width> offsets{};
+        };
+        std::vector<Publication> publications;
+        if (image_alias) {
+            FlatImageSnapshot::Descriptor descriptor{};
+            std::copy_n(wave.sgpr.begin() + inst.b, 8, descriptor.begin());
+            const auto source = FlatImageSnapshot::FromDescriptor(descriptor, data);
+            const auto targets = ImageAliasTargets(resources, data, descriptor);
+            if (!source || !targets)
+                return Status::MemoryFault;
+            for (const auto& target : *targets) {
+                Publication pub{target.words};
+                for (Word lane = 0; lane < Width; ++lane) {
+                    if (!(active & LaneBit(lane)))
+                        continue;
+                    const auto& c = coordinates[lane];
+                    pub.offsets[lane] = source->MapTexel(target.snapshot, c[0], c[1], c[2], c[3]);
+                    if (const auto at = pub.offsets[lane]; at &&
+                        !std::ranges::equal(data.subspan(offsets[lane], 4),
+                                            target.words.subspan(*at, 4)))
+                        return Status::MemoryFault;
+                }
+                publications.push_back(std::move(pub));
             }
         }
         for (Word lane = 0; lane < Width; ++lane) {
@@ -1332,6 +1439,10 @@ private:
             } else {
                 for (Word k = 0; k < count; ++k)
                     data[offset + k] = values[lane][k];
+            }
+            for (const auto& pub : publications) {
+                if (const auto at = pub.offsets[lane])
+                    std::ranges::copy(data.subspan(offset, 4), pub.words.begin() + *at);
             }
         }
         ++wave.pc;
