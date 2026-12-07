@@ -44,6 +44,9 @@ enum class Function : Word {
     Reciprocal,
     Sqrt,
     ReciprocalSqrt,
+    LegacyMul,
+    LegacyMin,
+    LegacyMax,
 };
 static_assert(static_cast<Word>(Function::I32ToF32) == 7);
 static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
@@ -412,10 +415,22 @@ constexpr Word FractionalPart(Word a, Word mode) {
 }
 // Floating VOP3 modifiers are applied in guest order. Integer-valued
 // sources and results must not be reinterpreted as binary32.
+constexpr bool LegacyZero(Word value, Word mode) {
+    return (FlushInput(value, mode) & ~Sign) == 0;
+}
+constexpr Word LegacyMultiply(Word a, Word b, Word mode) {
+    if (LegacyZero(a, mode) || LegacyZero(b, mode))
+        return 0;
+    return Mul(FlushInput(a, mode), FlushInput(b, mode), mode);
+}
+constexpr bool LegacyMultiplyAdmissible(Word a, Word b, Word mode) {
+    return LegacyZero(a, mode) || LegacyZero(b, mode) || (Finite(a) && Finite(b));
+}
 constexpr bool HasFloatResult(Function f) {
     return f <= Function::RoundEven ||
            (f >= Function::Min && f <= Function::Fract) ||
-           f == Function::FrexpMantissa || f == Function::Ldexp || Approximation(f);
+           f == Function::FrexpMantissa || f == Function::Ldexp || Approximation(f) ||
+           (f >= Function::LegacyMul && f <= Function::LegacyMax);
 }
 constexpr Word ModifyInput(Word bits, Word modifier) {
     if (modifier & 1u)
@@ -446,6 +461,9 @@ constexpr bool ValidModifiers(Function f, Word modifiers) {
 }
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
     if (Approximation(f)) return ApproximationAdmissible(f, a, mode);
+    if (f == Function::LegacyMul) return LegacyMultiplyAdmissible(a,b,mode);
+    if (f == Function::LegacyMin || f == Function::LegacyMax)
+        return !IsNan(b); // NaN result payload and clamp behavior remain unverified.
     if (IsConversion(f) || f == Function::OffsetI4ToF32)
         return true;
     if (f == Function::Min || f == Function::Max)
@@ -463,10 +481,13 @@ constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
     }
     return Finite(a) && Finite(b);
 }
-enum class Ternary : Word { Fused, MultiplyAdd, Min3, Max3, Median3 };
+enum class Ternary : Word { Fused, MultiplyAdd, Min3, Max3, Median3, LegacyMultiplyAdd };
 constexpr bool ValidTernary(Ternary f, Word a, Word b, Word c, Word mode) {
     if (f == Ternary::Min3 || f == Ternary::Max3 || f == Ternary::Median3)
         return !IsNan(a) && !IsNan(b) && !IsNan(c);
+    if (f == Ternary::LegacyMultiplyAdd)
+        return Finite(c) && LegacyMultiplyAdmissible(a,b,mode) &&
+               Finite(LegacyMultiply(a,b,mode));
     if (!Finite(a) || !Finite(b) || !Finite(c))
         return false;
     if (f == Ternary::MultiplyAdd)
@@ -477,6 +498,8 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
     switch (f) {
     case Ternary::Fused:
         return Fma(a, b, c, mode);
+    case Ternary::LegacyMultiplyAdd:
+        return Add(FlushInput(LegacyMultiply(a,b,mode),mode),FlushInput(c,mode),mode);
     case Ternary::MultiplyAdd: {
         const Word product = Mul(FlushInput(a, mode), FlushInput(b, mode), mode);
         return Add(FlushInput(product, mode), FlushInput(c, mode), mode);
@@ -503,6 +526,10 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
     if (Approximation(f)) return EvalApproximation(f, a, mode);
+    if (f == Function::LegacyMul) return LegacyMultiply(a,b,mode);
+    if (f == Function::LegacyMin || f == Function::LegacyMax)
+        return IsNan(a) ? FlushOutput(FlushInput(b,mode),mode) :
+               SelectMinMax(a,b,f == Function::LegacyMax,mode);
     // GCN 1.0/1.1 preserves half denormals in these conversions. The
     // single-value narrowing conversion takes the FP32 rounding direction.
     if (f == Function::F32ToF16)
