@@ -31,6 +31,15 @@ enum class Function : Word {
     F32ToF16,
     F16ToF32,
     PackF16Rtz,
+    Min,
+    Max,
+    Fract,
+    FrexpExponent,
+    FrexpMantissa,
+    Ldexp,
+    FloorToI32,
+    RoundPlusHalfToI32,
+    OffsetI4ToF32,
 };
 static_assert(static_cast<Word>(Function::I32ToF32) == 7);
 static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
@@ -232,6 +241,112 @@ constexpr Word RoundIntegral(Function f, Word value) {
     return sign | (truncated + (nearest || (away && remainder) ? unit : 0u));
 }
 
+// Ordered binary32 keys are monotonic across finite values and infinities.
+// Signed zero has a stable ordering for min/max; NaN selection remains
+// outside this candidate profile until the guest's IEEE mode is measured.
+constexpr Word OrderedKey(Word value) {
+    return value & Sign ? ~value : value ^ Sign;
+}
+constexpr bool IsNan(Word value) {
+    return (value & ~Sign) > Infinity;
+}
+constexpr Word FlushOutput(Word value, Word mode) {
+    return !(mode & 8u) && !(value & Infinity) ? value & Sign : value;
+}
+constexpr Word SelectMinMax(Word a, Word b, bool maximum, Word mode) {
+    a = FlushInput(a, mode);
+    b = FlushInput(b, mode);
+    const bool less = OrderedKey(a) < OrderedKey(b);
+    return FlushOutput((less != maximum) ? a : b, mode);
+}
+constexpr Word FrexpExponent(Word a, Word mode) {
+    const auto n = Normalize(FlushInput(a, mode));
+    return n.sig ? static_cast<Word>(n.exp - 126) : 0u;
+}
+constexpr Word FrexpMantissa(Word a, Word mode) {
+    a = FlushInput(a, mode);
+    const auto n = Normalize(a);
+    return n.sig ? (a & Sign) | (126u << 23) | (n.sig & Fraction) : a & Sign;
+}
+constexpr Word Scale(Word a, Word exponent, Word mode) {
+    a = FlushInput(a, mode);
+    const auto n = Normalize(a);
+    if (!n.sig)
+        return a & Sign;
+    // Bound the integer exponent before adding it, avoiding overflow and
+    // keeping RoundPack's sticky shift within its defined integer domain.
+    const auto signed_exponent = static_cast<std::int32_t>(
+        exponent <= 0x7fffffffu ? static_cast<std::int64_t>(exponent)
+                                : static_cast<std::int64_t>(exponent) - 0x100000000ll);
+    const int scale = signed_exponent > 512 ? 512 :
+                      signed_exponent < -512 ? -512 : signed_exponent;
+    return RoundPack(a & Sign, n.exp + scale, n.sig << 3, mode);
+}
+constexpr Word FractionalPart(Word a, Word mode) {
+    a = FlushInput(a, mode);
+    // Integral inputs, including signed zero, have a positive zero
+    // fractional part. For negative nonintegers the floor is below a.
+    const Word floor = RoundIntegral(Function::Floor, a);
+    if ((floor & ~Sign) == (a & ~Sign) && ((floor ^ a) & Sign) == 0)
+        return 0;
+    return Add(a, floor ^ Sign, mode);
+}
+constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
+    if (IsConversion(f) || f == Function::OffsetI4ToF32)
+        return true;
+    if (f == Function::Min || f == Function::Max)
+        return !IsNan(a) && !IsNan(b);
+    if (f == Function::Ldexp)
+        return Finite(a);
+    if (f == Function::RoundPlusHalfToI32 || f == Function::FloorToI32) {
+        // Only finite values with defined signed conversion are admitted.
+        // Keep the integer saturation/exception profile of CVT_I32 separate.
+        if (!Finite(a))
+            return false;
+        a = FlushInput(a, mode);
+        const Word magnitude = a & ~Sign;
+        return magnitude < 0x4f000000u || a == 0xcf000000u;
+    }
+    return Finite(a) && Finite(b);
+}
+enum class Ternary : Word { Fused, MultiplyAdd, Min3, Max3, Median3 };
+constexpr bool ValidTernary(Ternary f, Word a, Word b, Word c, Word mode) {
+    if (f == Ternary::Min3 || f == Ternary::Max3 || f == Ternary::Median3)
+        return !IsNan(a) && !IsNan(b) && !IsNan(c);
+    if (!Finite(a) || !Finite(b) || !Finite(c))
+        return false;
+    if (f == Ternary::MultiplyAdd)
+        return Finite(Mul(FlushInput(a, mode), FlushInput(b, mode), mode));
+    return f == Ternary::Fused;
+}
+constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
+    switch (f) {
+    case Ternary::Fused:
+        return Fma(a, b, c, mode);
+    case Ternary::MultiplyAdd: {
+        const Word product = Mul(FlushInput(a, mode), FlushInput(b, mode), mode);
+        return Add(FlushInput(product, mode), FlushInput(c, mode), mode);
+    }
+    case Ternary::Min3:
+    case Ternary::Max3:
+    case Ternary::Median3: {
+        // Sort inputs before flushing results so a subnormal intermediate
+        // is not converted to zero before it is compared with the third.
+        a = FlushInput(a, mode);
+        b = FlushInput(b, mode);
+        c = FlushInput(c, mode);
+        if (OrderedKey(b) < OrderedKey(a))
+            std::swap(a, b);
+        if (OrderedKey(c) < OrderedKey(b))
+            std::swap(b, c);
+        if (OrderedKey(b) < OrderedKey(a))
+            std::swap(a, b);
+        return FlushOutput(f == Ternary::Min3 ? a : f == Ternary::Max3 ? c : b, mode);
+    }
+    }
+    return 0;
+}
+
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
     // GCN 1.0/1.1 preserves half denormals in these conversions. The
     // single-value narrowing conversion takes the FP32 rounding direction.
@@ -247,7 +362,28 @@ constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
         return IntegerConversion::ToFloat(a, f == Function::I32ToF32, mode);
     if (f == Function::F32ToI32 || f == Function::F32ToU32)
         return IntegerConversion::FromFloat(a, f == Function::F32ToI32);
-    if (f >= Function::Byte0ToF32)
+    if (f == Function::OffsetI4ToF32) {
+        const Word nibble = a & 15u;
+        return Scale(IntegerConversion::ToFloat((nibble ^ 8u) - 8u, true, 0),
+                     0xfffffffcu, 12);
+    }
+    if (f == Function::Min || f == Function::Max)
+        return SelectMinMax(a, b, f == Function::Max, mode);
+    if (f == Function::Fract)
+        return FractionalPart(a, mode);
+    if (f == Function::FrexpExponent)
+        return FrexpExponent(a, mode);
+    if (f == Function::FrexpMantissa)
+        return FrexpMantissa(a, mode);
+    if (f == Function::Ldexp)
+        return Scale(a, b, mode);
+    if (f == Function::FloorToI32 || f == Function::RoundPlusHalfToI32) {
+        a = FlushInput(a, mode);
+        if (f == Function::RoundPlusHalfToI32 && (a & ~Sign) < 0x4b000000u)
+            a = Add(a, 0x3f000000u, mode);
+        return IntegerConversion::FromFloat(RoundIntegral(Function::Floor, a), true);
+    }
+    if (f >= Function::Byte0ToF32 && f <= Function::Byte3ToF32)
         return IntegerConversion::ByteToFloat(a, static_cast<Word>(f) -
                                                      static_cast<Word>(Function::Byte0ToF32));
     a = FlushInput(a, mode);
