@@ -571,7 +571,112 @@ static void TestImageAliasBindingPermissions() {
     assert(!RawBindingsFit(std::span{&buffer,1},6));
 }
 
+static void TestStorageImageFormatCodec() {
+    // Descriptor word 1 has the six-bit data format and four-bit numeric
+    // format fields at bits 20 and 26, respectively.
+    const auto describe = [](Word data, Word number) {
+        return StorageImageFormat::Decode((data << 20) | (number << 26));
+    };
+    for (Word data : {1u,2u,3u,5u,10u,12u,9u}) {
+        const auto codec = describe(data,0);
+        assert(codec);
+        const auto& format = codec->format;
+        // Test every physical code in every component, including both
+        // halves of each dword and all packed alpha values. Other fields
+        // retain a different value to catch accidental cross-field writes.
+        for (Word channel=0;channel<format.components;++channel) {
+            const Word max=FormattedBufferLayout::FieldMask(format.FieldBits(channel));
+            for (Word code=0;code<=max;++code) {
+                std::array<Word,4> raw{};
+                for (Word c=0;c<format.components;++c)
+                    format.Store(raw,0,c,c==channel?code:
+                        FormattedBufferLayout::FieldMask(format.FieldBits(c))/3u);
+                std::array<std::uint8_t,16> bytes{};
+                for (Word i=0;i<format.Bytes();++i)
+                    bytes[i]=static_cast<std::uint8_t>(raw[i/4]>>((i%4)*8));
+                const auto pixels=codec->DecodeTexel(std::span{bytes}.first(format.Bytes()));
+                assert(pixels);
+                assert((*pixels)[channel]==FormattedBufferLayout::Normalize(code,max));
+                const auto encoded=codec->EncodeTexel(*pixels);
+                assert(encoded && *encoded==bytes);
+            }
+        }
+        const auto half=codec->Canonical(0x3f000000u,0);
+        const Word max=FormattedBufferLayout::FieldMask(format.FieldBits(0));
+        assert(half==FormattedBufferLayout::Normalize((max+1)/2,max));
+        assert(codec->Canonical(0xbf800000u,0)==0u);
+        assert(codec->Canonical(0x40000000u,0)==0x3f800000u);
+        assert(!codec->Canonical(0x7f800000u,0));
+        assert(!codec->Canonical(0x7fc00000u,0));
+        assert(!codec->Canonical(0u,format.components));
+    }
+
+    for (Word data : {2u,5u,12u,6u}) {
+        const auto codec=describe(data,7);
+        assert(codec);
+        const auto& format=codec->format;
+        for (Word channel=0;channel<format.components;++channel) {
+            const Word bits=format.FieldBits(channel);
+            const Word limit=1u<<bits;
+            for (Word code=0;code<limit;++code) {
+                std::array<Word,4> raw{};
+                format.Store(raw,0,channel,code);
+                std::array<std::uint8_t,16> bytes{};
+                for (Word i=0;i<format.Bytes();++i)
+                    bytes[i]=static_cast<std::uint8_t>(raw[i/4]>>((i%4)*8));
+                const auto value=codec->DecodeTexel(std::span{bytes}.first(format.Bytes()));
+                const bool special=format.packed_format?
+                    ((code>>(bits-5u))==31u):((code&0x7c00u)==0x7c00u);
+                assert(value.has_value()!=special);
+                if (value) {
+                    const auto back=codec->EncodeTexel(*value);
+                    assert(back && *back==bytes);
+                }
+            }
+        }
+        assert(codec->Canonical(0x3f800000u,0)==0x3f800000u);
+        assert(codec->Canonical(0u,0)==0u);
+        assert(!codec->Canonical(0x7f800000u,0));
+        assert(!codec->Canonical(0x7fc01234u,0));
+        if (format.packed_format)
+            assert(!codec->Canonical(0xbf800000u,0));
+        else {
+            assert(codec->Canonical(0x80000000u,0)==0x80000000u);
+            assert(codec->Canonical(0x3f801000u,0)==0x3f800000u); // midpoint, even
+            assert(codec->Canonical(0x3f803000u,0)==0x3f804000u);
+        }
+    }
+
+    // No silent conversion for formats whose physical encoding cannot yet
+    // be reconstructed exactly or whose component order is remapped.
+    for (Word number : {1u,2u,3u,4u,5u,6u,9u,10u,11u,12u,13u})
+        assert(!describe(10,number));
+    for (Word data : {0u,4u,7u,8u,11u,13u,14u,16u,19u,34u,35u,44u})
+        assert(!describe(data,0));
+    assert(!describe(1,7) && !describe(3,7) && !describe(10,7));
+    const auto r8=describe(1,0);
+    assert(r8);
+    std::array<std::uint8_t,4> bytes{0,1,127,255}, out{};
+    std::array<Word,16> words{};
+    assert(r8->DecodeTexels(bytes,words));
+    assert(r8->EncodeTexels(words,out) && out==bytes);
+    assert(!r8->DecodeTexels(std::span{bytes}.first(3),words));
+    assert(!r8->EncodeTexels(words,std::span{out}.first(3)));
+    auto invalid=words;
+    invalid[0]=0x3f000000u; // canonical UNORM8 cannot encode exactly 0.5
+    assert(!r8->EncodeTexels(invalid,out));
+    invalid=words;
+    invalid[3]=0;
+    assert(!r8->EncodeTexels(invalid,out));
+    std::array<Word,4> values{0x3f000000u,0,0,0x3f800000u};
+    const auto before=values;
+    assert(!r8->Convert(values,3) && values==before);
+    assert(r8->Convert(values,1));
+    assert(values[0]==0x3f008081u);
+}
+
 int main() {
+    TestStorageImageFormatCodec();
     TestFlatImageDescriptorMapping();
     TestImageAliasBindingPermissions();
     TestIndependentImageSubresources();
