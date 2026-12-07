@@ -249,6 +249,7 @@ inline bool SkipsInvocationEffects(Op op) {
     case Op::FloatAlu:
     case Op::FloatCompare:
     case Op::FloatFma:
+    case Op::Float32Divide:
     case Op::Float16Alu:
     case Op::PackedFloat16Alu:
     case Op::PackedInteger16Alu:
