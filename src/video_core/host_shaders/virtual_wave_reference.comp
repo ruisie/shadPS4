@@ -1179,6 +1179,7 @@ uint fp16_to_fp32(uint half_bits) {
 const uint FP_MIN=18u, FP_MAX=19u, FP_FRACT=20u, FP_FREXP_EXP=21u, FP_FREXP_MANT=22u;
 const uint FP_LDEXP=23u, FP_FLOOR_I32=24u, FP_RPI_I32=25u, FP_OFFSET_I4=26u;
 const uint FP_RCP=27u, FP_SQRT=28u, FP_RSQ=29u;
+const uint FP_LEGACY_MUL=30u, FP_LEGACY_MIN=31u, FP_LEGACY_MAX=32u;
 
 uint fp_divide(uint numerator,uint denominator,uint mode) {
     numerator=fp_flush(numerator,mode);denominator=fp_flush(denominator,mode);
@@ -1287,8 +1288,18 @@ uint fp_modify_output(uint value,uint modifier,uint mode) {
     }
     return value;
 }
+bool fp_legacy_zero(uint value,uint mode) {
+    return (fp_flush(value,mode)&0x7fffffffu)==0u;
+}
+uint fp_legacy_mul(uint a,uint b,uint mode) {
+    if(fp_legacy_zero(a,mode)||fp_legacy_zero(b,mode))return 0u;
+    return fp_mul(fp_flush(a,mode),fp_flush(b,mode),mode);
+}
+bool fp_legacy_mul_valid(uint a,uint b,uint mode) {
+    return fp_legacy_zero(a,mode)||fp_legacy_zero(b,mode)||(fp_finite(a)&&fp_finite(b));
+}
 bool fp_valid_modifiers(uint f,uint modifiers) {
-    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP||fp_approximation(f);
+    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP||fp_approximation(f)||(f>=FP_LEGACY_MUL&&f<=FP_LEGACY_MAX);
     if(modifiers>127u||(modifiers!=0u&&!float_result))return false;
     if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT||fp_approximation(f))&&
        (modifiers&12u)!=0u)return false;
@@ -1296,6 +1307,8 @@ bool fp_valid_modifiers(uint f,uint modifiers) {
 }
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
     if(fp_approximation(f))return fp_approximation_admissible(f,a,mode);
+    if(f==FP_LEGACY_MUL)return fp_legacy_mul_valid(a,b,mode);
+    if(f==FP_LEGACY_MIN||f==FP_LEGACY_MAX)return !fp_nan(b);
     if((f>=7u&&f<=17u)||f==FP_OFFSET_I4)return true;
     if(f==FP_MIN||f==FP_MAX)return !fp_nan(a)&&!fp_nan(b);
     if(f==FP_LDEXP)return fp_finite(a);
@@ -1308,12 +1321,14 @@ bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
 }
 bool fp_valid_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     if(fn>=2u&&fn<=4u)return !fp_nan(a)&&!fp_nan(b)&&!fp_nan(c);
+    if(fn==5u)return fp_finite(c)&&fp_legacy_mul_valid(a,b,mode)&&fp_finite(fp_legacy_mul(a,b,mode));
     if(!fp_finite(a)||!fp_finite(b)||!fp_finite(c))return false;
     if(fn==1u)return fp_finite(fp_mul(fp_flush(a,mode),fp_flush(b,mode),mode));
     return fn==0u;
 }
 uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     if(fn==0u)return fp_fma(a,b,c,mode);
+    if(fn==5u)return fp_add(fp_flush(fp_legacy_mul(a,b,mode),mode),fp_flush(c,mode),mode);
     a=fp_flush(a,mode);b=fp_flush(b,mode);c=fp_flush(c,mode);
     if(fn==1u)return fp_add(fp_flush(fp_mul(a,b,mode),mode),c,mode);
     if(fp_ordered_key(b)<fp_ordered_key(a)){uint t=a;a=b;b=t;}
@@ -1323,6 +1338,11 @@ uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
 }
 uint fp_eval(uint f,uint a,uint b,uint mode) {
     if(fp_approximation(f))return fp_eval_approximation(f,a,mode);
+    if(f==FP_LEGACY_MUL)return fp_legacy_mul(a,b,mode);
+    if(f==FP_LEGACY_MIN||f==FP_LEGACY_MAX) {
+        if(fp_nan(a))return fp_flush_output(fp_flush(b,mode),mode);
+        f=f==FP_LEGACY_MIN?FP_MIN:FP_MAX;
+    }
     if (f == F32_TO_F16) return fp32_to_fp16(a, mode & 3u);
     if (f == F16_TO_F32) return fp16_to_fp32(a);
     if (f == PACK_F16_RTZ) return fp32_to_fp16(a, 3u) | (fp32_to_fp16(b, 3u) << 16u);
@@ -1663,7 +1683,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
-        (floating ? f > (fp_compare ? 31u : FP_RSQ)
+        (floating ? f > (fp_compare ? 31u : FP_LEGACY_MAX)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (quad_mask && (b != 0u || kb != 0u)) ||
@@ -3181,7 +3201,7 @@ uint step_wave(uint w) {
         uint c=imm.x,control=imm.y,mode=(control>>6u)&15u,fn=(control>>10u)&7u;
         uint modifiers=control>>13u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>4u||modifiers>511u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||fn>5u||modifiers>511u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
@@ -4233,7 +4253,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if ((floating ? !fp_valid_modifiers(f,imm.y) : imm.y != 0u) ||
         imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > FP_RSQ : (!cmp && !valid_vector_alu(f))) ||
+        (floating ? f > FP_LEGACY_MAX : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
