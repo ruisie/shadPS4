@@ -454,7 +454,126 @@ static void TestIndependentImageSubresources() {
     }
 }
 
+static void TestFlatImageDescriptorMapping() {
+    using Flat = FlatImageSnapshot;
+    using Layout = ImageSnapshotLayout;
+    struct View {
+        Flat::Descriptor descriptor;
+        Flat snapshot;
+        std::vector<Word> words;
+    };
+    // Exercise non-power-of-two extents, padded array backing and the
+    // smallest mip. The reference is the explicit physical coordinate.
+    for (bool one_d : {false,true}) for (bool padded : {false,true}) {
+        const Word width=7, height=one_d?1u:5u, layers=padded?4u:3u;
+        const auto kind=one_d?Layout::Kind::Array1D:Layout::Kind::Array2D;
+        std::vector<View> views;
+        for (Word bm=0;bm<3;++bm)
+            for (Word bl=0;bl<layers;++bl)
+                for (Word ll=bl;ll<layers;++ll) {
+                    const Flat::Descriptor descriptor{0x100,0,(width-1)|((height-1)<<14),
+                        ((one_d?12u:13u)<<28)|(2u<<16)|(bm<<12)|(padded?1u<<25:0),
+                        2,bl|(ll<<13),0,0};
+                    const auto layout=Layout::Create(std::max(1u,width>>bm),
+                        std::max(1u,height>>bm),ll-bl+1,kind,3-bm);
+                    assert(layout);
+                    std::vector<Word> words(layout->words);
+                    const auto header=layout->Header();
+                    std::ranges::copy(header,words.begin());
+                    const auto decoded=Flat::FromDescriptor(descriptor,words);
+                    assert(decoded);
+                    for (Word m=0;m<layout->levels;++m)
+                        for (Word z=0;z<layout->slices;++z)
+                            for (Word y=0;y<layout->Height(m);++y)
+                                for (Word x=0;x<layout->Width(m);++x) {
+                                    const auto at=*layout->Texel(m,x,y,z);
+                                    for (Word c=0;c<4;++c)
+                                        words[at+c]=100000*(m+bm)+10000*(z+bl)+1000*y+10*x+c;
+                                }
+                    views.push_back({descriptor,*decoded,std::move(words)});
+                }
+        for (const auto& a:views) for (const auto& b:views) {
+            assert(Flat::BackingDescriptor(a.descriptor)==Flat::BackingDescriptor(b.descriptor));
+            assert(a.snapshot.VisitOverlap(b.snapshot,[&](auto lhs,auto rhs){
+                return std::ranges::equal(std::span{a.words}.subspan(lhs.first,lhs.count),
+                                          std::span{b.words}.subspan(rhs.first,rhs.count));
+            }));
+            const auto& layout=a.snapshot.layout;
+            for (Word m=0;m<layout.levels;++m)
+                for (Word z=0;z<layout.slices;++z)
+                    for (Word y=0;y<layout.Height(m);++y)
+                        for (Word x=0;x<layout.Width(m);++x) {
+                            const Word pm=m+a.snapshot.range.base_mip;
+                            const Word pz=z+a.snapshot.range.base_layer;
+                            const auto& r=b.snapshot.range;
+                            const bool visible=pm>=r.base_mip && pm-r.base_mip<r.mip_count &&
+                                pz>=r.base_layer && pz-r.base_layer<r.layer_count;
+                            const auto at=a.snapshot.MapTexel(b.snapshot,m,x,y,z);
+                            assert(at.has_value()==visible);
+                            if (at) {
+                                const auto source=*layout.Texel(m,x,y,z);
+                                assert(std::ranges::equal(std::span{a.words}.subspan(source,4),
+                                                          std::span{b.words}.subspan(*at,4)));
+                            }
+                        }
+            assert(!a.snapshot.MapTexel(b.snapshot,layout.levels,0,0,0));
+            assert(!a.snapshot.MapTexel(b.snapshot,0,layout.width,0,0));
+            assert(!a.snapshot.MapTexel(b.snapshot,0,0,layout.height,0));
+            assert(!a.snapshot.MapTexel(b.snapshot,0,0,0,layout.slices));
+        }
+        const auto& first=views.front();
+        auto bad=first.descriptor;
+        bad[3]=(bad[3]&0x0fffffffu)|(11u<<28);
+        assert(!Flat::FromDescriptor(bad,first.words));
+        bad=first.descriptor;
+        bad[3]|=15u<<12;
+        assert(!Flat::FromDescriptor(bad,first.words));
+        bad=first.descriptor;
+        bad[5]=7u|(7u<<13);
+        assert(!Flat::FromDescriptor(bad,first.words));
+        auto changed=first.words;
+        changed[0]|=Layout::FixedBorder;
+        assert(!Flat::FromDescriptor(first.descriptor,changed));
+        changed=first.words;
+        changed[0]|=Layout::Integer;
+        assert(!Flat::FromDescriptor(first.descriptor,changed));
+        changed=first.words;
+        changed.pop_back();
+        assert(!Flat::FromDescriptor(first.descriptor,changed));
+    }
+}
+
+static void TestImageAliasBindingPermissions() {
+    using K=ResourceKind;
+    constexpr Word flag=1u<<18;
+    std::array<RawBinding,2> bindings{{
+        {{1,2,3,4},0,6,0,K::ImageWriteLow},
+        {{5,6,7,8},0,6,4,K::ImageWriteHigh}
+    }};
+    assert(RawBindingsFit(bindings,6));
+    bindings[0].image_alias=true;
+    assert(!RawBindingsFit(bindings,6));
+    bindings[1].image_alias=true;
+    assert(RawBindingsFit(bindings,6));
+    assert(bindings[0].Pack()[6]==(flag|(Word(K::ImageWriteLow)<<8)));
+    assert(bindings[1].Pack()[6]==(flag|(Word(K::ImageWriteHigh)<<8)|4u));
+    bindings[0].kind=K::ImageLow;
+    bindings[1].kind=K::ImageHigh;
+    assert(RawBindingsFit(bindings,6));
+    assert(bindings[0].Pack()[6]==(flag|(Word(K::ImageLow)<<8)));
+    assert(bindings[1].Pack()[6]==(flag|(Word(K::ImageHigh)<<8)|4u));
+    bindings[1].image_alias=false;
+    assert(!RawBindingsFit(bindings,6));
+    RawBinding buffer{{1,2,3,4},0,6,0,K::Buffer};
+    buffer.image_alias=true;
+    assert(!RawBindingsFit(std::span{&buffer,1},6));
+    buffer.kind=K::ScalarMemory;
+    assert(!RawBindingsFit(std::span{&buffer,1},6));
+}
+
 int main() {
+    TestFlatImageDescriptorMapping();
+    TestImageAliasBindingPermissions();
     TestIndependentImageSubresources();
     TestComputeReplaySchedule();
     TestInterleavedPollingWorkgroups();
