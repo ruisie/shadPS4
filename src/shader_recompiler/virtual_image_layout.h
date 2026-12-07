@@ -183,6 +183,66 @@ struct FlatImageSnapshot {
         return FlatImageSnapshot{range, *layout};
     }
 
+    using Descriptor = std::array<U32, 8>;
+
+    // GCN image resource words: only the flat view's base mip and array
+    // bounds may differ. All storage format, extent, pitch, tile mode,
+    // swizzle, memory type and reserved bits remain part of the identity.
+    static Descriptor BackingDescriptor(Descriptor descriptor) {
+        descriptor[3] &= ~(15u << 12);
+        descriptor[5] &= ~0x03ffffffu;
+        return descriptor;
+    }
+
+    static std::optional<FlatImageSnapshot> FromDescriptor(
+        const Descriptor& descriptor, std::span<const U32> words) {
+        const U32 type = descriptor[3] >> 28;
+        const bool one_d = type == 8 || type == 12;
+        const bool array = type == 12 || type == 13;
+        if (!one_d && !array && type != 9)
+            return std::nullopt;
+        const U32 width = (descriptor[2] & 16383u) + 1;
+        const U32 height = ((descriptor[2] >> 14) & 16383u) + 1;
+        const U32 base_mip = (descriptor[3] >> 12) & 15u;
+        const U32 last_mip = (descriptor[3] >> 16) & 15u;
+        const U32 base_layer = descriptor[5] & 8191u;
+        const U32 last_layer = (descriptor[5] >> 13) & 8191u;
+        U32 backing_layers = (descriptor[4] & 8191u) + 1;
+        if (descriptor[3] & (1u << 25))
+            backing_layers = std::bit_ceil(backing_layers);
+        if (base_mip > last_mip || base_layer > last_layer ||
+            last_mip >= std::bit_width(std::max(width, height)) ||
+            (one_d && height != 1) ||
+            (!array && (base_layer || last_layer || backing_layers != 1)))
+            return std::nullopt;
+        const ImageSubresourceRange range{base_mip, last_mip - base_mip + 1,
+                                           base_layer, last_layer - base_layer + 1};
+        auto result = Describe(range, last_mip + 1, backing_layers, words);
+        if (!result || result->layout.Is1D() != one_d ||
+            result->layout.IsArray() != array ||
+            result->layout.width != std::max(1u, width >> base_mip) ||
+            result->layout.height != std::max(1u, height >> base_mip))
+            return std::nullopt;
+        return result;
+    }
+
+    // Translate a source view-relative texel into another view's coordinate
+    // system. A missing result means that the target does not expose the
+    // physical subresource, not that its allocation is absent.
+    std::optional<U32> MapTexel(const FlatImageSnapshot& target, U32 mip, U32 x,
+                                U32 y, U32 layer) const {
+        if (!layout.Texel(mip, x, y, layer))
+            return std::nullopt;
+        const U64 physical_mip = U64{range.base_mip} + mip;
+        const U64 physical_layer = U64{range.base_layer} + layer;
+        if (physical_mip < target.range.base_mip || physical_layer < target.range.base_layer ||
+            physical_mip - target.range.base_mip >= target.range.mip_count ||
+            physical_layer - target.range.base_layer >= target.range.layer_count)
+            return std::nullopt;
+        return target.layout.Texel(static_cast<U32>(physical_mip - target.range.base_mip), x, y,
+                                  static_cast<U32>(physical_layer - target.range.base_layer));
+    }
+
     struct Slice {
         U32 first;
         U32 count;
