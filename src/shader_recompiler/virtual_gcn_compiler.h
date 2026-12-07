@@ -1937,6 +1937,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_SAD_U32:
         case Opcode::V_SAD_U8:
         case Opcode::V_SAD_U16:
+        case Opcode::V_CVT_PK_U8_F32:
         case Opcode::V_LSHL_ADD_U32:
         case Opcode::V_ADD_LSHL_U32:
         case Opcode::V_ADD3_U32:
@@ -1978,6 +1979,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_SAD_U16:
                 fn = TernaryFunction::Sad16;
+                break;
+            case Opcode::V_CVT_PK_U8_F32:
+                fn = TernaryFunction::PackByte;
                 break;
             case Opcode::V_LSHL_ADD_U32:
                 fn = TernaryFunction::ShiftLeftAdd;
@@ -2294,6 +2298,47 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   Mask{flags} | (Mask{operands[2]} << 32)};
             break;
         }
+        case Opcode::V_MAD_MIX_F32:
+        case Opcode::V_MAD_MIXLO_F16:
+        case Opcode::V_MAD_MIXHI_F16: {
+            if (inst.encoding != Gcn::InstEncoding::VOP3P ||
+                !fp32_mode || *fp32_mode > 15 || !fp64_mode || *fp64_mode > 15)
+                return bad();
+            const Word output = inst.opcode == Opcode::V_MAD_MIX_F32 ? 0u :
+                                inst.opcode == Opcode::V_MAD_MIXLO_F16 ? 1u : 2u;
+            auto target = dst;
+            Word flags = output | (*fp32_mode << 2) | (*fp64_mode << 6);
+            if (target.output_modifier.clamp) {
+                if (output) return bad();
+                flags |= 1u << 28;
+            }
+            target.output_modifier.clamp = false;
+            if (!Vector(target)) return bad();
+            std::array<Word, 3> operands{};
+            for (Word k = 0; k < 3; ++k) {
+                auto source = inst.src[k];
+                const bool half = source.op_sel.op_sel_hi;
+                const bool high = source.op_sel.op_sel;
+                const bool absolute = source.input_modifier.neg_hi;
+                const bool negate = source.input_modifier.neg;
+                flags |= Word(half) << (16+k);
+                flags |= Word(half && high) << (19+k);
+                flags |= Word(absolute) << (22+k);
+                flags |= Word(negate) << (25+k);
+                source.op_sel = {};
+                source.input_modifier.neg = false;
+                source.input_modifier.neg_hi = false;
+                const auto value = EncodeOperand(source, true);
+                if (!value || value->kind == OperandKind::MaskWord) return bad();
+                if (value->kind == OperandKind::Immediate && half)
+                    return bad(); // mixed inline constant profile needs separate evidence
+                flags |= static_cast<Word>(value->kind) << (10+2*k);
+                operands[k] = value->value;
+            }
+            op = {Op::MixedFloatAlu, target.code, operands[0], operands[1],
+                  Mask{flags} | (Mask{operands[2]} << 32)};
+            break;
+        }
         case Opcode::V_PK_MAD_I16:
         case Opcode::V_PK_MUL_LO_U16:
         case Opcode::V_PK_ADD_I16:
@@ -2445,6 +2490,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(rhs->kind) << 10) | (Mask{rounding} << 12)};
             break;
         }
+        case Opcode::V_CVT_PKNORM_U16_F32:
+        case Opcode::V_CVT_PKNORM_I16_F32:
         case Opcode::V_MUL_LEGACY_F32:
         case Opcode::V_MIN_LEGACY_F32:
         case Opcode::V_MAX_LEGACY_F32:
@@ -2473,6 +2520,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             using Fn = Float32::Function;
             Fn fn{};
             switch (inst.opcode) {
+            case Opcode::V_CVT_PKNORM_U16_F32: fn = Fn::PackUnorm16; break;
+            case Opcode::V_CVT_PKNORM_I16_F32: fn = Fn::PackSnorm16; break;
             case Opcode::V_MUL_LEGACY_F32: fn = Fn::LegacyMul; break;
             case Opcode::V_MIN_LEGACY_F32: fn = Fn::LegacyMin; break;
             case Opcode::V_MAX_LEGACY_F32: fn = Fn::LegacyMax; break;
@@ -2499,7 +2548,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::V_CVT_RPI_I32_F32: fn = Fn::RoundPlusHalfToI32; break;
             default: fn = Fn::OffsetI4ToF32; break;
             }
-            const bool binary = fn == Fn::Min || fn == Fn::Max || fn == Fn::Ldexp ||
+            const bool binary = Float32::IsNormalizedPack(fn) ||
+                                fn == Fn::Min || fn == Fn::Max || fn == Fn::Ldexp ||
                                 (fn >= Fn::LegacyMul && fn <= Fn::LegacyMax);
             auto x = a, y = b, target = dst;
             const Word mx = TakeFloatSignModifier(x);
