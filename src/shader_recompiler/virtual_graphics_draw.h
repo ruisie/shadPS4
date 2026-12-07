@@ -967,73 +967,73 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         const auto& wave = waves.waves[first + j];
                         const auto* state = &states[j];
                         const auto* packed = &(*batch)[j];
-                    ++result.fragment_waves;
-                    if (raster.attachmentless) {
-                        // There are no framebuffer events, but the wave must still finish
-                        // its fragment export protocol before its image writes can commit.
-                        const Word lane = std::countr_zero(wave.coverage);
-                        if (!ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports, 0,
-                                               static_cast<Word>(state->LdsWords())))
-                            return {DrawStatus::ShaderFailed};
-                        continue;
-                    }
-                    for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
-                        if (!(wave.coverage & Virtual::LaneBit(lane)))
-                            continue;
-                        const auto& pixel = active_quads[wave.first_quad + lane / 4].lanes[lane % 4];
-                        const auto positions = Fragment::SamplePositionsForLane(
-                            raster.samples, raster.per_lane_samples, lane % 4);
-                        if (!scissor.Contains(pixel.x, pixel.y))
-                            return {DrawStatus::RasterFailed};
-                        for (Word sample = 0; sample < samples; ++sample) {
-                            if (!(pixel.coverage & (1u << sample)))
-                                continue;
-                            auto shader =
-                                ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports,
-                                                  sample, static_cast<Word>(state->LdsWords()));
-                            if (!shader || (samples > 1 && shader->depth &&
-                                            (*shader->depth < 0.0f || *shader->depth > 1.0f)))
+                        ++result.fragment_waves;
+                        if (raster.attachmentless) {
+                            // There are no framebuffer events, but the wave must still finish
+                            // its fragment export protocol before its image writes can commit.
+                            const Word lane = std::countr_zero(wave.coverage);
+                            if (!ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports, 0,
+                                                   static_cast<Word>(state->LdsWords())))
                                 return {DrawStatus::ShaderFailed};
-                            if (raster.alpha_coverage.enabled && !shader->killed &&
-                                shader->sample_enabled) {
-                                if ((shader->integer_targets & 1u) || !(shader->written[0] & 8u))
-                                    return {DrawStatus::ShaderFailed};
-                                const auto alpha_mask = Fragment::AlphaCoverageMask(
-                                    raster.alpha_coverage, static_cast<Word>(samples),
-                                    lane % 4, shader->colors[0][3]);
-                                if (!alpha_mask)
-                                    return {DrawStatus::UnsupportedStage};
-                                shader->sample_enabled = (*alpha_mask & (1u << sample)) != 0;
-                            }
-                            if (events.size() >= limits.events)
-                                return {DrawStatus::CapacityExceeded};
-                            const Fragment::Point p{
-                                std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
-                                std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
-                            std::array<double, 3> depth{};
-                            for (Word i = 0; i < 3; ++i)
-                                depth[triangle.raster.source_indices[i]] =
-                                    triangle.raster.vertices[i].depth;
-                            const auto z = Fragment::Interpolate(triangle.raster, p, depth,
-                                                                 Fragment::Interpolation::Linear);
-                            if (!z || !std::isfinite(static_cast<float>(*z)))
+                            continue;
+                        }
+                        for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
+                            if (!(wave.coverage & Virtual::LaneBit(lane)))
+                                continue;
+                            const auto& pixel = active_quads[wave.first_quad + lane / 4].lanes[lane % 4];
+                            const auto positions = Fragment::SamplePositionsForLane(
+                                raster.samples, raster.per_lane_samples, lane % 4);
+                            if (!scissor.Contains(pixel.x, pixel.y))
                                 return {DrawStatus::RasterFailed};
-                            const Word index = static_cast<Word>(
-                                (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} *
-                                     raster.width +
-                                 (static_cast<Word>(pixel.x) - raster.origin_x)) *
-                                    samples +
-                                sample);
-                            events.push_back(
-                                {events.size(),
-                                 index,
-                                 {static_cast<float>(*z), true,
-                                  triangle.raster.positive_winding == raster.clip.front_positive},
-                                 *shader});
+                            for (Word sample = 0; sample < samples; ++sample) {
+                                if (!(pixel.coverage & (1u << sample)))
+                                    continue;
+                                auto shader =
+                                    ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports,
+                                                      sample, static_cast<Word>(state->LdsWords()));
+                                if (!shader || (samples > 1 && shader->depth &&
+                                                (*shader->depth < 0.0f || *shader->depth > 1.0f)))
+                                    return {DrawStatus::ShaderFailed};
+                                if (raster.alpha_coverage.enabled && !shader->killed &&
+                                    shader->sample_enabled) {
+                                    if ((shader->integer_targets & 1u) || !(shader->written[0] & 8u))
+                                        return {DrawStatus::ShaderFailed};
+                                    const auto alpha_mask = Fragment::AlphaCoverageMask(
+                                        raster.alpha_coverage, static_cast<Word>(samples),
+                                        lane % 4, shader->colors[0][3]);
+                                    if (!alpha_mask)
+                                        return {DrawStatus::UnsupportedStage};
+                                    shader->sample_enabled = (*alpha_mask & (1u << sample)) != 0;
+                                }
+                                if (events.size() >= limits.events)
+                                    return {DrawStatus::CapacityExceeded};
+                                const Fragment::Point p{
+                                    std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
+                                    std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
+                                std::array<double, 3> depth{};
+                                for (Word i = 0; i < 3; ++i)
+                                    depth[triangle.raster.source_indices[i]] =
+                                        triangle.raster.vertices[i].depth;
+                                const auto z = Fragment::Interpolate(triangle.raster, p, depth,
+                                                                     Fragment::Interpolation::Linear);
+                                if (!z || !std::isfinite(static_cast<float>(*z)))
+                                    return {DrawStatus::RasterFailed};
+                                const Word index = static_cast<Word>(
+                                    (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} *
+                                         raster.width +
+                                     (static_cast<Word>(pixel.x) - raster.origin_x)) *
+                                        samples +
+                                    sample);
+                                events.push_back(
+                                    {events.size(),
+                                     index,
+                                     {static_cast<float>(*z), true,
+                                      triangle.raster.positive_winding == raster.clip.front_positive},
+                                     *shader});
+                            }
                         }
-                        }
+                    }
                     first += states.size();
-                }
                 }
             }
         }
