@@ -120,6 +120,9 @@ public:
     [[nodiscard]] U32U64 SharedAtomicAnd(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicOr(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicXor(const U32& address, const U32U64& data, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicRSub(const U32& address, const U32U64& value, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicMaskOr(const U32& address, const U32U64& mask,
+                                           const U32U64& value, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                              const U32U64& cmp_value, bool is_gds);
@@ -176,6 +179,10 @@ public:
                                        const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicXor(const Value& handle, const Value& address,
                                         const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicRSub(const Value& handle, const Value& address,
+                                         const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicMaskOr(const Value& handle, const Value& address,
+                                           const Value& mask, const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicSwap(const Value& handle, const Value& address,
                                          const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicCmpSwap(const Value& handle, const Value& address,
