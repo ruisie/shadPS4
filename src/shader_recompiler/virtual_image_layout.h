@@ -158,4 +158,82 @@ struct ImageSnapshotLayout {
     }
 };
 
+// A flat raw snapshot has four canonical words per texel. Two views
+// of the same physical allocation can therefore be synchronized one
+// complete mip/layer interval at a time without touching either header.
+// Volume and cube layouts need different physical coordinates.
+struct FlatImageSnapshot {
+    using U32 = std::uint32_t;
+    using U64 = std::uint64_t;
+    ImageSubresourceRange range;
+    ImageSnapshotLayout layout;
+
+    static std::optional<FlatImageSnapshot> Describe(ImageSubresourceRange range,
+                                                      U32 backing_mips, U32 backing_layers,
+                                                      std::span<const U32> words) {
+        if (!range.Valid(backing_mips, backing_layers))
+            return std::nullopt;
+        const auto layout = ImageSnapshotLayout::Decode(words);
+        if (!layout || layout->kind == ImageSnapshotLayout::Kind::Cube ||
+            layout->kind == ImageSnapshotLayout::Kind::Volume ||
+            (words.front() & (ImageSnapshotLayout::FixedBorder | ImageSnapshotLayout::Depth |
+                              ImageSnapshotLayout::Integer)) ||
+            layout->levels != range.mip_count || layout->slices != range.layer_count)
+            return std::nullopt;
+        return FlatImageSnapshot{range, *layout};
+    }
+
+    struct Slice {
+        U32 first;
+        U32 count;
+    };
+
+    std::optional<Slice> Layers(U32 physical_mip, U32 first_layer, U32 layers) const {
+        if (physical_mip < range.base_mip || first_layer < range.base_layer || !layers)
+            return std::nullopt;
+        const U32 mip = physical_mip - range.base_mip;
+        const U32 layer = first_layer - range.base_layer;
+        if (mip >= range.mip_count || layer >= range.layer_count ||
+            layers > range.layer_count - layer)
+            return std::nullopt;
+        const U64 stride = U64{layout.Width(mip)} * layout.Height(mip) * 4;
+        const U64 first = U64{layout.offsets[mip]} + stride * layer;
+        const U64 count = stride * layers;
+        if (first > layout.words || count > layout.words - first)
+            return std::nullopt;
+        return Slice{static_cast<U32>(first), static_cast<U32>(count)};
+    }
+
+    // Called with one contiguous span per shared mip. All arithmetic is
+    // relative to the verified physical subresource coordinates. The
+    // callback may compare the initial contents or plan a publication.
+    template <typename Visit>
+    bool VisitOverlap(const FlatImageSnapshot& other, Visit&& visit) const {
+        if (layout.Is1D() != other.layout.Is1D() ||
+            layout.IsArray() != other.layout.IsArray())
+            return false;
+        if (!range.Overlaps(other.range))
+            return true;
+        const U32 mip_start = std::max(range.base_mip, other.range.base_mip);
+        const U32 layer_start = std::max(range.base_layer, other.range.base_layer);
+        const U64 mip_end = std::min(U64{range.base_mip} + range.mip_count,
+                                     U64{other.range.base_mip} + other.range.mip_count);
+        const U64 layer_end = std::min(U64{range.base_layer} + range.layer_count,
+                                       U64{other.range.base_layer} + other.range.layer_count);
+        const U32 layers = static_cast<U32>(layer_end - layer_start);
+        for (U64 physical = mip_start; physical < mip_end; ++physical) {
+            const U32 m = static_cast<U32>(physical);
+            const U32 a = m - range.base_mip, b = m - other.range.base_mip;
+            if (layout.Width(a) != other.layout.Width(b) ||
+                layout.Height(a) != other.layout.Height(b))
+                return false;
+            const auto lhs = Layers(m, layer_start, layers);
+            const auto rhs = other.Layers(m, layer_start, layers);
+            if (!lhs || !rhs || lhs->count != rhs->count || !visit(*lhs, *rhs))
+                return false;
+        }
+        return true;
+    }
+};
+
 } // namespace Shader::Virtual
