@@ -1367,10 +1367,16 @@ Id EmitContext::DefineReadConstBufferDma() {
         OpUConvert(U64, OpBitFieldUExtract(U32[1], dword1, ConstU32(16U), ConstU32(14U)))};
     const auto size{OpSelect(U64, OpIEqual(U1[1], stride, u64_zero_value), num_records,
                              OpIMul(U64, stride, num_records))};
+    // A zero width disables an unused word without touching the page table.
+    const auto valid_width{OpLogicalOr(U1[1], OpIEqual(U1[1], width, ConstU32(1)),
+        OpLogicalOr(U1[1], OpIEqual(U1[1], width, ConstU32(2)),
+                    OpIEqual(U1[1], width, ConstU32(4))))};
     const auto tail{OpUConvert(U64, OpISub(U32[1], width, u32_one_value))};
     const auto last_byte{OpIAdd(U64, offset, tail)};
-    const auto in_range{OpLogicalAnd(U1[1], OpULessThan(U1[1], offset, size),
-                                    OpULessThan(U1[1], last_byte, size))};
+    const auto in_range{OpLogicalAnd(U1[1], valid_width,
+        OpLogicalAnd(U1[1], OpULessThan(U1[1], offset, size),
+            OpLogicalAnd(U1[1], OpUGreaterThanEqual(U1[1], last_byte, offset),
+                                OpULessThan(U1[1], last_byte, size))))};
 
     // Validate both the descriptor type and the complete dword address before DMA.
     // The backing page table covers the 40-bit guest address space.
@@ -1387,7 +1393,10 @@ Id EmitContext::DefineReadConstBufferDma() {
     const auto type{OpBitFieldUExtract(U32[1], OpCompositeExtract(U32[1], vsharp, 3),
                                        ConstU32(30U), ConstU32(2U))};
     const auto valid_type{OpIEqual(U1[1], type, u32_zero_value)};
-    const auto valid_address{OpLogicalAnd(U1[1], address_low_valid, address_high_valid)};
+    const auto valid_address{OpLogicalAnd(U1[1], address_low_valid,
+        OpLogicalAnd(U1[1], address_high_valid,
+            OpLogicalAnd(U1[1], OpUGreaterThanEqual(U1[1], address, base),
+                                OpUGreaterThanEqual(U1[1], last_address, address))))};
     const auto valid{OpLogicalAnd(U1[1], in_range,
                                   OpLogicalAnd(U1[1], valid_address, valid_type))};
 
