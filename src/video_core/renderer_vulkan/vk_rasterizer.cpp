@@ -3720,6 +3720,58 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
     }
     buffer_coherence.Seal();
+    // Mark only the raw view pairs that can receive instruction-level
+    // writes in this stage. Views used solely by another stage are kept
+    // coherent by the host domain at invocation boundaries.
+    for (auto* snapshot : snapshots) {
+        if (snapshot->shared)
+            continue;
+        struct Alias {
+            std::size_t binding;
+            std::array<u32, 8> descriptor;
+            R::DrawResourceAccesses::ImageView view;
+            bool writable;
+        };
+        std::vector<Alias> aliases;
+        for (std::size_t i = 0; i + 1 < snapshot->bindings.size(); ++i) {
+            const auto& binding = snapshot->bindings[i];
+            if ((binding.kind != V::ResourceKind::ImageLow &&
+                 binding.kind != V::ResourceKind::ImageWriteLow) ||
+                std::ranges::find(snapshot->exact_image_offsets, binding.first) ==
+                    snapshot->exact_image_offsets.end())
+                continue;
+            const auto key = R::DrawExactCoherence::Image(binding, snapshot->bindings[i + 1]);
+            const auto found = coherent_image_views.find(key.descriptor);
+            if (found != coherent_image_views.end())
+                aliases.push_back({i, key.descriptor, found->second,
+                    binding.kind == V::ResourceKind::ImageWriteLow});
+        }
+        const auto mark_alias = [&](std::size_t index) {
+            snapshot->bindings[index].image_alias = true;
+            snapshot->bindings[index + 1].image_alias = true;
+        };
+        for (std::size_t i = 0; i < aliases.size(); ++i) {
+            const auto& a = aliases[i];
+            for (std::size_t j = 0; j < i; ++j) {
+                const auto& b = aliases[j];
+                if (!(a.writable || b.writable) || a.descriptor == b.descriptor ||
+                    a.view.backing != b.view.backing ||
+                    !a.view.range.Overlaps(b.view.range))
+                    continue;
+                mark_alias(a.binding);
+                mark_alias(b.binding);
+            }
+        }
+        // Every SGPR pair for an identical snapshot has the same alias flag,
+        // even when one pair is read-only and another may write.
+        for (const auto& a : aliases) {
+            if (!snapshot->bindings[a.binding].image_alias)
+                continue;
+            for (const auto& b : aliases)
+                if (a.descriptor == b.descriptor)
+                    mark_alias(b.binding);
+        }
+    }
     // Register exact-layout resources after all vector allocations finish.
     // Read-only aliases never gain permission to issue a storage instruction.
     for (auto* snapshot : snapshots) {
