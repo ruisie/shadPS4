@@ -242,6 +242,7 @@ enum class AluFunction : unsigned {
     BitClear,
     BitSet,
     WholeQuadMask,
+    ConditionalMove,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
@@ -296,6 +297,12 @@ enum class TernaryFunction : unsigned {
     ExtractU,
     ExtractS,
     SadU,
+    ShiftLeftAdd,
+    AddShiftLeft,
+    Add3,
+    ShiftLeftOr,
+    AndOr,
+    Or3,
 };
 static_assert(static_cast<Word>(TernaryFunction::ExtractU) == 15);
 static_assert(static_cast<Word>(TernaryFunction::ExtractS) == 16);
@@ -335,6 +342,12 @@ inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
         return Bitfield::VectorExtract(a, b, c, fn == TernaryFunction::ExtractS);
     case TernaryFunction::SadU:
         return Bitfield::Sad(a, b, c);
+    case TernaryFunction::ShiftLeftAdd: return (a << (b & 31u)) + c;
+    case TernaryFunction::AddShiftLeft: return (a + b) << (c & 31u);
+    case TernaryFunction::Add3: return a + b + c;
+    case TernaryFunction::ShiftLeftOr: return (a << (b & 31u)) | c;
+    case TernaryFunction::AndOr: return (a & b) | c;
+    case TernaryFunction::Or3: return a | b | c;
     case TernaryFunction::BitInsert:
         return (a & b) | (~a & c);
     case TernaryFunction::AlignBit:
@@ -972,7 +985,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const auto fn = static_cast<TernaryFunction>(control >> 6);
-        if (!vr(i.dst) || fn > TernaryFunction::SadU || !OperandValid(ka, i.a) ||
+        if (!vr(i.dst) || fn > TernaryFunction::Or3 || !OperandValid(ka, i.a) ||
             !OperandValid(kb, i.b) || !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -1169,7 +1182,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             function <= (vector ? AluFunction::MaskCountHi : AluFunction::Ff0) ||
             (vector
                  ? (function == AluFunction::PackU16 || function == AluFunction::PackS16)
-                 : (function >= AluFunction::SignExtend8 && function <= AluFunction::WholeQuadMask));
+                 : (function >= AluFunction::SignExtend8 && function <= AluFunction::ConditionalMove));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         const Word selectors = static_cast<Word>(i.imm >> 32);
@@ -1206,6 +1219,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         };
         if (!validate(ka, i.a) || !validate(kb, i.b))
             return Status::InvalidProgram;
+        if (i.op == Op::ScalarAlu && function == AluFunction::ConditionalMove) {
+            if (ka != OperandKind::Immediate || kb != OperandKind::Immediate || i.b)
+                return Status::InvalidProgram;
+            if (!s.scc_defined)
+                return Status::UndefinedInput;
+            if (s.scc)
+                WriteScalarWord(s, i.dst, i.a);
+            return next();
+        }
         const auto defined = [&](OperandKind k, Word operand, Mask lanes) {
             switch (k) {
             case OperandKind::Immediate:
