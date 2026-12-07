@@ -2228,6 +2228,72 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(*fp32_mode) << 12)};
             break;
         }
+        case Opcode::V_LSHLREV_B16:
+        case Opcode::V_LSHRREV_B16:
+        case Opcode::V_ASHRREV_I16:
+        case Opcode::V_MIN3_F16:
+        case Opcode::V_MAX3_F16:
+        case Opcode::V_MED3_F16: {
+            using Fn = Half16Function;
+            const auto fn = inst.opcode == Opcode::V_LSHLREV_B16 ? Fn::Shl :
+                            inst.opcode == Opcode::V_LSHRREV_B16 ? Fn::Shr :
+                            inst.opcode == Opcode::V_ASHRREV_I16 ? Fn::Sar :
+                            inst.opcode == Opcode::V_MIN3_F16 ? Fn::Min3 :
+                            inst.opcode == Opcode::V_MAX3_F16 ? Fn::Max3 : Fn::Med3;
+            const bool ternary = Half16Ternary(fn);
+            if ((inst.encoding != Gcn::InstEncoding::VOP3 &&
+                 (ternary || inst.encoding != Gcn::InstEncoding::VOP2)) ||
+                (ternary && (!fp64_mode || *fp64_mode > 15)))
+                return bad();
+            auto target = dst;
+            Word flags = static_cast<Word>(fn);
+            if (target.op_sel.op_sel) flags |= Half16DestinationHigh;
+            target.op_sel.op_sel = false;
+            if (ternary) {
+                flags |= *fp64_mode << 3;
+                if (target.output_modifier.clamp) flags |= Half16Clamp;
+                target.output_modifier.clamp = false;
+            }
+            if (!Vector(target))
+                return bad();
+            const Word count = ternary ? 3 : 2;
+            std::array<Word,3> operands{};
+            for (Word k = 0; k < count; ++k) {
+                auto source = inst.src[k];
+                flags |= Word(source.op_sel.op_sel) << (13+k);
+                source.op_sel.op_sel = false;
+                if (ternary) {
+                    flags |= Word(source.input_modifier.abs) << (17+k);
+                    flags |= Word(source.input_modifier.neg) << (20+k);
+                    source.input_modifier.abs = false;
+                    source.input_modifier.neg = false;
+                }
+                const auto value = EncodeOperand(source,true);
+                if (!value || value->kind == OperandKind::MaskWord)
+                    return bad();
+                operands[k] = value->value;
+                if (value->kind == OperandKind::Immediate) {
+                    if (source.field == F::LiteralConst) {
+                        // The selected literal half remains encoded verbatim.
+                    } else if (ternary && (source.field == F::ConstZero ||
+                               (source.field >= F::ConstFloatPos_0_5 &&
+                                source.field <= F::ConstFloatNeg_4_0))) {
+                        operands[k] = Float16::FromFloatBits(value->value,
+                                                            Float16::Rounding::NearestEven);
+                    } else if (!ternary && (source.field == F::ConstZero ||
+                               source.field == F::SignedConstIntPos ||
+                               source.field == F::SignedConstIntNeg)) {
+                        operands[k] &= 65535u;
+                    } else {
+                        return bad();
+                    }
+                }
+                flags |= static_cast<Word>(value->kind) << (7+2*k);
+            }
+            op = {Op::Half16Alu,target.code,operands[0],operands[1],
+                  Mask{flags} | (Mask{operands[2]} << 32)};
+            break;
+        }
         case Opcode::V_PK_MAD_I16:
         case Opcode::V_PK_MUL_LO_U16:
         case Opcode::V_PK_ADD_I16:
