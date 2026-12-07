@@ -63,6 +63,7 @@ const uint SCALAR_PC_IMMEDIATE = 87u;
 const uint SCALAR_INDIRECT_PC = 88u;
 const uint GUEST_PC_ENTRY = 89u;
 const uint LDS_SOURCE2 = 90u;
+const uint VECTOR_QUAD_SAD = 91u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -3799,6 +3800,76 @@ uint step_mixed_float(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     return ADVANCED;
 }
 
+uint byte_sad(uint a, uint b, bool masked) {
+    uint sum = 0u;
+    for (uint shift = 0u; shift < 32u; shift += 8u) {
+        uint x = (a >> shift) & 255u;
+        uint y = (b >> shift) & 255u;
+        if (!masked || y != 0u) sum += x >= y ? x - y : y - x;
+    }
+    return sum;
+}
+
+uint byte_lerp(uint a, uint b, uint rounding) {
+    uint result = 0u;
+    for (uint shift = 0u; shift < 32u; shift += 8u) {
+        uint x = (a >> shift) & 255u;
+        uint y = (b >> shift) & 255u;
+        result |= ((x + y + ((rounding >> shift) & 1u)) >> 1u) << shift;
+    }
+    return result;
+}
+
+uint step_quad_sad(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint accumulator = imm.x, control = imm.y;
+    uint fn = control & 3u, count = fn == 2u ? 4u : 2u;
+    bool reference_vector = (control & 4u) != 0u;
+    uint query_kind = (control >> 3u) & 3u;
+    bool accumulator_vector = (control & 32u) != 0u;
+    uint limit = accumulator_vector ? 256u : 128u;
+    if (control >= 64u || fn > 2u || dst > 256u - count ||
+        a >= 256u || !wide_valid(a, reference_vector) ||
+        !valid_operand(query_kind, b, true) || accumulator > limit - count)
+        return INVALID;
+    if (empty_mask(mask)) return ADVANCED;
+    if (!wide_defined(base, a, reference_vector, mask) ||
+        !defined_operand(base, query_kind, b, mask))
+        return UNDEFINED_INPUT;
+    for (uint k = 0u; k < count; ++k)
+        if (accumulator_vector ? !defined_mask(base, accumulator + k, mask) :
+                                 !s_defined(base, accumulator + k))
+            return UNDEFINED_INPUT;
+    uvec4 results[64];
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(mask, lane)) continue;
+        uvec2 ref = wide_read(base, a, reference_vector, lane);
+        uint query = read_operand(base, query_kind, b, lane, mask);
+        uvec4 accum = uvec4(0u), result = uvec4(0u);
+        for (uint k = 0u; k < count; ++k)
+            accum[k] = accumulator_vector ? read_v(base, accumulator + k, lane) :
+                                            words[base + SGPR + accumulator + k];
+        for (uint window = 0u; window < 4u; ++window) {
+            uint shift = window * 8u;
+            uint block = shift == 0u ? ref.x :
+                (ref.x >> shift) | (ref.y << (32u - shift));
+            uint difference = byte_sad(block, query, fn != 0u);
+            if (fn == 2u) {
+                result[window] = accum[window] + difference;
+            } else {
+                uint half_shift = (window & 1u) * 16u;
+                uint sum = ((accum[window / 2u] >> half_shift) & 65535u) + difference;
+                result[window / 2u] |= (sum & 65535u) << half_shift;
+            }
+        }
+        results[lane] = result;
+    }
+    for (uint lane = 0u; lane < 64u; ++lane)
+        if (lane_set(mask, lane))
+            for (uint k = 0u; k < count; ++k)
+                write_v(base, dst + k, lane, results[lane][k]);
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -3811,6 +3882,11 @@ uint step_wave(uint w) {
     // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
+        if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
+    if (op == VECTOR_QUAD_SAD) {
+        uint status = step_quad_sad(base, exec_mask, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
         return status;
     }
@@ -3927,7 +4003,7 @@ uint step_wave(uint w) {
     case VECTOR_TERNARY: {
         uint c=imm.x,control=imm.y,fn=control>>6u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>26u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||fn>29u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
@@ -3970,6 +4046,9 @@ uint step_wave(uint w) {
                 case 22u:v=(x&y)|z;break;
                 case 23u:v=x|y|z;break;
                 case 26u:v=fp_pack_byte(x,y,z);break;
+                case 27u:v=z+(byte_sad(x,y,false)<<16u);break;
+                case 28u:v=z+byte_sad(x,y,true);break;
+                case 29u:v=byte_lerp(x,y,z);break;
                 case 24u:
                 case 25u: {
                     uint width=fn==24u?8u:16u;
