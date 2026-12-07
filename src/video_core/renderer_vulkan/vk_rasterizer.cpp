@@ -60,6 +60,7 @@ namespace Vulkan {
 
 struct VirtualComputeCache {
     u64 hash{};
+    VAddr guest_base{};
     u32 fp32_mode{}, fp64_mode{};
     Shader::Virtual::RelativeRegisterLimits relative_limits;
     std::vector<u32> guest_words;
@@ -2241,7 +2242,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto lower = [&](const V::FetchShaderReplay* fetch) {
             auto compiled = V::CompileVirtualProgram(decoded, fp32, fragment,
                                                      fragment ? packed_targets : 0, factor, {},
-                                                     ring, {}, fp64, limits, fetch);
+                                                     ring, {}, fp64, limits, fetch, pgm.Address<VAddr>());
             if (compiled.writes_gds && std::ranges::any_of(compiled.code, [](const auto& inst) {
                     return V::IsGdsAccess(inst.op) && (inst.imm & V::GdsWrite) &&
                            !(inst.imm & V::GdsAtomic);
@@ -2259,7 +2260,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (source.field != OperandField::ScalarGPR || (source.code & 1u) ||
             source.code + 1 >= user_count || link.field != OperandField::ScalarGPR ||
             (link.code & 1u) || link.code >= V::OrdinaryScalarRegisters - 1)
-            return {V::CompileStatus::UnsupportedOperand, 0, {}};
+            return lower(nullptr);
         const VAddr address = u64{pgm.user_data[source.code]} |
                               (u64{pgm.user_data[source.code + 1]} << 32);
         auto fetch_code = ReadVirtualFetchCode(address, link.code, user_count,
@@ -2267,9 +2268,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                                   return ReadVirtualShaderMemory(addr, words);
                                               });
         if (!fetch_code)
-            return {V::CompileStatus::UnsupportedOperand, 0, {}};
+            return lower(nullptr);
         const auto body = V::CompileVirtualProgram(fetch_code->instructions, fp32, false, 0,
-                                                   {}, {}, {}, {}, fp64, limits);
+                                                   {}, {}, {}, {}, fp64, limits, nullptr, address);
         const V::FetchShaderReplay fetch{address, pgm.Address<VAddr>(), link.code, body,
                                          fetch_code->base_vertex_sgpr};
         return lower(&fetch);
@@ -4162,7 +4163,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                           (static_cast<u32>(cs.settings.fp_denorm_mode64) << 2);
     const auto relative_limits =
         V::RelativeRegisterLimits::FromProgram(cs.settings.num_sgprs, cs.settings.num_vgprs);
+    const VAddr guest_base = cs.Address<VAddr>();
     if (!virtual_compute_code || virtual_compute_code->hash != params.hash ||
+        virtual_compute_code->guest_base != guest_base ||
         virtual_compute_code->fp32_mode != fp32_mode || virtual_compute_code->fp64_mode != fp64_mode ||
         virtual_compute_code->relative_limits != relative_limits ||
         !std::ranges::equal(virtual_compute_code->guest_words, params.code)) {
@@ -4175,12 +4178,13 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         }
         auto cache = std::make_unique<VirtualComputeCache>();
         cache->hash = params.hash;
+        cache->guest_base = guest_base;
         cache->fp32_mode = fp32_mode;
         cache->fp64_mode = fp64_mode;
         cache->relative_limits = relative_limits;
         cache->guest_words.assign(params.code.begin(), params.code.end());
         cache->program = V::CompileVirtualProgram(decoded, fp32_mode, false, 0, {}, {}, {}, {},
-                                                  fp64_mode, relative_limits);
+                                                  fp64_mode, relative_limits, nullptr, guest_base);
         if (cache->program) {
             cache->packed = G::PackProgram(cache->program.code);
         }
@@ -4196,7 +4200,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         compiled.code, [](const auto& inst) { return inst.op == V::Op::BufferAtomic64; });
     const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {
         if (inst.op == V::Op::FloatAlu)
-            return V::Float32::Approximation(static_cast<V::Float32::Function>(inst.imm & 255u));
+            return V::Float32::Approximation(static_cast<V::Float32::Function>(inst.imm & 255u)) ||
+                   V::Float32::ExtendedApproximation(static_cast<V::Float32::Function>(inst.imm & 255u));
         if (inst.op == V::Op::Float32Divide)
             return true;
         if (inst.op != V::Op::Float64Alu) {
@@ -4580,6 +4585,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto& inst = compiled.code[pc];
         if (V::HasBranchTarget(inst.op))
             has_backedge |= inst.imm <= pc;
+        has_backedge |= V::HasDynamicBranch(inst.op);
         if (synchronized_gds && inst.op == V::Op::Barrier && inst.imm != V::BarrierDrainsGds)
             return false;
     }
