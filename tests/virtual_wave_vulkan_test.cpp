@@ -3058,6 +3058,191 @@ static unsigned TestRaw32ImageReinterpretation(Device& device, Vulkan::VirtualWa
     return checks;
 }
 
+static unsigned TestConvertedImageReinterpretation(Device& device,
+                                                   Vulkan::VirtualWaveReference& vm) {
+    using Flat = FlatImageSnapshot;
+    using Layout = ImageSnapshotLayout;
+    using K = ResourceKind;
+    struct Format {
+        Word data, number;
+        Word Word1() const { return (data << 20u) | (number << 26u); }
+    };
+    struct Case { Format a, b; };
+    const Case cases[] = {
+        {{1,0},{1,4}}, {{1,4},{1,5}},
+        {{2,4},{3,0}}, {{3,5},{2,0}},
+        {{4,4},{10,0}}, {{4,7},{10,5}},
+        {{5,0},{9,4}}, {{9,5},{10,0}},
+        {{10,4},{4,5}}, {{12,0},{11,7}},
+        {{11,4},{12,5}}, {{14,7},{14,4}},
+    };
+    enum class Scenario { ReadOnly, BothWrite, Stale, Atomic };
+    unsigned checks = 0;
+    for (const auto& test : cases) {
+        const auto ac = CoherentImageCodec::Decode(test.a.Word1());
+        const auto bc = CoherentImageCodec::Decode(test.b.Word1());
+        assert(ac && bc && ac->Bytes() == bc->Bytes());
+        const Word amask = (1u << ac->codec.format.components) - 1u;
+        const Word bmask = (1u << bc->codec.format.components) - 1u;
+        const Flat::Descriptor da{0x100u,test.a.Word1(),3u|(3u<<14u),
+                                  (13u<<28u)|(1u<<16u),1u,1u<<13u,0,0};
+        const Flat::Descriptor db{0x100u,test.b.Word1(),3u|(3u<<14u),
+                                  (13u<<28u)|(1u<<16u)|(1u<<12u),1u,1u|(1u<<13u),0,0};
+        assert(Flat::CoherentBackingDescriptor(da) == Flat::CoherentBackingDescriptor(db));
+        const auto al = Layout::Create(4,4,2,Layout::Kind::Array2D,2);
+        const auto bl = Layout::Create(2,2,1,Layout::Kind::Array2D,1);
+        assert(al && bl);
+        const Word split = al->words;
+        const auto physical = [&](Word m, Word x, Word y, Word z, Word seed) {
+            std::array<std::uint8_t,16> bytes{};
+            for (Word c = 0; c < ac->Bytes(); ++c)
+                bytes[c] = static_cast<std::uint8_t>(seed + m*17u + x*23u + y*71u + z*91u + c*47u);
+            return bytes;
+        };
+        for (bool reverse : {false,true})
+            for (auto scenario : {Scenario::ReadOnly,Scenario::BothWrite,Scenario::Stale,Scenario::Atomic}) {
+                if (scenario == Scenario::Atomic &&
+                    !(test.a.data == 4u && (test.a.number == 4u || test.a.number == 5u)))
+                    continue;
+                const bool writes_b = scenario == Scenario::BothWrite;
+                std::vector<Word> pixels(split + bl->words);
+                const auto fill = [&](const Layout& layout, const CoherentImageCodec& codec,
+                                      Word first, Word mip, Word layer) {
+                    const auto header=layout.Header();
+                    std::ranges::copy(header,pixels.begin()+first);
+                    for (Word m=0;m<layout.levels;++m)
+                        for (Word z=0;z<layout.slices;++z)
+                            for (Word y=0;y<layout.Height(m);++y)
+                                for (Word x=0;x<layout.Width(m);++x) {
+                                    const auto bytes=physical(m+mip,x,y,z+layer,19);
+                                    const auto value=codec.Decode(std::span{bytes}.first(codec.Bytes()));
+                                    assert(value);
+                                    std::ranges::copy(*value,pixels.begin()+first+*layout.Texel(m,x,y,z));
+                                }
+                };
+                fill(*al,*ac,0,0,0);
+                fill(*bl,*bc,split,1,1);
+                if (scenario==Scenario::Stale) {
+                    const auto bytes=physical(1,1,0,1,20);
+                    const auto value=bc->Decode(std::span{bytes}.first(bc->Bytes()));
+                    assert(value);
+                    std::ranges::copy(*value,pixels.begin()+split+*bl->Texel(0,1,0,0));
+                }
+                auto expected_pixels=pixels;
+                std::vector<Gpu::RawBinding> bindings;
+                const auto bind=[&](const Flat::Descriptor& d,Word first,Word count,Word sgpr,bool write) {
+                    std::array<Word,4> low{},high{};
+                    std::copy_n(d.begin(),4,low.begin());
+                    std::copy_n(d.begin()+4,4,high.begin());
+                    bindings.push_back({low,first,count,sgpr,write?K::ImageWriteLow:K::ImageLow});
+                    bindings.back().image_alias=true;
+                    bindings.push_back({high,first,count,sgpr+4,write?K::ImageWriteHigh:K::ImageHigh});
+                    bindings.back().image_alias=true;
+                };
+                if(reverse) {
+                    bind(db,split,bl->words,8,writes_b);
+                    bind(da,0,split,0,true);
+                } else {
+                    bind(da,0,split,0,true);
+                    bind(db,split,bl->words,8,writes_b);
+                }
+                std::vector<RawBufferView> views;
+                for (const auto& binding : bindings)
+                    views.push_back({binding.descriptor,std::span{pixels}.subspan(binding.first,
+                        binding.count),binding.sgpr,binding.kind,false,0,false,true});
+                WorkgroupState group(64,0);
+                auto& wave=group.Waves()[0];
+                wave.exec=LaneBit(31)|LaneBit(32);
+                for (Word k=0;k<8;++k) {
+                    wave.SetScalar(k,da[k]);wave.SetScalar(8+k,db[k]);
+                }
+                const bool atom=scenario==Scenario::Atomic;
+                // Image atomics have no explicit mip operand. Use the
+                // non-atomic cases for the shared mip, and keep the atomic
+                // case in mip zero (outside the alias's view).
+                std::array<std::array<Word,4>,2> first_read{},second_read{},last_read{};
+                for (Word lane : {31u,32u}) {
+                    const Word x=lane-31u;
+                    wave.SetVector(0,lane,x);wave.SetVector(1,lane,0);
+                    wave.SetVector(2,lane,1);wave.SetVector(3,lane,atom?0u:1u);
+                    wave.SetVector(4,lane,x);wave.SetVector(5,lane,0);
+                    wave.SetVector(6,lane,0);wave.SetVector(7,lane,0);
+                    auto bytes=physical(1,x,0,1,201);
+                    const auto av=ac->Decode(std::span{bytes}.first(ac->Bytes()));
+                    const auto bv=bc->Decode(std::span{bytes}.first(bc->Bytes()));
+                    assert(av && bv);
+                    first_read[x]=*av;second_read[x]=*bv;
+                    for (Word c=0;c<4;++c) {
+                        wave.SetVector(8+c,lane,(*av)[c]);
+                        wave.SetVector(16+c,lane,0xfeedfaceu);
+                        wave.SetVector(20+c,lane,0xfeedfaceu);
+                        wave.SetVector(24+c,lane,0xfeedfaceu);
+                    }
+                    bytes=physical(1,x,0,1,93);
+                    const auto next_a=ac->Decode(std::span{bytes}.first(ac->Bytes()));
+                    const auto next_b=bc->Decode(std::span{bytes}.first(bc->Bytes()));
+                    assert(next_a && next_b);
+                    for (Word c=0;c<4;++c)wave.SetVector(12+c,lane,(*next_b)[c]);
+                    last_read[x]=writes_b?*next_a:*av;
+                    if (scenario==Scenario::Stale)
+                        continue;
+                    const Word ai=*al->Texel(atom?0u:1u,x,0,1);
+                    const Word bi=split+*bl->Texel(0,x,0,0);
+                    if (atom) {
+                        const Word old=pixels[ai];
+                        wave.SetVector(8,lane,0xffffffffu);
+                        last_read[x][0]=old+0xffffffffu;
+                        expected_pixels[ai]=last_read[x][0];
+                    } else {
+                        std::ranges::copy(last_read[x],expected_pixels.begin()+ai);
+                        const auto final_b=writes_b?*next_b:*bv;
+                        std::ranges::copy(final_b,expected_pixels.begin()+bi);
+                    }
+                }
+                const Word flags=ImageArrayView|ImageMipOperand;
+                std::vector<Instruction> code;
+                if (atom) {
+                    code.push_back({Op::ImageAtomic2D,8,0,0,
+                        ImageArrayView|16u|Word(AtomicFunction::Add)});
+                    code.push_back({Op::ImageLoad2D,24,0,0,ImageArrayView|amask});
+                } else {
+                    code.push_back({Op::ImageStore2D,8,0,0,flags|amask});
+                    code.push_back({Op::ImageLoad2D,16,0,0,flags|amask});
+                    code.push_back({Op::ImageLoad2D,20,4,8,flags|bmask});
+                    if(writes_b)code.push_back({Op::ImageStore2D,12,4,8,flags|bmask});
+                    code.push_back({Op::ImageLoad2D,24,0,0,flags|amask});
+                }
+                code.push_back({Op::Halt});
+                auto initial=Gpu::PackWorkgroup(64,group,Status::Advanced);
+                assert(Gpu::AppendRawBuffers(initial,bindings,pixels));
+                Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+                assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+                const auto status=scenario==Scenario::Stale?Status::MemoryFault:Status::Halted;
+                assert(group.Run(code,16,std::span{views})==status);
+                assert(pixels==expected_pixels);
+                for (Word lane : {31u,32u}) {
+                    const Word x=lane-31u;
+                    for (Word c=0;c<ac->codec.format.components;++c) {
+                        assert(wave.vgpr[24+c][lane]==(status==Status::Halted?
+                            last_read[x][c]:0xfeedfaceu));
+                        if(!atom)assert(wave.vgpr[16+c][lane]==(status==Status::Halted?
+                            first_read[x][c]:0xfeedfaceu));
+                    }
+                    if(!atom)for (Word c=0;c<bc->codec.format.components;++c)
+                        assert(wave.vgpr[20+c][lane]==(status==Status::Halted?
+                            second_read[x][c]:0xfeedfaceu));
+                }
+                auto expected=Gpu::PackWorkgroup(64,group,status);
+                assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
+                device.Execute(vm,{Gpu::AbiVersion,1,64,0,Word(code.size()),16,
+                    Word(pixels.size()),0,Word(bindings.size())});
+                assert(std::equal(expected.begin(),expected.end(),state.mapped));
+                ++checks;
+            }
+    }
+    return checks;
+}
+
 static unsigned TestStorageImageDimensions(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Layout = ImageSnapshotLayout;
     using K = ResourceKind;
@@ -5064,6 +5249,7 @@ int main(int argc, char** argv) {
     checks += TestCoherentImageAliases(device, vm);
     checks += TestFormattedStorageImageWrites(device, vm);
     checks += TestRaw32ImageReinterpretation(device, vm);
+    checks += TestConvertedImageReinterpretation(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},
