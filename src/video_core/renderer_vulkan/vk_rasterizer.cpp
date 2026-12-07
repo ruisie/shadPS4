@@ -2212,10 +2212,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto compiled = V::CompileVirtualProgram(decoded, fp32, fragment,
                                                      fragment ? packed_targets : 0, factor, {},
                                                      ring, {}, fp64, limits, fetch);
-            if (compiled.writes_gds &&
-                (!fragment || std::ranges::any_of(compiled.code, [](const auto& inst) {
-                     return V::IsGdsAccess(inst.op) && !(inst.imm & V::GdsAtomic);
-                 })))
+            if (compiled.writes_gds && std::ranges::any_of(compiled.code, [](const auto& inst) {
+                    return V::IsGdsAccess(inst.op) && (inst.imm & V::GdsWrite) &&
+                           !(inst.imm & V::GdsAtomic);
+                }))
                 return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
             return compiled;
         };
@@ -2321,6 +2321,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& vertex_program = geometry ? regs.es_program : regs.vs_program;
     const auto vs = compile(vertex_program, false, {}, es_ring, !tessellated);
     auto fs = compile(regs.ps_program, true);
+    const auto writes_resources = [](const V::CompileResult& program) {
+        return program.writes_buffer || program.write_image_mask || program.writes_gds;
+    };
+    // Indirect draws may reuse resource snapshots across different records.
+    // Keep non-fragment writes disabled until record-to-record epochs exist.
+    const bool allow_nonfragment_writes = !indirect;
     if (attachmentless && ((!fs.write_image_mask && !fs.writes_buffer && !fs.writes_gds) ||
                            exports.Components()))
         return false;
@@ -2363,9 +2369,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (geometry) {
         gs = compile(regs.gs_program, false, {}, gs_ring);
         if (!gs || !gs.geometry_read_sgpr || !gs.geometry_write_sgpr || !vs.geometry_write_sgpr ||
-            gs.writes_buffer ||
+            (writes_resources(gs) && !allow_nonfragment_writes) ||
             !R::ReplayShaderAdmissible(gs.code, false, {}, true, R::LocalMemoryAccess::None, false,
-                                       true) ||
+                                       true, allow_nonfragment_writes) ||
             ((gs.buffer_mask | gs.image_mask | (gs.image_mask << 1)) & 0xc0000000u))
             return false;
     }
@@ -2395,27 +2401,31 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         ls = compile(regs.ls_program, false, {}, {}, true);
         hs = compile(regs.hs_program, false, V::TessFactorTarget{factor_surface->sgpr, user_count});
-        if (!ls || !hs || !hs.tess_factor_sgpr || ls.writes_buffer || hs.writes_buffer ||
-            !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite) ||
+        if (!ls || !hs || !hs.tess_factor_sgpr ||
+            (!allow_nonfragment_writes && (writes_resources(ls) || writes_resources(hs))) ||
+            !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
+                                       false, false, allow_nonfragment_writes) ||
             !R::ReplayShaderAdmissible(hs.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
-                                       true))
+                                       true, false, allow_nonfragment_writes))
             return false;
     }
-    // Direct vertex invocations can publish buffer effects after a successful
-    // draw. Multi-stage and indirect replay still require verified resource epochs.
-    const bool vertex_buffer_writes = vs.writes_buffer && !geometry && !tessellated && !indirect;
-    if (!vs || !fs || (vs.writes_buffer && !vertex_buffer_writes) ||
+    const bool nonfragment_writes = writes_resources(vs) || writes_resources(gs) ||
+                                    writes_resources(ls) || writes_resources(hs);
+    if (!vs || !fs || (nonfragment_writes && !allow_nonfragment_writes) ||
         !R::ReplayShaderAdmissible(vs.code, false, {}, true,
                                    tessellated ? R::LocalMemoryAccess::Read
                                                : R::LocalMemoryAccess::None,
-                                   false, false, vertex_buffer_writes) ||
+                                   false, false, allow_nonfragment_writes) ||
         !R::ReplayShaderAdmissible(fs.code, true, exports, true,
                                    fragment_lds ? R::LocalMemoryAccess::LanePrivate
                                                 : R::LocalMemoryAccess::None,
                                    false, false, true)) {
         return false;
     }
-    if (fs.writes_gds && (vs.uses_gds || gs.uses_gds || ls.uses_gds || hs.uses_gds))
+    const u32 gds_users = u32{vs.uses_gds} + u32{fs.uses_gds} + u32{gs.uses_gds} +
+                          u32{ls.uses_gds} + u32{hs.uses_gds};
+    if (gds_users > 1 && (vs.writes_gds || fs.writes_gds || gs.writes_gds ||
+                          ls.writes_gds || hs.writes_gds))
         return false;
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
             if (i.op != V::Op::Export)
@@ -2621,7 +2631,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (indirect ? !indirect_buffer_is_readable(aligned, copy_bytes)
                      : !IsMapped(aligned, copy_bytes))
             return false;
-        if (vertex_buffer_writes && !guest_accesses.Register(index_capture_context, aligned,
+        if (nonfragment_writes && !guest_accesses.Register(index_capture_context, aligned,
                                                                copy_bytes, false))
             return false;
         GraphicsStaging read{pool,
@@ -2671,7 +2681,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const Snapshot* owner{};
     };
     std::vector<StorageBuffer> written_buffers;
-    std::vector<VirtualStorageImage> written_images;
+    struct WrittenImage {
+        VirtualStorageImage image;
+        const Snapshot* owner;
+    };
+    std::vector<WrittenImage> written_images;
     const auto overlaps_storage_buffer = [&](VAddr address, u64 size) {
         return std::ranges::any_of(written_buffers, [&](const auto& buffer) {
             return overlaps(address, size, buffer.address, buffer.bytes);
@@ -2909,6 +2923,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u64 max_snapshot_bytes = std::min<u64>(
         u64{V::Gpu::MaxGraphicsSnapshotWords} * sizeof(u32), limits.maxStorageBufferRange / 2);
     std::vector<u32> gds_snapshot;
+    const Snapshot* gds_owner = nullptr;
     const auto read_memory = [&](VAddr address, std::span<u32> words) {
         return !overlaps_storage_buffer(address, words.size_bytes()) &&
                std::ranges::none_of(planes, [&](const auto& plane) {
@@ -2921,14 +2936,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                               bool fragment_stage = false,
                               const R::VertexStage* vertex_stage = nullptr,
                               std::span<const R::VertexInvocation> invocations = {}) {
-        if (program.write_image_mask && !fragment_stage)
+        const bool allow_writes = fragment_stage || allow_nonfragment_writes;
+        if (writes_resources(program) && !allow_writes)
             return false;
-        const bool allow_buffer_writes = fragment_stage ||
-                                         (vertex_buffer_writes && &result == &vertex_buffers);
         const auto register_access = [&](VAddr address, u64 bytes, bool writes) {
             // Both shader stages have private storage. Even an alias through a
             // different resource type must not observe stale pre-draw contents.
-            return !vertex_buffer_writes || guest_accesses.Register(context, address, bytes, writes);
+            return !nonfragment_writes || guest_accesses.Register(context, address, bytes, writes);
         };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
@@ -2961,6 +2975,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     program.uses_gds > V::Gpu::MaxRawBuffers)
             return false;
         if (program.uses_gds) {
+            if (program.writes_gds) {
+                if (!allow_writes || (gds_owner && gds_owner != &result))
+                    return false;
+                gds_owner = &result;
+            }
             if (gds_snapshot.empty()) {
                 const auto* gds = buffer_cache.GetGdsBuffer();
                 if (!gds)
@@ -3009,7 +3028,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         for (const auto& binding : prologue->buffers) {
             const auto& [sgpr, descriptor, written] = binding;
             const bool writes = written;
-            if (writes && !allow_buffer_writes)
+            if (writes && !allow_writes)
                 return false;
             const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
             const VAddr address = sharp.base_address;
@@ -3156,15 +3175,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         };
         const auto overlaps_storage_image = [&](VAddr address, u64 size) {
             return std::ranges::any_of(written_images, [&](const auto& entry) {
-                return overlaps(address, size, entry.desc.info.guest_address,
-                                entry.desc.info.guest_size);
+                return overlaps(address, size, entry.image.desc.info.guest_address,
+                                entry.image.desc.info.guest_size);
             });
         };
-        if (fragment_stage && program.write_image_mask) {
+        const auto find_stage_image = [&](const auto& descriptor) {
+            return std::ranges::find_if(written_images, [&](const auto& entry) {
+                return entry.owner == &result && entry.image.descriptor == descriptor;
+            });
+        };
+        if (allow_writes && program.write_image_mask) {
             for (const auto& binding : prologue->images) {
-                if (!binding.written ||
-                    std::ranges::find(written_images, binding.descriptor,
-                                      &VirtualStorageImage::descriptor) != written_images.end())
+                if (!binding.written || find_stage_image(binding.descriptor) != written_images.end())
                     continue;
                 u32 slots = 0;
                 for (const auto& alias : prologue->images) {
@@ -3222,16 +3244,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 result.storage.resize(entry->first + entry->layout.words);
                 if (!entry->Pack(std::span{result.storage}.subspan(entry->first), read.ref.mapped))
                     return false;
-                written_images.push_back(std::move(*entry));
+                written_images.push_back({std::move(*entry), &result});
             }
         }
         for (const auto& binding : prologue->images) {
-            if (const auto entry = std::ranges::find(written_images, binding.descriptor,
-                                                     &VirtualStorageImage::descriptor);
+            if (const auto entry = find_stage_image(binding.descriptor);
                 entry != written_images.end()) {
-                if (!fragment_stage)
-                    return false;
-                bind_image(binding, entry->first, entry->layout.words, binding.written);
+                bind_image(binding, entry->image.first, entry->image.layout.words, binding.written);
                 continue;
             }
             const bool depth = std::ranges::any_of(program.code, [&](const auto& inst) {
@@ -3316,10 +3335,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                       vertex_buffers, max_snapshot_bytes, false,
                       tessellated ? nullptr : &vertex, plan.vertices))
             return false;
-        vertex.resources = vertex_buffers.View(vertex_buffer_writes);
+        vertex.resources = vertex_buffers.View(writes_resources(vs));
     }
     fragment.resources =
-        fragment_buffers.View(fs.writes_buffer || fs.write_image_mask || fs.writes_gds);
+        fragment_buffers.View(writes_resources(fs));
     R::GeometryStage geometry_stage{};
     if (geometry) {
         const auto user =
@@ -3334,7 +3353,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           gs_input_slot,
                           gs_output_slot,
                           regs.vgt_gs_max_vert_out,
-                          geometry_buffers.View(),
+                          geometry_buffers.View(writes_resources(gs)),
                           draw.last_provoking};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
@@ -3395,11 +3414,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             work.local = {ls.code,
                           static_cast<u32>(patch.vertices.size()),
                           local_inputs.back(),
-                          resources->View()};
+                          resources->View(writes_resources(ls))};
             work.hull = {hs.code,
                          regs.ls_hs_config.hs_output_control_points,
                          hull_inputs.back(),
-                         hull_buffers.View()};
+                         hull_buffers.View(writes_resources(hs))};
             // Private candidate residency, never certified as exact PS4 LDS allocation.
             work.lds_words = V::WorkgroupState::MaxLdsBytes / sizeof(u32);
             const bool quad = work.mode.domain == Shader::Tessellation::Domain::Quad;
@@ -3713,17 +3732,22 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         buffer_upload_bytes += buffer.bytes;
     }
-    const auto gds_binding = std::ranges::find(fragment_buffers.bindings,
-                                              V::ResourceKind::GdsAtomicSnapshot,
-                                              &V::Gpu::RawBinding::kind);
-    const auto* gds = fs.writes_gds ? buffer_cache.GetGdsBuffer() : nullptr;
-    if (fs.writes_gds && !gds)
+    const V::Gpu::RawBinding* gds_binding = nullptr;
+    const auto* gds = gds_owner ? buffer_cache.GetGdsBuffer() : nullptr;
+    if (gds_owner && !gds)
         return false;
     const u64 gds_offset = buffer_upload_bytes;
     if (gds) {
-        if (gds_binding == fragment_buffers.bindings.end() ||
-            u64{gds_binding->count} * sizeof(u32) != gds->SizeBytes())
+        const auto found = std::ranges::find(gds_owner->bindings,
+                                             V::ResourceKind::GdsAtomicSnapshot,
+                                             &V::Gpu::RawBinding::kind);
+        if (found == gds_owner->bindings.end() ||
+            u64{found->count} * sizeof(u32) != gds->SizeBytes() ||
+            found->first > gds_owner->storage.size() ||
+            found->count > gds_owner->storage.size() - found->first ||
+            gds->SizeBytes() > std::numeric_limits<u64>::max() - buffer_upload_bytes)
             return false;
+        gds_binding = &*found;
         buffer_upload_bytes += gds->SizeBytes();
     }
     GraphicsStaging buffer_upload{
@@ -3742,15 +3766,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         if (gds)
             std::memcpy(buffer_upload.ref.mapped + gds_offset,
-                        fragment_buffers.storage.data() + gds_binding->first, gds->SizeBytes());
+                        gds_owner->storage.data() + gds_binding->first, gds->SizeBytes());
         buffer_upload.ref.Flush();
     }
     std::vector<std::unique_ptr<GraphicsStaging>> storage_uploads;
     storage_uploads.reserve(written_images.size());
-    for (const auto& entry : written_images) {
-        if (!entry.Matches(texture_cache.GetImage(entry.id)))
+    for (const auto& written : written_images) {
+        const auto& entry = written.image;
+        if (!written.owner || !entry.Matches(texture_cache.GetImage(entry.id)) ||
+            entry.first > written.owner->storage.size() ||
+            entry.layout.words > written.owner->storage.size() - entry.first)
             return false;
-        const auto data = std::span{fragment_buffers.storage}.subspan(entry.first, entry.layout.words);
+        const auto data = std::span{written.owner->storage}.subspan(entry.first, entry.layout.words);
         storage_uploads.emplace_back(new GraphicsStaging{
             pool, pool.Request(entry.TransferBytes(), VideoCore::MemoryType::HostUncached, 16, true)});
         const auto& upload = storage_uploads.back()->ref;
@@ -3884,7 +3911,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                                    .pMemoryBarriers = &barrier});
     }
     for (std::size_t i = 0; i < written_images.size(); ++i) {
-        const auto& entry = written_images[i];
+        const auto& entry = written_images[i].image;
         (void)texture_cache.FindTexture(entry.id, entry.desc);
         auto& image = texture_cache.GetImage(entry.id);
         const auto& staged = storage_uploads[i]->ref;
