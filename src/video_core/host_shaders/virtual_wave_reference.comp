@@ -646,25 +646,38 @@ uint step_scalar_memory_read(uint base, uint dst, uint a, uint b, uvec2 imm) {
     address.x &= ~3u;
     if (add_pair(address, uvec2(width * 4u - 1u, 0u)).y > 255u) return MEMORY_FAULT;
 
-    uint selected = 0xffffffffu;
-    for (uint r = 0u; r < buffer_count; ++r) {
-        uint at = buffer_base + r * 7u;
-        uint tag = words[at + 6u];
-        if (tag != SCALAR_MEMORY_BINDING && (tag & ~255u) != SCALAR_READABLE) continue;
-        uvec2 start = uvec2(words[at], words[at + 1u] & 255u);
-        if ((start.x & 3u) != 0u || less_pair(address, start, false)) continue;
-        uvec2 delta = sub_pair(address, start);
-        uint index = (delta.x >> 2u) | (delta.y << 30u);
-        uint first = words[at + 4u], count = words[at + 5u];
-        if (first > params.buffer_words || count > params.buffer_words - first) return INVALID;
-        if (delta.y > 3u || index > count || width > count - index) continue;
-        uint candidate = first + index;
-        if (selected != 0xffffffffu && selected != candidate) return MEMORY_FAULT;
-        selected = candidate;
+    // Preflight every requested word before writing any SGPR.
+    // Immutable overlapping snapshots may use different private storage.
+    uint values[16];
+    for (uint i = 0u; i < width; ++i) {
+        uvec2 requested = add_pair(address, uvec2(i * 4u, 0u));
+        bool found = false;
+        uint value = 0u;
+        for (uint r = 0u; r < buffer_count; ++r) {
+            uint at = buffer_base + r * 7u;
+            uint tag = words[at + 6u];
+            if (tag != SCALAR_MEMORY_BINDING && (tag & ~255u) != SCALAR_READABLE)
+                continue;
+            uvec2 start = uvec2(words[at], words[at + 1u] & 255u);
+            if ((start.x & 3u) != 0u || less_pair(requested, start, false))
+                continue;
+            uvec2 delta = sub_pair(requested, start);
+            uint first = words[at + 4u], count = words[at + 5u];
+            if (first > params.buffer_words || count > params.buffer_words - first)
+                return INVALID;
+            if (delta.y > 3u) continue;
+            uint index = (delta.x >> 2u) | (delta.y << 30u);
+            if (index >= count) continue;
+            uint candidate = words[buffer_data + first + index];
+            if (found && value != candidate) return MEMORY_FAULT;
+            found = true;
+            value = candidate;
+        }
+        if (!found) return missing_resource();
+        values[i] = value;
     }
-    if (selected == 0xffffffffu) return missing_resource();
     for (uint i = 0u; i < width; ++i)
-        write_s(base, dst + i, words[buffer_data + selected + i]);
+        write_s(base, dst + i, values[i]);
     return ADVANCED;
 }
 
