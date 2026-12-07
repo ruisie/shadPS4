@@ -3152,9 +3152,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 if (backing == captured_buffers.end())
                     return false;
                 const u32 first = backing->first + (view.address - backing->address) / sizeof(u32);
+                // A physical backing may contain a writable alias, but only
+                // the descriptor observed writing can authorize stores.
                 result.bindings.push_back({view.descriptor, first, count, view.sgpr,
                                            V::ResourceKind::Buffer, !backing->written,
-                                           backing->written, !backing->written});
+                                           view.written, !view.written});
                 continue;
             }
             // A byte-shifted or tail-padded view cannot participate in a
@@ -4146,6 +4148,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         VAddr address;
         u64 size;
         bool padded{};
+        bool written{};
     };
     std::vector<VirtualStorageImage> images;
     struct Range {
@@ -4188,7 +4191,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             }))
             return false;
         resources.push_back({{descriptor, 0, static_cast<u32>(bytes / 4), sgpr}, address, bytes,
-                             logical_bytes != bytes});
+                             logical_bytes != bytes, written});
         if (prefix) {
             // A read-only descriptor can have a byte-aligned guest base. Give it
             // a word-aligned private view without shifting its guest offsets.
@@ -4234,7 +4237,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         resource.binding.first =
             static_cast<u32>((range->offset + resource.address - range->address) / 4);
         resource.binding.scalar_readable = !scalar_memory && !resource.padded && !range->written;
-        resource.binding.read_only = !scalar_memory && !range->written;
+        resource.binding.read_only = !scalar_memory && !resource.written;
     }
     const auto overlap = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
