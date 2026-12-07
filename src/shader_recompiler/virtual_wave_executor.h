@@ -173,6 +173,7 @@ enum class Op : std::uint8_t {
     GuestPcEntry,
     LdsSource2,
     VectorQuadSad,
+    VectorMaskAlu,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -608,6 +609,26 @@ enum class MaskFunction : unsigned {
 };
 constexpr Word AluControl(AluFunction f, OperandKind a, OperandKind b) {
     return static_cast<Word>(f) | (static_cast<Word>(a) << 8) | (static_cast<Word>(b) << 10);
+}
+
+// VOP3B can name an explicit wave-wide scalar mask, independent of VCC.
+constexpr bool VectorMaskFunction(AluFunction f) {
+    return f == AluFunction::AddU || f == AluFunction::SubU ||
+           f == AluFunction::AddC || f == AluFunction::SubB || f == AluFunction::Select;
+}
+constexpr bool VectorMaskReads(AluFunction f) {
+    return f == AluFunction::AddC || f == AluFunction::SubB || f == AluFunction::Select;
+}
+constexpr bool VectorMaskWrites(AluFunction f) { return f != AluFunction::Select; }
+
+// Token zero is VCC; odd tokens name an aligned ordinary SGPR pair.
+// EXEC, M0 and special registers are intentionally not accepted.
+constexpr bool VectorMaskTokenValid(Word token) {
+    return token == 0 || ((token & 1u) && token < OrdinaryScalarRegisters);
+}
+constexpr Mask VectorMaskAluControl(AluFunction f, OperandKind a, OperandKind b,
+                                    Word input, Word output) {
+    return Mask{AluControl(f, a, b)} | (Mask{input} << 32) | (Mask{output} << 40);
 }
 
 constexpr Word PairBitMaskControl(OperandKind width, OperandKind offset) {
@@ -1281,6 +1302,62 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                             EvalTernary(fn, ReadOperand(s, ka, i.a, lane),
                                         ReadOperand(s, kb, i.b, lane),
                                         ReadOperand(s, kc, c, lane)));
+            }
+        }
+        return next();
+    }
+    case Op::VectorMaskAlu: {
+        const auto fn = static_cast<AluFunction>(i.imm & 255u);
+        const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3u);
+        const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3u);
+        const Word input = static_cast<Word>(i.imm >> 32) & 255u;
+        const Word output = static_cast<Word>(i.imm >> 40) & 255u;
+        const bool reads = VectorMaskReads(fn), writes = VectorMaskWrites(fn);
+        if ((static_cast<Word>(i.imm) >= 4096u) || (i.imm >> 48) ||
+            !VectorMaskFunction(fn) || !vr(i.dst) ||
+            !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
+            !VectorMaskTokenValid(input) || !VectorMaskTokenValid(output) ||
+            (!reads && input) || (!writes && output))
+            return Status::InvalidProgram;
+        Mask incoming = 0;
+        if (active) {
+            if (!OperandDefined(s, ka, i.a, active) || !OperandDefined(s, kb, i.b, active))
+                return Status::UndefinedInput;
+            if (reads) {
+                if (!input) {
+                    if (s.vcc_defined != 3)
+                        return Status::UndefinedInput;
+                    incoming = s.vcc;
+                } else {
+                    if (!s.scalar_defined[input - 1] || !s.scalar_defined[input])
+                        return Status::UndefinedInput;
+                    incoming = Mask{s.sgpr[input - 1]} | (Mask{s.sgpr[input]} << 32);
+                }
+            }
+        }
+        // Read the complete old mask before updating any mask destination;
+        // src2 may name the same SGPR pair as sdst, or either may name VCC.
+        Mask predicate = 0;
+        std::array<Word, Width> results{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const auto result = EvalAlu(fn, ReadOperand(s, ka, i.a, lane),
+                ReadOperand(s, kb, i.b, lane), (incoming & LaneBit(lane)) != 0, true, lane);
+            results[lane] = result.value;
+            if (writes && result.condition)
+                predicate |= LaneBit(lane);
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, results[lane]);
+        if (writes) {
+            if (!output) {
+                s.vcc = predicate;
+                s.vcc_defined = 3;
+            } else {
+                s.SetScalar(output - 1, static_cast<Word>(predicate));
+                s.SetScalar(output, static_cast<Word>(predicate >> 32));
             }
         }
         return next();
