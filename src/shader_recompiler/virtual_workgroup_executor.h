@@ -1382,6 +1382,7 @@ private:
     struct ImageAliasTarget {
         std::span<Word> words;
         FlatImageSnapshot snapshot;
+        FlatImageSnapshot::Descriptor descriptor;
     };
 
     static std::optional<std::vector<ImageAliasTarget>> ImageAliasTargets(
@@ -1426,7 +1427,8 @@ private:
             bool duplicate = false;
             for (const auto& peer : targets) {
                 if (peer.words.data() == lo.data.data() && peer.words.size() == lo.data.size()) {
-                    if (peer.snapshot.range.base_mip != target->range.base_mip ||
+                    if (peer.descriptor != candidate ||
+                        peer.snapshot.range.base_mip != target->range.base_mip ||
                         peer.snapshot.range.base_layer != target->range.base_layer ||
                         peer.snapshot.range.layer_count != target->range.layer_count)
                         return std::nullopt;
@@ -1440,7 +1442,7 @@ private:
             if (!source_view->VisitOverlap(*target, [](auto, auto) { return true; }))
                 return std::nullopt;
             if (source_view->range.Overlaps(target->range))
-                targets.push_back({lo.data, *target});
+                targets.push_back({lo.data, *target, candidate});
         }
         return targets;
     }
