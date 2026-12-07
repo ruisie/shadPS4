@@ -14,6 +14,8 @@ struct ScalarMemorySnapshot {
     Mask address;
     std::vector<Word> words;
 
+    bool operator==(const ScalarMemorySnapshot&) const = default;
+
     Gpu::RawBinding Binding(Word first) const {
         return {{static_cast<Word>(address), static_cast<Word>(address >> 32), 0, 0},
                 first, static_cast<Word>(words.size()), 0, ResourceKind::ScalarMemory};
@@ -83,6 +85,7 @@ struct ResourcePrologue {
         Word sgpr;
         std::array<Word, 4> descriptor;
         bool written;
+        bool operator==(const BufferBinding&) const = default;
     };
 
     struct ImageBinding {
@@ -90,6 +93,7 @@ struct ResourcePrologue {
         std::array<Word, 8> descriptor;
         bool written{};
         bool atomic{};
+        bool operator==(const ImageBinding&) const = default;
     };
 
     std::array<Word, ScalarRegisters> sgpr;
@@ -98,6 +102,17 @@ struct ResourcePrologue {
     std::vector<BufferBinding> buffers;
     std::vector<ScalarMemorySnapshot> memory;
     bool reached_end{};
+
+    // An independently prepared invocation may reuse a mutable backing
+    // only when it describes exactly the same physical resources and
+    // access permissions. User registers, PCs and completion flags are
+    // deliberately not part of the identity: each record executes with
+    // its own Wave64 state and resource-fault context.
+    bool SameResourceSnapshot(const ResourcePrologue& other) const {
+        return std::ranges::is_permutation(buffers, other.buffers) &&
+               std::ranges::is_permutation(images, other.images) &&
+               memory == other.memory;
+    }
 
     std::size_t BindingCount() const {
         return buffers.size() + images.size() * 2 + memory.size();
