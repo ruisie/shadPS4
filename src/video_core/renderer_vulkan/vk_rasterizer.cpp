@@ -917,6 +917,7 @@ struct VirtualStorageImage {
     u32 first{};
     std::optional<VirtualSampledImage> sampled;
     std::optional<Shader::Virtual::Texture::LinearFormat> integer_format;
+    std::optional<Shader::Virtual::StorageImageFormat> converted_format;
     u32 components{};
 
     static u32 RawComponents(vk::Format format) {
@@ -981,7 +982,29 @@ struct VirtualStorageImage {
         if (guest_integer != integer.has_value() ||
             (integer && sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format)))
             return std::nullopt;
-        const u32 components = integer ? integer->Components() : RawComponents(info.pixel_format);
+        const auto converted = Shader::Virtual::StorageImageFormat::Decode(descriptor[1]);
+        const auto linear = canonical && !canonical->Integer() && !canonical->srgb
+                              ? canonical->linear : std::nullopt;
+        // Restrict to plain identity-layout formats. A Vulkan-compatible
+        // reinterpretation, remapped packed format or missing channel cannot
+        // be used as a writable canonical normalized image.
+        if (converted) {
+            if (!linear || linear->bytes != converted->format.Bytes() ||
+                linear->Components() != converted->format.components ||
+                sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format))
+                return std::nullopt;
+            for (u32 c = 0; c < linear->Components(); ++c) {
+                const auto& field = linear->fields[c];
+                using Encoding = Shader::Virtual::Texture::ComponentEncoding;
+                if (field.width != converted->format.FieldBits(c) ||
+                    field.offset != converted->format.FieldShift(c) ||
+                    field.encoding != (converted->format.number == 0u ?
+                        Encoding::Unorm : Encoding::Float16))
+                    return std::nullopt;
+            }
+        }
+        const u32 components = converted ? converted->format.components :
+                               integer ? integer->Components() : RawComponents(info.pixel_format);
         const bool integer_scalar = info.pixel_format == vk::Format::eR32Uint ||
                                     info.pixel_format == vk::Format::eR32Sint;
         const bool float_scalar = info.pixel_format == vk::Format::eR32Sfloat;
@@ -999,9 +1022,11 @@ struct VirtualStorageImage {
             if (selection.Get(channel) != AmdGpu::Channel(channel))
                 return std::nullopt;
         VirtualStorageImage result{desc, descriptor, *layout, *view,
+                                   converted ? converted->format.Bytes() :
                                    integer ? integer->bytes : components * u32{sizeof(u32)},
                                    written};
         result.integer_format = integer;
+        result.converted_format = converted;
         result.components = components;
         return result;
     }
@@ -1171,6 +1196,38 @@ struct VirtualStorageImage {
             return false;
         const auto header = layout.Header();
         std::ranges::copy(std::span{header}.first(layout.HeaderWords()), snapshot.begin());
+        if (converted_format) {
+            const auto& format = converted_format->format;
+            const auto copies = Copies(0);
+            for (u32 mip = 0; mip < layout.levels; ++mip) {
+                const auto* source = texels + copies[mip].bufferOffset;
+                for (u64 pixel = 0; pixel < layout.Texels(mip); ++pixel) {
+                    std::array<u32, 4> raw{};
+                    std::memcpy(raw.data(), source + pixel * texel_bytes, texel_bytes);
+                    auto target = snapshot.subspan(layout.offsets[mip] + pixel * 4, 4);
+                    for (u32 c = 0; c < 4; ++c) {
+                        if (c >= components) {
+                            target[c] = c == 3 ? 0x3f800000u : 0u;
+                            continue;
+                        }
+                        const u32 value = format.Read(raw, 0, c);
+                        const auto encoded = format.Encode(value, c);
+                        if (!encoded)
+                            return false;
+                        // Verify the physical encoding itself round-trips.
+                        std::array<u32, 4> check{};
+                        format.Store(check, 0, c, *encoded);
+                        const u32 bits = format.FieldBits(c);
+                        const u32 at = c * bits;
+                        const u32 mask = format.FieldMask(bits) << (at % 32);
+                        if ((check[at / 32] & mask) != (raw[at / 32] & mask))
+                            return false;
+                        target[c] = value;
+                    }
+                }
+            }
+            return true;
+        }
         if (integer_format) {
             const auto copies = Copies(0);
             for (u32 mip = 0; mip < layout.levels; ++mip) {
@@ -1213,6 +1270,27 @@ struct VirtualStorageImage {
     bool Unpack(std::span<const u32> snapshot, u8* texels) const {
         if (sampled || !texels || !MatchesHeader(snapshot))
             return false;
+        if (converted_format) {
+            const auto& format = converted_format->format;
+            const auto copies = Copies(0);
+            for (u32 mip = 0; mip < layout.levels; ++mip) {
+                auto* destination = texels + copies[mip].bufferOffset;
+                for (u64 pixel = 0; pixel < layout.Texels(mip); ++pixel) {
+                    const auto source = snapshot.subspan(layout.offsets[mip] + pixel * 4, 4);
+                    std::array<u32, 4> raw{};
+                    for (u32 c = 0; c < components; ++c) {
+                        const auto encoded = format.Encode(source[c], c);
+                        if (!encoded)
+                            return false;
+                        format.Store(raw, 0, c, *encoded);
+                        if (format.Read(raw, 0, c) != source[c])
+                            return false;
+                    }
+                    std::memcpy(destination + pixel * texel_bytes, raw.data(), texel_bytes);
+                }
+            }
+            return true;
+        }
         if (integer_format) {
             const auto copies = Copies(0);
             // All encoded texels are written into private staging storage.
