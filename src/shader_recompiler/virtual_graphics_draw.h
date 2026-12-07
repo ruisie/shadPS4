@@ -8,9 +8,9 @@
 
 namespace Shader::Replay {
 
-// Candidate graphics orchestration. No shader memory effects are admitted,
-// so failure can discard all private state and attachments without replaying
-// externally visible operations. Actual PS4 topology remains a proof gate.
+// Candidate graphics orchestration. Shader memory effects are captured in
+// private storage and committed only after successful draw evaluation.
+// Actual PS4 topology and cross-stage ordering remain proof gates.
 enum class DrawStatus {
     Success,
     InvalidInput,
@@ -21,6 +21,40 @@ enum class DrawStatus {
     RasterFailed,
     MergeFailed,
 };
+// Independently replayed stages cannot share writable guest bytes: each
+// stage owns its own private snapshot. Reject such draws before publishing
+// any writes, including aliases through distinct descriptors or resource types.
+class DrawResourceAccesses {
+public:
+    bool Register(Word context, std::uint64_t address, std::uint64_t bytes, bool writes) {
+        if (!bytes || bytes > std::numeric_limits<std::uint64_t>::max() - address)
+            return false;
+        const auto end = address + bytes;
+        for (const auto& prior : ranges) {
+            if (prior.context != context && (writes || prior.writes) &&
+                address < prior.end && prior.address < end)
+                return false;
+        }
+        // Coalesce duplicate accesses but retain stage and permission identity.
+        for (const auto& prior : ranges) {
+            if (prior.context == context && prior.writes == writes &&
+                prior.address <= address && end <= prior.end)
+                return true;
+        }
+        ranges.push_back({context, address, end, writes});
+        return true;
+    }
+
+private:
+    struct Range {
+        Word context;
+        std::uint64_t address;
+        std::uint64_t end;
+        bool writes;
+    };
+    std::vector<Range> ranges;
+};
+
 enum class Topology { TriangleList, TriangleStrip, TriangleFan, PointList, LineList, LineStrip };
 struct DrawLimits {
     Word vertices = 65536;
@@ -449,7 +483,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                                    FragmentExportLayout exports = {}, bool allow_reads = false,
                                    LocalMemoryAccess local = LocalMemoryAccess::None,
                                    bool factor_export = false, bool geometry = false,
-                                   bool allow_fragment_writes = false) {
+                                   bool allow_resource_writes = false) {
     if (code.empty())
         return false;
     for (const auto& inst : code) {
@@ -476,7 +510,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::GdsAccess32:
         case Op::GdsAccess64:
             if (!allow_reads || ((inst.imm & Virtual::GdsWrite) &&
-                                 (!fragment || !allow_fragment_writes ||
+                                 (!fragment || !allow_resource_writes ||
                                   !(inst.imm & Virtual::GdsAtomic))))
                 return false;
             break;
@@ -487,15 +521,18 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::BufferTransfer:
             if (!allow_reads || ((inst.op == Op::BufferTransfer &&
                                   (inst.imm & Virtual::BufferTransferStore)) &&
-                                 (!fragment || !allow_fragment_writes)))
+                                 !allow_resource_writes))
                 return false;
             break;
         case Op::ImageStore2D:
         case Op::ImageAtomic2D:
+            if (!fragment || !allow_resource_writes)
+                return false;
+            break;
         case Op::BufferWrite32:
         case Op::BufferAtomic32:
         case Op::BufferAtomic64:
-            if (!fragment || !allow_fragment_writes)
+            if (!allow_resource_writes)
                 return false;
             break;
         case Op::LdsRead32:
@@ -593,11 +630,21 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
                                        ? Virtual::ResourceKind::GdsAtomicSnapshot
                                        : Virtual::ResourceKind::GdsSnapshot))
             return false;
-        if (!resources.capture_context &&
-            (inst.op == Op::BufferRead32 || inst.op == Op::ScalarBufferRead ||
-             inst.op == Op::BufferTransfer || inst.op == Op::FormattedBufferRead) &&
-            !resources.Contains(inst.b))
-            return false;
+        const bool buffer_write =
+            inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
+            inst.op == Op::BufferAtomic64 ||
+            (inst.op == Op::BufferTransfer && (inst.imm & Virtual::BufferTransferStore));
+        if (!resources.capture_context) {
+            if ((buffer_write || inst.op == Op::BufferRead32 ||
+                 inst.op == Op::ScalarBufferRead || inst.op == Op::BufferTransfer ||
+                 inst.op == Op::FormattedBufferRead) && !resources.Contains(inst.b))
+                return false;
+            if (buffer_write && std::ranges::none_of(resources.bindings, [&](const auto& b) {
+                    return b.kind == Virtual::ResourceKind::Buffer && b.sgpr == inst.b &&
+                           b.draw_write && !b.read_only && !b.scalar_readable;
+                }))
+                return false;
+        }
     }
     return true;
 }
@@ -1087,7 +1134,10 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
     const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
     if (plan.status != DrawStatus::Success)
         return fail(plan.status);
-    if (!ReplayShaderAdmissible(vs.code, false, {}, true) ||
+    const bool resource_writes =
+        vs.resources.capture_context || !vs.resources.resource_updates.empty();
+    if (!ReplayShaderAdmissible(vs.code, false, {}, true, LocalMemoryAccess::None, false,
+                                false, resource_writes) ||
         !ReadOnlyBuffersAdmissible(vs.code, vs.resources) || vs.code.size() > limits.instructions ||
         vs.parameters.size() > 32)
         return fail(DrawStatus::UnsupportedStage);
@@ -1102,7 +1152,7 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
     std::vector<VertexOutput> outputs;
     outputs.reserve(plan.vertices.size());
     Word waves = 0;
-    // Vertex waves have disjoint outputs and immutable shared resources.
+    // Vertex waves have disjoint exports. Mutable guest resources require serial replay.
     // Preserve the exact guest wave boundaries and output order. A backend
     // supporting batched dispatch can process equal-size waves in parallel.
     constexpr std::size_t max_batch_waves = 16;
