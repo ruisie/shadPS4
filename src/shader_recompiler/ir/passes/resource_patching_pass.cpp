@@ -36,6 +36,8 @@ IR::Type BufferDataType(const IR::Inst& inst, const Profile& profile) {
     case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor64:
     case IR::Opcode::BufferAtomicCmpSwap64:
+    case IR::Opcode::BufferAtomicRSub64:
+    case IR::Opcode::BufferAtomicMaskOr64:
     case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec64:
@@ -72,6 +74,8 @@ u32 BufferAddressShift(const IR::Inst& inst, AmdGpu::DataFormat data_format) {
     case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor64:
     case IR::Opcode::BufferAtomicCmpSwap64:
+    case IR::Opcode::BufferAtomicRSub64:
+    case IR::Opcode::BufferAtomicMaskOr64:
     case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicInc64:
     case IR::Opcode::BufferAtomicDec64:
@@ -598,6 +602,20 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::SharedAtomicXor64:
         buffer.used_types |= IR::Type::U64;
         inst.ReplaceUsesWith(ir.BufferAtomicXor(handle, address_qwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicRSub32:
+        inst.ReplaceUsesWith(ir.BufferAtomicRSub(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicMaskOr32:
+        inst.ReplaceUsesWith(ir.BufferAtomicMaskOr(handle, address_dwords, inst.Arg(1), inst.Arg(2), {}));
+        break;
+    case IR::Opcode::SharedAtomicRSub64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicRSub(handle, address_qwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicMaskOr64:
+        buffer.used_types |= IR::Type::U64;
+        inst.ReplaceUsesWith(ir.BufferAtomicMaskOr(handle, address_qwords, inst.Arg(1), inst.Arg(2), {}));
         break;
     case IR::Opcode::SharedAtomicSwap32:
         inst.ReplaceUsesWith(ir.BufferAtomicSwap(handle, address_dwords, inst.Arg(1), {}));
