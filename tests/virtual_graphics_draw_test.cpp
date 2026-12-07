@@ -210,7 +210,119 @@ static void CheckStencilExportsAndDepthBounds() {
     }
 }
 
+static void CheckDrawResourceAccesses() {
+    // Different contexts may share immutable ranges, but never share an
+    // independently snapshotted write. Adjacent byte ranges are distinct.
+    R::DrawResourceAccesses access;
+    assert(access.Register(0, 0x1000, 64, false));
+    assert(access.Register(1, 0x1010, 16, false));
+    assert(access.Register(0, 0x1040, 16, true));
+    assert(!access.Register(1, 0x103f, 2, false));
+    assert(!access.Register(1, 0x1000, 4, true));
+    assert(!access.Register(2, 0x1040, 16, true));
+    assert(access.Register(1, 0x1050, 16, true));
+    assert(access.Register(0, 0x1044, 4, true));
+    assert(!access.Register(2, 0x105f, 2, false));
+    assert(access.Register(2, 0x1060, 4, false));
+    assert(!access.Register(2, 0x2000, 0, false));
+    assert(!access.Register(2, std::numeric_limits<std::uint64_t>::max() - 1, 2, false));
+    // Failed registrations leave the ledger unchanged.
+    assert(access.Register(0, 0x1000, 4, true));
+    assert(!access.Register(1, 0x1000, 4, false));
+    R::DrawResourceAccesses inverse;
+    assert(inverse.Register(2, 0x3000, 32, true));
+    assert(!inverse.Register(0, 0x3004, 4, false));
+    assert(inverse.Register(2, 0x3004, 4, false));
+    assert(inverse.Register(0, 0x3020, 4, false));
+}
+
+static void CheckMutableScratchResources() {
+    using K = ResourceKind;
+    const std::array<Word,4> descriptor{0x1000, 0, 16, 0};
+    std::array<Word,4> guest{11, 22, 33, 44};
+    const Gpu::RawBinding binding{descriptor, 0, 4, 0, K::Buffer, false, true};
+    R::ReadOnlyBufferSet parent{std::span{&binding,1}, guest, guest};
+    assert(parent.Valid() && parent.MayWrite() && !parent.ParallelReadOnly());
+    std::vector<Gpu::RawBinding> bindings{binding};
+    std::vector<Word> scratch(guest.begin(), guest.end());
+    // A synthetic geometry output follows the guest prefix; it is returned
+    // to the geometry adapter, not uploaded to the emulated address space.
+    const Gpu::RawBinding stream{{}, 4, 4, 4, K::GeometryStream};
+    bindings.push_back(stream);
+    scratch.insert(scratch.end(), {1, 2, 0, 0});
+    auto view = parent.WithScratch(bindings, scratch);
+    assert(view.Valid());
+    assert(view.resource_updates.data() == scratch.data());
+    std::vector<Word> actual(scratch);
+    actual[1] = 99;
+    actual[6] = 1;
+    actual[7] = 123;
+    std::array<Word,4> output{};
+    auto malformed = actual;
+    malformed[4] = 17;
+    assert(!view.AcceptOutput(malformed, output));
+    assert(guest[1] == 22 && scratch[1] == 22);
+    assert(view.AcceptOutput(actual, output));
+    assert(guest[1] == 22 && scratch[1] == 99);
+    assert((output == std::array<Word,4>{1,2,1,123}));
+    assert(parent.PublishScratch(scratch));
+    assert((guest == std::array<Word,4>{11,99,33,44}));
+    assert(!parent.PublishScratch(std::span{scratch}.first(3)));
+    const Gpu::RawBinding readonly{descriptor, 0, 4, 0, K::Buffer, false, false, true};
+    const R::ReadOnlyBufferSet immutable{std::span{&readonly,1}, guest};
+    auto changed = guest;
+    changed[0] = 0;
+    assert(!immutable.PublishScratch(changed));
+    assert(immutable.PublishScratch(guest));
+    assert(!immutable.WithScratch(bindings, scratch).Valid());
+}
+
+static void CheckVertexStorageEffects() {
+    using K = ResourceKind;
+    const std::array<Word,4> descriptor{0x1000, 0, 16, 0};
+    std::array<Word,4> guest{10, 20, 30, 40};
+    const Gpu::RawBinding write{descriptor, 0, 4, 0, K::Buffer, false, true};
+    const Gpu::RawBinding readonly{descriptor, 0, 4, 0, K::Buffer, false, false, true};
+    const Instruction code[] = {
+        {Op::VImm, 4, 0, 0, 1},
+        {Op::BufferAtomic32, 4, 0, 0,
+         BufferAddress::NoVector | (static_cast<Word>(AtomicFunction::Add) << 13)},
+        {Op::VImm, 5, 0, 0, 0},
+        {Op::VImm, 6, 0, 0, 0},
+        {Op::VImm, 7, 0, 0, 0},
+        {Op::VImm, 8, 0, 0, std::bit_cast<Word>(1.f)},
+        {Op::Export, 12, 15, 1, 0x08070605},
+        {Op::Halt}
+    };
+    R::TriangleDrawPlan plan;
+    // Two complete Wave64 invocations and one partial wave. All update the
+    // same private counter; serial execution must observe the prior wave.
+    for (Word i = 0; i < 129; ++i)
+        plan.vertices.push_back({{}, i, 0});
+    R::VertexStage stage{code, descriptor, {}, 0, 0, 0,
+                         {std::span{&write,1}, guest, guest}};
+    R::CpuDrawBackend backend;
+    assert(!R::ReplayShaderAdmissible(code, false, {}, true));
+    assert(R::ReplayShaderAdmissible(code, false, {}, true, R::LocalMemoryAccess::None,
+                                     false, false, true));
+    assert(R::ReadOnlyBuffersAdmissible(code, stage.resources));
+    const auto success = R::EvaluateVertexStage(plan, stage, backend);
+    assert(success.status == R::DrawStatus::Success);
+    assert(success.waves == 3 && success.outputs.size() == 129);
+    assert((guest == std::array<Word,4>{139,20,30,40}));
+    stage.resources = {std::span{&readonly,1}, guest};
+    assert(!R::ReadOnlyBuffersAdmissible(code, stage.resources));
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::UnsupportedStage);
+    stage.resources = {std::span{&write,1}, guest};
+    assert(!stage.resources.Valid());
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::UnsupportedStage);
+    assert((guest == std::array<Word,4>{139,20,30,40}));
+}
+
 int main() {
+    CheckDrawResourceAccesses();
+    CheckMutableScratchResources();
+    CheckVertexStorageEffects();
     CheckStencilExportsAndDepthBounds();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
