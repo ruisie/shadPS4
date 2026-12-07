@@ -4512,15 +4512,15 @@ uint step_wave(uint w) {
         bool array_view = (imm.x & IMAGE_ARRAY_VIEW) != 0u;
         bool has_mip = (imm.x & IMAGE_MIP_OPERAND) != 0u;
         uint payload = imm.x & ~(IMAGE_ARRAY_VIEW | IMAGE_MIP_OPERAND);
-        uint coords = 2u + uint(array_view);
+        uint minimum_coords = 1u + uint(array_view);
         uint fn=payload&15u;
         bool cmp=atom&&fn==1u,rtn=atom&&(payload&16u)!=0u;
         uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
-        if(imm.y!=0u||a>256u-coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
+        if(imm.y!=0u||a>256u-minimum_coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
            (atom?(has_mip||payload>31u||fn==13u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
-        for (uint k = 0u; k < coords + uint(has_mip); ++k)
+        for (uint k = 0u; k < minimum_coords; ++k)
             if (!defined_mask(base, a + k, effect_mask)) return UNDEFINED_INPUT;
         for(uint k=0u;k<n;++k)if(!defined_mask(base,dst+k,effect_mask))return UNDEFINED_INPUT;
         for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
@@ -4530,14 +4530,26 @@ uint step_wave(uint w) {
         ImageSnapshotLayout image_layout;
         if (!read_image_layout(start, count, image_layout) ||
             (words[start] & (IMAGE_SNAPSHOT_DEPTH | IMAGE_SNAPSHOT_INTEGER)) != 0u ||
-            image_layout.kind != uint(array_view))
+            image_layout.kind == 3u)
             return MEMORY_FAULT;
+        bool one_d = image_layout.kind >= 4u;
+        bool volume = image_layout.kind == 2u;
+        bool is_array = image_layout.kind == 1u || image_layout.kind == 5u;
+        if (array_view != is_array) return MEMORY_FAULT;
+        uint coords = one_d ? 1u + uint(array_view) : 2u + uint(array_view || volume);
+        if (a > 256u - coords - uint(has_mip)) return INVALID;
+        for (uint k = minimum_coords; k < coords + uint(has_mip); ++k)
+            if (!defined_mask(base, a + k, effect_mask)) return UNDEFINED_INPUT;
         uint offsets[64];uvec4 values[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(effect_mask,lane)) {
-            uint x=read_v(base,a,lane),y=read_v(base,a+1u,lane);
-            uint layer = array_view ? read_v(base, a + 2u, lane) : 0u;
+            uint x = read_v(base, a, lane);
+            uint y = one_d ? 0u : read_v(base, a + 1u, lane);
+            uint layer = (array_view || volume)
+                         ? read_v(base, a + (one_d ? 1u : 2u), lane) : 0u;
             uint mip = has_mip ? read_v(base, a + coords, lane) : 0u;
-            if (mip >= image_layout.levels || layer >= image_layout.slices) return MEMORY_FAULT;
+            if (mip >= image_layout.levels) return MEMORY_FAULT;
+            uint slices = volume ? max(1u, image_layout.slices >> mip) : image_layout.slices;
+            if (layer >= slices) return MEMORY_FAULT;
             uint w = max(1u, image_layout.width >> mip), h = max(1u, image_layout.height >> mip);
             if (x >= w || y >= h) return MEMORY_FAULT;
             offsets[lane] = start + image_layout.offsets[mip] + ((layer * h + y) * w + x) * 4u;
