@@ -265,7 +265,125 @@ static void TestDivisionAndModifiers() {
     assert(D::ValidModifiers(D::Function::Add,127));
 }
 
+static void TestSfuCandidate() {
+    using F = Function;
+    const auto bits = [](float x) { return std::bit_cast<Word>(x); };
+    const auto value = [](Word x) { return std::bit_cast<float>(x); };
+    const auto run = [&](F f, float x, Word mode=12u) {
+        assert(ValidOperands(f,bits(x),0,mode));
+        return Evaluate(f,bits(x),0,mode);
+    };
+    assert(run(F::Exp2,0.f)==bits(1.f));
+    assert(run(F::Exp2,-0.f)==bits(1.f));
+    assert(run(F::Exp2,128.f)==Infinity);
+    assert(run(F::Exp2,-150.f)==0);
+    assert(run(F::Exp2,-149.f)==1);
+    assert(run(F::Exp2,-149.f,4)==0);
+    for (int n=-149;n<=127;++n)
+        assert(run(F::Exp2,float(n))==bits(std::ldexp(1.f,n)));
+    for (int n=-149;n<=127;++n)
+        assert(run(F::Log2,std::ldexp(1.f,n))==bits(float(n)));
+    assert(run(F::Log2,0.f)==0xff800000u);
+    assert(run(F::Log2,-0.f)==0xff800000u);
+    assert(run(F::Log2Clamp,0.f)==0xff7fffffu);
+    assert(run(F::Log2Clamp,value(Infinity))==0x7f7fffffu);
+    assert(run(F::ReciprocalClamp,0.f)==0x7f7fffffu);
+    assert(run(F::ReciprocalClamp,-0.f)==0xff7fffffu);
+    assert(run(F::ReciprocalLegacy,0.f)==0);
+    assert(run(F::ReciprocalLegacy,-0.f)==Sign);
+    assert(run(F::ReciprocalSqrtClamp,0.f)==0x7f7fffffu);
+    assert(run(F::ReciprocalSqrtLegacy,-0.f)==0);
+    for (float x:{0.125f,0.5f,1.f,2.f,4.f,16.f,128.f}) {
+        assert(run(F::ReciprocalClamp,x)==run(F::Reciprocal,x));
+        assert(run(F::ReciprocalLegacy,x)==run(F::Reciprocal,x));
+        assert(run(F::ReciprocalSqrtClamp,x)==run(F::ReciprocalSqrt,x));
+        assert(run(F::ReciprocalSqrtLegacy,x)==run(F::ReciprocalSqrt,x));
+    }
+    assert(run(F::SinTurns,-0.f)==Sign);
+    assert(run(F::CosTurns,-0.f)==bits(1.f));
+    for (int i=-256;i<=256;++i) {
+        const float x=float(i);
+        assert(run(F::SinTurns,x)==0 || run(F::SinTurns,x)==Sign);
+        assert(run(F::CosTurns,x)==bits(1.f));
+        if(i<256) {
+            assert(run(F::SinTurns,x+0.25f)==bits(1.f));
+            assert(run(F::CosTurns,x+0.25f)==0);
+            assert(run(F::SinTurns,x+0.5f)==0);
+            assert(run(F::CosTurns,x+0.5f)==bits(-1.f));
+            assert(run(F::SinTurns,x+0.75f)==bits(-1.f));
+            assert(run(F::CosTurns,x+0.75f)==0);
+        }
+    }
+    // These accuracy thresholds test the numerical candidate, not the
+    // console SFU ROM. Host libm is used only as an independent oracle.
+    std::mt19937 rng(314159);
+    std::uniform_real_distribution<float> exp_input(-126.f,127.f);
+    std::uniform_real_distribution<float> phase_input(-256.f,256.f);
+    constexpr double tau=6.283185307179586476925286766559;
+    for(unsigned i=0;i<50000;++i) {
+        const float x=exp_input(rng);
+        const double exp_expected=std::exp2(double(x));
+        const double exp_actual=value(run(F::Exp2,x));
+        assert(std::abs(exp_actual-exp_expected)<=exp_expected*2e-6);
+        const Word log_bits=(rng() & 0x7fffffffu);
+        if(log_bits && Finite(log_bits)) {
+            const double expected=std::log2(double(value(log_bits)));
+            const double actual=value(run(F::Log2,value(log_bits)));
+            assert(std::abs(actual-expected)<=std::max(1e-10,std::abs(expected)*2e-6));
+        }
+        const float phase=phase_input(rng);
+        assert(std::abs(double(value(run(F::SinTurns,phase)))-
+                        std::sin(double(phase)*tau))<2e-6);
+        assert(std::abs(double(value(run(F::CosTurns,phase)))-
+                        std::cos(double(phase)*tau))<2e-6);
+    }
+    for(Word bad:{0x7fc00000u,0xffc00000u}) {
+        assert(!ValidOperands(F::Exp2,bad,0,12));
+        assert(!ValidOperands(F::Log2,bad,0,12));
+        assert(!ValidOperands(F::SinTurns,bad,0,12));
+    }
+    assert(!ValidOperands(F::Log2,bits(-1.f),0,12));
+    assert(!ValidOperands(F::SinTurns,bits(257.f),0,12));
+    assert(!ValidOperands(F::Exp2,bits(1.f),0,13));
+}
+
+static void TestNormalizedPacking() {
+    using F=Function;
+    const auto bits=[](float x){return std::bit_cast<Word>(x);};
+    assert(PackNormalized16(bits(0.5f),bits(1.f),false)==0xffff8000u);
+    assert(PackNormalized16(bits(-1.f),bits(1.f),true)==0x7fff8001u);
+    assert(PackNormalized16(bits(-0.5f),bits(0.5f),true)==0x4000c000u);
+    assert(PackNormalized16(bits(-2.f),bits(2.f),false)==0xffff0000u);
+    assert(PackNormalized16(0xff800000u,Infinity,true)==0x7fff8001u);
+    assert(ValidModifiers(F::PackUnorm16,15));
+    assert(!ValidModifiers(F::PackUnorm16,16));
+    assert(!ValidOperands(F::PackSnorm16,0x7fc00000u,0,12));
+    // Exhaust every physical normalized code, including signed extremes.
+    for(Word i=0;i<=65535;++i) {
+        const float x=float(double(i)/65535.0);
+        assert((PackNormalized16(bits(x),0,false)&65535u)==i);
+    }
+    for(int i=-32767;i<=32767;++i) {
+        const float x=float(double(i)/32767.0);
+        assert((PackNormalized16(bits(x),0,true)&65535u)==(Word(i)&65535u));
+    }
+    for(Word selector=0;selector<16;++selector) {
+        const Word shift=(selector&3u)*8u,old=0xa1b2c3d4u;
+        const auto expected=[&](Word v){return (old&~(255u<<shift))|(v<<shift);};
+        assert(PackByte(bits(0.5f),selector,old)==expected(0));
+        assert(PackByte(bits(1.5f),selector,old)==expected(2));
+        assert(PackByte(bits(2.5f),selector,old)==expected(2));
+        assert(PackByte(bits(254.5f),selector,old)==expected(254));
+        assert(PackByte(bits(255.5f),selector,old)==expected(255));
+        assert(PackByte(bits(-1.f),selector,old)==expected(0));
+        assert(PackByte(0x7fc00000u,selector,old)==expected(0));
+        assert(PackByte(Infinity,selector,old)==expected(255));
+    }
+}
+
 int main() {
+    TestSfuCandidate();
+    TestNormalizedPacking();
     TestDivisionAndModifiers();
     TestBinary64();
     TestExtended32();
