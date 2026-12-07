@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include "shader_recompiler/virtual_image_layout.h"
 #include "shader_recompiler/fragment_clip_replay.h"
 #include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/tessellation_geometry.h"
@@ -31,16 +33,45 @@ enum class DrawAccessKind { Isolated, LinearBuffer, ExactImage };
 
 class DrawResourceAccesses {
 public:
+    struct ImageView {
+        std::uint64_t backing{};
+        Word mips{};
+        Word layers{};
+        Virtual::ImageSubresourceRange range{};
+
+        bool Valid() const {
+            return backing && range.Valid(mips, layers);
+        }
+        bool operator==(const ImageView& other) const {
+            return backing == other.backing && mips == other.mips && layers == other.layers &&
+                   range.base_mip == other.range.base_mip &&
+                   range.mip_count == other.range.mip_count &&
+                   range.base_layer == other.range.base_layer &&
+                   range.layer_count == other.range.layer_count;
+        }
+    };
+
     bool Register(Word context, std::uint64_t address, std::uint64_t bytes, bool writes,
                   DrawAccessKind kind = DrawAccessKind::Isolated,
-                  std::uint64_t identity = 0) {
+                  std::uint64_t identity = 0, std::optional<ImageView> view = std::nullopt) {
         if (!bytes || bytes > std::numeric_limits<std::uint64_t>::max() - address ||
             (kind == DrawAccessKind::ExactImage && !identity) ||
             (kind != DrawAccessKind::ExactImage && identity) ||
-            (kind == DrawAccessKind::LinearBuffer && ((address | bytes) & 3u)))
+            (kind == DrawAccessKind::LinearBuffer && ((address | bytes) & 3u)) ||
+            (view && (kind != DrawAccessKind::ExactImage || !view->Valid())))
             return false;
         const auto end = address + bytes;
         for (const auto& prior : ranges) {
+            // An image identity is a single view, never a mutable alias
+            // that merely happens to have the same descriptor hash.
+            if (kind == DrawAccessKind::ExactImage && prior.kind == kind &&
+                identity == prior.identity &&
+                (address != prior.address || end != prior.end || view != prior.view))
+                return false;
+            if (view && prior.view && view->backing == prior.view->backing &&
+                (address != prior.address || end != prior.end ||
+                 view->mips != prior.view->mips || view->layers != prior.view->layers))
+                return false;
             if (!(writes || prior.writes) || address >= prior.end || prior.address >= end)
                 continue;
             if (prior.context == context && kind == prior.kind &&
@@ -48,18 +79,26 @@ public:
                 continue;
             if (kind == DrawAccessKind::LinearBuffer && prior.kind == kind)
                 continue;
-            if (kind == DrawAccessKind::ExactImage && prior.kind == kind &&
-                identity && identity == prior.identity && address == prior.address && end == prior.end)
-                continue;
+            if (kind == DrawAccessKind::ExactImage && prior.kind == kind) {
+                if (identity == prior.identity)
+                    continue;
+                // Distinct views may share a backing, but only if their
+                // visible physical subresources do not overlap.
+                if (view && prior.view && view->backing == prior.view->backing &&
+                    view->range.CanSnapshotSeparately(prior.view->range, view->mips,
+                                                      view->layers, writes, prior.writes))
+                    continue;
+            }
             return false;
         }
         // Coalesce duplicate accesses but retain stage and permission identity.
         for (const auto& prior : ranges) {
             if (prior.context == context && prior.writes == writes && prior.kind == kind &&
-                prior.identity == identity && prior.address <= address && end <= prior.end)
+                prior.identity == identity && prior.view == view &&
+                prior.address <= address && end <= prior.end)
                 return true;
         }
-        ranges.push_back({context, address, end, writes, kind, identity});
+        ranges.push_back({context, address, end, writes, kind, identity, view});
         return true;
     }
 
@@ -71,6 +110,7 @@ private:
         bool writes;
         DrawAccessKind kind;
         std::uint64_t identity;
+        std::optional<ImageView> view;
     };
     std::vector<Range> ranges;
 };
