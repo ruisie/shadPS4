@@ -299,6 +299,32 @@ struct FragmentExportLayout {
     bool dual_source{};
     Word packed_unorm16_targets{}, packed_snorm16_targets{};
     bool valid_mask_required{};
+    // Guest EXP register enable bits are intersected with the configured
+    // export format, then mapped to attachment component order. Keep the
+    // defaults identical to the previous ABGR32/identity profile.
+    std::array<Word, Fragment::TargetCount> component_masks{15, 15, 15, 15, 15, 15, 15, 15};
+    std::array<Word, Fragment::TargetCount> component_maps{
+        0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654};
+
+    constexpr bool ValidComponents() const {
+        for (Word t = 0; t < Fragment::TargetCount; ++t) {
+            if ((component_masks[t] & ~15u) || component_maps[t] > 0xffffu ||
+                ((PackedTargets() & (1u << t)) && component_masks[t] != 15))
+                return false;
+            for (Word c = 0; c < 4; ++c) {
+                const Word selector = (component_maps[t] >> (4 * c)) & 15u;
+                if (selector >= 8u)
+                    return false;
+            }
+        }
+        return true;
+    }
+    constexpr Word MapComponent(Word target, Word component) const {
+        const Word selector = (component_maps[target] >> (4 * component)) & 15u;
+        // Match CompMapping::Map in the native EXP translator. Constants
+        // in the format mapping leave the corresponding source slot alone.
+        return selector >= 4 ? selector - 4 : component;
+    }
     constexpr Word PackedTargets() const {
         return packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets;
     }
@@ -337,7 +363,7 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
     if (lane >= invocations || state.size() != Gpu::GroupWords(invocations, lds_words) ||
         state.empty() || state[0] != static_cast<Word>(Virtual::Status::Halted) ||
         (layout.sample_mask && layout.mask_log2_samples > 4) || sample >= 16 ||
-        (layout.PackedTargets() & ~255u) ||
+        (layout.PackedTargets() & ~255u) || !layout.ValidComponents() ||
         (layout.packed_fp16_targets & (layout.packed_unorm16_targets | layout.packed_snorm16_targets)) ||
         (layout.packed_unorm16_targets & layout.packed_snorm16_targets))
         return std::nullopt;
@@ -375,13 +401,24 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
                         Fragment::DecodeColor(format, value->values[pair] >> 16, pair + 1);
                 }
             }
-            continue;
-        }
-        result.written[target] = value->written;
-        for (Word c = 0; c < 4; ++c) {
-            if (value->written & (1u << c)) {
-                result.colors[target][c] = std::bit_cast<float>(value->values[c]);
+        } else {
+            result.written[target] = value->written & layout.component_masks[target];
+            for (Word c = 0; c < 4; ++c) {
+                if (result.written[target] & (1u << c)) {
+                    result.colors[target][c] = std::bit_cast<float>(value->values[c]);
+                }
             }
+        }
+        const auto guest_values = result.colors[target];
+        const Word guest_mask = result.written[target];
+        result.colors[target] = {};
+        result.written[target] = 0;
+        for (Word c = 0; c < 4; ++c) {
+            const Word source = layout.MapComponent(target, c);
+            if (!(guest_mask & (1u << source)))
+                continue;
+            result.colors[target][c] = guest_values[source];
+            result.written[target] |= 1u << c;
         }
     }
     if (layout.dual_source) {
