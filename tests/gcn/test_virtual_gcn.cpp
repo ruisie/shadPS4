@@ -1472,3 +1472,61 @@ TEST(VirtualGcn, DecodesReverseSubtractLdsWithAndWithoutReturn) {
         }
     }
 }
+
+TEST(VirtualGcn, DecodesAllFormattedBufferStoreWidths) {
+    using namespace Shader::Gcn;
+    const std::array<Opcode,4> untyped{
+        Opcode::BUFFER_STORE_FORMAT_X, Opcode::BUFFER_STORE_FORMAT_XY,
+        Opcode::BUFFER_STORE_FORMAT_XYZ, Opcode::BUFFER_STORE_FORMAT_XYZW};
+    const std::array<Opcode,4> typed{
+        Opcode::TBUFFER_STORE_FORMAT_X, Opcode::TBUFFER_STORE_FORMAT_XY,
+        Opcode::TBUFFER_STORE_FORMAT_XYZ, Opcode::TBUFFER_STORE_FORMAT_XYZW};
+    constexpr Word formats[]={4,11,13,14};
+    for (bool is_typed : {false,true}) {
+        for (Word width=1;width<=4;++width) {
+            const Word opcode=width+3;
+            const Word first=is_typed
+                ? 0xe8002000u | (opcode<<16) | (formats[width-1]<<19) | (4u<<23)
+                : 0xe0002000u | (opcode<<18);
+            const Word raw[]={first,0x80000100u,0xbf810000u};
+            GcnCodeSlice slice(raw,raw+std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[0].opcode,(is_typed?typed:untyped)[width-1]);
+            const auto program=CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program) << int(program.status);
+            ASSERT_EQ(program.code.size(),2u);
+            EXPECT_EQ(program.code[0].op,Op::FormattedBufferRead);
+            EXPECT_EQ(program.code[0].dst,1u);
+            EXPECT_EQ(program.code[0].a,0u);
+            EXPECT_EQ(program.code[0].b,0u);
+            EXPECT_EQ(program.code[0].imm & BufferTransferStore,BufferTransferStore);
+            EXPECT_EQ(1u+((program.code[0].imm>>13)&3u),width);
+            EXPECT_EQ((program.code[0].imm>>BufferFormatShift)&127u,
+                      is_typed?formats[width-1]|(4u<<4):0u);
+            EXPECT_TRUE(program.writes_buffer);
+            EXPECT_EQ(program.buffer_mask,1u);
+            EXPECT_EQ(program.write_buffer_mask,1u);
+        }
+    }
+}
+
+TEST(VirtualGcn, DecodesBoundedImageIncrementAndDecrement) {
+    using namespace Shader::Gcn;
+    for (Word op : {27u,28u}) {
+        for(bool returns : {false,true}) {
+            const Word raw[]={0xf0001100u | (op<<18) | (returns?0x2000u:0u),
+                              0x00000200u,0xbf810000u};
+            GcnCodeSlice slice(raw,raw+std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[0].opcode,op==27?Opcode::IMAGE_ATOMIC_INC:Opcode::IMAGE_ATOMIC_DEC);
+            const auto program=CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program);
+            EXPECT_EQ(program.write_image_mask,1u);
+            EXPECT_EQ(program.code[0].op,Op::ImageAtomic2D);
+            EXPECT_EQ(program.code[0].imm,
+                      Word(op==27?AtomicFunction::Inc:AtomicFunction::Dec)|(returns?16u:0u));
+        }
+    }
+}
