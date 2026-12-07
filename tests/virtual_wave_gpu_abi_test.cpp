@@ -649,7 +649,7 @@ static void TestStorageImageFormatCodec() {
 
     // No silent conversion for formats whose physical encoding cannot yet
     // be reconstructed exactly or whose component order is remapped.
-    for (Word number : {1u,2u,3u,6u,9u,10u,11u,12u,13u})
+    for (Word number : {2u,3u,6u,9u,10u,11u,12u,13u})
         assert(!describe(10,number));
     for (Word data : {0u,4u,7u,8u,11u,13u,14u,16u,19u,34u,35u,44u})
         assert(!describe(data,0));
@@ -893,9 +893,9 @@ static void TestCoherentImageTexelCodecs() {
 
     // Different physical layouts with the same number of bytes are not
     // admitted unless every possible code can be preserved.
-    for (Word unsupported : {2u<<20u|7u<<26u,10u<<20u|1u<<26u,
-                             6u<<20u|7u<<26u,7u<<20u|7u<<26u,
-                             8u<<20u,10u<<20u|9u<<26u,35u<<20u})
+    for (Word unsupported : {1u<<20u|7u<<26u,4u<<20u|1u<<26u,
+                             7u<<20u|7u<<26u,8u<<20u,
+                             10u<<20u|9u<<26u,35u<<20u})
         assert(!CoherentImageCodec::Decode(unsupported));
     for (Word data=0;data<64;++data)for (Word number=0;number<16;++number) {
         const Word w=(data<<20u)|(number<<26u);
@@ -906,7 +906,74 @@ static void TestCoherentImageTexelCodecs() {
     }
 }
 
+static void TestPartialImageCodecs() {
+    using Flat=FlatImageSnapshot;
+    for (Word data : {1u,2u,3u,5u,9u,10u,12u}) {
+        const Word word=(data<<20u)|(1u<<26u);
+        const auto codec=CoherentImageCodec::Decode(word);
+        assert(codec && !codec->raw32);
+        assert(!Flat::ReinterpretableBytes(word) && Flat::CoherentBytes(word)==codec->Bytes());
+        const auto& format=codec->codec.format;
+        for (Word channel=0;channel<format.components;++channel) {
+            const Word bits=format.FieldBits(channel),limit=1u<<bits,sign=limit>>1u;
+            for (Word code=0;code<limit;++code) {
+                std::array<Word,4> raw{};
+                format.Store(raw,0,channel,code);
+                std::array<std::uint8_t,16> bytes{};
+                for (Word i=0;i<codec->Bytes();++i)
+                    bytes[i]=static_cast<std::uint8_t>(raw[i/4]>>((i%4)*8));
+                const auto decoded=codec->Decode(std::span{bytes}.first(codec->Bytes()));
+                // The most negative code and the next code both represent
+                // -1. Only the canonical latter code is reversible.
+                assert(bool(decoded)==(code!=sign));
+                if(decoded) {
+                    assert(codec->Encode(*decoded)==bytes);
+                    const auto canonical=codec->codec.Canonical((*decoded)[channel],channel);
+                    assert(canonical==(*decoded)[channel]);
+                }
+            }
+            assert(codec->codec.Canonical(0xc0000000u,channel)==0xbf800000u);
+            assert(codec->codec.Canonical(0x40000000u,channel)==0x3f800000u);
+            assert(codec->codec.Canonical(0x80000000u,channel)==0u);
+            assert(!codec->codec.Canonical(0x7fc00000u,channel));
+        }
+    }
+    // Raw UINT and partial codecs may share a physical allocation only
+    // if the particular texel has a unique representation in both.
+    const auto to_half=CoherentImageTransfer::Describe(4u<<20u|4u<<26u,5u<<20u|7u<<26u);
+    const auto from_half=CoherentImageTransfer::Describe(5u<<20u|7u<<26u,4u<<20u|4u<<26u);
+    assert(to_half && from_half);
+    const std::array<Word,4> half_bits{0x80003c00u,0,0,1};
+    const std::array<Word,4> expected{0x3f800000u,0x80000000u,0,0x3f800000u};
+    assert(to_half->Texel(half_bits)==expected);
+    assert(from_half->Texel(expected)==half_bits);
+    for (Word raw:{0x7c00u,0x7c01u,0x7e00u,0xfc00u,0xffffu}) {
+        const std::array<Word,4> low{raw,0,0,1};
+        const std::array<Word,4> high{raw<<16u,0,0,1};
+        assert(!to_half->Texel(low));
+        assert(!to_half->Texel(high));
+    }
+    const auto to_snorm=CoherentImageTransfer::Describe(4u<<20u|4u<<26u,10u<<20u|1u<<26u);
+    assert(to_snorm);
+    for (Word c=0;c<4;++c) {
+        const std::array<Word,4> invalid{0x80u<<(8u*c),0,0,1};
+        assert(!to_snorm->Texel(invalid));
+        const std::array<Word,4> valid{0x81u<<(8u*c),0,0,1};
+        const auto normalized=to_snorm->Texel(valid);
+        assert(normalized && (*normalized)[c]==0xbf800000u);
+    }
+    const auto packed=CoherentImageTransfer::Describe(4u<<20u|4u<<26u,6u<<20u|7u<<26u);
+    assert(packed);
+    const std::array<Word,4> ones{(15u<<6u)|(15u<<17u)|(15u<<27u),0,0,1};
+    assert((packed->Texel(ones)==std::array<Word,4>{0x3f800000u,0x3f800000u,0x3f800000u,0x3f800000u}));
+    for(Word invalid:{31u<<6u,31u<<17u,31u<<27u}) {
+        const std::array<Word,4> bits{invalid,0,0,1};
+        assert(!packed->Texel(bits));
+    }
+}
+
 int main() {
+    TestPartialImageCodecs();
     TestCoherentImageTexelCodecs();
     TestRaw32ImageBackingKeys();
     TestNarrowIntegerImageCodec();
