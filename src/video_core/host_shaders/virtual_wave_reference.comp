@@ -62,6 +62,7 @@ const uint MIXED_FLOAT_ALU = 86u;
 const uint SCALAR_PC_IMMEDIATE = 87u;
 const uint SCALAR_INDIRECT_PC = 88u;
 const uint GUEST_PC_ENTRY = 89u;
+const uint LDS_SOURCE2 = 90u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -498,6 +499,62 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             }
         }
         if(read)for(uint k=0u;k<width;++k)write_v(base,dst+k,lane,old[k]);
+    }
+    return ADVANCED;
+}
+
+uint step_lds_source2(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint flags=imm.x,width=(flags&(1u<<15u))!=0u?2u:1u;
+    uint fn=(flags>>16u)&15u;
+    if(imm.y!=0u || flags>>20u!=0u || dst!=0u || b!=0u || a>=256u ||
+       lane_private_lds || fn==1u || (width==2u&&float_atomic(fn))) return INVALID;
+    if(empty_mask(mask)) return ADVANCED;
+    if(!defined_mask(base,a,mask)) return UNDEFINED_INPUT;
+    uint limit;
+    if(!lds_byte_limit(base,mask,limit))return UNDEFINED_INPUT;
+    int displacement=(int(flags&0x3fffu)-int(flags&0x4000u))*4;
+    uint destinations[64],sources[64];
+    uvec2 operands[64];
+    uint bytes=width*4u;
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        uint target=read_v(base,a,lane);
+        if(target>limit || bytes>limit-target || target%bytes!=0u) return MEMORY_FAULT;
+        // Target is already bounded by the small LDS allocation; signed
+        // addition cannot overflow even on a host without shaderInt64.
+        int source_signed=int(target)+displacement;
+        if(source_signed<0)return MEMORY_FAULT;
+        uint source=uint(source_signed);
+        if(source>limit || bytes>limit-source || source%bytes!=0u)return MEMORY_FAULT;
+        destinations[lane]=target/4u;sources[lane]=source/4u;
+        uint x=lds_base+destinations[lane],y=lds_base+sources[lane];
+        for(uint k=0u;k<width;++k) {
+            if((words[y+k+params.lds_words]&15u)!=15u ||
+               (fn!=0u&&(words[x+k+params.lds_words]&15u)!=15u))
+                return UNDEFINED_INPUT;
+        }
+        operands[lane]=uvec2(words[y],width==2u?words[y+1u]:0u);
+        if(!float_atomic_admissible(fn,words[x],operands[lane].x))return UNDEFINED_INPUT;
+    }
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        for(uint other=0u;other<64u;++other) {
+            if(other==lane||!lane_set(mask,other))continue;
+            if(destinations[lane]==sources[other])return CONFLICTING_WRITES;
+            if(fn==0u&&destinations[lane]==destinations[other]&&
+               any(notEqual(operands[lane],operands[other])))return CONFLICTING_WRITES;
+        }
+    }
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        uint at=lds_base+destinations[lane];
+        uvec2 old=uvec2(words[at],width==2u?words[at+1u]:0u);
+        uvec2 value=width==2u?atomic_pair(fn,old,operands[lane],uvec2(0u)):
+                   uvec2(atomic_value(fn,old.x,operands[lane].x,0u),0u);
+        for(uint k=0u;k<width;++k) {
+            words[at+k]=value[k];
+            words[at+k+params.lds_words]=15u;
+        }
     }
     return ADVANCED;
 }
@@ -4677,6 +4734,11 @@ uint step_wave(uint w) {
         if(status!=ADVANCED)return status;
         break;
     }
+    case LDS_SOURCE2: {
+        uint status=step_lds_source2(base,exec_mask,dst,a,b,imm);
+        if(status!=ADVANCED)return status;
+        break;
+    }
     case LDS_WIDE: {
         uint status=step_lds_wide(base,exec_mask,dst,a,b,imm);
         if(status!=ADVANCED)return status;
@@ -5128,7 +5190,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 128u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 129u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
