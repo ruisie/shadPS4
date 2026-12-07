@@ -271,6 +271,14 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
     return ADVANCED;
 }
 
+bool float_atomic(uint fn) {return fn==14u||fn==15u;}
+bool float_atomic_operand(uint bits) {
+    uint magnitude=bits&0x7fffffffu;
+    return magnitude==0u||(magnitude>=0x00800000u&&magnitude<=0x7f800000u);
+}
+bool float_atomic_admissible(uint fn,uint old,uint value) {
+    return !float_atomic(fn)||(float_atomic_operand(old)&&float_atomic_operand(value));
+}
 uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     if (fn == 0u) return value;
     if (fn == 1u) return old == cmp ? value : old;
@@ -286,6 +294,11 @@ uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     if (fn == 10u) return old ^ value;
     if (fn == 11u) return old >= value ? 0u : old + 1u;
     if (fn == 12u) return old == 0u || old > value ? value : old - 1u;
+    if (float_atomic(fn)) {
+        uint old_key=(old&0x80000000u)!=0u?~old:old^0x80000000u;
+        uint value_key=(value&0x80000000u)!=0u?~value:value^0x80000000u;
+        return (old_key<value_key)==(fn==14u)?old:value;
+    }
     return old;
 }
 uvec2 add_pair(uvec2 a,uvec2 b) {
@@ -402,7 +415,7 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
     bool cmp=atom&&fn==1u;
     if(imm.y!=0u||kind>2u||
-       (atom?fn>13u:(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
+       (atom?(width==2u&&float_atomic(fn)):(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
     if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
@@ -440,6 +453,8 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             if(!read)values[lane][k]=read_v(base,b+k,lane);
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
         }
+        if(atom&&!float_atomic_admissible(fn,words[lds_base+addresses[lane]],values[lane].x))
+            return UNDEFINED_INPUT;
     }
     if (atom) {
         uvec2 pending = mask;
@@ -551,7 +566,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if ((params.buffer_words == 0u && params.discover_resources == 0u) ||
         dst > 256u - operands || b > 124u ||
         !buffer_address_valid(imm, a) || (!atom && (imm.x & (31u << 13u)) != 0u) ||
-        (atom && fn > 12u)) return INVALID;
+        (atom && (fn==13u||(wide&&float_atomic(fn))))) return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
     uint selected = 0xffffffffu;
@@ -589,6 +604,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         if (cmp)
             comparisons[lane] = uvec2(read_v(base, dst + width, lane),
                                       wide ? read_v(base, dst + width + 1u, lane) : 0u);
+        if(atom&&!float_atomic_admissible(fn,words[buffer_data+addresses[lane]],values[lane].x))
+            return UNDEFINED_INPUT;
     }
     if(!read && !atom) {
         for(uint lane=0u;lane<64u;++lane) {
@@ -4398,7 +4415,7 @@ uint step_wave(uint w) {
         bool cmp=atom&&fn==1u,rtn=atom&&(payload&16u)!=0u;
         uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
         if(imm.y!=0u||a>256u-coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
-           (atom?(has_mip||payload>31u||fn>12u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
+           (atom?(has_mip||payload>31u||fn==13u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
         for (uint k = 0u; k < coords + uint(has_mip); ++k)
@@ -4424,6 +4441,8 @@ uint step_wave(uint w) {
             offsets[lane] = start + image_layout.offsets[mip] + ((layer * h + y) * w + x) * 4u;
             values[lane]=uvec4(0);
             for(uint k=0u;k<n;++k)values[lane][k]=read_v(base,dst+k,lane);
+            if(atom&&!float_atomic_admissible(fn,words[offsets[lane]],values[lane].x))
+                return UNDEFINED_INPUT;
             if(!atom)for(uint other=0u;other<lane;++other)
                 if(lane_set(effect_mask,other)&&offsets[lane]==offsets[other]&&
                    any(notEqual(values[lane],values[other])))return CONFLICTING_WRITES;
@@ -4456,7 +4475,7 @@ uint step_wave(uint w) {
         bool cmp = atom && fn == 1u;
         if (a >= 256u || (store ? b > 256u - width : b != 0u) ||
             (store && !rtn ? dst != 0u : dst > 256u - width) || imm.y != 0u ||
-            (atom ? !store || fn > 13u || (imm.x & (1u << 23u)) != 0u ||
+            (atom ? !store || (wide&&float_atomic(fn)) || (imm.x & (1u << 23u)) != 0u ||
                         (cmp ? compare > 256u - width : compare != 0u)
                   : imm.x >= GDS_ATOMIC))
             return INVALID;
@@ -4544,6 +4563,8 @@ uint step_wave(uint w) {
                 }
                 values[lane][k] = store ? read_v(base, b + k, lane) : words[index];
             }
+            if(atom&&!float_atomic_admissible(fn,words[indices[lane]],values[lane].x))
+                return UNDEFINED_INPUT;
             if (store && !atom) {
                 for (uint other = 0u; other < lane; ++other) {
                     if (lane_set(exec_mask, other) && indices[other] == indices[lane] &&
@@ -4736,7 +4757,7 @@ uint prepare_parallel_memory(uint base,uvec2 mask,uint op,uint dst,uint a,uint b
     }
     if ((params.buffer_words == 0u && params.discover_resources == 0u) ||
         b > 124u || !buffer_address_valid(imm, a) ||
-        (atom ? fn > 12u : (imm.x & (31u << 13u)) != 0u) ||
+        (atom ? fn == 13u : (imm.x & (31u << 13u)) != 0u) ||
         (cmp && data_reg >= 255u)) return INVALID;
     if(empty_mask(mask))return ADVANCED;
     for(uint i=0u;i<4u;++i)if(!s_defined(base,b+i))return UNDEFINED_INPUT;
@@ -4794,6 +4815,8 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
                 lane_error[lane]=UNDEFINED_INPUT;
             else if(!read)lane_value[lane]=read_v(base,data_reg,lane);
             if (cmp) lane_predicate[lane] = read_v(base, data_reg + 1u, lane);
+            if(atom&&!float_atomic_admissible(fn,words[lane_address[lane]],lane_value[lane]))
+                lane_error[lane]=UNDEFINED_INPUT;
         }
     }
     rendezvous();
@@ -4891,6 +4914,8 @@ void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, ui
                     lane_lds_value[lane][k] = read_v(base, b + k, lane);
                     if (cmp) lane_lds_compare[lane][k] = read_v(base, cmp_reg + k, lane);
                 }
+                if(!float_atomic_admissible(fn,words[lane_address[lane]],lane_lds_value[lane].x))
+                    lane_error[lane]=UNDEFINED_INPUT;
             }
         }
     }
