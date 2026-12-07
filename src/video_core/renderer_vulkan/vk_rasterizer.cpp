@@ -3926,14 +3926,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;
     }
+    const auto writeback = buffer_coherence.PlanWriteback();
+    if (!writeback)
+        return false;
     u64 buffer_upload_bytes = 0;
-    for (const auto& buffer : written_buffers) {
-        if (!buffer.owner || !IsMapped(buffer.address, buffer.bytes) ||
-            buffer.first > buffer.owner->storage.size() ||
-            buffer.bytes / sizeof(u32) > buffer.owner->storage.size() - buffer.first ||
-            buffer.bytes > std::numeric_limits<u64>::max() - buffer_upload_bytes)
+    for (const auto& buffer : *writeback) {
+        const u64 bytes = buffer.words.size_bytes();
+        if (!IsMapped(buffer.address, bytes) || bytes > std::numeric_limits<u32>::max() ||
+            bytes > std::numeric_limits<u64>::max() - buffer_upload_bytes)
             return false;
-        buffer_upload_bytes += buffer.bytes;
+        buffer_upload_bytes += bytes;
     }
     const V::Gpu::RawBinding* gds_binding = nullptr;
     const auto* gds = gds_owner ? buffer_cache.GetGdsBuffer() : nullptr;
@@ -3961,11 +3963,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!buffer_upload.ref.mapped)
             return false;
         u64 offset = 0;
-        for (const auto& buffer : written_buffers) {
-            std::memcpy(buffer_upload.ref.mapped + offset,
-                        buffer.owner->storage.data() + buffer.first,
-                        buffer.bytes);
-            offset += buffer.bytes;
+        for (const auto& buffer : *writeback) {
+            std::memcpy(buffer_upload.ref.mapped + offset, buffer.words.data(),
+                        buffer.words.size_bytes());
+            offset += buffer.words.size_bytes();
         }
         if (gds)
             std::memcpy(buffer_upload.ref.mapped + gds_offset,
@@ -4092,15 +4093,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         image.InvalidateSubrects();
     }
     u64 buffer_offset = 0;
-    for (const auto& buffer : written_buffers) {
+    for (const auto& buffer : *writeback) {
+        const u64 bytes = buffer.words.size_bytes();
         const auto [dst, dst_offset] = buffer_cache.ObtainBuffer(
-            buffer.address, static_cast<u32>(buffer.bytes), VideoCore::ObtainBufferFlags::IsWritten);
+            buffer.address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IsWritten);
         const vk::BufferCopy copy{.srcOffset = buffer_upload.ref.offset + buffer_offset,
-                                  .dstOffset = dst_offset,
-                                  .size = buffer.bytes};
+                                  .dstOffset = dst_offset, .size = bytes};
         runtime.CopyBuffer(buffer_upload.ref.buffer, dst, std::span{&copy, 1});
-        texture_cache.InvalidateMemoryFromGPU(buffer.address, buffer.bytes);
-        buffer_offset += buffer.bytes;
+        texture_cache.InvalidateMemoryFromGPU(buffer.address, bytes);
+        buffer_offset += bytes;
     }
     if (gds) {
         const vk::BufferCopy copy{.srcOffset = buffer_upload.ref.offset + gds_offset,
