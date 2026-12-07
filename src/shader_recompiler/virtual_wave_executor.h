@@ -1140,7 +1140,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const Word mode = (control >> 6) & 15u;
         const auto fn = static_cast<Float32::Ternary>((control >> 10) & 7u);
         const Word modifiers = control >> 13;
-        if (!vr(i.dst) || modifiers > 511u || fn > Float32::Ternary::Median3 || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
+        if (!vr(i.dst) || modifiers > 511u || fn > Float32::Ternary::LegacyMultiplyAdd || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
             !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -1355,7 +1355,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
-                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::ReciprocalSqrt))
+                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::LegacyMax))
                       : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (quad_mask && (i.b != 0 || kb != OperandKind::Immediate)) ||
