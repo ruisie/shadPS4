@@ -3153,6 +3153,9 @@ static unsigned TestConvertedImageReinterpretation(Device& device,
                 WorkgroupState group(64,0);
                 auto& wave=group.Waves()[0];
                 wave.exec=LaneBit(31)|LaneBit(32);
+                const bool sample_peer = test.b.number==0u && scenario!=Scenario::Atomic;
+                wave.SetScalar(16,2u|(2u<<3u)|(2u<<6u));
+                wave.SetScalar(17,0);wave.SetScalar(18,0);wave.SetScalar(19,0);
                 for (Word k=0;k<8;++k) {
                     wave.SetScalar(k,da[k]);wave.SetScalar(8+k,db[k]);
                 }
@@ -3167,6 +3170,9 @@ static unsigned TestConvertedImageReinterpretation(Device& device,
                     wave.SetVector(2,lane,1);wave.SetVector(3,lane,atom?0u:1u);
                     wave.SetVector(4,lane,x);wave.SetVector(5,lane,0);
                     wave.SetVector(6,lane,0);wave.SetVector(7,lane,0);
+                    wave.SetVector(28,lane,x?0x3f400000u:0x3e800000u);
+                    wave.SetVector(29,lane,0x3e800000u);
+                    wave.SetVector(30,lane,0);
                     auto bytes=physical(1,x,0,1,201);
                     const auto av=ac->Decode(std::span{bytes}.first(ac->Bytes()));
                     const auto bv=bc->Decode(std::span{bytes}.first(bc->Bytes()));
@@ -3177,6 +3183,7 @@ static unsigned TestConvertedImageReinterpretation(Device& device,
                         wave.SetVector(16+c,lane,0xfeedfaceu);
                         wave.SetVector(20+c,lane,0xfeedfaceu);
                         wave.SetVector(24+c,lane,0xfeedfaceu);
+                        wave.SetVector(32+c,lane,0xfeedfaceu);
                     }
                     bytes=physical(1,x,0,1,93);
                     const auto next_a=ac->Decode(std::span{bytes}.first(ac->Bytes()));
@@ -3209,6 +3216,8 @@ static unsigned TestConvertedImageReinterpretation(Device& device,
                     code.push_back({Op::ImageStore2D,8,0,0,flags|amask});
                     code.push_back({Op::ImageLoad2D,16,0,0,flags|amask});
                     code.push_back({Op::ImageLoad2D,20,4,8,flags|bmask});
+                    if(sample_peer)code.push_back({Op::ImageLoad2D,32,28,8,
+                        ImageArrayView|16u|128u|(16u<<8u)|bmask});
                     if(writes_b)code.push_back({Op::ImageStore2D,12,4,8,flags|bmask});
                     code.push_back({Op::ImageLoad2D,24,0,0,flags|amask});
                 }
@@ -3228,9 +3237,12 @@ static unsigned TestConvertedImageReinterpretation(Device& device,
                         if(!atom)assert(wave.vgpr[16+c][lane]==(status==Status::Halted?
                             first_read[x][c]:0xfeedfaceu));
                     }
-                    if(!atom)for (Word c=0;c<bc->codec.format.components;++c)
+                    if(!atom)for (Word c=0;c<bc->codec.format.components;++c) {
                         assert(wave.vgpr[20+c][lane]==(status==Status::Halted?
                             second_read[x][c]:0xfeedfaceu));
+                        if(sample_peer)assert(wave.vgpr[32+c][lane]==(status==Status::Halted?
+                            second_read[x][c]:0xfeedfaceu));
+                    }
                 }
                 auto expected=Gpu::PackWorkgroup(64,group,status);
                 assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
