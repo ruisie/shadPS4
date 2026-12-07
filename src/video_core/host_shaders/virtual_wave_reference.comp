@@ -2514,20 +2514,18 @@ bool image_descriptor_half(uint base, uint reg, uint header, uint kind) {
 bool find_image_storage(uint base, uint reg, bool writable, out uint first, out uint count) {
     first = 0u;
     count = 0u;
-    for (uint r = 0u; r < buffer_count; ++r) {
+    for (uint r = 0u; r + 1u < buffer_count; ++r) {
         uint lo = buffer_base + r * 7u;
         uint kind = words[lo + 6u] & ~255u;
         if ((kind != 1536u && (writable || kind != 256u)) ||
             !image_descriptor_half(base, reg, lo, kind)) continue;
         uint start = words[lo + 4u], size = words[lo + 5u];
-        for (uint h = 0u; h < buffer_count; ++h) {
-            uint hi = buffer_base + h * 7u;
-            if (words[hi + 4u] != start || words[hi + 5u] != size ||
-                !image_descriptor_half(base, reg + 4u, hi, kind + 256u)) continue;
-            if (count != 0u && (first != start || count != size)) return false;
-            first = start;
-            count = size;
-        }
+        uint hi = lo + 7u;
+        if (words[hi + 4u] != start || words[hi + 5u] != size ||
+            !image_descriptor_half(base, reg + 4u, hi, kind + 256u)) continue;
+        if (count != 0u && (first != start || count != size)) return false;
+        first = start;
+        count = size;
     }
     return count >= 2u && first <= params.buffer_words && count <= params.buffer_words - first;
 }
@@ -4637,7 +4635,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 122u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 123u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
