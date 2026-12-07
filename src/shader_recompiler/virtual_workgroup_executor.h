@@ -1387,7 +1387,7 @@ private:
     static std::optional<std::vector<ImageAliasTarget>> ImageAliasTargets(
         std::span<RawBufferView> resources, std::span<Word> source,
         const FlatImageSnapshot::Descriptor& descriptor) {
-        const auto backing = FlatImageSnapshot::BackingDescriptor(descriptor);
+        const auto backing = FlatImageSnapshot::RawBackingDescriptor(descriptor);
         const auto source_view = FlatImageSnapshot::FromDescriptor(descriptor, source);
         if (!source_view)
             return std::nullopt;
@@ -1401,7 +1401,7 @@ private:
             FlatImageSnapshot::Descriptor candidate{};
             std::ranges::copy(lo.descriptor, candidate.begin());
             std::ranges::copy(hi.descriptor, candidate.begin() + 4);
-            if (FlatImageSnapshot::BackingDescriptor(candidate) != backing)
+            if (FlatImageSnapshot::RawBackingDescriptor(candidate) != backing)
                 continue;
             const auto high_kind = lo.kind == ResourceKind::ImageLow
                                       ? ResourceKind::ImageHigh : ResourceKind::ImageWriteHigh;
