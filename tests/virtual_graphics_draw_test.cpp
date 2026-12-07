@@ -452,7 +452,191 @@ static void CheckRecordSnapshotIdentity() {
     assert(!empty.SameResourceSnapshot(a));
 }
 
+static void CheckCrossStageAccessDomains() {
+    using K=R::DrawAccessKind;
+    R::DrawResourceAccesses accesses;
+    assert(accesses.Register(0,0x1000,64,true,K::LinearBuffer));
+    assert(accesses.Register(1,0x1020,64,false,K::LinearBuffer));
+    assert(accesses.Register(2,0x1040,64,true,K::LinearBuffer));
+    assert(!accesses.Register(3,0x1002,4,false,K::LinearBuffer));
+    assert(!accesses.Register(3,0x1000,3,false,K::LinearBuffer));
+    assert(!accesses.Register(3,0x1010,4,false));
+    assert(!accesses.Register(0,0x1010,4,false));
+    assert(!accesses.Register(1,0x1020,16,true,K::ExactImage,1));
+    assert(accesses.Register(1,0x2000,64,false,K::ExactImage,7));
+    assert(accesses.Register(2,0x2000,64,true,K::ExactImage,7));
+    assert(!accesses.Register(3,0x2000,64,true,K::ExactImage,8));
+    assert(!accesses.Register(2,0x2000,64,true,K::ExactImage,8));
+    assert(!accesses.Register(3,0x2000,32,false,K::ExactImage,7));
+    assert(!accesses.Register(3,0x2000,64,false,K::LinearBuffer));
+    assert(!accesses.Register(3,0x2000,64,false,K::ExactImage));
+    assert(!accesses.Register(3,0x3000,64,false,K::LinearBuffer,7));
+    assert(accesses.Register(4,0x2040,64,true,K::ExactImage,9));
+}
+
+static void CheckCrossStageBufferCoherence() {
+    using K=ResourceKind;
+    for(Word offset=0;offset<4;++offset) {
+        std::array<Word,8> a{10,11,12,13,14,15,16,17};
+        std::array<Word,8> b{};
+        std::array<Word,8> c{};
+        for(Word i=0;i<8;++i){b[i]=10+i+offset;c[i]=10+i+2*offset;}
+        const auto initial_a=a,initial_b=b,initial_c=c;
+        R::DrawBufferCoherence domain;
+        assert(domain.Register(0x1000,a,true));
+        assert(domain.Register(0x1000,a,true));
+        assert(domain.MappingCount()==1);
+        assert(domain.Register(0x1000+4*offset,b,false));
+        assert(domain.Register(0x1000+8*offset,c,true));
+        assert(!domain.Register(0x3000,std::span{a}.subspan(1),true));
+        assert(domain.Register(0x1004,std::span{a}.subspan(1),false));
+        auto bad=b;
+        bad[0]^=1;
+        assert(!domain.Register(0x1000+4*offset,bad,true));
+        assert(!domain.Register(0x1001,b,true));
+        assert(!domain.Register(0x1000,{},true));
+        assert(!domain.CanPublish(0x1000,a));
+        domain.Seal();
+        assert(!domain.Register(0x4000,bad,true));
+        assert(domain.CanPublish(0x1000,a));
+        assert(!domain.CanPublish(0x1000+4*offset,b));
+        assert(!domain.CanPublish(0x1004,a));
+        assert(domain.HasWritableAlias(0x1000+4*offset,b.size()));
+        assert(!domain.HasWritableAlias(0x3000,b.size()));
+        const Gpu::RawBinding wa{{0x1000,0,32,0},0,8,0,K::Buffer,false,true};
+        const Gpu::RawBinding rb{{0x1000+4*offset,0,32,0},0,8,4,K::Buffer,false,false,true};
+        const Gpu::RawBinding wc{{0x1000+8*offset,0,32,0},0,8,8,K::Buffer,false,true};
+        R::ReadOnlyBufferSet av{std::span{&wa,1},a,a,0,&domain};
+        R::ReadOnlyBufferSet bv{std::span{&rb,1},b,{},1,&domain};
+        R::ReadOnlyBufferSet cv{std::span{&wc,1},c,c,2,&domain};
+        assert(av.Valid()&&bv.Valid()&&cv.Valid());
+        assert(bv.ParallelReadOnly());
+        auto actual=a;
+        for(Word i=0;i<8;++i)actual[i]=100+i;
+        assert(av.AcceptOutput(actual));
+        assert(a==actual);
+        for(Word i=0;i<8;++i) {
+            assert(b[i]==(i+offset<8?actual[i+offset]:initial_b[i]));
+            assert(c[i]==(i+2*offset<8?actual[i+2*offset]:initial_c[i]));
+        }
+        auto unauthorized=b;
+        unauthorized[0]=999;
+        assert(!bv.AcceptOutput(unauthorized));
+        auto updated=c;
+        for(Word i=0;i<8;++i)updated[i]=200+i;
+        assert(cv.AcceptOutput(updated));
+        assert(c==updated);
+        for(Word i=0;i<8;++i) {
+            const Word physical=i+offset;
+            const Word expected=physical>=2*offset?updated[physical-2*offset]:
+                                physical<8?actual[physical]:initial_b[i];
+            assert(b[i]==expected);
+            assert(a[i]==(i>=2*offset?updated[i-2*offset]:actual[i]));
+        }
+        // The backend observes a previous stage's writes in a different
+        // descriptor/SGPR slot, and cannot promote its read-only binding.
+        R::CpuDrawBackend backend;
+        WorkgroupState reader(1,0);
+        for(Word k=0;k<4;++k)reader.Waves()[0].SetScalar(k+4,rb.descriptor[k]);
+        const Instruction read[]={{Op::BufferRead32,20,0,4,BufferAddress::NoVector},{Op::Halt}};
+        assert(backend.Execute(reader,read,4,bv));
+        assert(reader.Waves()[0].vgpr[20][0]==b[0]);
+        WorkgroupState denied(1,0);
+        for(Word k=0;k<4;++k)denied.Waves()[0].SetScalar(k+4,rb.descriptor[k]);
+        denied.Waves()[0].SetVector(20,0,0xffffffffu);
+        const Instruction write[]={{Op::BufferWrite32,20,0,4,BufferAddress::NoVector},{Op::Halt}};
+        const auto before_a=a,before_b=b,before_c=c;
+        assert(!backend.Execute(denied,write,4,bv));
+        assert(a==before_a&&b==before_b&&c==before_c);
+        // Scratch publication occurs after the synthetic stream header
+        // validation; rejected outputs must not reach peer snapshots.
+        std::vector<Gpu::RawBinding> scratch_bindings{wa,{{},8,4,12,K::GeometryStream}};
+        std::vector<Word> scratch(a.begin(),a.end());
+        scratch.insert(scratch.end(),{1,2,0,0});
+        auto view=av.WithScratch(scratch_bindings,scratch);
+        auto scratch_result=scratch;
+        scratch_result[offset]=777;
+        scratch_result[10]=42;
+        auto invalid=scratch_result;
+        invalid[8]^=1;
+        std::array<Word,4> stream{};
+        assert(!view.AcceptOutput(invalid,stream));
+        assert(a==before_a&&b==before_b&&c==before_c);
+        assert(view.AcceptOutput(scratch_result,stream));
+        assert(a==before_a&&b==before_b&&c==before_c);
+        assert(av.PublishScratch(scratch));
+        assert(a[offset]==777&&b[0]==777);
+        if(offset==0)assert(c[0]==777);
+    }
+}
+
+static void CheckExactResourceCoherence() {
+    using K=ResourceKind;
+    for(bool extended:{false,true}) {
+        std::vector<Word> a=extended?std::vector<Word>{0x80000001u,1,1,1,10,20,30,40}:
+                                     std::vector<Word>{1,1,10,20,30,40};
+        auto b=a,c=a;
+        const Word header=extended?4:2,count=Word(a.size());
+        const Gpu::RawBinding write[]={
+            {{1,2,3,4},0,count,0,K::ImageWriteLow},
+            {{5,6,7,8},0,count,4,K::ImageWriteHigh}};
+        const Gpu::RawBinding read[]={
+            {{1,2,3,4},0,count,8,K::ImageLow},
+            {{5,6,7,8},0,count,12,K::ImageHigh}};
+        const auto key=R::DrawExactCoherence::Image(write[0],write[1]);
+        R::DrawExactCoherence domain;
+        assert(domain.Register(key,a,true,header));
+        assert(domain.Register(key,b,false,header));
+        assert(domain.Register(key,c,true,header));
+        assert(!domain.Register(key,std::span{b}.subspan(1),false,header));
+        auto other=key;other.descriptor[7]++;
+        assert(!domain.Register(other,b,false,header));
+        assert(!domain.Register(key,b,false,0));
+        auto mismatch=b;mismatch.back()++;
+        assert(!domain.Register(key,mismatch,true,header));
+        domain.Seal();
+        assert(!domain.Register(key,mismatch,false,header));
+        R::ReadOnlyBufferSet writer{write,a,a,0,nullptr,&domain};
+        R::ReadOnlyBufferSet reader{read,b,{},1,nullptr,&domain};
+        R::ReadOnlyBufferSet writer2{write,c,c,2,nullptr,&domain};
+        assert(writer.Valid()&&reader.Valid()&&writer2.Valid());
+        auto actual=a;actual[header]=99;actual.back()=88;
+        auto invalid=actual;invalid[0]++;
+        const auto initial=a;
+        assert(!writer.AcceptOutput(invalid));
+        assert(a==initial&&b==initial&&c==initial);
+        assert(writer.AcceptOutput(actual));
+        assert(a==actual&&b==actual&&c==actual);
+        auto unauthorized=b;unauthorized[header]=200;
+        assert(!reader.AcceptOutput(unauthorized));
+        assert(writer2.AcceptOutput(unauthorized));
+        assert(a==unauthorized&&b==unauthorized&&c==unauthorized);
+    }
+    std::array<Word,4> a{1,2,3,4},b=a,c=a;
+    const Gpu::RawBinding write{{},0,4,0,K::GdsAtomicSnapshot,false,true};
+    const Gpu::RawBinding read{{},0,4,0,K::GdsSnapshot};
+    const auto key=R::DrawExactCoherence::Gds();
+    R::DrawExactCoherence domain;
+    assert(domain.Register(key,a,true,0));
+    assert(domain.Register(key,b,false,0));
+    assert(domain.Register(key,c,true,0));
+    domain.Seal();
+    R::ReadOnlyBufferSet writer{std::span{&write,1},a,a,0,nullptr,&domain};
+    R::ReadOnlyBufferSet reader{std::span{&read,1},b,{},1,nullptr,&domain};
+    R::ReadOnlyBufferSet writer2{std::span{&write,1},c,c,2,nullptr,&domain};
+    auto actual=a;actual[0]=99;actual[3]=88;
+    assert(writer.AcceptOutput(actual));
+    assert(a==actual&&b==actual&&c==actual);
+    actual[1]=55;
+    assert(!reader.AcceptOutput(actual));
+    assert(writer2.AcceptOutput(actual));
+    assert(a==actual&&b==actual&&c==actual);
+}
+
 int main() {
+    CheckCrossStageAccessDomains();
+    CheckCrossStageBufferCoherence();
+    CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
     CheckSharedBufferWritePermissions();
     CheckImageAliasPublication();
