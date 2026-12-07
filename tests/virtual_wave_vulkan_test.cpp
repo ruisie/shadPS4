@@ -2579,6 +2579,169 @@ static unsigned TestIndependentImageViews(Device& device, Vulkan::VirtualWaveRef
     return checks;
 }
 
+static unsigned TestCoherentImageAliases(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using K = ResourceKind;
+    using Layout = ImageSnapshotLayout;
+    using Flat = FlatImageSnapshot;
+    const auto descriptor = [](bool one_d, Word base_mip, Word first, Word last) {
+        return Flat::Descriptor{0x100u,0u,3u | ((one_d ? 0u : 3u) << 14u),
+            ((one_d ? 12u : 13u) << 28u) | (2u << 16u) | (base_mip << 12u),
+            3u,first | (last << 13u),0u,0u};
+    };
+    enum class Case { ReadOnly, ReadWrite, AtomicCollision, StoreCollision, Stale, BadHeader,
+                      ReadOnlyStore };
+    unsigned checks = 0;
+    for (bool one_d : {false, true}) {
+        const auto kind = one_d ? Layout::Kind::Array1D : Layout::Kind::Array2D;
+        const Word coords = one_d ? 2u : 3u;
+        const auto a = Layout::Create(4,one_d?1u:4u,3,kind,3);
+        const auto b = Layout::Create(2,one_d?1u:2u,3,kind,2);
+        const auto c = Layout::Create(4,one_d?1u:4u,1,kind,3);
+        assert(a && b && c);
+        const auto da = descriptor(one_d,0,0,2);
+        const auto db = descriptor(one_d,1,1,3);
+        const auto dc = descriptor(one_d,0,3,3);
+        const Word bfirst = a->words, cfirst = bfirst + b->words;
+        for (auto scenario : {Case::ReadOnly,Case::ReadWrite,Case::AtomicCollision,
+                              Case::StoreCollision,Case::Stale,Case::BadHeader,Case::ReadOnlyStore}) {
+            for (bool reverse : {false,true}) {
+                const bool bw = scenario == Case::ReadWrite || scenario == Case::AtomicCollision;
+                const bool same = scenario == Case::AtomicCollision || scenario == Case::StoreCollision;
+                std::vector<Word> data(cfirst+c->words);
+                const auto seed = [&](const Layout& layout, Word first, Word bm, Word bl) {
+                    const auto header = layout.Header();
+                    std::ranges::copy(header,data.begin()+first);
+                    for (Word m=0;m<layout.levels;++m)
+                        for (Word z=0;z<layout.Slices(m);++z)
+                            for (Word y=0;y<layout.Height(m);++y)
+                                for (Word x=0;x<layout.Width(m);++x) {
+                                    const Word at=first+*layout.Texel(m,x,y,z);
+                                    data[at]=10000u*(m+bm)+1000u*(z+bl)+10u*y+x;
+                                    data[at+1]=0x11111111u;
+                                    data[at+2]=0x22222222u;
+                                    data[at+3]=0x33333333u;
+                                }
+                };
+                seed(*a,0,0,0);
+                seed(*b,bfirst,1,1);
+                seed(*c,cfirst,0,3);
+                assert(Flat::FromDescriptor(da,std::span{data}.first(a->words)));
+                assert(Flat::FromDescriptor(db,std::span{data}.subspan(bfirst,b->words)));
+                if (scenario==Case::Stale)
+                    data[bfirst+*b->Texel(0,0,0,0)]^=1u;
+                if (scenario==Case::BadHeader)
+                    data[bfirst+3]=Word(Layout::Kind::Cube);
+                const auto original=data;
+                auto expected_pixels=data;
+                std::vector<Gpu::RawBinding> bindings;
+                const auto bind = [&](const Flat::Descriptor& d,Word first,Word count,
+                                      Word sgpr,bool writable) {
+                    std::array<Word,4> low{},high{};
+                    std::copy_n(d.begin(),4,low.begin());
+                    std::copy_n(d.begin()+4,4,high.begin());
+                    bindings.push_back({low,first,count,sgpr,writable?K::ImageWriteLow:K::ImageLow});
+                    bindings.back().image_alias=true;
+                    bindings.push_back({high,first,count,sgpr+4,writable?K::ImageWriteHigh:K::ImageHigh});
+                    bindings.back().image_alias=true;
+                };
+                if (reverse) {
+                    bind(db,bfirst,b->words,8,bw);
+                    bind(dc,cfirst,c->words,16,false);
+                    bind(da,0,a->words,0,true);
+                } else {
+                    bind(da,0,a->words,0,true);
+                    bind(db,bfirst,b->words,8,bw);
+                    bind(dc,cfirst,c->words,16,false);
+                }
+                // Duplicate SGPR binding to the same canonical snapshot
+                // must never apply an atomic operation a second time.
+                bind(db,bfirst,b->words,24,false);
+                std::vector<RawBufferView> views;
+                for (const auto& binding:bindings)
+                    views.push_back({binding.descriptor,
+                        std::span{data}.subspan(binding.first,binding.count),binding.sgpr,
+                        binding.kind,false,0,false,true});
+                WorkgroupState group(64,0);
+                auto& wave=group.Waves()[0];
+                wave.exec=LaneBit(31)|LaneBit(32);
+                for (Word k=0;k<8;++k) {
+                    wave.SetScalar(k,da[k]);
+                    wave.SetScalar(8+k,db[k]);
+                    wave.SetScalar(16+k,dc[k]);
+                    wave.SetScalar(24+k,db[k]);
+                }
+                for (Word lane:{31u,32u}) {
+                    const Word x=same?0u:lane-31;
+                    // Both views address the same physical texels in
+                    // mip 1, layer 1, despite different local tuples.
+                    wave.SetVector(0,lane,x);
+                    if (!one_d) wave.SetVector(1,lane,0);
+                    wave.SetVector(coords-1,lane,1);
+                    wave.SetVector(coords,lane,1);
+                    wave.SetVector(4,lane,x);
+                    if (!one_d) wave.SetVector(5,lane,0);
+                    wave.SetVector(4+coords-1,lane,0);
+                    wave.SetVector(4+coords,lane,0);
+                    wave.SetVector(8,lane,scenario==Case::StoreCollision?100u+lane:100u);
+                    wave.SetVector(9,lane,1u);
+                    wave.SetVector(10,lane,0xdeadbeefu);
+                    wave.SetVector(11,lane,0xdeadbeefu);
+                    wave.SetVector(12,lane,0xdeadbeefu);
+                    wave.SetVector(13,lane,0xdeadbeefu);
+                }
+                const Word flags=ImageArrayView|ImageMipOperand|1u;
+                std::vector<Instruction> code;
+                if (scenario==Case::ReadOnlyStore) {
+                    code.push_back({Op::ImageStore2D,8,4,8,flags});
+                } else {
+                    code.push_back({Op::ImageStore2D,8,0,0,flags});
+                    code.push_back({Op::ImageLoad2D,10,4,8,flags});
+                    code.push_back({Op::ImageLoad2D,11,4,24,flags});
+                    if (bw)
+                        code.push_back({Op::ImageAtomic2D,9,4,8,
+                            ImageArrayView|Word(AtomicFunction::Add)|16u});
+                    code.push_back({Op::ImageLoad2D,12,0,0,flags});
+                    code.push_back({Op::ImageLoad2D,13,4,8,flags});
+                }
+                code.push_back({Op::Halt});
+                auto initial=Gpu::PackWorkgroup(64,group,Status::Advanced);
+                assert(Gpu::AppendRawBuffers(initial,bindings,data));
+                Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+                assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+                const auto status=scenario==Case::StoreCollision?Status::ConflictingWrites:
+                    scenario==Case::Stale||scenario==Case::BadHeader||scenario==Case::ReadOnlyStore?
+                    Status::MemoryFault:Status::Halted;
+                assert(group.Run(code,16,std::span{views})==status);
+                if (status==Status::Halted) {
+                    for (Word lane:{31u,32u}) {
+                        const Word x=same?0u:lane-31;
+                        const Word result=bw?(same?102u:101u):100u;
+                        expected_pixels[*a->Texel(1,x,0,1)]=result;
+                        expected_pixels[bfirst+*b->Texel(0,x,0,0)]=result;
+                        assert(wave.vgpr[10][lane]==100u && wave.vgpr[11][lane]==100u);
+                        assert(wave.vgpr[12][lane]==result && wave.vgpr[13][lane]==result);
+                        if (bw)
+                            assert(wave.vgpr[9][lane]==(same && lane==32?101u:100u));
+                    }
+                } else {
+                    assert(wave.vgpr[9][31]==1u && wave.vgpr[9][32]==1u);
+                    assert(wave.vgpr[10][31]==0xdeadbeefu && wave.vgpr[10][32]==0xdeadbeefu);
+                }
+                assert(data==expected_pixels);
+                assert(std::ranges::equal(std::span{data}.subspan(cfirst),
+                                          std::span{original}.subspan(cfirst)));
+                auto expected=Gpu::PackWorkgroup(64,group,status);
+                assert(Gpu::AppendRawBuffers(expected,bindings,data));
+                device.Execute(vm,{Gpu::AbiVersion,1,64,0,Word(code.size()),16,
+                                   Word(data.size()),0,Word(bindings.size())});
+                assert(std::equal(expected.begin(),expected.end(),state.mapped));
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestStorageImageDimensions(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Layout = ImageSnapshotLayout;
     using K = ResourceKind;
@@ -4382,6 +4545,7 @@ int main(int argc, char** argv) {
     TestBoundedImageAtomics(device, vm);
     unsigned checks = TestIndependentImageViews(device, vm);
     checks += TestStorageImageDimensions(device, vm);
+    checks += TestCoherentImageAliases(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},
