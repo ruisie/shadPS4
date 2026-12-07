@@ -942,18 +942,31 @@ struct VirtualStorageImage {
                                                         bool written, bool atomic) {
         const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
         const auto type = sharp.GetType();
-        const bool array = type == AmdGpu::ImageType::Color2DArray;
-        if ((type != AmdGpu::ImageType::Color2D && !array) ||
+        const bool one_d = type == AmdGpu::ImageType::Color1D ||
+                           type == AmdGpu::ImageType::Color1DArray;
+        const bool array = type == AmdGpu::ImageType::Color2DArray ||
+                           type == AmdGpu::ImageType::Color1DArray;
+        const bool volume = type == AmdGpu::ImageType::Color3D;
+        if ((!one_d && !volume && type != AmdGpu::ImageType::Color2D && !array) ||
             !sharp.Valid() || !sharp.Address() ||
             sharp.compression_en || sharp.interlaced || sharp.color_transform ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return std::nullopt;
-        const auto view = VirtualFlatImageView::Describe(sharp);
+        auto view = VirtualFlatImageView::Describe(sharp);
+        if (volume) {
+            if (sharp.base_level || sharp.base_array || sharp.last_array ||
+                sharp.NumLayers() != 1 || sharp.NumLevels() != sharp.last_level + 1)
+                return std::nullopt;
+            view = VirtualFlatImageView{0, sharp.NumLevels(), 0, 1,
+                                       u32(sharp.width + 1), u32(sharp.height + 1)};
+        }
         if (!view)
             return std::nullopt;
-        auto layout = Layout::Create(view->width, view->height, view->layer_count,
-                                     array ? Layout::Kind::Array2D : Layout::Kind::Image2D,
-                                     view->mip_count);
+        const auto kind = one_d ? (array ? Layout::Kind::Array1D : Layout::Kind::Image1D)
+                          : volume ? Layout::Kind::Volume
+                                   : array ? Layout::Kind::Array2D : Layout::Kind::Image2D;
+        const u32 slices = volume ? u32(sharp.depth + 1) : view->layer_count;
+        auto layout = Layout::Create(view->width, view->height, slices, kind, view->mip_count);
         if (!layout)
             return std::nullopt;
         const bool guest_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
@@ -975,7 +988,8 @@ struct VirtualStorageImage {
         if (!components || (atomic && !integer_scalar && !float_scalar) ||
             info.props.is_depth || info.props.is_block || !info.guest_size ||
             info.size.width != sharp.width + 1 || info.size.height != sharp.height + 1 ||
-            info.size.depth != 1 || info.num_samples != 1 ||
+            info.size.depth != (volume ? slices : 1u) ||
+            bool(info.props.is_volume) != volume || info.num_samples != 1 ||
             info.resources.layers != sharp.NumLayers() ||
             info.resources.levels != sharp.NumLevels() ||
             info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
@@ -1067,7 +1081,7 @@ struct VirtualStorageImage {
         if (inst.op != V::Op::ImageLoad2D && inst.op != V::Op::ImageStore2D &&
             inst.op != V::Op::ImageAtomic2D)
             return true;
-        if (bool(inst.imm & V::ImageArrayView) != (layout.kind == Layout::Kind::Array2D) ||
+        if (bool(inst.imm & V::ImageArrayView) != layout.IsArray() ||
             (inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare)))
             return false;
         const u32 mask = (1u << components) - 1;
@@ -1124,13 +1138,15 @@ struct VirtualStorageImage {
         std::vector<vk::BufferImageCopy> copies;
         copies.reserve(layout.levels);
         u64 relative = 0;
+        const bool volume = layout.kind == Layout::Kind::Volume;
         for (u32 level = 0; level < layout.levels; ++level) {
             relative = (relative + 3) & ~u64{3};
             copies.push_back({.bufferOffset = offset + relative,
                               .imageSubresource = {vk::ImageAspectFlagBits::eColor,
                                                    view.base_mip + level, view.base_layer,
-                                                   layout.slices},
-                              .imageExtent = {layout.Width(level), layout.Height(level), 1}});
+                                                   volume ? 1u : layout.slices},
+                              .imageExtent = {layout.Width(level), layout.Height(level),
+                                              volume ? layout.Slices(level) : 1u}});
             relative += layout.Texels(level) * texel_bytes;
         }
         return copies;
@@ -3064,8 +3080,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return true;
             const auto view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor));
             if (!view || info.props.is_depth) {
-                // Non-flat and depth conversions do not participate in
-                // mutable color image coherence.
+                // Full-volume raw storage can share only an exact snapshot.
+                // Sampled conversions and depth remain isolated.
+                if (!sampled && !info.props.is_depth &&
+                    info.type == AmdGpu::ImageType::Color3D) {
+                    const auto [exact, inserted] = exact_image_ids.try_emplace(
+                        std::pair{descriptor, false},
+                        static_cast<u64>(exact_image_ids.size()) + 1);
+                    return register_access(info.guest_address, info.guest_size, writes,
+                                           R::DrawAccessKind::ExactImage, exact->second);
+                }
                 return !writes && register_access(info.guest_address, info.guest_size, false);
             }
             const auto key = ImageBackingKey{VirtualStorageImage::BackingDescriptor(descriptor),
