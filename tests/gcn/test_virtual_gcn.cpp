@@ -1530,3 +1530,130 @@ TEST(VirtualGcn, DecodesBoundedImageIncrementAndDecrement) {
         }
     }
 }
+
+TEST(VirtualGcn, DecodesExtendedSfuInstructions) {
+    using namespace Shader::Gcn;
+    using F=Float32::Function;
+    struct Case { Word raw; Opcode opcode; F function; };
+    const Case cases[]={
+        {37,Opcode::V_EXP_F32,F::Exp2},
+        {38,Opcode::V_LOG_CLAMP_F32,F::Log2Clamp},
+        {39,Opcode::V_LOG_F32,F::Log2},
+        {40,Opcode::V_RCP_CLAMP_F32,F::ReciprocalClamp},
+        {41,Opcode::V_RCP_LEGACY_F32,F::ReciprocalLegacy},
+        {43,Opcode::V_RCP_IFLAG_F32,F::Reciprocal},
+        {44,Opcode::V_RSQ_CLAMP_F32,F::ReciprocalSqrtClamp},
+        {45,Opcode::V_RSQ_LEGACY_F32,F::ReciprocalSqrtLegacy},
+        {53,Opcode::V_SIN_F32,F::SinTurns},
+        {54,Opcode::V_COS_F32,F::CosTurns}
+    };
+    for(const auto& test:cases) {
+        const Word raw[]={0x7e000000u|(3u<<17)|(test.raw<<9)|257u,0xbf810000u};
+        GcnCodeSlice slice(raw,raw+std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode,test.opcode);
+        const auto result=CompileVirtualProgram(decoded,12);
+        ASSERT_TRUE(result) << int(result.status);
+        ASSERT_EQ(result.code.size(),2u);
+        EXPECT_EQ(result.code[0].op,Op::FloatAlu);
+        EXPECT_EQ(result.code[0].dst,3u);
+        EXPECT_EQ(result.code[0].a,1u);
+        EXPECT_EQ(result.code[0].imm,Word(test.function)|(2u<<8)|(12u<<12));
+        EXPECT_FALSE(CompileVirtualProgram(decoded));
+    }
+}
+
+TEST(VirtualGcn, DecodesNormalizedPacking) {
+    using namespace Shader::Gcn;
+    for(Word opcode:{45u,46u}) {
+        const Word raw[]={(opcode<<25)|(3u<<17)|(2u<<9)|257u,0xbf810000u};
+        GcnCodeSlice slice(raw,raw+std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode,opcode==45?Opcode::V_CVT_PKNORM_I16_F32:
+                                              Opcode::V_CVT_PKNORM_U16_F32);
+        const auto result=CompileVirtualProgram(decoded,12);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result.code.size(),2u);
+        EXPECT_EQ(result.code[0].op,Op::FloatAlu);
+        EXPECT_EQ(result.code[0].imm,Word(opcode==45?Float32::Function::PackSnorm16:
+                                                    Float32::Function::PackUnorm16)|
+                                      (2u<<8)|(2u<<10)|(12u<<12));
+    }
+}
+
+TEST(VirtualGcn, LowersMixedFloatInputSelectionAndOutputHalves) {
+    using namespace Shader::Gcn;
+    const Opcode opcodes[]={Opcode::V_MAD_MIX_F32,Opcode::V_MAD_MIXLO_F16,
+                           Opcode::V_MAD_MIXHI_F16};
+    for(Word output=0;output<3;++output) {
+        GcnInst instruction{};
+        instruction.opcode=opcodes[output];
+        instruction.encoding=InstEncoding::VOP3P;
+        instruction.length=8;
+        instruction.src_count=3;
+        instruction.dst_count=1;
+        instruction.dst[0].field=OperandField::VectorGPR;
+        instruction.dst[0].code=4;
+        for(Word k=0;k<3;++k) {
+            instruction.src[k].field=OperandField::VectorGPR;
+            instruction.src[k].code=k;
+        }
+        instruction.src[0].op_sel.op_sel_hi=true;
+        instruction.src[1].op_sel.op_sel_hi=true;
+        instruction.src[1].op_sel.op_sel=true;
+        instruction.src[2].input_modifier.neg_hi=true;
+        instruction.src[2].input_modifier.neg=true;
+        GcnInst halt{};
+        halt.opcode=Opcode::S_ENDPGM;
+        halt.length=4;
+        const std::array decoded{instruction,halt};
+        const auto result=CompileVirtualProgram(decoded,12,false,0,{},{},{},{},12);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result.code.size(),2u);
+        const auto& op=result.code[0];
+        EXPECT_EQ(op.op,Op::MixedFloatAlu);
+        EXPECT_EQ(op.dst,4u);
+        EXPECT_EQ(op.a,0u);
+        EXPECT_EQ(op.b,1u);
+        EXPECT_EQ(op.imm,Mask{output|(12u<<2)|(12u<<6)|(2u<<10)|(2u<<12)|
+                         (2u<<14)|(3u<<16)|(2u<<19)|(4u<<22)|(4u<<25)}|
+                         (Mask{2}<<32));
+        EXPECT_FALSE(CompileVirtualProgram(decoded,12));
+    }
+}
+
+TEST(VirtualGcn, DecodesFloatImageAndBufferMinMax) {
+    using namespace Shader::Gcn;
+    for(Word index=0;index<2;++index) {
+        for(bool returns:{false,true}) {
+            const Word image_raw[]={0xf0001100u|((30u+index)<<18)|(returns?0x2000u:0u),
+                                    0x00000200u,0xbf810000u};
+            GcnCodeSlice image_slice(image_raw,image_raw+std::size(image_raw));
+            GcnDecodeContext image_decoder;
+            const std::array image{image_decoder.decodeInstruction(image_slice),
+                                   image_decoder.decodeInstruction(image_slice)};
+            ASSERT_EQ(image[0].opcode,index?Opcode::IMAGE_ATOMIC_FMAX:Opcode::IMAGE_ATOMIC_FMIN);
+            const auto ip=CompileVirtualProgram(image);
+            ASSERT_TRUE(ip);
+            const Word fn=Word(index?AtomicFunction::MaxF:AtomicFunction::MinF);
+            EXPECT_EQ(ip.code[0].op,Op::ImageAtomic2D);
+            EXPECT_EQ(ip.code[0].imm,fn|(returns?16u:0u));
+            EXPECT_EQ(ip.write_image_mask,1u);
+            const Word buffer_raw[]={0xe0002000u|((63u+index)<<18)|(returns?0x4000u:0u),
+                                     0x80000100u,0xbf810000u};
+            GcnCodeSlice buffer_slice(buffer_raw,buffer_raw+std::size(buffer_raw));
+            GcnDecodeContext buffer_decoder;
+            const std::array buffer{buffer_decoder.decodeInstruction(buffer_slice),
+                                    buffer_decoder.decodeInstruction(buffer_slice)};
+            ASSERT_EQ(buffer[0].opcode,index?Opcode::BUFFER_ATOMIC_FMAX:Opcode::BUFFER_ATOMIC_FMIN);
+            const auto bp=CompileVirtualProgram(buffer);
+            ASSERT_TRUE(bp);
+            EXPECT_EQ(bp.code[0].op,Op::BufferAtomic32);
+            EXPECT_EQ((bp.code[0].imm>>13)&15u,fn);
+            EXPECT_EQ(bool(bp.code[0].imm&(1u<<17)),returns);
+            EXPECT_EQ(bp.write_buffer_mask,1u);
+        }
+    }
+}
