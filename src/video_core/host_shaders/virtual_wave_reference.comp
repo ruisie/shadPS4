@@ -55,6 +55,7 @@ const uint GDS_ACCESS64 = 79u;
 const uint FORMATTED_BUFFER_READ = 80u;
 const uint CHECK_SGPR_PAIR = 81u;
 const uint PACKED_FLOAT16_ALU = 82u;
+const uint PACKED_INTEGER16_ALU = 83u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -2839,6 +2840,78 @@ uint step_packed_float16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 
     return ADVANCED;
 }
 
+bool packed_integer_signed(uint fn) {
+    return fn == 0u || fn == 2u || fn == 3u || (fn >= 6u && fn <= 8u);
+}
+bool packed_integer_shift(uint fn) { return fn >= 4u && fn <= 6u; }
+int signed_half(uint value) {
+    return int(value & 32767u) - int(value & 32768u);
+}
+uint packed_integer_eval(uint fn, uint a, uint b, uint c, bool saturate) {
+    if (packed_integer_shift(fn)) {
+        uint shift = a & 15u;
+        uint sign_bit = (b & 32768u) != 0u ? 65535u : 0u;
+        return (fn == 4u ? b << shift : fn == 5u ? b >> shift :
+                ((b ^ sign_bit) >> shift) ^ sign_bit) & 65535u;
+    }
+    if (packed_integer_signed(fn)) {
+        int x = signed_half(a), y = signed_half(b), z = signed_half(c), result = 0;
+        switch (fn) {
+        case 0u: result = x*y+z; break;
+        case 2u: result = x+y; break;
+        case 3u: result = x-y; break;
+        case 7u: result = max(x,y); break;
+        case 8u: result = min(x,y); break;
+        }
+        return uint(saturate ? clamp(result,-32768,32767) : result) & 65535u;
+    }
+    uint result = 0u;
+    switch (fn) {
+    case 1u: result = a*b; break;
+    case 9u: result = a*b+c; break;
+    case 10u: result = a+b; break;
+    case 11u: result = a-b; break;
+    case 12u: result = max(a,b); break;
+    case 13u: result = min(a,b); break;
+    }
+    return (saturate ? min(result,65535u) : result) & 65535u;
+}
+uint step_packed_integer16(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint flags=imm.x,fn=flags&15u;
+    uint count=fn==0u||fn==9u?3u:2u;
+    bool saturate=(flags&(1u<<16u))!=0u;
+    if(flags>=(1u<<17u)||fn>13u||dst>=256u||
+       (count==2u&&(imm.y!=0u||(flags&((3u<<8u)|(1u<<12u)|(1u<<15u)))!=0u))||
+       (saturate&&packed_integer_shift(fn)))return INVALID;
+    uint source[3]=uint[3](a,b,imm.y);
+    uint kinds[3];
+    for(uint k=0u;k<count;++k) {
+        kinds[k]=(flags>>(4u+2u*k))&3u;
+        if(kinds[k]==3u||!valid_operand(kinds[k],source[k],true))return INVALID;
+    }
+    if(empty_mask(mask))return ADVANCED;
+    for(uint k=0u;k<count;++k)
+        if(!defined_operand(base,kinds[k],source[k],mask))return UNDEFINED_INPUT;
+    uint values[64];
+    for(uint lane=0u;lane<64u;++lane) {
+        if(!lane_set(mask,lane))continue;
+        values[lane]=0u;
+        for(uint half_index=0u;half_index<2u;++half_index) {
+            uvec3 input_value=uvec3(0u);
+            for(uint k=0u;k<count;++k) {
+                uint selector=(flags>>(10u+3u*half_index+k))&1u;
+                input_value[k]=(read_operand(base,kinds[k],source[k],lane,mask)>>(16u*selector))&65535u;
+            }
+            if(saturate&&fn==11u&&input_value.x<input_value.y)return UNDEFINED_INPUT;
+            values[lane]|=packed_integer_eval(fn,input_value.x,input_value.y,input_value.z,saturate)
+                          <<(16u*half_index);
+        }
+    }
+    for(uint lane=0u;lane<64u;++lane)
+        if(lane_set(mask,lane))write_v(base,dst,lane,values[lane]);
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -2851,6 +2924,11 @@ uint step_wave(uint w) {
     // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
+        if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
+    if (op == PACKED_INTEGER16_ALU) {
+        uint status = step_packed_integer16(base, exec_mask, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
         return status;
     }
@@ -4381,7 +4459,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 116u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 117u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
