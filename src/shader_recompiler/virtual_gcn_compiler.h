@@ -2160,6 +2160,71 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(*fp32_mode) << 12)};
             break;
         }
+        case Opcode::V_PK_MAD_I16:
+        case Opcode::V_PK_MUL_LO_U16:
+        case Opcode::V_PK_ADD_I16:
+        case Opcode::V_PK_SUB_I16:
+        case Opcode::V_PK_LSHLREV_B16:
+        case Opcode::V_PK_LSHRREV_B16:
+        case Opcode::V_PK_ASHRREV_I16:
+        case Opcode::V_PK_MAX_I16:
+        case Opcode::V_PK_MIN_I16:
+        case Opcode::V_PK_MAD_U16:
+        case Opcode::V_PK_ADD_U16:
+        case Opcode::V_PK_SUB_U16:
+        case Opcode::V_PK_MAX_U16:
+        case Opcode::V_PK_MIN_U16: {
+            using Fn = PackedInteger16;
+            Fn fn{};
+            switch (inst.opcode) {
+            case Opcode::V_PK_MAD_I16: fn = Fn::MadS; break;
+            case Opcode::V_PK_MUL_LO_U16: fn = Fn::MulU; break;
+            case Opcode::V_PK_ADD_I16: fn = Fn::AddS; break;
+            case Opcode::V_PK_SUB_I16: fn = Fn::SubS; break;
+            case Opcode::V_PK_LSHLREV_B16: fn = Fn::Shl; break;
+            case Opcode::V_PK_LSHRREV_B16: fn = Fn::Shr; break;
+            case Opcode::V_PK_ASHRREV_I16: fn = Fn::Sar; break;
+            case Opcode::V_PK_MAX_I16: fn = Fn::MaxS; break;
+            case Opcode::V_PK_MIN_I16: fn = Fn::MinS; break;
+            case Opcode::V_PK_MAD_U16: fn = Fn::MadU; break;
+            case Opcode::V_PK_ADD_U16: fn = Fn::AddU; break;
+            case Opcode::V_PK_SUB_U16: fn = Fn::SubU; break;
+            case Opcode::V_PK_MAX_U16: fn = Fn::MaxU; break;
+            case Opcode::V_PK_MIN_U16: fn = Fn::MinU; break;
+            default: return bad();
+            }
+            auto target = dst;
+            target.output_modifier.clamp = false;
+            const bool clamp = dst.output_modifier.clamp;
+            if (inst.encoding != Gcn::InstEncoding::VOP3P || !Vector(target) ||
+                (clamp && PackedIntegerShift(fn)))
+                return bad();
+            const Word count = PackedIntegerTernary(fn) ? 3u : 2u;
+            Word flags = static_cast<Word>(fn) | (Word(clamp) << 16);
+            std::array<Word, 3> operands{};
+            for (Word k = 0; k < count; ++k) {
+                auto source = inst.src[k];
+                flags |= (Word(source.op_sel.op_sel) << (10+k)) |
+                         (Word(source.op_sel.op_sel_hi) << (13+k));
+                source.op_sel = {};
+                // Integer NEG encodings are not shared with the floating
+                // sign-bit operation. Reject them rather than guess.
+                const auto encoded = EncodeOperand(source, true);
+                if (!encoded || encoded->kind == OperandKind::MaskWord)
+                    return bad();
+                if (encoded->kind == OperandKind::Immediate &&
+                    source.field != F::ConstZero &&
+                    source.field != F::SignedConstIntPos && source.field != F::SignedConstIntNeg)
+                    return bad();
+                // Inline 16-bit constants occupy the low half only.
+                operands[k] = encoded->kind == OperandKind::Immediate ?
+                              encoded->value & 65535u : encoded->value;
+                flags |= static_cast<Word>(encoded->kind) << (4+2*k);
+            }
+            op = {Op::PackedInteger16Alu, dst.code, operands[0], operands[1],
+                  Mask{flags} | (Mask{operands[2]} << 32)};
+            break;
+        }
         case Opcode::V_PK_ADD_F16:
         case Opcode::V_PK_MUL_F16:
         case Opcode::V_PK_MIN_F16:
