@@ -1588,10 +1588,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         bool write{};
         u64 offset{};
         vk::Format sample_view_format = vk::Format::eUndefined;
+        F::ColorAttachmentLayout color_layout{};
     };
     std::vector<Plane> planes;
     F::MergerState merge;
     u32 packed_fp16_targets = 0, packed_unorm16_targets = 0, packed_snorm16_targets = 0;
+    std::array<u32, F::TargetCount> export_masks{15, 15, 15, 15, 15, 15, 15, 15};
+    std::array<u32, F::TargetCount> export_maps{
+        0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654};
     const auto& cb0_blend = regs.blend_control[0];
     const auto dual_factor = [](auto factor) {
         return F::IsDualSourceFactor(static_cast<u32>(factor));
@@ -1634,12 +1638,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             cb.NumSlices() != 1 || cb.info.fast_clear || cb.info.compression ||
             cb.info.dcc_enable || cb.CmaskAddress() || cb.FmaskAddress() ||
             cb.attrib.force_dst_alpha_1 ||
-            cb.info.comp_swap != AmdGpu::ColorBuffer::SwapMode::Standard ||
+            cb.GetNumberConversion() != AmdGpu::NumberConversion::None ||
             cb.info.endian != AmdGpu::ColorBuffer::EndianSwap::None ||
             cb.info.round_mode != AmdGpu::ColorBuffer::RoundMode::ByHalf) {
             return false;
         }
         const auto format = regs.color_export_format.GetFormat(t);
+        const auto mapping = cb.Swizzle();
+        if ((dual_source || (alpha_coverage && t == 0)) &&
+            mapping != AmdGpu::IdentityMapping)
+            return false;
+        export_maps[t] = mapping.raw;
         const u32 export_bits = (1u << t) | (dual_source && t == 0 ? 2u : 0u);
         switch (format) {
         case AmdGpu::ShaderExportFormat::ABGR_FP16:
@@ -1651,6 +1660,21 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case AmdGpu::ShaderExportFormat::ABGR_SNORM16:
             packed_snorm16_targets |= export_bits;
             break;
+        case AmdGpu::ShaderExportFormat::R_32:
+            if (dual_source || (alpha_coverage && t == 0))
+                return false;
+            export_masks[t] = 1;
+            break;
+        case AmdGpu::ShaderExportFormat::GR_32:
+            if (dual_source || (alpha_coverage && t == 0))
+                return false;
+            export_masks[t] = 3;
+            break;
+        case AmdGpu::ShaderExportFormat::AR_32:
+            if (dual_source)
+                return false;
+            export_masks[t] = 9;
+            break;
         case AmdGpu::ShaderExportFormat::ABGR_32:
             break;
         default:
@@ -1658,8 +1682,56 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         ImageDesc desc(cb, liverpool->last_cb_extent[t]);
         auto& target = merge.targets[t];
-        u32 bytes_per_pixel = 4;
+        u32 channels = 4;
         switch (desc.info.pixel_format) {
+        case vk::Format::eR8Unorm:
+            target.format = F::ColorFormat::Unorm8;
+            channels = 1;
+            break;
+        case vk::Format::eR8G8Unorm:
+            target.format = F::ColorFormat::Unorm8;
+            channels = 2;
+            break;
+        case vk::Format::eR8Snorm:
+            target.format = F::ColorFormat::Snorm8;
+            channels = 1;
+            break;
+        case vk::Format::eR8G8Snorm:
+            target.format = F::ColorFormat::Snorm8;
+            channels = 2;
+            break;
+        case vk::Format::eR16Unorm:
+            target.format = F::ColorFormat::Unorm16;
+            channels = 1;
+            break;
+        case vk::Format::eR16G16Unorm:
+            target.format = F::ColorFormat::Unorm16;
+            channels = 2;
+            break;
+        case vk::Format::eR16Snorm:
+            target.format = F::ColorFormat::Snorm16;
+            channels = 1;
+            break;
+        case vk::Format::eR16G16Snorm:
+            target.format = F::ColorFormat::Snorm16;
+            channels = 2;
+            break;
+        case vk::Format::eR16Sfloat:
+            target.format = F::ColorFormat::Float16;
+            channels = 1;
+            break;
+        case vk::Format::eR16G16Sfloat:
+            target.format = F::ColorFormat::Float16;
+            channels = 2;
+            break;
+        case vk::Format::eR32Sfloat:
+            target.format = F::ColorFormat::Float32;
+            channels = 1;
+            break;
+        case vk::Format::eR32G32Sfloat:
+            target.format = F::ColorFormat::Float32;
+            channels = 2;
+            break;
         case vk::Format::eR8G8B8A8Unorm:
             target.format = F::ColorFormat::Unorm8;
             break;
@@ -1671,26 +1743,30 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             break;
         case vk::Format::eR16G16B16A16Unorm:
             target.format = F::ColorFormat::Unorm16;
-            bytes_per_pixel = 8;
             break;
         case vk::Format::eR16G16B16A16Snorm:
             target.format = F::ColorFormat::Snorm16;
-            bytes_per_pixel = 8;
             break;
         case vk::Format::eR16G16B16A16Sfloat:
             target.format = F::ColorFormat::Float16;
-            bytes_per_pixel = 8;
             break;
         case vk::Format::eA2B10G10R10UnormPack32:
             target.format = F::ColorFormat::Unorm1010102;
             break;
         case vk::Format::eR32G32B32A32Sfloat:
             target.format = F::ColorFormat::Float32;
-            bytes_per_pixel = 16;
             break;
         default:
             return false;
         }
+        const auto color_layout = F::ColorAttachmentLayout::Describe(target.format, channels);
+        if (!color_layout || AmdGpu::NumComponents(AmdGpu::DataFormat(cb.info.format)) != channels)
+            return false;
+        const u32 bytes_per_pixel = color_layout->bytes_per_pixel;
+        // The current multisample kernels transfer 32/64/128-bit RGBA
+        // values. Narrow views require separate storage image kernels.
+        if (multisampled && channels != 4)
+            return false;
         auto sample_view_format = desc.info.pixel_format;
         if (multisampled) {
             if (bytes_per_pixel == 8 && !instance.IsStorageImageExtendedFormatsSupported())
@@ -1704,11 +1780,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                             vk::FormatFeatureFlagBits2::eStorageImage))
                 return false;
         }
-        target.write_mask = mask;
+        target.write_mask = mapping.ApplyMask(mask & export_masks[t]) & color_layout->PresentMask();
+        if (!target.write_mask) {
+            target.format = F::ColorFormat::None;
+            continue;
+        }
         const auto& blend = regs.blend_control[t];
         const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
         const bool blend_enabled = blend.enable && !cb.info.blend_bypass;
-        if (!F::SupportsGuestColorLogic(rop3, target.format, blend_enabled, blend.disable_rop3))
+        if ((blend_enabled && export_masks[t] != 15u) ||
+            !F::SupportsGuestColorLogic(rop3, target.format, blend_enabled, blend.disable_rop3))
             return false;
         target.logic = regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy;
         target.rop3 = static_cast<u8>(rop3);
@@ -1732,7 +1813,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         planes.push_back(
             {desc, desc.info, {}, t, bytes_per_pixel, vk::ImageAspectFlagBits::eColor, true, 0,
-             sample_view_format});
+             sample_view_format, *color_layout});
     }
     if (db.depth_enable || db.stencil_enable) {
         const auto& depth = regs.depth_buffer;
@@ -1978,11 +2059,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                          fetch_code->base_vertex_sgpr};
         return lower(&fetch);
     };
-    const R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
+    R::FragmentExportLayout exports{bool(ds.z_export_enable), bool(ds.mask_export_enable),
                                           regs.depth_eqaa.mask_export_num_samples,
                                           packed_fp16_targets, dual_source, packed_unorm16_targets,
                                           packed_snorm16_targets, bool(ds.kill_enable)};
-    if ((exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
+    exports.component_masks = export_masks;
+    exports.component_maps = export_maps;
+    if (!exports.ValidComponents() || (exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
         (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
         return false;
     }
@@ -3378,23 +3461,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 } else {
                     std::memcpy(&sample.depth, src, sizeof(u32));
                 }
-            } else if (plane.bytes_per_pixel == 16) {
-                std::memcpy(sample.colors[plane.target].data(), src, 16);
-            } else if (plane.bytes_per_pixel == 8) {
-                for (u32 c = 0; c < 4; ++c) {
-                    u16 value;
-                    std::memcpy(&value, src + c * 2, sizeof(value));
-                    sample.colors[plane.target][c] = value;
-                }
-            } else if (merge.targets[plane.target].format == F::ColorFormat::Unorm1010102) {
-                u32 packed;
-                std::memcpy(&packed, src, sizeof(packed));
-                for (u32 c = 0; c < 4; ++c)
-                    sample.colors[plane.target][c] =
-                        (packed >> (c * 10)) & F::ColorComponentMask(F::ColorFormat::Unorm1010102, c);
             } else {
-                for (u32 c = 0; c < 4; ++c)
-                    sample.colors[plane.target][c] = src[c];
+                const auto color = plane.color_layout.Decode({src, plane.bytes_per_pixel});
+                if (!color)
+                    return false;
+                sample.colors[plane.target] = *color;
             }
         }
     }
@@ -3498,22 +3569,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 } else {
                     std::memcpy(dst, &sample.depth, sizeof(u32));
                 }
-            } else if (plane.bytes_per_pixel == 16) {
-                std::memcpy(dst, sample.colors[plane.target].data(), 16);
-            } else if (plane.bytes_per_pixel == 8) {
-                for (u32 c = 0; c < 4; ++c) {
-                    const u16 value = static_cast<u16>(sample.colors[plane.target][c]);
-                    std::memcpy(dst + c * 2, &value, sizeof(value));
-                }
-            } else if (merge.targets[plane.target].format == F::ColorFormat::Unorm1010102) {
-                u32 packed = 0;
-                for (u32 c = 0; c < 4; ++c)
-                    packed |= (sample.colors[plane.target][c] &
-                               F::ColorComponentMask(F::ColorFormat::Unorm1010102, c)) << (c * 10);
-                std::memcpy(dst, &packed, sizeof(packed));
-            } else {
-                for (u32 c = 0; c < 4; ++c)
-                    dst[c] = static_cast<u8>(sample.colors[plane.target][c]);
+            } else if (!plane.color_layout.Encode(sample.colors[plane.target],
+                                                  {dst, plane.bytes_per_pixel})) {
+                return false;
             }
         }
     }
