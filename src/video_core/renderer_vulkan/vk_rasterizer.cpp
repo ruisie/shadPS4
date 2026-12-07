@@ -51,6 +51,7 @@
 #include "video_core/renderer_vulkan/vk_virtual_depth_writeback.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
+#include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -1055,39 +1056,89 @@ struct VirtualStorageImage {
     }
 
     static std::array<u32, 8> RawBackingDescriptor(std::array<u32, 8> words) {
-        return Shader::Virtual::FlatImageSnapshot::RawBackingDescriptor(words);
+        return Shader::Virtual::FlatImageSnapshot::CoherentBackingDescriptor(words);
     }
 
-    static vk::Format RawCacheFormat(vk::Format format) {
-        switch (RawComponents(format)) {
-        case 1: return vk::Format::eR32Uint;
-        case 2: return vk::Format::eR32G32Uint;
-        case 4: return vk::Format::eR32G32B32A32Uint;
+    static u32 ReinterpretableCacheBytes(vk::Format format) {
+        // Only formats whose *raw transfer bytes* are described by the
+        // canonical codec may participate. Vulkan's general compatibility
+        // classes also contain formats (SNORM, sRGB, FP16, compressed)
+        // that are not losslessly representable in our snapshot ABI.
+        switch (format) {
+        case vk::Format::eR8Unorm:
+        case vk::Format::eR8Uint:
+        case vk::Format::eR8Sint:
+            return 1;
+        case vk::Format::eR8G8Unorm:
+        case vk::Format::eR8G8Uint:
+        case vk::Format::eR8G8Sint:
+        case vk::Format::eR16Unorm:
+        case vk::Format::eR16Uint:
+        case vk::Format::eR16Sint:
+            return 2;
+        case vk::Format::eR8G8B8A8Unorm:
+        case vk::Format::eR8G8B8A8Uint:
+        case vk::Format::eR8G8B8A8Sint:
+        case vk::Format::eR16G16Unorm:
+        case vk::Format::eR16G16Uint:
+        case vk::Format::eR16G16Sint:
+        case vk::Format::eA2B10G10R10UnormPack32:
+        case vk::Format::eA2B10G10R10UintPack32:
+        case vk::Format::eA2B10G10R10SintPack32:
+        case vk::Format::eR32Sfloat:
+        case vk::Format::eR32Uint:
+        case vk::Format::eR32Sint:
+            return 4;
+        case vk::Format::eR16G16B16A16Unorm:
+        case vk::Format::eR16G16B16A16Uint:
+        case vk::Format::eR16G16B16A16Sint:
+        case vk::Format::eR32G32Sfloat:
+        case vk::Format::eR32G32Uint:
+        case vk::Format::eR32G32Sint:
+            return 8;
+        case vk::Format::eR32G32B32A32Sfloat:
+        case vk::Format::eR32G32B32A32Uint:
+        case vk::Format::eR32G32B32A32Sint:
+            return 16;
+        default:
+            return 0;
+        }
+    }
+
+    static vk::Format CoherentCacheFormat(vk::Format format) {
+        switch (ReinterpretableCacheBytes(format)) {
+        case 1: return vk::Format::eR8Uint;
+        case 2: return vk::Format::eR16Uint;
+        case 4: return vk::Format::eR32Uint;
+        case 8: return vk::Format::eR32G32Uint;
+        case 16: return vk::Format::eR32G32B32A32Uint;
         default: return format;
         }
     }
 
-    static bool SameRaw32Format(vk::Format a, vk::Format b) {
-        const u32 components = RawComponents(a);
-        return components && components == RawComponents(b);
+    static bool SameCoherentFormat(vk::Format a, vk::Format b) {
+        const u32 bytes = ReinterpretableCacheBytes(a);
+        return bytes && bytes == ReinterpretableCacheBytes(b) &&
+               VideoCore::IsVulkanFormatCompatible(a, b) &&
+               VideoCore::IsVulkanFormatCompatible(b, a);
     }
 
-    bool CanReinterpretRaw32() const {
-        const auto count = Shader::Virtual::FlatImageSnapshot::Raw32Components(descriptor);
-        return !sampled && count && count == RawComponents(desc.info.pixel_format) &&
-               components == count && texel_bytes == count * sizeof(u32);
+    bool CanReinterpret() const {
+        const auto bytes = Shader::Virtual::FlatImageSnapshot::ReinterpretableBytes(descriptor);
+        return !sampled && bytes && bytes == ReinterpretableCacheBytes(desc.info.pixel_format) &&
+               bytes == texel_bytes;
     }
 
     bool ExactCacheFormat() const {
-        return !CanReinterpretRaw32();
+        return !CanReinterpret();
     }
 
     static bool SamePhysicalLayout(const VideoCore::ImageInfo& a,
                                    const VideoCore::ImageInfo& b,
-                                   bool allow_raw32_reinterpretation = false) {
+                                   bool allow_reinterpretation = false) {
         if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
             (a.pixel_format != b.pixel_format &&
-             (!allow_raw32_reinterpretation || !SameRaw32Format(a.pixel_format, b.pixel_format))) ||
+             (!allow_reinterpretation || !SameCoherentFormat(a.pixel_format, b.pixel_format))) ||
             a.type != b.type || a.size != b.size ||
             a.resources.levels != b.resources.levels ||
             a.resources.layers != b.resources.layers || a.num_bits != b.num_bits ||
@@ -1116,7 +1167,7 @@ struct VirtualStorageImage {
                VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(other.descriptor)) &&
                RawBackingDescriptor(descriptor) == RawBackingDescriptor(other.descriptor) &&
                SamePhysicalLayout(desc.info, other.desc.info,
-                                  CanReinterpretRaw32() && other.CanReinterpretRaw32());
+                                  CanReinterpret() && other.CanReinterpret());
     }
 
     bool CanSnapshotTogether(const VirtualStorageImage& other) const {
@@ -1190,12 +1241,12 @@ struct VirtualStorageImage {
         if (sampled)
             return sampled->Matches(image);
         const auto& expected = desc.info;
-        const bool raw32 = CanReinterpretRaw32();
+        const bool reinterpretation = CanReinterpret();
         const auto backing_format_matches = [&](vk::Format format) {
             return format == expected.pixel_format ||
-                   (raw32 && SameRaw32Format(format, expected.pixel_format));
+                   (reinterpretation && SameCoherentFormat(format, expected.pixel_format));
         };
-        return image.backing && SamePhysicalLayout(expected, image.info, raw32) &&
+        return image.backing && SamePhysicalLayout(expected, image.info, reinterpretation) &&
                image.info.num_samples == 1 && image.backing->num_samples == 1 &&
                backing_format_matches(image.backing->image.image_ci.format) &&
                !image.info.meta_info.cmask_addr && !image.info.meta_info.fmask_addr &&
@@ -3198,18 +3249,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
                 return !writes && register_access(info.guest_address, info.guest_size, false);
             }
-            const bool raw32 = V::FlatImageSnapshot::Raw32Components(descriptor) ==
-                                   VirtualStorageImage::RawComponents(info.pixel_format) &&
-                               VirtualStorageImage::RawComponents(info.pixel_format) != 0;
+            const auto bytes = V::FlatImageSnapshot::ReinterpretableBytes(descriptor);
+            const bool reinterpretation = bytes &&
+                bytes == VirtualStorageImage::ReinterpretableCacheBytes(info.pixel_format);
             const auto key = ImageBackingKey{
-                raw32 ? VirtualStorageImage::RawBackingDescriptor(descriptor)
-                      : VirtualStorageImage::BackingDescriptor(descriptor),
-                raw32 ? VirtualStorageImage::RawCacheFormat(info.pixel_format) : info.pixel_format};
+                reinterpretation ? VirtualStorageImage::RawBackingDescriptor(descriptor)
+                                 : VirtualStorageImage::BackingDescriptor(descriptor),
+                reinterpretation ? VirtualStorageImage::CoherentCacheFormat(info.pixel_format)
+                                 : info.pixel_format};
             const auto [backing, added] = flat_image_backings.try_emplace(
                 key, ImageBackingEntry{static_cast<u64>(flat_image_backings.size()) + 1, id});
             if (backing->second.second != id ||
                 !VirtualStorageImage::SamePhysicalLayout(info, texture_cache.GetImage(id).info,
-                                                         raw32 && !sampled))
+                                                         reinterpretation && !sampled))
                 return false;
             const auto [exact, inserted] = exact_image_ids.try_emplace(
                 std::pair{descriptor, sampled}, static_cast<u64>(exact_image_ids.size()) + 1);
@@ -4758,8 +4810,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                              view->base_layer, view->layer_count};
             const V::ImageSubresourceRange b{peer->base_mip, peer->mip_count,
                                              peer->base_layer, peer->layer_count};
-            const bool reinterpretation = V::FlatImageSnapshot::Raw32Components(words) &&
-                ((alias.descriptor[1] ^ words[1]) & (15u << 26u));
+            const bool reinterpretation = V::FlatImageSnapshot::ReinterpretableBytes(words) &&
+                ((alias.descriptor[1] ^ words[1]) & (1023u << 20u));
             return a.Overlaps(b) || reinterpretation;
         };
         const bool coherent = std::ranges::any_of(capture.images, overlaps_view);
@@ -4986,7 +5038,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             if (overlap(ai.guest_address, ai.guest_size, bi.guest_address, bi.guest_size) &&
                 (a.id != b.id || !a.CanSnapshotTogether(b) ||
                  !VirtualStorageImage::SamePhysicalLayout(ai, texture_cache.GetImage(a.id).info,
-                                                          a.CanReinterpretRaw32())))
+                                                          a.CanReinterpret())))
                 return false;
         }
     }
@@ -5039,9 +5091,10 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                     continue;
                 const auto bw = image_words(b);
                 const auto bv = V::FlatImageSnapshot::FromDescriptor(b.descriptor, bw);
-                if (!bv || !av->VisitOverlap(*bv, [&](auto lhs, auto rhs) {
-                        return std::ranges::equal(aw.subspan(lhs.first, lhs.count),
-                                                  bw.subspan(rhs.first, rhs.count));
+                const auto transfer = V::CoherentImageTransfer::Describe(a.descriptor[1], b.descriptor[1]);
+                if (!bv || !transfer || !av->VisitOverlap(*bv, [&](auto lhs, auto rhs) {
+                        return transfer->Equal(aw.subspan(lhs.first, lhs.count),
+                                               bw.subspan(rhs.first, rhs.count));
                     }))
                     return false;
             }
