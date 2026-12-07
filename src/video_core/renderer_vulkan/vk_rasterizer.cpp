@@ -2897,7 +2897,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         std::vector<StorageBuffer> aligned_ranges;
         for (const auto& binding : prologue->buffers) {
             const auto& [sgpr, descriptor, written] = binding;
-            const bool writes = written || (program.write_buffer_mask & (1u << (sgpr / 4)));
+            const bool writes = written;
             if (writes && !fragment_stage)
                 return false;
             const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
@@ -3001,7 +3001,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
                 const u32 first = backing->first + (view.address - backing->address) / sizeof(u32);
                 result.bindings.push_back({view.descriptor, first, count, view.sgpr,
-                                           V::ResourceKind::Buffer, false, backing->written});
+                                           V::ResourceKind::Buffer, !backing->written,
+                                           backing->written, !backing->written});
                 continue;
             }
             // A byte-shifted or tail-padded view cannot participate in a
@@ -3023,7 +3024,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
             }
             result.bindings.push_back({view.descriptor, backing->first, count, view.sgpr,
-                                       V::ResourceKind::Buffer, false, false});
+                                       V::ResourceKind::Buffer, false, false, true});
         }
         std::ranges::copy_if(captured_buffers, std::back_inserter(written_buffers),
                              &StorageBuffer::written);
@@ -3048,7 +3049,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         };
         if (fragment_stage && program.write_image_mask) {
             for (const auto& binding : prologue->images) {
-                if (!(program.write_image_mask & (1u << (binding.sgpr / 4))) ||
+                if (!binding.written ||
                     std::ranges::find(written_images, binding.descriptor,
                                       &VirtualStorageImage::descriptor) != written_images.end())
                     continue;
@@ -3057,8 +3058,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     if (alias.descriptor == binding.descriptor)
                         slots |= 1u << (alias.sgpr / 4);
                 }
-                const bool atomic = std::ranges::any_of(program.code, [slots](const auto& inst) {
-                    return inst.op == V::Op::ImageAtomic2D && (slots & (1u << (inst.b / 4)));
+                const bool atomic = std::ranges::any_of(prologue->images, [&](const auto& alias) {
+                    return alias.descriptor == binding.descriptor && alias.atomic;
                 });
                 auto entry = VirtualStorageImage::Describe(binding.descriptor, true, atomic);
                 if (!entry || entry->layout.words >
@@ -3116,7 +3117,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 entry != written_images.end()) {
                 if (!fragment_stage)
                     return false;
-                bind_image(binding, entry->first, entry->layout.words, true);
+                bind_image(binding, entry->first, entry->layout.words, binding.written);
                 continue;
             }
             const bool depth = std::ranges::any_of(program.code, [&](const auto& inst) {
@@ -3127,7 +3128,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!sampled)
                 return false;
             for (const auto& inst : program.code) {
-                if (inst.b == binding.sgpr && !sampled->Accepts(inst))
+                if (inst.op == V::Op::ImageLoad2D && inst.b == binding.sgpr && !sampled->Accepts(inst))
                     return false;
             }
             const auto key = std::pair{binding.descriptor, depth};
@@ -4067,7 +4068,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return false;
         resource.binding.first =
             static_cast<u32>((range->offset + resource.address - range->address) / 4);
-        resource.binding.scalar_readable = !scalar_memory && !range->written;
+        resource.binding.scalar_readable = !scalar_memory && !resource.padded && !range->written;
+        resource.binding.read_only = !scalar_memory && !range->written;
     }
     const auto overlap = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
@@ -4082,18 +4084,23 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             }))
             return false;
         resource.binding.first = static_cast<u32>(bytes / sizeof(u32));
+        resource.binding.read_only = true;
         bytes += resource.size;
     }
-    for (const auto& [sgpr, words] : capture.images) {
+    for (const auto& binding : capture.images) {
+        const auto& words = binding.descriptor;
+        const auto sgpr = binding.sgpr;
         u32 aliased_slots = 0;
         for (const auto& alias : capture.images) {
             if (alias.descriptor == words)
                 aliased_slots |= 1u << (alias.sgpr / 4);
         }
-        const bool written = (compiled.write_image_mask & (1u << (sgpr / 4))) != 0;
-        const bool image_written = (compiled.write_image_mask & aliased_slots) != 0;
-        const bool atomic = std::ranges::any_of(compiled.code, [aliased_slots](const auto& inst) {
-            return inst.op == V::Op::ImageAtomic2D && (aliased_slots & (1u << (inst.b / 4)));
+        const bool written = binding.written;
+        const bool image_written = std::ranges::any_of(capture.images, [&](const auto& alias) {
+            return alias.descriptor == words && alias.written;
+        });
+        const bool atomic = std::ranges::any_of(capture.images, [&](const auto& alias) {
+            return alias.descriptor == words && alias.atomic;
         });
         // Read-only floating/normalized textures use canonical RGBA32F
         // snapshots, including BC formats, arrays, cube maps and volumes.
@@ -4127,7 +4134,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                         previous->desc.info.guest_size))
                 return false;
         if (std::ranges::any_of(compiled.code, [&](const auto& inst) {
-                return inst.b == sgpr && !entry->Accepts(inst);
+                return inst.b == sgpr &&
+                       (inst.op == V::Op::ImageLoad2D || written) && !entry->Accepts(inst);
             }))
             return false;
         const u32 count = entry->layout.words;
