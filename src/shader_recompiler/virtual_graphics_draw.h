@@ -231,7 +231,7 @@ struct ReadOnlyBufferSet {
     bool Valid() const {
         if (bindings.empty())
             return storage.empty();
-        if (storage.empty() || storage.size() > 1024 * 1024 ||
+        if (storage.empty() || storage.size() > Gpu::MaxGraphicsSnapshotWords ||
             !Gpu::RawBindingsFit(bindings, storage.size()))
             return false;
         using Kind = Virtual::ResourceKind;
@@ -363,7 +363,7 @@ inline bool AppendOffchip(std::vector<Gpu::RawBinding>& bindings, std::vector<Wo
                           bool writable) {
     if (words.size() < 2 || !words[1] || words[1] > 262144 ||
         words.size() != 2 + 2 * std::uint64_t{words[1]} ||
-        storage.size() > 1024 * 1024 - words.size() ||
+        storage.size() > Gpu::MaxGraphicsSnapshotWords - words.size() ||
         binding.sgpr > Virtual::ScalarRegisters - 4 || binding.sgpr % 4)
         return false;
     const Word first = static_cast<Word>(storage.size());
@@ -1132,7 +1132,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                               gs.resources.bindings.end());
         const auto required =
             4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
-        if (required + storage.size() > 1024 * 1024)
+        if (required + storage.size() > Gpu::MaxGraphicsSnapshotWords)
             return fail(DrawStatus::CapacityExceeded);
         const Word input_start = static_cast<Word>(storage.size());
         storage.push_back(3);
@@ -1636,7 +1636,7 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
         if (!surface.count || surface.count > 128 * 6 ||
             surface.sgpr > Virtual::ScalarRegisters - 4 || surface.sgpr % 4 ||
             !hull_resources.Valid() ||
-            hull_resources.storage.size() > 1024 * 1024 - (2 + 2 * surface.count))
+            hull_resources.storage.size() > Gpu::MaxGraphicsSnapshotWords - (2 + 2 * surface.count))
             return fail(DrawStatus::InvalidInput);
         hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
         hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
