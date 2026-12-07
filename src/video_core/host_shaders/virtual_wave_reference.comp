@@ -875,7 +875,7 @@ bool valid_vector_alu(uint f) {
     return f <= 36u || f == ALU_PACK_U16 || f == ALU_PACK_S16;
 }
 bool valid_scalar_alu(uint f) {
-    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= ALU_WHOLE_QUAD_MASK);
+    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= 50u);
 }
 uint expand_quad_mask(uint mask) {
     return ((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u) * 15u;
@@ -1587,6 +1587,12 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         (quad_mask && (b != 0u || kb != 0u)) ||
         (!compare && dst >= (vector ? 256u : quad_mask ? 133u : 128u)) ||
         !valid_operand(ka,a,vector) || !valid_operand(kb,b,vector)) return INVALID;
+    if(op==S_ALU&&f==50u) {
+        if(ka!=0u||kb!=0u||b!=0u)return INVALID;
+        if(words[base+SCC_DEFINED]==0u)return UNDEFINED_INPUT;
+        if(words[base+SCC]!=0u)write_scalar_word(base,dst,a,mask,valid);
+        return ADVANCED;
+    }
     bool needs_flag = !floating && !compare && (f == 4u || f == 5u || f == 22u);
     if ((!vector || !empty_mask(mask)) &&
         (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
@@ -2882,7 +2888,7 @@ uint step_wave(uint w) {
     case VECTOR_TERNARY: {
         uint c=imm.x,control=imm.y,fn=control>>6u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>17u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||fn>23u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
@@ -2916,6 +2922,15 @@ uint step_wave(uint w) {
             } else if(fn<=10u) {
                 int lo=min(int(x),int(y)),hi=max(int(x),int(y)),iz=int(z);
                 v=uint(fn==8u?min(lo,iz):fn==9u?max(hi,iz):max(lo,min(hi,iz)));
+            } else if(fn>=18u) {
+                switch(fn) {
+                case 18u:v=(x<<(y&31u))+z;break;
+                case 19u:v=(x+y)<<(z&31u);break;
+                case 20u:v=x+y+z;break;
+                case 21u:v=(x<<(y&31u))|z;break;
+                case 22u:v=(x&y)|z;break;
+                case 23u:v=x|y|z;break;
+                }
             } else if(fn>=15u) {
                 v=fn==17u?(x>=y?x-y:y-x)+z:extract_field(x,y&31u,z&31u,fn==16u);
             } else {
@@ -4342,7 +4357,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 114u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 115u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
