@@ -1595,6 +1595,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<Plane> planes;
     F::MergerState merge;
     u32 packed_fp16_targets = 0, packed_unorm16_targets = 0, packed_snorm16_targets = 0;
+    u32 integer_targets = 0, packed_uint16_targets = 0, packed_sint16_targets = 0;
     std::array<u32, F::TargetCount> export_masks{15, 15, 15, 15, 15, 15, 15, 15};
     std::array<u32, F::TargetCount> export_maps{
         0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654};
@@ -1662,6 +1663,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case AmdGpu::ShaderExportFormat::ABGR_SNORM16:
             packed_snorm16_targets |= export_bits;
             break;
+        case AmdGpu::ShaderExportFormat::ABGR_UINT16:
+            packed_uint16_targets |= export_bits;
+            break;
+        case AmdGpu::ShaderExportFormat::ABGR_SINT16:
+            packed_sint16_targets |= export_bits;
+            break;
         case AmdGpu::ShaderExportFormat::R_32:
             if (dual_source || (alpha_coverage && t == 0))
                 return false;
@@ -1686,6 +1693,78 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         auto& target = merge.targets[t];
         u32 channels = 4;
         switch (desc.info.pixel_format) {
+        case vk::Format::eR8Uint:
+            target.format = F::ColorFormat::Uint8;
+            channels = 1;
+            break;
+        case vk::Format::eR8G8Uint:
+            target.format = F::ColorFormat::Uint8;
+            channels = 2;
+            break;
+        case vk::Format::eR8G8B8A8Uint:
+            target.format = F::ColorFormat::Uint8;
+            channels = 4;
+            break;
+        case vk::Format::eR8Sint:
+            target.format = F::ColorFormat::Sint8;
+            channels = 1;
+            break;
+        case vk::Format::eR8G8Sint:
+            target.format = F::ColorFormat::Sint8;
+            channels = 2;
+            break;
+        case vk::Format::eR8G8B8A8Sint:
+            target.format = F::ColorFormat::Sint8;
+            channels = 4;
+            break;
+        case vk::Format::eR16Uint:
+            target.format = F::ColorFormat::Uint16;
+            channels = 1;
+            break;
+        case vk::Format::eR16G16Uint:
+            target.format = F::ColorFormat::Uint16;
+            channels = 2;
+            break;
+        case vk::Format::eR16G16B16A16Uint:
+            target.format = F::ColorFormat::Uint16;
+            channels = 4;
+            break;
+        case vk::Format::eR16Sint:
+            target.format = F::ColorFormat::Sint16;
+            channels = 1;
+            break;
+        case vk::Format::eR16G16Sint:
+            target.format = F::ColorFormat::Sint16;
+            channels = 2;
+            break;
+        case vk::Format::eR16G16B16A16Sint:
+            target.format = F::ColorFormat::Sint16;
+            channels = 4;
+            break;
+        case vk::Format::eR32Uint:
+            target.format = F::ColorFormat::Uint32;
+            channels = 1;
+            break;
+        case vk::Format::eR32G32Uint:
+            target.format = F::ColorFormat::Uint32;
+            channels = 2;
+            break;
+        case vk::Format::eR32G32B32A32Uint:
+            target.format = F::ColorFormat::Uint32;
+            channels = 4;
+            break;
+        case vk::Format::eR32Sint:
+            target.format = F::ColorFormat::Sint32;
+            channels = 1;
+            break;
+        case vk::Format::eR32G32Sint:
+            target.format = F::ColorFormat::Sint32;
+            channels = 2;
+            break;
+        case vk::Format::eR32G32B32A32Sint:
+            target.format = F::ColorFormat::Sint32;
+            channels = 4;
+            break;
         case vk::Format::eR8Unorm:
             target.format = F::ColorFormat::Unorm8;
             channels = 1;
@@ -1761,6 +1840,20 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         default:
             return false;
         }
+        const bool integer_color = F::IntegerColor(target.format);
+        const u32 bit = 1u << t;
+        const bool packed_unsigned = (packed_uint16_targets & bit) != 0;
+        const bool packed_signed = (packed_sint16_targets & bit) != 0;
+        if (integer_color) {
+            if (dual_source || (alpha_coverage && t == 0) ||
+                ((packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets) & bit) ||
+                (packed_unsigned && F::SignedColor(target.format)) ||
+                (packed_signed && !F::SignedColor(target.format)))
+                return false;
+            integer_targets |= bit;
+        } else if (packed_unsigned || packed_signed) {
+            return false;
+        }
         const auto color_layout = F::ColorAttachmentLayout::Describe(target.format, channels);
         if (!color_layout || AmdGpu::NumComponents(AmdGpu::DataFormat(cb.info.format)) != channels)
             return false;
@@ -1795,7 +1888,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto& blend = regs.blend_control[t];
         const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
         const bool blend_enabled = blend.enable && !cb.info.blend_bypass;
-        if ((blend_enabled && export_masks[t] != 15u) ||
+        if ((blend_enabled && (integer_color || export_masks[t] != 15u)) ||
             !F::SupportsGuestColorLogic(rop3, target.format, blend_enabled, blend.disable_rop3))
             return false;
         target.logic = regs.color_control.rop3 != AmdGpu::ColorControl::LogicOp::Copy;
@@ -1987,7 +2080,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         draw.restart = regs.primitive_restart_index;
     }
     const auto compile =
-        [this, packed_targets = packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets]
+        [this, packed_targets = packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets |
+                                packed_uint16_targets | packed_sint16_targets]
         (const AmdGpu::ShaderProgram& pgm, bool fragment,
          std::optional<V::TessFactorTarget> factor = {},
          std::optional<V::GeometryRingLayout> ring = {}, bool allow_fetch = false)
@@ -2070,6 +2164,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           regs.depth_eqaa.mask_export_num_samples,
                                           packed_fp16_targets, dual_source, packed_unorm16_targets,
                                           packed_snorm16_targets, bool(ds.kill_enable)};
+    exports.integer_targets = integer_targets;
+    exports.packed_uint16_targets = packed_uint16_targets;
+    exports.packed_sint16_targets = packed_sint16_targets;
     exports.component_masks = export_masks;
     exports.component_maps = export_maps;
     if (!exports.ValidComponents() || (exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
