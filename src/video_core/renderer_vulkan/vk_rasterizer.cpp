@@ -1250,6 +1250,81 @@ struct VirtualGraphicsBackend {
         return state;
     }
 
+    std::optional<std::vector<std::vector<u32>>> ExecuteReadOnlyBatch(
+        std::span<Shader::Virtual::WorkgroupState> groups,
+        std::span<const Shader::Virtual::Instruction> code, u32 budget,
+        Shader::Replay::ReadOnlyBufferSet resources) {
+        namespace V = Shader::Virtual;
+        namespace G = V::Gpu;
+        if (groups.empty() || groups.size() > wave_budget || !resources.ParallelReadOnly())
+            return std::nullopt;
+        const u32 invocations = groups.front().InvocationCount();
+        const u32 lds_words = static_cast<u32>(groups.front().LdsWords());
+        const u32 group_words = G::GroupWords(invocations, lds_words);
+        if (!group_words || !std::ranges::all_of(groups, [&](const auto& group) {
+                return group.InvocationCount() == invocations && group.LdsWords() == lds_words;
+            }))
+            return std::nullopt;
+        const auto program = G::PackProgram(code);
+        if (program.empty())
+            return std::nullopt;
+        const u32 capacity = G::ReadOnlyBatchCapacity(
+            group_words, static_cast<u32>(resources.bindings.size()),
+            static_cast<u32>(resources.storage.size()), max_bytes, static_cast<u32>(groups.size()));
+        if (!capacity)
+            return std::nullopt;
+        std::vector<std::vector<u32>> result;
+        result.reserve(groups.size());
+        while (!groups.empty()) {
+            const u32 count = std::min<u32>(capacity, static_cast<u32>(groups.size()));
+            std::vector<u32> state;
+            state.reserve(u64{count} * group_words +
+                          resources.bindings.size() * G::RawBufferHeader + resources.storage.size());
+            for (auto& group : groups.first(count)) {
+                auto packed = G::PackWorkgroup(invocations, group, V::Status::Advanced);
+                if (packed.size() != group_words)
+                    return std::nullopt;
+                state.insert(state.end(), packed.begin(), packed.end());
+            }
+            const auto group_data = state.size();
+            if (!resources.bindings.empty() &&
+                !G::AppendRawBuffers(state, resources.bindings, resources.storage))
+                return std::nullopt;
+            const G::Dispatch dispatch{G::AbiVersion, count, invocations, lds_words,
+                                       static_cast<u32>(code.size()), budget,
+                                       static_cast<u32>(resources.storage.size()),
+                                       G::ParallelReadOnlyGroups,
+                                       static_cast<u32>(resources.bindings.size()), 0,
+                                       resources.capture_context.has_value()};
+            wave_budget -= count;
+            if (!Run(wave, dispatch, program, state))
+                return std::nullopt;
+            bool failed = false;
+            for (u32 index = 0; index < count; ++index) {
+                const auto packed = std::span{state}.subspan(u64{index} * group_words, group_words);
+                if (packed[0] == static_cast<u32>(V::Status::Halted))
+                    continue;
+                failed = true;
+                if (resources.capture_context &&
+                    packed[0] == static_cast<u32>(V::Status::ResourceUnavailable))
+                    capture_fault(*resources.capture_context, code,
+                                  G::ResourceFaultWave(packed, invocations));
+            }
+            // Collect all resource misses in the batch before retrying the
+            // draw. Do not publish any vertex outputs from a failed batch.
+            if (failed || !resources.AcceptOutput(std::span{state}.last(resources.storage.size())))
+                return std::nullopt;
+            if (group_data != u64{count} * group_words)
+                return std::nullopt;
+            for (u32 index = 0; index < count; ++index) {
+                const auto packed = std::span{state}.subspan(u64{index} * group_words, group_words);
+                result.emplace_back(packed.begin(), packed.end());
+            }
+            groups = groups.subspan(count);
+        }
+        return result;
+    }
+
     Shader::Fragment::BatchResult Merge(
         const Shader::Fragment::MergerState& state,
         std::span<Shader::Fragment::SampleState> samples,
