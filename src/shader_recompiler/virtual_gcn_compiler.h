@@ -2427,24 +2427,62 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_ASHRREV_I16:
         case Opcode::V_MIN3_F16:
         case Opcode::V_MAX3_F16:
-        case Opcode::V_MED3_F16: {
+        case Opcode::V_MED3_F16:
+        case Opcode::V_ADD_F16:
+        case Opcode::V_SUB_F16:
+        case Opcode::V_SUBREV_F16:
+        case Opcode::V_MUL_F16:
+        case Opcode::V_MIN_F16:
+        case Opcode::V_MAX_F16:
+        case Opcode::V_LDEXP_F16:
+        case Opcode::V_MAD_F16:
+        case Opcode::V_ADD_NC_U16:
+        case Opcode::V_ADD_NC_I16:
+        case Opcode::V_SUB_NC_I16:
+        case Opcode::V_MAD_I16: {
             using Fn = Half16Function;
             const auto fn = inst.opcode == Opcode::V_LSHLREV_B16 ? Fn::Shl :
                             inst.opcode == Opcode::V_LSHRREV_B16 ? Fn::Shr :
                             inst.opcode == Opcode::V_ASHRREV_I16 ? Fn::Sar :
                             inst.opcode == Opcode::V_MIN3_F16 ? Fn::Min3 :
-                            inst.opcode == Opcode::V_MAX3_F16 ? Fn::Max3 : Fn::Med3;
+                            inst.opcode == Opcode::V_MAX3_F16 ? Fn::Max3 :
+                            inst.opcode == Opcode::V_MED3_F16 ? Fn::Med3 :
+                            inst.opcode == Opcode::V_ADD_F16 ? Fn::Add :
+                            inst.opcode == Opcode::V_SUB_F16 ? Fn::Sub :
+                            inst.opcode == Opcode::V_SUBREV_F16 ? Fn::SubReverse :
+                            inst.opcode == Opcode::V_MUL_F16 ? Fn::Mul :
+                            inst.opcode == Opcode::V_MIN_F16 ? Fn::Min :
+                            inst.opcode == Opcode::V_MAX_F16 ? Fn::Max :
+                            inst.opcode == Opcode::V_LDEXP_F16 ? Fn::Ldexp :
+                            inst.opcode == Opcode::V_MAD_F16 ? Fn::Mad :
+                            inst.opcode == Opcode::V_ADD_NC_U16 ? Fn::AddU :
+                            inst.opcode == Opcode::V_ADD_NC_I16 ? Fn::AddS :
+                            inst.opcode == Opcode::V_SUB_NC_I16 ? Fn::SubS : Fn::MadS;
             const bool ternary = Half16Ternary(fn);
+            const bool floating = Half16Floating(fn);
+            // Retain the original compact VOP2 encoding for plain sources.
+            if (inst.encoding == Gcn::InstEncoding::VOP2 && fn >= Fn::Add && fn <= Fn::Max &&
+                fp64_mode && *fp64_mode <= 15 && Vector(dst) &&
+                (Scalar(a) || Vector(a)) && Vector(b)) {
+                using Fp = Float16::Function;
+                const auto f = fn == Fn::Add ? Fp::Add : fn == Fn::Sub ? Fp::Sub :
+                    fn == Fn::SubReverse ? Fp::SubReverse : fn == Fn::Mul ? Fp::Mul :
+                    fn == Fn::Min ? Fp::Min : Fp::Max;
+                op = {Op::Float16Alu, dst.code, a.code, b.code,
+                      static_cast<Mask>(f) | (Scalar(a) ? 8u : 0u) | (Mask{*fp64_mode} << 4)};
+                break;
+            }
             if ((inst.encoding != Gcn::InstEncoding::VOP3 &&
                  (ternary || inst.encoding != Gcn::InstEncoding::VOP2)) ||
-                (ternary && (!fp64_mode || *fp64_mode > 15)))
+                (floating && (!fp64_mode || *fp64_mode > 15)))
                 return bad();
             auto target = dst;
-            Word flags = static_cast<Word>(fn);
+            Word flags = Half16FunctionBits(fn);
             if (target.op_sel.op_sel) flags |= Half16DestinationHigh;
             target.op_sel.op_sel = false;
-            if (ternary) {
+            if (floating)
                 flags |= *fp64_mode << 3;
+            if (fn > Fn::Sar) {
                 if (target.output_modifier.clamp) flags |= Half16Clamp;
                 target.output_modifier.clamp = false;
             }
@@ -2456,7 +2494,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 auto source = inst.src[k];
                 flags |= Word(source.op_sel.op_sel) << (13+k);
                 source.op_sel.op_sel = false;
-                if (ternary) {
+                if (Half16FloatOperand(fn, k)) {
                     flags |= Word(source.input_modifier.abs) << (17+k);
                     flags |= Word(source.input_modifier.neg) << (20+k);
                     source.input_modifier.abs = false;
@@ -2469,12 +2507,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 if (value->kind == OperandKind::Immediate) {
                     if (source.field == F::LiteralConst) {
                         // The selected literal half remains encoded verbatim.
-                    } else if (ternary && (source.field == F::ConstZero ||
+                    } else if (Half16FloatOperand(fn, k) && (source.field == F::ConstZero ||
                                (source.field >= F::ConstFloatPos_0_5 &&
                                 source.field <= F::ConstFloatNeg_4_0))) {
                         operands[k] = Float16::FromFloatBits(value->value,
                                                             Float16::Rounding::NearestEven);
-                    } else if (!ternary && (source.field == F::ConstZero ||
+                    } else if (!Half16FloatOperand(fn, k) && (source.field == F::ConstZero ||
                                source.field == F::SignedConstIntPos ||
                                source.field == F::SignedConstIntNeg)) {
                         operands[k] &= 65535u;
@@ -2484,6 +2522,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 }
                 flags |= static_cast<Word>(value->kind) << (7+2*k);
             }
+            if (!Half16ControlValid(flags, operands[2]))
+                return bad();
             op = {Op::Half16Alu,target.code,operands[0],operands[1],
                   Mask{flags} | (Mask{operands[2]} << 32)};
             break;
@@ -2637,26 +2677,6 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             op = {Op::PackedFloat16Alu, dst.code, operands[0], operands[1],
                   flags | (Mask{operands[2]} << 32)};
-            break;
-        }
-        case Opcode::V_ADD_F16:
-        case Opcode::V_SUB_F16:
-        case Opcode::V_SUBREV_F16:
-        case Opcode::V_MUL_F16:
-        case Opcode::V_MIN_F16:
-        case Opcode::V_MAX_F16: {
-            using Fn = Float16::Function;
-            if (inst.encoding != Gcn::InstEncoding::VOP2 || !fp64_mode || *fp64_mode > 15 ||
-                !Vector(dst) || (!Scalar(a) && !Vector(a)) || !Vector(b))
-                return bad();
-            const auto fn = inst.opcode == Opcode::V_ADD_F16      ? Fn::Add
-                            : inst.opcode == Opcode::V_SUB_F16    ? Fn::Sub
-                            : inst.opcode == Opcode::V_SUBREV_F16 ? Fn::SubReverse
-                            : inst.opcode == Opcode::V_MUL_F16    ? Fn::Mul
-                            : inst.opcode == Opcode::V_MIN_F16    ? Fn::Min
-                                                                 : Fn::Max;
-            op = {Op::Float16Alu, dst.code, a.code, b.code,
-                  static_cast<Mask>(fn) | (Scalar(a) ? 8u : 0u) | (Mask{*fp64_mode} << 4)};
             break;
         }
         case Opcode::V_CVT_F16_F32:
