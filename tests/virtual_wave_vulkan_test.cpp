@@ -2762,6 +2762,20 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
         {12,7,4,{0x3f803000u,0x3dcccccd,0x80000000u,0x3f000000u}},
         {9,0,4,{0x3f000000u,0x3eaaaaabu,0x3f800000u,0x3f000000u}},
         {6,7,3,{0x3f812345u,0x3eaaaaabu,0x3f123456u,0}},
+        {1,4,1,{255u,0,0,0}},
+        {1,5,1,{0xffffff80u,0,0,0}},
+        {2,4,1,{65535u,0,0,0}},
+        {2,5,1,{0xffff8000u,0,0,0}},
+        {3,4,2,{255u,127u,0,0}},
+        {3,5,2,{0xffffff80u,127u,0,0}},
+        {5,4,2,{65535u,32767u,0,0}},
+        {5,5,2,{0xffff8000u,32767u,0,0}},
+        {10,4,4,{255u,1u,127u,255u}},
+        {10,5,4,{0xffffff80u,127u,0xffffffffu,1u}},
+        {12,4,4,{65535u,1u,32767u,65535u}},
+        {12,5,4,{0xffff8000u,32767u,0xffffffffu,1u}},
+        {9,4,4,{1023u,511u,1u,3u}},
+        {9,5,4,{0xfffffe00u,511u,0xffffffffu,1u}},
     };
     enum class Scenario { Store, Shared, CollisionSame, CollisionDifferent, NaN, Infinity,
                           WrongMask, WrongCoordinate };
@@ -2794,7 +2808,7 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
                 const auto header=layout.Header();
                 std::ranges::copy(header,pixels.begin()+first);
                 for (Word at=first+layout.HeaderWords();at<first+layout.words;at+=4)
-                    pixels[at+3]=test.components==4?0u:0x3f800000u;
+                    pixels[at+3]=test.components==4?0u:codec->MissingComponent(3);
             };
             seed(*al,0);
             if (shared) seed(*bl,split);
@@ -2880,7 +2894,7 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
             };
             if(shared) {
                 code.push_back({Op::ImageLoad2D,20,4,8,flags|mask});
-                if(test.components==4)
+                if(test.components==4 && !codec->Integer())
                     code.push_back({Op::ImageLoad2D,24,28,8,
                         ImageArrayView|16u|128u|(16u<<8u)|15u});
             }
@@ -2899,7 +2913,7 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
                 const Word expected=success?expected_pixels[*al->Texel(1,x,0,1)+c]:0xdeadbeefu;
                 assert(wave.vgpr[16+c][lane]==expected);
                 if(shared)assert(wave.vgpr[20+c][lane]==expected);
-                if(shared&&test.components==4)assert(wave.vgpr[24+c][lane]==expected);
+                if(shared&&test.components==4&&!codec->Integer())assert(wave.vgpr[24+c][lane]==expected);
             }
             auto expected=Gpu::PackWorkgroup(64,group,status);
             assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
