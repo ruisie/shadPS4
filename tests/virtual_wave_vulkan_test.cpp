@@ -3005,6 +3005,46 @@ static unsigned TestPackedIntegerAndDivision(Device& device, Vulkan::VirtualWave
         for(Word lane=0;lane<64;++lane)
             assert(wave.vgpr[0][lane]==(!invalid&&(active&LaneBit(lane))?0x001b0009u:sentinel));
     }
+    // Upper product words must ignore the top eight source bits and preserve
+    // signed extension of bit 23, including negative products.
+    for(bool sign:{false,true}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=active;
+        const Word a=0xafffffffu,b=0xbbffffffu;
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane)) {
+                wave.SetVector(1,lane,a);
+                wave.SetVector(2,lane,b);
+            }
+        }
+        const auto fn=sign?AluFunction::MulHigh24S:AluFunction::MulHigh24U;
+        const Instruction code[]={
+            {Op::VectorAlu,0,1,2,AluControl(fn,K::Vector,K::Vector)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word lane=0;lane<64;++lane)
+            assert(wave.vgpr[0][lane]==((active&LaneBit(lane))?(sign?0u:65535u):sentinel));
+    }
+    for(auto fn:{TernaryFunction::Sad8,TernaryFunction::Sad16}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=active;
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane)) {
+                wave.SetVector(1,lane,0x00ff807fu);
+                wave.SetVector(2,lane,0xff000180u);
+            }
+        }
+        const Word expected=fn==TernaryFunction::Sad8?638u:97536u;
+        const Instruction code[]={
+            {Op::VectorTernary,0,1,2,TernaryControl(fn,K::Vector,K::Vector,K::Immediate,0)},
+            {Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word lane=0;lane<64;++lane)
+            assert(wave.vgpr[0][lane]==((active&LaneBit(lane))?expected:sentinel));
+    }
     using D=Float32::DivisionFunction;
     struct DivisionCase {
         D fn;
