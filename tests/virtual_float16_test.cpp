@@ -36,6 +36,40 @@ int main() {
         ++checks;
     }
 
+    // Scaling a half by a power of two is exact in binary64 over this range.
+    // Use the ordered table of representable half values as the rounding
+    // oracle, independently of the integer implementation of Ldexp.
+    for(Word h=0;h<=0xffffu;++h) {
+        const Word magnitude=h&0x7fffu, sign=h&0x8000u;
+        if(magnitude>0x7c00u) continue;
+        for(int power:{-40,-25,-24,-15,-14,-10,-2,-1,0,1,2,10,14,15,24,25,40}) {
+            for(Word mode=0;mode<16;++mode) {
+                Word expected=sign;
+                if(magnitude==0x7c00u) expected=h;
+                else if(magnitude&&((mode&4u)||magnitude>=0x400u)) {
+                    const double scaled=std::ldexp(finite[magnitude],power);
+                    const auto upper=std::lower_bound(finite.begin(),finite.end(),scaled);
+                    const Word ceil=static_cast<Word>(upper-finite.begin());
+                    const bool exact=upper!=finite.end()&&*upper==scaled;
+                    const Word floor=exact?ceil:ceil-1;
+                    const double up=(upper==finite.end()?65536.0:*upper)-scaled;
+                    const double down=scaled-finite[floor];
+                    Word rounded=floor;
+                    switch(mode&3u) {
+                    case 0: rounded=up<down||(up==down&&(floor&1u))?ceil:floor; break;
+                    case 1: rounded=sign?floor:ceil; break;
+                    case 2: rounded=sign?ceil:floor; break;
+                    case 3: break;
+                    }
+                    if(!(mode&8u)&&rounded<0x400u) rounded=0;
+                    expected|=rounded;
+                }
+                assert(Ldexp(h,static_cast<Word>(power)&65535u,mode)==expected);
+                ++checks;
+            }
+        }
+    }
+
     const auto check = [&](float input) {
         const double value = std::abs(double(input));
         const bool negative = std::signbit(input);
