@@ -1256,9 +1256,9 @@ private:
         const auto fn = static_cast<AtomicFunction>(payload & 15u);
         const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
         const bool rtn = atomic && (payload & 16u);
-        const Word coords = 2 + Word(array_view);
+        const Word minimum_coords = 1 + Word(array_view);
         const Word count = atomic ? (cmp ? 2u : 1u) : std::popcount(payload);
-        if (inst.a > VectorRegisters - (coords + Word(has_mip)) ||
+        if (inst.a > VectorRegisters - (minimum_coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             (atomic ? (has_mip || payload > 31 || fn == AtomicFunction::RSub)
@@ -1269,7 +1269,7 @@ private:
             ++wave.pc;
             return Status::Advanced;
         }
-        for (Word k = 0; k < coords + Word(has_mip); ++k)
+        for (Word k = 0; k < minimum_coords; ++k)
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
         for (Word k = 0; k < count; ++k)
@@ -1281,17 +1281,29 @@ private:
         }
         auto data = FindImageStorage(resources, wave, inst.b, true);
         const auto layout = ImageSnapshotLayout::Decode(data);
+        using Kind = ImageSnapshotLayout::Kind;
         if (!layout || (data[0] & (ImageSnapshotDepth | ImageSnapshotInteger)) ||
-            layout->kind != (array_view ? ImageSnapshotLayout::Kind::Array2D
-                                                  : ImageSnapshotLayout::Kind::Image2D))
+            layout->kind == Kind::Cube || layout->IsArray() != array_view)
             return Status::MemoryFault;
+        const bool one_d = layout->Is1D();
+        const bool volume = layout->kind == Kind::Volume;
+        // Image coordinates are descriptor-dependent: x, [y], [layer/z],
+        // followed by the optional view-relative mip level.
+        const Word coords = one_d ? 1 + Word(array_view) : 2 + Word(array_view || volume);
+        if (inst.a > VectorRegisters - (coords + Word(has_mip)))
+            return Status::InvalidProgram;
+        for (Word k = minimum_coords; k < coords + Word(has_mip); ++k)
+            if ((wave.vector_defined[inst.a + k] & active) != active)
+                return Status::UndefinedInput;
         std::array<Word, Width> offsets{};
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word x = wave.vgpr[inst.a][lane], y = wave.vgpr[inst.a + 1][lane];
-            const Word layer = array_view ? wave.vgpr[inst.a + 2][lane] : 0;
+            const Word x = wave.vgpr[inst.a][lane];
+            const Word y = one_d ? 0u : wave.vgpr[inst.a + 1][lane];
+            const Word layer = array_view || volume
+                                   ? wave.vgpr[inst.a + (one_d ? 1u : 2u)][lane] : 0u;
             const Word mip = has_mip ? wave.vgpr[inst.a + coords][lane] : 0;
             const auto offset = layout->Texel(mip, x, y, layer);
             if (!offset)
