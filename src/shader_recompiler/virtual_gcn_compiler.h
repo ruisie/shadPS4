@@ -685,6 +685,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             continue;
         }
         switch (inst.opcode) {
+        case Opcode::DS_APPEND:
+        case Opcode::DS_CONSUME: {
+            // The PS4 GDS form uses M0.base plus the 16-bit byte offset.
+            // Do not assume the LDS variant has identical M0 addressing.
+            if (!inst.control.ds.gds || !Vector(dst))
+                return bad();
+            const Word offset = (Word(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
+            const auto fn = inst.opcode == Opcode::DS_APPEND ? AtomicFunction::Add :
+                                                               AtomicFunction::Sub;
+            result.uses_gds = true;
+            result.writes_gds = true;
+            op = {Op::GdsAccess32, dst.code, 0, 0,
+                  offset | GdsWrite | GdsAtomic | GdsReturn | GdsWaveCounter |
+                  (Word(fn) << GdsFunctionShift)};
+            break;
+        }
         case Opcode::DS_NOP:
         case Opcode::V_NOP:
         case Opcode::S_NOP:
