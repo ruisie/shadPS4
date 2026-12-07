@@ -474,6 +474,68 @@ static void CheckCrossStageAccessDomains() {
     assert(accesses.Register(4,0x2040,64,true,K::ExactImage,9));
 }
 
+static void CheckCrossStageImageSubresources() {
+    using K = R::DrawAccessKind;
+    using View = R::DrawResourceAccesses::ImageView;
+    constexpr std::uint64_t address = 0x8000, bytes = 0x4000;
+    const View first{1, 4, 8, {0, 4, 0, 3}};
+    const View second{1, 4, 8, {0, 4, 3, 5}};
+    const View overlap{1, 4, 8, {0, 4, 2, 2}};
+    const View other_backing{2, 4, 8, {0, 4, 3, 5}};
+    const View wrong_extent{1, 4, 9, {0, 4, 3, 5}};
+    const View invalid{1, 4, 8, {0, 4, 7, 2}};
+
+    for (bool reverse : {false, true}) {
+        for (bool read_only : {false, true}) {
+            R::DrawResourceAccesses accesses;
+            if (reverse) {
+                assert(accesses.Register(2, address, bytes, !read_only, K::ExactImage, 2, second));
+                assert(accesses.Register(0, address, bytes, true, K::ExactImage, 1, first));
+            } else {
+                assert(accesses.Register(0, address, bytes, true, K::ExactImage, 1, first));
+                assert(accesses.Register(2, address, bytes, !read_only, K::ExactImage, 2, second));
+            }
+            // The same raw snapshot may be shared across stages.
+            assert(accesses.Register(3, address, bytes, false, K::ExactImage, 1, first));
+            assert(accesses.Register(3, address, bytes, true, K::ExactImage, 1, first));
+            // A different descriptor must not observe stale mutable texels.
+            assert(!accesses.Register(4, address, bytes, false, K::ExactImage, 3, overlap));
+            assert(!accesses.Register(4, address, bytes, true, K::ExactImage, 3, overlap));
+            assert(!accesses.Register(4, address, bytes, false, K::ExactImage, 3, other_backing));
+            assert(!accesses.Register(4, address, bytes, false, K::ExactImage, 3, wrong_extent));
+            assert(!accesses.Register(4, address, bytes, false, K::ExactImage, 3, invalid));
+            assert(!accesses.Register(4, address, bytes, false, K::ExactImage, 1, second));
+            assert(!accesses.Register(4, address, bytes, false, K::ExactImage, 1));
+            assert(!accesses.Register(4, address + 4, bytes, false, K::ExactImage, 1, first));
+            assert(!accesses.Register(4, address + 4, bytes, false, K::ExactImage, 3, second));
+            assert(!accesses.Register(4, address, bytes, false, K::LinearBuffer));
+            assert(!accesses.Register(4, address, bytes, false, K::Isolated));
+            assert(!accesses.Register(4, address, bytes, false, K::Isolated, 0, first));
+            // Failed registrations cannot poison a later valid registration.
+            assert(accesses.Register(4, address, bytes, false, K::ExactImage, 2, second));
+        }
+    }
+    // Independent overlapping read-only views remain admissible, but no
+    // later writer can use a separate copy of their common subresources.
+    R::DrawResourceAccesses immutable;
+    assert(immutable.Register(0, address, bytes, false, K::ExactImage, 1, first));
+    assert(immutable.Register(1, address, bytes, false, K::ExactImage, 2, overlap));
+    assert(!immutable.Register(0, address, bytes, true, K::ExactImage, 1, first));
+    assert(!immutable.Register(1, address, bytes, true, K::ExactImage, 2, overlap));
+    const View adjacent{3, 1, 1, {0, 1, 0, 1}};
+    assert(immutable.Register(2, address + bytes, bytes, true, K::ExactImage, 3, adjacent));
+
+    // Physical mip separation is equally valid when the complete backing
+    // and the layer interval match.
+    R::DrawResourceAccesses mips;
+    const View top{4, 4, 8, {0, 2, 0, 8}};
+    const View bottom{4, 4, 8, {2, 2, 0, 8}};
+    assert(mips.Register(0, address, bytes, true, K::ExactImage, 1, top));
+    assert(mips.Register(1, address, bytes, true, K::ExactImage, 2, bottom));
+    assert(!mips.Register(2, address, bytes, false, K::ExactImage, 3,
+                          View{4, 4, 8, {1, 2, 0, 8}}));
+}
+
 static void CheckCrossStageBufferCoherence() {
     using K=ResourceKind;
     for(Word offset=0;offset<4;++offset) {
@@ -635,6 +697,7 @@ static void CheckExactResourceCoherence() {
 
 int main() {
     CheckCrossStageAccessDomains();
+    CheckCrossStageImageSubresources();
     CheckCrossStageBufferCoherence();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
