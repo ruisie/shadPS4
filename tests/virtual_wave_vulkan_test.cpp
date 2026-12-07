@@ -2107,6 +2107,163 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         }
     }
 
+    // Gather selects one mip first and returns the four taps at that
+    // mip. The sampler's XY filter must not change the tap footprint.
+    // Multi-mip trilinear gather is deliberately outside admission.
+    struct SelectedGatherCase {
+        Word flags;
+        Word lod;
+        Word bias;
+        Word mip_filter;
+        Word min_lod;
+        Word max_lod;
+        bool depth;
+        bool array;
+        bool single_level;
+        bool linear;
+        std::optional<std::array<Word, 4>> expected;
+        Status failure = Status::InvalidProgram;
+    };
+    const auto check_selected_gather = [&](const SelectedGatherCase& test) {
+        const Word layers = test.array ? 2u : 1u;
+        const auto kind = test.array ? ImageSnapshotLayout::Kind::Array2D
+                                     : ImageSnapshotLayout::Kind::Image2D;
+        const auto layout =
+            ImageSnapshotLayout::Create(4, 4, layers, kind, test.single_level ? 1 : 3);
+        assert(layout);
+        const auto header = layout->Header();
+        std::vector<Word> pixels(layout->words);
+        std::ranges::copy(std::span{header}.first(layout->HeaderWords()), pixels.begin());
+        pixels[0] |= ImageSnapshotFixedBorder | (test.depth ? ImageSnapshotDepth : 0u);
+        for (Word mip = 0; mip < layout->levels; ++mip) {
+            for (Word layer = 0; layer < layers; ++layer) {
+                for (Word y = 0; y < layout->Height(mip); ++y) {
+                    for (Word x = 0; x < layout->Width(mip); ++x) {
+                        const Word at = *layout->Texel(mip, x, y, layer);
+                        const float value = test.array && !layer ? 0.0f :
+                            mip == 0 ? float(y * 4 + x + 1) / 32.f :
+                            mip == 1 ? float(y * 2 + x + 1) / 4.f : 0.125f;
+                        pixels[at] = std::bit_cast<Word>(value);
+                        pixels[at + 1] = std::bit_cast<Word>(1.f - value);
+                        pixels[at + 3] = one;
+                    }
+                }
+            }
+        }
+        const Word count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        const bool implicit = (test.flags & 65536u) != 0;
+        const Word lanes = implicit ? 4 : 1;
+        WorkgroupState group(lanes, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[8] = 2u | (6u << 3) | (test.depth ? (1u << 12) : 0u);
+        user[9] = test.min_lod | (test.max_lod << 12);
+        user[10] = test.mip_filter << 26;
+        if (test.linear)
+            user[10] |= (1u << 20) | (1u << 22);
+        user[11] = 2u << 30;
+        for (Word i = 0; i < user.size(); ++i)
+            wave.SetScalar(i, user[i]);
+        for (Word lane = 0; lane < lanes; ++lane) {
+            Word at = 0;
+            if (test.flags & ImageTexelOffset)
+                wave.SetVector(at++, lane, 63u << 8);
+            if (test.flags & ImageShaderLodBias)
+                wave.SetVector(at++, lane, test.bias);
+            if (test.depth)
+                wave.SetVector(at++, lane, half);
+            // A half-unit difference on a 4-texel base gives rho=2,
+            // hence LOD=1. The lane-zero gather is centered in the view.
+            wave.SetVector(at++, lane, lane & 1u ? one : half);
+            wave.SetVector(at++, lane, lane & 2u ? one : half);
+            if (test.array)
+                wave.SetVector(at++, lane, one);
+            if (test.flags & 32768u)
+                wave.SetVector(at++, lane, test.lod);
+            for (Word reg = 16; reg < 20; ++reg)
+                wave.SetVector(reg, lane, 0xdeadbeefu);
+        }
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 16, 0, 0, 1u | 16u | ImageGather | test.flags |
+                                            (test.array ? ImageArrayView : 0u) |
+                                            (test.depth ? ImageDepthCompare : 0u) | (8u << 8)},
+            {Op::Export, 0, 15, 1, 0x13121110u},
+            {Op::Halt},
+        };
+        const auto original = pixels;
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        assert(result.has_value() == test.expected.has_value());
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) ==
+               (test.expected ? Status::Halted : test.failure));
+        assert(pixels == original);
+        if (!test.expected) {
+            for (Word lane = 0; lane < lanes; ++lane)
+                for (Word reg = 16; reg < 20; ++reg)
+                    assert(wave.vgpr[reg][lane] == 0xdeadbeefu);
+            return;
+        }
+        assert(R::ReadTarget(*result, lanes, 0, 0)->values == *test.expected);
+        for (Word lane = 0; lane < lanes; ++lane) {
+            const auto actual = R::ReadTarget(*result, lanes, lane, 0);
+            assert(actual);
+            for (Word component = 0; component < 4; ++component) {
+                assert(actual->values[component] == wave.vgpr[16 + component][lane]);
+                if (!lane)
+                    assert(actual->values[component] == (*test.expected)[component]);
+            }
+        }
+    };
+    {
+        const auto bits = [](float value) { return std::bit_cast<Word>(value); };
+        const std::array<Word, 4> level0{bits(10.f / 32), bits(11.f / 32),
+                                        bits(7.f / 32), bits(6.f / 32)};
+        const std::array<Word, 4> level1{bits(.75f), one, half, bits(.25f)};
+        const std::array<Word, 4> compare0{};
+        const std::array<Word, 4> compare1{one, one, 0, 0};
+        constexpr Word explicit_lod = 32768u, implicit_lod = 65536u, lz = 128u;
+        for (bool array : {false, true}) {
+            for (bool linear : {false, true}) {
+                check_selected_gather({lz, 0, 0, 1, 0, 512, false, array,
+                                       false, linear, level0});
+                check_selected_gather({explicit_lod, one, 0, 1, 0, 512, false, array,
+                                       false, linear, level1});
+                check_selected_gather({implicit_lod, 0, 0, 1, 0, 512, false, array,
+                                       false, linear, level1});
+                check_selected_gather({explicit_lod, bits(.25f), 0, 1, 0, 512,
+                                       false, array, false, linear, level0});
+                check_selected_gather({explicit_lod, bits(.75f), 0, 1, 0, 512,
+                                       false, array, false, linear, level1});
+                check_selected_gather({explicit_lod, 0, 0, 1, 256, 512,
+                                       false, array, false, linear, level1});
+                check_selected_gather({explicit_lod, one, 0, 1, 0, 64,
+                                       false, array, false, linear, level0});
+                check_selected_gather({implicit_lod | ImageShaderLodBias, 0, bits(-1.f),
+                                       1, 0, 512, false, array, false, linear, level0});
+                check_selected_gather({explicit_lod | ImageTexelOffset, one, 0, 1,
+                                       0, 512, false, array, false, linear,
+                                       std::array{bits(.25f), half, one, one}});
+                check_selected_gather({explicit_lod, one, 0, 1, 0, 512,
+                                       true, array, false, linear, compare1});
+                check_selected_gather({implicit_lod | ImageShaderLodBias, 0, bits(-1.f),
+                                       1, 0, 512, true, array, false, linear, compare0});
+                check_selected_gather({explicit_lod, half, 0, 2, 0, 512,
+                                       false, array, false, linear, std::nullopt});
+                check_selected_gather({0, 0, 0, 0, 0, 0, false, array, false,
+                                       linear, std::nullopt, Status::MemoryFault});
+                check_selected_gather({0, 0, 0, 0, 0, 0, false, array, true,
+                                       linear, level0});
+            }
+        }
+    }
+
     // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
     // Distinct face and mip values make wrong face/LOD selection observable.
     {
