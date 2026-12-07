@@ -470,6 +470,7 @@ enum class MaskFunction : unsigned {
     SaveNand,
     SaveNor,
     SaveXnor,
+    ConditionalMove,
 };
 constexpr Word AluControl(AluFunction f, OperandKind a, OperandKind b) {
     return static_cast<Word>(f) | (static_cast<Word>(a) << 8) | (static_cast<Word>(b) << 10);
@@ -1375,15 +1376,6 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         };
         if (!validate(ka, i.a) || !validate(kb, i.b))
             return Status::InvalidProgram;
-        if (i.op == Op::ScalarAlu && function == AluFunction::ConditionalMove) {
-            if (ka != OperandKind::Immediate || kb != OperandKind::Immediate || i.b)
-                return Status::InvalidProgram;
-            if (!s.scc_defined)
-                return Status::UndefinedInput;
-            if (s.scc)
-                WriteScalarWord(s, i.dst, i.a);
-            return next();
-        }
         const auto defined = [&](OperandKind k, Word operand, Mask lanes) {
             switch (k) {
             case OperandKind::Immediate:
@@ -1410,6 +1402,18 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             }
             return 0;
         };
+        if (i.op == Op::ScalarAlu && function == AluFunction::ConditionalMove) {
+            if (kb != OperandKind::Immediate || i.b)
+                return Status::InvalidProgram;
+            if (!s.scc_defined)
+                return Status::UndefinedInput;
+            if (!s.scc)
+                return next();
+            if (!defined(ka, i.a, active))
+                return Status::UndefinedInput;
+            WriteScalarWord(s,i.dst,read(ka,i.a,0));
+            return next();
+        }
         const bool needs_flag = !floating && !compare &&
                                 (function == AluFunction::AddC || function == AluFunction::SubB ||
                                  function == AluFunction::Select);
@@ -1957,10 +1961,17 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     }
     case Op::MaskAlu: {
         const auto f = static_cast<MaskFunction>(i.imm);
-        const bool save = i.imm >= 12;
-        if (i.imm > 19 || !mask_source_valid(i.a) || !mask_source_valid(i.b) ||
+        const bool save = i.imm >= 12 && i.imm <= 19;
+        if (i.imm > 20 || !mask_source_valid(i.a) || !mask_source_valid(i.b) ||
+            (f == MaskFunction::ConditionalMove && i.b != 130) ||
             (save ? !sp(i.dst) : !(sp(i.dst) || i.dst == 128 || i.dst == 129))) {
             return Status::InvalidProgram;
+        }
+        if (f == MaskFunction::ConditionalMove) {
+            if (!s.scc_defined)
+                return Status::UndefinedInput;
+            if (!s.scc)
+                return next();
         }
         if (!mask_source_defined(i.a) || !mask_source_defined(i.b) ||
             (f == MaskFunction::Select && !s.scc_defined))
@@ -1969,6 +1980,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         Mask value{};
         switch (f) {
         case MaskFunction::Move:
+        case MaskFunction::ConditionalMove:
             value = a;
             break;
         case MaskFunction::And:
@@ -2029,7 +2041,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetScalar(i.dst, static_cast<Word>(value));
             s.SetScalar(i.dst + 1, static_cast<Word>(value >> 32));
         }
-        if (f != MaskFunction::Move && f != MaskFunction::Select) {
+        if (f != MaskFunction::Move && f != MaskFunction::Select && f != MaskFunction::ConditionalMove) {
             s.scc = value != 0;
             s.scc_defined = true;
         }
