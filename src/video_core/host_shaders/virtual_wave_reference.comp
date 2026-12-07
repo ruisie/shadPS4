@@ -4617,7 +4617,8 @@ void cooperative_step(uint w) {
 #endif
 
 void main() {
-    uint group = (params.buffer_words != 0u || params.discover_resources != 0u)
+    bool parallel_read_only = params.serial_group == 0xffffffffu;
+    uint group = (!parallel_read_only && (params.buffer_words != 0u || params.discover_resources != 0u))
                      ? params.serial_group : gl_WorkGroupID.x;
     if (group >= params.groups || params.invocations == 0u || params.invocations > 1024u ||
         params.lds_words > 16384u) return;
@@ -4635,20 +4636,39 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 123u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 124u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
           params.buffer_words > uint(words.length()) - buffer_base - 7u * buffer_count)) ||
         (params.buffer_words == 0u &&
-         ((params.discover_resources == 0u && params.serial_group != 0u) ||
+         ((!parallel_read_only && params.discover_resources == 0u && params.serial_group != 0u) ||
           params.buffer_count != 0u || params.gds_group != 0u)) ||
+        (parallel_read_only && (params.gds_group != 0u ||
+                                (params.buffer_words != 0u && params.buffer_count == 0u))) ||
         params.instructions > uint(code.length()) / 6u ||
         words[group_base + 1u] >= wave_count) {
         if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
         return;
     }
     buffer_data = buffer_base + 7u * buffer_count;
+    if (parallel_read_only) {
+        // The dispatch mode is safe only when every shared backing is
+        // immutable. The host also checks this, but the kernel enforces
+        // the permission even for malformed direct ABI submissions.
+        for (uint r = 0u; r < buffer_count; ++r) {
+            uint tag = words[buffer_base + r * 7u + 6u];
+            uint kind = tag & ~(255u | BUFFER_PERMISSIONS);
+            bool immutable = kind == 0u ? (tag & BUFFER_PERMISSIONS) != 0u :
+                ((tag & BUFFER_PERMISSIONS) == 0u &&
+                 (kind == 256u || kind == 512u || kind == 1024u ||
+                  kind == 2304u || kind == SCALAR_MEMORY_BINDING || kind == GDS_SNAPSHOT_BINDING));
+            if (!immutable) {
+                if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
+                return;
+            }
+        }
+    }
     uint result = words[group_base];
     if (result != ADVANCED && result != BUDGET) return;
 #ifdef COOPERATIVE_WAVE
