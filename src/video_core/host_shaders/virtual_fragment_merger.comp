@@ -220,10 +220,12 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
               compare_values(data[face], float(test_ref & read_mask), float(stencil & read_mask));
     uint raw = encode_depth(format, z);
     float effective = decode_depth(format, raw);
+    float stored = decode_depth(format, depth);
+    float bound_depth = flag(state_flags, 7u) ? stored : effective;
     bool bounds = !flag(state_flags, 2u) ||
-                  (effective >= uintBitsToFloat(data[3u]) && effective <= uintBitsToFloat(data[4u]));
+                  (bound_depth >= uintBitsToFloat(data[3u]) && bound_depth <= uintBitsToFloat(data[4u]));
     bool dp = bounds && (!flag(state_flags, 0u) ||
-                        compare_values(data[2u], effective, decode_depth(format, depth)));
+                        compare_values(data[2u], effective, stored));
     bool color_allowed = sp && (dp ? !flag(state_flags, 6u) : flag(state_flags, 5u));
     if (flag(state_flags, 3u)) {
         uint op = data[face + (!sp ? 1u : !dp ? 2u : 3u)];
@@ -281,7 +283,7 @@ void main() {
     uint dest = index * OUTPUT_WORDS;
     output_words[dest] = INVALID_STATE;
     uint length = uint(data.length());
-    if (params.version != 3u || params.reserved0 != 0u || params.reserved1 != 0u ||
+    if (params.version != 4u || params.reserved0 != 0u || params.reserved1 != 0u ||
         params.reserved2 != 0u || length < CONFIG_WORDS ||
         params.samples > (length - CONFIG_WORDS) / SAMPLE_WORDS) return;
     uint event_base = CONFIG_WORDS + params.samples * SAMPLE_WORDS;
