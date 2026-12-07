@@ -63,11 +63,13 @@ public:
     };
 
     static constexpr std::uint64_t MaxCheckpointBytes = 256ull * 1024 * 1024;
+    static constexpr Word MaxTrackedGroups = 16384;
 
     static std::optional<ComputeReplaySchedule> Create(
         const ComputeBatchPlan& plan, Word slices, bool has_backedge,
         std::uint64_t checkpoint_limit = MaxCheckpointBytes) {
-        if (!plan.groups || !plan.capacity || plan.capacity > plan.groups ||
+        if (!plan.groups || plan.groups > MaxTrackedGroups || !plan.capacity ||
+            plan.capacity > plan.groups ||
             !plan.group_words || !slices)
             return std::nullopt;
         ComputeReplaySchedule schedule;
