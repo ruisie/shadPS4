@@ -38,6 +38,7 @@ public:
         Word mips{};
         Word layers{};
         Virtual::ImageSubresourceRange range{};
+        bool coherent_raw{};
 
         bool Valid() const {
             return backing && range.Valid(mips, layers);
@@ -47,7 +48,8 @@ public:
                    range.base_mip == other.range.base_mip &&
                    range.mip_count == other.range.mip_count &&
                    range.base_layer == other.range.base_layer &&
-                   range.layer_count == other.range.layer_count;
+                   range.layer_count == other.range.layer_count &&
+                   coherent_raw == other.coherent_raw;
         }
     };
 
@@ -82,12 +84,17 @@ public:
             if (kind == DrawAccessKind::ExactImage && prior.kind == kind) {
                 if (identity == prior.identity)
                     continue;
-                // Distinct views may share a backing, but only if their
-                // visible physical subresources do not overlap.
-                if (view && prior.view && view->backing == prior.view->backing &&
-                    view->range.CanSnapshotSeparately(prior.view->range, view->mips,
-                                                      view->layers, writes, prior.writes))
-                    continue;
+                if (view && prior.view && view->backing == prior.view->backing) {
+                    if (view->range.CanSnapshotSeparately(prior.view->range, view->mips,
+                                                          view->layers, writes, prior.writes))
+                        continue;
+                    // Different raw stage snapshots are synchronized at
+                    // successful invocation publication. Distinct views
+                    // in one stage still require instruction-level aliasing.
+                    if (context != prior.context && view->coherent_raw &&
+                        prior.view->coherent_raw)
+                        continue;
+                }
             }
             return false;
         }
@@ -276,6 +283,8 @@ private:
 class DrawExactCoherence {
 public:
     enum class Kind { Image, Gds };
+    using ImageView = DrawResourceAccesses::ImageView;
+    using FlatSnapshot = Virtual::FlatImageSnapshot;
     struct Key {
         Kind kind;
         std::array<Word, 8> descriptor{};
@@ -289,24 +298,46 @@ public:
     }
     static Key Gds() { return {Kind::Gds}; }
 
-    bool Register(Key key, std::span<Word> words, bool writable, Word header) {
+    bool Register(Key key, std::span<Word> words, bool writable, Word header,
+                  std::optional<ImageView> view = std::nullopt) {
         if (sealed || words.empty() || header >= words.size() ||
-            (key.kind == Kind::Gds && header) ||
+            (key.kind == Kind::Gds && (header || view)) ||
             (key.kind == Kind::Image && header != 2 && header != 4))
             return false;
+        std::optional<FlatSnapshot> flat;
+        if (view) {
+            if (!view->Valid() || !view->coherent_raw)
+                return false;
+            flat = FlatSnapshot::Describe(view->range, view->mips, view->layers, words);
+            if (!flat || flat->layout.HeaderWords() != header)
+                return false;
+        }
         for (const auto& prior : mappings) {
             if (DrawHostOverlap(prior.words, words) &&
                 (prior.key != key || prior.words.data() != words.data() ||
                  prior.words.size() != words.size()))
                 return false;
-            if (prior.key != key)
+            if (prior.key == key) {
+                if (prior.header != header || prior.view != view ||
+                    !std::ranges::equal(prior.words, words))
+                    return false;
+                if (prior.words.data() == words.data() && prior.writable == writable)
+                    return true;
                 continue;
-            if (prior.header != header || !std::ranges::equal(prior.words, words))
+            }
+            if (!view || !prior.view || view->backing != prior.view->backing)
+                continue;
+            if (view->mips != prior.view->mips || view->layers != prior.view->layers)
                 return false;
-            if (prior.words.data() == words.data() && prior.writable == writable)
-                return true;
+            // Compare all shared texels before admitting the new mapping.
+            // A stale cache read must not be silently reconciled by a write.
+            if (!flat->VisitOverlap(*prior.flat, [&](auto a, auto b) {
+                    return std::ranges::equal(words.subspan(a.first, a.count),
+                                              prior.words.subspan(b.first, b.count));
+                }))
+                return false;
         }
-        mappings.push_back({key, words, writable, header});
+        mappings.push_back({key, words, writable, header, view, flat});
         return true;
     }
 
@@ -320,12 +351,32 @@ public:
     }
 
     void Publish(const Key& key, std::span<const Word> payload, Word header) const {
+        // The caller validates the writable source and the immutable
+        // headers before reaching publication. All source/target pairs
+        // were checked when registering the domain.
+        const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
+            return m.key == key && m.writable && m.header == header &&
+                   m.words.size() - header == payload.size();
+        });
+        if (!sealed || source == mappings.end())
+            return;
         for (const auto& m : mappings) {
-            if (m.key != key)
+            if (m.key == key) {
+                auto target = m.words.subspan(header);
+                if (target.data() != payload.data())
+                    std::ranges::copy(payload, target.begin());
                 continue;
-            auto target = m.words.subspan(header);
-            if (target.data() != payload.data())
-                std::ranges::copy(payload, target.begin());
+            }
+            if (!source->view || !m.view ||
+                source->view->backing != m.view->backing)
+                continue;
+            (void)source->flat->VisitOverlap(*m.flat, [&](auto a, auto b) {
+                const auto from = payload.subspan(a.first - header, a.count);
+                auto to = m.words.subspan(b.first, b.count);
+                if (from.data() != to.data())
+                    std::ranges::copy(from, to.begin());
+                return true;
+            });
         }
     }
 
@@ -335,6 +386,8 @@ private:
         std::span<Word> words;
         bool writable;
         Word header;
+        std::optional<ImageView> view;
+        std::optional<FlatSnapshot> flat;
     };
     std::vector<Mapping> mappings;
     bool sealed{};
