@@ -12,6 +12,41 @@
 
 namespace Shader::Virtual {
 
+// Physical subresource intervals, independent of snapshot-relative coordinates.
+// These intervals are only comparable after backing identity has been proven.
+struct ImageSubresourceRange {
+    using U32 = std::uint32_t;
+    U32 base_mip{};
+    U32 mip_count{};
+    U32 base_layer{};
+    U32 layer_count{};
+
+    bool Valid(U32 backing_mips, U32 backing_layers) const {
+        return mip_count && layer_count && base_mip < backing_mips &&
+               base_layer < backing_layers && mip_count <= backing_mips - base_mip &&
+               layer_count <= backing_layers - base_layer;
+    }
+
+    static bool AxisOverlaps(U32 a, U32 ac, U32 b, U32 bc) {
+        return ac && bc && (a <= b ? b - a < ac : a - b < bc);
+    }
+
+    bool Overlaps(const ImageSubresourceRange& other) const {
+        return AxisOverlaps(base_mip, mip_count, other.base_mip, other.mip_count) &&
+               AxisOverlaps(base_layer, layer_count, other.base_layer, other.layer_count);
+    }
+
+    // Independent snapshots may overlap only if neither can publish writes.
+    // Disjoint writable views use distinct snapshots and upload only their
+    // visible subresources. An unknown or invalid backing is never admitted.
+    bool CanSnapshotSeparately(const ImageSubresourceRange& other, U32 backing_mips,
+                               U32 backing_layers, bool writes, bool other_writes) const {
+        return Valid(backing_mips, backing_layers) &&
+               other.Valid(backing_mips, backing_layers) &&
+               (!(writes || other_writes) || !Overlaps(other));
+    }
+};
+
 struct ImageSnapshotLayout {
     using U32 = std::uint32_t;
     using U64 = std::uint64_t;
