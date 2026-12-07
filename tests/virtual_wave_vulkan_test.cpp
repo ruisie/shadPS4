@@ -2468,6 +2468,117 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
     return 1;
 }
 
+static unsigned TestIndependentImageViews(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using K = ResourceKind;
+    using Layout = ImageSnapshotLayout;
+    const auto first = Layout::Create(2, 2, 2, Layout::Kind::Array2D, 2);
+    const auto second = Layout::Create(2, 2, 1, Layout::Kind::Array2D, 2);
+    assert(first && second);
+    const Word split = first->words;
+    const Word total = split + second->words;
+    constexpr std::array<Word, 8> a{1, 2, 3, 4, 5, 6, 7, 8};
+    constexpr std::array<Word, 8> b{1, 2, 3, 4, 5, 9, 7, 8};
+    constexpr Word control = ImageArrayView | ImageMipOperand | 1u;
+    unsigned checks = 0;
+    for (bool second_writable : {false, true}) {
+        for (bool reverse : {false, true}) {
+            for (Word mip : {0u, 1u}) {
+                std::vector<Word> data(total);
+                const auto seed = [&](const Layout& layout, Word start, Word base) {
+                    const auto header = layout.Header();
+                    std::ranges::copy(header, data.begin() + start);
+                    for (Word m = 0; m < layout.levels; ++m)
+                        for (Word z = 0; z < layout.Slices(m); ++z)
+                            for (Word y = 0; y < layout.Height(m); ++y)
+                                for (Word x = 0; x < layout.Width(m); ++x) {
+                                    const Word at = start + *layout.Texel(m, x, y, z);
+                                    data[at] = base + 1000 * m + 100 * z + 10 * y + x;
+                                    data[at + 1] = 0;
+                                    data[at + 2] = 0;
+                                    data[at + 3] = 1;
+                                }
+                };
+                seed(*first, 0, 10000);
+                seed(*second, split, 20000);
+                auto expected_pixels = data;
+                const Gpu::RawBinding bindings[] = {
+                    {{a[0],a[1],a[2],a[3]},0,split,0,K::ImageWriteLow},
+                    {{a[4],a[5],a[6],a[7]},0,split,4,K::ImageWriteHigh},
+                    {{b[0],b[1],b[2],b[3]},split,second->words,8,
+                     second_writable ? K::ImageWriteLow : K::ImageLow},
+                    {{b[4],b[5],b[6],b[7]},split,second->words,12,
+                     second_writable ? K::ImageWriteHigh : K::ImageHigh},
+                };
+                RawBufferView views[] = {
+                    {bindings[0].descriptor,std::span{data}.first(split),0,bindings[0].kind},
+                    {bindings[1].descriptor,std::span{data}.first(split),4,bindings[1].kind},
+                    {bindings[2].descriptor,std::span{data}.subspan(split),8,bindings[2].kind},
+                    {bindings[3].descriptor,std::span{data}.subspan(split),12,bindings[3].kind},
+                };
+                WorkgroupState group(64, 0);
+                auto& wave = group.Waves()[0];
+                wave.exec = LaneBit(31) | LaneBit(32);
+                for (Word k = 0; k < 8; ++k) {
+                    wave.SetScalar(k, a[k]);
+                    wave.SetScalar(8 + k, b[k]);
+                }
+                for (Word lane : {31u, 32u}) {
+                    const Word z = lane - 31;
+                    const Word x = mip ? 0u : z;
+                    wave.SetVector(0, lane, x);
+                    wave.SetVector(1, lane, 0);
+                    wave.SetVector(2, lane, z);
+                    wave.SetVector(3, lane, mip);
+                    wave.SetVector(4, lane, x);
+                    wave.SetVector(5, lane, 0);
+                    wave.SetVector(6, lane, 0);
+                    wave.SetVector(7, lane, mip);
+                    wave.SetVector(8, lane, 77);
+                    wave.SetVector(9, lane, 88);
+                    expected_pixels[*first->Texel(mip, x, 0, z)] = 77;
+                    if (second_writable)
+                        expected_pixels[split + *second->Texel(mip, x, 0, 0)] = 88;
+                }
+                std::vector<Instruction> code{
+                    {Op::ImageLoad2D,10,0,0,control},
+                    {Op::ImageLoad2D,11,4,8,control},
+                };
+                const Instruction store_a{Op::ImageStore2D,8,0,0,control};
+                const Instruction store_b{Op::ImageStore2D,9,4,8,control};
+                if (reverse && second_writable)
+                    code.push_back(store_b);
+                code.push_back(store_a);
+                if (!reverse && second_writable)
+                    code.push_back(store_b);
+                code.push_back({Op::ImageLoad2D,12,0,0,control});
+                code.push_back({Op::ImageLoad2D,13,4,8,control});
+                code.push_back({Op::Halt});
+                auto initial = Gpu::PackWorkgroup(64, group, Status::Advanced);
+                assert(Gpu::AppendRawBuffers(initial, bindings, data));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                assert(group.Run(code, 16, std::span{views}) == Status::Halted);
+                assert(data == expected_pixels);
+                for (Word lane : {31u, 32u}) {
+                    const Word z = lane - 31;
+                    const Word x = mip ? 0u : z;
+                    assert(wave.vgpr[10][lane] == 10000 + 1000*mip + 100*z + x);
+                    assert(wave.vgpr[11][lane] == 20000 + 1000*mip + x);
+                    assert(wave.vgpr[12][lane] == 77);
+                    assert(wave.vgpr[13][lane] == (second_writable ? 88u : 20000 + 1000*mip + x));
+                }
+                auto expected = Gpu::PackWorkgroup(64, group, Status::Halted);
+                assert(Gpu::AppendRawBuffers(expected, bindings, data));
+                device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0,
+                                    static_cast<Word>(code.size()), 16, total, 0, 4});
+                assert(std::equal(expected.begin(), expected.end(), state.mapped));
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestFormattedBufferStores(Device& device, Vulkan::VirtualWaveReference& vm) {
     struct FormatCase {
         Word format, number, components, stride;
@@ -4130,7 +4241,7 @@ int main(int argc, char** argv) {
     TestImageWrites(device, vm);
     TestFormattedBufferStores(device, vm);
     TestBoundedImageAtomics(device, vm);
-    unsigned checks = 0;
+    unsigned checks = TestIndependentImageViews(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},
