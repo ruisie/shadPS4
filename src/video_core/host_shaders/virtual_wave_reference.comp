@@ -1302,6 +1302,8 @@ const uint FP_MIN=18u, FP_MAX=19u, FP_FRACT=20u, FP_FREXP_EXP=21u, FP_FREXP_MANT
 const uint FP_LDEXP=23u, FP_FLOOR_I32=24u, FP_RPI_I32=25u, FP_OFFSET_I4=26u;
 const uint FP_RCP=27u, FP_SQRT=28u, FP_RSQ=29u;
 const uint FP_LEGACY_MUL=30u, FP_LEGACY_MIN=31u, FP_LEGACY_MAX=32u;
+const uint FP_RCP_CLAMP=33u, FP_RCP_LEGACY=34u, FP_RSQ_CLAMP=35u, FP_RSQ_LEGACY=36u;
+const uint FP_EXP2=37u, FP_LOG2=38u, FP_LOG2_CLAMP=39u, FP_SIN_TURNS=40u, FP_COS_TURNS=41u;
 
 uint fp_divide(uint numerator,uint denominator,uint mode) {
     numerator=fp_flush(numerator,mode);denominator=fp_flush(denominator,mode);
@@ -1420,14 +1422,111 @@ uint fp_legacy_mul(uint a,uint b,uint mode) {
 bool fp_legacy_mul_valid(uint a,uint b,uint mode) {
     return fp_legacy_zero(a,mode)||fp_legacy_zero(b,mode)||(fp_finite(a)&&fp_finite(b));
 }
+// Software numerical SFU profile, matching virtual_float32.h.
+bool fp_extended_approximation(uint f) {
+    return f >= FP_RCP_CLAMP && f <= FP_COS_TURNS;
+}
+bool fp_extended_approximation_valid(uint f,uint input_value,uint mode) {
+    uint a=fp_flush(input_value,mode),magnitude=a&0x7fffffffu;
+    if(f==FP_RCP_CLAMP||f==FP_RCP_LEGACY)
+        return fp_approximation_admissible(FP_RCP,a,mode);
+    if(f==FP_RSQ_CLAMP||f==FP_RSQ_LEGACY)
+        return fp_approximation_admissible(FP_RSQ,a,mode);
+    if((mode&3u)!=0u||fp_nan(a))return false;
+    if(f==FP_EXP2)return true;
+    if(f==FP_LOG2||f==FP_LOG2_CLAMP)
+        return magnitude==0u||(a&0x80000000u)==0u;
+    return magnitude<=0x43800000u;
+}
+uint fp_sfu_exp2(uint a,uint mode) {
+    uint magnitude=a&0x7fffffffu;
+    bool negative=(a&0x80000000u)!=0u;
+    if(magnitude==0x7f800000u)return negative?0u:0x7f800000u;
+    if(negative?magnitude>=0x43160000u:magnitude>=0x43000000u)
+        return negative?0u:0x7f800000u;
+    uint integral=fp_round_integral(6u,a);
+    uint exponent=fp32_to_int(integral,true);
+    uint remainder=fp_add(a,integral^0x80000000u,12u);
+    const uint coeff[9]=uint[9](0x3f800000u,0x3f317218u,0x3e75fdf0u,0x3d635847u,
+        0x3c1d955bu,0x3aaec3ffu,0x39218489u,0x377fe5feu,0x35b16011u);
+    uint value=coeff[8];
+    for(int i=7;i>=0;--i)value=fp_fma(value,remainder,coeff[i],12u);
+    return fp_scale(value,exponent,mode);
+}
+uint fp_sfu_log2(uint a,uint mode,bool clamped) {
+    if((a&0x7fffffffu)==0u)return clamped?0xff7fffffu:0xff800000u;
+    if(a==0x7f800000u)return clamped?0x7f7fffffu:a;
+    uint sig;int biased;fp_normalize(a,sig,biased);
+    int exponent=biased-127;
+    uint mantissa=0x3f800000u|(sig&0x7fffffu);
+    if(mantissa>0x3fb504f3u){mantissa-=1u<<23u;++exponent;}
+    uint y=fp_divide(fp_add(mantissa,0xbf800000u,12u),
+                     fp_add(mantissa,0x3f800000u,12u),12u);
+    uint y2=fp_mul(y,y,12u);
+    const uint coeff[7]=uint[7](0x4038aa3bu,0x3f76384fu,0x3f13bb63u,
+        0x3ed30bb1u,0x3ea4258au,0x3e864d42u,0x3e6347abu);
+    uint value=coeff[6];
+    for(int i=5;i>=0;--i)value=fp_fma(value,y2,coeff[i],12u);
+    uint tail=fp_mul(y,value,12u);
+    return fp_flush_output(fp_add(int_to_fp32(uint(exponent),true,12u),tail,12u),mode);
+}
+uint fp_sfu_trig(uint a,uint mode,bool cosine) {
+    uint magnitude=a&0x7fffffffu;
+    const uint quarter=0x3e800000u,half_turn=0x3f000000u,one=0x3f800000u;
+    uint phase=fp_add(magnitude,fp_round_integral(5u,magnitude)^0x80000000u,12u);
+    uint sign_bit=cosine?0u:a&0x80000000u;
+    if(phase>half_turn) {
+        phase=fp_add(one,phase^0x80000000u,12u);
+        if(!cosine)sign_bit^=0x80000000u;
+    }
+    if(phase>quarter) {
+        phase=fp_add(half_turn,phase^0x80000000u,12u);
+        if(cosine)sign_bit^=0x80000000u;
+    }
+    if(phase==0u)return cosine?sign_bit|one:(magnitude!=0u?0u:sign_bit);
+    if(phase==quarter)return cosine?0u:sign_bit|one;
+    if(phase>0x3e000000u) {
+        phase=fp_add(quarter,phase^0x80000000u,12u);
+        cosine=!cosine;
+    }
+    uint x=fp_mul(phase,0x40c90fdbu,12u),x2=fp_mul(x,x,12u);
+    const uint sin_coeff[6]=uint[6](0x3f800000u,0xbe2aaaabu,0x3c088889u,
+        0xb9500d01u,0x3638ef1du,0xb2d7322bu);
+    const uint cos_coeff[7]=uint[7](0x3f800000u,0xbf000000u,0x3d2aaaabu,
+        0xbab60b61u,0x37d00d01u,0xb493f27eu,0x310f76c7u);
+    uint value;
+    if(cosine) {
+        value=cos_coeff[6];
+        for(int i=5;i>=0;--i)value=fp_fma(value,x2,cos_coeff[i],12u);
+    } else {
+        value=sin_coeff[5];
+        for(int i=4;i>=0;--i)value=fp_fma(value,x2,sin_coeff[i],12u);
+        value=fp_mul(x,value,12u);
+    }
+    return fp_flush_output(value|sign_bit,mode);
+}
+uint fp_eval_extended_approximation(uint f,uint a,uint mode) {
+    a=fp_flush(a,mode);
+    if(f==FP_EXP2)return fp_sfu_exp2(a,mode);
+    if(f==FP_LOG2||f==FP_LOG2_CLAMP)return fp_sfu_log2(a,mode,f==FP_LOG2_CLAMP);
+    if(f==FP_SIN_TURNS||f==FP_COS_TURNS)return fp_sfu_trig(a,mode,f==FP_COS_TURNS);
+    bool reciprocal=f==FP_RCP_CLAMP||f==FP_RCP_LEGACY;
+    bool legacy=f==FP_RCP_LEGACY||f==FP_RSQ_LEGACY;
+    if(legacy&&(a&0x7fffffffu)==0u)return reciprocal?a&0x80000000u:0u;
+    uint value=fp_eval_approximation(reciprocal?FP_RCP:FP_RSQ,a,mode);
+    if((value&0x7fffffffu)==0x7f800000u)
+        return legacy&&reciprocal?value&0x80000000u:(value&0x80000000u)|0x7f7fffffu;
+    return value;
+}
 bool fp_valid_modifiers(uint f,uint modifiers) {
-    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP||fp_approximation(f)||(f>=FP_LEGACY_MUL&&f<=FP_LEGACY_MAX);
+    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP||fp_approximation(f)||(f>=FP_LEGACY_MUL&&f<=FP_LEGACY_MAX)||fp_extended_approximation(f);
     if(modifiers>127u||(modifiers!=0u&&!float_result))return false;
-    if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT||fp_approximation(f))&&
+    if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT||fp_approximation(f)||fp_extended_approximation(f))&&
        (modifiers&12u)!=0u)return false;
     return true;
 }
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
+    if(fp_extended_approximation(f))return fp_extended_approximation_valid(f,a,mode);
     if(fp_approximation(f))return fp_approximation_admissible(f,a,mode);
     if(f==FP_LEGACY_MUL)return fp_legacy_mul_valid(a,b,mode);
     if(f==FP_LEGACY_MIN||f==FP_LEGACY_MAX)return !fp_nan(b);
@@ -1459,6 +1558,7 @@ uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     return fp_flush_output(fn==2u?a:fn==3u?c:b,mode);
 }
 uint fp_eval(uint f,uint a,uint b,uint mode) {
+    if(fp_extended_approximation(f))return fp_eval_extended_approximation(f,a,mode);
     if(fp_approximation(f))return fp_eval_approximation(f,a,mode);
     if(f==FP_LEGACY_MUL)return fp_legacy_mul(a,b,mode);
     if(f==FP_LEGACY_MIN||f==FP_LEGACY_MAX) {
@@ -1805,7 +1905,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
-        (floating ? f > (fp_compare ? 31u : FP_LEGACY_MAX)
+        (floating ? f > (fp_compare ? 31u : FP_COS_TURNS)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (quad_mask && (b != 0u || kb != 0u)) ||
@@ -4456,7 +4556,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if ((floating ? !fp_valid_modifiers(f,imm.y) : imm.y != 0u) ||
         imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > FP_LEGACY_MAX : (!cmp && !valid_vector_alu(f))) ||
+        (floating ? f > FP_COS_TURNS : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
