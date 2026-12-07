@@ -33,13 +33,17 @@ public:
     bool Register(Word context, std::uint64_t address, std::uint64_t bytes, bool writes,
                   DrawAccessKind kind = DrawAccessKind::Isolated,
                   std::uint64_t identity = 0) {
-        if (!bytes || bytes > std::numeric_limits<std::uint64_t>::max() - address)
+        if (!bytes || bytes > std::numeric_limits<std::uint64_t>::max() - address ||
+            (kind == DrawAccessKind::ExactImage && !identity) ||
+            (kind != DrawAccessKind::ExactImage && identity) ||
+            (kind == DrawAccessKind::LinearBuffer && ((address | bytes) & 3u)))
             return false;
         const auto end = address + bytes;
         for (const auto& prior : ranges) {
             if (!(writes || prior.writes) || address >= prior.end || prior.address >= end)
                 continue;
-            if (prior.context == context && kind == prior.kind)
+            if (prior.context == context && kind == prior.kind &&
+                kind != DrawAccessKind::ExactImage)
                 continue;
             if (kind == DrawAccessKind::LinearBuffer && prior.kind == kind)
                 continue;
@@ -70,6 +74,14 @@ private:
     std::vector<Range> ranges;
 };
 
+// Host spans may share storage within a stage. Check that a shared host
+// interval is never interpreted as two different guest resources.
+inline bool DrawHostOverlap(std::span<const Word> a, std::span<const Word> b) {
+    const auto x = reinterpret_cast<std::uintptr_t>(a.data());
+    const auto y = reinterpret_cast<std::uintptr_t>(b.data());
+    return x <= y ? y - x < a.size_bytes() : x - y < b.size_bytes();
+}
+
 // A draw-private coherence domain for stage-local ABI snapshots. All
 // snapshots are registered before execution and remain address-stable.
 // Propagation is by physical guest word interval, not descriptor identity,
@@ -97,6 +109,13 @@ public:
             return false;
         const Mapping next{address, words, writable};
         for (const auto& prior : mappings) {
+            if (DrawHostOverlap(prior.words, words)) {
+                const auto p = reinterpret_cast<std::uintptr_t>(prior.words.data());
+                const auto n = reinterpret_cast<std::uintptr_t>(words.data());
+                if (p <= n ? (prior.address > address || address - prior.address != n - p)
+                           : (address > prior.address || prior.address - address != p - n))
+                    return false;
+            }
             if (prior.address == address && prior.words.data() == words.data() &&
                 prior.words.size() == words.size() && prior.writable == writable)
                 return true;
@@ -181,10 +200,15 @@ public:
     static Key Gds() { return {Kind::Gds}; }
 
     bool Register(Key key, std::span<Word> words, bool writable, Word header) {
-        if (sealed || words.empty() || header > words.size() ||
-            (key.kind == Kind::Gds && header))
+        if (sealed || words.empty() || header >= words.size() ||
+            (key.kind == Kind::Gds && header) ||
+            (key.kind == Kind::Image && header != 2 && header != 4))
             return false;
         for (const auto& prior : mappings) {
+            if (DrawHostOverlap(prior.words, words) &&
+                (prior.key != key || prior.words.data() != words.data() ||
+                 prior.words.size() != words.size()))
+                return false;
             if (prior.key != key)
                 continue;
             if (prior.header != header || !std::ranges::equal(prior.words, words))
