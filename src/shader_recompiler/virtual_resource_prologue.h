@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <utility>
 #include "shader_recompiler/virtual_compute_inputs.h"
 #include "shader_recompiler/virtual_wave_gpu_abi.h"
 
@@ -87,6 +88,8 @@ struct ResourcePrologue {
     struct ImageBinding {
         Word sgpr;
         std::array<Word, 8> descriptor;
+        bool written{};
+        bool atomic{};
     };
 
     std::array<Word, ScalarRegisters> sgpr;
@@ -168,10 +171,10 @@ struct ResourcePrologue {
     bool CompleteBuffers(Word mask, Word write_mask) {
         if (reached_end)
             return true;
-        for (auto& binding : buffers) {
-            binding.written |= (write_mask & (1u << (binding.sgpr / 4))) != 0;
+        // Known variants retain their observed access mode. The same SGPR
+        // slot can be loaded from one descriptor and stored to another.
+        for (const auto& binding : buffers)
             mask &= ~(1u << (binding.sgpr / 4));
-        }
         while (mask) {
             const Word slot = std::countr_zero(mask);
             const auto descriptor = ReadRegisters<4>(sgpr, defined, slot * 4);
@@ -199,17 +202,21 @@ struct ResourcePrologue {
     bool CaptureImage(const ImageBinding& binding, bool allow_variants) {
         if (!ValidSlot(binding.sgpr, 8))
             return false;
-        for (const auto& image : images) {
+        for (auto& image : images) {
             if (image.sgpr != binding.sgpr)
                 continue;
-            if (image.descriptor == binding.descriptor)
+            if (image.descriptor == binding.descriptor) {
+                image.written |= binding.written || binding.atomic;
+                image.atomic |= binding.atomic;
                 return true;
+            }
             if (!allow_variants)
                 return false;
         }
         if (!HasCapacity(2))
             return false;
         images.push_back(binding);
+        images.back().written |= binding.atomic;
         return true;
     }
 
@@ -275,7 +282,16 @@ bool CaptureResourceFault(ResourcePrologue& capture, std::span<const Instruction
         const auto existing = std::ranges::find_if(capture.images, [&](const auto& binding) {
             return binding.sgpr == inst.b && binding.descriptor == *descriptor;
         });
-        return existing == capture.images.end() && capture.CaptureImage({inst.b, *descriptor}, true);
+        const bool written = inst.op != Op::ImageLoad2D;
+        const bool atomic = inst.op == Op::ImageAtomic2D;
+        if (existing != capture.images.end()) {
+            if ((!written || existing->written) && (!atomic || existing->atomic))
+                return false;
+            existing->written |= written;
+            existing->atomic |= atomic;
+            return true;
+        }
+        return capture.CaptureImage({inst.b, *descriptor, written, atomic}, true);
     }
     if (inst.op != Op::ScalarMemoryRead)
         return false;
@@ -413,7 +429,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
                 wave.sgpr, wave.scalar_defined, inst.b);
             if (!descriptor || inst.b % 4)
                 break;
-            if (!result.CaptureImage({inst.b, *descriptor}, allow_image_variants))
+            if (!result.CaptureImage({inst.b, *descriptor, inst.op != Op::ImageLoad2D,
+                                      inst.op == Op::ImageAtomic2D}, allow_image_variants))
                 return std::nullopt;
             if (prepared || inst.op != Op::ImageLoad2D)
                 break;
