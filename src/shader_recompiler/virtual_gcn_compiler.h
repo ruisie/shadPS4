@@ -2005,6 +2005,25 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   TernaryControl(fn, lhs->kind, rhs->kind, third->kind, third->value)};
             break;
         }
+        case Opcode::V_DIV_SCALE_F32:
+        case Opcode::V_DIV_FMAS_F32:
+        case Opcode::V_DIV_FIXUP_F32: {
+            using Fn = Float32::DivisionFunction;
+            const auto fn = inst.opcode == Opcode::V_DIV_SCALE_F32 ? Fn::Scale :
+                            inst.opcode == Opcode::V_DIV_FMAS_F32 ? Fn::Fmas : Fn::Fixup;
+            const auto lhs=EncodeOperand(a,true),rhs=EncodeOperand(b,true),
+                       third=EncodeOperand(inst.src[2],true);
+            if(!fp32_mode||*fp32_mode>15||!Vector(dst)||!lhs||!rhs||!third||
+               (fn==Fn::Scale&&inst.dst[1].field!=F::VccLo))
+                return bad();
+            const Word control=static_cast<Word>(lhs->kind)|
+                               (static_cast<Word>(rhs->kind)<<2)|
+                               (static_cast<Word>(third->kind)<<4)|
+                               (*fp32_mode<<6)|(static_cast<Word>(fn)<<10);
+            op={Op::Float32Divide,dst.code,lhs->value,rhs->value,
+                Mask{third->value}|(Mask{control}<<32)};
+            break;
+        }
         case Opcode::V_DIV_SCALE_F64:
         case Opcode::V_DIV_FMAS_F64:
         case Opcode::V_DIV_FIXUP_F64: {
@@ -2311,6 +2330,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(rhs->kind) << 10) | (Mask{rounding} << 12)};
             break;
         }
+        case Opcode::V_RCP_F32:
+        case Opcode::V_RCP_IFLAG_F32:
+        case Opcode::V_SQRT_F32:
+        case Opcode::V_RSQ_F32:
         case Opcode::V_MIN_F32:
         case Opcode::V_MAX_F32:
         case Opcode::V_FRACT_F32:
@@ -2323,6 +2346,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             using Fn = Float32::Function;
             Fn fn{};
             switch (inst.opcode) {
+            case Opcode::V_RCP_F32:
+            case Opcode::V_RCP_IFLAG_F32: fn = Fn::Reciprocal; break;
+            case Opcode::V_SQRT_F32: fn = Fn::Sqrt; break;
+            case Opcode::V_RSQ_F32: fn = Fn::ReciprocalSqrt; break;
             case Opcode::V_MIN_F32: fn = Fn::Min; break;
             case Opcode::V_MAX_F32: fn = Fn::Max; break;
             case Opcode::V_FRACT_F32: fn = Fn::Fract; break;
