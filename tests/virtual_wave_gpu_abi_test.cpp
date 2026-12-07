@@ -972,7 +972,44 @@ static void TestPartialImageCodecs() {
     }
 }
 
+static void TestCoherentImageDestinationSelections() {
+    using Flat=FlatImageSnapshot;
+    const auto descriptor=[](Word data,Word number,Word selection) {
+        return Flat::Descriptor{0x100u,(data<<20u)|(number<<26u),3u|(3u<<14u),
+                                (13u<<28u)|(2u<<16u)|selection,2u,2u<<13u,0,0};
+    };
+    const std::pair<Word,Word> formats[]={{1,0},{2,7},{3,4},{4,5},{5,1},{6,7},
+                                         {9,0},{10,5},{11,7},{12,0},{14,7}};
+    for(const auto& [data,number]:formats) {
+        const auto full=descriptor(data,number,0xfacu);
+        const auto key=Flat::CoherentBackingDescriptor(full);
+        const Word count=Flat::CoherentComponents(full[1]);
+        assert(count>=1&&count<=4);
+        const Word used=(1u<<(3u*count))-1u;
+        for(Word selection=0;selection<4096;++selection) {
+            const auto view=descriptor(data,number,selection);
+            const bool identity=(selection&used)==(0xfacu&used);
+            assert(Flat::IdentityPhysicalSelection(view[1],view[3])==identity);
+            assert((Flat::CoherentBackingDescriptor(view)==key)==identity);
+        }
+    }
+    // Missing components may differ, but a physical channel swap may not.
+    const auto single=descriptor(4,4,4u|(1u<<9u));
+    const auto four=descriptor(10,0,0xfacu);
+    assert(Flat::CoherentBackingDescriptor(single)==Flat::CoherentBackingDescriptor(four));
+    auto remapped=four;
+    remapped[3]=(remapped[3]&~63u)|5u|(4u<<3u);
+    assert(Flat::CoherentBackingDescriptor(single)!=Flat::CoherentBackingDescriptor(remapped));
+    auto address=single;
+    address[0]++;
+    assert(Flat::CoherentBackingDescriptor(address)!=Flat::CoherentBackingDescriptor(four));
+    auto pitch=single;
+    pitch[4]^=1u<<13u;
+    assert(Flat::CoherentBackingDescriptor(pitch)!=Flat::CoherentBackingDescriptor(four));
+}
+
 int main() {
+    TestCoherentImageDestinationSelections();
     TestPartialImageCodecs();
     TestCoherentImageTexelCodecs();
     TestRaw32ImageBackingKeys();
