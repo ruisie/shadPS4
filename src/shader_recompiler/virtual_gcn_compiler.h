@@ -694,6 +694,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 op.imm = BarrierDrainsGds;
             break;
         case Opcode::S_MOVK_I32:
+        case Opcode::S_CMOVK_I32:
         case Opcode::S_MULK_I32:
         case Opcode::S_ADDK_I32: {
             if (!Scalar(dst))
@@ -701,6 +702,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto immediate = static_cast<Word>(inst.control.sopk.simm);
             if (inst.opcode == Opcode::S_MOVK_I32) {
                 op = {Op::SImm, dst.code, 0, 0, immediate};
+            } else if (inst.opcode == Opcode::S_CMOVK_I32) {
+                op = {Op::ScalarAlu, dst.code, immediate, 0,
+                      AluControl(AluFunction::ConditionalMove, OperandKind::Immediate,
+                                 OperandKind::Immediate)};
             } else {
                 op = {Op::ScalarAlu, dst.code, dst.code, immediate,
                       AluControl(inst.opcode == Opcode::S_MULK_I32 ? AluFunction::Mul : AluFunction::AddS,
@@ -1896,6 +1901,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_BFE_U32:
         case Opcode::V_BFE_I32:
         case Opcode::V_SAD_U32:
+        case Opcode::V_LSHL_ADD_U32:
+        case Opcode::V_ADD_LSHL_U32:
+        case Opcode::V_ADD3_U32:
+        case Opcode::V_LSHL_OR_B32:
+        case Opcode::V_AND_OR_B32:
+        case Opcode::V_OR3_B32:
         case Opcode::V_BFI_B32:
         case Opcode::V_ALIGNBIT_B32:
         case Opcode::V_ALIGNBYTE_B32:
@@ -1925,6 +1936,24 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_SAD_U32:
                 fn = TernaryFunction::SadU;
+                break;
+            case Opcode::V_LSHL_ADD_U32:
+                fn = TernaryFunction::ShiftLeftAdd;
+                break;
+            case Opcode::V_ADD_LSHL_U32:
+                fn = TernaryFunction::AddShiftLeft;
+                break;
+            case Opcode::V_ADD3_U32:
+                fn = TernaryFunction::Add3;
+                break;
+            case Opcode::V_LSHL_OR_B32:
+                fn = TernaryFunction::ShiftLeftOr;
+                break;
+            case Opcode::V_AND_OR_B32:
+                fn = TernaryFunction::AndOr;
+                break;
+            case Opcode::V_OR3_B32:
+                fn = TernaryFunction::Or3;
                 break;
             case Opcode::V_BFI_B32:
                 fn = TernaryFunction::BitInsert;
