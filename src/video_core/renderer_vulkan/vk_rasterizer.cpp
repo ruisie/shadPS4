@@ -999,6 +999,7 @@ struct VirtualStorageImage {
                 if (field.width != converted->format.FieldBits(c) ||
                     field.offset != converted->format.FieldShift(c) ||
                     field.encoding != (converted->format.number == 0u ? Encoding::Unorm :
+                        converted->format.number == 1u ? Encoding::Snorm :
                         converted->format.number == 4u ? Encoding::Uint :
                         converted->format.number == 5u ? Encoding::Sint :
                         converted->format.packed_format ? Encoding::UnsignedFloat : Encoding::Float16))
@@ -1062,27 +1063,37 @@ struct VirtualStorageImage {
     static u32 ReinterpretableCacheBytes(vk::Format format) {
         // Only formats whose *raw transfer bytes* are described by the
         // canonical codec may participate. Vulkan's general compatibility
-        // classes also contain formats (SNORM, sRGB, FP16, compressed)
-        // that are not losslessly representable in our snapshot ABI.
+        // classes also contain formats (sRGB and compressed) outside the
+        // raw codec. SNORM and narrow floats require exact round-trip
+        // validation before every capture and publication.
         switch (format) {
         case vk::Format::eR8Unorm:
+        case vk::Format::eR8Snorm:
         case vk::Format::eR8Uint:
         case vk::Format::eR8Sint:
             return 1;
         case vk::Format::eR8G8Unorm:
+        case vk::Format::eR8G8Snorm:
         case vk::Format::eR8G8Uint:
         case vk::Format::eR8G8Sint:
         case vk::Format::eR16Unorm:
+        case vk::Format::eR16Snorm:
+        case vk::Format::eR16Sfloat:
         case vk::Format::eR16Uint:
         case vk::Format::eR16Sint:
             return 2;
         case vk::Format::eR8G8B8A8Unorm:
+        case vk::Format::eR8G8B8A8Snorm:
         case vk::Format::eR8G8B8A8Uint:
         case vk::Format::eR8G8B8A8Sint:
         case vk::Format::eR16G16Unorm:
+        case vk::Format::eR16G16Snorm:
+        case vk::Format::eR16G16Sfloat:
         case vk::Format::eR16G16Uint:
         case vk::Format::eR16G16Sint:
         case vk::Format::eA2B10G10R10UnormPack32:
+        case vk::Format::eA2B10G10R10SnormPack32:
+        case vk::Format::eB10G11R11UfloatPack32:
         case vk::Format::eA2B10G10R10UintPack32:
         case vk::Format::eA2B10G10R10SintPack32:
         case vk::Format::eR32Sfloat:
@@ -1090,6 +1101,8 @@ struct VirtualStorageImage {
         case vk::Format::eR32Sint:
             return 4;
         case vk::Format::eR16G16B16A16Unorm:
+        case vk::Format::eR16G16B16A16Snorm:
+        case vk::Format::eR16G16B16A16Sfloat:
         case vk::Format::eR16G16B16A16Uint:
         case vk::Format::eR16G16B16A16Sint:
         case vk::Format::eR32G32Sfloat:
@@ -1124,7 +1137,7 @@ struct VirtualStorageImage {
     }
 
     bool CanReinterpret() const {
-        const auto bytes = Shader::Virtual::FlatImageSnapshot::ReinterpretableBytes(descriptor);
+        const auto bytes = Shader::Virtual::FlatImageSnapshot::CoherentBytes(descriptor);
         return !sampled && bytes && bytes == ReinterpretableCacheBytes(desc.info.pixel_format) &&
                bytes == texel_bytes;
     }
@@ -3249,7 +3262,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 }
                 return !writes && register_access(info.guest_address, info.guest_size, false);
             }
-            const auto bytes = V::FlatImageSnapshot::ReinterpretableBytes(descriptor);
+            const auto bytes = V::FlatImageSnapshot::CoherentBytes(descriptor);
             const bool reinterpretation = bytes &&
                 bytes == VirtualStorageImage::ReinterpretableCacheBytes(info.pixel_format);
             const auto key = ImageBackingKey{
@@ -4810,7 +4823,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                              view->base_layer, view->layer_count};
             const V::ImageSubresourceRange b{peer->base_mip, peer->mip_count,
                                              peer->base_layer, peer->layer_count};
-            const bool reinterpretation = V::FlatImageSnapshot::ReinterpretableBytes(words) &&
+            const bool reinterpretation = V::FlatImageSnapshot::CoherentBytes(words) &&
                 ((alias.descriptor[1] ^ words[1]) & (1023u << 20u));
             return a.Overlaps(b) || reinterpretation;
         };
