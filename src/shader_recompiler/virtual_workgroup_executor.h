@@ -16,6 +16,7 @@ namespace Shader::Virtual {
 // The width word of a read-only, identity-swizzled RGBA snapshot can enable fixed borders.
 inline constexpr Word ImageSnapshotFixedBorder = ImageSnapshotLayout::FixedBorder;
 inline constexpr Word ImageSnapshotDepth = ImageSnapshotLayout::Depth;
+inline constexpr Word ImageSnapshotInteger = ImageSnapshotLayout::Integer;
 
 // Reference scheduler for a bounded workgroup. All waves share the same LDS
 // allocation, but have independent PCs, SGPRs, EXEC, and VGPRs. A round-robin
@@ -1091,7 +1092,7 @@ private:
         }
         auto data = FindImageStorage(resources, wave, inst.b, true);
         const auto layout = ImageSnapshotLayout::Decode(data);
-        if (!layout || (data[0] & ImageSnapshotDepth) ||
+        if (!layout || (data[0] & (ImageSnapshotDepth | ImageSnapshotInteger)) ||
             layout->kind != (array_view ? ImageSnapshotLayout::Kind::Array2D
                                                   : ImageSnapshotLayout::Kind::Image2D))
             return Status::MemoryFault;
@@ -1219,6 +1220,7 @@ private:
         if ((gather || comparison) && (cube || volume || one_d))
             return Status::InvalidProgram;
         const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
+        const bool integer_snapshot = (data[0] & ImageSnapshotInteger) != 0;
         if (!query && comparison != depth_snapshot)
             return Status::MemoryFault;
         const Word coords = query ? 1 : one_d ? (array ? 2u : 1u) : (extended ? 3u : 2u);
@@ -1270,7 +1272,8 @@ private:
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) || (!select_lod && (min_lod || lod_bias)) ||
                 min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
-                (unnormalized && mag != min) || mip_filter > 2)
+                (unnormalized && mag != min) || mip_filter > 2 ||
+                (integer_snapshot && (mag || min || mip_filter == 2)))
                 return Status::InvalidProgram;
             border_ones = border == 2 ? 15 : border == 1 ? 8 : 0;
             linear_mag = mag == 1;
@@ -1436,7 +1439,8 @@ private:
                         const Word sx = AddressTexel(tx, w, clamp_x);
                         const Word sy = AddressTexel(ty, h, clamp_y);
                         const Word raw = sx == w || sy == h
-                            ? ((border_ones & (1u << component)) ? 0x3f800000u : 0u)
+                            ? ((border_ones & (1u << component))
+                                   ? (integer_snapshot ? 1u : 0x3f800000u) : 0u)
                             : data[mip_offsets[level] + ((Mask{layer} * h + sy) * w + sx) * 4 +
                                    component];
                         return comparison ? CompareDepth(reference, raw, compare_function)
