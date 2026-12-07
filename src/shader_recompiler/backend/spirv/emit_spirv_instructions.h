@@ -116,6 +116,10 @@ Id EmitBufferAtomicOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address
 Id EmitBufferAtomicOr64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicXor32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicXor64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicRSub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicMaskOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id mask, Id value);
+Id EmitBufferAtomicRSub64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
+Id EmitBufferAtomicMaskOr64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id mask, Id value);
 Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicSwap64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
 Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
@@ -183,6 +187,10 @@ Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset, Id limit);
 Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset, Id limit);
 Id EmitSharedAtomicISub32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicRSub32(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicMaskOr32(EmitContext& ctx, Id offset, Id mask, Id value);
+Id EmitSharedAtomicRSub64(EmitContext& ctx, Id offset, Id value);
+Id EmitSharedAtomicMaskOr64(EmitContext& ctx, Id offset, Id mask, Id value);
 Id EmitSharedAtomicSwap32(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicSwap64(EmitContext& ctx, Id offset, Id value);
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value);
