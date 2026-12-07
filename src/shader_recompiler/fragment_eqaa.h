@@ -102,7 +102,7 @@ struct EqaaPixel {
     // cannot silently become fragment zero.
     std::optional<RawColor> Resolve(ColorFormat format) const {
         if (!Valid() || format == ColorFormat::None ||
-            !ValidColorFormat(format))
+            !ValidColorFormat(format) || IntegerColor(format))
             return std::nullopt;
         std::array<double, 4> total{};
         for (Raw c = 0; c < layout.coverage; ++c) {
