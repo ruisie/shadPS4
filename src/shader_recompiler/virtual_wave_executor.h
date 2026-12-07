@@ -178,11 +178,47 @@ enum class Op : std::uint8_t {
 inline constexpr Word NoPcLink = 128;
 
 // Single half-word instructions retain the other half of the destination.
-enum class Half16Function : Word { Shl, Shr, Sar, Min3, Max3, Med3 };
-constexpr bool Half16Ternary(Half16Function fn) { return fn >= Half16Function::Min3; }
+enum class Half16Function : Word {
+    Shl, Shr, Sar, Min3, Max3, Med3,
+    Add, Sub, SubReverse, Mul, Min, Max, Ldexp, Mad,
+    AddU, AddS, SubS, MadS,
+};
+constexpr bool Half16Ternary(Half16Function fn) {
+    return (fn >= Half16Function::Min3 && fn <= Half16Function::Med3) ||
+           fn == Half16Function::Mad || fn == Half16Function::MadS;
+}
+constexpr bool Half16Floating(Half16Function fn) {
+    return fn >= Half16Function::Min3 && fn <= Half16Function::Mad;
+}
+constexpr bool Half16FloatOperand(Half16Function fn, Word index) {
+    return Half16Floating(fn) && !(fn == Half16Function::Ldexp && index == 1);
+}
+constexpr Word Half16FunctionBits(Half16Function fn) {
+    const Word value = static_cast<Word>(fn);
+    return (value & 7u) | ((value >> 3u) << 24u);
+}
+constexpr Half16Function DecodeHalf16Function(Word flags) {
+    return static_cast<Half16Function>((flags & 7u) | (((flags >> 24u) & 3u) << 3u));
+}
 constexpr Word Half16DestinationHigh = 1u << 16;
 constexpr Word Half16Clamp = 1u << 23;
-constexpr Word Half16ControlLimit = 1u << 24;
+constexpr Word Half16ControlLimit = 1u << 26;
+
+constexpr bool Half16ControlValid(Word flags, Word third_source) {
+    const auto fn = DecodeHalf16Function(flags);
+    if (flags >= Half16ControlLimit || fn > Half16Function::MadS)
+        return false;
+    if (!Half16Ternary(fn) && (third_source || (flags & ((3u << 11) | (1u << 15) |
+                                                        (1u << 19) | (1u << 22)))))
+        return false;
+    if (!Half16Floating(fn) && (flags & ((15u << 3) | (63u << 17))))
+        return false;
+    if (fn <= Half16Function::Sar && (flags & Half16Clamp))
+        return false;
+    if (fn == Half16Function::Ldexp && (flags & ((1u << 18) | (1u << 21))))
+        return false;
+    return true;
+}
 
 // VOP3P integer arithmetic has two independent 16-bit results. Do
 // not share overflow, shift or sign state between the halves.
@@ -1391,16 +1427,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     }
     case Op::Half16Alu: {
         const Word flags = static_cast<Word>(i.imm);
-        const auto fn = static_cast<Half16Function>(flags & 7u);
+        const auto fn = DecodeHalf16Function(flags);
         const Word mode = (flags >> 3) & 15u;
         const bool ternary = Half16Ternary(fn);
         const Word count = ternary ? 3 : 2;
         const Word destination_shift = flags & Half16DestinationHigh ? 16 : 0;
         const bool clamp = flags & Half16Clamp;
         const std::array source{i.a, i.b, static_cast<Word>(i.imm >> 32)};
-        if (flags >= Half16ControlLimit || fn > Half16Function::Med3 || !vr(i.dst) ||
-            (!ternary && (source[2] || mode || clamp || (flags & ((3u << 11) |
-                (1u << 15) | (63u << 17))))))
+        if (!Half16ControlValid(flags, source[2]) || !vr(i.dst))
             return Status::InvalidProgram;
         std::array<OperandKind, 3> kinds{};
         for (Word k = 0; k < count; ++k) {
@@ -1423,7 +1457,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             for (Word k = 0; k < count; ++k) {
                 const Word selector = (flags >> (13 + k)) & 1u;
                 Word half = (ReadOperand(s, kinds[k], source[k], lane) >> (16 * selector)) & 65535u;
-                if (ternary) {
+                if (Half16FloatOperand(fn, k)) {
                     if (flags & (1u << (17 + k)))
                         half &= 0x7fffu;
                     if (flags & (1u << (20 + k)))
@@ -1436,10 +1470,32 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 operands[k] = half;
             }
             Word result{};
-            if (!ternary) {
-                const auto shift = fn == Half16Function::Shl ? PackedInteger16::Shl :
-                    fn == Half16Function::Shr ? PackedInteger16::Shr : PackedInteger16::Sar;
-                result = EvalPackedInteger16(shift, operands[0], operands[1], 0, false);
+            if (!Half16Floating(fn)) {
+                const auto integer = fn == Half16Function::Shl ? PackedInteger16::Shl :
+                    fn == Half16Function::Shr ? PackedInteger16::Shr :
+                    fn == Half16Function::Sar ? PackedInteger16::Sar :
+                    fn == Half16Function::AddU ? PackedInteger16::AddU :
+                    fn == Half16Function::AddS ? PackedInteger16::AddS :
+                    fn == Half16Function::SubS ? PackedInteger16::SubS : PackedInteger16::MadS;
+                result = EvalPackedInteger16(integer, operands[0], operands[1], operands[2], clamp);
+            } else if (fn >= Half16Function::Add) {
+                if (fn == Half16Function::Ldexp) {
+                    result = Float16::Ldexp(operands[0], operands[1], mode);
+                } else if (fn == Half16Function::Mad) {
+                    if (!Float16::UnambiguousMad(operands[0], operands[1], operands[2], mode, result))
+                        return Status::UndefinedInput;
+                } else {
+                    const auto function = fn == Half16Function::Add ? Float16::Function::Add :
+                        fn == Half16Function::Sub ? Float16::Function::Sub :
+                        fn == Half16Function::SubReverse ? Float16::Function::SubReverse :
+                        fn == Half16Function::Mul ? Float16::Function::Mul :
+                        fn == Half16Function::Min ? Float16::Function::Min : Float16::Function::Max;
+                    if (!Float16::Admissible(function, operands[0], operands[1], mode))
+                        return Status::UndefinedInput;
+                    result = Float16::Evaluate(function, operands[0], operands[1], mode);
+                }
+                if (clamp)
+                    result = result & Float16::Sign ? 0 : std::min(result, 0x3c00u);
             } else {
                 const auto key = [](Word half) {
                     return half & Float16::Sign ? half ^ 65535u : half | Float16::Sign;
