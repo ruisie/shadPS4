@@ -29,7 +29,8 @@ constexpr bool CanSwizzleRgba32f(std::uint16_t mapping) {
     return true;
 }
 
-inline bool SwizzleRgba32f(std::span<std::uint32_t> rgba, std::uint16_t mapping) {
+inline bool SwizzleRgba32f(std::span<std::uint32_t> rgba, std::uint16_t mapping,
+                           bool integer = false) {
     if (rgba.size() % 4 != 0 || !CanSwizzleRgba32f(mapping))
         return false;
     if (mapping == 0x7654u)
@@ -39,7 +40,7 @@ inline bool SwizzleRgba32f(std::span<std::uint32_t> rgba, std::uint16_t mapping)
         selectors[component] = (mapping >> (component * 4)) & 15u;
     for (std::size_t offset = 0; offset < rgba.size(); offset += 4) {
         const std::array<std::uint32_t, 8> source{0,
-                                                  std::bit_cast<std::uint32_t>(1.0f),
+                                                  integer ? 1u : std::bit_cast<std::uint32_t>(1.0f),
                                                   0,
                                                   0,
                                                   rgba[offset],
@@ -79,6 +80,8 @@ enum class ComponentEncoding : std::uint8_t {
     Float32,
     UnsignedFloat,
     SharedExponent,
+    Uint,
+    Sint,
 };
 
 struct TexelField {
@@ -91,6 +94,22 @@ struct LinearFormat {
     unsigned bytes{};
     std::array<TexelField, 4> fields{};
 
+    constexpr bool Integer() const {
+        for (const auto& field : fields) {
+            if (field.width)
+                return field.encoding == ComponentEncoding::Uint ||
+                       field.encoding == ComponentEncoding::Sint;
+        }
+        return false;
+    }
+
+    constexpr unsigned Components() const {
+        unsigned count = 0;
+        for (const auto& field : fields)
+            count += field.width != 0;
+        return count;
+    }
+
     constexpr bool Valid() const {
         // The renderer uses 16-byte-aligned transfer regions. All currently
         // admitted formats have a texel size dividing that alignment.
@@ -98,11 +117,15 @@ struct LinearFormat {
             return false;
         bool any = false;
         bool shared = false;
+        const bool integer = Integer();
         for (unsigned c = 0; c < fields.size(); ++c) {
             const auto& f = fields[c];
             if (!f.width)
                 continue;
             any = true;
+            if (integer != (f.encoding == ComponentEncoding::Uint ||
+                            f.encoding == ComponentEncoding::Sint))
+                return false;
             if (f.width > 32 || f.offset >= bytes * 8 || f.width > bytes * 8 - f.offset)
                 return false;
             switch (f.encoding) {
@@ -121,6 +144,10 @@ struct LinearFormat {
             case ComponentEncoding::Float32:
                 if (f.width != 32)
                     return false;
+                break;
+            case ComponentEncoding::Uint:
+            case ComponentEncoding::Sint:
+                // The canonical register value is exactly one dword.
                 break;
             case ComponentEncoding::UnsignedFloat:
                 if (f.width != 10 && f.width != 11)
@@ -181,6 +208,12 @@ constexpr LinearFormat A2B10G10R10Unorm{
 constexpr LinearFormat A2B10G10R10Snorm{
     4, {{{0, 10, ComponentEncoding::Snorm}, {10, 10, ComponentEncoding::Snorm},
          {20, 10, ComponentEncoding::Snorm}, {30, 2, ComponentEncoding::Snorm}}}};
+constexpr LinearFormat A2B10G10R10Uint{
+    4, {{{0, 10, ComponentEncoding::Uint}, {10, 10, ComponentEncoding::Uint},
+         {20, 10, ComponentEncoding::Uint}, {30, 2, ComponentEncoding::Uint}}}};
+constexpr LinearFormat A2B10G10R10Sint{
+    4, {{{0, 10, ComponentEncoding::Sint}, {10, 10, ComponentEncoding::Sint},
+         {20, 10, ComponentEncoding::Sint}, {30, 2, ComponentEncoding::Sint}}}};
 constexpr LinearFormat B10G11R11Float{
     4, {{{0, 11, ComponentEncoding::UnsignedFloat}, {11, 11, ComponentEncoding::UnsignedFloat},
          {22, 10, ComponentEncoding::UnsignedFloat}, {}}}};
@@ -215,6 +248,14 @@ inline std::uint32_t DecodeField(std::span<const std::uint8_t> texel, const Texe
     case ComponentEncoding::Float32:
         // No floating-point arithmetic: preserve payloads and signed zero.
         return raw;
+    case ComponentEncoding::Uint:
+        return raw;
+    case ComponentEncoding::Sint: {
+        if (field.width == 32)
+            return raw;
+        const std::uint32_t sign = 1u << (field.width - 1);
+        return (raw ^ sign) - sign;
+    }
     case ComponentEncoding::UnsignedFloat:
         // The five exponent bits have binary16's bias. Extend the fraction
         // without rounding; this also preserves zero, infinity and NaN.
@@ -237,12 +278,74 @@ inline bool DecodeLinearImage(const LinearFormat& format, unsigned width, unsign
     const std::uint64_t count = std::uint64_t{width} * height;
     if (bytes.size() != count * format.bytes || output.size() != count * 4)
         return false;
+    const auto one = format.Integer() ? 1u : 0x3f800000u;
     for (std::size_t pixel = 0; pixel < count; ++pixel) {
         const auto texel = bytes.subspan(pixel * format.bytes, format.bytes);
         for (unsigned c = 0; c < 4; ++c) {
             const auto& field = format.fields[c];
             output[pixel * 4 + c] = field.width ? DecodeField(texel, field)
-                                               : (c == 3 ? 0x3f800000u : 0u);
+                                               : (c == 3 ? one : 0u);
+        }
+    }
+    return true;
+}
+
+// Integer image stores are admitted only if every component fits the
+// destination field exactly. Conversion of an out-of-range VGPR is a
+// separate guest semantics problem: do not silently truncate or saturate.
+constexpr bool IntegerFieldFits(std::uint32_t value, const TexelField& field) {
+    if (!field.width)
+        return true;
+    if (field.width == 32)
+        return field.encoding == ComponentEncoding::Uint ||
+               field.encoding == ComponentEncoding::Sint;
+    if (field.encoding == ComponentEncoding::Uint)
+        return value < (1u << field.width);
+    if (field.encoding == ComponentEncoding::Sint) {
+        const auto raw = value & ((1u << field.width) - 1);
+        const auto sign = 1u << (field.width - 1);
+        return ((raw ^ sign) - sign) == value;
+    }
+    return false;
+}
+
+inline void InsertIntegerField(std::span<std::uint8_t> texel, const TexelField& field,
+                               std::uint32_t value) {
+    // Called only after the complete format and image have been validated.
+    // Byte-by-byte insertion also handles fields crossing a byte boundary.
+    for (unsigned bit = 0; bit < field.width; ++bit) {
+        const unsigned position = field.offset + bit;
+        const unsigned mask = 1u << (position % 8);
+        const unsigned raw = (value >> bit) & 1u;
+        texel[position / 8] = static_cast<std::uint8_t>(
+            (texel[position / 8] & ~mask) | (raw ? mask : 0u));
+    }
+}
+
+inline bool EncodeLinearIntegerImage(const LinearFormat& format, unsigned width, unsigned height,
+                                     std::span<const std::uint32_t> source,
+                                     std::span<std::uint8_t> bytes) {
+    if (!format.Valid() || !format.Integer() || !width || !height ||
+        width > 16384 || height > 16384)
+        return false;
+    const std::uint64_t count = std::uint64_t{width} * height;
+    if (source.size() != count * 4 || bytes.size() != count * format.bytes)
+        return false;
+    // Check the entire image before altering the output span. A renderer
+    // transaction can therefore reject a single out-of-range lane without
+    // publishing a partially encoded image.
+    for (std::size_t pixel = 0; pixel < count; ++pixel) {
+        for (unsigned c = 0; c < format.fields.size(); ++c)
+            if (!IntegerFieldFits(source[pixel * 4 + c], format.fields[c]))
+                return false;
+    }
+    for (std::size_t pixel = 0; pixel < count; ++pixel) {
+        const auto texel = bytes.subspan(pixel * format.bytes, format.bytes);
+        std::ranges::fill(texel, std::uint8_t{0});
+        for (unsigned c = 0; c < format.fields.size(); ++c) {
+            const auto& field = format.fields[c];
+            if (field.width)
+                InsertIntegerField(texel, field, source[pixel * 4 + c]);
         }
     }
     return true;
