@@ -296,6 +296,84 @@ static void TestEqaaMapTransport() {
     assert(!encoding.RequiredBytes(1,1,7));
 }
 
+static void TestEqaaPlaneTransfer() {
+    constexpr Raw sentinel=0xfeedfaceu;
+    const auto bits=[](float f){return std::bit_cast<Raw>(f);};
+    for(Raw width:{1u,3u,5u})for(Raw height:{1u,2u,4u}) {
+        for(Raw slots:{1u,2u,4u,8u,16u}) {
+            for(Raw components:{2u,4u}) {
+                const std::size_t slot_stride=components+2;
+                const std::size_t pixel_stride=slots*slot_stride+1;
+                const std::size_t row_pitch=width*pixel_stride+3;
+                const EqaaPlaneTransfer transfer{width,height,slots,components,
+                                                  row_pitch,pixel_stride,slot_stride};
+                const auto required=transfer.RequiredWords();
+                assert(required&&*required==transfer.Offset(width-1,height-1,slots-1)+components);
+                std::vector<Raw> words(height*row_pitch+7,sentinel);
+                std::vector<bool> touched(words.size());
+                for(Raw y=0;y<height;++y)for(Raw x=0;x<width;++x)
+                    for(Raw slot=0;slot<slots;++slot)
+                        for(Raw c=0;c<components;++c)
+                            touched[transfer.Offset(x,y,slot)+c]=true;
+                if(components==4) {
+                    std::vector<RawColor> values(transfer.SlotCount());
+                    for(Raw k=0;k<values.size();++k)
+                        values[k]={k&255u,(k+1)&255u,(k+2)&255u,255};
+                    assert(ExportEqaaColor(transfer,values,words,ColorFormat::Unorm8));
+                    assert(ImportEqaaColor(transfer,words,ColorFormat::Unorm8)==values);
+                    const auto original=words;
+                    values.back()[3]=256;
+                    assert(!ExportEqaaColor(transfer,values,words,ColorFormat::Unorm8));
+                    assert(words==original);
+                    assert(!ImportEqaaDepth(transfer,words,DepthFormat::Float32));
+                    assert(!ImportEqaaColor(transfer,std::span{words}.first(*required-1),
+                                            ColorFormat::Unorm8));
+                    auto invalid=words;
+                    invalid[*required-1]=256;
+                    assert(!ImportEqaaColor(transfer,invalid,ColorFormat::Unorm8));
+                } else {
+                    std::vector<EqaaAnchor> values(transfer.SlotCount());
+                    for(Raw k=0;k<values.size();++k)
+                        values[k]={bits(float(k)/float(values.size())),std::uint8_t(k)};
+                    assert(ExportEqaaDepth(transfer,values,words,DepthFormat::Float32));
+                    assert(ImportEqaaDepth(transfer,words,DepthFormat::Float32)==values);
+                    const auto original=words;
+                    values.back().depth=0x7fc00000u;
+                    assert(!ExportEqaaDepth(transfer,values,words,DepthFormat::Float32));
+                    assert(words==original);
+                    assert(!ImportEqaaColor(transfer,words,ColorFormat::Float32));
+                    auto invalid=words;
+                    invalid[*required-1]=256;
+                    assert(!ImportEqaaDepth(transfer,invalid,DepthFormat::Float32));
+                }
+                for(std::size_t k=0;k<words.size();++k)
+                    if(!touched[k])assert(words[k]==sentinel);
+                auto invalid=transfer;
+                invalid.slot_stride=components-1;assert(!invalid.RequiredWords());
+                invalid=transfer;invalid.pixel_stride=1;assert(!invalid.RequiredWords());
+                invalid=transfer;invalid.row_pitch=1;assert(!invalid.RequiredWords());
+                invalid=transfer;invalid.slots=3;assert(!invalid.RequiredWords());
+            }
+        }
+    }
+    const EqaaPlaneTransfer huge{1,2,1,4,std::numeric_limits<std::size_t>::max(),4,4};
+    assert(!huge.RequiredWords());
+    const EqaaPlaneTransfer color{1,1,1,4,4,4,4};
+    const std::array<RawColor,1> packed{{{1023,1023,1023,3}}};
+    std::array<Raw,4> words{};
+    assert(ExportEqaaColor(color,packed,words,ColorFormat::Unorm1010102));
+    assert(ImportEqaaColor(color,words,ColorFormat::Unorm1010102));
+    words[3]=4;
+    assert(!ImportEqaaColor(color,words,ColorFormat::Unorm1010102));
+    const EqaaPlaneTransfer depth{1,1,1,2,2,2,2};
+    const std::array<EqaaAnchor,1> anchors{{{65536,1}}};
+    assert(!ExportEqaaDepth(depth,anchors,words,DepthFormat::Unorm16));
+    words[0]=65535;words[1]=255;
+    assert(ImportEqaaDepth(depth,words,DepthFormat::Unorm16));
+    words[0]=65536;
+    assert(!ImportEqaaDepth(depth,words,DepthFormat::Unorm16));
+}
+
 static void TestEqaaPhysicalReplay() {
     const auto bits=[](float f){return std::bit_cast<Raw>(f);};
     MergerState state;
@@ -418,6 +496,7 @@ static void TestEqaaPhysicalReplay() {
 int main() {
     TestEqaaMapTransport();
     TestEqaaPhysicalReplay();
+    TestEqaaPlaneTransfer();
     TestIntegerAttachments();
     TestColorAttachmentLayouts();
     TestEqaaMapping();
