@@ -106,6 +106,16 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_MOV(inst);
         case Opcode::S_MOV_B64:
             return S_MOV_B64(inst);
+        case Opcode::S_CMOV_B32: {
+            const IR::U32 src{GetSrc(inst.src[0])}, old{GetSrc(inst.dst[0])};
+            SetDst(inst.dst[0], IR::U32{ir.Select(ir.GetScc(),src,old)});
+            return;
+        }
+        case Opcode::S_CMOV_B64: {
+            const IR::U64 src{GetSrc64(inst.src[0])}, old{GetSrc64(inst.dst[0])};
+            SetDst64(inst.dst[0], IR::U64{ir.Select(ir.GetScc(),src,old)});
+            return;
+        }
         case Opcode::S_NOT_B64:
             return S_NOT_B64(inst);
         case Opcode::S_WQM_B32:
