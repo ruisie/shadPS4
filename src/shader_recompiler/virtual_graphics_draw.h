@@ -740,7 +740,7 @@ struct CpuDrawBackend {
         std::vector<Virtual::RawBufferView> views;
         for (const auto& b : resources.bindings)
             views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr,
-                             b.kind, b.scalar_readable});
+                             b.kind, b.scalar_readable, 0, b.read_only});
         const auto status = state.Run(code, budget, std::span{views});
         if (status != Virtual::Status::Halted || !resources.AcceptOutput(storage, factors))
             return std::nullopt;
