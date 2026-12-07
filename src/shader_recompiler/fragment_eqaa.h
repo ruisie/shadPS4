@@ -3,6 +3,7 @@
 #pragma once
 
 #include <utility>
+#include <limits>
 #include "shader_recompiler/fragment_merger.h"
 
 namespace Shader::Fragment {
@@ -65,6 +66,106 @@ inline bool ValidEqaaMap(const EqaaMap& map, Raw coverage, Raw slots) {
             return false;
     return true;
 }
+
+// Encode the same explicit map format used for capture import. The
+// undefined code is never inferred from the entry width or slot count.
+inline std::optional<std::uint64_t> EncodeEqaaMap(const EqaaMap& map, Raw coverage, Raw slots,
+    Raw entry_bits, std::optional<Raw> undefined_code = std::nullopt) {
+    if (!ValidEqaaMap(map, coverage, slots) || !entry_bits || entry_bits > 4 ||
+        coverage * entry_bits > 64 || slots > (1u << entry_bits) ||
+        (undefined_code && (*undefined_code < slots || *undefined_code >= (1u << entry_bits))))
+        return std::nullopt;
+    std::uint64_t packed = 0;
+    for (Raw c = 0; c < coverage; ++c) {
+        Raw code = map[c];
+        if (code == UndefinedEqaaSlot) {
+            if (!undefined_code)
+                return std::nullopt;
+            code = *undefined_code;
+        }
+        packed |= std::uint64_t{code} << (c * entry_bits);
+    }
+    return packed;
+}
+
+struct EqaaMapEncoding {
+    Raw coverage{}, slots{}, bits{};
+    std::optional<Raw> undefined_code;
+
+    bool Valid() const {
+        return coverage && coverage <= 16 && !(coverage & (coverage - 1)) &&
+               slots && slots <= coverage && !(slots & (slots - 1)) &&
+               bits && bits <= 4 && coverage * bits <= 64 && slots <= (1u << bits) &&
+               (!undefined_code || (*undefined_code >= slots && *undefined_code < (1u << bits)));
+    }
+    Raw Bytes() const { return (coverage * bits + 7u) / 8u; }
+
+    // Captured rows can include padding bytes or a larger hardware pitch.
+    // The caller supplies a verified linear row layout, not a tiled FMASK
+    // address. Preserve all padding, including unused high bits.
+    std::optional<std::size_t> RequiredBytes(Raw width, Raw height, std::size_t pitch) const {
+        if (!Valid() || !width || !height || width > std::numeric_limits<std::size_t>::max() / Bytes())
+            return std::nullopt;
+        const std::size_t row = std::size_t{width} * Bytes();
+        if (pitch < row || std::size_t{height - 1} >
+            (std::numeric_limits<std::size_t>::max() - row) / pitch)
+            return std::nullopt;
+        return std::size_t{height - 1} * pitch + row;
+    }
+
+    std::optional<std::vector<EqaaMap>> DecodeRows(std::span<const std::uint8_t> source,
+        Raw width, Raw height, std::size_t pitch) const {
+        const auto required = RequiredBytes(width, height, pitch);
+        if (!required || *required > source.size() ||
+            std::uint64_t{width} * height > 4194304u / coverage)
+            return std::nullopt;
+        std::vector<EqaaMap> result;
+        result.reserve(std::size_t{width} * height);
+        for (Raw y = 0; y < height; ++y) {
+            for (Raw x = 0; x < width; ++x) {
+                const auto offset = std::size_t{y} * pitch + std::size_t{x} * Bytes();
+                std::uint64_t packed = 0;
+                for (Raw byte = 0; byte < Bytes(); ++byte)
+                    packed |= std::uint64_t{source[offset + byte]} << (8u * byte);
+                auto map = DecodeEqaaMap(packed, coverage, slots, bits, undefined_code);
+                if (!map)
+                    return std::nullopt;
+                result.push_back(*map);
+            }
+        }
+        return result;
+    }
+
+    bool EncodeRows(std::span<const EqaaMap> maps, std::span<std::uint8_t> destination,
+                    Raw width, Raw height, std::size_t pitch) const {
+        const auto required = RequiredBytes(width, height, pitch);
+        if (!required || *required > destination.size() ||
+            std::uint64_t{width} * height != maps.size() ||
+            maps.size() > 4194304u / coverage)
+            return false;
+        std::vector<std::uint64_t> packed;
+        packed.reserve(maps.size());
+        for (const auto& map : maps) {
+            const auto value = EncodeEqaaMap(map, coverage, slots, bits, undefined_code);
+            if (!value)
+                return false;
+            packed.push_back(*value);
+        }
+        const Raw remainder = (coverage * bits) & 7u;
+        for (Raw y = 0; y < height; ++y) {
+            for (Raw x = 0; x < width; ++x) {
+                const auto offset = std::size_t{y} * pitch + std::size_t{x} * Bytes();
+                const auto value = packed[std::size_t{y} * width + x];
+                for (Raw byte = 0; byte < Bytes(); ++byte) {
+                    const Raw mask = byte + 1 == Bytes() && remainder ? (1u << remainder) - 1u : 255u;
+                    destination[offset + byte] = static_cast<std::uint8_t>(
+                        (destination[offset + byte] & ~mask) | ((value >> (8u * byte)) & mask));
+                }
+            }
+        }
+        return true;
+    }
+};
 
 struct EqaaAnchor {
     Raw depth{};
@@ -246,9 +347,6 @@ struct EqaaFrame {
                         return false;
         }
         for (const auto& anchor : depth.storage) {
-            SampleState value{};
-            value.depth = anchor.depth;
-            value.stencil = anchor.stencil;
             if (state.depth_format == DepthFormat::Unorm16 && anchor.depth > 65535u)
                 return false;
             if (state.depth_format == DepthFormat::Float32 &&
@@ -326,6 +424,7 @@ struct EqaaReplayResult {
 };
 
 inline constexpr std::uint64_t MaxEqaaReplayBytes = 512ull * 1024 * 1024;
+inline constexpr std::uint64_t MaxEqaaEpochSamples = 16777216;
 
 // Preflight memory and work before allocating a draw-private frame.
 // The caller can choose a lower limit, but never exceed the hard bound.
@@ -344,12 +443,12 @@ inline bool EqaaReplayFits(const EqaaFrame& frame, std::uint64_t limit = MaxEqaa
     // Expanded logical frame and a backend transactional scratch copy.
     if (!consume(std::uint64_t{*pixels} * frame.coverage, sizeof(SampleState), 2))
         return false;
-    if (!consume(frame.depth.maps.size(), sizeof(EqaaMap), 2) ||
-        !consume(frame.depth.storage.size(), sizeof(EqaaAnchor), 2))
+    if (!consume(frame.depth.maps.size(), sizeof(EqaaMap), 3) ||
+        !consume(frame.depth.storage.size(), sizeof(EqaaAnchor), 3))
         return false;
     for (const auto& plane : frame.colors)
-        if (!consume(plane.maps.size(), sizeof(EqaaMap), 2) ||
-            !consume(plane.storage.size(), sizeof(RawColor), 2))
+        if (!consume(plane.maps.size(), sizeof(EqaaMap), 3) ||
+            !consume(plane.storage.size(), sizeof(RawColor), 3))
             return false;
     return true;
 }
@@ -450,7 +549,8 @@ EqaaReplayResult ReplayEqaa(const MergerState& state, EqaaFrame& frame,
     if (!pixels || !frame.Valid(state) || state.schedule != Schedule::Late)
         return {EqaaReplayStatus::InvalidFrame};
     if (!EqaaReplayFits(frame, max_bytes) || events.size() > EqaaFrame::MaxLogicalSamples ||
-        epochs.size() > EqaaFrame::MaxLogicalSamples)
+        epochs.size() > EqaaFrame::MaxLogicalSamples ||
+        epochs.size() > MaxEqaaEpochSamples / (std::uint64_t{*pixels} * frame.coverage))
         return {EqaaReplayStatus::CapacityExceeded};
     std::size_t cursor = 0;
     std::uint64_t last = 0;
