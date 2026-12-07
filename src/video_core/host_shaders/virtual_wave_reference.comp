@@ -56,6 +56,7 @@ const uint FORMATTED_BUFFER_READ = 80u;
 const uint CHECK_SGPR_PAIR = 81u;
 const uint PACKED_FLOAT16_ALU = 82u;
 const uint PACKED_INTEGER16_ALU = 83u;
+const uint FLOAT32_DIVIDE = 84u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -1177,6 +1178,84 @@ uint fp16_to_fp32(uint half_bits) {
 }
 const uint FP_MIN=18u, FP_MAX=19u, FP_FRACT=20u, FP_FREXP_EXP=21u, FP_FREXP_MANT=22u;
 const uint FP_LDEXP=23u, FP_FLOOR_I32=24u, FP_RPI_I32=25u, FP_OFFSET_I4=26u;
+const uint FP_RCP=27u, FP_SQRT=28u, FP_RSQ=29u;
+
+uint fp_divide(uint numerator,uint denominator,uint mode) {
+    numerator=fp_flush(numerator,mode);denominator=fp_flush(denominator,mode);
+    uint ns,ds;int ne,de;
+    fp_normalize(numerator,ns,ne);fp_normalize(denominator,ds,de);
+    uint sign_bit=(numerator^denominator)&0x80000000u;
+    if(ds==0u)return sign_bit|0x7f800000u;
+    if(ns==0u)return sign_bit;
+    int exp=ne-de+127;
+    if(ns<ds){ns<<=1u;--exp;}
+    uint q=0u;
+    for(uint bit=0u;bit<27u;++bit) {
+        q<<=1u;
+        if(ns>=ds){ns-=ds;q|=1u;}
+        if(bit!=26u)ns<<=1u;
+    }
+    return fp_round(sign_bit,exp,q|uint(ns!=0u),mode);
+}
+uint fp_sqrt(uint input_value,uint mode) {
+    input_value=fp_flush(input_value,mode);
+    if((input_value&0x7fffffffu)==0u||input_value==0x7f800000u)return input_value;
+    uint sig;int biased;fp_normalize(input_value,sig,biased);
+    int exp=biased-127;
+    uint odd=uint(exp)&1u;
+    uvec2 radicand=fp_shl64(uvec2(sig,0u),29u+odd);
+    uint remainder=0u,root=0u;
+    for(uint bit=0u;bit<27u;++bit) {
+        remainder=(remainder<<2u)|(radicand.y>>20u);
+        radicand=fp_shl64(radicand,2u);
+        radicand.y&=0x003fffffu;
+        uint trial=(root<<2u)|1u;
+        root<<=1u;
+        if(remainder>=trial){remainder-=trial;root|=1u;}
+    }
+    return fp_round(0u,(exp-int(odd))/2+127,root|uint(remainder!=0u),mode);
+}
+bool fp_approximation(uint f) { return f>=FP_RCP&&f<=FP_RSQ; }
+bool fp_approximation_admissible(uint f,uint a,uint mode) {
+    a=fp_flush(a,mode);
+    if(f==FP_RCP) {
+        uint mag=a&0x7fffffffu,exp=(a>>23u)&255u;
+        return mag==0u||mag==0x7f800000u||(exp>=2u&&exp<=252u);
+    }
+    return (a&0x7fffffffu)==0u||a==0x7f800000u||(fp_finite(a)&&(a&0x80000000u)==0u);
+}
+uint fp_eval_approximation(uint f,uint a,uint mode) {
+    a=fp_flush(a,mode);
+    if(f==FP_RCP) {
+        if((a&0x7fffffffu)==0x7f800000u)return a&0x80000000u;
+        return fp_divide(0x3f800000u,a,mode);
+    }
+    uint root=fp_sqrt(a,mode);
+    if(f==FP_SQRT)return root;
+    return root==0x7f800000u?0u:fp_divide(0x3f800000u,root,mode);
+}
+bool fp_normal(uint x) {return fp_finite(x)&&(x&0x7f800000u)!=0u;}
+int fp_exponent(uint x) {return int((x>>23u)&255u);}
+bool fp_division_ordinary(uint d,uint n) {
+    int de=fp_exponent(d),ne=fp_exponent(n);
+    return fp_normal(d)&&fp_normal(n)&&de>=2&&de<=252&&ne>24&&ne-de>-96&&ne-de<96;
+}
+bool fp_division_fixup(uint quotient,uint denominator,uint numerator,out uint result) {
+    uint sign_bit=(denominator^numerator)&0x80000000u;
+    result=0u;
+    if(fp_normal(denominator)&&fp_normal(numerator)&&fp_normal(quotient)) {
+        int exp=fp_exponent(numerator)-fp_exponent(denominator)-
+                int((numerator&0x7fffffu)<(denominator&0x7fffffu));
+        if(exp>=-126&&exp<127){result=(quotient&0x7fffffffu)|sign_bit;return true;}
+    }
+    uint d=denominator&0x7fffffffu,n=numerator&0x7fffffffu,q=quotient&0x7fffffffu;
+    if(d>0x7f800000u||n>0x7f800000u||q>0x7f800000u||(d==0u&&n==0u)||
+       (d==0x7f800000u&&n==0x7f800000u)||(d!=0u&&d<0x00800000u)||
+       (n!=0u&&n<0x00800000u))return false;
+    if(d==0u||n==0x7f800000u){result=sign_bit|0x7f800000u;return true;}
+    if(d==0x7f800000u||n==0u){result=sign_bit;return true;}
+    return false;
+}
 
 uint fp_ordered_key(uint x) {
     return (x&0x80000000u)!=0u?~x:x^0x80000000u;
@@ -1209,13 +1288,14 @@ uint fp_modify_output(uint value,uint modifier,uint mode) {
     return value;
 }
 bool fp_valid_modifiers(uint f,uint modifiers) {
-    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP;
+    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP||fp_approximation(f);
     if(modifiers>127u||(modifiers!=0u&&!float_result))return false;
-    if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT)&&
+    if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT||fp_approximation(f))&&
        (modifiers&12u)!=0u)return false;
     return true;
 }
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
+    if(fp_approximation(f))return fp_approximation_admissible(f,a,mode);
     if((f>=7u&&f<=17u)||f==FP_OFFSET_I4)return true;
     if(f==FP_MIN||f==FP_MAX)return !fp_nan(a)&&!fp_nan(b);
     if(f==FP_LDEXP)return fp_finite(a);
@@ -1242,6 +1322,7 @@ uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     return fp_flush_output(fn==2u?a:fn==3u?c:b,mode);
 }
 uint fp_eval(uint f,uint a,uint b,uint mode) {
+    if(fp_approximation(f))return fp_eval_approximation(f,a,mode);
     if (f == F32_TO_F16) return fp32_to_fp16(a, mode & 3u);
     if (f == F16_TO_F32) return fp16_to_fp32(a);
     if (f == PACK_F16_RTZ) return fp32_to_fp16(a, 3u) | (fp32_to_fp16(b, 3u) << 16u);
@@ -1582,7 +1663,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
-        (floating ? f > (fp_compare ? 31u : FP_OFFSET_I4)
+        (floating ? f > (fp_compare ? 31u : FP_RSQ)
                   : (!compare && !(vector ? valid_vector_alu(f) : valid_scalar_alu(f)))) ||
         (compare && (f & 224u) != 0u) || (!vector && compare && (f & 16u) != 0u) ||
         (quad_mask && (b != 0u || kb != 0u)) ||
@@ -3055,6 +3136,40 @@ uint step_wave(uint w) {
         }
         break;
     }
+    case FLOAT32_DIVIDE: {
+        uint c=imm.x,control=imm.y,fn=control>>10u,mode=(control>>6u)&15u;
+        uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
+        if(dst>=256u||fn>2u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+           !valid_operand(kc,c,true))return INVALID;
+        if(empty_mask(exec_mask)) {
+            if(fn==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+            break;
+        }
+        if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
+           !defined_operand(base,kc,c,exec_mask)||(fn==1u&&words[base+VCC_DEFINED]!=3u))
+            return UNDEFINED_INPUT;
+        uint values[64];
+        for(uint lane=0u;lane<64u;++lane) {
+            if(!lane_set(exec_mask,lane))continue;
+            uint x=read_operand(base,ka,a,lane,exec_mask),
+                 y=read_operand(base,kb,b,lane,exec_mask),
+                 z=read_operand(base,kc,c,lane,exec_mask);
+            if(fn==0u) {
+                if(!fp_division_ordinary(y,z)||(x!=y&&x!=z))return UNDEFINED_INPUT;
+                values[lane]=x;
+            } else if(fn==2u) {
+                if(!fp_division_fixup(x,y,z,values[lane]))return UNDEFINED_INPUT;
+            } else {
+                if(lane_set(get_mask(base+VCC),lane)||!fp_finite(x)||!fp_finite(y)||!fp_finite(z))
+                    return UNDEFINED_INPUT;
+                values[lane]=fp_fma(x,y,z,mode);
+            }
+        }
+        for(uint lane=0u;lane<64u;++lane)
+            if(lane_set(exec_mask,lane))write_v(base,dst,lane,values[lane]);
+        if(fn==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+        break;
+    }
     case FLOAT_FMA: {
         uint c=imm.x,control=imm.y,mode=(control>>6u)&15u,fn=(control>>10u)&7u;
         uint modifiers=control>>13u;
@@ -4111,7 +4226,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     if ((floating ? !fp_valid_modifiers(f,imm.y) : imm.y != 0u) ||
         imm.x >= (floating ? 65536u : 4096u) ||
-        (floating ? f > FP_OFFSET_I4 : (!cmp && !valid_vector_alu(f))) ||
+        (floating ? f > FP_RSQ : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
@@ -4459,7 +4574,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 117u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 118u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
