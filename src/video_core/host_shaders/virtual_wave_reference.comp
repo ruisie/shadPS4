@@ -684,6 +684,7 @@ uint step_scalar_memory_read(uint base, uint dst, uint a, uint b, uvec2 imm) {
 }
 
 uint fp16_to_fp32(uint half_bits);
+uint fp32_to_fp16(uint bits, uint rounding);
 
 uint normalize_buffer_component(uint magnitude, uint maximum) {
     if (magnitude == 0u) return 0u;
@@ -730,6 +731,91 @@ uint read_formatted_buffer(uint first, uint address, uint channel, uint componen
     return normalize_buffer_component(magnitude, maximum) | (negative ? 0x80000000u : 0u);
 }
 
+bool formatted_store_supported(uint width, uint components, uint swizzle, bool typed) {
+    if (width != components) return false;
+    if (typed) return true;
+    for (uint channel = 0u; channel < components; ++channel)
+        if (((swizzle >> (channel * 3u)) & 7u) != 4u + channel) return false;
+    return true;
+}
+
+// Exact binary32 significand times the normalized-format maximum.
+// The product fits in 40 bits. Avoid requiring host shaderInt64.
+uint encode_normalized_magnitude(uint bits, uint maximum) {
+    if (bits >= 0x3f800000u) return maximum;
+    uint exponent = (bits >> 23u) & 255u;
+    if (exponent == 0u) return 0u;
+    uint shift = 150u - exponent;
+    if (shift >= 64u) return 0u;
+    uint hi, lo;
+    umulExtended((bits & 0x7fffffu) | 0x800000u, maximum, hi, lo);
+    uint quotient, remainder, halfway;
+    bool sticky = false;
+    if (shift < 32u) {
+        quotient = (lo >> shift) | (hi << (32u - shift));
+        remainder = lo & ((1u << shift) - 1u);
+        halfway = 1u << (shift - 1u);
+    } else if (shift == 32u) {
+        quotient = hi;
+        remainder = lo;
+        halfway = 0x80000000u;
+    } else {
+        uint upper_shift = shift - 32u;
+        quotient = hi >> upper_shift;
+        remainder = hi & ((1u << upper_shift) - 1u);
+        halfway = 1u << (upper_shift - 1u);
+        sticky = lo != 0u;
+    }
+    return quotient + uint(remainder > halfway ||
+                           (remainder == halfway && (sticky || (quotient & 1u) != 0u)));
+}
+
+bool encode_formatted_component(uint value, uint component_bytes, uint number, out uint encoded) {
+    if (component_bytes == 4u) {
+        encoded = value;
+        return true;
+    }
+    uint bits = component_bytes * 8u;
+    uint mask = (1u << bits) - 1u;
+    if (number == 4u) {
+        encoded = value & mask;
+        return encoded == value;
+    }
+    if (number == 5u) {
+        encoded = value & mask;
+        uint sign = 1u << (bits - 1u);
+        return ((encoded ^ sign) - sign) == value;
+    }
+    uint magnitude = value & 0x7fffffffu;
+    if (magnitude >= 0x7f800000u) return false;
+    if (number == 7u) {
+        encoded = fp32_to_fp16(value, 0u);
+        return (encoded & 0x7c00u) != 0x7c00u;
+    }
+    bool negative = (value & 0x80000000u) != 0u;
+    if (number == 0u && negative) {
+        encoded = 0u;
+        return true;
+    }
+    uint maximum = number == 0u ? mask : mask >> 1u;
+    uint quantized = encode_normalized_magnitude(magnitude, maximum);
+    encoded = (number == 1u && negative ? 0u - quantized : quantized) & mask;
+    return true;
+}
+
+void write_formatted_component(uint first, uint address, uint channel,
+                               uint component_bytes, uint value) {
+    uint at = address + channel * component_bytes;
+    uint target = buffer_data + first + at / 4u;
+    if (component_bytes == 4u) {
+        words[target] = value;
+        return;
+    }
+    uint mask = (1u << (component_bytes * 8u)) - 1u;
+    uint shift = (at & 3u) * 8u;
+    words[target] = (words[target] & ~(mask << shift)) | ((value & mask) << shift);
+}
+
 uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uvec2 imm) {
     bool scalar=op==SCALAR_BUFFER_READ,store=!scalar&&(imm.x&BUFFER_TRANSFER_STORE)!=0u;
     if (store) mask &= get_mask(base + EXPORT_LANES);
@@ -745,7 +831,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
        (scalar?(imm.y!=0u||imm.x>=64u||width==0u||width>16u||(width&(width-1u))!=0u||
                 dst>128u-width||(reg_offset&&a>=128u)):
                ((is_signed&&(!subword||store))||(subword&&transfer_width>2u)||
-                (formatted&&(store||subword))||!buffer_address_valid(imm,a)||
+                (formatted&&subword)||!buffer_address_valid(imm,a)||
                 dst>256u-width)))return INVALID;
     if(!scalar&&empty_mask(mask))return ADVANCED;
     for(uint k=0u;k<4u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
@@ -787,6 +873,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         if (component_bytes == 0u || (!typed && format_encoding != 0u) ||
             (number != 4u && number != 5u && !(number == 7u && component_bytes >= 2u) &&
              !(number <= 1u && component_bytes <= 2u))) return INVALID;
+        if (store && !formatted_store_supported(width, components, swizzle, typed)) return INVALID;
     }
     uint bytes = components * component_bytes;
     if ((imm.x & BUFFER_INDEXED) != 0u
@@ -820,10 +907,17 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
             continue;
         }
         for (uint k = 0u; k < width; ++k) {
-            values[lane * 4u + k] = store ? read_v(base, dst + k, lane) & value_mask
-                : formatted ? read_formatted_buffer(first, address, k, component_bytes,
-                                                    components, number, swizzle, typed)
-                            : words[buffer_data + first + address / 4u + k];
+            if (store && formatted) {
+                uint encoded;
+                if (!encode_formatted_component(read_v(base, dst + k, lane), component_bytes,
+                                                number, encoded)) return INVALID;
+                values[lane * 4u + k] = encoded;
+            } else {
+                values[lane * 4u + k] = store ? read_v(base, dst + k, lane) & value_mask
+                    : formatted ? read_formatted_buffer(first, address, k, component_bytes,
+                                                        components, number, swizzle, typed)
+                                : words[buffer_data + first + address / 4u + k];
+            }
         }
     }
     if(store)for(uint lane=0u;lane<64u;++lane) {
@@ -831,7 +925,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         for(uint other=0u;other<lane;++other) {
             if(!lane_set(mask,other))continue;
             for(uint k=0u;k<width;++k)for(uint j=0u;j<width;++j)
-                if (addresses[lane] + k * 4u == addresses[other] + j * 4u &&
+                if (addresses[lane] + k * component_bytes == addresses[other] + j * component_bytes &&
                     values[lane * 4u + k] != values[other * 4u + j])
                     return CONFLICTING_WRITES;
         }
@@ -846,7 +940,9 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
             continue;
         }
         for(uint k=0u;k<width;++k) {
-            if(store)words[target+k]=values[lane*4u+k];
+            if (store && formatted)
+                write_formatted_component(first, address, k, component_bytes, values[lane * 4u + k]);
+            else if(store)words[target+k]=values[lane*4u+k];
             else write_v(base,dst+k,lane,values[lane*4u+k]);
         }
     }
@@ -3990,7 +4086,7 @@ uint step_wave(uint w) {
         bool cmp=atom&&fn==1u,rtn=atom&&(payload&16u)!=0u;
         uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
         if(imm.y!=0u||a>256u-coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
-           (atom?(has_mip||payload>31u||fn>10u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
+           (atom?(has_mip||payload>31u||fn>12u):(payload!=1u&&payload!=3u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
         for (uint k = 0u; k < coords + uint(has_mip); ++k)
