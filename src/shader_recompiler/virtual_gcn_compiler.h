@@ -2365,7 +2365,6 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::V_RCP_F32:
-        case Opcode::V_RCP_IFLAG_F32:
         case Opcode::V_SQRT_F32:
         case Opcode::V_RSQ_F32:
         case Opcode::V_MIN_F32:
@@ -2380,8 +2379,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             using Fn = Float32::Function;
             Fn fn{};
             switch (inst.opcode) {
-            case Opcode::V_RCP_F32:
-            case Opcode::V_RCP_IFLAG_F32: fn = Fn::Reciprocal; break;
+            case Opcode::V_RCP_F32: fn = Fn::Reciprocal; break;
             case Opcode::V_SQRT_F32: fn = Fn::Sqrt; break;
             case Opcode::V_RSQ_F32: fn = Fn::ReciprocalSqrt; break;
             case Opcode::V_MIN_F32: fn = Fn::Min; break;
