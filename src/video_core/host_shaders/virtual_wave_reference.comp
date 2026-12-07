@@ -924,6 +924,43 @@ bool encode_formatted_component(uint value,uint component_bytes,uint number,
     return true;
 }
 
+// Image storage uses the same deterministic field conversion as typed
+// buffers. Canonicalize at instruction time, not at final writeback, so
+// a subsequent load/alias sees the physical format's rounded value.
+bool storage_image_format(uint descriptor_word1, out uint component_bytes,
+                          out uint components, out uint number) {
+    uint data = (descriptor_word1 >> 20u) & 63u;
+    number = (descriptor_word1 >> 26u) & 15u;
+    component_bytes = 0u;
+    components = 0u;
+    switch (data) {
+    case 1u: component_bytes = 1u; components = 1u; break;
+    case 2u: component_bytes = 2u; components = 1u; break;
+    case 3u: component_bytes = 1u; components = 2u; break;
+    case 5u: component_bytes = 2u; components = 2u; break;
+    case 10u: component_bytes = 1u; components = 4u; break;
+    case 12u: component_bytes = 2u; components = 4u; break;
+    default: return false;
+    }
+    return number == 0u || (number == 7u && component_bytes == 2u);
+}
+
+bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
+                                uint components, uint number) {
+    if (mask != (1u << components) - 1u) return false;
+    uvec4 converted = values;
+    for (uint channel = 0u; channel < components; ++channel) {
+        uint encoded;
+        if (!encode_formatted_component(values[channel], component_bytes, number, 0u,
+                                         channel, encoded))
+            return false;
+        converted[channel] = number == 7u ? fp16_to_fp32(encoded) :
+            normalize_buffer_component(encoded, formatted_field_mask(component_bytes * 8u));
+    }
+    values = converted;
+    return true;
+}
+
 void write_formatted_component(uint first, uint address, uint channel,
                                uint component_bytes, uint packed_format,uint value) {
     if(packed_format!=0u) {
@@ -4683,6 +4720,10 @@ uint step_wave(uint w) {
         uint first, count;
         uint binding_header;
         if (!find_image_storage(base, b, true, first, count, binding_header)) return missing_resource();
+        uint component_bytes, components, number;
+        bool converted_format = storage_image_format(words[base + SGPR + b + 1u],
+                                                      component_bytes, components, number);
+        if (converted_format && atom) return INVALID;
         uint start = buffer_data + first;
         ImageSnapshotLayout image_layout;
         if (!read_image_layout(start, count, image_layout) ||
@@ -4713,6 +4754,8 @@ uint step_wave(uint w) {
             coordinates[lane] = uvec4(mip, x, y, layer);
             values[lane]=uvec4(0);
             for(uint k=0u;k<n;++k)values[lane][k]=read_v(base,dst+k,lane);
+            if (converted_format && !canonicalize_storage_image(values[lane], payload,
+                    component_bytes, components, number)) return UNDEFINED_INPUT;
             if(atom&&!float_atomic_admissible(fn,words[offsets[lane]],values[lane].x))
                 return UNDEFINED_INPUT;
             if(!atom)for(uint other=0u;other<lane;++other)
