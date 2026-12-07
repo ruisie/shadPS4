@@ -70,6 +70,69 @@ int main() {
         }
     }
 
+    // Independent rational comparison against all ordered finite binary16
+    // encodings. A product/square of binary16 values (or their adjacent
+    // midpoints) is exactly representable in binary64. Thus no host sqrt
+    // or reciprocal rounding is used to determine the expected result.
+    for (Word h = 0; h <= 65535u; ++h) {
+        for (Word mode = 0; mode < 16; ++mode) {
+            const Word sign = h & Sign;
+            const Word magnitude = h & ~Sign;
+            const bool flushed = !(mode & 4u) && magnitude < Hidden;
+            const Word effective = flushed ? 0 : magnitude;
+            for (auto fn : {UnaryFunction::Reciprocal, UnaryFunction::Sqrt}) {
+                const bool admissible = magnitude <= Infinity &&
+                    (fn == UnaryFunction::Reciprocal || !sign || !effective);
+                assert(UnaryAdmissible(fn,h,mode)==admissible);
+                if (!admissible)
+                    continue;
+                Word expected = sign;
+                if (effective == 0) {
+                    if (fn == UnaryFunction::Reciprocal)
+                        expected |= Infinity;
+                } else if (effective == Infinity) {
+                    if (fn == UnaryFunction::Sqrt)
+                        expected |= Infinity;
+                } else {
+                    const double input = finite[effective];
+                    // Return negative if candidate < exact magnitude,
+                    // positive if candidate > exact magnitude, zero for equality.
+                    const auto relation = [&](double candidate) {
+                        const double lhs = fn == UnaryFunction::Reciprocal ?
+                            candidate * input : candidate * candidate;
+                        const double rhs = fn == UnaryFunction::Reciprocal ? 1.0 : input;
+                        return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+                    };
+                    const auto upper = std::lower_bound(finite.begin(),finite.end(),0.0,
+                        [&](double candidate,double) { return relation(candidate)<0; });
+                    const Word ceil = static_cast<Word>(upper-finite.begin());
+                    const bool exact = upper!=finite.end() && relation(*upper)==0;
+                    const Word floor = exact ? ceil : ceil-1;
+                    Word result = floor;
+                    if (!exact) {
+                        const double low = finite[floor];
+                        // Virtual next binade encodes overflow threshold
+                        // for round-to-nearest. Directed modes select the
+                        // representable endpoint or infinity directly.
+                        const double high = ceil==Infinity ? 65536.0 : finite[ceil];
+                        const int midpoint = relation((low+high)*0.5);
+                        switch (mode&3u) {
+                        case 0: result = midpoint<0 || (midpoint==0 && (floor&1u)) ? ceil : floor; break;
+                        case 1: result = sign ? floor : ceil; break;
+                        case 2: result = sign ? ceil : floor; break;
+                        default: break;
+                        }
+                    }
+                    if (!(mode&8u) && result<Hidden)
+                        result=0;
+                    expected |= result;
+                }
+                assert(EvaluateUnary(fn,h,mode)==expected);
+                ++checks;
+            }
+        }
+    }
+
     const auto check = [&](float input) {
         const double value = std::abs(double(input));
         const bool negative = std::signbit(input);
