@@ -1006,11 +1006,37 @@ struct VirtualStorageImage {
     // just the three view-range fields; all other descriptor bits (including
     // tiling, swizzle, format and the full mip count) must still agree.
     static std::array<u32, 8> BackingDescriptor(std::array<u32, 8> words) {
-        auto sharp = std::bit_cast<AmdGpu::Image>(words);
-        sharp.base_level = 0;
-        sharp.base_array = 0;
-        sharp.last_array = 0;
-        return std::bit_cast<std::array<u32, 8>>(sharp);
+        // RESOURCE_WORD3.BASE_LEVEL[15:12] and RESOURCE_WORD5 array bounds
+        // [25:0]. Preserve reserved bits instead of round-tripping through
+        // a C++ bitfield object with unspecified padding representation.
+        words[3] &= ~(0xfu << 12);
+        words[5] &= ~0x03ffffffu;
+        return words;
+    }
+
+    static bool SamePhysicalLayout(const VideoCore::ImageInfo& a,
+                                   const VideoCore::ImageInfo& b) {
+        if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
+            a.pixel_format != b.pixel_format || a.type != b.type || a.size != b.size ||
+            a.resources.levels != b.resources.levels ||
+            a.resources.layers != b.resources.layers || a.num_bits != b.num_bits ||
+            a.num_samples != b.num_samples || a.pitch != b.pitch ||
+            a.tile_mode != b.tile_mode || a.array_mode != b.array_mode ||
+            a.bank_swizzle != b.bank_swizzle || a.alt_tile != b.alt_tile ||
+            a.micro_tiled_mips != b.micro_tiled_mips ||
+            a.props.is_volume != b.props.is_volume || a.props.is_block != b.props.is_block ||
+            a.props.is_tiled != b.props.is_tiled || a.props.is_pow2 != b.props.is_pow2 ||
+            a.props.is_depth != b.props.is_depth || a.props.has_stencil != b.props.has_stencil ||
+            a.resources.levels > a.mips_layout.size() || b.resources.levels > b.mips_layout.size())
+            return false;
+        for (u32 mip = 0; mip < a.resources.levels; ++mip) {
+            const auto& x = a.mips_layout[mip];
+            const auto& y = b.mips_layout[mip];
+            if (x.size != y.size || x.pitch != y.pitch || x.height != y.height ||
+                x.offset != y.offset)
+                return false;
+        }
+        return true;
     }
 
     bool CanSnapshotSeparately(const VirtualStorageImage& other) const {
@@ -1023,12 +1049,7 @@ struct VirtualStorageImage {
             return false;
         const auto& a = desc.info;
         const auto& b = other.desc.info;
-        if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
-            a.pixel_format != b.pixel_format || a.type != b.type ||
-            a.resources.levels != b.resources.levels ||
-            a.resources.layers != b.resources.layers || a.size != b.size ||
-            a.pitch != b.pitch || a.tile_mode != b.tile_mode ||
-            a.bank_swizzle != b.bank_swizzle || a.alt_tile != b.alt_tile)
+        if (!SamePhysicalLayout(a, b))
             return false;
         using Range = Shader::Virtual::ImageSubresourceRange;
         const Range lhs{lhs_view->base_mip, lhs_view->mip_count, lhs_view->base_layer,
@@ -3051,7 +3072,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                              info.pixel_format};
             const auto [backing, added] = flat_image_backings.try_emplace(
                 key, ImageBackingEntry{static_cast<u64>(flat_image_backings.size()) + 1, id});
-            if (backing->second.second != id)
+            if (backing->second.second != id ||
+                !VirtualStorageImage::SamePhysicalLayout(info, texture_cache.GetImage(id).info))
                 return false;
             const auto [exact, inserted] = exact_image_ids.try_emplace(
                 std::pair{descriptor, sampled}, static_cast<u64>(exact_image_ids.size()) + 1);
@@ -4736,7 +4758,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             const auto& ai = a.desc.info;
             const auto& bi = b.desc.info;
             if (overlap(ai.guest_address, ai.guest_size, bi.guest_address, bi.guest_size) &&
-                (a.id != b.id || !a.CanSnapshotSeparately(b)))
+                (a.id != b.id || !a.CanSnapshotSeparately(b) ||
+                 !VirtualStorageImage::SamePhysicalLayout(ai, texture_cache.GetImage(a.id).info)))
                 return false;
         }
     }
