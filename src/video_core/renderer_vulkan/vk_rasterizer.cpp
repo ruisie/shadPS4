@@ -1208,34 +1208,14 @@ struct VirtualStorageImage {
         const auto header = layout.Header();
         std::ranges::copy(std::span{header}.first(layout.HeaderWords()), snapshot.begin());
         if (converted_format) {
-            const auto& format = converted_format->format;
             const auto copies = Copies(0);
             for (u32 mip = 0; mip < layout.levels; ++mip) {
-                const auto* source = texels + copies[mip].bufferOffset;
-                for (u64 pixel = 0; pixel < layout.Texels(mip); ++pixel) {
-                    std::array<u32, 4> raw{};
-                    std::memcpy(raw.data(), source + pixel * texel_bytes, texel_bytes);
-                    auto target = snapshot.subspan(layout.offsets[mip] + pixel * 4, 4);
-                    for (u32 c = 0; c < 4; ++c) {
-                        if (c >= components) {
-                            target[c] = c == 3 ? 0x3f800000u : 0u;
-                            continue;
-                        }
-                        const u32 value = format.Read(raw, 0, c);
-                        const auto encoded = format.Encode(value, c);
-                        if (!encoded)
-                            return false;
-                        // Verify the physical encoding itself round-trips.
-                        std::array<u32, 4> check{};
-                        format.Store(check, 0, c, *encoded);
-                        const u32 bits = format.FieldBits(c);
-                        const u32 at = format.FieldShift(c);
-                        const u32 mask = format.FieldMask(bits) << (at % 32);
-                        if ((check[at / 32] & mask) != (raw[at / 32] & mask))
-                            return false;
-                        target[c] = value;
-                    }
-                }
+                const auto count = layout.Texels(mip);
+                const std::span<const u8> source{texels + copies[mip].bufferOffset,
+                                                static_cast<size_t>(count * texel_bytes)};
+                auto destination = snapshot.subspan(layout.offsets[mip], count * 4);
+                if (!converted_format->DecodeTexels(source, destination))
+                    return false;
             }
             return true;
         }
@@ -1282,23 +1262,14 @@ struct VirtualStorageImage {
         if (sampled || !texels || !MatchesHeader(snapshot))
             return false;
         if (converted_format) {
-            const auto& format = converted_format->format;
             const auto copies = Copies(0);
             for (u32 mip = 0; mip < layout.levels; ++mip) {
-                auto* destination = texels + copies[mip].bufferOffset;
-                for (u64 pixel = 0; pixel < layout.Texels(mip); ++pixel) {
-                    const auto source = snapshot.subspan(layout.offsets[mip] + pixel * 4, 4);
-                    std::array<u32, 4> raw{};
-                    for (u32 c = 0; c < components; ++c) {
-                        const auto encoded = format.Encode(source[c], c);
-                        if (!encoded)
-                            return false;
-                        format.Store(raw, 0, c, *encoded);
-                        if (format.Read(raw, 0, c) != source[c])
-                            return false;
-                    }
-                    std::memcpy(destination + pixel * texel_bytes, raw.data(), texel_bytes);
-                }
+                const auto count = layout.Texels(mip);
+                const auto source = snapshot.subspan(layout.offsets[mip], count * 4);
+                const std::span<u8> destination{texels + copies[mip].bufferOffset,
+                                               static_cast<size_t>(count * texel_bytes)};
+                if (!converted_format->EncodeTexels(source, destination))
+                    return false;
             }
             return true;
         }
