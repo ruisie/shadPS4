@@ -879,6 +879,10 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 (local == LocalMemoryAccess::Read && (inst.imm & (1u << 18))))
                 return false;
             break;
+        case Op::LdsSource2:
+            if (local != LocalMemoryAccess::ReadWrite)
+                return false;
+            break;
         case Op::LdsWrite32:
             if (local != LocalMemoryAccess::ReadWrite && local != LocalMemoryAccess::LanePrivate)
                 return false;
