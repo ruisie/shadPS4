@@ -1657,3 +1657,110 @@ TEST(VirtualGcn, DecodesFloatImageAndBufferMinMax) {
         }
     }
 }
+
+TEST(VirtualGcn, RelocatedScalarPcCallAndReturn) {
+    using namespace Shader::Gcn;
+    constexpr Mask base=0x00000012fffffff0ull;
+    const auto pair=[](Word code) {
+        InstOperand result{};
+        result.field=OperandField::ScalarGPR;
+        result.code=code;
+        return result;
+    };
+    const auto instruction=[&](Opcode opcode, Word dst, Word src, Word length=4) {
+        GcnInst result{};
+        result.opcode=opcode;
+        result.length=length;
+        result.encoding=InstEncoding::SOP1;
+        result.dst[0]=pair(dst);
+        result.src[0]=pair(src);
+        return result;
+    };
+    // GETPC returns the following instruction's guest address. The
+    // indirect call jumps across a 64-bit address carry and returns via s2.
+    std::array source{
+        instruction(Opcode::S_GETPC_B64,0,0),
+        instruction(Opcode::S_SWAPPC_B64,2,4),
+        instruction(Opcode::S_ENDPGM,0,0),
+        instruction(Opcode::S_MOV_B64,6,0,8),
+        instruction(Opcode::S_SETPC_B64,0,2),
+    };
+    const auto compile=[&](std::optional<Mask> address) {
+        return CompileVirtualProgram(source,{},false,0,{},{},{},{},{},{},nullptr,address);
+    };
+    EXPECT_FALSE(compile({}));
+    EXPECT_FALSE(compile(base+2));
+    EXPECT_FALSE(compile(~Mask{3}));
+    auto compiled=compile(base);
+    ASSERT_TRUE(compiled);
+    ASSERT_EQ(compiled.code.size(),source.size()*2);
+    EXPECT_EQ(compiled.code[0].op,Op::ScalarPcImmediate);
+    EXPECT_EQ(compiled.code[0].imm,base+4);
+    EXPECT_EQ(compiled.code[1].op,Op::ScalarIndirectPc);
+    EXPECT_EQ(compiled.code[1].imm,base+8);
+    EXPECT_EQ(compiled.code[4].dst,NoPcLink);
+    const Word offsets[]={0,4,8,12,20};
+    for(Word k=0;k<source.size();++k) {
+        const auto& entry=compiled.code[source.size()+k];
+        EXPECT_EQ(entry.op,Op::GuestPcEntry);
+        EXPECT_EQ(entry.dst,k);
+        EXPECT_EQ(entry.imm,base+offsets[k]);
+    }
+    WorkgroupState group(65,0);
+    for(auto& wave:group.Waves()) {
+        wave.SetScalar(4,Word(base+12));
+        wave.SetScalar(5,Word((base+12)>>32));
+    }
+    ASSERT_EQ(group.Run(compiled.code,64),Status::Halted);
+    for(const auto& wave:group.Waves()) {
+        EXPECT_EQ(wave.sgpr[0],Word(base+4));
+        EXPECT_EQ(wave.sgpr[1],Word((base+4)>>32));
+        EXPECT_EQ(wave.sgpr[2],Word(base+8));
+        EXPECT_EQ(wave.sgpr[3],Word((base+8)>>32));
+        EXPECT_EQ(wave.sgpr[6],Word(base+4));
+        EXPECT_EQ(wave.sgpr[7],Word((base+4)>>32));
+    }
+    for(Mask bad:{base+2,base+16,base+24,base-4}) {
+        WorkgroupState failed(1,0);
+        auto& wave=failed.Waves()[0];
+        wave.SetScalar(4,Word(bad));
+        wave.SetScalar(5,Word(bad>>32));
+        wave.SetScalar(2,0xaaaaaaaa);
+        wave.SetScalar(3,0xbbbbbbbb);
+        EXPECT_EQ(failed.Run(compiled.code,64),Status::MemoryFault);
+        EXPECT_EQ(wave.sgpr[2],0xaaaaaaaau);
+        EXPECT_EQ(wave.sgpr[3],0xbbbbbbbbu);
+    }
+    auto relocated=compile(base+0x1000);
+    ASSERT_TRUE(relocated);
+    EXPECT_EQ(relocated.code[0].imm,compiled.code[0].imm+0x1000);
+    EXPECT_EQ(relocated.code.back().imm,compiled.code.back().imm+0x1000);
+}
+
+TEST(VirtualGcn, VirtualShaderEngineRegisterFields) {
+    using namespace Shader::Gcn;
+    for(Word reg:{3u,4u,5u}) {
+        for(Word offset=0;offset<32;++offset) {
+            for(Word width=1;width<=32;++width) {
+                GcnInst read{};
+                read.opcode=Opcode::S_GETREG_B32;
+                read.encoding=InstEncoding::SOPK;
+                read.length=4;
+                read.dst[0].field=OperandField::ScalarGPR;
+                read.dst[0].code=0;
+                read.control.sopk.simm=reg|(offset<<6)|((width-1)<<11);
+                GcnInst halt{};
+                halt.opcode=Opcode::S_ENDPGM;
+                halt.length=4;
+                const std::array source{read,halt};
+                const auto compiled=CompileVirtualProgram(source);
+                const bool valid=reg==4&&offset>=13&&offset+width<=15;
+                ASSERT_EQ(bool(compiled),valid);
+                if(valid) {
+                    EXPECT_EQ(compiled.code[0].op,Op::SImm);
+                    EXPECT_EQ(compiled.code[0].imm,0u);
+                }
+            }
+        }
+    }
+}
