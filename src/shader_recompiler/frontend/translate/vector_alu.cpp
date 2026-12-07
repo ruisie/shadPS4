@@ -1011,6 +1011,17 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MED3_U32(true, inst);
     case Opcode::V_MED3_U32:
         return V_MED3_U32(false, inst);
+    case Opcode::V_SAD_U8:
+    case Opcode::V_SAD_HI_U8:
+    case Opcode::V_SAD_U16:
+    case Opcode::V_MSAD_U8:
+        return V_PACKED_SAD(inst);
+    case Opcode::V_QSAD_PK_U16_U8:
+    case Opcode::V_MQSAD_PK_U16_U8:
+    case Opcode::V_MQSAD_U32_U8:
+        return V_QUAD_SAD(inst);
+    case Opcode::V_LERP_U8:
+        return V_LERP_U8(inst);
     case Opcode::V_SAD_U32:
         return V_SAD_U32(inst);
     case Opcode::V_CVT_PK_U16_U32:
@@ -2121,6 +2132,104 @@ void Translator::V_MED3_U32(bool is_signed, const GcnInst& inst) {
 void Translator::V_SAD(const GcnInst& inst) {
     const IR::U32 abs_diff = ir.IAbs(ir.ISub(GetSrc(inst.src[0]), GetSrc(inst.src[1])));
     SetDst(inst.dst[0], ir.IAdd(abs_diff, GetSrc(inst.src[2])));
+}
+
+// Packed SAD operates in an unsigned domain. The accumulation wraps in
+// the destination width, not in the width of each source component.
+static IR::U32 PackedSad(IR::IREmitter& ir, const IR::U32& lhs,
+                         const IR::U32& rhs, u32 width, bool masked) {
+    IR::U32 sum = ir.Imm32(0);
+    for (u32 shift = 0; shift < 32; shift += width) {
+        const IR::U32 a = ir.BitFieldExtract(lhs, ir.Imm32(shift), ir.Imm32(width));
+        const IR::U32 b = ir.BitFieldExtract(rhs, ir.Imm32(shift), ir.Imm32(width));
+        IR::U32 diff = ir.ISub(ir.IMax(a, b, false), ir.IMin(a, b, false));
+        if (masked) {
+            diff = IR::U32{ir.Select(ir.IEqual(b, ir.Imm32(0)), ir.Imm32(0), diff)};
+        }
+        sum = ir.IAdd(sum, diff);
+    }
+    return sum;
+}
+
+void Translator::V_PACKED_SAD(const GcnInst& inst) {
+    const IR::U32 lhs = GetSrc(inst.src[0]);
+    const IR::U32 rhs = GetSrc(inst.src[1]);
+    const IR::U32 accumulator = GetSrc(inst.src[2]);
+    const u32 width = inst.opcode == Opcode::V_SAD_U16 ? 16 : 8;
+    const bool masked = inst.opcode == Opcode::V_MSAD_U8;
+    IR::U32 sum = PackedSad(ir, lhs, rhs, width, masked);
+    if (inst.opcode == Opcode::V_SAD_HI_U8) {
+        sum = ir.ShiftLeftLogical(sum, ir.Imm32(16));
+    }
+    SetDst(inst.dst[0], ir.IAdd(accumulator, sum));
+}
+
+void Translator::V_QUAD_SAD(const GcnInst& inst) {
+    const IR::U64 windows = GetSrc64(inst.src[0]);
+    const IR::U32 reference = GetSrc(inst.src[1]);
+    const bool wide_accum = inst.opcode == Opcode::V_MQSAD_U32_U8;
+    const bool masked = inst.opcode != Opcode::V_QSAD_PK_U16_U8;
+
+    // Capture all accumulator words before modifying an overlapping VGPR
+    // destination. The 32-bit variant has four independent accumulators.
+    std::array<IR::U32, 4> accumulators{};
+    if (wide_accum) {
+        if (inst.src[2].field != OperandField::VectorGPR &&
+            inst.src[2].field != OperandField::ScalarGPR) {
+            LogMissingOpcode(inst);
+            return;
+        }
+        auto src = inst.src[2];
+        for (u32 i = 0; i < 4; ++i) {
+            src.code = inst.src[2].code + i;
+            accumulators[i] = GetSrc(src);
+        }
+    } else {
+        const auto words = ir.UnpackUint2x32(GetSrc64(inst.src[2]));
+        for (u32 i = 0; i < 4; ++i) {
+            accumulators[i] = ir.BitFieldExtract(
+                IR::U32{ir.CompositeExtract(words, i / 2)}, ir.Imm32(16 * (i % 2)),
+                ir.Imm32(16));
+        }
+    }
+
+    std::array<IR::U32, 4> results{};
+    for (u32 i = 0; i < 4; ++i) {
+        const auto shifted = ir.ShiftRightLogical(windows, ir.Imm64(u64{i * 8}));
+        const auto words = ir.UnpackUint2x32(shifted);
+        const IR::U32 window{ir.CompositeExtract(words, 0)};
+        results[i] = ir.IAdd(accumulators[i], PackedSad(ir, window, reference, 8, masked));
+    }
+
+    if (wide_accum) {
+        auto dst = inst.dst[0];
+        for (u32 i = 0; i < 4; ++i) {
+            dst.code = inst.dst[0].code + i;
+            SetDst(dst, results[i]);
+        }
+    } else {
+        const auto pack = [&](u32 first) {
+            return ir.BitFieldInsert(ir.BitwiseAnd(results[first], ir.Imm32(0xffffu)),
+                                     results[first + 1], ir.Imm32(16), ir.Imm32(16));
+        };
+        SetDst64(inst.dst[0], ir.PackUint2x32(ir.CompositeConstruct(pack(0), pack(2))));
+    }
+}
+
+void Translator::V_LERP_U8(const GcnInst& inst) {
+    const IR::U32 lhs = GetSrc(inst.src[0]);
+    const IR::U32 rhs = GetSrc(inst.src[1]);
+    const IR::U32 rounding = GetSrc(inst.src[2]);
+    IR::U32 result = ir.Imm32(0);
+    for (u32 i = 0; i < 4; ++i) {
+        const auto shift = ir.Imm32(i * 8);
+        const IR::U32 a = ir.BitFieldExtract(lhs, shift, ir.Imm32(8));
+        const IR::U32 b = ir.BitFieldExtract(rhs, shift, ir.Imm32(8));
+        const IR::U32 round = ir.BitFieldExtract(rounding, shift, ir.Imm32(1));
+        const auto average = ir.ShiftRightLogical(ir.IAdd(ir.IAdd(a, b), round), ir.Imm32(1));
+        result = ir.BitFieldInsert(result, average, shift, ir.Imm32(8));
+    }
+    SetDst(inst.dst[0], result);
 }
 
 void Translator::V_SAD_U32(const GcnInst& inst) {
