@@ -1684,6 +1684,165 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     check_gather(true, false, {23, 37, 11, 2});
     check_gather(true, true, {2, 11, one, one});
 
+    // Shadow sampling must compare each tap before filtering, not compare
+    // the filtered depth. Use unequal values, exact binary fractions and
+    // both sampler filter choices so either incorrect order is observable.
+    struct ShadowCase {
+        Word function;
+        Word flags;
+        Word dmask;
+        bool layered;
+        bool linear;
+        bool marked_depth;
+        Word reference;
+        Word lod;
+        std::array<Word, 4> coordinates;
+        std::optional<std::array<Word, 4>> expected;
+        Status failure = Status::UndefinedInput;
+    };
+    const auto check_shadow = [&](const ShadowCase& test) {
+        const Word quarter = std::bit_cast<Word>(0.25f);
+        const Word three_quarters = std::bit_cast<Word>(0.75f);
+        const Word header_flags = ImageSnapshotFixedBorder |
+                                  (test.marked_depth ? ImageSnapshotDepth : 0u) |
+                                  (test.layered ? ImageSnapshotLayout::Extended : 0u);
+        std::vector<Word> pixels{header_flags | 2u, 2};
+        if (test.layered)
+            pixels.insert(pixels.end(), {2, 1});
+        const auto append_pixel = [&](Word depth) {
+            pixels.insert(pixels.end(), {depth, 0, 0, one});
+        };
+        if (test.layered)
+            for (Word i = 0; i < 4; ++i)
+                append_pixel(0);
+        for (Word value : {quarter, half, three_quarters, one})
+            append_pixel(value);
+        // Level one has a different value in each layer.
+        if (test.layered)
+            append_pixel(one);
+        append_pixel(quarter);
+        const Word count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[8] = 2u | (6u << 3) | (test.function << 12);
+        user[9] = 256u << 12;
+        user[10] = (test.linear ? (1u << 20) | (1u << 22) : 0u) |
+                   ((test.flags & 32768u) ? (1u << 26) : 0u);
+        user[11] = 2u << 30;
+        for (Word sgpr = 0; sgpr < user.size(); ++sgpr)
+            wave.SetScalar(sgpr, user[sgpr]);
+
+        Word reg = 0;
+        if (test.flags & ImageTexelOffset)
+            wave.SetVector(reg++, 0, 63u << 8);
+        if (test.flags & ImageShaderLodBias)
+            wave.SetVector(reg++, 0, 0);
+        wave.SetVector(reg++, 0, test.reference);
+        if (test.flags & ImageExplicitGradients) {
+            wave.SetVector(reg++, 0, half);
+            wave.SetVector(reg++, 0, 0);
+            wave.SetVector(reg++, 0, 0);
+            wave.SetVector(reg++, 0, half);
+        }
+        wave.SetVector(reg++, 0, test.coordinates[0]);
+        wave.SetVector(reg++, 0, test.coordinates[1]);
+        if (test.layered)
+            wave.SetVector(reg++, 0, test.coordinates[2]);
+        if (test.flags & 32768u)
+            wave.SetVector(reg++, 0, test.lod);
+
+        // A sentinel destination must survive a rejected instruction,
+        // and the exported registers overlap the input address tuple.
+        constexpr Word sentinel = 0xdeadbeefu;
+        for (Word i = 0; i < 4; ++i)
+            wave.SetVector(16 + i, 0, sentinel);
+        const Word dest_count = (test.flags & ImageGather) ? 4u : std::popcount(test.dmask);
+        const Word export_mask = (1u << dest_count) - 1;
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 16, 0, 0, test.dmask | 16u | ImageDepthCompare |
+                                           test.flags | (8u << 8) |
+                                           (test.layered ? ImageArrayView : 0u)},
+            {Op::Export, 0, export_mask, 1, 0x13121110u},
+            {Op::Halt},
+        };
+        const auto original = pixels;
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        assert(result.has_value() == test.expected.has_value());
+        assert(group.Run(code, 32, std::span{views}) ==
+               (test.expected ? Status::Halted : test.failure));
+        assert(pixels == original);
+        if (!test.expected) {
+            for (Word i = 0; i < 4; ++i)
+                assert(wave.vgpr[16 + i][0] == sentinel);
+            return;
+        }
+        const auto target = R::ReadTarget(*result, 1, 0, 0);
+        assert(target);
+        for (Word i = 0; i < dest_count; ++i) {
+            assert(target->values[i] == (*test.expected)[i]);
+            assert(wave.vgpr[16 + i][0] == (*test.expected)[i]);
+        }
+        for (Word i = dest_count; i < 4; ++i)
+            assert(wave.vgpr[16 + i][0] == sentinel);
+    };
+    {
+        const Word quarter = std::bit_cast<Word>(0.25f);
+        const Word three_quarters = std::bit_cast<Word>(0.75f);
+        constexpr Word lz = 128u;
+        constexpr Word lod = 32768u;
+        constexpr Word gather = ImageGather;
+        const std::array<Word, 4> center{half, half, one, 0};
+        const std::array<Word, 4> first{quarter, quarter, one, 0};
+        // Reference = 0.5, four taps = 0.25, 0.5, 0.75, 1.
+        const std::array<Word, 8> pcf{
+            0u, half, quarter, three_quarters, quarter, three_quarters, half, one};
+        const std::array<std::array<Word, 4>, 8> gathered{{
+            {0, 0, 0, 0}, {one, one, 0, 0}, {0, 0, one, 0},
+            {one, one, one, 0}, {0, 0, 0, one}, {one, one, 0, one},
+            {0, 0, one, one}, {one, one, one, one},
+        }};
+        for (Word fn = 0; fn < 8; ++fn) {
+            check_shadow({fn, lz, 15, false, true, true, half, 0, center,
+                          std::array{pcf[fn], pcf[fn], pcf[fn], one}});
+            check_shadow({fn, lz | gather, 1, false, false, true, half, 0, center,
+                          gathered[fn]});
+            check_shadow({fn, lz | gather, 1, true, false, true, half, 0, center,
+                          gathered[fn]});
+            const Word point = gathered[fn][3];
+            check_shadow({fn, lz, 5, false, false, true, half, 0, first,
+                          std::array{point, point, 0u, 0u}});
+        }
+        // Mip 1 and layer 1 contain 0.25, so reference 0.5 is not less.
+        check_shadow({1, lod, 1, true, false, true, half, one, center,
+                      std::array<Word, 4>{}});
+        // Negative packed Y offset: first two taps come from the first row,
+        // remaining taps are substituted with the white border depth.
+        check_shadow({1, lz | gather | ImageTexelOffset, 1, true, false, true,
+                      half, 0, center, std::array{0u, 0u, one, one}});
+        // Explicit gradients preserve the operand position after the dref.
+        check_shadow({1, ImageExplicitGradients, 1, false, true, true,
+                      half, 0, center, std::array{half, 0u, 0u, 0u}});
+        // Invalid reference and a missing depth marker are rejected without
+        // writing a destination register or modifying the source snapshot.
+        for (Word invalid : {0x7fc00000u, 0x7f800000u, 0xbf800000u, 0x40000000u}) {
+            check_shadow({1, lz, 1, false, false, true, invalid, 0, first, std::nullopt});
+        }
+        check_shadow({1, lz, 1, false, false, false, half, 0, first, std::nullopt,
+                      Status::MemoryFault});
+        // Signed zero compares equal to zero, not below it.
+        check_shadow({2, lz, 1, false, false, true, 0x80000000u, 0, first,
+                      std::array<Word, 4>{}});
+    }
+
     // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
     // Distinct face and mip values make wrong face/LOD selection observable.
     {
