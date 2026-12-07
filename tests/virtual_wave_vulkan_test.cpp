@@ -2878,7 +2878,7 @@ static unsigned TestExtendedAlu(Device& device, Vulkan::VirtualWaveReference& vm
     constexpr Case64 doubles[] = {
         {D::Fract, 0xbff8000000000000ull, 0, double_half},
         {D::FrexpExponent, double_one, 0, 1},
-        {D::FrexpExponent, 1, 0, 0xfffffbceull},
+        {D::FrexpExponent, 1, 0, 0xfffffbcfull},
         {D::FrexpMantissa, double_one, 0, double_half},
         {D::Ldexp, double_one, 0xffffffffu, double_half},
         {D::Ldexp, double_one, 0x7fffffffu, 0x7ff0000000000000ull},
