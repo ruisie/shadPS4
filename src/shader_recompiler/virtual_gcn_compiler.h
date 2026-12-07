@@ -685,6 +685,126 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             continue;
         }
         switch (inst.opcode) {
+        case Opcode::DS_ADD_SRC2_U32:
+        case Opcode::DS_SUB_SRC2_U32:
+        case Opcode::DS_RSUB_SRC2_U32:
+        case Opcode::DS_INC_SRC2_U32:
+        case Opcode::DS_DEC_SRC2_U32:
+        case Opcode::DS_MIN_SRC2_I32:
+        case Opcode::DS_MAX_SRC2_I32:
+        case Opcode::DS_MIN_SRC2_U32:
+        case Opcode::DS_MAX_SRC2_U32:
+        case Opcode::DS_AND_SRC2_B32:
+        case Opcode::DS_OR_SRC2_B32:
+        case Opcode::DS_XOR_SRC2_B32:
+        case Opcode::DS_WRITE_SRC2_B32:
+        case Opcode::DS_ADD_SRC2_U64:
+        case Opcode::DS_SUB_SRC2_U64:
+        case Opcode::DS_RSUB_SRC2_U64:
+        case Opcode::DS_INC_SRC2_U64:
+        case Opcode::DS_DEC_SRC2_U64:
+        case Opcode::DS_MIN_SRC2_I64:
+        case Opcode::DS_MAX_SRC2_I64:
+        case Opcode::DS_MIN_SRC2_U64:
+        case Opcode::DS_MAX_SRC2_U64:
+        case Opcode::DS_AND_SRC2_B64:
+        case Opcode::DS_OR_SRC2_B64:
+        case Opcode::DS_XOR_SRC2_B64:
+        case Opcode::DS_WRITE_SRC2_B64:
+        case Opcode::DS_MIN_SRC2_F32:
+        case Opcode::DS_MAX_SRC2_F32: {
+            if (inst.control.ds.gds || !Vector(a) || (inst.control.ds.offset1 & 128u))
+                return bad();
+            bool wide = false;
+            AtomicFunction fn;
+            switch (inst.opcode) {
+            case Opcode::DS_ADD_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_ADD_SRC2_U32:
+                fn = AtomicFunction::Add;
+                break;
+            case Opcode::DS_SUB_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_SUB_SRC2_U32:
+                fn = AtomicFunction::Sub;
+                break;
+            case Opcode::DS_RSUB_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_RSUB_SRC2_U32:
+                fn = AtomicFunction::RSub;
+                break;
+            case Opcode::DS_INC_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_INC_SRC2_U32:
+                fn = AtomicFunction::Inc;
+                break;
+            case Opcode::DS_DEC_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_DEC_SRC2_U32:
+                fn = AtomicFunction::Dec;
+                break;
+            case Opcode::DS_MIN_SRC2_I64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_MIN_SRC2_I32:
+                fn = AtomicFunction::MinS;
+                break;
+            case Opcode::DS_MAX_SRC2_I64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_MAX_SRC2_I32:
+                fn = AtomicFunction::MaxS;
+                break;
+            case Opcode::DS_MIN_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_MIN_SRC2_U32:
+                fn = AtomicFunction::MinU;
+                break;
+            case Opcode::DS_MAX_SRC2_U64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_MAX_SRC2_U32:
+                fn = AtomicFunction::MaxU;
+                break;
+            case Opcode::DS_AND_SRC2_B64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_AND_SRC2_B32:
+                fn = AtomicFunction::And;
+                break;
+            case Opcode::DS_OR_SRC2_B64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_OR_SRC2_B32:
+                fn = AtomicFunction::Or;
+                break;
+            case Opcode::DS_XOR_SRC2_B64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_XOR_SRC2_B32:
+                fn = AtomicFunction::Xor;
+                break;
+            case Opcode::DS_WRITE_SRC2_B64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_WRITE_SRC2_B32:
+                fn = AtomicFunction::Swap;
+                break;
+            case Opcode::DS_MIN_SRC2_F32: fn = AtomicFunction::MinF; break;
+            case Opcode::DS_MAX_SRC2_F32: fn = AtomicFunction::MaxF; break;
+            default: return bad();
+            }
+            const Word offset = (Word(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
+            op = {Op::LdsSource2,0,a.code,0,offset | (wide ? LdsSource2Wide : 0u) |
+                  (Word(fn) << LdsSource2FunctionShift)};
+            break;
+        }
         case Opcode::DS_APPEND:
         case Opcode::DS_CONSUME: {
             // The PS4 GDS form uses M0.base plus the 16-bit byte offset.
