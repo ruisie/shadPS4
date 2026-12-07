@@ -983,8 +983,7 @@ struct VirtualStorageImage {
             (integer && sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format)))
             return std::nullopt;
         const auto converted = Shader::Virtual::StorageImageFormat::Decode(descriptor[1]);
-        const auto linear = canonical && !canonical->Integer() && !canonical->srgb
-                              ? canonical->linear : std::nullopt;
+        const auto linear = canonical && !canonical->srgb ? canonical->linear : std::nullopt;
         // Restrict to plain identity-layout formats. A Vulkan-compatible
         // reinterpretation, remapped packed format or missing channel cannot
         // be used as a writable canonical normalized image.
@@ -999,6 +998,8 @@ struct VirtualStorageImage {
                 if (field.width != converted->format.FieldBits(c) ||
                     field.offset != converted->format.FieldShift(c) ||
                     field.encoding != (converted->format.number == 0u ? Encoding::Unorm :
+                        converted->format.number == 4u ? Encoding::Uint :
+                        converted->format.number == 5u ? Encoding::Sint :
                         converted->format.packed_format ? Encoding::UnsignedFloat : Encoding::Float16))
                     return std::nullopt;
             }
