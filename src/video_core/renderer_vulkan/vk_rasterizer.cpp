@@ -1002,7 +1002,7 @@ struct VirtualStorageImage {
         return result;
     }
 
-    // Compare only raw, flat views of the exact same allocation. Ignore
+    // Compare flat color views of the exact same allocation. Ignore
     // just the three view-range fields; all other descriptor bits (including
     // tiling, swizzle, format and the full mip count) must still agree.
     static std::array<u32, 8> BackingDescriptor(std::array<u32, 8> words) {
@@ -1014,8 +1014,12 @@ struct VirtualStorageImage {
     }
 
     bool CanSnapshotSeparately(const VirtualStorageImage& other) const {
-        if (sampled || other.sampled ||
+        if ((sampled && sampled->depth) || (other.sampled && other.sampled->depth) ||
             BackingDescriptor(descriptor) != BackingDescriptor(other.descriptor))
+            return false;
+        const auto lhs_view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor));
+        const auto rhs_view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(other.descriptor));
+        if (!lhs_view || !rhs_view)
             return false;
         const auto& a = desc.info;
         const auto& b = other.desc.info;
@@ -1027,9 +1031,10 @@ struct VirtualStorageImage {
             a.bank_swizzle != b.bank_swizzle || a.alt_tile != b.alt_tile)
             return false;
         using Range = Shader::Virtual::ImageSubresourceRange;
-        const Range lhs{view.base_mip, view.mip_count, view.base_layer, view.layer_count};
-        const Range rhs{other.view.base_mip, other.view.mip_count, other.view.base_layer,
-                        other.view.layer_count};
+        const Range lhs{lhs_view->base_mip, lhs_view->mip_count, lhs_view->base_layer,
+                        lhs_view->layer_count};
+        const Range rhs{rhs_view->base_mip, rhs_view->mip_count, rhs_view->base_layer,
+                        rhs_view->layer_count};
         return lhs.CanSnapshotSeparately(rhs, a.resources.levels, a.resources.layers,
                                          written, other.written);
     }
@@ -4496,18 +4501,11 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare) &&
                    (aliased_slots & (1u << (inst.b / 4)));
         });
-        // Prefer the raw representation when every access to this descriptor
-        // is supported. This enables disjoint storage and read-only array
-        // views to coexist without introducing a second converted layout.
-        auto entry = !depth ? VirtualStorageImage::Describe(words, image_written, atomic)
-                            : std::nullopt;
-        if (entry && std::ranges::any_of(compiled.code, [&](const auto& inst) {
-                return inst.op == V::Op::ImageLoad2D && inst.b < V::ScalarRegisters &&
-                       (aliased_slots & (1u << (inst.b / 4))) && !entry->Accepts(inst);
-            }))
-            entry.reset();
-        if (!entry && !image_written && !atomic)
-            entry = VirtualStorageImage::DescribeReadOnly(words, depth);
+        auto entry = !image_written && !atomic
+                         ? VirtualStorageImage::DescribeReadOnly(words, depth)
+                         : std::nullopt;
+        if (!entry && !depth)
+            entry = VirtualStorageImage::Describe(words, image_written, atomic);
         if (!entry)
             return false;
         const auto& info = entry->desc.info;
