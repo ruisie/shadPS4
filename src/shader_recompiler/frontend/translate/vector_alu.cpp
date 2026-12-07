@@ -298,6 +298,14 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MUL_LEGACY_F32(inst);
     case Opcode::V_MUL_F32:
         return V_MUL_F32(inst);
+    case Opcode::V_MUL_HI_I32_I24:
+    case Opcode::V_MUL_HI_U32_U24: {
+        const bool sign = inst.opcode == Opcode::V_MUL_HI_I32_I24;
+        const IR::U32 x{ir.BitFieldExtract(GetSrc(inst.src[0]), ir.Imm32(0), ir.Imm32(24), sign)};
+        const IR::U32 y{ir.BitFieldExtract(GetSrc(inst.src[1]), ir.Imm32(0), ir.Imm32(24), sign)};
+        SetDst(inst.dst[0], ir.IMulHi(x,y,sign));
+        return;
+    }
     case Opcode::V_MUL_I32_I24:
         return V_MUL_I32_I24(inst, true);
     case Opcode::V_MUL_U32_U24:
@@ -649,6 +657,19 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MED3_U32(true, inst);
     case Opcode::V_MED3_U32:
         return V_MED3_U32(false, inst);
+    case Opcode::V_SAD_U8:
+    case Opcode::V_SAD_U16: {
+        const unsigned width = inst.opcode == Opcode::V_SAD_U8 ? 8 : 16;
+        const IR::U32 x{GetSrc(inst.src[0])}, y{GetSrc(inst.src[1])};
+        IR::U32 sum{GetSrc(inst.src[2])};
+        for (unsigned shift=0;shift<32;shift+=width) {
+            const IR::U32 a{ir.BitFieldExtract(x,ir.Imm32(shift),ir.Imm32(width))};
+            const IR::U32 b{ir.BitFieldExtract(y,ir.Imm32(shift),ir.Imm32(width))};
+            sum=ir.IAdd(sum,ir.ISub(ir.IMax(a,b,false),ir.IMin(a,b,false)));
+        }
+        SetDst(inst.dst[0],sum);
+        return;
+    }
     case Opcode::V_SAD_U32:
         return V_SAD_U32(inst);
     case Opcode::V_CVT_PK_U16_U32:
