@@ -2347,11 +2347,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto writes_resources = [](const V::CompileResult& program) {
         return program.writes_buffer || program.write_image_mask || program.writes_gds;
     };
-    // Indirect draws may reuse resource snapshots across different records.
-    // Keep non-fragment writes disabled until record-to-record epochs exist.
-    const bool allow_nonfragment_writes = !indirect;
-    if (attachmentless && ((!fs.write_image_mask && !fs.writes_buffer && !fs.writes_gds) ||
-                           exports.Components()))
+    // Resource writes are kept in stage-local snapshots. Indirect records
+    // with distinct snapshots may write disjoint ranges; shared writable
+    // ranges are rejected by the access ledger rather than replayed stale.
+    if (attachmentless && exports.Components())
         return false;
     u32 interpolated = 0;
     for (auto& inst : fs.code) {
@@ -2392,9 +2391,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (geometry) {
         gs = compile(regs.gs_program, false, {}, gs_ring);
         if (!gs || !gs.geometry_read_sgpr || !gs.geometry_write_sgpr || !vs.geometry_write_sgpr ||
-            (writes_resources(gs) && !allow_nonfragment_writes) ||
             !R::ReplayShaderAdmissible(gs.code, false, {}, true, R::LocalMemoryAccess::None, false,
-                                       true, allow_nonfragment_writes) ||
+                                       true, true) ||
             ((gs.buffer_mask | gs.image_mask | (gs.image_mask << 1)) & 0xc0000000u))
             return false;
     }
@@ -2425,20 +2423,20 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         ls = compile(regs.ls_program, false, {}, {}, true);
         hs = compile(regs.hs_program, false, V::TessFactorTarget{factor_surface->sgpr, user_count});
         if (!ls || !hs || !hs.tess_factor_sgpr ||
-            (!allow_nonfragment_writes && (writes_resources(ls) || writes_resources(hs))) ||
             !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
-                                       false, false, allow_nonfragment_writes) ||
+                                       false, false, true) ||
             !R::ReplayShaderAdmissible(hs.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
-                                       true, false, allow_nonfragment_writes))
+                                       true, false, true))
             return false;
     }
     const bool nonfragment_writes = writes_resources(vs) || writes_resources(gs) ||
                                     writes_resources(ls) || writes_resources(hs);
-    if (!vs || !fs || (nonfragment_writes && !allow_nonfragment_writes) ||
+    const bool has_resource_writes = nonfragment_writes || writes_resources(fs);
+    if (!vs || !fs || (attachmentless && !has_resource_writes) ||
         !R::ReplayShaderAdmissible(vs.code, false, {}, true,
                                    tessellated ? R::LocalMemoryAccess::Read
                                                : R::LocalMemoryAccess::None,
-                                   false, false, allow_nonfragment_writes) ||
+                                   false, false, true) ||
         !R::ReplayShaderAdmissible(fs.code, true, exports, true,
                                    fragment_lds ? R::LocalMemoryAccess::LanePrivate
                                                 : R::LocalMemoryAccess::None,
@@ -2628,7 +2626,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
 
     R::DrawResourceAccesses guest_accesses;
+    // Reserved contexts cannot collide with the stage/record contexts.
     constexpr u32 index_capture_context = std::numeric_limits<u32>::max();
+    constexpr u32 indirect_capture_context = index_capture_context - 1;
+    const auto capture_control_read = [&](u32 context, VAddr address, u64 bytes) {
+        return !has_resource_writes || guest_accesses.Register(context, address, bytes, false);
+    };
     const auto read_indices = [&](R::TriangleDrawInput& input, u32 first_index,
                                   std::vector<u32>& indices) {
         if (!is_indexed)
@@ -2654,8 +2657,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (indirect ? !indirect_buffer_is_readable(aligned, copy_bytes)
                      : !IsMapped(aligned, copy_bytes))
             return false;
-        if (nonfragment_writes && !guest_accesses.Register(index_capture_context, aligned,
-                                                               copy_bytes, false))
+        if (!capture_control_read(index_capture_context, aligned, copy_bytes))
             return false;
         GraphicsStaging read{pool,
                              pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
@@ -2760,7 +2762,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto read_words = [&](VAddr address, std::span<u32> words) {
             const auto bytes = static_cast<u32>(words.size_bytes());
             if (address % sizeof(u32) || bytes > std::numeric_limits<VAddr>::max() - address ||
-                !indirect_buffer_is_readable(address, bytes))
+                !indirect_buffer_is_readable(address, bytes) ||
+                !capture_control_read(indirect_capture_context, address, bytes))
                 return false;
             GraphicsStaging read{pool,
                                  pool.Request(bytes, VideoCore::MemoryType::HostCached, 4, true)};
@@ -2956,16 +2959,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     const auto snapshot = [&](u32 context, const V::CompileResult& program,
                               std::span<const u32> user_data, Snapshot& result, u64 max_bytes,
-                              bool fragment_stage = false,
                               const R::VertexStage* vertex_stage = nullptr,
                               std::span<const R::VertexInvocation> invocations = {}) {
-        const bool allow_writes = fragment_stage || allow_nonfragment_writes;
-        if (writes_resources(program) && !allow_writes)
-            return false;
         const auto register_access = [&](VAddr address, u64 bytes, bool writes) {
-            // Both shader stages have private storage. Even an alias through a
-            // different resource type must not observe stale pre-draw contents.
-            return !nonfragment_writes || guest_accesses.Register(context, address, bytes, writes);
+            // Every independently captured stage or indirect record has private
+            // storage. Reject aliases even if only the fragment stage writes.
+            return !has_resource_writes || guest_accesses.Register(context, address, bytes, writes);
         };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
@@ -2999,7 +2998,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         if (program.uses_gds) {
             if (program.writes_gds) {
-                if (!allow_writes || (gds_owner && gds_owner != &result))
+                if (gds_owner && gds_owner != &result)
                     return false;
                 gds_owner = &result;
             }
@@ -3051,8 +3050,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         for (const auto& binding : prologue->buffers) {
             const auto& [sgpr, descriptor, written] = binding;
             const bool writes = written;
-            if (writes && !allow_writes)
-                return false;
             const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
             const VAddr address = sharp.base_address;
             const u64 bytes = u64{sharp.num_records} * (sharp.stride ? sharp.stride : 1);
@@ -3061,7 +3058,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const u64 copy_bytes = Common::AlignUp(bytes + prefix, sizeof(u32));
             if (!sharp.Valid() || !address || sharp.swizzle_enable || sharp.cache_swizzle ||
                 sharp.add_tid_enable || !bytes || texture_cache.IsMeta(address) ||
-                (!fragment_stage && overlaps_storage_buffer(copy_address, copy_bytes)) ||
+                overlaps_storage_buffer(copy_address, copy_bytes) ||
                 !register_access(copy_address, copy_bytes, writes)) {
                 return false;
             }
@@ -3207,7 +3204,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return entry.owner == &result && entry.image.descriptor == descriptor;
             });
         };
-        if (allow_writes && program.write_image_mask) {
+        if (program.write_image_mask) {
             for (const auto& binding : prologue->images) {
                 if (!binding.written || find_stage_image(binding.descriptor) != written_images.end())
                     continue;
@@ -3336,7 +3333,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     using Shader::HwStage;
     const auto vertex_stage = geometry ? HwStage::Export : HwStage::Vertex;
     if (!snapshot(capture.Context(HwStage::Fragment), fs, fragment.user_data, fragment_buffers,
-                  max_snapshot_bytes, true))
+                  max_snapshot_bytes))
         return false;
     std::vector<R::TriangleDrawSubmission> submissions;
     if (indirect_batch) {
@@ -3346,16 +3343,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto stage = vertex;
             stage.user_data = std::span{draw.user_data}.first(vertex_user.size());
             if (!snapshot(capture.Context(vertex_stage, draw.record), vs, stage.user_data,
-                          draw.buffers, remaining, false, &stage,
+                          draw.buffers, remaining, &stage,
                           draw.plan.vertices))
                 return false;
             remaining -= draw.buffers.storage.size() * sizeof(u32);
-            stage.resources = draw.buffers.View();
+            stage.resources = draw.buffers.View(writes_resources(vs));
             submissions.push_back({draw.plan, stage});
         }
     } else {
         if (!snapshot(capture.Context(vertex_stage), vs, vertex.user_data,
-                      vertex_buffers, max_snapshot_bytes, false,
+                      vertex_buffers, max_snapshot_bytes,
                       tessellated ? nullptr : &vertex, plan.vertices))
             return false;
         vertex.resources = vertex_buffers.View(writes_resources(vs));
