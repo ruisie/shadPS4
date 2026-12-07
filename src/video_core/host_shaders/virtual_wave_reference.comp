@@ -3632,15 +3632,60 @@ void order_half16(inout uint a, inout uint b) {
         b = temp;
     }
 }
+uint fp16_ldexp(uint value, uint exponent_bits, uint mode) {
+    value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
+    if ((value & 32767u) == 0u || fp16_infinity(value))
+        return value;
+    int power = int(exponent_bits & 32767u) - int(exponent_bits & 32768u);
+    uint field = (value >> 10u) & 31u;
+    uint sig = (value & 1023u) | (field != 0u ? 1024u : 0u);
+    int exponent = int(max(1u, field));
+    while (sig < 1024u) {
+        sig <<= 1u;
+        --exponent;
+    }
+    return fp16_round(value & 32768u, exponent + power, sig << 3u, mode);
+}
+
+bool fp16_unambiguous_mad(uint a, uint b, uint c, uint mode, out uint result) {
+    if (!fp16_admissible(2u, a, b, 0u, mode) ||
+        !fp16_admissible(6u, a, b, c, mode))
+        return false;
+    uint product = fp16_eval(2u, a, b, 0u, mode);
+    if (!fp16_admissible(0u, product, c, 0u, mode)) return false;
+    uint separate = fp16_eval(0u, product, c, 0u, mode);
+    uint fused = fp16_eval(6u, a, b, c, mode);
+    result = separate;
+    return separate == fused;
+}
+
+bool half16_float_operand(uint fn, uint k) {
+    return fn >= 3u && fn <= 13u && !(fn == 12u && k == 1u);
+}
+
+bool half16_control_valid(uint flags, uint third_source) {
+    uint fn = (flags & 7u) | (((flags >> 24u) & 3u) << 3u);
+    bool ternary = (fn >= 3u && fn <= 5u) || fn == 13u || fn == 17u;
+    bool floating = fn >= 3u && fn <= 13u;
+    if (flags >= (1u << 26u) || fn > 17u) return false;
+    if (!ternary && (third_source != 0u ||
+        (flags & ((3u << 11u) | (1u << 15u) | (1u << 19u) | (1u << 22u))) != 0u))
+        return false;
+    if (!floating && (flags & ((15u << 3u) | (63u << 17u))) != 0u) return false;
+    if (fn <= 2u && (flags & (1u << 23u)) != 0u) return false;
+    if (fn == 12u && (flags & ((1u << 18u) | (1u << 21u))) != 0u) return false;
+    return true;
+}
+
 uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
-    uint flags = imm.x, fn = flags & 7u, mode = (flags >> 3u) & 15u;
-    bool ternary = fn >= 3u;
+    uint flags = imm.x, fn = (flags & 7u) | (((flags >> 24u) & 3u) << 3u);
+    uint mode = (flags >> 3u) & 15u;
+    bool ternary = (fn >= 3u && fn <= 5u) || fn == 13u || fn == 17u;
+    bool floating = fn >= 3u && fn <= 13u;
     uint count = ternary ? 3u : 2u;
     uint destination_shift = (flags & (1u << 16u)) != 0u ? 16u : 0u;
     bool saturate = (flags & (1u << 23u)) != 0u;
-    if (flags >= (1u << 24u) || fn > 5u || dst >= 256u ||
-        (!ternary && (imm.y != 0u || mode != 0u || saturate ||
-                       (flags & ((3u << 11u) | (1u << 15u) | (63u << 17u))) != 0u)))
+    if (!half16_control_valid(flags, imm.y) || dst >= 256u)
         return INVALID;
     uint sources[3] = uint[3](a, b, imm.y);
     uint kinds[3];
@@ -3662,7 +3707,7 @@ uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
             uint selector = (flags >> (13u+k)) & 1u;
             uint half_value = (read_operand(base,kinds[k],sources[k],lane,mask) >>
                                (16u*selector)) & 65535u;
-            if (ternary) {
+            if (half16_float_operand(fn, k)) {
                 if ((flags & (1u << (17u+k))) != 0u) half_value &= 0x7fffu;
                 if ((flags & (1u << (20u+k))) != 0u) half_value ^= 0x8000u;
                 half_value = fp16_flush(half_value,(mode & 4u) != 0u);
@@ -3671,8 +3716,24 @@ uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
             operands[k] = half_value;
         }
         uint result;
-        if (!ternary) {
-            result = packed_integer_eval(4u + fn, operands.x, operands.y, 0u, false);
+        if (!floating) {
+            uint integer_fn = fn <= 2u ? 4u + fn :
+                fn == 14u ? 10u : fn == 15u ? 2u : fn == 16u ? 3u : 0u;
+            result = packed_integer_eval(integer_fn, operands.x, operands.y, operands.z, saturate);
+        } else if (fn >= 6u) {
+            if (fn == 12u) {
+                result = fp16_ldexp(operands.x, operands.y, mode);
+            } else if (fn == 13u) {
+                if (!fp16_unambiguous_mad(operands.x, operands.y, operands.z, mode, result))
+                    return UNDEFINED_INPUT;
+            } else {
+                uint f = fn == 6u ? 0u : fn == 7u ? 1u : fn == 8u ? 5u :
+                         fn == 9u ? 2u : fn == 10u ? 3u : 4u;
+                if (!fp16_admissible(f, operands.x, operands.y, 0u, mode))
+                    return UNDEFINED_INPUT;
+                result = fp16_eval(f, operands.x, operands.y, 0u, mode);
+            }
+            if (saturate) result = (result & 0x8000u) != 0u ? 0u : min(result, 0x3c00u);
         } else {
             order_half16(operands.x, operands.y);
             order_half16(operands.y, operands.z);
