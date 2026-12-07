@@ -69,6 +69,7 @@ const uint GDS_RETURN = 1u << 18u;
 const uint SCALAR_READABLE = 1u << 16u;
 const uint READ_ONLY_BUFFER = 1u << 17u;
 const uint BUFFER_PERMISSIONS = SCALAR_READABLE | READ_ONLY_BUFFER;
+const uint FLAT_IMAGE_ALIAS = 1u << 18u;
 const uint SCALAR_MEMORY_BINDING = 10u << 8u;
 const uint GDS_SNAPSHOT_BINDING = 11u << 8u;
 const uint GDS_SNAPSHOT_WRITE_BINDING = 12u << 8u;
@@ -2862,28 +2863,34 @@ uint fp64_relation(uvec2 a,uvec2 b,uint mode) {
 }
 
 bool image_descriptor_half(uint base, uint reg, uint header, uint kind) {
-    if (words[header + 6u] != (reg | kind)) return false;
+    if ((words[header + 6u] & ~FLAT_IMAGE_ALIAS) != (reg | kind)) return false;
     for (uint k = 0u; k < 4u; ++k) {
         if (words[header + k] != words[base + SGPR + reg + k]) return false;
     }
     return true;
 }
 
-bool find_image_storage(uint base, uint reg, bool writable, out uint first, out uint count) {
+bool find_image_storage(uint base, uint reg, bool writable, out uint first, out uint count,
+                        out uint binding_header) {
     first = 0u;
     count = 0u;
+    binding_header = 0u;
     for (uint r = 0u; r + 1u < buffer_count; ++r) {
         uint lo = buffer_base + r * 7u;
-        uint kind = words[lo + 6u] & ~255u;
+        uint kind = words[lo + 6u] & ~(255u | FLAT_IMAGE_ALIAS);
         if ((kind != 1536u && (writable || kind != 256u)) ||
             !image_descriptor_half(base, reg, lo, kind)) continue;
         uint start = words[lo + 4u], size = words[lo + 5u];
         uint hi = lo + 7u;
-        if (words[hi + 4u] != start || words[hi + 5u] != size ||
+        if (((words[hi + 6u] ^ words[lo + 6u]) & FLAT_IMAGE_ALIAS) != 0u ||
+            words[hi + 4u] != start || words[hi + 5u] != size ||
             !image_descriptor_half(base, reg + 4u, hi, kind + 256u)) continue;
-        if (count != 0u && (first != start || count != size)) return false;
+        if (count != 0u && (first != start || count != size ||
+            ((words[binding_header + 6u] ^ words[lo + 6u]) & FLAT_IMAGE_ALIAS) != 0u))
+            return false;
         first = start;
         count = size;
+        binding_header = lo;
     }
     return count >= 2u && first <= params.buffer_words && count <= params.buffer_words - first;
 }
@@ -2931,6 +2938,154 @@ bool read_image_layout(uint start, uint count, out ImageSnapshotLayout image_lay
     return image_layout.levels != 0u && cursor == count;
 }
 
+// A flagged image pair has been admitted as a raw flat view by the
+// renderer. The descriptor words still identify the full guest allocation;
+// the canonical data header describes only the visible mip/layer range.
+uint image_descriptor_word(uint header, uint index) {
+    return words[header + (index < 4u ? index : index + 3u)];
+}
+
+bool flat_alias_same_backing(uint a, uint b) {
+    for (uint k = 0u; k < 8u; ++k) {
+        uint mask = k == 3u ? ~(15u << 12u) : k == 5u ? ~0x03ffffffu : 0xffffffffu;
+        if ((image_descriptor_word(a, k) & mask) != (image_descriptor_word(b, k) & mask))
+            return false;
+    }
+    return true;
+}
+
+struct FlatAliasView {
+    ImageSnapshotLayout layout;
+    uint first;
+    uint count;
+    uint base_mip;
+    uint base_layer;
+};
+
+bool flat_alias_view(uint header, out FlatAliasView view) {
+    uint lo_tag = words[header + 6u], hi_tag = words[header + 13u];
+    uint kind = lo_tag & ~(255u | FLAT_IMAGE_ALIAS);
+    uint reg = lo_tag & 255u;
+    view.first = words[header + 4u];
+    view.count = words[header + 5u];
+    if ((lo_tag & FLAT_IMAGE_ALIAS) == 0u || (kind != 256u && kind != 1536u) ||
+        reg > 120u || (reg & 3u) != 0u ||
+        hi_tag != (FLAT_IMAGE_ALIAS | (kind + 256u) | (reg + 4u)) ||
+        words[header + 11u] != view.first || words[header + 12u] != view.count ||
+        view.first > params.buffer_words || view.count > params.buffer_words - view.first)
+        return false;
+    uint start = buffer_data + view.first;
+    if (!read_image_layout(start, view.count, view.layout) ||
+        (words[start] & (IMAGE_SNAPSHOT_FIXED_BORDER | IMAGE_SNAPSHOT_DEPTH |
+                         IMAGE_SNAPSHOT_INTEGER)) != 0u)
+        return false;
+    uint w2 = image_descriptor_word(header, 2u);
+    uint w3 = image_descriptor_word(header, 3u);
+    uint w4 = image_descriptor_word(header, 4u);
+    uint w5 = image_descriptor_word(header, 5u);
+    uint type = w3 >> 28u;
+    bool one_d = type == 8u || type == 12u;
+    bool is_array = type == 12u || type == 13u;
+    if (!one_d && !is_array && type != 9u) return false;
+    uint width = (w2 & 16383u) + 1u;
+    uint height = ((w2 >> 14u) & 16383u) + 1u;
+    view.base_mip = (w3 >> 12u) & 15u;
+    uint last_mip = (w3 >> 16u) & 15u;
+    view.base_layer = w5 & 8191u;
+    uint last_layer = (w5 >> 13u) & 8191u;
+    uint backing_layers = (w4 & 8191u) + 1u;
+    if ((w3 & (1u << 25u)) != 0u && backing_layers > 1u)
+        backing_layers = 1u << (uint(findMSB(backing_layers - 1u)) + 1u);
+    uint expected_kind = one_d ? (is_array ? 5u : 4u) : (is_array ? 1u : 0u);
+    return view.base_mip <= last_mip && view.base_layer <= last_layer &&
+           last_layer < backing_layers && last_mip <= uint(findMSB(max(width, height))) &&
+           (!one_d || height == 1u) &&
+           (is_array || (view.base_layer == 0u && last_layer == 0u && backing_layers == 1u)) &&
+           view.layout.kind == expected_kind &&
+           view.layout.levels == last_mip - view.base_mip + 1u &&
+           view.layout.slices == last_layer - view.base_layer + 1u &&
+           view.layout.width == max(1u, width >> view.base_mip) &&
+           view.layout.height == max(1u, height >> view.base_mip);
+}
+
+bool flat_alias_same_view(FlatAliasView a, FlatAliasView b) {
+    return a.first == b.first && a.count == b.count && a.base_mip == b.base_mip &&
+           a.base_layer == b.base_layer && a.layout.levels == b.layout.levels &&
+           a.layout.slices == b.layout.slices;
+}
+
+bool flat_alias_storage_overlap(FlatAliasView a, FlatAliasView b) {
+    return a.first <= b.first ? b.first - a.first < a.count : a.first - b.first < b.count;
+}
+
+// coord = (view-relative mip, x, y, layer). The source has already
+// validated every active lane. A non-visible target texel is a no-op.
+bool flat_alias_texel(FlatAliasView source, FlatAliasView target, uvec4 coord,
+                      out uint offset) {
+    uint m = source.base_mip + coord.x;
+    uint l = source.base_layer + coord.w;
+    if (m < target.base_mip || l < target.base_layer) return false;
+    m -= target.base_mip;
+    l -= target.base_layer;
+    if (m >= target.layout.levels || l >= target.layout.slices) return false;
+    uint w = max(1u, target.layout.width >> m);
+    uint h = max(1u, target.layout.height >> m);
+    if (coord.y >= w || coord.z >= h) return false;
+    offset = buffer_data + target.first + target.layout.offsets[m] +
+             ((l * h + coord.z) * w + coord.y) * 4u;
+    return true;
+}
+
+// Build no guest writes until every target pair, range and current texel
+// has passed validation. After the source instruction completes, publish
+// the final canonical texel to each overlapping view, including read-only
+// descriptor aliases; this never grants the latter store permission.
+bool flat_alias_publish(uint source_header, uvec2 active, uint offsets[64],
+                        uvec4 coordinates[64], bool publish) {
+    FlatAliasView source;
+    if (!flat_alias_view(source_header, source)) return false;
+    for (uint r = 0u; r + 1u < buffer_count; ++r) {
+        uint header = buffer_base + r * 7u;
+        uint tag = words[header + 6u];
+        uint kind = tag & ~(255u | FLAT_IMAGE_ALIAS);
+        if ((tag & FLAT_IMAGE_ALIAS) == 0u || (kind != 256u && kind != 1536u) ||
+            !flat_alias_same_backing(source_header, header))
+            continue;
+        FlatAliasView target;
+        if (!flat_alias_view(header, target)) return false;
+        if (flat_alias_same_view(source, target)) continue;
+        if (flat_alias_storage_overlap(source, target)) return false;
+        if (!publish) {
+            // Different physical views cannot share overlapping canonical
+            // storage; identical SGPR aliases may name the same snapshot.
+            for (uint p = 0u; p < r; ++p) {
+                uint prior_header = buffer_base + p * 7u;
+                uint prior_tag = words[prior_header + 6u];
+                uint prior_kind = prior_tag & ~(255u | FLAT_IMAGE_ALIAS);
+                if ((prior_tag & FLAT_IMAGE_ALIAS) == 0u ||
+                    (prior_kind != 256u && prior_kind != 1536u) ||
+                    !flat_alias_same_backing(source_header, prior_header))
+                    continue;
+                FlatAliasView prior;
+                if (!flat_alias_view(prior_header, prior)) return false;
+                if (flat_alias_storage_overlap(prior, target) &&
+                    !flat_alias_same_view(prior, target))
+                    return false;
+            }
+        }
+        for (uint lane = 0u; lane < 64u; ++lane) {
+            if (!lane_set(active, lane)) continue;
+            uint at;
+            if (!flat_alias_texel(source, target, coordinates[lane], at)) continue;
+            for (uint c = 0u; c < 4u; ++c) {
+                if (publish) words[at + c] = words[offsets[lane] + c];
+                else if (words[at + c] != words[offsets[lane] + c]) return false;
+            }
+        }
+    }
+    return true;
+}
+
 uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
     uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
     bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
@@ -2957,7 +3112,8 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     if (empty_mask(exec_mask)) return ADVANCED;
     for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
     uint first, count;
-    if (!find_image_storage(base, b, false, first, count)) return missing_resource();
+    uint binding_header;
+    if (!find_image_storage(base, b, false, first, count, binding_header)) return missing_resource();
     uint start = buffer_data + first;
     ImageSnapshotLayout image_layout;
     if (!read_image_layout(start, count, image_layout)) return MEMORY_FAULT;
@@ -4525,7 +4681,8 @@ uint step_wave(uint w) {
         for(uint k=0u;k<n;++k)if(!defined_mask(base,dst+k,effect_mask))return UNDEFINED_INPUT;
         for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
         uint first, count;
-        if (!find_image_storage(base, b, true, first, count)) return missing_resource();
+        uint binding_header;
+        if (!find_image_storage(base, b, true, first, count, binding_header)) return missing_resource();
         uint start = buffer_data + first;
         ImageSnapshotLayout image_layout;
         if (!read_image_layout(start, count, image_layout) ||
@@ -4540,7 +4697,7 @@ uint step_wave(uint w) {
         if (a > 256u - coords - uint(has_mip)) return INVALID;
         for (uint k = minimum_coords; k < coords + uint(has_mip); ++k)
             if (!defined_mask(base, a + k, effect_mask)) return UNDEFINED_INPUT;
-        uint offsets[64];uvec4 values[64];
+        uint offsets[64];uvec4 values[64];uvec4 coordinates[64];
         for(uint lane=0u;lane<64u;++lane)if(lane_set(effect_mask,lane)) {
             uint x = read_v(base, a, lane);
             uint y = one_d ? 0u : read_v(base, a + 1u, lane);
@@ -4553,6 +4710,7 @@ uint step_wave(uint w) {
             uint w = max(1u, image_layout.width >> mip), h = max(1u, image_layout.height >> mip);
             if (x >= w || y >= h) return MEMORY_FAULT;
             offsets[lane] = start + image_layout.offsets[mip] + ((layer * h + y) * w + x) * 4u;
+            coordinates[lane] = uvec4(mip, x, y, layer);
             values[lane]=uvec4(0);
             for(uint k=0u;k<n;++k)values[lane][k]=read_v(base,dst+k,lane);
             if(atom&&!float_atomic_admissible(fn,words[offsets[lane]],values[lane].x))
@@ -4561,6 +4719,9 @@ uint step_wave(uint w) {
                 if(lane_set(effect_mask,other)&&offsets[lane]==offsets[other]&&
                    any(notEqual(values[lane],values[other])))return CONFLICTING_WRITES;
         }
+        bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
+        if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, false))
+            return MEMORY_FAULT;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(effect_mask,lane)) {
             uint offset=offsets[lane];
             if(atom) {
@@ -4569,6 +4730,8 @@ uint step_wave(uint w) {
                 if(rtn)write_v(base,dst,lane,old);
             } else for(uint k=0u;k<n;++k)words[offset+k]=values[lane][k];
         }
+        if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, true))
+            return MEMORY_FAULT;
         break;
     }
     case SCALAR_MEMORY_READ: {
@@ -5202,7 +5365,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 130u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 131u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
@@ -5224,12 +5387,12 @@ void main() {
         // the permission even for malformed direct ABI submissions.
         for (uint r = 0u; r < buffer_count; ++r) {
             uint tag = words[buffer_base + r * 7u + 6u];
-            uint kind = tag & ~(255u | BUFFER_PERMISSIONS);
+            uint kind = tag & ~(255u | BUFFER_PERMISSIONS | FLAT_IMAGE_ALIAS);
             bool immutable = kind == 0u ? (tag & BUFFER_PERMISSIONS) != 0u :
                 ((tag & BUFFER_PERMISSIONS) == 0u &&
                  (kind == 256u || kind == 512u || kind == 1024u ||
                   kind == 2304u || kind == SCALAR_MEMORY_BINDING || kind == GDS_SNAPSHOT_BINDING));
-            if (!immutable) {
+            if (!immutable || ((tag & FLAT_IMAGE_ALIAS) != 0u && kind != 256u && kind != 512u)) {
                 if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
                 return;
             }
