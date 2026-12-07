@@ -675,7 +675,79 @@ static void TestStorageImageFormatCodec() {
     assert(values[0]==0x3f008081u);
 }
 
+static void TestRaw32ImageBackingKeys() {
+    using Flat=FlatImageSnapshot;
+    using K=ResourceKind;
+    const auto descriptor=[](Word data,Word number,Word base_mip=0,Word layer=0) {
+        return Flat::Descriptor{0x100u,(data<<20)|(number<<26),3u|(3u<<14),
+            (13u<<28)|(2u<<16)|(base_mip<<12),3u,layer|(layer<<13),0u,0u};
+    };
+    for(Word data=0;data<64;++data)for(Word number=0;number<16;++number) {
+        const auto d=descriptor(data,number);
+        const Word expected=(number==4||number==5||number==7)?
+            (data==4?1u:data==11?2u:data==14?4u:0u):0u;
+        assert(Flat::Raw32Components(d)==expected);
+        const auto key=Flat::RawBackingDescriptor(d);
+        assert(Flat::RawBackingDescriptor(key)==key);
+        if(expected) {
+            for(Word other:{4u,5u,7u})
+                assert(key==Flat::RawBackingDescriptor(descriptor(data,other,2,3)));
+            for(Word other:{0u,1u,2u,3u,6u,8u,9u,10u,11u,12u,13u,14u,15u})
+                assert(key!=Flat::RawBackingDescriptor(descriptor(data,other)));
+        } else {
+            assert(key==Flat::BackingDescriptor(d));
+        }
+    }
+    for(Word a:{4u,11u,14u})for(Word b:{4u,11u,14u})
+        assert((Flat::RawBackingDescriptor(descriptor(a,4))==
+                Flat::RawBackingDescriptor(descriptor(b,7)))==(a==b));
+    auto base=descriptor(14,7);
+    const auto key=Flat::RawBackingDescriptor(base);
+    for(Word word=0;word<8;++word) {
+        // Non-view bits (address, extent, swizzle, pitch, metadata and
+        // reserved fields) remain part of the backing identity.
+        const Word bit=word==1?0u:word==3?0u:word==5?31u:0u;
+        auto altered=base;
+        altered[word]^=1u<<bit;
+        assert(key!=Flat::RawBackingDescriptor(altered));
+    }
+
+    const auto a=descriptor(4,4);
+    const auto b=descriptor(4,7,1);
+    const auto pair=[](const Flat::Descriptor& descriptor,Word first,Word count,Word sgpr,
+                       bool write) {
+        std::array<Word,4> low{},high{};
+        std::copy_n(descriptor.begin(),4,low.begin());
+        std::copy_n(descriptor.begin()+4,4,high.begin());
+        std::array<RawBinding,2> result{{
+            {low,first,count,sgpr,write?K::ImageWriteLow:K::ImageLow},
+            {high,first,count,sgpr+4,write?K::ImageWriteHigh:K::ImageHigh},
+        }};
+        result[0].image_alias=true;
+        result[1].image_alias=true;
+        return result;
+    };
+    for(bool reverse:{false,true}) {
+        const auto first=pair(a,0,64,0,true);
+        for(Word offset:{0u,1u,63u,64u,65u}) {
+            const auto second=pair(b,offset,32,8,false);
+            const auto table=reverse?
+                std::array<RawBinding,4>{second[0],second[1],first[0],first[1]}:
+                std::array<RawBinding,4>{first[0],first[1],second[0],second[1]};
+            assert(RawBindingsFit(table,128)==(offset>=64u));
+        }
+        for(Word offset:{0u,64u}) {
+            const auto duplicate=pair(a,offset,64,8,false);
+            const auto table=reverse?
+                std::array<RawBinding,4>{duplicate[0],duplicate[1],first[0],first[1]}:
+                std::array<RawBinding,4>{first[0],first[1],duplicate[0],duplicate[1]};
+            assert(RawBindingsFit(table,128)==(offset==0u));
+        }
+    }
+}
+
 int main() {
+    TestRaw32ImageBackingKeys();
     TestStorageImageFormatCodec();
     TestFlatImageDescriptorMapping();
     TestImageAliasBindingPermissions();
