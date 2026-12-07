@@ -1053,6 +1053,18 @@ struct VirtualStorageImage {
         return true;
     }
 
+    bool CanShareRawBacking(const VirtualStorageImage& other) const {
+        return !sampled && !other.sampled &&
+               VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor)) &&
+               VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(other.descriptor)) &&
+               BackingDescriptor(descriptor) == BackingDescriptor(other.descriptor) &&
+               SamePhysicalLayout(desc.info, other.desc.info);
+    }
+
+    bool CanSnapshotTogether(const VirtualStorageImage& other) const {
+        return CanSnapshotSeparately(other) || CanShareRawBacking(other);
+    }
+
     bool CanSnapshotSeparately(const VirtualStorageImage& other) const {
         if ((sampled && sampled->depth) || (other.sampled && other.sampled->depth) ||
             BackingDescriptor(descriptor) != BackingDescriptor(other.descriptor))
@@ -4579,7 +4591,31 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare) &&
                    (aliased_slots & (1u << (inst.b / 4)));
         });
-        auto entry = !image_written && !atomic
+        // Mutable aliases must use one raw canonical representation. Do
+        // not change sampled semantics for disjoint or immutable views.
+        const auto view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(words));
+        const auto overlaps_view = [&](const auto& alias) {
+            if (!view || alias.descriptor == words || !(image_written || alias.written) ||
+                VirtualStorageImage::BackingDescriptor(alias.descriptor) !=
+                    VirtualStorageImage::BackingDescriptor(words))
+                return false;
+            const auto peer = VirtualFlatImageView::Describe(
+                std::bit_cast<AmdGpu::Image>(alias.descriptor));
+            if (!peer)
+                return false;
+            const V::ImageSubresourceRange a{view->base_mip, view->mip_count,
+                                             view->base_layer, view->layer_count};
+            const V::ImageSubresourceRange b{peer->base_mip, peer->mip_count,
+                                             peer->base_layer, peer->layer_count};
+            return a.Overlaps(b);
+        };
+        const bool coherent = std::ranges::any_of(capture.images, overlaps_view);
+        if (coherent && (depth || std::ranges::any_of(compiled.code, [&](const auto& inst) {
+                return inst.op == V::Op::ImageLoad2D && (inst.imm & 16u) &&
+                       inst.b < V::ScalarRegisters && (aliased_slots & (1u << (inst.b / 4)));
+            })))
+            return false; // Converted/filtered mutable aliases need a separate contract.
+        auto entry = !image_written && !atomic && !coherent
                          ? VirtualStorageImage::DescribeReadOnly(words, depth)
                          : std::nullopt;
         if (!entry && !depth)
@@ -4602,7 +4638,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             if (previous != existing &&
                 overlap(info.guest_address, info.guest_size, previous->desc.info.guest_address,
                         previous->desc.info.guest_size) &&
-                !entry->CanSnapshotSeparately(*previous))
+                !entry->CanSnapshotTogether(*previous))
                 return false;
         if (std::ranges::any_of(compiled.code, [&](const auto& inst) {
                 return inst.b == sgpr &&
@@ -4629,11 +4665,13 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                               written ? V::ResourceKind::ImageWriteLow : V::ResourceKind::ImageLow},
                              0,
                              0});
+        resources.back().binding.image_alias = coherent;
         resources.push_back(
             {{high, first, count, sgpr + 4,
               written ? V::ResourceKind::ImageWriteHigh : V::ResourceKind::ImageHigh},
              0,
              0});
+        resources.back().binding.image_alias = coherent;
     }
     const std::array<u32, 3> local{cs.num_thread_x.full, cs.num_thread_y.full,
                                    cs.num_thread_z.full};
@@ -4787,7 +4825,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return false;
         texture_cache.UpdateImage(entry.id);
     }
-    // Disjoint view admission assumes one physical Vulkan backing. Check
+    // Aliased view admission assumes one physical Vulkan backing. Check
     // that the cache agrees before downloading any of the private snapshots.
     for (std::size_t i = 0; i < images.size(); ++i) {
         for (std::size_t j = 0; j < i; ++j) {
@@ -4796,7 +4834,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             const auto& ai = a.desc.info;
             const auto& bi = b.desc.info;
             if (overlap(ai.guest_address, ai.guest_size, bi.guest_address, bi.guest_size) &&
-                (a.id != b.id || !a.CanSnapshotSeparately(b) ||
+                (a.id != b.id || !a.CanSnapshotTogether(b) ||
                  !VirtualStorageImage::SamePhysicalLayout(ai, texture_cache.GetImage(a.id).info)))
                 return false;
         }
@@ -4823,6 +4861,44 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!entry.Pack({dest, entry.layout.words}, read.ref.mapped))
             return false;
     }
+    // Validate the full shared initial contents, not only the texels a
+    // particular instruction happens to touch. The dispatch must never
+    // reconcile two different cache snapshots of the same physical image.
+    const auto image_alias = [&](const VirtualStorageImage& image) {
+        return std::ranges::any_of(resources, [&](const auto& resource) {
+            return resource.binding.image_alias && resource.binding.first == image.first;
+        });
+    };
+    const auto image_words = [&](const VirtualStorageImage& image) {
+        const auto* data = reinterpret_cast<const u32*>(state.mapped + resource_offset);
+        return std::span<const u32>{data + image.first, image.layout.words};
+    };
+    const auto validate_image_aliases = [&] {
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            const auto& a = images[i];
+            if (!image_alias(a))
+                continue;
+            const auto aw = image_words(a);
+            const auto av = V::FlatImageSnapshot::FromDescriptor(a.descriptor, aw);
+            if (!av)
+                return false;
+            for (std::size_t j = 0; j < i; ++j) {
+                const auto& b = images[j];
+                if (!image_alias(b) || !a.CanShareRawBacking(b))
+                    continue;
+                const auto bw = image_words(b);
+                const auto bv = V::FlatImageSnapshot::FromDescriptor(b.descriptor, bw);
+                if (!bv || !av->VisitOverlap(*bv, [&](auto lhs, auto rhs) {
+                        return std::ranges::equal(aw.subspan(lhs.first, lhs.count),
+                                                  bw.subspan(rhs.first, rhs.count));
+                    }))
+                    return false;
+            }
+        }
+        return true;
+    };
+    if (!validate_image_aliases())
+        return false;
     for (const auto& shifted : shifted_buffers) {
         const auto& resource = resources[shifted.resource];
         std::vector<u32> copy(shifted.copy_bytes / sizeof(u32));
@@ -4989,7 +5065,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             first += batch.count;
         }
     }
-    if (!replay_schedule->Done())
+    if (!replay_schedule->Done() || !validate_image_aliases())
         return false;
     for (std::size_t i = 0; i < capture.memory.size(); ++i) {
         const auto& memory = capture.memory[i];
