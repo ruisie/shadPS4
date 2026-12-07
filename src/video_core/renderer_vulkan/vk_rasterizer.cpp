@@ -3052,6 +3052,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     using ImageBackingKey = std::pair<std::array<u32, 8>, vk::Format>;
     using ImageBackingEntry = std::pair<u64, VirtualStorageImage::ImageId>;
     std::map<ImageBackingKey, ImageBackingEntry> flat_image_backings;
+    std::map<std::array<u32, 8>, R::DrawResourceAccesses::ImageView> coherent_image_views;
     const auto read_memory = [&](VAddr address, std::span<u32> words) {
         return !overlaps_storage_buffer(address, words.size_bytes()) &&
                std::ranges::none_of(planes, [&](const auto& plane) {
@@ -3103,9 +3104,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 std::pair{descriptor, sampled}, static_cast<u64>(exact_image_ids.size()) + 1);
             const R::DrawResourceAccesses::ImageView range{
                 backing->second.first, info.resources.levels, info.resources.layers,
-                {view->base_mip, view->mip_count, view->base_layer, view->layer_count}};
-            return guest_accesses.Register(context, info.guest_address, info.guest_size, writes,
-                                           R::DrawAccessKind::ExactImage, exact->second, range);
+                {view->base_mip, view->mip_count, view->base_layer, view->layer_count},
+                !sampled};
+            if (!guest_accesses.Register(context, info.guest_address, info.guest_size, writes,
+                                         R::DrawAccessKind::ExactImage, exact->second, range))
+                return false;
+            if (!sampled) {
+                const auto [entry, added] = coherent_image_views.try_emplace(descriptor, range);
+                if (entry->second != range)
+                    return false;
+            }
+            return true;
         };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
@@ -3729,8 +3738,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             const auto& high = snapshot->bindings[i + 1];
             const u32 header = (words.front() & V::ImageSnapshotLayout::Extended) ? 4 : 2;
-            if (!exact_coherence.Register(R::DrawExactCoherence::Image(binding, high),
-                    words, kind == V::ResourceKind::ImageWriteLow, header))
+            const auto key = R::DrawExactCoherence::Image(binding, high);
+            const auto view = coherent_image_views.find(key.descriptor);
+            const auto mapping = view == coherent_image_views.end()
+                ? std::optional<R::DrawResourceAccesses::ImageView>{}
+                : std::optional{view->second};
+            if (!exact_coherence.Register(key, words, kind == V::ResourceKind::ImageWriteLow,
+                                          header, mapping))
                 return false;
         }
     }
