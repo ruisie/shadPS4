@@ -575,6 +575,83 @@ struct StorageImageFormat {
             FormattedBufferLayout::FieldMask(format.FieldBits(channel)));
     }
 
+    // Transfer bytes are explicitly little-endian, independent of the
+    // host object representation. Only admit source texels for which the
+    // canonical value uniquely reproduces every original physical bit.
+    std::optional<std::array<Word, 4>> DecodeTexel(
+        std::span<const std::uint8_t> bytes) const {
+        if (bytes.size() != format.Bytes())
+            return std::nullopt;
+        std::array<Word, 4> raw{}, reencoded{};
+        for (Word i = 0; i < bytes.size(); ++i)
+            raw[i / 4] |= Word{bytes[i]} << ((i % 4) * 8);
+        std::array<Word, 4> result{0, 0, 0, 0x3f800000u};
+        for (Word c = 0; c < format.components; ++c) {
+            result[c] = format.Read(raw, 0, c);
+            const auto encoded = format.Encode(result[c], c);
+            if (!encoded)
+                return std::nullopt;
+            format.Store(reencoded, 0, c, *encoded);
+        }
+        if (raw != reencoded)
+            return std::nullopt;
+        return result;
+    }
+
+    std::optional<std::array<std::uint8_t, 16>> EncodeTexel(
+        std::span<const Word> words) const {
+        if (words.size() != 4)
+            return std::nullopt;
+        std::array<Word, 4> raw{};
+        for (Word c = 0; c < format.components; ++c) {
+            const auto encoded = format.Encode(words[c], c);
+            if (!encoded)
+                return std::nullopt;
+            format.Store(raw, 0, c, *encoded);
+            // The executor must have already applied the storage format's
+            // quantization. A noncanonical GPU result must not be rounded
+            // again at guest writeback.
+            if (format.Read(raw, 0, c) != words[c])
+                return std::nullopt;
+        }
+        for (Word c = format.components; c < 4; ++c)
+            if (words[c] != (c == 3 ? 0x3f800000u : 0u))
+                return std::nullopt;
+        std::array<std::uint8_t, 16> bytes{};
+        for (Word i = 0; i < format.Bytes(); ++i)
+            bytes[i] = static_cast<std::uint8_t>(raw[i / 4] >> ((i % 4) * 8));
+        return bytes;
+    }
+
+    // These buffers are draw/dispatch-private staging spans. Callers discard
+    // all staged output on failure; guest allocations are never passed in.
+    bool DecodeTexels(std::span<const std::uint8_t> bytes, std::span<Word> words) const {
+        if (words.size() % 4 || bytes.size() % format.Bytes() ||
+            words.size() / 4 != bytes.size() / format.Bytes())
+            return false;
+        for (std::size_t p = 0; p < words.size() / 4; ++p) {
+            const auto decoded = DecodeTexel(bytes.subspan(p * format.Bytes(), format.Bytes()));
+            if (!decoded)
+                return false;
+            std::ranges::copy(*decoded, words.begin() + p * 4);
+        }
+        return true;
+    }
+
+    bool EncodeTexels(std::span<const Word> words, std::span<std::uint8_t> bytes) const {
+        if (words.size() % 4 || bytes.size() % format.Bytes() ||
+            words.size() / 4 != bytes.size() / format.Bytes())
+            return false;
+        for (std::size_t p = 0; p < words.size() / 4; ++p) {
+            const auto encoded = EncodeTexel(words.subspan(p * 4, 4));
+            if (!encoded)
+                return false;
+            std::ranges::copy(std::span{*encoded}.first(format.Bytes()),
+                              bytes.begin() + p * format.Bytes());
+        }
+        return true;
+    }
+
     bool Convert(std::array<Word, 4>& values, Word mask) const {
         if (mask != (1u << format.components) - 1u)
             return false;
