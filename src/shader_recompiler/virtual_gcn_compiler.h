@@ -3130,13 +3130,30 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool writes_vcc = function == AluFunction::AddU ||
                                     function == AluFunction::SubU ||
                                     function == AluFunction::AddC || function == AluFunction::SubB;
-            if (!Vector(dst) || !lhs || !rhs ||
-                ((writes_vcc || function == AluFunction::Select) &&
-                 inst.encoding != Gcn::InstEncoding::VOP2) ||
-                (writes_vcc && inst.dst[1].field != F::VccLo))
+            if (!Vector(dst) || !lhs || !rhs)
                 return bad();
-            op = {Op::VectorAlu, dst.code, lhs->value, rhs->value,
-                  AluControl(function, lhs->kind, rhs->kind)};
+            if (VectorMaskFunction(function) && inst.encoding == Gcn::InstEncoding::VOP3) {
+                const auto token = [](const Gcn::InstOperand& operand) -> std::optional<Word> {
+                    if (operand.field == F::VccLo && Plain(operand))
+                        return 0u;
+                    if (Pair(operand) && VectorMaskTokenValid(operand.code + 1))
+                        return operand.code + 1;
+                    return std::nullopt;
+                };
+                const auto input = VectorMaskReads(function) ? token(inst.src[2]) :
+                                                               std::optional<Word>{0};
+                const auto output = writes_vcc ? token(inst.dst[1]) : std::optional<Word>{0};
+                if (!input || !output)
+                    return bad();
+                op = {Op::VectorMaskAlu, dst.code, lhs->value, rhs->value,
+                      VectorMaskAluControl(function, lhs->kind, rhs->kind, *input, *output)};
+            } else {
+                if ((VectorMaskFunction(function) && inst.encoding != Gcn::InstEncoding::VOP2) ||
+                    (writes_vcc && inst.dst[1].field != F::VccLo))
+                    return bad();
+                op = {Op::VectorAlu, dst.code, lhs->value, rhs->value,
+                      AluControl(function, lhs->kind, rhs->kind)};
+            }
             break;
         }
         case Opcode::S_LOAD_DWORD:
