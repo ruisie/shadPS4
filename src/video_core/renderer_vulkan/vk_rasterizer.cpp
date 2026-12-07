@@ -4589,6 +4589,9 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     if (u64{group_count} * slices > dispatch_budget) {
         return false;
     }
+    auto replay_schedule = V::ComputeReplaySchedule::Create(*batches, slices, has_backedge);
+    if (!replay_schedule)
+        return false;
     const auto fill_batch = [&](u8* mapped, u32 first) {
         for (u32 index = 0; index < batches->Count(first); ++index) {
             const u32 absolute = first + index;
@@ -4755,32 +4758,58 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                          static_cast<u32>(resources.size()),
                          0,
                          1};
-    for (u32 first = 0; first < group_count;) {
-        const u32 count = batches->Count(first);
-        if (first != 0) {
-            // The previous batch completed and was invalidated. Only replace
-            // its group states, leaving the common resource snapshot intact.
-            if (!fill_batch(state.mapped, first)) {
+    const auto batch_words = [&](V::ComputeReplaySchedule::Batch batch) {
+        return std::span{reinterpret_cast<u32*>(state.mapped),
+                         std::size_t{batch.count} * group_words};
+    };
+    const auto run_batch = [&](V::ComputeReplaySchedule::Batch batch, u32 round) {
+        if (!replay_schedule->BatchLive(batch))
+            return true;
+        // For a resident dispatch, the GPU state remains in place across
+        // rounds. For a spilled dispatch, reload only group state; the
+        // shared backing and dispatch-wide GDS access ledger stay intact.
+        const bool first_round = round == 0;
+        if (first_round && batch.first != 0) {
+            if (!fill_batch(state.mapped, batch.first))
                 return false;
-            }
-            state.buffer->Flush(state.offset, u64{count} * group_words * sizeof(u32));
+            state.buffer->Flush(state.offset, batch_words(batch).size_bytes());
+        } else if (!first_round && replay_schedule->Spilled()) {
+            if (!replay_schedule->Restore(batch, batch_words(batch)))
+                return false;
+            state.buffer->Flush(state.offset, batch_words(batch).size_bytes());
         }
         const auto cmdbuf = scheduler.CommandBuffer();
         cmdbuf.pipelineBarrier2(input_dep);
-        for (u32 index = 0; index < count; ++index) {
+        std::vector<u32> issued;
+        issued.reserve(batch.count);
+        bool recorded = false;
+        for (u32 index = 0; index < batch.count; ++index) {
+            const u32 absolute = batch.first + index;
+            if (!replay_schedule->Live(absolute))
+                continue;
             dispatch.serial_group = index;
-            dispatch.gds_group = dispatch_gds ? first + index + 1 : 0;
-            for (u32 slice = 0; slice < slices; ++slice) {
-                if (index != 0 || slice != 0) {
-                    cmdbuf.pipelineBarrier2(between_dep);
+            dispatch.gds_group = dispatch_gds ? absolute + 1 : 0;
+            // Acyclic programs can execute their complete bounded slice
+            // sequence at once. Polling programs yield to other groups.
+            const u32 count = replay_schedule->Interleaved() ? 1u : slices;
+            for (u32 slice = 0; slice < count; ++slice) {
+                if (!dispatch_budget || !replay_schedule->Issue(absolute)) {
+                    scheduler.Finish();
+                    return false;
                 }
+                if (recorded)
+                    cmdbuf.pipelineBarrier2(between_dep);
                 if (!virtual_compute->Record(static_cast<VkCommandBuffer>(cmdbuf), dispatch)) {
                     scheduler.Finish();
                     return false;
                 }
+                recorded = true;
                 --dispatch_budget;
             }
+            issued.push_back(index);
         }
+        if (!recorded)
+            return true;
         runtime.AccessBuffer(state.buffer, state.offset, state.size,
                              vk::PipelineStageFlagBits2::eComputeShader,
                              vk::AccessFlagBits2::eShaderWrite);
@@ -4788,10 +4817,13 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         scheduler.Finish();
         state.Invalidate();
         bool failed = false;
-        const auto state_words = reinterpret_cast<const u32*>(state.mapped);
-        for (u32 index = 0; index < count; ++index) {
-            const std::span group{state_words + u64{index} * group_words, group_words};
-            if (group[0] == static_cast<u32>(V::Status::Halted))
+        const auto words = batch_words(batch);
+        for (u32 index : issued) {
+            const u32 absolute = batch.first + index;
+            const auto group = words.subspan(std::size_t{index} * group_words, group_words);
+            if (!replay_schedule->Observe(absolute, group[0]))
+                return false;
+            if (!replay_schedule->Failed(absolute) && !replay_schedule->Exhausted(absolute))
                 continue;
             failed = true;
             if (group[0] == static_cast<u32>(V::Status::ResourceUnavailable)) {
@@ -4802,13 +4834,26 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                     });
             } else {
                 LOG_DEBUG(Render_Vulkan, "Virtual compute shader {:#x}: group {} status {}",
-                          virtual_compute_code->hash, first + index, group[0]);
+                          virtual_compute_code->hash, absolute, group[0]);
             }
         }
         if (failed)
             return false;
-        first += count;
+        if (replay_schedule->Spilled() && !replay_schedule->Save(batch, words))
+            return false;
+        return true;
+    };
+    const u32 rounds = replay_schedule->Interleaved() ? slices : 1u;
+    for (u32 round = 0; round < rounds && !replay_schedule->Done(); ++round) {
+        for (u32 first = 0; first < group_count;) {
+            const auto batch = replay_schedule->GetBatch(first);
+            if (!batch.count || !run_batch(batch, round))
+                return false;
+            first += batch.count;
+        }
     }
+    if (!replay_schedule->Done())
+        return false;
     for (std::size_t i = 0; i < capture.memory.size(); ++i) {
         const auto& memory = capture.memory[i];
         const auto& binding = resources[scalar_bindings_first + i].binding;
