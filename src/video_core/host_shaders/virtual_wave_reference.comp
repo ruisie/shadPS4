@@ -57,6 +57,7 @@ const uint CHECK_SGPR_PAIR = 81u;
 const uint PACKED_FLOAT16_ALU = 82u;
 const uint PACKED_INTEGER16_ALU = 83u;
 const uint FLOAT32_DIVIDE = 84u;
+const uint HALF16_ALU = 85u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -3139,6 +3140,73 @@ uint step_packed_integer16(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm
     return ADVANCED;
 }
 
+uint half16_key(uint value) {
+    return (value & 0x8000u) != 0u ? value ^ 65535u : value | 0x8000u;
+}
+void order_half16(inout uint a, inout uint b) {
+    if (half16_key(b) < half16_key(a)) {
+        uint temp = a;
+        a = b;
+        b = temp;
+    }
+}
+uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint flags = imm.x, fn = flags & 7u, mode = (flags >> 3u) & 15u;
+    bool ternary = fn >= 3u;
+    uint count = ternary ? 3u : 2u;
+    uint destination_shift = (flags & (1u << 16u)) != 0u ? 16u : 0u;
+    bool saturate = (flags & (1u << 23u)) != 0u;
+    if (flags >= (1u << 24u) || fn > 5u || dst >= 256u ||
+        (!ternary && (imm.y != 0u || mode != 0u || saturate ||
+                       (flags & ((3u << 11u) | (1u << 15u) | (63u << 17u))) != 0u)))
+        return INVALID;
+    uint sources[3] = uint[3](a, b, imm.y);
+    uint kinds[3];
+    for (uint k = 0u; k < count; ++k) {
+        kinds[k] = (flags >> (7u + 2u*k)) & 3u;
+        if (kinds[k] == 3u || !valid_operand(kinds[k], sources[k], true))
+            return INVALID;
+    }
+    if (empty_mask(mask)) return ADVANCED;
+    if (!defined_mask(base, dst, mask)) return UNDEFINED_INPUT;
+    for (uint k = 0u; k < count; ++k)
+        if (!defined_operand(base, kinds[k], sources[k], mask))
+            return UNDEFINED_INPUT;
+    uint values[64];
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(mask, lane)) continue;
+        uvec3 operands = uvec3(0u);
+        for (uint k = 0u; k < count; ++k) {
+            uint selector = (flags >> (13u+k)) & 1u;
+            uint half_value = (read_operand(base,kinds[k],sources[k],lane,mask) >>
+                               (16u*selector)) & 65535u;
+            if (ternary) {
+                if ((flags & (1u << (17u+k))) != 0u) half_value &= 0x7fffu;
+                if ((flags & (1u << (20u+k))) != 0u) half_value ^= 0x8000u;
+                half_value = fp16_flush(half_value,(mode & 4u) != 0u);
+                if ((half_value & 0x7fffu) > 0x7c00u) return UNDEFINED_INPUT;
+            }
+            operands[k] = half_value;
+        }
+        uint result;
+        if (!ternary) {
+            result = packed_integer_eval(4u + fn, operands.x, operands.y, 0u, false);
+        } else {
+            order_half16(operands.x, operands.y);
+            order_half16(operands.y, operands.z);
+            order_half16(operands.x, operands.y);
+            result = operands[fn == 3u ? 0u : fn == 5u ? 1u : 2u];
+            result = fp16_flush(result,(mode & 8u) != 0u);
+            if (saturate) result = (result & 0x8000u) != 0u ? 0u : min(result,0x3c00u);
+        }
+        uint write_mask = 65535u << destination_shift;
+        values[lane] = (read_v(base,dst,lane) & ~write_mask) | (result << destination_shift);
+    }
+    for (uint lane = 0u; lane < 64u; ++lane)
+        if (lane_set(mask,lane)) write_v(base,dst,lane,values[lane]);
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -3151,6 +3219,11 @@ uint step_wave(uint w) {
     // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
+        if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
+    if (op == HALF16_ALU) {
+        uint status = step_half16(base, exec_mask, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
         return status;
     }
@@ -4732,7 +4805,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 124u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 125u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
