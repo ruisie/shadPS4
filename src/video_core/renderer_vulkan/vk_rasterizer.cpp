@@ -375,23 +375,38 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 namespace {
 
-// Explicit experimental opt-in. Unknown PS4 primitive-to-wave placement
-// must not silently replace native graphics on an ordinary launch.
-bool VirtualGraphicsEnabled() {
-    static const bool enabled = [] {
+enum class VirtualGraphicsMode { Auto, Disabled, Enabled };
+
+VirtualGraphicsMode ParseVirtualGraphicsMode(const char* value) {
+    if (!value || std::string_view(value) == "auto")
+        return VirtualGraphicsMode::Auto;
+    if (std::string_view(value) == "1")
+        return VirtualGraphicsMode::Enabled;
+    return VirtualGraphicsMode::Disabled;
+}
+
+// Called only after native pipeline selection explicitly requests virtual
+// execution. On a non-Wave64 GPU, replay a rejected draw rather than dropping
+// it unconditionally. The native fast path never reaches this policy.
+// The replay profile remains experimental until verified against PS4 hardware.
+bool VirtualGraphicsEnabled(u32 subgroup_size) {
+    static const auto mode = [] {
 #ifdef _MSC_VER
         char* value = nullptr;
         size_t length = 0;
         const auto error = _dupenv_s(&value, &length, "SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS");
-        const bool result = !error && value && std::string_view(value) == "1";
+        const auto result = error ? VirtualGraphicsMode::Disabled : ParseVirtualGraphicsMode(value);
         std::free(value);
         return result;
 #else
-        const char* value = std::getenv("SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS");
-        return value && std::string_view(value) == "1";
+        return ParseVirtualGraphicsMode(std::getenv("SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS"));
 #endif
     }();
-    return enabled;
+    if (mode == VirtualGraphicsMode::Disabled)
+        return false;
+    if (mode == VirtualGraphicsMode::Enabled)
+        return true;
+    return subgroup_size != 0 && subgroup_size != Shader::Virtual::Width;
 }
 
 struct GraphicsStaging {
@@ -1543,9 +1558,17 @@ struct Rasterizer::VirtualGraphicsResources {
 
 bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                     const VirtualIndirectDraw* indirect) {
-    if (!VirtualGraphicsEnabled() || EmulatorSettings.IsPatchShaders() ||
+    if (!VirtualGraphicsEnabled(instance.SubgroupSize()) || EmulatorSettings.IsPatchShaders() ||
         EmulatorSettings.IsShaderCollect())
         return false;
+    static const bool reported = [this] {
+        LOG_WARNING(Render_Vulkan,
+                    "Native graphics rejected a draw; using experimental virtual Wave64 replay "
+                    "on subgroup size {}. PS4 wave placement is not yet certified.",
+                    instance.SubgroupSize());
+        return true;
+    }();
+    (void)reported;
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     VirtualGraphicsResources capture;
     for (u32 retry = 0; retry <= Shader::Virtual::Gpu::MaxRawBuffers * 2 && capture.wave_budget;
