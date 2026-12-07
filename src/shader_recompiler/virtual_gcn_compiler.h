@@ -2874,8 +2874,25 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::TBUFFER_LOAD_FORMAT_X:
         case Opcode::TBUFFER_LOAD_FORMAT_XY:
         case Opcode::TBUFFER_LOAD_FORMAT_XYZ:
-        case Opcode::TBUFFER_LOAD_FORMAT_XYZW: {
+        case Opcode::TBUFFER_LOAD_FORMAT_XYZW:
+        case Opcode::BUFFER_STORE_FORMAT_X:
+        case Opcode::BUFFER_STORE_FORMAT_XY:
+        case Opcode::BUFFER_STORE_FORMAT_XYZ:
+        case Opcode::BUFFER_STORE_FORMAT_XYZW:
+        case Opcode::TBUFFER_STORE_FORMAT_X:
+        case Opcode::TBUFFER_STORE_FORMAT_XY:
+        case Opcode::TBUFFER_STORE_FORMAT_XYZ:
+        case Opcode::TBUFFER_STORE_FORMAT_XYZW: {
             const bool typed = inst.encoding == Gcn::InstEncoding::MTBUF;
+            const bool store =
+                inst.opcode == Opcode::BUFFER_STORE_FORMAT_X ||
+                inst.opcode == Opcode::BUFFER_STORE_FORMAT_XY ||
+                inst.opcode == Opcode::BUFFER_STORE_FORMAT_XYZ ||
+                inst.opcode == Opcode::BUFFER_STORE_FORMAT_XYZW ||
+                inst.opcode == Opcode::TBUFFER_STORE_FORMAT_X ||
+                inst.opcode == Opcode::TBUFFER_STORE_FORMAT_XY ||
+                inst.opcode == Opcode::TBUFFER_STORE_FORMAT_XYZ ||
+                inst.opcode == Opcode::TBUFFER_STORE_FORMAT_XYZW;
             const auto& raw = inst.control.mubuf;
             const auto& format = inst.control.mtbuf;
             const auto address = typed ? EncodeBufferAddress(format, a, inst.src[3])
@@ -2893,9 +2910,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!result.raw_buffer_sgpr)
                 result.raw_buffer_sgpr = sharp;
             result.buffer_mask |= 1u << (sharp / 4);
+            if (store) {
+                result.writes_buffer = true;
+                result.write_buffer_mask |= 1u << (sharp / 4);
+            }
             op = {Op::FormattedBufferRead, b.code,
                   (*address & BufferAddress::NoVector) ? 0u : a.code, sharp,
-                  *address | (Mask{count - 1} << 13) | (Mask{layout} << BufferFormatShift)};
+                  *address | (Mask{count - 1} << 13) | (Mask{layout} << BufferFormatShift) |
+                      (store ? BufferTransferStore : 0u)};
             break;
         }
         case Opcode::IMAGE_STORE:
@@ -2910,7 +2932,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_ATOMIC_UMAX:
         case Opcode::IMAGE_ATOMIC_AND:
         case Opcode::IMAGE_ATOMIC_OR:
-        case Opcode::IMAGE_ATOMIC_XOR: {
+        case Opcode::IMAGE_ATOMIC_XOR:
+        case Opcode::IMAGE_ATOMIC_INC:
+        case Opcode::IMAGE_ATOMIC_DEC: {
             const bool has_mip = inst.opcode == Opcode::IMAGE_STORE_MIP;
             const bool atomic = inst.opcode != Opcode::IMAGE_STORE && !has_mip;
             const auto& image = inst.control.mimg;
@@ -2963,6 +2987,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::IMAGE_ATOMIC_XOR:
                 fn = AtomicFunction::Xor;
+                break;
+            case Opcode::IMAGE_ATOMIC_INC:
+                fn = AtomicFunction::Inc;
+                break;
+            case Opcode::IMAGE_ATOMIC_DEC:
+                fn = AtomicFunction::Dec;
                 break;
             default:
                 return bad();
