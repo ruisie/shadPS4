@@ -2955,7 +2955,7 @@ bool flat_alias_same_backing(uint a, uint b) {
 }
 
 struct FlatAliasView {
-    ImageSnapshotLayout layout;
+    ImageSnapshotLayout image;
     uint first;
     uint count;
     uint base_mip;
@@ -2975,7 +2975,7 @@ bool flat_alias_view(uint header, out FlatAliasView view) {
         view.first > params.buffer_words || view.count > params.buffer_words - view.first)
         return false;
     uint start = buffer_data + view.first;
-    if (!read_image_layout(start, view.count, view.layout) ||
+    if (!read_image_layout(start, view.count, view.image) ||
         (words[start] & (IMAGE_SNAPSHOT_FIXED_BORDER | IMAGE_SNAPSHOT_DEPTH |
                          IMAGE_SNAPSHOT_INTEGER)) != 0u)
         return false;
@@ -3001,17 +3001,17 @@ bool flat_alias_view(uint header, out FlatAliasView view) {
            last_layer < backing_layers && last_mip <= uint(findMSB(max(width, height))) &&
            (!one_d || height == 1u) &&
            (is_array || (view.base_layer == 0u && last_layer == 0u && backing_layers == 1u)) &&
-           view.layout.kind == expected_kind &&
-           view.layout.levels == last_mip - view.base_mip + 1u &&
-           view.layout.slices == last_layer - view.base_layer + 1u &&
-           view.layout.width == max(1u, width >> view.base_mip) &&
-           view.layout.height == max(1u, height >> view.base_mip);
+           view.image.kind == expected_kind &&
+           view.image.levels == last_mip - view.base_mip + 1u &&
+           view.image.slices == last_layer - view.base_layer + 1u &&
+           view.image.width == max(1u, width >> view.base_mip) &&
+           view.image.height == max(1u, height >> view.base_mip);
 }
 
 bool flat_alias_same_view(FlatAliasView a, FlatAliasView b) {
     return a.first == b.first && a.count == b.count && a.base_mip == b.base_mip &&
-           a.base_layer == b.base_layer && a.layout.levels == b.layout.levels &&
-           a.layout.slices == b.layout.slices;
+           a.base_layer == b.base_layer && a.image.levels == b.image.levels &&
+           a.image.slices == b.image.slices;
 }
 
 bool flat_alias_storage_overlap(FlatAliasView a, FlatAliasView b) {
@@ -3019,7 +3019,7 @@ bool flat_alias_storage_overlap(FlatAliasView a, FlatAliasView b) {
 }
 
 // coord = (view-relative mip, x, y, layer). The source has already
-// validated every active lane. A non-visible target texel is a no-op.
+// validated every effect_mask lane. A non-visible target texel is a no-op.
 bool flat_alias_texel(FlatAliasView source, FlatAliasView target, uvec4 coord,
                       out uint offset) {
     uint m = source.base_mip + coord.x;
@@ -3027,11 +3027,11 @@ bool flat_alias_texel(FlatAliasView source, FlatAliasView target, uvec4 coord,
     if (m < target.base_mip || l < target.base_layer) return false;
     m -= target.base_mip;
     l -= target.base_layer;
-    if (m >= target.layout.levels || l >= target.layout.slices) return false;
-    uint w = max(1u, target.layout.width >> m);
-    uint h = max(1u, target.layout.height >> m);
+    if (m >= target.image.levels || l >= target.image.slices) return false;
+    uint w = max(1u, target.image.width >> m);
+    uint h = max(1u, target.image.height >> m);
     if (coord.y >= w || coord.z >= h) return false;
-    offset = buffer_data + target.first + target.layout.offsets[m] +
+    offset = buffer_data + target.first + target.image.offsets[m] +
              ((l * h + coord.z) * w + coord.y) * 4u;
     return true;
 }
@@ -3040,7 +3040,7 @@ bool flat_alias_texel(FlatAliasView source, FlatAliasView target, uvec4 coord,
 // has passed validation. After the source instruction completes, publish
 // the final canonical texel to each overlapping view, including read-only
 // descriptor aliases; this never grants the latter store permission.
-bool flat_alias_publish(uint source_header, uvec2 active, uint offsets[64],
+bool flat_alias_publish(uint source_header, uvec2 effect_mask, uint offsets[64],
                         uvec4 coordinates[64], bool publish) {
     FlatAliasView source;
     if (!flat_alias_view(source_header, source)) return false;
@@ -3074,7 +3074,7 @@ bool flat_alias_publish(uint source_header, uvec2 active, uint offsets[64],
             }
         }
         for (uint lane = 0u; lane < 64u; ++lane) {
-            if (!lane_set(active, lane)) continue;
+            if (!lane_set(effect_mask, lane)) continue;
             uint at;
             if (!flat_alias_texel(source, target, coordinates[lane], at)) continue;
             for (uint c = 0u; c < 4u; ++c) {
