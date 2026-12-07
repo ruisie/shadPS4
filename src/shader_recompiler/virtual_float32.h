@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <optional>
 #include <utility>
 #include "shader_recompiler/virtual_float16.h"
@@ -47,6 +48,15 @@ enum class Function : Word {
     LegacyMul,
     LegacyMin,
     LegacyMax,
+    ReciprocalClamp,
+    ReciprocalLegacy,
+    ReciprocalSqrtClamp,
+    ReciprocalSqrtLegacy,
+    Exp2,
+    Log2,
+    Log2Clamp,
+    SinTurns,
+    CosTurns,
 };
 static_assert(static_cast<Word>(Function::I32ToF32) == 7);
 static_assert(static_cast<Word>(Function::Byte3ToF32) == 14);
@@ -426,11 +436,129 @@ constexpr Word LegacyMultiply(Word a, Word b, Word mode) {
 constexpr bool LegacyMultiplyAdmissible(Word a, Word b, Word mode) {
     return LegacyZero(a, mode) || LegacyZero(b, mode) || (Finite(a) && Finite(b));
 }
+// Candidate numerical SFU profile. All arithmetic is evaluated through the
+// same binary32 integer implementation as the ordinary ALU. This avoids
+// depending on the host GPU's transcendental instructions or subgroup size.
+// The GCN approximation ROM and exceptional NaN payloads are not certified.
+// Polynomial evaluation uses RN and preserved internal denormals; guest
+// denormal controls are applied at the input/output boundary.
+constexpr bool ExtendedApproximation(Function f) {
+    return f >= Function::ReciprocalClamp && f <= Function::CosTurns;
+}
+constexpr bool ExtendedApproximationAdmissible(Function f, Word input, Word mode) {
+    const Word a = FlushInput(input, mode);
+    const Word magnitude = a & ~Sign;
+    if (f == Function::ReciprocalClamp || f == Function::ReciprocalLegacy)
+        return ApproximationAdmissible(Function::Reciprocal, a, mode);
+    if (f == Function::ReciprocalSqrtClamp || f == Function::ReciprocalSqrtLegacy)
+        return ApproximationAdmissible(Function::ReciprocalSqrt, a, mode);
+    if ((mode & 3u) || IsNan(a))
+        return false;
+    if (f == Function::Exp2)
+        return true;
+    if (f == Function::Log2 || f == Function::Log2Clamp)
+        return magnitude == 0 || !(a & Sign);
+    // Only the documented bounded-turn profile. Larger inputs need an
+    // observation of the specific GCN generation.
+    return magnitude <= 0x43800000u; // 256 turns
+}
+template <std::size_t N>
+constexpr Word SfuPolynomial(const Word (&coefficients)[N], Word x) {
+    Word value = coefficients[N - 1];
+    for (std::size_t i = N - 1; i > 0; --i)
+        value = Fma(value, x, coefficients[i - 1], 12);
+    return value;
+}
+constexpr Word SfuExp2(Word a, Word mode) {
+    const Word magnitude = a & ~Sign;
+    if (magnitude == Infinity)
+        return a & Sign ? 0u : Infinity;
+    if (a & Sign ? magnitude >= 0x43160000u : magnitude >= 0x43000000u)
+        return a & Sign ? 0u : Infinity; // <= -150 or >= 128
+    const Word integral = RoundIntegral(Function::RoundEven, a);
+    const Word exponent = IntegerConversion::FromFloat(integral, true);
+    const Word remainder = Add(a, integral ^ Sign, 12);
+    constexpr Word coefficients[] = {0x3f800000u, 0x3f317218u, 0x3e75fdf0u, 0x3d635847u, 0x3c1d955bu, 0x3aaec3ffu, 0x39218489u, 0x377fe5feu, 0x35b16011u};
+    return Scale(SfuPolynomial(coefficients, remainder), exponent, mode);
+}
+constexpr Word SfuLog2(Word a, Word mode, bool clamped) {
+    if (!(a & ~Sign))
+        return clamped ? 0xff7fffffu : 0xff800000u;
+    if (a == Infinity)
+        return clamped ? 0x7f7fffffu : Infinity;
+    const auto normalized = Normalize(a);
+    int exponent = normalized.exp - 127;
+    Word mantissa = 0x3f800000u | (normalized.sig & Fraction);
+    // Center on 1 to avoid cancellation near a power of two.
+    if (mantissa > 0x3fb504f3u) {
+        mantissa -= 1u << 23;
+        ++exponent;
+    }
+    const Word one = 0x3f800000u;
+    const Word y = Divide(Add(mantissa, one ^ Sign, 12),
+                          Add(mantissa, one, 12), 12);
+    constexpr Word coefficients[] = {0x4038aa3bu, 0x3f76384fu, 0x3f13bb63u, 0x3ed30bb1u, 0x3ea4258au, 0x3e864d42u, 0x3e6347abu};
+    const Word tail = Mul(y, SfuPolynomial(coefficients, Mul(y, y, 12)), 12);
+    return FlushOutput(Add(IntegerConversion::ToFloat(static_cast<Word>(exponent), true, 12),
+                           tail, 12), mode);
+}
+constexpr Word SfuTrig(Word a, Word mode, bool cosine) {
+    const Word magnitude = a & ~Sign;
+    const Word quarter = 0x3e800000u, half = 0x3f000000u, one = 0x3f800000u;
+    Word phase = Add(magnitude, RoundIntegral(Function::Floor, magnitude) ^ Sign, 12);
+    Word sign = cosine ? 0u : a & Sign;
+    if (phase > half) {
+        phase = Add(one, phase ^ Sign, 12);
+        if (!cosine) sign ^= Sign;
+    }
+    if (phase > quarter) {
+        phase = Add(half, phase ^ Sign, 12);
+        if (cosine) sign ^= Sign;
+    }
+    if (!phase)
+        return cosine ? sign | one : (magnitude ? 0u : sign);
+    if (phase == quarter)
+        return cosine ? 0u : sign | one;
+    // Reduce to [0, pi/4]. Work in turns until the last multiplication;
+    // quarter/half turn cancellation is exact in binary32.
+    if (phase > 0x3e000000u) {
+        phase = Add(quarter, phase ^ Sign, 12);
+        cosine = !cosine;
+    }
+    const Word x = Mul(phase, 0x40c90fdbu, 12);
+    const Word x2 = Mul(x, x, 12);
+    constexpr Word sin_coefficients[] = {0x3f800000u, 0xbe2aaaabu, 0x3c088889u, 0xb9500d01u, 0x3638ef1du, 0xb2d7322bu};
+    constexpr Word cos_coefficients[] = {0x3f800000u, 0xbf000000u, 0x3d2aaaabu, 0xbab60b61u, 0x37d00d01u, 0xb493f27eu, 0x310f76c7u};
+    const Word value = cosine ? SfuPolynomial(cos_coefficients, x2)
+                              : Mul(x, SfuPolynomial(sin_coefficients, x2), 12);
+    return FlushOutput(value | sign, mode);
+}
+constexpr Word EvalExtendedApproximation(Function f, Word a, Word mode) {
+    a = FlushInput(a, mode);
+    switch (f) {
+    case Function::Exp2: return SfuExp2(a, mode);
+    case Function::Log2: case Function::Log2Clamp:
+        return SfuLog2(a, mode, f == Function::Log2Clamp);
+    case Function::SinTurns: case Function::CosTurns:
+        return SfuTrig(a, mode, f == Function::CosTurns);
+    default: break;
+    }
+    const bool reciprocal = f == Function::ReciprocalClamp || f == Function::ReciprocalLegacy;
+    const bool legacy = f == Function::ReciprocalLegacy || f == Function::ReciprocalSqrtLegacy;
+    if (legacy && !(a & ~Sign))
+        return reciprocal ? a & Sign : 0u;
+    const Word result = EvalApproximation(reciprocal ? Function::Reciprocal :
+                                                       Function::ReciprocalSqrt, a, mode);
+    if ((result & ~Sign) == Infinity)
+        return legacy && reciprocal ? result & Sign : (result & Sign) | 0x7f7fffffu;
+    return result;
+}
+
 constexpr bool HasFloatResult(Function f) {
     return f <= Function::RoundEven ||
            (f >= Function::Min && f <= Function::Fract) ||
            f == Function::FrexpMantissa || f == Function::Ldexp || Approximation(f) ||
-           (f >= Function::LegacyMul && f <= Function::LegacyMax);
+           (f >= Function::LegacyMul && f <= Function::LegacyMax) || ExtendedApproximation(f);
 }
 constexpr Word ModifyInput(Word bits, Word modifier) {
     if (modifier & 1u)
@@ -455,11 +583,13 @@ constexpr bool ValidModifiers(Function f, Word modifiers) {
     if (modifiers > 127u || (modifiers && !HasFloatResult(f)))
         return false;
     if (f == Function::Ldexp || (f >= Function::Trunc && f <= Function::RoundEven) ||
-        f == Function::Fract || f == Function::FrexpMantissa || Approximation(f))
+        f == Function::Fract || f == Function::FrexpMantissa || Approximation(f) ||
+        ExtendedApproximation(f))
         return !(modifiers & 12u);
     return true;
 }
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
+    if (ExtendedApproximation(f)) return ExtendedApproximationAdmissible(f, a, mode);
     if (Approximation(f)) return ApproximationAdmissible(f, a, mode);
     if (f == Function::LegacyMul) return LegacyMultiplyAdmissible(a,b,mode);
     if (f == Function::LegacyMin || f == Function::LegacyMax)
@@ -525,6 +655,7 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
 }
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
+    if (ExtendedApproximation(f)) return EvalExtendedApproximation(f, a, mode);
     if (Approximation(f)) return EvalApproximation(f, a, mode);
     if (f == Function::LegacyMul) return LegacyMultiply(a,b,mode);
     if (f == Function::LegacyMin || f == Function::LegacyMax)
