@@ -569,7 +569,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::ScalarBufferRead:
         case Op::ScalarMemoryRead:
         case Op::BufferTransfer:
-            if (!allow_reads || ((inst.op == Op::BufferTransfer &&
+            if (!allow_reads || (((inst.op == Op::BufferTransfer || inst.op == Op::FormattedBufferRead) &&
                                   (inst.imm & Virtual::BufferTransferStore)) &&
                                  !allow_resource_writes))
                 return false;
@@ -680,7 +680,8 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
         const bool buffer_write =
             inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
             inst.op == Op::BufferAtomic64 ||
-            (inst.op == Op::BufferTransfer && (inst.imm & Virtual::BufferTransferStore));
+            ((inst.op == Op::BufferTransfer || inst.op == Op::FormattedBufferRead) &&
+             (inst.imm & Virtual::BufferTransferStore));
         if (!resources.capture_context) {
             if ((buffer_write || inst.op == Op::BufferRead32 ||
                  inst.op == Op::ScalarBufferRead || inst.op == Op::BufferTransfer ||
