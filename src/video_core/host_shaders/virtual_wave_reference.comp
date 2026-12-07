@@ -3041,6 +3041,16 @@ uint coherent_image_bytes(uint word1) {
     return packed_format != 0u ? 4u : bytes * components;
 }
 
+bool coherent_identity_selection(uint word1, uint word3) {
+    uint bytes, components, number, packed_format;
+    bool raw32;
+    if (!coherent_image_format(word1, bytes, components, number, packed_format, raw32))
+        return false;
+    for (uint c = 0u; c < components; ++c)
+        if (((word3 >> (3u * c)) & 7u) != 4u + c) return false;
+    return true;
+}
+
 bool flat_alias_same_backing(uint a, uint b) {
     uint ac = coherent_image_bytes(image_descriptor_word(a, 1u));
     uint bc = coherent_image_bytes(image_descriptor_word(b, 1u));
@@ -3048,7 +3058,14 @@ bool flat_alias_same_backing(uint a, uint b) {
     for (uint k = 0u; k < 8u; ++k) {
         uint mask = k == 1u && reinterpretation ? ~(1023u << 20u) :
                     k == 3u ? ~(15u << 12u) : k == 5u ? ~0x03ffffffu : 0xffffffffu;
-        if ((image_descriptor_word(a, k) & mask) != (image_descriptor_word(b, k) & mask))
+        uint aw = image_descriptor_word(a, k), bw = image_descriptor_word(b, k);
+        if (k == 3u && reinterpretation) {
+            if (coherent_identity_selection(image_descriptor_word(a, 1u), aw))
+                aw = (aw & ~4095u) | 0xfacu;
+            if (coherent_identity_selection(image_descriptor_word(b, 1u), bw))
+                bw = (bw & ~4095u) | 0xfacu;
+        }
+        if ((aw & mask) != (bw & mask))
             return false;
     }
     return true;
