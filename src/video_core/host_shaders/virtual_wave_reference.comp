@@ -1890,8 +1890,29 @@ uvec2 fp64_integral(uint f,uvec2 x){
 }
 uvec2 fp64_divide(uvec2 a,uvec2 b,uint mode);
 uvec2 fp64_sqrt(uvec2 input_value, uint mode);
+void fp64_normalize(uvec2 x,out uvec2 sig,out int exp);
+uvec2 fp64_scale(uvec2 a,uint exponent,uint mode) {
+    a=fp64_flush(a,mode);
+    uvec2 sig;int exp;fp64_normalize(a,sig,exp);
+    if(empty_mask(sig))return uvec2(0u,a.y&0x80000000u);
+    int delta=clamp(int(exponent),-4096,4096);
+    return fp64_round(a.y&0x80000000u,exp+delta,fp_shl64(sig,3u),mode);
+}
 uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
-    a=fp64_flush(a,mode);b=fp64_flush(b,mode);
+    a=fp64_flush(a,mode);
+    if(f==13u)return fp64_scale(a,b.x,mode);
+    if(f==11u||f==12u) {
+        uvec2 sig;int exp;fp64_normalize(a,sig,exp);
+        if(f==11u)return uvec2(empty_mask(sig)?0u:uint(exp-1022),0u);
+        if(empty_mask(sig))return uvec2(0u,a.y&0x80000000u);
+        return uvec2(sig.x,(a.y&0x80000000u)|0x3fe00000u|(sig.y&0xfffffu));
+    }
+    if(f==10u) {
+        uvec2 floor_value=fp64_integral(4u,a);
+        return all(equal(floor_value,a))?uvec2(0u):
+               fp64_add(a,floor_value^uvec2(0u,0x80000000u),mode);
+    }
+    b=fp64_flush(b,mode);
     if (f == 0u) {
         if (fp64_infinity(a)) return a;
         if (fp64_infinity(b)) return b;
@@ -2023,6 +2044,7 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
         (((a.y & 0x7ff00000u) == 0u && !fp64_zero(a)) ||
          ((b.y & 0x7ff00000u) == 0u && !fp64_zero(b)))) return false;
     a = fp64_flush(a, mode);
+    if (f >= 10u) return fp64_finite(a);
     b = fp64_flush(b, mode);
     if (fp64_nan(a) || fp64_nan(b)) return false;
     if (f == 0u) return !fp64_infinity(a) || !fp64_infinity(b) || all(equal(a, b));
@@ -3078,24 +3100,32 @@ uint step_wave(uint w) {
     }
     case FLOAT64_ALU: {
         uint f = (imm.x & 7u) | ((imm.x >> 6u) & 8u);
-        bool binary = f <= 1u || f == 8u || f == 9u, av = (imm.x & 8u) != 0u,
-             bv = (imm.x & 16u) != 0u;
-        if(imm.y!=0u||imm.x>=1024u||f>9u||dst>=255u||!wide_valid(a,av)||
-           (binary?!wide_valid(b,bv):(b!=0u||bv)))return INVALID;
+        bool integer=f==13u,narrow=f==11u;
+        bool binary = f <= 1u || f == 8u || f == 9u || integer,
+             av = (imm.x & 8u) != 0u, bv = (imm.x & 16u) != 0u;
+        uint kind=(imm.x>>10u)&3u;
+        if(imm.y!=0u||imm.x>=(integer?4096u:1024u)||f>13u||
+           dst>=256u-uint(!narrow)||!wide_valid(a,av)||
+           (integer?(bv||!valid_operand(kind,b,true)):
+            binary?!wide_valid(b,bv):(b!=0u||bv)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!wide_defined(base,a,av,exec_mask))return UNDEFINED_INPUT;
-        if(binary&&(!wide_defined(base,b,bv,exec_mask)))return UNDEFINED_INPUT;
+        if(integer?!defined_operand(base,kind,b,exec_mask):
+                   binary&&!wide_defined(base,b,bv,exec_mask))return UNDEFINED_INPUT;
         uint mode = (imm.x >> 5u) & 15u;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 lhs=wide_read(base,a,av,lane);
-            uvec2 rhs=!binary?uvec2(0u):wide_read(base,b,bv,lane);
+            uvec2 rhs=integer?uvec2(read_operand(base,kind,b,lane,exec_mask),0u):
+                       !binary?uvec2(0u):wide_read(base,b,bv,lane);
             if (!fp64_alu_admissible(f, lhs, rhs, mode)) return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 lhs=wide_read(base,a,av,lane);
-            uvec2 rhs=!binary?uvec2(0u):wide_read(base,b,bv,lane);
+            uvec2 rhs=integer?uvec2(read_operand(base,kind,b,lane,exec_mask),0u):
+                       !binary?uvec2(0u):wide_read(base,b,bv,lane);
             uvec2 value=fp64_eval(f,lhs,rhs,mode);
-            write_v(base,dst,lane,value.x);write_v(base,dst+1u,lane,value.y);
+            write_v(base,dst,lane,value.x);
+            if(!narrow)write_v(base,dst+1u,lane,value.y);
         }
         break;
     }
@@ -4271,7 +4301,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 112u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 113u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
