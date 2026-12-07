@@ -2804,7 +2804,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // Read-only aliases within a stage are harmless. Reject image/metadata
     // aliases and attachment feedback instead of reading a stale linear copy.
     Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers, geometry_buffers;
-    constexpr u64 max_snapshot_bytes = 4 * 1024 * 1024;
+    const u64 max_snapshot_bytes = std::min<u64>(
+        u64{V::Gpu::MaxGraphicsSnapshotWords} * sizeof(u32), limits.maxStorageBufferRange / 2);
     std::vector<u32> gds_snapshot;
     const auto read_memory = [&](VAddr address, std::span<u32> words) {
         return !overlaps_storage_buffer(address, words.size_bytes()) &&
