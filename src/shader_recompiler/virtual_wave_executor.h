@@ -1408,16 +1408,25 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::Float32Divide: {
         using Fn = Float32::DivisionFunction;
         const Word c = Word(i.imm), control = Word(i.imm >> 32);
-        const auto fn = static_cast<Fn>(control >> 10);
+        const auto fn = static_cast<Fn>((control >> 10) & 3u);
+        const Word output = control >> 16;
         const auto ka = static_cast<OperandKind>(control & 3u),
                    kb = static_cast<OperandKind>((control >> 2) & 3u),
                    kc = static_cast<OperandKind>((control >> 4) & 3u);
         const Word mode = (control >> 6) & 15u;
-        if (!vr(i.dst) || fn > Fn::Fixup || !OperandValid(ka,i.a) ||
+        if (!vr(i.dst) || (control & 0xf000u) || !VectorMaskTokenValid(output) ||
+            (fn != Fn::Scale && output) || fn > Fn::Fixup || !OperandValid(ka,i.a) ||
             !OperandValid(kb,i.b) || !OperandValid(kc,c))
             return Status::InvalidProgram;
         if (!active) {
-            if (fn == Fn::Scale) { s.vcc = 0; s.vcc_defined = 3; }
+            if (fn == Fn::Scale) {
+                if (output) {
+            s.SetScalar(output - 1, Word(Mask{0}));
+            s.SetScalar(output, Word(Mask{0} >> 32));
+        } else {
+            s.vcc = Mask{0}; s.vcc_defined = 3;
+        }
+            }
             return next();
         }
         if (!OperandDefined(s,ka,i.a,active) || !OperandDefined(s,kb,i.b,active) ||
@@ -1449,7 +1458,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         for (Word lane=0;lane<Width;++lane)
             if(active&LaneBit(lane))s.SetVector(i.dst,lane,values[lane]);
-        if(fn==Fn::Scale){s.vcc=predicate;s.vcc_defined=3;}
+        if(fn==Fn::Scale){
+            if (output) {
+            s.SetScalar(output - 1, Word(predicate));
+            s.SetScalar(output, Word(predicate >> 32));
+        } else {
+            s.vcc = predicate; s.vcc_defined = 3;
+        }
+        }
         return next();
     }
     case Op::FloatFma: {
@@ -2088,15 +2104,24 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool division=i.op==Op::Float64Divide;
         using Fn=Float64::DivisionFunction;
         const Word third=Word(i.imm),control=Word(i.imm>>32);
-        const auto fn=static_cast<Fn>(division ? control >> 7 : 0u);
+        const auto fn=static_cast<Fn>(division ? (control >> 7) & 3u : 0u);
         const Word modifiers = division ? 0u : control >> 7;
+        const Word output = division ? control >> 16 : 0u;
         const bool av=(control&1u)!=0,bv=(control&2u)!=0,cv=(control&4u)!=0;
         const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
-        if((division?fn>Fn::Fixup:modifiers>511u)||i.dst>=VectorRegisters-1||
+        if((division?(fn>Fn::Fixup || (control&0xfe00u) || !VectorMaskTokenValid(output) ||
+                     (fn!=Fn::Scale && output)):modifiers>511u)||i.dst>=VectorRegisters-1||
            !valid_pair(i.a,av)||!valid_pair(i.b,bv)||!valid_pair(third,cv))
             return Status::InvalidProgram;
         if(!active){
-            if(division&&fn==Fn::Scale){s.vcc=0;s.vcc_defined=3;}
+            if(division&&fn==Fn::Scale){
+                if (output) {
+            s.SetScalar(output - 1, Word(Mask{0}));
+            s.SetScalar(output, Word(Mask{0} >> 32));
+        } else {
+            s.vcc = Mask{0}; s.vcc_defined = 3;
+        }
+            }
             return next();
         }
         const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
@@ -2137,8 +2162,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetVector(i.dst + 1, lane, Word(values[lane] >> 32));
         }
         if (division && fn == Fn::Scale) {
-            s.vcc = scale_flags;
-            s.vcc_defined = 3;
+            if (output) {
+            s.SetScalar(output - 1, Word(scale_flags));
+            s.SetScalar(output, Word(scale_flags >> 32));
+        } else {
+            s.vcc = scale_flags; s.vcc_defined = 3;
+        }
         }
         return next();
     }
@@ -2292,7 +2321,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto ka=static_cast<OperandKind>(control&3u),
                    kb=static_cast<OperandKind>((control>>2)&3u);
         const bool cv=(control&16u)!=0,sign=(control&32u)!=0;
-        if(control>=64u||i.dst>=VectorRegisters-1||
+        const Word output = control >> 8;
+        if((control&192u)||!VectorMaskTokenValid(output)||i.dst>=VectorRegisters-1||
            !OperandValid(ka,i.a)||!OperandValid(kb,i.b)||!WideOperandValid(third,cv,false))
             return Status::InvalidProgram;
         if(active&&(!OperandDefined(s,ka,i.a,active)||!OperandDefined(s,kb,i.b,active)||
@@ -2309,12 +2339,17 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetVector(i.dst,lane,Word(value));
             s.SetVector(i.dst+1,lane,Word(value>>32));
         }
-        s.vcc=carry;s.vcc_defined=3;
+        if (output) {
+            s.SetScalar(output - 1, Word(carry));
+            s.SetScalar(output, Word(carry >> 32));
+        } else {
+            s.vcc = carry; s.vcc_defined = 3;
+        }
         return next();
     }
     case Op::Int64Compare: {
         const bool av=(i.imm&32u)!=0,bv=(i.imm&64u)!=0,sign=(i.imm&8u)!=0;
-        if(i.dst||i.imm>=128u||!WideOperandValid(i.a,av,false)||!WideOperandValid(i.b,bv,false))
+        if(!VectorMaskTokenValid(i.dst)||i.imm>=128u||!WideOperandValid(i.a,av,false)||!WideOperandValid(i.b,bv,false))
             return Status::InvalidProgram;
         if(active&&(!WideOperandDefined(s,i.a,av,active)||!WideOperandDefined(s,i.b,bv,active)))
             return Status::UndefinedInput;
@@ -2325,14 +2360,19 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             const Word relation=x<y?1u:x==y?2u:4u;
             if(i.imm&relation)predicate|=LaneBit(lane);
         }
-        s.vcc=predicate;s.vcc_defined=3;
+        if (i.dst) {
+            s.SetScalar(i.dst - 1, Word(predicate));
+            s.SetScalar(i.dst, Word(predicate >> 32));
+        } else {
+            s.vcc = predicate; s.vcc_defined = 3;
+        }
         if(i.imm&16u)s.exec=predicate;
         return next();
     }
     case Op::Float64Compare: {
         const bool av = (i.imm & 32u) != 0, bv = (i.imm & 64u) != 0;
         const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
-        if (i.dst || i.imm >= 2048u || !valid_pair(i.a, av) || !valid_pair(i.b, bv))
+        if (!VectorMaskTokenValid(i.dst) || i.imm >= 2048u || !valid_pair(i.a, av) || !valid_pair(i.b, bv))
             return Status::InvalidProgram;
         const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
         if (active && (!defined(i.a, av) || !defined(i.b, bv)))
@@ -2344,8 +2384,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 (i.imm & Float64Relation(read(i.a,av,lane),read(i.b,bv,lane),
                                          static_cast<Word>(i.imm >> 7))))
                 predicate |= LaneBit(lane);
-        s.vcc = predicate;
-        s.vcc_defined = 3;
+        if (i.dst) {
+            s.SetScalar(i.dst - 1, Word(predicate));
+            s.SetScalar(i.dst, Word(predicate >> 32));
+        } else {
+            s.vcc = predicate; s.vcc_defined = 3;
+        }
         if (i.imm & 16u)
             s.exec = predicate;
         return next();
