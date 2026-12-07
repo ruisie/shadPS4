@@ -78,9 +78,8 @@ Id EmitReadConstBufferDma(EmitContext& ctx, Id vsharp, Id index) {
     return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_buffer_dma, vsharp, offset, ctx.ConstU32(4));
 }
 
-Id EmitReadBufferDma(EmitContext& ctx, Id vsharp, Id byte_offset, u32 width) {
-    return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_buffer_dma, vsharp, byte_offset,
-                              ctx.ConstU32(width));
+Id EmitReadBufferDma(EmitContext& ctx, Id vsharp, Id byte_offset, Id width) {
+    return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_buffer_dma, vsharp, byte_offset, width);
 }
 
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
