@@ -36,6 +36,8 @@ enum class AtomicOp : u32 {
     CmpSwap,
     Add,
     Sub,
+    Rsub,
+    MaskOr,
     Smin,
     Umin,
     Smax,
@@ -342,6 +344,8 @@ public:
     // DS
     template <typename T = IR::U32>
     void DS_OP(const GcnInst& inst, AtomicOp op, bool rtn);
+    template <typename T = IR::U32>
+    void DS_EXCHANGE_PAIR(const GcnInst& inst, bool stride64);
     void DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn);
     void DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
     void DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
