@@ -990,14 +990,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             }
             break;
-        case Opcode::S_WQM_B32: {
+        case Opcode::S_WQM_B32:
+        case Opcode::S_QUADMASK_B32: {
             const auto src = EncodeOperand(a, false);
             const auto part = MaskWord(dst);
             if (inst.encoding != Gcn::InstEncoding::SOP1 || !src ||
                 (!Scalar(dst) && (!part || *part > 4)))
                 return bad();
             op = {Op::ScalarAlu, Scalar(dst) ? dst.code : ScalarRegisters + *part, src->value, 0,
-                  AluControl(AluFunction::WholeQuadMask, src->kind, OperandKind::Immediate)};
+                  AluControl(inst.opcode == Opcode::S_WQM_B32 ? AluFunction::WholeQuadMask :
+                             AluFunction::QuadMask, src->kind, OperandKind::Immediate)};
             break;
         }
         case Opcode::S_ADD_U32:
@@ -1277,6 +1279,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_LSHR_B64:
         case Opcode::S_ASHR_I64:
         case Opcode::S_BREV_B64:
+        case Opcode::S_QUADMASK_B64:
         case Opcode::S_BFE_I64:
         case Opcode::S_BFE_U64:
         case Opcode::S_BCNT0_I32_B64:
@@ -1298,6 +1301,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::S_BREV_B64:
                 function = PairFunction::ReverseBits;
+                break;
+            case Opcode::S_QUADMASK_B64:
+                function = PairFunction::QuadMask;
                 break;
             case Opcode::S_BFE_I64:
                 function = PairFunction::ExtractS;
@@ -1329,7 +1335,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool extract =
                 function == PairFunction::ExtractS || function == PairFunction::ExtractU;
             const bool binary = function <= PairFunction::Sar || extract;
-            const bool writes_pair = binary || function == PairFunction::ReverseBits;
+            const bool writes_pair = binary || function == PairFunction::ReverseBits ||
+                                     function == PairFunction::QuadMask;
             const auto lhs = MaskSource(a);
             const auto dest = writes_pair   ? MaskSource(dst, true)
                               : Scalar(dst) ? std::optional<Word>{dst.code}
