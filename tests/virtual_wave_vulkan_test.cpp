@@ -2912,6 +2912,138 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
     return checks;
 }
 
+static unsigned TestRaw32ImageReinterpretation(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using Layout = ImageSnapshotLayout;
+    using K = ResourceKind;
+    using Flat = FlatImageSnapshot;
+    struct Format {
+        Word data, components;
+    };
+    const Format formats[]={{4,1},{11,2},{14,4}};
+    unsigned checks=0;
+    for(const auto format:formats)for(Word a_number:{4u,5u,7u})
+        for(Word b_number:{4u,5u,7u}) {
+        if(a_number==b_number)continue;
+        const auto descriptor=[&](Word number,Word bm,Word bl,Word ll) {
+            return Flat::Descriptor{0x100u,(format.data<<20u)|(number<<26u),3u|(3u<<14u),
+                (13u<<28u)|(2u<<16u)|(bm<<12u),2u,bl|(ll<<13u),0u,0u};
+        };
+        const auto da=descriptor(a_number,0,0,1);
+        const auto db=descriptor(b_number,1,1,2);
+        const auto dc=descriptor(4,1,1,2);
+        assert(Flat::Raw32Components(da)==format.components);
+        assert(Flat::RawBackingDescriptor(da)==Flat::RawBackingDescriptor(db));
+        assert(Flat::BackingDescriptor(da)!=Flat::BackingDescriptor(db));
+        const auto al=Layout::Create(4,4,2,Layout::Kind::Array2D,3);
+        const auto bl=Layout::Create(2,2,2,Layout::Kind::Array2D,2);
+        assert(al&&bl);
+        const bool third=b_number!=4u && a_number!=4u;
+        const Word split=al->words, cfirst=split+bl->words;
+        const Word mask=(1u<<format.components)-1u;
+        for(bool reverse:{false,true})for(bool writes_b:{false,true}) {
+            std::vector<Word> pixels(cfirst+(third?bl->words:0u));
+            const auto seed=[&](const Layout& layout,Word first,Word bm,Word blayer) {
+                const auto header=layout.Header();
+                std::ranges::copy(header,pixels.begin()+first);
+                for(Word m=0;m<layout.levels;++m)
+                    for(Word z=0;z<layout.slices;++z)
+                        for(Word y=0;y<layout.Height(m);++y)
+                            for(Word x=0;x<layout.Width(m);++x) {
+                                const Word at=first+*layout.Texel(m,x,y,z);
+                                for(Word c=0;c<4;++c)
+                                    pixels[at+c]=c<format.components?
+                                        0x12340000u+1000u*(m+bm)+100u*(z+blayer)+10u*y+x+c:
+                                        (c==3?1u:0u);
+                            }
+            };
+            seed(*al,0,0,0);
+            seed(*bl,split,1,1);
+            if(third)seed(*bl,cfirst,1,1);
+            auto expected_pixels=pixels;
+            std::vector<Gpu::RawBinding> bindings;
+            const auto bind=[&](const Flat::Descriptor& d,Word first,Word count,Word sgpr,bool write) {
+                std::array<Word,4> lo{},hi{};
+                std::copy_n(d.begin(),4,lo.begin());std::copy_n(d.begin()+4,4,hi.begin());
+                bindings.push_back({lo,first,count,sgpr,write?K::ImageWriteLow:K::ImageLow});
+                bindings.back().image_alias=true;
+                bindings.push_back({hi,first,count,sgpr+4,write?K::ImageWriteHigh:K::ImageHigh});
+                bindings.back().image_alias=true;
+            };
+            if(reverse) {
+                bind(db,split,bl->words,8,writes_b);
+                if(third)bind(dc,cfirst,bl->words,16,false);
+                bind(da,0,split,0,true);
+            } else {
+                bind(da,0,split,0,true);
+                bind(db,split,bl->words,8,writes_b);
+                if(third)bind(dc,cfirst,bl->words,16,false);
+            }
+            std::vector<RawBufferView> views;
+            for(const auto& binding:bindings)
+                views.push_back({binding.descriptor,std::span{pixels}.subspan(binding.first,
+                    binding.count),binding.sgpr,binding.kind,false,0,false,true});
+            WorkgroupState group(64,0);
+            auto& wave=group.Waves()[0];
+            wave.exec=LaneBit(31)|LaneBit(32);
+            for(Word k=0;k<8;++k) {
+                wave.SetScalar(k,da[k]);
+                wave.SetScalar(8+k,db[k]);
+                wave.SetScalar(16+k,dc[k]);
+            }
+            const std::array<Word,4> first_bits{0x7fc01234u,0x80000000u,0xffffffffu,0x3f800000u};
+            const std::array<Word,4> second_bits{0xdeadbeefu,0x7f800000u,0x00000001u,0x80000000u};
+            for(Word lane:{31u,32u}) {
+                const Word x=lane-31u;
+                wave.SetVector(0,lane,x);
+                wave.SetVector(1,lane,0);
+                wave.SetVector(2,lane,1);
+                wave.SetVector(3,lane,1);
+                wave.SetVector(4,lane,x);
+                wave.SetVector(5,lane,0);
+                wave.SetVector(6,lane,0);
+                wave.SetVector(7,lane,0);
+                for(Word c=0;c<format.components;++c) {
+                    wave.SetVector(8+c,lane,first_bits[c]+x);
+                    wave.SetVector(12+c,lane,second_bits[c]+x);
+                    const Word result=(writes_b?second_bits[c]:first_bits[c])+x;
+                    expected_pixels[*al->Texel(1,x,0,1)+c]=result;
+                    expected_pixels[split+*bl->Texel(0,x,0,0)+c]=result;
+                    if(third)expected_pixels[cfirst+*bl->Texel(0,x,0,0)+c]=result;
+                }
+            }
+            const Word flags=ImageArrayView|ImageMipOperand|mask;
+            std::vector<Instruction> code{
+                {Op::ImageStore2D,8,0,0,flags},
+                {Op::ImageLoad2D,16,4,8,flags},
+            };
+            if(writes_b)code.push_back({Op::ImageStore2D,12,4,8,flags});
+            code.push_back({Op::ImageLoad2D,20,0,0,flags});
+            if(third)code.push_back({Op::ImageLoad2D,24,4,16,flags});
+            code.push_back({Op::Halt});
+            auto initial=Gpu::PackWorkgroup(64,group,Status::Advanced);
+            assert(Gpu::AppendRawBuffers(initial,bindings,pixels));
+            Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+            assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+            assert(group.Run(code,16,std::span{views})==Status::Halted);
+            assert(pixels==expected_pixels);
+            for(Word lane:{31u,32u})for(Word c=0;c<format.components;++c) {
+                const Word x=lane-31u;
+                assert(wave.vgpr[16+c][lane]==first_bits[c]+x);
+                const Word result=(writes_b?second_bits[c]:first_bits[c])+x;
+                assert(wave.vgpr[20+c][lane]==result);
+                if(third)assert(wave.vgpr[24+c][lane]==result);
+            }
+            auto expected=Gpu::PackWorkgroup(64,group,Status::Halted);
+            assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
+            device.Execute(vm,{Gpu::AbiVersion,1,64,0,Word(code.size()),16,
+                Word(pixels.size()),0,Word(bindings.size())});
+            assert(std::equal(expected.begin(),expected.end(),state.mapped));
+            ++checks;
+        }
+    }
+    return checks;
+}
+
 static unsigned TestStorageImageDimensions(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Layout = ImageSnapshotLayout;
     using K = ResourceKind;
@@ -4717,6 +4849,7 @@ int main(int argc, char** argv) {
     checks += TestStorageImageDimensions(device, vm);
     checks += TestCoherentImageAliases(device, vm);
     checks += TestFormattedStorageImageWrites(device, vm);
+    checks += TestRaw32ImageReinterpretation(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},
