@@ -8,6 +8,29 @@
 using namespace Shader::Virtual;
 using namespace Shader::Virtual::Gpu;
 
+static void TestReadOnlyBatchCapacity() {
+    const Word words = GroupWords(64, 0);
+    const auto bytes = std::uint64_t{words} * sizeof(Word);
+    const auto table = std::uint64_t{RawBufferHeader + 8} * sizeof(Word);
+    assert(ReadOnlyBatchCapacity(words, 1, 8, table + bytes * 3, 16) == 3);
+    assert(ReadOnlyBatchCapacity(words, 1, 8, table + bytes * 3 - 1, 16) == 2);
+    assert(ReadOnlyBatchCapacity(words, 1, 8, table + bytes - 1, 16) == 0);
+    assert(ReadOnlyBatchCapacity(words, 1, 0, table + bytes * 3, 16) == 0);
+    assert(ReadOnlyBatchCapacity(words, MaxRawBuffers + 1, 8, table + bytes * 3, 16) == 0);
+    assert(ReadOnlyBatchCapacity(words, 0, 0, bytes * 32, 16) == 16);
+    RawBinding binding{{1, 2, 3, 4}, 0, 8, 0, ResourceKind::Buffer};
+    assert(!ParallelReadOnlyBinding(binding));
+    binding.read_only = true;
+    assert(ParallelReadOnlyBinding(binding));
+    binding.draw_write = true;
+    assert(!ParallelReadOnlyBinding(binding));
+    binding.draw_write = false;
+    binding.kind = ResourceKind::ImageWriteLow;
+    assert(!ParallelReadOnlyBinding(binding));
+    binding.kind = ResourceKind::ImageLow;
+    assert(ParallelReadOnlyBinding(binding));
+}
+
 static void TestDescriptorTable() {
     using K = ResourceKind;
     std::vector<RawBinding> table;
@@ -173,7 +196,8 @@ static void TestScalarSnapshotAliases() {
             {descriptor(address+4),overlap,0,ResourceKind::ScalarMemory}
         };
         overlap[1]=mode==1?31u:30u;
-        const auto bindings=mode==2?std::span{resources}.first(1):std::span{resources};
+        std::span<RawBufferView> bindings=resources;
+        if (mode==2) bindings=bindings.first(1);
         const auto status=group.Run(code,8,bindings);
         assert(status==(mode==0?Status::Halted:Status::MemoryFault));
         const std::array<Word,4> expected=mode==0?std::array<Word,4>{10,20,30,40}
@@ -205,6 +229,7 @@ static void TestExactImagePairs() {
 }
 
 int main() {
+    TestReadOnlyBatchCapacity();
     TestDescriptorTable();
     TestDiscoveryTransactions();
     TestScalarSnapshotAliases();
