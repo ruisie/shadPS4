@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <algorithm>
 #include <cassert>
 #include <bit>
 #include <cmath>
@@ -90,8 +91,122 @@ static void TestBinary64() {
     std::cout<<"Finite FP64 independent numerical checks: "<<checks<<'\n';
 }
 
+static void TestExtended32() {
+    using F = Function;
+    constexpr Word one = 0x3f800000u, half = 0x3f000000u;
+    constexpr Word two = 0x40000000u, three = 0x40400000u;
+    constexpr Word negative_one = Sign | one;
+    assert(Evaluate(F::Min, one, negative_one, 12) == negative_one);
+    assert(Evaluate(F::Max, one, negative_one, 12) == one);
+    assert(Evaluate(F::Min, Sign, 0, 12) == Sign);
+    assert(Evaluate(F::Max, Sign, 0, 12) == 0);
+    assert(Evaluate(F::Min, Infinity, one, 12) == one);
+    assert(Evaluate(F::Max, Sign | Infinity, negative_one, 12) == negative_one);
+    assert(Evaluate(F::Fract, 0xbfc00000u, 0, 12) == half);
+    assert(Evaluate(F::Fract, 0x3fc00000u, 0, 12) == half);
+    assert(Evaluate(F::FrexpExponent, one, 0, 12) == 1);
+    assert(Evaluate(F::FrexpMantissa, one, 0, 12) == half);
+    assert(Evaluate(F::FrexpMantissa, Sign, 0, 12) == Sign);
+    assert(Evaluate(F::Ldexp, one, 1, 12) == two);
+    assert(Evaluate(F::Ldexp, one, 0xffffffffu, 12) == half);
+    assert(Evaluate(F::FloorToI32, 0xbfc00000u, 0, 12) == 0xfffffffeu);
+    assert(Evaluate(F::RoundPlusHalfToI32, 0x3fc00000u, 0, 12) == 2);
+    assert(Evaluate(F::RoundPlusHalfToI32, 0xbfc00000u, 0, 12) == 0xffffffffu);
+    assert(EvaluateTernary(Ternary::Min3, two, three, one, 12) == one);
+    assert(EvaluateTernary(Ternary::Max3, two, three, one, 12) == three);
+    assert(EvaluateTernary(Ternary::Median3, two, three, one, 12) == two);
+    assert(EvaluateTernary(Ternary::MultiplyAdd, one, two, one, 12) == three);
+    assert(ModifyInput(negative_one, 1) == one);
+    assert(ModifyInput(negative_one, 2) == one);
+    assert(ModifyInput(negative_one, 3) == negative_one);
+    assert(ModifyOutput(one, 1, 12) == two);
+    assert(ModifyOutput(one, 3, 12) == half);
+    assert(ModifyOutput(two, 4, 12) == one);
+    assert(ModifyOutput(negative_one, 4, 12) == 0);
+    assert(ModifyOutput(Sign, 4, 12) == 0);
+    assert(!ValidModifiers(F::FloorToI32, 4));
+    assert(!ValidModifiers(F::Ldexp, 4));
+    assert(!ValidModifiers(F::Fract, 4));
+    assert(!ValidModifiers(F::Add, 128));
+    assert(ValidModifiers(F::Add, 127));
+    for (Word mode = 0; mode < 16; ++mode) {
+        assert(Evaluate(F::Ldexp, 0x00800000u, 0xffffffffu, mode) ==
+               ((mode & 8u) ? 0x00400000u : 0u));
+        assert(Evaluate(F::Ldexp, 1, 0, mode) == ((mode & 12u) == 12u ? 1u : 0u));
+        assert(ModifyOutput(0x00800000u, 3, mode) ==
+               ((mode & 8u) ? 0x00400000u : 0u));
+    }
+    std::mt19937 rng(314159);
+    for (unsigned i = 0; i < 100000; ++i) {
+        const Word a = rng();
+        if (!Finite(a)) continue;
+        const float x = std::bit_cast<float>(a);
+        int exponent = 0;
+        const float mantissa = std::frexp(x, &exponent);
+        assert(Evaluate(F::FrexpExponent, a, 0, 12) == std::bit_cast<Word>(exponent));
+        assert(Evaluate(F::FrexpMantissa, a, 0, 12) == std::bit_cast<Word>(mantissa));
+        const int delta = int(rng() % 601) - 300;
+        assert(Evaluate(F::Ldexp, a, std::bit_cast<Word>(delta), 12) ==
+               std::bit_cast<Word>(std::ldexp(x, delta)));
+        if (std::abs(x) >= 0.5f && std::abs(x) < 4194304.f)
+            assert(Evaluate(F::Fract, a, 0, 12) ==
+                   std::bit_cast<Word>(x - std::floor(x)));
+        const Word b = rng(), c = rng();
+        if (!Finite(b) || !Finite(c)) continue;
+        const float y = std::bit_cast<float>(b), z = std::bit_cast<float>(c);
+        const volatile float product = x * y;
+        const float rounded = product + z;
+        if (Finite(std::bit_cast<Word>(rounded))) {
+            assert(EvaluateTernary(Ternary::MultiplyAdd, a, b, c, 12) ==
+                   std::bit_cast<Word>(rounded));
+        }
+        if (x != 0.f && y != 0.f && z != 0.f) {
+            const float lower = std::min(x, std::min(y, z));
+            const float upper = std::max(x, std::max(y, z));
+            const float median = std::max(std::min(x, y), std::min(std::max(x, y), z));
+            assert(EvaluateTernary(Ternary::Min3, a, b, c, 12) == std::bit_cast<Word>(lower));
+            assert(EvaluateTernary(Ternary::Max3, a, b, c, 12) == std::bit_cast<Word>(upper));
+            assert(EvaluateTernary(Ternary::Median3, a, b, c, 12) == std::bit_cast<Word>(median));
+        }
+    }
+}
+
+static void TestExtended64() {
+    namespace D = Shader::Virtual::Float64;
+    using F = D::Function;
+    constexpr D::Bits one = 0x3ff0000000000000ull;
+    constexpr D::Bits half = 0x3fe0000000000000ull;
+    constexpr D::Bits minimum = 0x0010000000000000ull;
+    assert(D::Eval(F::Fract, 0xbff8000000000000ull, 0, 12) == half);
+    assert(D::Eval(F::FrexpExponent, one, 0, 12) == 1);
+    assert(D::Eval(F::FrexpMantissa, one, 0, 12) == half);
+    assert(D::Eval(F::Ldexp, one, 0xffffffffu, 12) == half);
+    for (Word mode = 0; mode < 16; ++mode) {
+        assert(D::Eval(F::Ldexp, minimum, 0xffffffffu, mode) ==
+               ((mode & 8u) ? minimum / 2 : 0u));
+    }
+    std::mt19937_64 rng(314159);
+    for (unsigned i = 0; i < 100000; ++i) {
+        const D::Bits a = rng();
+        if (!D::Finite(a)) continue;
+        const double x = std::bit_cast<double>(a);
+        int exponent = 0;
+        const double mantissa = std::frexp(x, &exponent);
+        assert(Word(D::Eval(F::FrexpExponent, a, 0, 12)) == std::bit_cast<Word>(exponent));
+        assert(D::Eval(F::FrexpMantissa, a, 0, 12) == std::bit_cast<D::Bits>(mantissa));
+        const int delta = int(rng() % 4401) - 2200;
+        assert(D::Eval(F::Ldexp, a, std::bit_cast<Word>(delta), 12) ==
+               std::bit_cast<D::Bits>(std::ldexp(x, delta)));
+        if (std::abs(x) >= 0.5 && std::abs(x) < 2251799813685248.0)
+            assert(D::Eval(F::Fract, a, 0, 12) ==
+                   std::bit_cast<D::Bits>(x - std::floor(x)));
+    }
+}
+
 int main() {
     TestBinary64();
+    TestExtended32();
+    TestExtended64();
     std::mt19937 rng(271828);
     std::size_t checks = 0;
     for (unsigned i = 0; i < 300000; ++i) {
