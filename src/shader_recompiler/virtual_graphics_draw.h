@@ -173,6 +173,55 @@ public:
         }
     }
 
+    struct WritebackSlice {
+        Address address{};
+        std::span<const Word> words;
+    };
+
+    // Produce a non-overlapping set of physical writeback slices. Read-only
+    // aliases never enlarge this union. Every source slice is stable until
+    // the owner finishes uploading the draw; no extra copy is necessary.
+    // The consistency check is deliberately repeated after execution.
+    std::optional<std::vector<WritebackSlice>> PlanWriteback() const {
+        if (!sealed)
+            return std::nullopt;
+        std::vector<const Mapping*> writers;
+        for (const auto& mapping : mappings) {
+            if (mapping.writable)
+                writers.push_back(&mapping);
+        }
+        std::ranges::sort(writers, [](const Mapping* a, const Mapping* b) {
+            if (a->address != b->address)
+                return a->address < b->address;
+            return End(*a) > End(*b);
+        });
+        std::vector<WritebackSlice> slices;
+        Address covered = 0;
+        for (const auto* writer : writers) {
+            const Address end = End(*writer);
+            // Verify all overlapping words, including fully contained
+            // aliases. No draw is committed if a peer missed propagation.
+            for (const auto& prior : slices) {
+                const Address begin = std::max(prior.address, writer->address);
+                const Address limit = std::min(prior.address + prior.words.size_bytes(), end);
+                if (begin >= limit)
+                    continue;
+                const auto n = (limit - begin) / sizeof(Word);
+                if (!std::ranges::equal(
+                        prior.words.subspan((begin - prior.address) / sizeof(Word), n),
+                        writer->words.subspan((begin - writer->address) / sizeof(Word), n)))
+                    return std::nullopt;
+            }
+            if (end <= covered)
+                continue;
+            const Address start = std::max(covered, writer->address);
+            const auto payload = writer->words.subspan((start - writer->address) / sizeof(Word));
+            slices.push_back({start, payload});
+            covered = end;
+        }
+        return slices;
+    }
+
     std::size_t MappingCount() const { return mappings.size(); }
 
 private:
