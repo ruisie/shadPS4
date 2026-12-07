@@ -88,7 +88,7 @@ const uint GDS_WRITE_ACCESS = 1u << 31u;
 const uint F32_TO_F16 = 15u, F16_TO_F32 = 16u, PACK_F16_RTZ = 17u;
 const uint ALU_PACK_U16 = 41u, ALU_PACK_S16 = 42u;
 const uint ALU_SIGN_EXTEND_8 = 43u, ALU_SIGN_EXTEND_16 = 44u;
-const uint ALU_WHOLE_QUAD_MASK = 49u;
+const uint ALU_WHOLE_QUAD_MASK = 49u, ALU_QUAD_MASK = 53u;
 const uint PAIR_BIT_MASK = 11u;
 const uint IMAGE_SNAPSHOT_FIXED_BORDER = 1u << 30u;
 const uint IMAGE_SNAPSHOT_DEPTH = 1u << 29u;
@@ -1172,7 +1172,13 @@ bool valid_vector_alu(uint f) {
     return f <= 36u || f == ALU_PACK_U16 || f == ALU_PACK_S16 || f == 51u || f == 52u;
 }
 bool valid_scalar_alu(uint f) {
-    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= 50u);
+    return f <= 40u || (f >= ALU_SIGN_EXTEND_8 && f <= 50u) || f == ALU_QUAD_MASK;
+}
+uint compress_quad_mask(uint mask) {
+    uint result = 0u;
+    for (uint quad = 0u; quad < 8u; ++quad)
+        result |= uint(((mask >> (quad * 4u)) & 15u) != 0u) << quad;
+    return result;
 }
 uint expand_quad_mask(uint mask) {
     return ((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u) * 15u;
@@ -1255,6 +1261,7 @@ uvec3 eval_alu(uint f, uint a, uint b, bool condition, bool vector, uint lane) {
     case 47u: return uvec3(a & ~(1u << (b & 31u)), 0u, 0u);
     case 48u: return uvec3(a | (1u << (b & 31u)), 0u, 0u);
     case ALU_WHOLE_QUAD_MASK: result = expand_quad_mask(a); break;
+    case ALU_QUAD_MASK: result = compress_quad_mask(a); break;
     case ALU_PACK_U16:
         return uvec3(min(a, 0xffffu) | (min(b, 0xffffu) << 16u), 0u, 0u);
     case ALU_PACK_S16: {
@@ -2103,7 +2110,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool vector = floating || op == V_ALU || op == V_COMPARE;
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
-    bool quad_mask = op == S_ALU && f == ALU_WHOLE_QUAD_MASK;
+    bool quad_mask = op == S_ALU && (f == ALU_WHOLE_QUAD_MASK || f == ALU_QUAD_MASK);
     bool sdwa_compare = imm.y != 0u && op != FLOAT_ALU;
     bool invalid_selectors = fp_compare ? fp16_compare || (imm.y & ~15u) != 256u
                             : op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
@@ -2306,9 +2313,10 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
     bool bit_set=f==12u || f==13u;
     bool binary=shift || extract;
     bool make_mask=f==PAIR_BIT_MASK;
-    bool writes_pair=binary || bit_set || make_mask || f==8u;
+    bool quad_mask=f==15u;
+    bool writes_pair=binary || bit_set || make_mask || quad_mask || f==8u;
     bool lhs_valid=make_mask?valid_operand(width_kind,a,false):mask_source_valid(a);
-    if(imm.y!=0u || imm.x>=(make_mask?4096u:1024u) || f>14u || !lhs_valid ||
+    if(imm.y!=0u || imm.x>=(make_mask?4096u:1024u) || f>15u || !lhs_valid || (quad_mask && (b!=0u || kind!=0u)) ||
        (writes_pair ? !(dst<127u || dst==128u || dst==129u) : dst>=128u) ||
        ((binary || bit_set || make_mask) && !valid_operand(kind,b,false)) ||
        (shift && kind==3u && b>=4u)) return INVALID;
@@ -2336,13 +2344,15 @@ uint step_pair(uint base, uvec2 mask, uvec2 valid, uint dst, uint a, uint b, uve
         } else if (shift) {
             uint n = read_operand(base,kind,b,0u,mask) & 63u;
             value = f == 0u ? shift_left_pair(v, n) : shift_right_pair(v, n, f == 2u);
+        } else if (quad_mask) {
+            value = uvec2(compress_quad_mask(v.x) | (compress_quad_mask(v.y)<<8u),0u);
         } else {
             value = bitfieldReverse(v.yx);
         }
         if(dst==128u) {put_mask(base+VCC,value);words[base+VCC_DEFINED]=3u;}
         else if(dst==129u) {value&=valid;put_mask(base+EXEC,value);}
         else {write_s(base,dst,value.x);write_s(base,dst+1u,value.y);}
-        if(binary){words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;}
+        if(binary || quad_mask){words[base+SCC]=uint(!empty_mask(value));words[base+SCC_DEFINED]=1u;}
     } else {
         if(f==6u || f==7u || (f==14u && (v.y&0x80000000u)!=0u)) v=~v;
         bool count=f==3u || f==6u;
