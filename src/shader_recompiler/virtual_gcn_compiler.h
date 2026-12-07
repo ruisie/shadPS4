@@ -426,7 +426,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            std::optional<OffchipPatchTarget> offchip = {},
                                            std::optional<Word> fp64_mode = std::nullopt,
                                            RelativeRegisterLimits relative_limits = {},
-                                           const FetchShaderReplay* fetch = nullptr) {
+                                           const FetchShaderReplay* fetch = nullptr,
+                                           std::optional<Mask> guest_base = std::nullopt) {
     using Gcn::Opcode;
     using F = Gcn::OperandField;
     using namespace Detail;
@@ -461,8 +462,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         pcs.push_back(static_cast<Word>(byte_pc));
         byte_pc += inst.length;
     }
+    if (guest_base && ((*guest_base & 3u) || *guest_base > std::numeric_limits<Mask>::max() - byte_pc))
+        return {CompileStatus::InvalidProgram, 0, {}};
+    const bool indirect_pc = std::ranges::any_of(source, [&](const auto& inst) {
+        return inst.opcode == Opcode::S_SETPC_B64 ||
+               (inst.opcode == Opcode::S_SWAPPC_B64 && !fetch);
+    });
+    if (indirect_pc && (!guest_base || fetch || source.size() > 4096))
+        return {CompileStatus::UnsupportedOperand, 0, {}};
     CompileResult result;
-    result.code.reserve(source.size());
+    result.code.reserve(source.size() * (indirect_pc ? 2 : 1));
     std::optional<std::size_t> fetch_call;
     for (std::size_t index = 0; index < source.size(); ++index) {
         const auto& inst = source[index];
@@ -698,7 +707,36 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             break;
         }
+        case Opcode::S_GETREG_B32: {
+            const Word selector = static_cast<std::uint16_t>(inst.control.sopk.simm);
+            const Word register_id = selector & 63u;
+            const Word offset = (selector >> 6) & 31u;
+            const Word width = (selector >> 11) + 1u;
+            // The existing native path exposes one virtual shader engine.
+            // Do not invent other HW_ID fields or privileged registers.
+            if (!Scalar(dst) || register_id != 4 || offset < 13 || offset + width > 15)
+                return bad();
+            op = {Op::SImm,dst.code,0,0,0};
+            break;
+        }
+        case Opcode::S_GETPC_B64:
+            if (!guest_base || !Pair(dst))
+                return bad();
+            op = {Op::ScalarPcImmediate,dst.code,0,0,*guest_base + pcs[index] + inst.length};
+            break;
+        case Opcode::S_SETPC_B64:
+            if (!indirect_pc || !Pair(a))
+                return bad();
+            op = {Op::ScalarIndirectPc,NoPcLink,a.code,static_cast<Word>(source.size()),0};
+            break;
         case Opcode::S_SWAPPC_B64:
+            if (indirect_pc) {
+                if (!Pair(a) || !Pair(dst) || index + 1 == source.size())
+                    return bad();
+                op = {Op::ScalarIndirectPc,dst.code,a.code,static_cast<Word>(source.size()),
+                      *guest_base + pcs[index] + inst.length};
+                break;
+            }
             if (!fetch || fetch_call || !Pair(a) || !Pair(dst) ||
                 dst.code != fetch->return_sgpr || index + 1 == source.size())
                 return bad();
@@ -3610,7 +3648,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             body.tess_factor_sgpr || body.offchip_sgpr ||
             std::ranges::any_of(std::span{body.code}.first(body.code.size() - 1),
                                 [](const auto& inst) {
-                                    return HasBranchTarget(inst.op) || inst.op == Op::Halt ||
+                                    return HasBranchTarget(inst.op) || HasDynamicBranch(inst.op) || inst.op == Op::Halt ||
                                            inst.op == Op::CheckSgprPair;
                                 }) ||
             fetch->caller_address > std::numeric_limits<Mask>::max() - pcs[call + 1])
@@ -3636,6 +3674,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
     for (const auto& inst : result.code) {
         if (HasBranchTarget(inst.op) && result.code[inst.imm].op == Op::Barrier)
             result.code[inst.imm].imm = 0;
+    }
+    if (indirect_pc) {
+        // A computed branch may reach any decoded instruction, including
+        // an S_BARRIER that would otherwise inherit a preceding waitcnt.
+        for (auto& inst : result.code)
+            if (inst.op == Op::Barrier)
+                inst.imm = 0;
+        for (Word index = 0; index < pcs.size(); ++index)
+            result.code.push_back({Op::GuestPcEntry,index,0,0,*guest_base + pcs[index]});
     }
     // Binding slots cannot be reinterpreted across image and buffer kinds.
     const Word factor_mask = result.tess_factor_sgpr ? 1u << (*result.tess_factor_sgpr / 4) : 0;
