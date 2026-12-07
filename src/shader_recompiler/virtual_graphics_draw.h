@@ -931,7 +931,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                 return {DrawStatus::ShaderFailed};
                             if (raster.alpha_coverage.enabled && !shader->killed &&
                                 shader->sample_enabled) {
-                                if (!(shader->written[0] & 8u))
+                                if ((shader->integer_targets & 1u) || !(shader->written[0] & 8u))
                                     return {DrawStatus::ShaderFailed};
                                 const auto alpha_mask = Fragment::AlphaCoverageMask(
                                     raster.alpha_coverage, static_cast<Word>(samples),
