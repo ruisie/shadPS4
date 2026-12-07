@@ -536,6 +536,114 @@ static void CheckCrossStageImageSubresources() {
                           View{4, 4, 8, {1, 2, 0, 8}}));
 }
 
+static void CheckOverlappingImagePublication() {
+    using K = ResourceKind;
+    using A = R::DrawAccessKind;
+    using View = R::DrawResourceAccesses::ImageView;
+    using Layout = ImageSnapshotLayout;
+    constexpr std::uint64_t base = 0x4000, bytes = 0x8000;
+    const View full{1, 4, 6, {0, 4, 0, 4}, true};
+    const View part{1, 4, 6, {1, 3, 2, 4}, true};
+    const View disjoint{1, 4, 6, {0, 4, 4, 2}, true};
+    for (bool reverse : {false, true}) {
+        R::DrawResourceAccesses access;
+        const auto a = [&] { return access.Register(0, base, bytes, true, A::ExactImage, 1, full); };
+        const auto b = [&] { return access.Register(1, base, bytes, true, A::ExactImage, 2, part); };
+        if (reverse) {
+            assert(b() && a());
+        } else {
+            assert(a() && b());
+        }
+        // The same shader cannot execute two distinct overlapping mutable
+        // views until its instruction-level storage aliases are supported.
+        assert(!access.Register(0, base, bytes, false, A::ExactImage, 2, part));
+        auto sampled = part;
+        sampled.coherent_raw = false;
+        assert(!access.Register(2, base, bytes, false, A::ExactImage, 3, sampled));
+        assert(access.Register(2, base, bytes, false, A::ExactImage, 4, disjoint));
+    }
+    for (bool one_d : {false, true}) {
+        const auto kind = one_d ? Layout::Kind::Array1D : Layout::Kind::Array2D;
+        const auto make = [&](const View& view) {
+            const auto& r = view.range;
+            auto layout = Layout::Create(8u >> r.base_mip,
+                one_d ? 1u : std::max(1u, 4u >> r.base_mip), r.layer_count, kind, r.mip_count);
+            assert(layout);
+            std::vector<Word> pixels(layout->words);
+            const auto header = layout->Header();
+            std::ranges::copy(header, pixels.begin());
+            for (Word m=0; m<layout->levels; ++m)
+                for (Word l=0; l<layout->slices; ++l)
+                    for (Word y=0; y<layout->Height(m); ++y)
+                        for (Word x=0; x<layout->Width(m); ++x) {
+                            const Word at=*layout->Texel(m,x,y,l);
+                            for (Word c=0;c<4;++c)
+                                pixels[at+c] = 100000u*(m+r.base_mip) +
+                                    10000u*(l+r.base_layer)+1000u*y+10u*x+c;
+                        }
+            return pixels;
+        };
+        auto a=make(full), b=make(part), c=make(disjoint), alias=make(part);
+        const auto original_a=a, original_b=b, original_c=c;
+        const auto bindings = [](Word id, Word count, bool writable) {
+            return std::array<Gpu::RawBinding,2>{{
+                {{id,2,3,4},0,count,0,writable?K::ImageWriteLow:K::ImageLow},
+                {{5,6,7,8},0,count,4,writable?K::ImageWriteHigh:K::ImageHigh}
+            }};
+        };
+        const auto ab=bindings(1,Word(a.size()),true), bb=bindings(2,Word(b.size()),true);
+        const auto cb=bindings(3,Word(c.size()),false), rb=bindings(2,Word(alias.size()),false);
+        const auto ak=R::DrawExactCoherence::Image(ab[0],ab[1]);
+        const auto bk=R::DrawExactCoherence::Image(bb[0],bb[1]);
+        const auto ck=R::DrawExactCoherence::Image(cb[0],cb[1]);
+        R::DrawExactCoherence domain;
+        assert(domain.Register(ak,a,true,4,full));
+        auto corrupt=b; corrupt[4]++;
+        assert(!domain.Register(bk,corrupt,true,4,part));
+        auto converted=b; converted[0]|=Layout::FixedBorder;
+        assert(!domain.Register(bk,converted,true,4,part));
+        assert(domain.Register(bk,b,true,4,part));
+        assert(domain.Register(bk,alias,false,4,part));
+        assert(domain.Register(ck,c,false,4,disjoint));
+        domain.Seal();
+        assert(!domain.Register(ck,c,false,4,disjoint));
+        assert(!domain.CanPublish(ck,c,4));
+        R::ReadOnlyBufferSet av{ab,a,a,0,nullptr,&domain};
+        R::ReadOnlyBufferSet bv{bb,b,b,1,nullptr,&domain};
+        auto output=a;
+        for (Word k=4;k<output.size();++k) output[k]^=0xdead0000u;
+        auto malformed=output; malformed[0]^=1u;
+        assert(!av.AcceptOutput(malformed));
+        assert(a==original_a && b==original_b && c==original_c && alias==original_b);
+        assert(av.AcceptOutput(output));
+        assert(a==output && b==alias && c==original_c);
+        const auto af=FlatImageSnapshot::Describe(full.range,full.mips,full.layers,a);
+        const auto bf=FlatImageSnapshot::Describe(part.range,part.mips,part.layers,b);
+        const auto cf=FlatImageSnapshot::Describe(disjoint.range,disjoint.mips,disjoint.layers,c);
+        assert(af && bf && cf);
+        assert(af->VisitOverlap(*bf,[&](auto lhs,auto rhs){
+            return std::ranges::equal(std::span{a}.subspan(lhs.first,lhs.count),
+                                      std::span{b}.subspan(rhs.first,rhs.count));
+        }));
+        auto next_b=b;
+        for (Word k=4;k<next_b.size();++k) next_b[k]^=0xbeef0000u;
+        auto expected_a=a, expected_c=c;
+        const auto propagate = [&](const auto& target, auto& destination) {
+            return bf->VisitOverlap(target,[&](auto lhs,auto rhs){
+                std::ranges::copy(std::span{next_b}.subspan(lhs.first,lhs.count),
+                                  destination.begin()+rhs.first);
+                return true;
+            });
+        };
+        assert(propagate(*af,expected_a) && propagate(*cf,expected_c));
+        assert(bv.AcceptOutput(next_b));
+        assert(a==expected_a && c==expected_c && b==next_b && alias==next_b);
+        assert(std::ranges::equal(std::span{a}.first(4),std::span{original_a}.first(4)));
+        assert(std::ranges::equal(std::span{b}.first(4),std::span{original_b}.first(4)));
+        assert(std::ranges::equal(std::span{c}.first(4),std::span{original_c}.first(4)));
+    }
+}
+
 static void CheckCrossStageBufferCoherence() {
     using K=ResourceKind;
     for(Word offset=0;offset<4;++offset) {
@@ -698,6 +806,7 @@ static void CheckExactResourceCoherence() {
 int main() {
     CheckCrossStageAccessDomains();
     CheckCrossStageImageSubresources();
+    CheckOverlappingImagePublication();
     CheckCrossStageBufferCoherence();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
