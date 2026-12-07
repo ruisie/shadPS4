@@ -15,6 +15,7 @@ namespace Shader::Virtual {
 
 // The width word of a read-only, identity-swizzled RGBA snapshot can enable fixed borders.
 inline constexpr Word ImageSnapshotFixedBorder = ImageSnapshotLayout::FixedBorder;
+inline constexpr Word ImageSnapshotDepth = ImageSnapshotLayout::Depth;
 
 // Reference scheduler for a bounded workgroup. All waves share the same LDS
 // allocation, but have independent PCs, SGPRs, EXEC, and VGPRs. A round-robin
@@ -1086,7 +1087,8 @@ private:
         }
         auto data = FindImageStorage(resources, wave, inst.b, true);
         const auto layout = ImageSnapshotLayout::Decode(data);
-        if (!layout || layout->kind != (array_view ? ImageSnapshotLayout::Kind::Array2D
+        if (!layout || (data[0] & ImageSnapshotDepth) ||
+            layout->kind != (array_view ? ImageSnapshotLayout::Kind::Array2D
                                                   : ImageSnapshotLayout::Kind::Image2D))
             return Status::MemoryFault;
         std::array<Word, Width> offsets{};
@@ -1128,6 +1130,32 @@ private:
         return Status::Advanced;
     }
 
+    // Comparison happens for every texel before filtering (PCF). Admit only
+    // normalized finite depth/reference operands; exceptional values and
+    // out-of-range reference clamping are guest-hardware evidence gates.
+    static bool ValidDepthOperand(Word bits) {
+        return bits <= 0x3f800000u || bits == 0x80000000u;
+    }
+
+    static std::optional<Word> CompareDepth(Word reference, Word depth, Word function) {
+        if (!ValidDepthOperand(reference) || !ValidDepthOperand(depth) || function > 7)
+            return std::nullopt;
+        reference &= 0x7fffffffu;
+        depth &= 0x7fffffffu;
+        bool passed = false;
+        switch (function) {
+        case 0: break;
+        case 1: passed = reference < depth; break;
+        case 2: passed = reference == depth; break;
+        case 3: passed = reference <= depth; break;
+        case 4: passed = reference > depth; break;
+        case 5: passed = reference != depth; break;
+        case 6: passed = reference >= depth; break;
+        case 7: passed = true; break;
+        }
+        return passed ? 0x3f800000u : 0u;
+    }
+
     static Status StepImageLoad(WaveState& wave, const Instruction& inst,
                                 std::span<RawBufferView> resources) {
         const Word dmask = inst.imm & 15u;
@@ -1143,16 +1171,18 @@ private:
         const bool sample_bias = (inst.imm & ImageShaderLodBias) != 0;
         const bool has_offset = (inst.imm & ImageTexelOffset) != 0;
         const bool gather = (inst.imm & ImageGather) != 0;
+        const bool comparison = (inst.imm & ImageDepthCompare) != 0;
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= ImageGather * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= ImageDepthCompare * 2u || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
             (gather && (!level_zero || unnormalized || std::popcount(dmask) != 1)) ||
+            (comparison && (!sampled || unnormalized || (gather && dmask != 1))) ||
             Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
             inst.a >= VectorRegisters || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
@@ -1181,12 +1211,17 @@ private:
             return Status::MemoryFault;
         if (cube && (unnormalized || explicit_gradients || has_offset))
             return Status::InvalidProgram;
-        if (gather && (cube || volume))
+        if ((gather || comparison) && (cube || volume))
             return Status::InvalidProgram;
+        const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
+        if (!query && comparison != depth_snapshot)
+            return Status::MemoryFault;
         const Word coords = query ? 1 : (extended ? 3 : 2);
         const Word derivative_count = explicit_gradients ? (volume ? 6u : 4u) : 0u;
         const Word modifiers = inst.a + Word(has_offset);
-        const Word prefix = derivative_count + Word(sample_bias) + Word(has_offset);
+        const Word reference_reg = modifiers + Word(sample_bias);
+        const Word derivative_reg = reference_reg + Word(comparison);
+        const Word prefix = derivative_count + Word(sample_bias) + Word(has_offset) + Word(comparison);
         const Word coordinate_reg = inst.a + prefix;
         const Word operands = prefix + coords + Word(explicit_mip || explicit_lod);
         if (inst.a > VectorRegisters - operands)
@@ -1201,6 +1236,7 @@ private:
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         Word border_ones = 0;
+        Word compare_function = 0;
         std::int32_t lod_bias = 0;
         bool linear_mag = false, linear_min = false, seamless_cube = false;
         if (sampled) {
@@ -1212,6 +1248,7 @@ private:
             clamp_x = s0 & 7u;
             clamp_y = (s0 >> 3) & 7u;
             clamp_z = (s0 >> 6) & 7u;
+            compare_function = (s0 >> 12) & 7u;
             const Word border = wave.sgpr[sampler + 3] >> 30;
             const bool fixed_border = (data[0] & ImageSnapshotFixedBorder) && !cube && !volume &&
                                       !unnormalized && border != 3;
@@ -1292,7 +1329,7 @@ private:
                 if (explicit_lod)
                     lod = TextureCoordinate(wave.vgpr[coordinate_reg + coords][lane], 1);
                 else if (explicit_gradients)
-                    lod = ExplicitLodQ8(wave, modifiers, lane, base_width, base_height,
+                    lod = ExplicitLodQ8(wave, derivative_reg, lane, base_width, base_height,
                                         volume ? slices : 0);
                 else if (needs_implicit_lod)
                     lod = QuadLodQ8(wave, coordinate_reg, lane, base_width, base_height,
@@ -1318,13 +1355,19 @@ private:
                     blend = q % 256;
                 }
             }
+            const Word reference = comparison ? wave.vgpr[reference_reg][lane] : 0;
+            if (comparison && !ValidDepthOperand(reference))
+                return Status::UndefinedInput;
             const Word packed_offset = has_offset ? wave.vgpr[inst.a][lane] : 0;
             const auto offset_q8 = [&](Word axis) {
                 const auto bits = static_cast<std::int32_t>((packed_offset >> (axis * 8)) & 63u);
                 return ((bits ^ 32) - 32) * 256;
             };
             const auto sample_level = [&](Word level, Word output) -> std::optional<Word> {
-                const Word component = gather ? static_cast<Word>(std::countr_zero(dmask)) : output;
+                if (comparison && !gather && output == 3)
+                    return 0x3f800000u;
+                const Word component = comparison ? 0u :
+                    gather ? static_cast<Word>(std::countr_zero(dmask)) : output;
                 const Word w = std::max(1u, base_width >> level);
                 const Word h = std::max(1u, base_height >> level);
                 auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
@@ -1376,23 +1419,30 @@ private:
                                                        TextureLerp, average);
                 }
                 const auto sample_layer = [&](Word layer) -> std::optional<Word> {
-                    const auto fetch = [&](std::int32_t tx, std::int32_t ty) {
+                    const auto fetch = [&](std::int32_t tx, std::int32_t ty) -> std::optional<Word> {
                         const Word sx = AddressTexel(tx, w, clamp_x);
                         const Word sy = AddressTexel(ty, h, clamp_y);
-                        if (sx == w || sy == h)
-                            return (border_ones & (1u << component)) ? 0x3f800000u : 0u;
-                        return data[mip_offsets[level] + ((Mask{layer} * h + sy) * w + sx) * 4 +
-                                    component];
+                        const Word raw = sx == w || sy == h
+                            ? ((border_ones & (1u << component)) ? 0x3f800000u : 0u)
+                            : data[mip_offsets[level] + ((Mask{layer} * h + sy) * w + sx) * 4 +
+                                   component];
+                        return comparison ? CompareDepth(reference, raw, compare_function)
+                                          : std::optional<Word>{raw};
                     };
                     if (gather)
                         return fetch(ix + (output == 1 || output == 2), iy + (output < 2));
-                    const Word p00 = fetch(ix, iy);
-                    if (!linear)
+                    const auto p00 = fetch(ix, iy);
+                    if (!p00 || !linear)
                         return p00;
+                    const auto p10 = fetch(ix + 1, iy);
+                    const auto p01 = fetch(ix, iy + 1);
+                    const auto p11 = fetch(ix + 1, iy + 1);
+                    if (!p10 || !p01 || !p11)
+                        return std::nullopt;
                     const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
                     const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
-                    const auto top = TextureLerp(p00, fetch(ix + 1, iy), fx);
-                    const auto bottom = TextureLerp(fetch(ix, iy + 1), fetch(ix + 1, iy + 1), fx);
+                    const auto top = TextureLerp(*p00, *p10, fx);
+                    const auto bottom = TextureLerp(*p01, *p11, fx);
                     if (!top || !bottom)
                         return std::nullopt;
                     return TextureLerp(*top, *bottom, fy);
