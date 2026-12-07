@@ -3,6 +3,8 @@
 #pragma once
 
 #include <unordered_map>
+#include <cstdint>
+#include <limits>
 #include "shader_recompiler/fragment_clip_replay.h"
 #include "shader_recompiler/tessellation_geometry.h"
 
@@ -21,27 +23,38 @@ enum class DrawStatus {
     RasterFailed,
     MergeFailed,
 };
-// Independently replayed stages cannot share writable guest bytes: each
-// stage owns its own private snapshot. Reject such draws before publishing
-// any writes, including aliases through distinct descriptors or resource types.
+// Resource types that can participate in the same private coherence domain.
+// Nonlinear image views, scalar captures and indirect/index control reads
+// must not alias mutable linear buffer storage.
+enum class DrawAccessKind { Isolated, LinearBuffer, ExactImage };
+
 class DrawResourceAccesses {
 public:
-    bool Register(Word context, std::uint64_t address, std::uint64_t bytes, bool writes) {
+    bool Register(Word context, std::uint64_t address, std::uint64_t bytes, bool writes,
+                  DrawAccessKind kind = DrawAccessKind::Isolated,
+                  std::uint64_t identity = 0) {
         if (!bytes || bytes > std::numeric_limits<std::uint64_t>::max() - address)
             return false;
         const auto end = address + bytes;
         for (const auto& prior : ranges) {
-            if (prior.context != context && (writes || prior.writes) &&
-                address < prior.end && prior.address < end)
-                return false;
+            if (!(writes || prior.writes) || address >= prior.end || prior.address >= end)
+                continue;
+            if (prior.context == context && kind == prior.kind)
+                continue;
+            if (kind == DrawAccessKind::LinearBuffer && prior.kind == kind)
+                continue;
+            if (kind == DrawAccessKind::ExactImage && prior.kind == kind &&
+                identity && identity == prior.identity && address == prior.address && end == prior.end)
+                continue;
+            return false;
         }
         // Coalesce duplicate accesses but retain stage and permission identity.
         for (const auto& prior : ranges) {
-            if (prior.context == context && prior.writes == writes &&
-                prior.address <= address && end <= prior.end)
+            if (prior.context == context && prior.writes == writes && prior.kind == kind &&
+                prior.identity == identity && prior.address <= address && end <= prior.end)
                 return true;
         }
-        ranges.push_back({context, address, end, writes});
+        ranges.push_back({context, address, end, writes, kind, identity});
         return true;
     }
 
@@ -51,8 +64,101 @@ private:
         std::uint64_t address;
         std::uint64_t end;
         bool writes;
+        DrawAccessKind kind;
+        std::uint64_t identity;
     };
     std::vector<Range> ranges;
+};
+
+// A draw-private coherence domain for stage-local ABI snapshots. All
+// snapshots are registered before execution and remain address-stable.
+// Propagation is by physical guest word interval, not descriptor identity,
+// so different SGPR slots, strides and partially overlapping views work.
+// The domain never touches guest memory or the Vulkan cache.
+class DrawBufferCoherence {
+public:
+    using Address = std::uint64_t;
+    struct Mapping {
+        Address address;
+        std::span<Word> words;
+        bool writable;
+    };
+
+    static bool ValidInterval(Address address, std::size_t count) {
+        return count && !(address % sizeof(Word)) &&
+               count <= (std::numeric_limits<Address>::max() - address) / sizeof(Word);
+    }
+    static Address End(const Mapping& m) {
+        return m.address + m.words.size_bytes();
+    }
+
+    bool Register(Address address, std::span<Word> words, bool writable) {
+        if (sealed || !ValidInterval(address, words.size()))
+            return false;
+        const Mapping next{address, words, writable};
+        for (const auto& prior : mappings) {
+            if (prior.address == address && prior.words.data() == words.data() &&
+                prior.words.size() == words.size() && prior.writable == writable)
+                return true;
+            const auto begin = std::max(address, prior.address);
+            const auto end = std::min(End(next), End(prior));
+            if (begin < end) {
+                const auto count = (end - begin) / sizeof(Word);
+                const auto a = words.subspan((begin - address) / sizeof(Word), count);
+                const auto b = prior.words.subspan((begin - prior.address) / sizeof(Word), count);
+                if (!std::ranges::equal(a, b))
+                    return false;
+            }
+        }
+        mappings.push_back(next);
+        return true;
+    }
+
+    void Seal() { sealed = true; }
+
+    bool HasWritableAlias(Address address, std::size_t count) const {
+        if (!ValidInterval(address, count))
+            return false;
+        const auto end = address + count * sizeof(Word);
+        return std::ranges::any_of(mappings, [&](const auto& m) {
+            return m.writable && address < End(m) && m.address < end;
+        });
+    }
+
+    bool CanPublish(Address address, std::span<const Word> local) const {
+        if (!sealed || !ValidInterval(address, local.size()))
+            return false;
+        return std::ranges::any_of(mappings, [&](const auto& m) {
+            if (!m.writable || address < m.address ||
+                address + local.size_bytes() > End(m))
+                return false;
+            return m.words.data() + (address - m.address) / sizeof(Word) == local.data();
+        });
+    }
+
+    // Only a previously registered writable mapping may publish. Validation
+    // is done before any destination changes; a distinct source scratch
+    // copy is supplied by the caller so no overlapping copy is required.
+    void Publish(Address address, std::span<const Word> values) const {
+        const auto end = address + values.size_bytes();
+        for (const auto& m : mappings) {
+            const auto begin = std::max(address, m.address);
+            const auto limit = std::min(end, End(m));
+            if (begin >= limit)
+                continue;
+            const auto count = (limit - begin) / sizeof(Word);
+            const auto from = values.subspan((begin - address) / sizeof(Word), count);
+            auto to = m.words.subspan((begin - m.address) / sizeof(Word), count);
+            if (from.data() != to.data())
+                std::ranges::copy(from, to.begin());
+        }
+    }
+
+    std::size_t MappingCount() const { return mappings.size(); }
+
+private:
+    std::vector<Mapping> mappings;
+    bool sealed{};
 };
 
 enum class Topology { TriangleList, TriangleStrip, TriangleFan, PointList, LineList, LineStrip };
@@ -261,6 +367,7 @@ struct ReadOnlyBufferSet {
     std::span<const Word> storage;
     std::span<Word> resource_updates{};
     std::optional<Word> capture_context;
+    const DrawBufferCoherence* coherence{};
 
     static std::uint64_t BufferBase(const Gpu::RawBinding& binding) {
         return Virtual::Mask{binding.descriptor[0]} |
@@ -395,11 +502,24 @@ struct ReadOnlyBufferSet {
         }
         if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
             return false;
+        if (coherence) {
+            for (const auto* surface : surfaces) {
+                if (surface->kind == Virtual::ResourceKind::Buffer && surface->draw_write &&
+                    !coherence->CanPublish(BufferBase(*surface),
+                                           storage.subspan(surface->first, surface->count)))
+                    return false;
+            }
+        }
         for (const auto* surface : surfaces) {
             if (draw_write(*surface)) {
                 const Word prefix = header(*surface);
                 const auto words = actual.subspan(surface->first + prefix, surface->count - prefix);
-                std::ranges::copy(words, resource_updates.begin() + surface->first + prefix);
+                if (coherence && surface->kind == Virtual::ResourceKind::Buffer &&
+                    surface->draw_write) {
+                    coherence->Publish(BufferBase(*surface), words);
+                } else {
+                    std::ranges::copy(words, resource_updates.begin() + surface->first + prefix);
+                }
             }
         }
         cursor = 0;
@@ -423,6 +543,8 @@ struct ReadOnlyBufferSet {
     // back; synthetic ring/factor surfaces never enter the guest writeback.
     ReadOnlyBufferSet WithScratch(std::span<const Gpu::RawBinding> scratch_bindings,
                                   std::span<Word> scratch) const {
+        // Scratch is not registered in the domain; its guest prefix is
+        // published only after synthetic outputs have been validated.
         return {scratch_bindings, scratch,
                 resource_updates.empty() ? std::span<Word>{} : scratch, capture_context};
     }
@@ -1903,6 +2025,15 @@ PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word bud
             return fail(DrawStatus::InvalidInput);
         hull_output.resize(factor_count + offchip_words.size());
         hull_resources = patch.hull.resources.WithScratch(hull_bindings, hull_storage);
+    }
+    // Hull scratch may have been allocated before the local shader ran.
+    // Refresh its original prefix after the local stage's coherent writes,
+    // without touching the appended factor or offchip exchange surfaces.
+    if (!hull_storage.empty()) {
+        const auto prefix = patch.hull.resources.storage;
+        if (prefix.size() > hull_storage.size())
+            return fail(DrawStatus::InvalidInput);
+        std::ranges::copy(prefix, hull_storage.begin());
     }
     if (!admissible(patch.hull, hull_resources, patch.factor_surface.has_value()))
         return fail(DrawStatus::UnsupportedStage);
