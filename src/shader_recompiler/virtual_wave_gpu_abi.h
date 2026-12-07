@@ -11,11 +11,13 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 120;
+constexpr Word AbiVersion = 121;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
-constexpr Word MaxRawBuffers = 32;
+// A descriptor slot may be reused with many different values across
+// waves. Bound the snapshot table, not the number of physical SGPR slots.
+constexpr Word MaxRawBuffers = 128;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
