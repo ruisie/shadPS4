@@ -382,6 +382,135 @@ TEST(VirtualGcn, DecodesLevelZeroTextureGather) {
     }
 }
 
+TEST(VirtualGcn, DecodesDepthComparisonSampleForms) {
+    using namespace Shader::Gcn;
+    struct Case {
+        Word opcode;
+        Word flags;
+        Word address_words;
+        bool gather;
+    };
+    constexpr Case cases[] = {
+        {40, 65536u, 3, false},
+        {42, ImageExplicitGradients, 7, false},
+        {44, 32768u, 4, false},
+        {45, 65536u | ImageShaderLodBias, 4, false},
+        {47, 128u, 3, false},
+        {56, 65536u | ImageTexelOffset, 4, false},
+        {58, ImageExplicitGradients | ImageTexelOffset, 8, false},
+        {60, 32768u | ImageTexelOffset, 5, false},
+        {61, 65536u | ImageShaderLodBias | ImageTexelOffset, 5, false},
+        {63, 128u | ImageTexelOffset, 4, false},
+        {79, 128u | ImageGather, 3, true},
+        {95, 128u | ImageGather | ImageTexelOffset, 4, true},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.opcode);
+        const u32 raw[] = {0xf0000100u | (test.opcode << 18), 0x00400800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        auto program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.code[0].op, Op::ImageLoad2D);
+        EXPECT_EQ(program.code[0].imm,
+                  1u | 16u | ImageDepthCompare | test.flags | (8u << 8));
+        EXPECT_EQ(program.code[0].a, 0u);
+        EXPECT_EQ(program.code[0].dst, 8u);
+        EXPECT_EQ(program.image_mask, 1u);
+        EXPECT_EQ(program.write_image_mask, 0u);
+
+        decoded[0].src[0].code = VectorRegisters - test.address_words;
+        EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+        ++decoded[0].src[0].code;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].src[0].code = 0;
+        decoded[0].control.mimg.unrm = true;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].control.mimg.unrm = false;
+        decoded[0].control.mimg.da = true;
+        program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        EXPECT_TRUE(program.code[0].imm & ImageArrayView);
+        decoded[0].src[0].code = VectorRegisters - test.address_words - 1;
+        EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+        ++decoded[0].src[0].code;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].src[0].code = 0;
+        if (test.gather) {
+            decoded[0].control.mimg.dmask = 2;
+            EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+            decoded[0].control.mimg.dmask = 1;
+            decoded[0].dst[0].code = 252;
+            EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+            decoded[0].dst[0].code = 253;
+            EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        } else {
+            decoded[0].control.mimg.dmask = 15;
+            decoded[0].dst[0].code = 252;
+            EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+            decoded[0].dst[0].code = 253;
+            EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        }
+    }
+}
+
+TEST(VirtualGcn, DepthSnapshotComparisonDoesNotModifyStorageOnFailure) {
+    constexpr Word one = 0x3f800000u;
+    constexpr Word half = 0x3f000000u;
+    constexpr Word quarter = 0x3e800000u;
+    constexpr Word marker = 0xdeadbeefu;
+    constexpr Word flags = 1u | 16u | 128u | ImageDepthCompare | (8u << 8);
+    const Instruction sample[] = {{Op::ImageLoad2D, 8, 0, 0, flags}, {Op::Halt}};
+    const Instruction store[] = {{Op::ImageStore2D, 8, 1, 0, 1u}, {Op::Halt}};
+    for (bool malformed : {false, true}) {
+        WorkgroupState group(2, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < 8; ++sgpr)
+            wave.SetScalar(sgpr, sgpr + 1);
+        wave.SetScalar(8, 2u | (2u << 3) | (1u << 12));
+        wave.SetScalar(9, 0);
+        wave.SetScalar(10, 0);
+        wave.SetScalar(11, 0);
+        wave.SetVector(0, 0, quarter);
+        wave.SetVector(0, 1, half);
+        wave.SetVector(1, 0, quarter);
+        wave.SetVector(1, 1, half);
+        wave.SetVector(2, 0, half);
+        wave.SetVector(2, 1, half);
+        wave.SetVector(8, 0, marker);
+        wave.SetVector(8, 1, marker);
+        std::array<Word, 6> pixels{
+            1u | ImageSnapshotDepth, 1u, malformed ? 0x7fc00000u : half, 0, 0, one};
+        const auto initial = pixels;
+        RawBufferView bindings[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        EXPECT_EQ(group.Run(sample, 8, std::span{bindings}),
+                  malformed ? Status::UndefinedInput : Status::Halted);
+        EXPECT_EQ(wave.vgpr[8][0], malformed ? marker : one);
+        EXPECT_EQ(wave.vgpr[8][1], malformed ? marker : 0u);
+        EXPECT_EQ(pixels, initial);
+
+        // Even if a writable binding is forged, the header must prevent
+        // the VM from treating a canonical depth image as raw storage.
+        WorkgroupState write_group(1, 0);
+        auto& write_wave = write_group.Waves()[0];
+        for (Word sgpr = 0; sgpr < 8; ++sgpr)
+            write_wave.SetScalar(sgpr, sgpr + 1);
+        write_wave.SetVector(1, 0, 0);
+        write_wave.SetVector(2, 0, 0);
+        write_wave.SetVector(8, 0, marker);
+        RawBufferView writable[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageWriteLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageWriteHigh},
+        };
+        EXPECT_EQ(write_group.Run(store, 8, std::span{writable}), Status::MemoryFault);
+        EXPECT_EQ(pixels, initial);
+    }
+}
+
 TEST(VirtualGcn, DecodesSubwordAndDualLds) {
     using namespace Shader::Gcn;
     // DS op encodings: write_b8, read_i8, write2_b32, read2_b32.
