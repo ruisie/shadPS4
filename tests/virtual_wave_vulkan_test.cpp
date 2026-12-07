@@ -2742,6 +2742,176 @@ static unsigned TestCoherentImageAliases(Device& device, Vulkan::VirtualWaveRefe
     return checks;
 }
 
+static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using Layout = ImageSnapshotLayout;
+    using K = ResourceKind;
+    using Descriptor = FlatImageSnapshot::Descriptor;
+    struct FormatCase {
+        Word data, number, components;
+        std::array<Word,4> input;
+    };
+    const FormatCase formats[] = {
+        {1,0,1,{0x3f000000u,0,0,0}},
+        {2,0,1,{0x3eaaaaabu,0,0,0}},
+        {3,0,2,{0x3f000000u,0xbf800000u,0,0}},
+        {5,0,2,{0x3eaaaaabu,0x40000000u,0,0}},
+        {10,0,4,{0x3f000000u,0x3e800000u,0x40000000u,0xbf800000u}},
+        {12,0,4,{0x3f000000u,0x3eaaaaabu,0x3f800000u,0x3dcccccd}},
+        {2,7,1,{0x3f801000u,0,0,0}},
+        {5,7,2,{0xbf803000u,0x00000001u,0,0}},
+        {12,7,4,{0x3f803000u,0x3dcccccd,0x80000000u,0x3f000000u}},
+        {9,0,4,{0x3f000000u,0x3eaaaaabu,0x3f800000u,0x3f000000u}},
+        {6,7,3,{0x3f812345u,0x3eaaaaabu,0x3f123456u,0}},
+    };
+    enum class Scenario { Store, Shared, CollisionSame, CollisionDifferent, NaN, Infinity,
+                          WrongMask, WrongCoordinate };
+    unsigned checks=0;
+    for (const auto& test:formats) {
+        const Word descriptor1=(test.data<<20u)|(test.number<<26u);
+        const auto codec=StorageImageFormat::Decode(descriptor1);
+        assert(codec && codec->format.components==test.components);
+        const Word mask=(1u<<test.components)-1u;
+        const Descriptor da{0x100u,descriptor1,3u|(3u<<14u),
+                            (13u<<28u)|(1u<<16u),1u,1u<<13u,0,0};
+        const Descriptor db{0x100u,descriptor1,3u|(3u<<14u),
+                            (13u<<28u)|(1u<<16u)|(1u<<12u),1u,1u|(1u<<13u),0,0};
+        const auto al=Layout::Create(4,4,2,Layout::Kind::Array2D,2);
+        const auto bl=Layout::Create(2,2,1,Layout::Kind::Array2D,1);
+        assert(al && bl);
+        const Word split=al->words;
+        for (auto scenario:{Scenario::Store,Scenario::Shared,Scenario::CollisionSame,
+                            Scenario::CollisionDifferent,Scenario::NaN,Scenario::Infinity,
+                            Scenario::WrongMask,Scenario::WrongCoordinate}) {
+            if (scenario==Scenario::WrongMask && test.components==1)
+                continue;
+            const bool shared=scenario!=Scenario::Store;
+            const bool collision=scenario==Scenario::CollisionSame ||
+                                 scenario==Scenario::CollisionDifferent;
+            const bool success=scenario==Scenario::Store || scenario==Scenario::Shared ||
+                               scenario==Scenario::CollisionSame;
+            std::vector<Word> pixels(split+(shared?bl->words:0u));
+            const auto seed=[&](const Layout& layout,Word first) {
+                const auto header=layout.Header();
+                std::ranges::copy(header,pixels.begin()+first);
+                for (Word at=first+layout.HeaderWords();at<first+layout.words;at+=4)
+                    pixels[at+3]=test.components==4?0u:0x3f800000u;
+            };
+            seed(*al,0);
+            if (shared) seed(*bl,split);
+            auto expected_pixels=pixels;
+            std::vector<Gpu::RawBinding> bindings;
+            const auto bind=[&](const Descriptor& d,Word first,Word count,Word sgpr,bool write) {
+                std::array<Word,4> low{},high{};
+                std::copy_n(d.begin(),4,low.begin());
+                std::copy_n(d.begin()+4,4,high.begin());
+                bindings.push_back({low,first,count,sgpr,write?K::ImageWriteLow:K::ImageLow});
+                bindings.back().image_alias=shared;
+                bindings.push_back({high,first,count,sgpr+4,write?K::ImageWriteHigh:K::ImageHigh});
+                bindings.back().image_alias=shared;
+            };
+            bind(da,0,split,0,true);
+            if(shared)bind(db,split,bl->words,8,false);
+            std::vector<RawBufferView> views;
+            for(const auto& binding:bindings)
+                views.push_back({binding.descriptor,std::span{pixels}.subspan(binding.first,
+                    binding.count),binding.sgpr,binding.kind,false,0,false,binding.image_alias});
+            WorkgroupState group(64,0);
+            auto& wave=group.Waves()[0];
+            wave.exec=LaneBit(31)|LaneBit(32);
+            for(Word k=0;k<8;++k) {
+                wave.SetScalar(k,da[k]);
+                wave.SetScalar(8+k,db[k]);
+            }
+            // Clamp-to-edge, point sampling at view-relative mip zero.
+            wave.SetScalar(16,2u|(2u<<3u)|(2u<<6u));
+            wave.SetScalar(17,0);
+            wave.SetScalar(18,0);
+            wave.SetScalar(19,0);
+            const Word write_mask=scenario==Scenario::WrongMask?1u:mask;
+            for(Word lane:{31u,32u}) {
+                const bool last=lane==32u;
+                const Word x=collision?0u:lane-31u;
+                wave.SetVector(0,lane,last&&scenario==Scenario::WrongCoordinate?2u:x);
+                wave.SetVector(1,lane,0);
+                wave.SetVector(2,lane,1);
+                wave.SetVector(3,lane,1);
+                wave.SetVector(4,lane,x);
+                wave.SetVector(5,lane,0);
+                wave.SetVector(6,lane,0);
+                wave.SetVector(7,lane,0);
+                auto values=test.input;
+                if(last && scenario==Scenario::NaN)values[0]=0x7fc00000u;
+                if(last && scenario==Scenario::Infinity)values[0]=0x7f800000u;
+                if(last && scenario==Scenario::CollisionDifferent)values[0]=0;
+                if(last && scenario==Scenario::CollisionSame) {
+                    // Two distinct binary32 source operands that collapse
+                    // to the same stored representation are not a conflict.
+                    for(Word c=0;c<test.components;++c) {
+                        const auto next=codec->Canonical(values[c]^1u,c);
+                        if(next && next==codec->Canonical(values[c],c))
+                            values[c]^=1u;
+                    }
+                }
+                for(Word c=0;c<test.components;++c)wave.SetVector(8+c,lane,values[c]);
+                for(Word c=0;c<4;++c) {
+                    wave.SetVector(16+c,lane,0xdeadbeefu);
+                    wave.SetVector(20+c,lane,0xdeadbeefu);
+                    wave.SetVector(24+c,lane,0xdeadbeefu);
+                }
+                // Normalized coordinates at the centers of the shared
+                // mip's two x texels; array layer is view-relative.
+                wave.SetVector(28,lane,x?0x3f400000u:0x3e800000u);
+                wave.SetVector(29,lane,0x3e800000u);
+                wave.SetVector(30,lane,0);
+                if(success) {
+                    assert(codec->Convert(values,mask));
+                    const Word ai=*al->Texel(1,x,0,1);
+                    for(Word c=0;c<test.components;++c)expected_pixels[ai+c]=values[c];
+                    if(shared) {
+                        const Word bi=split+*bl->Texel(0,x,0,0);
+                        for(Word c=0;c<test.components;++c)expected_pixels[bi+c]=values[c];
+                    }
+                }
+            }
+            const Word flags=ImageArrayView|ImageMipOperand;
+            std::vector<Instruction> code{
+                {Op::ImageStore2D,8,0,0,flags|write_mask},
+                {Op::ImageLoad2D,16,0,0,flags|mask},
+            };
+            if(shared) {
+                code.push_back({Op::ImageLoad2D,20,4,8,flags|mask});
+                if(test.components==4)
+                    code.push_back({Op::ImageLoad2D,24,28,8,
+                        ImageArrayView|16u|128u|(16u<<8u)|15u});
+            }
+            code.push_back({Op::Halt});
+            auto initial=Gpu::PackWorkgroup(64,group,Status::Advanced);
+            assert(Gpu::AppendRawBuffers(initial,bindings,pixels));
+            Buffer program(device,Gpu::PackProgram(code)),state(device,initial);
+            assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+            const auto status=success?Status::Halted:
+                scenario==Scenario::CollisionDifferent?Status::ConflictingWrites:
+                scenario==Scenario::WrongCoordinate?Status::MemoryFault:Status::UndefinedInput;
+            assert(group.Run(code,16,std::span{views})==status);
+            assert(pixels==expected_pixels);
+            for(Word lane:{31u,32u})for(Word c=0;c<test.components;++c) {
+                const Word x=collision?0u:lane-31u;
+                const Word expected=success?expected_pixels[*al->Texel(1,x,0,1)+c]:0xdeadbeefu;
+                assert(wave.vgpr[16+c][lane]==expected);
+                if(shared)assert(wave.vgpr[20+c][lane]==expected);
+                if(shared&&test.components==4)assert(wave.vgpr[24+c][lane]==expected);
+            }
+            auto expected=Gpu::PackWorkgroup(64,group,status);
+            assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
+            device.Execute(vm,{Gpu::AbiVersion,1,64,0,Word(code.size()),16,
+                               Word(pixels.size()),0,Word(bindings.size())});
+            assert(std::equal(expected.begin(),expected.end(),state.mapped));
+            ++checks;
+        }
+    }
+    return checks;
+}
+
 static unsigned TestStorageImageDimensions(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Layout = ImageSnapshotLayout;
     using K = ResourceKind;
@@ -4546,6 +4716,7 @@ int main(int argc, char** argv) {
     unsigned checks = TestIndependentImageViews(device, vm);
     checks += TestStorageImageDimensions(device, vm);
     checks += TestCoherentImageAliases(device, vm);
+    checks += TestFormattedStorageImageWrites(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},
