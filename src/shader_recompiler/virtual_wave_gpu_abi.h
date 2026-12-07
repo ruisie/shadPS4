@@ -18,6 +18,7 @@ constexpr Word RawBufferHeader = 7;
 // A descriptor slot may be reused with many different values across
 // waves. Bound the snapshot table, not the number of physical SGPR slots.
 constexpr Word MaxRawBuffers = 128;
+constexpr Word MaxGraphicsSnapshotWords = 8 * 1024 * 1024;
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
@@ -321,11 +322,73 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 if (previous.sgpr != b.sgpr || previous.kind == ResourceKind::ScalarMemory ||
                     IsGdsSnapshot(previous.kind))
                     return false;
-                if (IsImageSnapshot(b.kind) && IsImageSnapshot(previous.kind))
-                    return false;
-                return b.kind != ResourceKind::Buffer || previous.kind != ResourceKind::Buffer ||
-                       b.descriptor == previous.descriptor;
+                // Dynamic SGPR reuse may alternate an ordinary buffer
+                // descriptor and an image descriptor at the same register.
+                // Lookup discriminates by kind and compares all descriptor words.
+                const bool ordinary = b.kind == ResourceKind::Buffer || IsImageSnapshot(b.kind);
+                const bool prior_ordinary =
+                    previous.kind == ResourceKind::Buffer || IsImageSnapshot(previous.kind);
+                if (ordinary && prior_ordinary) {
+                    return b.kind == ResourceKind::Buffer && previous.kind == ResourceKind::Buffer &&
+                           b.descriptor == previous.descriptor;
+                }
+                return true;
             }))
+            return false;
+    }
+    // Validate split image descriptors as pairs. Equal low halves are
+    // legal, but the complete low/high tuple must never select conflicting
+    // storage intervals. An orphan half cannot represent a guest image.
+    const auto low_half = [](ResourceKind kind) {
+        return kind == ResourceKind::ImageLow || kind == ResourceKind::ImageWriteLow;
+    };
+    const auto peer_kind = [](ResourceKind kind) {
+        switch (kind) {
+        case ResourceKind::ImageLow: return ResourceKind::ImageHigh;
+        case ResourceKind::ImageHigh: return ResourceKind::ImageLow;
+        case ResourceKind::ImageWriteLow: return ResourceKind::ImageWriteHigh;
+        case ResourceKind::ImageWriteHigh: return ResourceKind::ImageWriteLow;
+        default: return kind;
+        }
+    };
+    struct ImageTuple {
+        Word sgpr;
+        std::array<Word, 8> descriptor;
+        Word first;
+        Word count;
+    };
+    std::vector<ImageTuple> images;
+    for (const auto& half : bindings) {
+        if (!IsImageSnapshot(half.kind))
+            continue;
+        const bool low = low_half(half.kind);
+        if (low ? half.sgpr > ScalarRegisters - 8 : half.sgpr < 4)
+            return false;
+        if (half.count < 2)
+            return false;
+        const Word peer_slot = low ? half.sgpr + 4 : half.sgpr - 4;
+        bool found = false;
+        for (const auto& peer : bindings) {
+            if (peer.kind != peer_kind(half.kind) || peer.sgpr != peer_slot ||
+                peer.first != half.first || peer.count != half.count)
+                continue;
+            found = true;
+            if (!low)
+                continue;
+            ImageTuple image{half.sgpr, {}, half.first, half.count};
+            std::ranges::copy(half.descriptor, image.descriptor.begin());
+            std::ranges::copy(peer.descriptor, image.descriptor.begin() + 4);
+            const auto previous = std::ranges::find_if(images, [&](const ImageTuple& other) {
+                return other.sgpr == image.sgpr && other.descriptor == image.descriptor;
+            });
+            if (previous != images.end()) {
+                if (previous->first != image.first || previous->count != image.count)
+                    return false;
+            } else {
+                images.push_back(image);
+            }
+        }
+        if (!found)
             return false;
     }
     return true;
