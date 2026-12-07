@@ -3770,18 +3770,84 @@ bool fp16_unambiguous_mad(uint a, uint b, uint c, uint mode, out uint result) {
     return separate == fused;
 }
 
+// Binary16 unary operations use integer restoring arithmetic; no native
+// half type, subgroup size, or host floating-point mode is required.
+void fp16_normalize(uint value, out uint significand, out int exponent) {
+    uint field = (value >> 10u) & 31u;
+    significand = (value & 1023u) | (field != 0u ? 1024u : 0u);
+    exponent = int(max(1u, field));
+    if (significand != 0u) {
+        while (significand < 1024u) {
+            significand <<= 1u;
+            --exponent;
+        }
+    }
+}
+uint fp16_reciprocal(uint value, uint mode) {
+    value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
+    uint sign_bit = value & 32768u;
+    if ((value & 32767u) == 0u) return sign_bit | 0x7c00u;
+    if (fp16_infinity(value)) return sign_bit;
+    uint denominator;
+    int biased;
+    fp16_normalize(value, denominator, biased);
+    uint remainder = 1024u, quotient = 0u;
+    int exponent = 30 - biased;
+    if (remainder < denominator) {
+        remainder <<= 1u;
+        --exponent;
+    }
+    for (uint bit = 0u; bit < 14u; ++bit) {
+        quotient <<= 1u;
+        if (remainder >= denominator) {
+            remainder -= denominator;
+            quotient |= 1u;
+        }
+        if (bit != 13u) remainder <<= 1u;
+    }
+    return fp16_round(sign_bit, exponent, quotient | uint(remainder != 0u), mode);
+}
+uint fp16_sqrt(uint value, uint mode) {
+    value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
+    if ((value & 32767u) == 0u || value == 0x7c00u) return value;
+    uint sig;
+    int biased;
+    fp16_normalize(value, sig, biased);
+    int exponent = biased - 15;
+    uint odd = uint(exponent) & 1u;
+    uint radicand = sig << (16u + odd);
+    uint remainder = 0u, root = 0u;
+    for (uint bit = 0u; bit < 14u; ++bit) {
+        remainder = (remainder << 2u) | (radicand >> 26u);
+        radicand = (radicand << 2u) & ((1u << 28u) - 1u);
+        uint trial = (root << 2u) | 1u;
+        root <<= 1u;
+        if (remainder >= trial) {
+            remainder -= trial;
+            root |= 1u;
+        }
+    }
+    return fp16_round(0u, (exponent - int(odd)) / 2 + 15,
+                      root | uint(remainder != 0u), mode);
+}
+bool half16_unary(uint fn) { return fn == 18u || fn == 19u; }
+bool half16_floating(uint fn) {
+    return (fn >= 3u && fn <= 13u) || half16_unary(fn);
+}
 bool half16_float_operand(uint fn, uint k) {
-    return fn >= 3u && fn <= 13u && !(fn == 12u && k == 1u);
+    return half16_floating(fn) && !(fn == 12u && k == 1u);
 }
 
-bool half16_control_valid(uint flags, uint third_source) {
+bool half16_control_valid(uint flags, uint third_source, uint second_source) {
     uint fn = (flags & 7u) | (((flags >> 24u) & 3u) << 3u);
     bool ternary = (fn >= 3u && fn <= 5u) || fn == 13u || fn == 17u;
-    bool floating = fn >= 3u && fn <= 13u;
-    if (flags >= (1u << 26u) || fn > 17u) return false;
+    bool floating = half16_floating(fn);
+    if (flags >= (1u << 26u) || fn > 19u) return false;
     if (!ternary && (third_source != 0u ||
         (flags & ((3u << 11u) | (1u << 15u) | (1u << 19u) | (1u << 22u))) != 0u))
         return false;
+    if (half16_unary(fn) && (second_source != 0u ||
+        (flags & ((3u << 9u) | (1u << 14u) | (1u << 18u) | (1u << 21u))) != 0u)) return false;
     if (!floating && (flags & ((15u << 3u) | (63u << 17u))) != 0u) return false;
     if (fn <= 2u && (flags & (1u << 23u)) != 0u) return false;
     if (fn == 12u && (flags & ((1u << 18u) | (1u << 21u))) != 0u) return false;
@@ -3792,11 +3858,11 @@ uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     uint flags = imm.x, fn = (flags & 7u) | (((flags >> 24u) & 3u) << 3u);
     uint mode = (flags >> 3u) & 15u;
     bool ternary = (fn >= 3u && fn <= 5u) || fn == 13u || fn == 17u;
-    bool floating = fn >= 3u && fn <= 13u;
-    uint count = ternary ? 3u : 2u;
+    bool floating = half16_floating(fn);
+    uint count = half16_unary(fn) ? 1u : ternary ? 3u : 2u;
     uint destination_shift = (flags & (1u << 16u)) != 0u ? 16u : 0u;
     bool saturate = (flags & (1u << 23u)) != 0u;
-    if (!half16_control_valid(flags, imm.y) || dst >= 256u)
+    if (!half16_control_valid(flags, imm.y, b) || dst >= 256u)
         return INVALID;
     uint sources[3] = uint[3](a, b, imm.y);
     uint kinds[3];
@@ -3832,7 +3898,11 @@ uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
                 fn == 14u ? 10u : fn == 15u ? 2u : fn == 16u ? 3u : 0u;
             result = packed_integer_eval(integer_fn, operands.x, operands.y, operands.z, saturate);
         } else if (fn >= 6u) {
-            if (fn == 12u) {
+            if (half16_unary(fn)) {
+                if (fn == 19u && (operands.x & 32768u) != 0u && (operands.x & 32767u) != 0u)
+                    return UNDEFINED_INPUT;
+                result = fn == 18u ? fp16_reciprocal(operands.x, mode) : fp16_sqrt(operands.x, mode);
+            } else if (fn == 12u) {
                 result = fp16_ldexp(operands.x, operands.y, mode);
             } else if (fn == 13u) {
                 if (!fp16_unambiguous_mad(operands.x, operands.y, operands.z, mode, result))
