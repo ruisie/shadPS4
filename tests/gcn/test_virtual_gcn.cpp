@@ -1863,3 +1863,174 @@ TEST(VirtualGcn, LowersGdsWaveCounters) {
         }
     }
 }
+
+TEST(VirtualGcn, LowersSelectedHalfArithmeticAndPreservesOtherHalf) {
+    using namespace Shader::Gcn;
+    using Fn=Half16Function;
+    const std::pair<Opcode,Fn> cases[]={
+        {Opcode::V_ADD_F16,Fn::Add},{Opcode::V_SUB_F16,Fn::Sub},
+        {Opcode::V_SUBREV_F16,Fn::SubReverse},{Opcode::V_MUL_F16,Fn::Mul},
+        {Opcode::V_MIN_F16,Fn::Min},{Opcode::V_MAX_F16,Fn::Max},
+        {Opcode::V_LDEXP_F16,Fn::Ldexp},{Opcode::V_MAD_F16,Fn::Mad},
+        {Opcode::V_ADD_NC_U16,Fn::AddU},{Opcode::V_ADD_NC_I16,Fn::AddS},
+        {Opcode::V_SUB_NC_I16,Fn::SubS},{Opcode::V_MAD_I16,Fn::MadS},
+    };
+    GcnInst halt{};
+    halt.opcode=Opcode::S_ENDPGM;
+    halt.length=4;
+    for(const auto& [opcode,fn]:cases) {
+        const Word count=Half16Ternary(fn)?3u:2u;
+        for(Word selectors=0;selectors<(1u<<count);++selectors)
+            for(bool high:{false,true})for(bool clamp:{false,true}) {
+                GcnInst inst{};
+                inst.opcode=opcode;
+                inst.encoding=InstEncoding::VOP3;
+                inst.length=8;
+                inst.src_count=count;
+                inst.dst_count=1;
+                inst.dst[0].field=OperandField::VectorGPR;
+                inst.dst[0].code=9;
+                inst.dst[0].op_sel.op_sel=high;
+                inst.dst[0].output_modifier.clamp=clamp;
+                for(Word k=0;k<count;++k) {
+                    inst.src[k].field=k==1?OperandField::ScalarGPR:OperandField::VectorGPR;
+                    inst.src[k].code=k+2;
+                    inst.src[k].op_sel.op_sel=(selectors&(1u<<k))!=0;
+                    if(Half16FloatOperand(fn,k)) {
+                        inst.src[k].input_modifier.abs=k==0;
+                        inst.src[k].input_modifier.neg=k==0;
+                    }
+                }
+                std::array source{inst,halt};
+                const auto result=CompileVirtualProgram(source,12,false,0,{},{},{},{},12);
+                ASSERT_TRUE(result);
+                ASSERT_EQ(result.code.size(),2u);
+                const auto& op=result.code.front();
+                EXPECT_EQ(op.op,Op::Half16Alu);
+                EXPECT_EQ(op.dst,9u);
+                EXPECT_EQ(op.a,2u);
+                EXPECT_EQ(op.b,3u);
+                const Word flags=Word(op.imm);
+                EXPECT_EQ(DecodeHalf16Function(flags),fn);
+                EXPECT_EQ((flags>>13)&7u,selectors);
+                EXPECT_EQ(bool(flags&Half16DestinationHigh),high);
+                EXPECT_EQ(bool(flags&Half16Clamp),clamp);
+                EXPECT_EQ((flags>>3)&15u,Half16Floating(fn)?12u:0u);
+                EXPECT_EQ(Word(op.imm>>32),count==3?4u:0u);
+                EXPECT_TRUE(Half16ControlValid(flags,Word(op.imm>>32)));
+                source[0].dst[0].output_modifier.multiplier=2.f;
+                EXPECT_FALSE(CompileVirtualProgram(source,12,false,0,{},{},{},{},12));
+                source[0]=inst;
+                if(Half16Floating(fn)) {
+                    EXPECT_FALSE(CompileVirtualProgram(source));
+                } else {
+                    source[0].src[0].input_modifier.neg=true;
+                    EXPECT_FALSE(CompileVirtualProgram(source));
+                }
+            }
+    }
+}
+
+TEST(VirtualGcn, LowersPackedByteAndQuadSadInstructions) {
+    using namespace Shader::Gcn;
+    GcnInst halt{};
+    halt.opcode=Opcode::S_ENDPGM;
+    halt.length=4;
+    const auto make=[&](Opcode opcode) {
+        GcnInst inst{};
+        inst.opcode=opcode;
+        inst.encoding=InstEncoding::VOP3;
+        inst.length=8;
+        inst.src_count=3;
+        inst.dst_count=1;
+        inst.dst[0].field=OperandField::VectorGPR;
+        inst.dst[0].code=12;
+        for(Word k=0;k<3;++k) {
+            inst.src[k].field=OperandField::VectorGPR;
+            inst.src[k].code=4*k;
+        }
+        return inst;
+    };
+    const std::pair<Opcode,TernaryFunction> narrow[]={
+        {Opcode::V_SAD_HI_U8,TernaryFunction::SadHigh8},
+        {Opcode::V_MSAD_U8,TernaryFunction::MaskedSad8},
+        {Opcode::V_LERP_U8,TernaryFunction::Lerp8},
+    };
+    for(const auto& [opcode,fn]:narrow) {
+        std::array source{make(opcode),halt};
+        const auto result=CompileVirtualProgram(source);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result.code.size(),2u);
+        EXPECT_EQ(result.code[0].op,Op::VectorTernary);
+        EXPECT_EQ(result.code[0].imm,TernaryControl(fn,OperandKind::Vector,
+            OperandKind::Vector,OperandKind::Vector,8));
+        source[0].src[1].input_modifier.neg=true;
+        EXPECT_FALSE(CompileVirtualProgram(source));
+    }
+    const std::pair<Opcode,QuadSadFunction> wide[]={
+        {Opcode::V_QSAD_PK_U16_U8,QuadSadFunction::Packed},
+        {Opcode::V_MQSAD_PK_U16_U8,QuadSadFunction::MaskedPacked},
+        {Opcode::V_MQSAD_U32_U8,QuadSadFunction::MaskedWide},
+    };
+    for(const auto& [opcode,fn]:wide)for(bool ref_vector:{false,true})
+        for(bool accum_vector:{false,true}) {
+            auto inst=make(opcode);
+            inst.src[0].field=ref_vector?OperandField::VectorGPR:OperandField::ScalarGPR;
+            inst.src[2].field=accum_vector?OperandField::VectorGPR:OperandField::ScalarGPR;
+            const Word count=QuadSadWords(fn);
+            inst.dst[0].code=VectorRegisters-count;
+            std::array source{inst,halt};
+            auto result=CompileVirtualProgram(source);
+            ASSERT_TRUE(result);
+            ASSERT_EQ(result.code.size(),2u);
+            const auto& op=result.code[0];
+            EXPECT_EQ(op.op,Op::VectorQuadSad);
+            EXPECT_EQ(op.dst,VectorRegisters-count);
+            EXPECT_EQ(op.a,0u);
+            EXPECT_EQ(op.b,4u);
+            const Word control=Word(fn)|(Word(ref_vector)<<2)|
+                               (Word(OperandKind::Vector)<<3)|(Word(accum_vector)<<5);
+            EXPECT_EQ(op.imm,Mask{8}|(Mask{control}<<32));
+            source[0].dst[0].code++;
+            EXPECT_FALSE(CompileVirtualProgram(source));
+            source[0]=inst;
+            source[0].src[2].code=accum_vector?VectorRegisters-count+1:ScalarRegisters-1;
+            EXPECT_FALSE(CompileVirtualProgram(source));
+            source[0]=inst;
+            source[0].dst[0].output_modifier.clamp=true;
+            EXPECT_FALSE(CompileVirtualProgram(source));
+        }
+}
+
+TEST(VirtualGcn, LowersQuadMaskCompressionWithoutTreatingItAsWqm) {
+    using namespace Shader::Gcn;
+    GcnInst halt{};
+    halt.opcode=Opcode::S_ENDPGM;
+    halt.length=4;
+    for(bool wide:{false,true}) {
+        GcnInst inst{};
+        inst.opcode=wide?Opcode::S_QUADMASK_B64:Opcode::S_QUADMASK_B32;
+        inst.encoding=InstEncoding::SOP1;
+        inst.length=4;
+        inst.src_count=1;
+        inst.dst_count=1;
+        inst.src[0].field=OperandField::ScalarGPR;
+        inst.src[0].code=0;
+        inst.dst[0].field=OperandField::ScalarGPR;
+        inst.dst[0].code=4;
+        const std::array source{inst,halt};
+        const auto result=CompileVirtualProgram(source);
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.code[0].op,wide?Op::PairAlu:Op::ScalarAlu);
+        EXPECT_EQ(Word(result.code[0].imm)&255u,wide?Word(PairFunction::QuadMask):
+                                                    Word(AluFunction::QuadMask));
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.SetScalar(0,0x10001001u);
+        wave.SetScalar(1,0x00000010u);
+        ASSERT_EQ(group.Run(result.code,8),Status::Halted);
+        EXPECT_EQ(wave.sgpr[4],wide?0x289u:0x89u);
+        if(wide)EXPECT_EQ(wave.sgpr[5],0u);
+        EXPECT_TRUE(wave.scc_defined&&wave.scc);
+    }
+}
