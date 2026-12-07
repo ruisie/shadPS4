@@ -64,6 +64,7 @@ const uint SCALAR_INDIRECT_PC = 88u;
 const uint GUEST_PC_ENTRY = 89u;
 const uint LDS_SOURCE2 = 90u;
 const uint VECTOR_QUAD_SAD = 91u;
+const uint VECTOR_MASK_ALU = 92u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -4000,6 +4001,58 @@ uint byte_lerp(uint a, uint b, uint rounding) {
     return result;
 }
 
+bool vector_mask_token_valid(uint token) {
+    return token == 0u || ((token & 1u) != 0u && token < 104u);
+}
+uint step_vector_mask_alu(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint fn = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
+    uint input_token = imm.y & 255u, output_token = (imm.y >> 8u) & 255u;
+    bool reads = fn == 4u || fn == 5u || fn == 22u;
+    bool writes = fn != 22u;
+    if (imm.x >= 4096u || imm.y >= 65536u ||
+        !(fn == 0u || fn == 1u || reads) || dst >= 256u ||
+        !valid_operand(ka,a,true) || !valid_operand(kb,b,true) ||
+        !vector_mask_token_valid(input_token) || !vector_mask_token_valid(output_token) ||
+        (!reads && input_token != 0u) || (!writes && output_token != 0u))
+        return INVALID;
+    uvec2 incoming = uvec2(0u);
+    if (!empty_mask(mask)) {
+        if (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask))
+            return UNDEFINED_INPUT;
+        if (reads) {
+            if (input_token == 0u) {
+                if (words[base+VCC_DEFINED] != 3u) return UNDEFINED_INPUT;
+                incoming = get_mask(base+VCC);
+            } else {
+                if (!s_defined(base,input_token-1u) || !s_defined(base,input_token))
+                    return UNDEFINED_INPUT;
+                incoming = get_mask(base+SGPR+input_token-1u);
+            }
+        }
+    }
+    uvec2 predicate = uvec2(0u);
+    uint results[64];
+    for (uint lane=0u;lane<64u;++lane) {
+        if (!lane_set(mask,lane)) continue;
+        uvec3 value = eval_alu(fn,read_operand(base,ka,a,lane,mask),
+                             read_operand(base,kb,b,lane,mask),lane_set(incoming,lane),true,lane);
+        results[lane] = value.x;
+        if (writes && value.y != 0u) predicate[lane>>5u] |= 1u << (lane&31u);
+    }
+    for (uint lane=0u;lane<64u;++lane)
+        if (lane_set(mask,lane)) write_v(base,dst,lane,results[lane]);
+    if (writes) {
+        if (output_token == 0u) {
+            put_mask(base+VCC,predicate);
+            words[base+VCC_DEFINED] = 3u;
+        } else {
+            write_s(base,output_token-1u,predicate.x);
+            write_s(base,output_token,predicate.y);
+        }
+    }
+    return ADVANCED;
+}
+
 uint step_quad_sad(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     uint accumulator = imm.x, control = imm.y;
     uint fn = control & 3u, count = fn == 2u ? 4u : 2u;
@@ -4063,6 +4116,11 @@ uint step_wave(uint w) {
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
         if (status == ADVANCED) words[base + PC] = pc + 1u;
+        return status;
+    }
+    if (op == VECTOR_MASK_ALU) {
+        uint status=step_vector_mask_alu(base,exec_mask,dst,a,b,imm);
+        if(status==ADVANCED) words[base+PC]=pc+1u;
         return status;
     }
     if (op == VECTOR_QUAD_SAD) {
