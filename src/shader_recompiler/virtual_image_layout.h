@@ -219,6 +219,52 @@ struct FlatImageSnapshot {
         return BackingDescriptor(descriptor);
     }
 
+    // These formats have a one-to-one mapping from every physical texel
+    // encoding to the raw four-word snapshot. Equal byte counts alone
+    // are NOT sufficient for compressed, SNORM or narrow floating formats:
+    // their canonical representation can lose bits or reject NaN payloads.
+    static constexpr U32 ReinterpretableBytes(U32 word1) {
+        const U32 data = (word1 >> 20u) & 63u;
+        const U32 number = (word1 >> 26u) & 15u;
+        const bool integer = number == 4u || number == 5u;
+        if (integer || number == 7u) {
+            if (data == 4u) return 4;
+            if (data == 11u) return 8;
+            if (data == 14u) return 16;
+        }
+        if (!integer && number != 0u)
+            return 0;
+        switch (data) {
+        case 1u: return 1;
+        case 2u:
+        case 3u: return 2;
+        case 5u:
+        case 9u:
+        case 10u: return 4;
+        case 12u: return 8;
+        default: return 0;
+        }
+    }
+
+    static constexpr U32 ReinterpretableBytes(const Descriptor& descriptor) {
+        return ReinterpretableBytes(descriptor[1]);
+    }
+
+    // Physical identity is independent of component boundaries for the
+    // admitted fixed-size, bit-preserving codecs. Use a valid UINT format
+    // of the same texel size as the representative key, so an unsupported
+    // format can never collide with one of these normalized keys.
+    static Descriptor CoherentBackingDescriptor(Descriptor descriptor) {
+        const U32 bytes = ReinterpretableBytes(descriptor);
+        if (bytes) {
+            const U32 data = bytes == 1 ? 1u : bytes == 2 ? 2u : bytes == 4 ? 4u :
+                             bytes == 8 ? 11u : 14u;
+            descriptor[1] = (descriptor[1] & ~(1023u << 20u)) |
+                            (data << 20u) | (4u << 26u);
+        }
+        return BackingDescriptor(descriptor);
+    }
+
     static std::optional<FlatImageSnapshot> FromDescriptor(
         const Descriptor& descriptor, std::span<const U32> words) {
         const U32 type = descriptor[3] >> 28;
