@@ -286,6 +286,7 @@ inline constexpr Word BufferFormatMask = 127u << BufferFormatShift;
 struct FormattedBufferLayout {
     Word component_bytes, components, number, swizzle;
     bool typed;
+    Word packed_format{};
 
     static std::optional<FormattedBufferLayout> Decode(Word encoding, Word descriptor) {
         const Word code = encoding & 15u;
@@ -296,13 +297,90 @@ struct FormattedBufferLayout {
                                                       0, 0, 1, 4, 2, 4, 4, 0};
         constexpr std::array<Word, 16> component_count{0, 1, 1, 2, 1, 2, 0, 0,
                                                       0, 0, 4, 2, 4, 3, 4, 0};
+        if (!typed && encoding)
+            return std::nullopt;
+        if (format >= 6 && format <= 9) {
+            // Formats 6/7 are unsigned mini-floats. Formats 8/9 have
+            // four unequal-width integer/normalized fields. Their
+            // logical order follows the guest's low-to-high bit order.
+            const bool floating = format <= 7;
+            if (floating ? number != 7 : number != 0 && number != 1 &&
+                                             number != 4 && number != 5)
+                return std::nullopt;
+            return FormattedBufferLayout{4, floating ? 3u : 4u, number,
+                                         descriptor & 4095u, typed, format};
+        }
         const Word bytes = component_bytes[format];
-        if (!bytes || (!typed && encoding) ||
+        if (!bytes ||
             (number != 4 && number != 5 && !(number == 7 && bytes >= 2) &&
              !(number <= 1 && bytes <= 2)))
             return std::nullopt;
         return FormattedBufferLayout{bytes, component_count[format], number, descriptor & 4095u,
                                      typed};
+    }
+
+    Word Bytes() const {
+        return packed_format ? 4u : components * component_bytes;
+    }
+
+    Word FieldBits(Word channel) const {
+        switch (packed_format) {
+        case 6: return channel == 2 ? 10u : 11u;
+        case 7: return channel == 0 ? 10u : 11u;
+        case 8: return channel == 0 ? 2u : 10u;
+        case 9: return channel == 3 ? 2u : 10u;
+        default: return component_bytes * 8;
+        }
+    }
+
+    Word FieldShift(Word channel) const {
+        Word shift = 0;
+        for (Word k = 0; k < channel; ++k)
+            shift += FieldBits(k);
+        return shift;
+    }
+
+    Mask BitAddress(Word address, Word channel) const {
+        return Mask{address} * 8 + FieldShift(channel);
+    }
+
+    static Word FieldMask(Word bits) {
+        return bits == 32 ? ~Word{0} : (1u << bits) - 1u;
+    }
+
+    // 10- and 11-bit unsigned floating values have the binary16 exponent
+    // layout with fewer fraction bits. Quantize directly from binary32
+    // (not via binary16, which would introduce double rounding).
+    static std::optional<Word> EncodeUnsignedFloat(Word value, Word bits) {
+        const Word magnitude = value & 0x7fffffffu;
+        if (magnitude == 0)
+            return 0u;
+        if ((value & 0x80000000u) || magnitude >= 0x7f800000u)
+            return std::nullopt;
+        const Word mantissa = bits - 5;
+        const Word exponent = (magnitude >> 23) & 255u;
+        if (!exponent)
+            return 0u;
+        if (exponent >= 143)
+            return std::nullopt;
+        const Word shift = 23u - mantissa + (exponent < 113 ? 113u - exponent : 0u);
+        if (shift >= 32)
+            return 0u;
+        const Word sig = (magnitude & 0x7fffffu) | 0x800000u;
+        const Word quotient = sig >> shift;
+        const Word remainder = sig & ((1u << shift) - 1u);
+        const Word midpoint = 1u << (shift - 1);
+        const Word rounded = quotient + Word(remainder > midpoint ||
+                                             (remainder == midpoint && (quotient & 1u)));
+        const Word encoded = exponent >= 113 ? ((exponent - 113u) << mantissa) + rounded
+                                             : rounded;
+        if (encoded >= (31u << mantissa))
+            return std::nullopt;
+        return encoded;
+    }
+
+    static Word DecodeUnsignedFloat(Word raw, Word bits) {
+        return Float16::ToQuietFloatBits(raw << (16u - 1u - bits));
     }
 
     static Word Normalize(Word magnitude, Word maximum) {
@@ -343,11 +421,15 @@ struct FormattedBufferLayout {
 
     // Round an exact binary32 significand times the integer normalization
     // maximum to nearest-even without host floating-point or denormal modes.
-    std::optional<Word> Encode(Word value) const {
-        if (component_bytes == 4)
+    std::optional<Word> Encode(Word value, Word channel = 0) const {
+        if (channel >= components)
+            return std::nullopt;
+        const Word bits = FieldBits(channel);
+        if (packed_format && number == 7)
+            return EncodeUnsignedFloat(value, bits);
+        if (bits == 32)
             return value;
-        const Word bits = component_bytes * 8;
-        const Word mask = (1u << bits) - 1;
+        const Word mask = FieldMask(bits);
         if (number == 4) {
             // Keep out-of-range integer conversion outside the admitted profile.
             if (value > mask)
@@ -378,6 +460,13 @@ struct FormattedBufferLayout {
     }
 
     void Store(std::span<Word> data, Word address, Word channel, Word value) const {
+        if (packed_format) {
+            const Word shift = FieldShift(channel);
+            const Word mask = FieldMask(FieldBits(channel));
+            auto& target = data[address / 4];
+            target = (target & ~(mask << shift)) | ((value & mask) << shift);
+            return;
+        }
         const Word at = address + channel * component_bytes;
         if (component_bytes == 4) {
             data[at / 4] = value;
@@ -401,14 +490,16 @@ struct FormattedBufferLayout {
         const Word component = typed ? select - 4 : (select - 4) % components;
         if (component >= components)
             return 0;
-        const Word at = address + component * component_bytes;
-        if (component_bytes == 4)
+        const Word bits = FieldBits(component);
+        const Word mask = FieldMask(bits);
+        const Word at = packed_format ? address : address + component * component_bytes;
+        if (bits == 32)
             return data[at / 4];
-        const Word bits = component_bytes * 8;
-        const Word mask = (1u << bits) - 1;
-        const Word value = (data[at / 4] >> ((at & 3u) * 8)) & mask;
+        const Word shift = packed_format ? FieldShift(component) : (at & 3u) * 8;
+        const Word value = (data[at / 4] >> shift) & mask;
         if (number == 7)
-            return Float16::ToQuietFloatBits(value);
+            return packed_format ? DecodeUnsignedFloat(value, bits) :
+                                   Float16::ToQuietFloatBits(value);
         const bool negative = (number == 1 || number == 5) && (value & (1u << (bits - 1)));
         if (number == 4 || number == 5)
             return negative ? value | ~mask : value;
@@ -1820,7 +1911,7 @@ private:
         if (formatted && (!layout || (store && !layout->SupportsStore(width))))
             return Status::InvalidProgram;
         const Word alignment = layout ? layout->component_bytes : subword ? count : 4;
-        const Word bytes = layout ? layout->components * alignment : subword ? count : width * 4;
+        const Word bytes = layout ? layout->Bytes() : subword ? count : width * 4;
         if (!address.ValidStride(stride, bytes, alignment))
             return Status::InvalidProgram;
         const bool packed = formatted || subword;
@@ -1853,7 +1944,7 @@ private:
             }
             for (Word k = 0; k < width; ++k) {
                 if (store && layout) {
-                    const auto encoded = layout->Encode(wave.vgpr[inst.dst + k][lane]);
+                    const auto encoded = layout->Encode(wave.vgpr[inst.dst + k][lane], k);
                     if (!encoded)
                         return Status::InvalidProgram;
                     values[lane][k] = *encoded;
@@ -1873,8 +1964,10 @@ private:
                         continue;
                     for (Word k = 0; k < width; ++k)
                         for (Word j = 0; j < width; ++j)
-                            if (addresses[lane] + k * alignment ==
-                                    addresses[other] + j * alignment &&
+                            if ((layout ? layout->BitAddress(addresses[lane], k)
+                                        : Mask{addresses[lane] + k * alignment} * 8) ==
+                                    (layout ? layout->BitAddress(addresses[other], j)
+                                            : Mask{addresses[other] + j * alignment} * 8) &&
                                 values[lane][k] != values[other][j])
                                 return Status::ConflictingWrites;
                 }
