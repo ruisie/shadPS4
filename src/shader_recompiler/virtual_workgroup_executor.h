@@ -946,7 +946,7 @@ private:
                                                      Word width, Word height, Word depth) {
         // VADDR holds the horizontal derivatives followed by the vertical derivatives.
         const std::array scales{width, height, depth};
-        const Word dimensions = depth ? 3 : 2;
+        const Word dimensions = depth ? 3 : height ? 2 : 1;
         std::array<std::int32_t, 2> lods{};
         for (auto& lod : lods) {
             std::array<Word, 3> gradient{};
@@ -967,17 +967,21 @@ private:
         const Word first = lane & ~3u;
         const Mask quad = Mask{15} << first;
         if ((wave.valid & quad) != quad || (wave.vector_defined[reg] & quad) != quad ||
-            (wave.vector_defined[reg + 1] & quad) != quad ||
+            (height && (wave.vector_defined[reg + 1] & quad) != quad) ||
             (depth && (wave.vector_defined[reg + 2] & quad) != quad))
             return std::nullopt;
         std::array<std::int32_t, 4> x{}, y{}, z{};
         for (Word i = 0; i < 4; ++i) {
             const auto u = TextureCoordinate(wave.vgpr[reg][first + i], width);
-            const auto v = TextureCoordinate(wave.vgpr[reg + 1][first + i], height);
-            if (!u || !v)
+            if (!u)
                 return std::nullopt;
             x[i] = *u;
-            y[i] = *v;
+            if (height) {
+                const auto v = TextureCoordinate(wave.vgpr[reg + 1][first + i], height);
+                if (!v)
+                    return std::nullopt;
+                y[i] = *v;
+            }
             if (depth) {
                 const auto p = TextureCoordinate(wave.vgpr[reg + 2][first + i], depth);
                 if (!p)
@@ -1203,21 +1207,22 @@ private:
             return Status::MemoryFault;
         using Kind = ImageSnapshotLayout::Kind;
         const bool extended = layout->kind != Kind::Image2D;
+        const bool one_d = layout->Is1D();
         const Word base_width = layout->width, base_height = layout->height, slices = layout->slices;
-        const bool array = layout->kind == Kind::Array2D, volume = layout->kind == Kind::Volume;
+        const bool array = layout->IsArray(), volume = layout->kind == Kind::Volume;
         const bool cube = layout->kind == Kind::Cube;
         if ((!cube && array_view != array) ||
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
         if (cube && (unnormalized || explicit_gradients || has_offset))
             return Status::InvalidProgram;
-        if ((gather || comparison) && (cube || volume))
+        if ((gather || comparison) && (cube || volume || one_d))
             return Status::InvalidProgram;
         const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
         if (!query && comparison != depth_snapshot)
             return Status::MemoryFault;
-        const Word coords = query ? 1 : (extended ? 3 : 2);
-        const Word derivative_count = explicit_gradients ? (volume ? 6u : 4u) : 0u;
+        const Word coords = query ? 1 : one_d ? (array ? 2u : 1u) : (extended ? 3u : 2u);
+        const Word derivative_count = explicit_gradients ? (volume ? 6u : one_d ? 2u : 4u) : 0u;
         const Word modifiers = inst.a + Word(has_offset);
         const Word reference_reg = modifiers + Word(sample_bias);
         const Word derivative_reg = reference_reg + Word(comparison);
@@ -1260,7 +1265,8 @@ private:
             max_lod = (s1 >> 12) & 4095u;
             mip_filter = (s2 >> 26) & 3u;
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
-            if (!valid_clamp_xy(clamp_x) || !valid_clamp_xy(clamp_y) || (volume && clamp_z > 2) ||
+            if (!valid_clamp_xy(clamp_x) || (!one_d && !valid_clamp_xy(clamp_y)) ||
+                (one_d && array && unnormalized) || (volume && clamp_z > 2) ||
                 (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) || (!select_lod && (min_lod || lod_bias)) ||
                 min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
@@ -1282,12 +1288,17 @@ private:
             if (query) {
                 if (x >= levels)
                     return Status::MemoryFault;
-                values[lane] = {std::max(1u, base_width >> x), std::max(1u, base_height >> x),
-                                extended ? depth_at(x) : 0, levels};
+                const Word width = layout->Width(x);
+                if (one_d)
+                    values[lane] = {width, array ? slices : 0u, 0u, levels};
+                else
+                    values[lane] = {width, layout->Height(x),
+                                    extended ? depth_at(x) : 0, levels};
                 continue;
             }
-            Word y = wave.vgpr[coordinate_reg + 1][lane];
-            Word z = extended ? wave.vgpr[coordinate_reg + 2][lane] : 0;
+            Word y = one_d ? 0u : wave.vgpr[coordinate_reg + 1][lane];
+            Word z = one_d ? (array ? wave.vgpr[coordinate_reg + 1][lane] : 0u)
+                           : extended ? wave.vgpr[coordinate_reg + 2][lane] : 0u;
             const Word mip = explicit_mip ? wave.vgpr[coordinate_reg + coords][lane] : 0;
             if (mip >= levels)
                 return Status::MemoryFault;
@@ -1329,11 +1340,11 @@ private:
                 if (explicit_lod)
                     lod = TextureCoordinate(wave.vgpr[coordinate_reg + coords][lane], 1);
                 else if (explicit_gradients)
-                    lod = ExplicitLodQ8(wave, derivative_reg, lane, base_width, base_height,
-                                        volume ? slices : 0);
+                    lod = ExplicitLodQ8(wave, derivative_reg, lane, base_width,
+                                        one_d ? 0u : base_height, volume ? slices : 0);
                 else if (needs_implicit_lod)
-                    lod = QuadLodQ8(wave, coordinate_reg, lane, base_width, base_height,
-                                    volume ? slices : 0);
+                    lod = QuadLodQ8(wave, coordinate_reg, lane, base_width,
+                                    one_d ? 0u : base_height, volume ? slices : 0);
                 if (!lod)
                     return Status::UndefinedInput;
                 if (sample_bias) {
@@ -1371,11 +1382,13 @@ private:
                 const Word w = std::max(1u, base_width >> level);
                 const Word h = std::max(1u, base_height >> level);
                 auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
-                auto qy = TextureCoordinate(y, unnormalized ? 1 : h);
+                auto qy = one_d ? std::optional<std::int32_t>{128}
+                                : TextureCoordinate(y, unnormalized ? 1 : h);
                 if (!qx || !qy)
                     return std::nullopt;
                 *qx += offset_q8(0);
-                *qy += offset_q8(1);
+                if (!one_d)
+                    *qy += offset_q8(1);
                 const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
                 const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
                 const Word depth = depth_at(level);
@@ -1435,11 +1448,15 @@ private:
                     if (!p00 || !linear)
                         return p00;
                     const auto p10 = fetch(ix + 1, iy);
-                    const auto p01 = fetch(ix, iy + 1);
-                    const auto p11 = fetch(ix + 1, iy + 1);
-                    if (!p10 || !p01 || !p11)
+                    if (!p10)
                         return std::nullopt;
                     const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
+                    if (one_d)
+                        return TextureLerp(*p00, *p10, fx);
+                    const auto p01 = fetch(ix, iy + 1);
+                    const auto p11 = fetch(ix + 1, iy + 1);
+                    if (!p01 || !p11)
+                        return std::nullopt;
                     const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
                     const auto top = TextureLerp(*p00, *p10, fx);
                     const auto bottom = TextureLerp(*p01, *p11, fx);
