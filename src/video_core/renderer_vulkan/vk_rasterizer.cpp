@@ -1564,8 +1564,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
                        regs.num_instances.NumInstances() > 16)) ||
         (!color_disabled && regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal) ||
-        regs.color_control.degamma_enable || db.depth_bounds_enable ||
-        ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable ||
+        regs.color_control.degamma_enable ||
+        ((ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable) && !db.stencil_enable) ||
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) ||
         bool(regs.mode_control.msaa_enable) != multisampled ||
@@ -1916,7 +1916,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             {desc, desc.info, {}, t, bytes_per_pixel, vk::ImageAspectFlagBits::eColor, true, 0,
              sample_view_format, *color_layout});
     }
-    if (db.depth_enable || db.stencil_enable) {
+    if (db.depth_enable || db.stencil_enable || db.depth_bounds_enable) {
         const auto& depth = regs.depth_buffer;
         const auto& render = regs.depth_render_control;
         const auto& view = regs.depth_view;
@@ -1959,6 +1959,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         merge.depth_test = db.depth_enable;
         merge.depth_write = db.depth_write_enable;
         merge.depth_compare = static_cast<F::Compare>(db.depth_func);
+        merge.depth_bounds = db.depth_bounds_enable;
+        merge.depth_bounds_stored = db.depth_bounds_enable;
+        if (merge.depth_bounds) {
+            merge.min_depth = regs.depth_bounds_min;
+            merge.max_depth = regs.depth_bounds_max;
+            if (merge.min_depth < 0.f || merge.max_depth > 1.f)
+                return false;
+        }
         merge.color_on_depth_fail = db.enable_color_writes_on_depth_fail;
         merge.disable_color_on_pass = db.disable_color_writes_on_depth_pass;
         planes.push_back({desc,
@@ -2165,15 +2173,24 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           regs.depth_eqaa.mask_export_num_samples,
                                           packed_fp16_targets, dual_source, packed_unorm16_targets,
                                           packed_snorm16_targets, bool(ds.kill_enable)};
+    exports.stencil_test_ref = ds.stencil_test_val_export_enable;
+    exports.stencil_op_ref = ds.stencil_op_val_export_enable;
     exports.integer_targets = integer_targets;
     exports.packed_uint16_targets = packed_uint16_targets;
     exports.packed_sint16_targets = packed_sint16_targets;
     exports.component_masks = export_masks;
     exports.component_maps = export_maps;
-    if (!exports.ValidComponents() || (exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
-        (exports.Components() && regs.z_export_format != AmdGpu::ShaderExportFormat::ABGR_32)) {
-        return false;
+    u32 mrtz_components = 0;
+    switch (regs.z_export_format) {
+    case AmdGpu::ShaderExportFormat::R_32: mrtz_components = 1; break;
+    case AmdGpu::ShaderExportFormat::GR_32: mrtz_components = 3; break;
+    case AmdGpu::ShaderExportFormat::ABGR_32: mrtz_components = 15; break;
+    default: break;
     }
+    if (!exports.ValidComponents() ||
+        (exports.sample_mask && exports.mask_log2_samples != sample_log2) ||
+        (exports.Components() & ~mrtz_components))
+        return false;
     std::vector<V::GeometryCopyAttribute> copy_attributes;
     std::optional<V::GeometryRingLayout> es_ring, gs_ring;
     u32 gs_input_mask = 0, gs_output_mask = 0;
