@@ -276,6 +276,35 @@ struct FlatImageSnapshot {
         return CoherentBytes(descriptor[1]);
     }
 
+    static constexpr U32 CoherentComponents(U32 word1) {
+        if (!CoherentBytes(word1))
+            return 0;
+        switch ((word1 >> 20u) & 63u) {
+        case 1u:
+        case 2u:
+        case 4u: return 1;
+        case 3u:
+        case 5u:
+        case 11u: return 2;
+        case 6u: return 3;
+        case 9u:
+        case 10u:
+        case 12u:
+        case 14u: return 4;
+        default: return 0;
+        }
+    }
+
+    static constexpr bool IdentityPhysicalSelection(U32 word1, U32 word3) {
+        const U32 components = CoherentComponents(word1);
+        if (!components)
+            return false;
+        for (U32 c = 0; c < components; ++c)
+            if (((word3 >> (3u * c)) & 7u) != 4u + c)
+                return false;
+        return true;
+    }
+
     // Physical identity is independent of component boundaries for the
     // admitted fixed-size, bit-preserving codecs. Use a valid UINT format
     // of the same texel size as the representative key, so an unsupported
@@ -283,6 +312,11 @@ struct FlatImageSnapshot {
     static Descriptor CoherentBackingDescriptor(Descriptor descriptor) {
         const U32 bytes = CoherentBytes(descriptor);
         if (bytes) {
+            // Missing channels carry no physical bits. The raw image path
+            // admits only identity selection of actual components and does
+            // not expose descriptor-selected absent components.
+            if (IdentityPhysicalSelection(descriptor[1], descriptor[3]))
+                descriptor[3] = (descriptor[3] & ~4095u) | 0xfacu;
             const U32 data = bytes == 1 ? 1u : bytes == 2 ? 2u : bytes == 4 ? 4u :
                              bytes == 8 ? 11u : 14u;
             descriptor[1] = (descriptor[1] & ~(1023u << 20u)) |
