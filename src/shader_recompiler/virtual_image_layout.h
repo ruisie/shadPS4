@@ -194,6 +194,31 @@ struct FlatImageSnapshot {
         return descriptor;
     }
 
+    // 32-bit scalar/vector integer and float formats have identical
+    // physical fields and identical raw canonical dwords. Changing the
+    // numeric interpretation does not transform a stored texel. The
+    // renderer separately proves that its Vulkan cache image uses this
+    // same physical component layout. Narrow/packed/normalized formats
+    // must retain their numeric format in the backing identity.
+    static U32 Raw32Components(const Descriptor& descriptor) {
+        const U32 data = (descriptor[1] >> 20u) & 63u;
+        const U32 number = (descriptor[1] >> 26u) & 15u;
+        if (number != 4u && number != 5u && number != 7u)
+            return 0u;
+        switch (data) {
+        case 4u: return 1u;
+        case 11u: return 2u;
+        case 14u: return 4u;
+        default: return 0u;
+        }
+    }
+
+    static Descriptor RawBackingDescriptor(Descriptor descriptor) {
+        if (Raw32Components(descriptor))
+            descriptor[1] &= ~(15u << 26u);
+        return BackingDescriptor(descriptor);
+    }
+
     static std::optional<FlatImageSnapshot> FromDescriptor(
         const Descriptor& descriptor, std::span<const U32> words) {
         const U32 type = descriptor[3] >> 28;
