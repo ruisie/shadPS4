@@ -7,7 +7,7 @@
 
 namespace Shader::Fragment::GpuMerge {
 
-constexpr Raw AbiVersion = 3;
+constexpr Raw AbiVersion = 4;
 constexpr Raw ConfigWords = 137;
 constexpr Raw SampleWords = 36;
 constexpr Raw EventWords = 49;
@@ -73,7 +73,7 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
     data[1] = Raw{state.depth_test} | (Raw{state.depth_write} << 1) |
               (Raw{state.depth_bounds} << 2) | (Raw{state.stencil_test} << 3) |
               (Raw{state.backface_stencil} << 4) | (Raw{state.color_on_depth_fail} << 5) |
-              (Raw{state.disable_color_on_pass} << 6);
+              (Raw{state.disable_color_on_pass} << 6) | (Raw{state.depth_bounds_stored} << 7);
     data[2] = static_cast<Raw>(state.depth_compare);
     data[3] = std::bit_cast<Raw>(state.min_depth);
     data[4] = std::bit_cast<Raw>(state.max_depth);
