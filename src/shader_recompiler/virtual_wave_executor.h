@@ -1458,7 +1458,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
-                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::LegacyMax))
+                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::CosTurns))
                       : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (quad_mask && (i.b != 0 || kb != OperandKind::Immediate)) ||
