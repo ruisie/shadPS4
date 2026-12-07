@@ -164,7 +164,77 @@ enum class Op : std::uint8_t {
     FormattedBufferRead,
     CheckSgprPair,
     PackedFloat16Alu,
+    PackedInteger16Alu,
 };
+
+// VOP3P integer arithmetic has two independent 16-bit results. Do
+// not share overflow, shift or sign state between the halves.
+enum class PackedInteger16 : Word {
+    MadS, MulU, AddS, SubS, Shl, Shr, Sar, MaxS, MinS,
+    MadU, AddU, SubU, MaxU, MinU,
+};
+constexpr bool PackedIntegerSigned(PackedInteger16 fn) {
+    return fn == PackedInteger16::MadS || fn == PackedInteger16::AddS ||
+           fn == PackedInteger16::SubS || fn == PackedInteger16::Sar ||
+           fn == PackedInteger16::MaxS || fn == PackedInteger16::MinS;
+}
+constexpr bool PackedIntegerTernary(PackedInteger16 fn) {
+    return fn == PackedInteger16::MadS || fn == PackedInteger16::MadU;
+}
+constexpr bool PackedIntegerShift(PackedInteger16 fn) {
+    return fn >= PackedInteger16::Shl && fn <= PackedInteger16::Sar;
+}
+constexpr std::int32_t SignedHalf(Word value) {
+    return static_cast<std::int32_t>(value & 32767u) - static_cast<std::int32_t>(value & 32768u);
+}
+constexpr Word ArithmeticHalfShift(Word value, Word shift) {
+    shift &= 15u;
+    value &= 65535u;
+    const Word sign = (value & 32768u) ? 65535u : 0u;
+    return ((value ^ sign) >> shift) ^ sign;
+}
+// The arithmetic uses a widened intermediate for clamp; modulo-16 writes
+// use the same calculation without saturating. Signed MAD fits int32.
+constexpr Word EvalPackedInteger16(PackedInteger16 fn, Word a, Word b, Word c, bool clamp) {
+    a &= 65535u; b &= 65535u; c &= 65535u;
+    if (PackedIntegerShift(fn)) {
+        const Word shift = a & 15u;
+        return (fn == PackedInteger16::Shl ? b << shift :
+                fn == PackedInteger16::Shr ? b >> shift : ArithmeticHalfShift(b, shift)) & 65535u;
+    }
+    if (PackedIntegerSigned(fn)) {
+        const auto x = SignedHalf(a), y = SignedHalf(b), z = SignedHalf(c);
+        std::int32_t result = 0;
+        switch (fn) {
+        case PackedInteger16::MadS: result = x * y + z; break;
+        case PackedInteger16::AddS: result = x + y; break;
+        case PackedInteger16::SubS: result = x - y; break;
+        case PackedInteger16::MaxS: result = std::max(x,y); break;
+        case PackedInteger16::MinS: result = std::min(x,y); break;
+        default: break;
+        }
+        if (clamp) result = std::clamp(result, -32768, 32767);
+        return static_cast<Word>(result) & 65535u;
+    }
+    Word result = 0;
+    switch (fn) {
+    case PackedInteger16::MadU: result = a * b + c; break;
+    case PackedInteger16::MulU: result = a * b; break;
+    case PackedInteger16::AddU: result = a + b; break;
+    case PackedInteger16::SubU: result = a - b; break;
+    case PackedInteger16::MaxU: result = std::max(a,b); break;
+    case PackedInteger16::MinU: result = std::min(a,b); break;
+    default: break;
+    }
+    if (clamp) result = std::min(result, 65535u);
+    return result & 65535u;
+}
+constexpr bool PackedIntegerAdmissible(PackedInteger16 fn, Word a, Word b, bool clamp) {
+    // The narrow ALU count uses four bits. Saturating shift and unsigned
+    // subtraction underflow remain out of admission until observed.
+    return !(clamp && PackedIntegerShift(fn)) &&
+           !(clamp && fn == PackedInteger16::SubU && (a & 65535u) < (b & 65535u));
+}
 
 constexpr bool IsGdsAccess(Op op) {
     return op == Op::GdsAccess32 || op == Op::GdsAccess64;
@@ -1116,6 +1186,44 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))
                 s.SetVector(i.dst, lane, values[lane]);
+        return next();
+    }
+    case Op::PackedInteger16Alu: {
+        const Word flags = Word(i.imm);
+        const auto fn = static_cast<PackedInteger16>(flags & 15u);
+        const Word count = PackedIntegerTernary(fn) ? 3u : 2u;
+        const bool clamp = (flags & (1u << 16)) != 0;
+        const std::array source{i.a, i.b, Word(i.imm >> 32)};
+        if (flags >= (1u << 17) || fn > PackedInteger16::MinU || !vr(i.dst) ||
+            (count == 2 && (source[2] || (flags & ((3u << 8) | (1u << 12) | (1u << 15))))) ||
+            (clamp && PackedIntegerShift(fn)))
+            return Status::InvalidProgram;
+        std::array<OperandKind, 3> kinds{};
+        for (Word k = 0; k < count; ++k) {
+            kinds[k] = static_cast<OperandKind>((flags >> (4 + 2*k)) & 3u);
+            if (kinds[k] == OperandKind::MaskWord || !OperandValid(kinds[k], source[k]))
+                return Status::InvalidProgram;
+        }
+        if (!active) return next();
+        for (Word k = 0; k < count; ++k)
+            if (!OperandDefined(s, kinds[k], source[k], active))
+                return Status::UndefinedInput;
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) continue;
+            for (Word half = 0; half < 2; ++half) {
+                std::array<Word, 3> input{};
+                for (Word k = 0; k < count; ++k) {
+                    const Word selector = (flags >> (10 + 3*half + k)) & 1u;
+                    input[k] = (ReadOperand(s, kinds[k], source[k], lane) >> (16*selector)) & 65535u;
+                }
+                if (!PackedIntegerAdmissible(fn, input[0], input[1], clamp))
+                    return Status::UndefinedInput;
+                values[lane] |= EvalPackedInteger16(fn, input[0], input[1], input[2], clamp) << (16*half);
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane)) s.SetVector(i.dst, lane, values[lane]);
         return next();
     }
     case Op::PackedFloat16Alu: {
