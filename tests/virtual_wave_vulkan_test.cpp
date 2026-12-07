@@ -3176,6 +3176,142 @@ static unsigned TestExtendedSfuAndPacking(Device& device, Vulkan::VirtualWaveRef
     return checks;
 }
 
+static unsigned TestLdsSourceTwo(Device& device,Vulkan::VirtualWaveReference& vm) {
+    constexpr Word budgets[]={1,2,4,16};
+    constexpr Word sentinel=0xdeadbeefu;
+    constexpr AtomicFunction integer_functions[]={
+        AtomicFunction::Swap,AtomicFunction::Add,AtomicFunction::Sub,AtomicFunction::RSub,
+        AtomicFunction::Inc,AtomicFunction::Dec,AtomicFunction::MinS,AtomicFunction::MaxS,
+        AtomicFunction::MinU,AtomicFunction::MaxU,AtomicFunction::And,AtomicFunction::Or,
+        AtomicFunction::Xor};
+    unsigned checks=0;
+    for(bool wide:{false,true}) {
+        const Word width=wide?2u:1u;
+        for(auto fn:integer_functions) {
+            for(bool reverse:{false,true})for(Word n:{1u,33u,64u,65u}) {
+                WorkgroupState group(n,1024);
+                const Word target_base=reverse?128:0;
+                const Word source_base=reverse?0:128;
+                const Word offset=reverse?0x7f80u:128u;
+                std::array<Mask,4> target{0,0xffffffffu,0x80000000u,0x7fffffffu};
+                std::array<Mask,4> source{1,2,0x7fffffffu,0x80000000u};
+                if(wide) {
+                    target={0,0xffffffffffffffffull,0x8000000000000000ull,0x7fffffffffffffffull};
+                    source={1,2,0x7fffffffffffffffull,0x8000000000000000ull};
+                }
+                for(Word k=0;k<4;++k) {
+                    for(Word p=0;p<width;++p) {
+                        assert(group.InitializeLds((target_base+k*width+p)*4,Word(target[k]>>(32*p))));
+                        assert(group.InitializeLds((source_base+k*width+p)*4,Word(source[k]>>(32*p))));
+                    }
+                }
+                for(auto& wave:group.Waves()) {
+                    wave.exec&=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+                    for(Word lane=0;lane<Width;++lane) {
+                        if(!(wave.exec&LaneBit(lane)))continue;
+                        const Word k=lane==0?0:lane==31?1:lane==32?2:3;
+                        wave.SetVector(0,lane,(target_base+k*width)*4);
+                        target[k]=wide?AtomicValue64(fn,target[k],source[k],0):
+                            AtomicValue(fn,Word(target[k]),Word(source[k]),0);
+                    }
+                }
+                const Instruction code[]={
+                    {Op::LdsSource2,0,0,0,offset|(wide?LdsSource2Wide:0u)|
+                        (Word(fn)<<LdsSource2FunctionShift)},
+                    {Op::Halt}};
+                checks+=Compare(device,vm,n,code,group,budgets,Status::Halted);
+                for(Word k=0;k<4;++k)for(Word p=0;p<width;++p) {
+                    assert(group.LdsValue(target_base+k*width+p)==Word(target[k]>>(32*p)));
+                    assert(group.LdsValue(source_base+k*width+p)==Word(source[k]>>(32*p)));
+                }
+            }
+        }
+    }
+    for(auto fn:{AtomicFunction::MinF,AtomicFunction::MaxF}) {
+        constexpr Word values[]={0xff800000u,0xc0000000u,0x80000000u,0,
+                                  0x40000000u,0x7f800000u};
+        WorkgroupState group(64,128);
+        auto& wave=group.Waves()[0];
+        wave.exec=ValidMask(6);
+        for(Word k=0;k<6;++k) {
+            assert(group.InitializeLds(k*4,values[k]));
+            assert(group.InitializeLds(64+k*4,values[5-k]));
+            wave.SetVector(0,k,k*4);
+        }
+        const Instruction code[]={
+            {Op::LdsSource2,0,0,0,16u|(Word(fn)<<LdsSource2FunctionShift)},
+            {Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word k=0;k<6;++k) {
+            assert(group.LdsValue(k)==AtomicValue(fn,values[k],values[5-k],0));
+            assert(group.LdsValue(16+k)==values[5-k]);
+        }
+    }
+    // Many lanes may update the same destination from a disjoint source;
+    // the source value remains stable and the update count is Wave64-wide.
+    {
+        WorkgroupState group(65,8);
+        assert(group.InitializeLds(0,10));
+        assert(group.InitializeLds(4,3));
+        for(auto& wave:group.Waves())
+            for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane))
+                wave.SetVector(0,lane,0);
+        const Instruction code[]={
+            {Op::LdsSource2,0,0,0,1u|(Word(AtomicFunction::Add)<<LdsSource2FunctionShift)},
+            {Op::Halt}};
+        checks+=Compare(device,vm,65,code,group,budgets,Status::Halted);
+        assert(group.LdsValue(0)==10+65*3);
+        assert(group.LdsValue(1)==3);
+    }
+    // Copy may define a previously undefined destination, but an atomic
+    // operation cannot read undefined source or destination bytes.
+    for(bool copy:{false,true}) {
+        WorkgroupState group(64,8);
+        assert(group.InitializeLds(4,sentinel));
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(63);
+        wave.SetVector(0,63,0);
+        const Instruction code[]={
+            {Op::LdsSource2,0,0,0,1u|(Word(copy?AtomicFunction::Swap:AtomicFunction::Add)
+                <<LdsSource2FunctionShift)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,
+                        copy?Status::Halted:Status::UndefinedInput);
+        assert(group.LdsDefined(0)==copy);
+        if(copy)assert(group.LdsValue(0)==sentinel);
+    }
+    for(Word failure=0;failure<12;++failure) {
+        WorkgroupState group(64,64);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(0)|LaneBit(63);
+        for(Word k=0;k<16;++k)assert(group.InitializeLds(k*4,k+10));
+        wave.SetVector(0,0,0);
+        wave.SetVector(0,63,4);
+        Instruction inst{Op::LdsSource2,0,0,0,8u|
+                         (Word(AtomicFunction::Add)<<LdsSource2FunctionShift)};
+        Status expected=Status::InvalidProgram;
+        if(failure==0){wave.SetVector(0,63,2);expected=Status::MemoryFault;}
+        if(failure==1){wave.SetVector(0,63,60);expected=Status::MemoryFault;}
+        if(failure==2){inst.imm=(inst.imm&~0x7fffu)|0x7fffu;expected=Status::MemoryFault;}
+        if(failure==3){wave.vector_defined[0]&=~LaneBit(63);expected=Status::UndefinedInput;}
+        if(failure==4){assert(group.InitializeLds(36,0,7));expected=Status::UndefinedInput;}
+        if(failure==5){wave.SetVector(0,63,32);inst.imm=(inst.imm&~0x7fffu)|4u;
+                       wave.SetVector(0,0,16);expected=Status::ConflictingWrites;}
+        if(failure==6)inst.imm|=Mask{1}<<20;
+        if(failure==7)inst.dst=1;
+        if(failure==8)inst.b=1;
+        if(failure==9)inst.imm=8u|(Word(AtomicFunction::CmpSwap)<<LdsSource2FunctionShift);
+        if(failure==10){inst.imm=8u|(Word(AtomicFunction::MinF)<<LdsSource2FunctionShift);
+                        assert(group.InitializeLds(36,0x7fc00000u));expected=Status::UndefinedInput;}
+        if(failure==11)inst.imm=8u|LdsSource2Wide|(Word(AtomicFunction::MaxF)<<LdsSource2FunctionShift);
+        std::array<Word,16> before{},defined{};
+        for(Word k=0;k<16;++k){before[k]=group.LdsValue(k);defined[k]=group.LdsState(k);}
+        const Instruction code[]={inst,{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,expected);
+        for(Word k=0;k<16;++k)assert(group.LdsValue(k)==before[k]&&group.LdsState(k)==defined[k]);
+    }
+    return checks;
+}
+
 static unsigned TestGdsWaveCounters(Device& device,Vulkan::VirtualWaveReference& vm) {
     constexpr Word sentinel=0xdeadbeefu;
     const Word base=16,offset=8,counter_index=(base+offset)/4;
@@ -3184,7 +3320,7 @@ static unsigned TestGdsWaveCounters(Device& device,Vulkan::VirtualWaveReference&
     for(auto fn:{AtomicFunction::Add,AtomicFunction::Sub}) {
         for(Word n:{1u,31u,32u,33u,63u,64u,65u,128u,257u}) {
             for(Mask mask:{Mask{0},LaneBit(0),LaneBit(31)|LaneBit(32),
-                           0xaaaaaaaa55555555ull,~Mask{0}}) {
+                           Mask{0xaaaaaaaa55555555ull},~Mask{0}}) {
                 for(Word initial:{0u,31u,64u,0xffffffffu}) {
                     WorkgroupState group(n,0);
                     std::vector<Word> data(16,sentinel);
@@ -3253,7 +3389,7 @@ static unsigned TestGdsWaveCounters(Device& device,Vulkan::VirtualWaveReference&
         if(failure==6)op.a=1;
         if(failure==7)op.b=1;
         if(failure==8)op.imm&=~GdsReturn;
-        if(failure==9)op.imm^=Word(AtomicFunction::Add)^Word(AtomicFunction::Sub); // unaligned offset
+        if(failure==9)op.imm|=1u; // unaligned offset
         const Instruction code[]={op,{Op::Halt}};
         for(Word lane=0;lane<Width;++lane)wave.SetVector(7,lane,sentinel);
         RawBufferView view{{},data,0,kind};
@@ -3947,6 +4083,7 @@ int main(int argc, char** argv) {
     checks += TestFloatAtomicMemory(device, vm);
     checks += TestGuestPcOperations(device, vm);
     checks += TestGdsWaveCounters(device, vm);
+    checks += TestLdsSourceTwo(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
     checks += Compare(device, vm, 65, bad, fault, short_budget, Status::MemoryFault);
