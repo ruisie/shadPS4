@@ -88,11 +88,9 @@ public:
                     if (view->range.CanSnapshotSeparately(prior.view->range, view->mips,
                                                           view->layers, writes, prior.writes))
                         continue;
-                    // Different raw stage snapshots are synchronized at
-                    // successful invocation publication. Distinct views
-                    // in one stage still require instruction-level aliasing.
-                    if (context != prior.context && view->coherent_raw &&
-                        prior.view->coherent_raw)
+                    // Raw aliases within one stage use instruction-level
+                    // propagation; aliases across stages use publication.
+                    if (view->coherent_raw && prior.view->coherent_raw)
                         continue;
                 }
             }
