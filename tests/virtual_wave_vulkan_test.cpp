@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/vk_virtual_wave_reference.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_raster.h"
 #include "video_core/renderer_vulkan/vk_virtual_fragment_merger.h"
+#include "shader_recompiler/fragment_eqaa.h"
 
 using namespace Shader::Virtual;
 namespace Gpu = Shader::Virtual::Gpu;
@@ -325,6 +326,77 @@ MergeGpu(Device& device, Vulkan::VirtualFragmentMerger& gpu,
     device.ExecuteKernel([&](VkCommandBuffer cmd) { return gpu.Record(cmd, input.dispatch); });
     return G::Commit(state, input.dispatch, std::span<const Word>{out.mapped, output.size()},
                      samples);
+}
+
+static void TestEqaaMerger(Device& device,Vulkan::VirtualFragmentMerger& gpu) {
+    namespace F=Shader::Fragment;
+    const auto map=[](Word coverage,Word slots) {
+        F::EqaaMap result;
+        result.fill(F::UndefinedEqaaSlot);
+        for(Word c=0;c<coverage;++c)result[c]=c%slots;
+        return result;
+    };
+    for(Word coverage:{2u,4u,8u,16u}) {
+        for(Word fragments=1;fragments<=coverage;fragments*=2) {
+            for(Word anchors=1;anchors<=coverage;anchors*=2) {
+                F::MergerState state;
+                state.targets[0].format=F::ColorFormat::Unorm8;
+                state.targets[1].format=F::ColorFormat::Uint32;
+                state.depth_format=F::DepthFormat::Unorm16;
+                state.depth_test=state.depth_write=true;
+                state.depth_compare=F::Compare::Less;
+                state.stencil_test=true;
+                state.front.pass=F::StencilOp::ReplaceOp;
+                state.front.op_ref=23;
+                F::EqaaFrame frame;
+                frame.width=3;frame.height=2;frame.coverage=coverage;
+                constexpr Word pixels=6;
+                frame.colors[0]={fragments,std::vector<F::EqaaMap>(pixels,map(coverage,fragments)),
+                                 std::vector<F::RawColor>(pixels*fragments)};
+                frame.colors[1]={1,std::vector<F::EqaaMap>(pixels,map(coverage,1)),
+                                 std::vector<F::RawColor>(pixels)};
+                frame.depth={anchors,std::vector<F::EqaaMap>(pixels,map(coverage,anchors)),
+                             std::vector<F::EqaaAnchor>(pixels*anchors,{65535,0})};
+                std::vector<F::OrderedSampleEvent> events;
+                std::vector<F::EqaaEpoch> epochs;
+                for(Word epoch=0;epoch<2;++epoch) {
+                    const auto first=events.size();
+                    for(Word p=0;p<pixels;++p)for(Word c=0;c<coverage;++c) {
+                        F::ShaderResult shader;
+                        shader.colors[0]={float(p)/5.f,epoch?0.25f:0.75f,0.5f,1.f};
+                        shader.integer_targets=2;
+                        shader.integer_colors[1]={p+epoch*100u,123u,456u,0xffffffffu};
+                        shader.written[0]=shader.written[1]=15;
+                        events.push_back({events.size(),p*coverage+c,
+                            {epoch?0.25f:0.5f,true,true},shader});
+                    }
+                    epochs.push_back({first,events.size()-first,{}});
+                }
+                auto cpu=frame,actual=frame;
+                const auto expected=F::ReplayEqaaCpu(state,cpu,events,epochs);
+                const auto result=F::ReplayEqaa(state,actual,events,epochs,
+                    [&](const auto& st,auto samples,auto batch){
+                        return MergeGpu(device,gpu,st,samples,batch);
+                    });
+                assert(expected.status==F::EqaaReplayStatus::Success);
+                assert(result.status==expected.status&&result.passed==expected.passed);
+                assert(actual==cpu);
+                assert(result.events==events.size()&&result.epochs==epochs.size());
+                auto invalid=events;
+                // A partial update of a shared physical slot cannot be
+                // silently averaged or assigned to another unobserved slot.
+                invalid.back().shader.colors[0][0]=0.f;
+                invalid.back().shader.integer_colors[1][0]=999u;
+                auto failed=frame;
+                auto rejected=F::ReplayEqaa(state,failed,invalid,epochs,
+                    [&](const auto& st,auto samples,auto batch){
+                        return MergeGpu(device,gpu,st,samples,batch);
+                    });
+                assert(rejected.status==F::EqaaReplayStatus::ConflictingSlots);
+                assert(failed==frame);
+            }
+        }
+    }
 }
 
 static void TestMerger(Device& device, Vulkan::VirtualFragmentMerger& gpu) {
@@ -4053,6 +4125,7 @@ int main(int argc, char** argv) {
     Vulkan::VirtualFragmentMerger gpu_merger;
     Check(gpu_merger.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, merger_spirv));
     TestMerger(device, gpu_merger);
+    TestEqaaMerger(device, gpu_merger);
     TestIntegerMerger(device, gpu_merger);
     TestImageWrites(device, vm);
     TestFormattedBufferStores(device, vm);
