@@ -167,6 +167,7 @@ enum class Op : std::uint8_t {
     PackedInteger16Alu,
     Float32Divide,
     Half16Alu,
+    MixedFloatAlu,
 };
 
 // Single half-word instructions retain the other half of the destination.
@@ -386,6 +387,7 @@ enum class TernaryFunction : unsigned {
     Or3,
     Sad8,
     Sad16,
+    PackByte,
 };
 static_assert(static_cast<Word>(TernaryFunction::ExtractU) == 15);
 static_assert(static_cast<Word>(TernaryFunction::ExtractS) == 16);
@@ -425,6 +427,8 @@ inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
         return Bitfield::VectorExtract(a, b, c, fn == TernaryFunction::ExtractS);
     case TernaryFunction::SadU:
         return Bitfield::Sad(a, b, c);
+    case TernaryFunction::PackByte:
+        return Float32::PackByte(a, b, c);
     case TernaryFunction::Sad8:
     case TernaryFunction::Sad16: {
         const unsigned width = fn == TernaryFunction::Sad8 ? 8 : 16;
@@ -1085,7 +1089,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const auto fn = static_cast<TernaryFunction>(control >> 6);
-        if (!vr(i.dst) || fn > TernaryFunction::Sad16 || !OperandValid(ka, i.a) ||
+        if (!vr(i.dst) || fn > TernaryFunction::PackByte || !OperandValid(ka, i.a) ||
             !OperandValid(kb, i.b) || !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -1263,6 +1267,69 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))
                 s.SetVector(i.dst, lane, values[lane]);
+        return next();
+    }
+    case Op::MixedFloatAlu: {
+        const Word flags = static_cast<Word>(i.imm);
+        const Word output = flags & 3u; // full, low half, high half
+        const Word fp32_mode = (flags >> 2) & 15u;
+        const Word fp16_mode = (flags >> 6) & 15u;
+        const std::array source{i.a, i.b, static_cast<Word>(i.imm >> 32)};
+        const Word half_input = (flags >> 16) & 7u;
+        const Word high_input = (flags >> 19) & 7u;
+        const Word absolute = (flags >> 22) & 7u;
+        const Word negate = (flags >> 25) & 7u;
+        const bool clamp = flags & (1u << 28);
+        if (flags >> 29 || output > 2 || !vr(i.dst) ||
+            (high_input & ~half_input) || (output && clamp))
+            return Status::InvalidProgram;
+        std::array<OperandKind, 3> kinds{};
+        for (Word k = 0; k < 3; ++k) {
+            kinds[k] = static_cast<OperandKind>((flags >> (10 + 2*k)) & 3u);
+            if (kinds[k] == OperandKind::MaskWord || !OperandValid(kinds[k], source[k]))
+                return Status::InvalidProgram;
+        }
+        if (!active) return next();
+        if (output && !vd(i.dst, active)) return Status::UndefinedInput;
+        for (Word k = 0; k < 3; ++k)
+            if (!OperandDefined(s, kinds[k], source[k], active))
+                return Status::UndefinedInput;
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane))) continue;
+            std::array<Word, 3> operands{};
+            for (Word k = 0; k < 3; ++k) {
+                Word value = ReadOperand(s, kinds[k], source[k], lane);
+                if (half_input & (1u << k)) {
+                    value >>= high_input & (1u << k) ? 16 : 0;
+                    value = Float16::Flush(value & 65535u, fp16_mode & 4u);
+                    value = Float16::ToQuietFloatBits(value);
+                }
+                if (absolute & (1u << k)) value &= ~Float32::Sign;
+                if (negate & (1u << k)) value ^= Float32::Sign;
+                operands[k] = Float32::FlushInput(value, fp32_mode);
+                if (!Float32::Finite(operands[k]))
+                    return Status::UndefinedInput;
+            }
+            // MIX instructions perform separate multiply/add in this profile,
+            // not fused arithmetic. No partially computed destination escapes.
+            const Word product = Float32::Mul(operands[0], operands[1], fp32_mode);
+            if (!Float32::Finite(product)) return Status::UndefinedInput;
+            Word result = Float32::Add(Float32::FlushInput(product, fp32_mode),
+                                       operands[2], fp32_mode);
+            if (clamp) result = Float32::ModifyOutput(result, 4u, fp32_mode);
+            if (output) {
+                if (!Float32::Finite(result)) return Status::UndefinedInput;
+                Word half = Float16::FromFloatBits(result,
+                    static_cast<Float16::Rounding>(fp16_mode & 3u));
+                half = Float16::Flush(half, fp16_mode & 8u);
+                const Word shift = output == 2 ? 16u : 0u;
+                result = (s.vgpr[i.dst][lane] & ~(65535u << shift)) | (half << shift);
+            }
+            values[lane] = result;
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane)) s.SetVector(i.dst, lane, values[lane]);
         return next();
     }
     case Op::Half16Alu: {
@@ -1458,7 +1525,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
-                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::CosTurns))
+                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackSnorm16))
                       : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (quad_mask && (i.b != 0 || kb != OperandKind::Immediate)) ||
