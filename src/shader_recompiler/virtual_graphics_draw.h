@@ -915,14 +915,58 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 const auto waves = Fragment::PackWaves(active_quads, limits.quads, false);
                 if (waves.status != Fragment::RasterStatus::Success)
                     return {DrawStatus::RasterFailed};
-                for (const auto& wave : waves.waves) {
-                    auto state = PrepareDrawFragment(active_quads, wave, original, triangle, fs, raster);
-                    if (!state)
+                // Fragment results are consumed in raster order even when independent
+                // shader waves execute concurrently. Never batch mutable resources.
+                for (std::size_t first = 0; first < waves.waves.size();) {
+                    const auto& initial = waves.waves[first];
+                    std::vector<Virtual::WorkgroupState> states;
+                    const auto batch_limit = fs.resources.ParallelReadOnly() ? 16u : 1u;
+                    for (std::size_t j = first; j < waves.waves.size() &&
+                                                states.size() < batch_limit; ++j) {
+                        const auto& candidate = waves.waves[j];
+                        if (candidate.quad_count != initial.quad_count)
+                            break;
+                        auto state = PrepareDrawFragment(active_quads, candidate, original,
+                                                         triangle, fs, raster);
+                        if (!state)
+                            return {DrawStatus::ShaderFailed};
+                        states.push_back(std::move(*state));
+                    }
+                    std::optional<std::vector<std::vector<Word>>> batch;
+                    if constexpr (requires {
+                                      backend.ExecuteReadOnlyBatch(
+                                          std::span<Virtual::WorkgroupState>{states}, fs.code,
+                                          limits.instructions, fs.resources);
+                                  }) {
+                        if (states.size() > 1)
+                            batch = backend.ExecuteReadOnlyBatch(states, fs.code,
+                                                                 limits.instructions, fs.resources);
+                    }
+                    if (!batch && states.size() == 1) {
+                        auto single = backend.Execute(states.front(), fs.code, limits.instructions,
+                                                      fs.resources);
+                        if (single)
+                            batch.emplace().push_back(std::move(*single));
+                    } else if constexpr (!requires {
+                                             backend.ExecuteReadOnlyBatch(
+                                                 std::span<Virtual::WorkgroupState>{states}, fs.code,
+                                                 limits.instructions, fs.resources);
+                                         }) {
+                        batch.emplace();
+                        for (auto& state : states) {
+                            auto single = backend.Execute(state, fs.code, limits.instructions,
+                                                          fs.resources);
+                            if (!single)
+                                return {DrawStatus::ShaderFailed};
+                            batch->push_back(std::move(*single));
+                        }
+                    }
+                    if (!batch || batch->size() != states.size())
                         return {DrawStatus::ShaderFailed};
-                    const auto packed =
-                        backend.Execute(*state, fs.code, limits.instructions, fs.resources);
-                    if (!packed)
-                        return {DrawStatus::ShaderFailed};
+                    for (std::size_t j = 0; j < states.size(); ++j) {
+                        const auto& wave = waves.waves[first + j];
+                        const auto* state = &states[j];
+                        const auto* packed = &(*batch)[j];
                     ++result.fragment_waves;
                     if (raster.attachmentless) {
                         // There are no framebuffer events, but the wave must still finish
@@ -987,7 +1031,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                   triangle.raster.positive_winding == raster.clip.front_positive},
                                  *shader});
                         }
-                    }
+                        }
+                    first += states.size();
+                }
                 }
             }
         }
