@@ -1192,6 +1192,28 @@ uint fp_scale(uint a,uint exponent,uint mode) {
     int scale=clamp(int(exponent),-512,512);
     return fp_round(a&0x80000000u,exp+scale,sig<<3u,mode);
 }
+uint fp_modify_input(uint value,uint modifier) {
+    if((modifier&1u)!=0u)value&=0x7fffffffu;
+    if((modifier&2u)!=0u)value^=0x80000000u;
+    return value;
+}
+uint fp_modify_output(uint value,uint modifier,uint mode) {
+    uint scale=modifier&3u;
+    if(scale!=0u&&fp_finite(value))
+        value=fp_scale(value,scale==1u?1u:scale==2u?2u:0xffffffffu,mode);
+    if((modifier&4u)!=0u) {
+        if((value&0x80000000u)!=0u)return 0u;
+        return min(value,0x3f800000u);
+    }
+    return value;
+}
+bool fp_valid_modifiers(uint f,uint modifiers) {
+    bool float_result=f<=6u||(f>=FP_MIN&&f<=FP_FRACT)||f==FP_FREXP_MANT||f==FP_LDEXP;
+    if(modifiers>127u||(modifiers!=0u&&!float_result))return false;
+    if((f==FP_LDEXP||(f>=3u&&f<=6u)||f==FP_FRACT||f==FP_FREXP_MANT)&&
+       (modifiers&12u)!=0u)return false;
+    return true;
+}
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
     if((f>=7u&&f<=17u)||f==FP_OFFSET_I4)return true;
     if(f==FP_MIN||f==FP_MAX)return !fp_nan(a)&&!fp_nan(b);
@@ -1551,11 +1573,12 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     bool quad_mask = op == S_ALU && f == ALU_WHOLE_QUAD_MASK;
-    bool sdwa_compare = imm.y != 0u;
+    bool sdwa_compare = imm.y != 0u && op != FLOAT_ALU;
     bool invalid_selectors = fp_compare ? fp16_compare || (imm.y & ~15u) != 256u
                             : op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
                                   ((imm.y >> 3u) & 7u) > 6u;
     if ((imm.x & ~(fp16_compare ? FLOAT16_COMPARE : 0u)) >= (floating ? 65536u : 4096u) ||
+        (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
         (floating ? f > (fp_compare ? 31u : FP_OFFSET_I4)
@@ -1621,13 +1644,18 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     if (floating) {
         for(uint lane=0u;lane<64u;++lane) {
             if(lane_set(mask,lane) &&
-               !fp_valid_operands(f,read_operand(base,ka,a,lane,mask),
-                                  read_operand(base,kb,b,lane,mask),imm.x>>12u))
+               !fp_valid_operands(f,fp_modify_input(read_operand(base,ka,a,lane,mask),imm.y&3u),
+                                  fp_modify_input(read_operand(base,kb,b,lane,mask),(imm.y>>2u)&3u),
+                                  imm.x>>12u))
                 return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane) {
-            if(lane_set(mask,lane)) write_v(base,dst,lane,fp_eval(f,
-                read_operand(base,ka,a,lane,mask),read_operand(base,kb,b,lane,mask),imm.x>>12u));
+            if(lane_set(mask,lane)) {
+                uint mode=imm.x>>12u;
+                uint value=fp_eval(f,fp_modify_input(read_operand(base,ka,a,lane,mask),imm.y&3u),
+                    fp_modify_input(read_operand(base,kb,b,lane,mask),(imm.y>>2u)&3u),mode);
+                write_v(base,dst,lane,fp_modify_output(value,imm.y>>4u,mode));
+            }
         }
         return ADVANCED;
     }
@@ -2913,21 +2941,28 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT_FMA: {
-        uint c=imm.x,control=imm.y,mode=(control>>6u)&15u,fn=control>>10u;
+        uint c=imm.x,control=imm.y,mode=(control>>6u)&15u,fn=(control>>10u)&7u;
+        uint modifiers=control>>13u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>4u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||fn>4u||modifiers>511u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
            !defined_operand(base,kc,c,exec_mask))return UNDEFINED_INPUT;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
-            if(!fp_valid_ternary(fn,read_operand(base,ka,a,lane,exec_mask),
-                                 read_operand(base,kb,b,lane,exec_mask),
-                                 read_operand(base,kc,c,lane,exec_mask),mode))return UNDEFINED_INPUT;
+            if(!fp_valid_ternary(fn,
+                fp_modify_input(read_operand(base,ka,a,lane,exec_mask),modifiers&3u),
+                fp_modify_input(read_operand(base,kb,b,lane,exec_mask),(modifiers>>2u)&3u),
+                fp_modify_input(read_operand(base,kc,c,lane,exec_mask),(modifiers>>4u)&3u),
+                mode))return UNDEFINED_INPUT;
         }
-        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane))
-            write_v(base,dst,lane,fp_ternary(fn,read_operand(base,ka,a,lane,exec_mask),
-                read_operand(base,kb,b,lane,exec_mask),read_operand(base,kc,c,lane,exec_mask),mode));
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uint value=fp_ternary(fn,
+                fp_modify_input(read_operand(base,ka,a,lane,exec_mask),modifiers&3u),
+                fp_modify_input(read_operand(base,kb,b,lane,exec_mask),(modifiers>>2u)&3u),
+                fp_modify_input(read_operand(base,kc,c,lane,exec_mask),(modifiers>>4u)&3u),mode);
+            write_v(base,dst,lane,fp_modify_output(value,modifiers>>6u,mode));
+        }
         break;
     }
     case INTERPOLATE: {
@@ -3957,7 +3992,8 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     bool cmp = op == V_COMPARE;
     bool floating = op == FLOAT_ALU;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
-    if (imm.y != 0u || imm.x >= (floating ? 65536u : 4096u) ||
+    if ((floating ? !fp_valid_modifiers(f,imm.y) : imm.y != 0u) ||
+        imm.x >= (floating ? 65536u : 4096u) ||
         (floating ? f > FP_OFFSET_I4 : (!cmp && !valid_vector_alu(f))) ||
         (cmp && (f & 224u) != 0u) || (!cmp && dst >= 256u) ||
         !valid_operand(ka,a,true) || !valid_operand(kb,b,true)) return INVALID;
@@ -3968,8 +4004,9 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     if (floating) {
         for(uint lane=0u;lane<64u;++lane) {
             if(lane_set(mask,lane) &&
-               !fp_valid_operands(f,read_operand(base,ka,a,lane,mask),
-                                  read_operand(base,kb,b,lane,mask),imm.x>>12u))
+               !fp_valid_operands(f,fp_modify_input(read_operand(base,ka,a,lane,mask),imm.y&3u),
+                                  fp_modify_input(read_operand(base,kb,b,lane,mask),(imm.y>>2u)&3u),
+                                  imm.x>>12u))
                 return UNDEFINED_INPUT;
         }
     }
@@ -4251,7 +4288,11 @@ void cooperative_step(uint w) {
         } else {
             uint lhs = read_operand(base,(imm.x>>8u)&3u,a,lane,mask);
             uint rhs = read_operand(base,(imm.x>>10u)&3u,b,lane,mask);
-            if (op == FLOAT_ALU) value = fp_eval(f,lhs,rhs,imm.x>>12u);
+            if (op == FLOAT_ALU) {
+                uint mode=imm.x>>12u;
+                value=fp_modify_output(fp_eval(f,fp_modify_input(lhs,imm.y&3u),
+                    fp_modify_input(rhs,(imm.y>>2u)&3u),mode),imm.y>>4u,mode);
+            }
             else if (compare) predicate = eval_compare(f&7u,(f&8u)!=0u,lhs,rhs);
             else {
                 uvec3 v = eval_alu(f,lhs,rhs,lane_set(get_mask(base+VCC),lane),true,lane);
@@ -4301,7 +4342,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 113u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 114u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
