@@ -782,7 +782,8 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
     m_instruction.dst[0].code = vdst;
 
     OpcodeVOP3 vop3Op = static_cast<OpcodeVOP3>(op);
-    if (IsVop3BEncoding(m_instruction.opcode)) {
+    const bool vop3b = IsVop3BEncoding(m_instruction.opcode);
+    if (vop3b) {
         m_instruction.dst[1].field = getOperandField(sdst);
         m_instruction.dst[1].type = ScalarType::Uint64;
         m_instruction.dst[1].code = sdst;
@@ -799,8 +800,7 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
         }
     }
 
-    if (op >= static_cast<u32>(OpcodeVOP3::V_ADD_I32) &&
-        op <= static_cast<u32>(OpcodeVOP3::V_DIV_SCALE_F64)) {
+    if (vop3b) {
         // VOP3B has a sdst operand.
         m_instruction.dst_count = 2;
     } else {
@@ -815,7 +815,7 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
     // update output modifier
     auto& outputMod = m_instruction.dst[0].output_modifier;
 
-    if (!IsVop3BEncoding(m_instruction.opcode)) {
+    if (!vop3b) {
         for (u32 i = 0; i != 3; ++i) {
             if (control.abs & (1u << i)) {
                 m_instruction.src[i].input_modifier.abs = true;
@@ -828,12 +828,15 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
             m_instruction.src[i].input_modifier.neg = true;
         }
 
-        if (control.op_sel & (1u << i)) {
+        // VOP3B's SDST overlaps the VOP3A ABS/CLAMP/OP_SEL bits.
+        // Treating that register number as operand selection would reject
+        // or alter valid carry chains with ordinary SGPR destinations.
+        if (!vop3b && (control.op_sel & (1u << i))) {
             m_instruction.src[i].op_sel.op_sel = true;
         }
     }
 
-    m_instruction.dst[0].op_sel.op_sel = control.op_sel & (1u << 3);
+    m_instruction.dst[0].op_sel.op_sel = !vop3b && (control.op_sel & (1u << 3));
 
     switch (control.omod) {
     case 0:
