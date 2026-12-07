@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include "shader_recompiler/fragment_clip_replay.h"
+#include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/tessellation_geometry.h"
 
 namespace Shader::Replay {
@@ -1451,6 +1452,46 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
     return CommitTriangleFragments(merger, framebuffer, backend, events, result);
 }
 
+// Replay an explicitly supplied EQAA mapping capture. Rasterization and
+// shader execution still operate on logical coverage IDs. The physical
+// planes are published only after all ordered mapping epochs validate.
+template <typename Backend>
+DrawResult ExecuteEqaaTriangleFragments(
+    std::span<const VertexOutput> outputs,
+    std::span<const Tessellation::ReplayPrimitive> primitives,
+    const FragmentStage& fs, const DrawRasterState& raster,
+    const Fragment::MergerState& merger, Fragment::EqaaFrame& framebuffer,
+    std::span<const Fragment::EqaaEpoch> epochs, Backend& backend,
+    DrawLimits limits = {}) {
+    const auto pixels = framebuffer.Pixels();
+    if (!pixels || raster.attachmentless || framebuffer.width != raster.width ||
+        framebuffer.height != raster.height || framebuffer.coverage != raster.samples.size() ||
+        !framebuffer.Valid(merger) || !Fragment::EqaaReplayFits(framebuffer) ||
+        std::uint64_t{*pixels} * framebuffer.coverage > limits.samples)
+        return {DrawStatus::InvalidInput};
+    // The map describes attachment residency, not pixel-shader execution
+    // rate or sample-mask translation. Only already supported logical
+    // shader invocation rates and coverage masks enter this adapter.
+    if (fs.resources.MayWrite())
+        return {DrawStatus::UnsupportedStage};
+    Word quads = 0;
+    std::vector<Fragment::OrderedSampleEvent> events;
+    auto result = CollectTriangleFragments(outputs, primitives, fs, raster, merger,
+        std::size_t{*pixels} * framebuffer.coverage, backend, events, quads, limits);
+    if (result.status != DrawStatus::Success)
+        return result;
+    const auto merged = Fragment::ReplayEqaa(merger, framebuffer, events, epochs,
+        [&](const auto& state, auto samples, auto ordered) {
+            return backend.Merge(state, samples, ordered);
+        });
+    if (merged.status != Fragment::EqaaReplayStatus::Success)
+        return {merged.status == Fragment::EqaaReplayStatus::CapacityExceeded ?
+                    DrawStatus::CapacityExceeded : DrawStatus::MergeFailed};
+    result.sample_events = merged.events;
+    result.passed = merged.passed;
+    return result;
+}
+
 struct VertexEvaluation {
     DrawStatus status = DrawStatus::Success;
     std::vector<VertexOutput> outputs;
@@ -1549,6 +1590,23 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
         }
     }
     return {DrawStatus::Success, std::move(outputs), waves};
+}
+
+template <typename Backend>
+DrawResult ExecuteEqaaTriangleDraw(
+    const TriangleDrawPlan& plan, const VertexStage& vs, const FragmentStage& fs,
+    const DrawRasterState& raster, const Fragment::MergerState& merger,
+    Fragment::EqaaFrame& framebuffer, std::span<const Fragment::EqaaEpoch> epochs,
+    Backend& backend, DrawLimits limits = {}) {
+    if (vs.resources.MayWrite() || fs.resources.MayWrite())
+        return {DrawStatus::UnsupportedStage};
+    auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
+    if (evaluated.status != DrawStatus::Success)
+        return {evaluated.status};
+    auto result = ExecuteEqaaTriangleFragments(evaluated.outputs, plan.primitives,
+        fs, raster, merger, framebuffer, epochs, backend, limits);
+    result.vertex_waves = evaluated.waves;
+    return result;
 }
 
 template <typename Backend>
