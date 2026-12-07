@@ -245,7 +245,8 @@ inline bool UsesRawBuffer(Op op) {
 inline bool WritesRawBuffer(const Instruction& inst) {
     return inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
            inst.op == Op::BufferAtomic64 ||
-           (inst.op == Op::BufferTransfer && (inst.imm & BufferTransferStore));
+           ((inst.op == Op::BufferTransfer || inst.op == Op::FormattedBufferRead) &&
+            (inst.imm & BufferTransferStore));
 }
 
 template <typename ReadMemory>
