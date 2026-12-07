@@ -106,7 +106,8 @@ public:
 
     bool Live(Word absolute) const {
         return absolute < states.size() && states[absolute].status != Status::Halted &&
-               states[absolute].issued < slice_limit && !states[absolute].failed;
+               states[absolute].issued < slice_limit && !states[absolute].failed &&
+               (!interleaved || states[absolute].issued == states[absolute].observed);
     }
     bool BatchLive(Batch batch) const {
         if (!ValidBatch(batch))
@@ -147,7 +148,8 @@ public:
 
     bool Exhausted(Word absolute) const {
         return absolute < states.size() && states[absolute].status != Status::Halted &&
-               !states[absolute].failed && states[absolute].issued >= slice_limit;
+               !states[absolute].failed && states[absolute].issued >= slice_limit &&
+               states[absolute].issued == states[absolute].observed;
     }
     bool Failed(Word absolute) const {
         return absolute >= states.size() || states[absolute].failed;
