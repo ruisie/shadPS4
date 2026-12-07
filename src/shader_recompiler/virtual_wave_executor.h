@@ -165,6 +165,7 @@ enum class Op : std::uint8_t {
     CheckSgprPair,
     PackedFloat16Alu,
     PackedInteger16Alu,
+    Float32Divide,
 };
 
 // VOP3P integer arithmetic has two independent 16-bit results. Do
@@ -1082,6 +1083,53 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         }
         return next();
     }
+    case Op::Float32Divide: {
+        using Fn = Float32::DivisionFunction;
+        const Word c = Word(i.imm), control = Word(i.imm >> 32);
+        const auto fn = static_cast<Fn>(control >> 10);
+        const auto ka = static_cast<OperandKind>(control & 3u),
+                   kb = static_cast<OperandKind>((control >> 2) & 3u),
+                   kc = static_cast<OperandKind>((control >> 4) & 3u);
+        const Word mode = (control >> 6) & 15u;
+        if (!vr(i.dst) || fn > Fn::Fixup || !OperandValid(ka,i.a) ||
+            !OperandValid(kb,i.b) || !OperandValid(kc,c))
+            return Status::InvalidProgram;
+        if (!active) {
+            if (fn == Fn::Scale) { s.vcc = 0; s.vcc_defined = 3; }
+            return next();
+        }
+        if (!OperandDefined(s,ka,i.a,active) || !OperandDefined(s,kb,i.b,active) ||
+            !OperandDefined(s,kc,c,active) || (fn == Fn::Fmas && s.vcc_defined != 3))
+            return Status::UndefinedInput;
+        std::array<Word,Width> values{};
+        Mask predicate = 0;
+        for (Word lane=0;lane<Width;++lane) {
+            if (!(active & LaneBit(lane))) continue;
+            const Word a=ReadOperand(s,ka,i.a,lane), b=ReadOperand(s,kb,i.b,lane),
+                       z=ReadOperand(s,kc,c,lane);
+            if (fn == Fn::Scale) {
+                const auto result=Float32::DivisionScale(a,b,z);
+                if (!result) return Status::UndefinedInput;
+                values[lane]=result->value;
+                if(result->flag) predicate|=LaneBit(lane);
+            } else if (fn == Fn::Fixup) {
+                const auto result=Float32::DivisionFixup(a,b,z);
+                if (!result) return Status::UndefinedInput;
+                values[lane]=*result;
+            } else {
+                // Only flag=false FMAS is admitted; the guest flag=true
+                // scaling and intermediate denormal path need a trace.
+                if ((s.vcc & LaneBit(lane)) || !Float32::Finite(a) ||
+                    !Float32::Finite(b) || !Float32::Finite(z))
+                    return Status::UndefinedInput;
+                values[lane]=Float32::Fma(a,b,z,mode);
+            }
+        }
+        for (Word lane=0;lane<Width;++lane)
+            if(active&LaneBit(lane))s.SetVector(i.dst,lane,values[lane]);
+        if(fn==Fn::Scale){s.vcc=predicate;s.vcc_defined=3;}
+        return next();
+    }
     case Op::FloatFma: {
         const Word c = static_cast<Word>(i.imm);
         const Word control = static_cast<Word>(i.imm >> 32);
@@ -1306,7 +1354,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
-                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::OffsetI4ToF32))
+                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::ReciprocalSqrt))
                       : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (quad_mask && (i.b != 0 || kb != OperandKind::Immediate)) ||
