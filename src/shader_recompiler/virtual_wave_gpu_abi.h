@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 123;
+constexpr Word AbiVersion = 124;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -19,6 +19,7 @@ constexpr Word RawBufferHeader = 7;
 // waves. Bound the snapshot table, not the number of physical SGPR slots.
 constexpr Word MaxRawBuffers = 128;
 constexpr Word MaxGraphicsSnapshotWords = 8 * 1024 * 1024;
+constexpr Word ParallelReadOnlyGroups = std::numeric_limits<Word>::max();
 constexpr Word HeaderWords = 3;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
@@ -285,6 +286,40 @@ static_assert(static_cast<Word>(ResourceKind::GdsSnapshotWrite) == 12);
 static_assert(static_cast<Word>(ResourceKind::GdsSynchronizedSnapshot) == 13);
 static_assert(static_cast<Word>(ResourceKind::GdsDispatchSnapshot) == 14);
 static_assert(static_cast<Word>(ResourceKind::GdsAtomicSnapshot) == 15);
+
+inline bool ParallelReadOnlyBinding(const RawBinding& binding) {
+    if (binding.draw_write)
+        return false;
+    switch (binding.kind) {
+    case ResourceKind::Buffer:
+        return binding.read_only || binding.scalar_readable;
+    case ResourceKind::ImageLow:
+    case ResourceKind::ImageHigh:
+    case ResourceKind::ScalarMemory:
+    case ResourceKind::GdsSnapshot:
+    case ResourceKind::GeometryInput:
+    case ResourceKind::PatchMemoryRead:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Choose bounded equal-size groups. The private snapshot is shared once,
+// regardless of the number of independent logical waves in the batch.
+inline Word ReadOnlyBatchCapacity(Word group_words, Word binding_count, Word storage_words,
+                                  std::uint64_t max_bytes, Word max_groups) {
+    if (!group_words || !max_groups || binding_count > MaxRawBuffers ||
+        bool(binding_count) != bool(storage_words))
+        return 0;
+    const std::uint64_t resource_bytes =
+        (std::uint64_t{binding_count} * RawBufferHeader + storage_words) * sizeof(Word);
+    const std::uint64_t group_bytes = std::uint64_t{group_words} * sizeof(Word);
+    if (resource_bytes > max_bytes || group_bytes > max_bytes - resource_bytes)
+        return 0;
+    return static_cast<Word>(std::min<std::uint64_t>(
+        max_groups, (max_bytes - resource_bytes) / group_bytes));
+}
 
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
