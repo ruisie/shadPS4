@@ -2120,6 +2120,32 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   flags};
             break;
         }
+        case Opcode::V_QSAD_PK_U16_U8:
+        case Opcode::V_MQSAD_PK_U16_U8:
+        case Opcode::V_MQSAD_U32_U8: {
+            const auto fn = inst.opcode == Opcode::V_QSAD_PK_U16_U8 ? QuadSadFunction::Packed :
+                            inst.opcode == Opcode::V_MQSAD_PK_U16_U8 ? QuadSadFunction::MaskedPacked :
+                                                                      QuadSadFunction::MaskedWide;
+            const Word count = QuadSadWords(fn);
+            const auto ref = EncodeWideOperand(a, false);
+            const auto query = EncodeOperand(b, true);
+            const auto& acc = inst.src[2];
+            const bool acc_vector = Vector(acc);
+            // Clamp and arbitrary wide constants are not silently lowered
+            // to wrapping accumulators. Only explicit register tuples
+            // (and the supported reference inline operand) are admitted.
+            if (inst.encoding != Gcn::InstEncoding::VOP3 || !Vector(dst) ||
+                dst.code > VectorRegisters - count || !ref || !query ||
+                (!acc_vector && !Scalar(acc)) ||
+                acc.code > (acc_vector ? VectorRegisters : Gcn::ScalarGPRMax + 1u) - count)
+                return bad();
+            const Word control = static_cast<Word>(fn) | (Word(ref->vector) << 2) |
+                                 (static_cast<Word>(query->kind) << 3) |
+                                 (Word(acc_vector) << 5);
+            op = {Op::VectorQuadSad, dst.code, ref->token, query->value,
+                  Mask{acc.code} | (Mask{control} << 32)};
+            break;
+        }
         case Opcode::V_MAD_U32_U24:
         case Opcode::V_MAD_I32_I24:
         case Opcode::V_BFE_U32:
@@ -2127,6 +2153,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_SAD_U32:
         case Opcode::V_SAD_U8:
         case Opcode::V_SAD_U16:
+        case Opcode::V_SAD_HI_U8:
+        case Opcode::V_MSAD_U8:
+        case Opcode::V_LERP_U8:
         case Opcode::V_CVT_PK_U8_F32:
         case Opcode::V_LSHL_ADD_U32:
         case Opcode::V_ADD_LSHL_U32:
@@ -2169,6 +2198,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::V_SAD_U16:
                 fn = TernaryFunction::Sad16;
+                break;
+            case Opcode::V_SAD_HI_U8:
+                fn = TernaryFunction::SadHigh8;
+                break;
+            case Opcode::V_MSAD_U8:
+                fn = TernaryFunction::MaskedSad8;
+                break;
+            case Opcode::V_LERP_U8:
+                fn = TernaryFunction::Lerp8;
                 break;
             case Opcode::V_CVT_PK_U8_F32:
                 fn = TernaryFunction::PackByte;
