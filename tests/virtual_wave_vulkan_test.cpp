@@ -4499,6 +4499,42 @@ static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveRefe
         {Fn::Max3,0xbc00,0xc000,0xc400,Half16Clamp,0xdead0000u},
         {Fn::Max3,0x4000,0x4200,0x4400,Half16Clamp,0xdead3c00u},
         {Fn::Med3,0x3c000000,0xbc000000,0x38000000,(7u<<13)|Half16DestinationHigh,0x3800beefu},
+        // The new functions preserve the unselected destination half.
+        {Fn::Add,0x3c00,0x4000,0,0,0xdead4200u},
+        {Fn::Sub,0x4000,0x3800,0,0,0xdead3e00u},
+        {Fn::SubReverse,0x4000,0x3800,0,0,0xdeadbe00u},
+        {Fn::Mul,0x4000,0x4200,0,0,0xdead4600u},
+        {Fn::Min,0x8000,0,0,0,0xdead8000u},
+        {Fn::Max,0x8000,0,0,0,0xdead0000u},
+        {Fn::Add,0xbc000000,0x38000000,0,
+                 (3u<<13)|(1u<<17)|Half16DestinationHigh,0x3e00beefu},
+        {Fn::Sub,0x3c00,0x4000,0,(1u<<21)|Half16Clamp,0xdead3c00u},
+        {Fn::Mul,0xbc00,0x3c00,0,Half16Clamp,0xdead0000u},
+        {Fn::Ldexp,0x3c00,2,0,0,0xdead4400u},
+        {Fn::Ldexp,0x3c00,0xfffe,0,0,0xdead3400u},
+        {Fn::Ldexp,0x3c000000,0xfffe0000,0,(3u<<13)|Half16DestinationHigh,0x3400beefu},
+        {Fn::Ldexp,0x0001,10,0,(12u<<3),0xdead0400u},
+        {Fn::Ldexp,0x0001,10,0,0,0xdead0000u},
+        {Fn::Ldexp,0x8001,10,0,0,0xdead8000u},
+        {Fn::Ldexp,0x0400,0xffff,0,(12u<<3),0xdead0200u},
+        {Fn::Ldexp,0x0400,0xffff,0,(4u<<3),0xdead0000u},
+        {Fn::Ldexp,0x3c00,0x8000,0,(13u<<3),0xdead0001u},
+        {Fn::Ldexp,0xbc00,0x8000,0,(14u<<3),0xdead8001u},
+        {Fn::Ldexp,0x3c00,0x7fff,0,0,0xdead7c00u},
+        {Fn::Ldexp,0xbc00,0x7fff,0,(1u<<3),0xdeadfbffu},
+        {Fn::Ldexp,0x7c00,0x8000,0,0,0xdead7c00u},
+        {Fn::Mad,0x4000,0x4200,0x3c00,0,0xdead4700u},
+        {Fn::Mad,0x4000,0x4200,0x4600,(1u<<22),0xdead0000u},
+        {Fn::AddU,0xffff,2,0,0,0xdead0001u},
+        {Fn::AddU,0xffff,2,0,Half16Clamp,0xdeadffffu},
+        {Fn::AddS,0x7fff,2,0,0,0xdead8001u},
+        {Fn::AddS,0x7fff,2,0,Half16Clamp,0xdead7fffu},
+        {Fn::SubS,0x8000,1,0,0,0xdead7fffu},
+        {Fn::SubS,0x8000,1,0,Half16Clamp,0xdead8000u},
+        {Fn::MadS,0xfffe,3,1,0,0xdeadfffbu},
+        {Fn::MadS,0x8000,2,0,Half16Clamp,0xdead8000u},
+        {Fn::MadS,0x7fff0000,0x00020000,0x00010000,
+                  (7u<<13)|Half16DestinationHigh|Half16Clamp,0x7fffbeefu},
     };
     unsigned checks=0;
     for (const auto& test:cases) {
@@ -4516,7 +4552,7 @@ static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveRefe
                 }
             }
             const bool ternary=Half16Ternary(test.fn);
-            const Word flags=Word(test.fn)|test.flags|(Word(K::Vector)<<7)|
+            const Word flags=Half16FunctionBits(test.fn)|test.flags|(Word(K::Vector)<<7)|
                              (Word(K::Vector)<<9)|(ternary?Word(K::Vector)<<11:0);
             const Instruction code[]={
                 {Op::Half16Alu,0,1,2,Mask{flags}|(Mask{ternary?3u:0u}<<32)},
@@ -4553,6 +4589,66 @@ static unsigned TestSingleHalfOperations(Device& device, Vulkan::VirtualWaveRefe
             (Word(K::Vector)<<9)|(Word(K::Vector)<<11)}|(Mask{3}<<32)}, {Op::Halt}};
     checks+=Compare(device,vm,64,fault,failed,budgets,Status::UndefinedInput);
     for(Word lane=0;lane<Width;++lane)assert(failed.Waves()[0].vgpr[0][lane]==sentinel);
+    // Validate scalar and literal operand kinds, invalid third-source
+    // flags, and late-lane rejection before any destination is changed.
+    for (Word scenario=0;scenario<10;++scenario) {
+        WorkgroupState group(65,0);
+        for (auto& wave:group.Waves()) {
+            wave.exec &= LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+            wave.SetScalar(5,0x40000000u);
+            for (Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane)) {
+                wave.SetVector(0,lane,sentinel);
+                if(wave.exec&LaneBit(lane)) {
+                    wave.SetVector(1,lane,0x3c00u);
+                    wave.SetVector(2,lane,0x3800u);
+                    wave.SetVector(3,lane,0xbc00u);
+                    if(lane==63 && scenario==5)wave.SetVector(1,lane,0x7e00u);
+                    if(lane==63 && scenario==6)wave.SetVector(1,lane,0x7c00u);
+                    if(lane==63 && scenario==6)wave.SetVector(2,lane,0xfc00u);
+                    if(lane==63 && scenario==7)wave.vector_defined[2]&=~LaneBit(lane);
+                }
+            }
+        }
+        Word fn=Half16FunctionBits(Fn::Add), a=1,b=2,third=0;
+        Word flags=(Word(K::Vector)<<7)|(Word(K::Vector)<<9);
+        Status status=Status::Halted;
+        Word expected=0xdead3e00u;
+        if(scenario==0) {
+            a=5;
+            flags=(Word(K::Scalar)<<7)|(Word(K::Vector)<<9)|(1u<<13);
+            expected=0xdead4100u;
+        } else if(scenario==1) {
+            a=0x40000000u;
+            flags=(Word(K::Immediate)<<7)|(Word(K::Vector)<<9)|(1u<<13)|Half16DestinationHigh;
+            expected=0x4100beefu;
+        } else if(scenario==2) {
+            fn=Half16FunctionBits(Fn::Ldexp);
+            b=0xffffu; flags=Word(K::Vector)<<7;
+            expected=0xdead3800u;
+        } else if(scenario==3) {
+            fn=Half16FunctionBits(Fn::AddS);
+            a=0x7fffu;b=1;flags=Half16Clamp;
+            expected=0xdead7fffu;
+        } else if(scenario==4) {
+            fn=Half16FunctionBits(Fn::MadS);
+            a=0xffffu;b=2;third=3;flags=0;
+            expected=0xdead0001u;
+        } else if(scenario>=5&&scenario<=7) {
+            status=Status::UndefinedInput;
+        } else if(scenario==8) {
+            third=3;status=Status::InvalidProgram;
+        } else {
+            fn=Half16FunctionBits(Fn::Ldexp);
+            flags|=1u<<18;status=Status::InvalidProgram;
+        }
+        const Instruction code[]={
+            {Op::Half16Alu,0,a,b,Mask{fn|flags}|(Mask{third}<<32)},{Op::Halt}};
+        checks+=Compare(device,vm,65,code,group,budgets,status);
+        for(const auto& wave:group.Waves())
+            for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane))
+                assert(wave.vgpr[0][lane]==(status==Status::Halted&&(wave.exec&LaneBit(lane))?
+                    expected:sentinel));
+    }
     return checks;
 }
 
