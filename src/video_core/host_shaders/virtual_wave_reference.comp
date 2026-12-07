@@ -1932,6 +1932,28 @@ uvec2 fp64_scale(uvec2 a,uint exponent,uint mode) {
     int delta=clamp(int(exponent),-4096,4096);
     return fp64_round(a.y&0x80000000u,exp+delta,fp_shl64(sig,3u),mode);
 }
+uvec2 fp64_modify_input(uvec2 value, uint modifier) {
+    if ((modifier & 1u) != 0u) value.y &= 0x7fffffffu;
+    if ((modifier & 2u) != 0u) value.y ^= 0x80000000u;
+    return value;
+}
+uvec2 fp64_modify_output(uvec2 value, uint modifier, uint mode) {
+    uint scale = modifier & 3u;
+    if (scale != 0u && fp64_finite(value))
+        value = fp64_scale(value, scale == 1u ? 1u : scale == 2u ? 2u : 0xffffffffu, mode);
+    if ((modifier & 4u) != 0u) {
+        if ((value.y & 0x80000000u) != 0u) return uvec2(0u);
+        uvec2 one = uvec2(0u, 0x3ff00000u);
+        if (less_pair(one, value, false)) return one;
+    }
+    return value;
+}
+bool fp64_valid_modifiers(uint f, uint modifiers) {
+    bool binary = f <= 1u || f == 8u || f == 9u;
+    if (modifiers > 127u || (!binary && (modifiers & 12u) != 0u))
+        return false;
+    return f != 11u || (modifiers & 112u) == 0u;
+}
 uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
     a=fp64_flush(a,mode);
     if(f==13u)return fp64_scale(a,b.x,mode);
@@ -3082,9 +3104,10 @@ uint step_wave(uint w) {
     case FLOAT64_DIVIDE:
     case FLOAT64_FMA: {
         bool division=op==FLOAT64_DIVIDE;
-        uint c=imm.x,control=imm.y,f=control>>7u;
+        uint c=imm.x,control=imm.y,f=division?control>>7u:0u;
+        uint modifiers=division?0u:control>>7u;
         bool av=(control&1u)!=0u,bv=(control&2u)!=0u,cv=(control&4u)!=0u;
-        if((division?f>2u:control>=128u)||dst>=255u||!wide_valid(a,av)||!wide_valid(b,bv)||
+        if((division?f>2u:modifiers>511u)||dst>=255u||!wide_valid(a,av)||!wide_valid(b,bv)||
            !wide_valid(c,cv))return INVALID;
         if(empty_mask(exec_mask)){
             if(division&&f==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
@@ -3098,9 +3121,9 @@ uint step_wave(uint w) {
         uvec2 values[64];
         uvec2 scale_flags = uvec2(0u);
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
-            uvec2 x=wide_read(base,a,av,lane);
-            uvec2 y=wide_read(base,b,bv,lane);
-            uvec2 z=wide_read(base,c,cv,lane);
+            uvec2 x=fp64_modify_input(wide_read(base,a,av,lane),modifiers&3u);
+            uvec2 y=fp64_modify_input(wide_read(base,b,bv,lane),(modifiers>>2u)&3u);
+            uvec2 z=fp64_modify_input(wide_read(base,c,cv,lane),(modifiers>>4u)&3u);
             if (division && f == 0u) {
                 bool flag;
                 if (!fp64_div_scale(x, y, z, values[lane], flag)) return UNDEFINED_INPUT;
@@ -3113,7 +3136,7 @@ uint step_wave(uint w) {
             }
             if (division ? !(fp64_finite(x) && fp64_finite(y) && fp64_finite(z))
                          : !fp64_fma_admissible(x, y, z, mode)) return UNDEFINED_INPUT;
-            values[lane] = !division ? fp64_fma(x, y, z, mode) :
+            values[lane] = !division ? fp64_modify_output(fp64_fma(x, y, z, mode), modifiers>>6u,mode) :
                 fp64_fma_scaled(x, y, z, mode | 4u, lane_set(get_mask(base + VCC), lane) ? 64 : 0);
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
@@ -3154,7 +3177,7 @@ uint step_wave(uint w) {
         bool binary = f <= 1u || f == 8u || f == 9u || integer,
              av = (imm.x & 8u) != 0u, bv = (imm.x & 16u) != 0u;
         uint kind=(imm.x>>10u)&3u;
-        if(imm.y!=0u||imm.x>=(integer?4096u:1024u)||f>13u||
+        if(!fp64_valid_modifiers(f,imm.y)||imm.x>=(integer?4096u:1024u)||f>13u||
            dst>=256u-uint(!narrow)||!wide_valid(a,av)||
            (integer?(bv||!valid_operand(kind,b,true)):
             binary?!wide_valid(b,bv):(b!=0u||bv)))return INVALID;
@@ -3164,16 +3187,17 @@ uint step_wave(uint w) {
                    binary&&!wide_defined(base,b,bv,exec_mask))return UNDEFINED_INPUT;
         uint mode = (imm.x >> 5u) & 15u;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
-            uvec2 lhs=wide_read(base,a,av,lane);
+            uvec2 lhs=fp64_modify_input(wide_read(base,a,av,lane),imm.y&3u);
             uvec2 rhs=integer?uvec2(read_operand(base,kind,b,lane,exec_mask),0u):
-                       !binary?uvec2(0u):wide_read(base,b,bv,lane);
+                       !binary?uvec2(0u):fp64_modify_input(wide_read(base,b,bv,lane),(imm.y>>2u)&3u);
             if (!fp64_alu_admissible(f, lhs, rhs, mode)) return UNDEFINED_INPUT;
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
-            uvec2 lhs=wide_read(base,a,av,lane);
+            uvec2 lhs=fp64_modify_input(wide_read(base,a,av,lane),imm.y&3u);
             uvec2 rhs=integer?uvec2(read_operand(base,kind,b,lane,exec_mask),0u):
-                       !binary?uvec2(0u):wide_read(base,b,bv,lane);
+                       !binary?uvec2(0u):fp64_modify_input(wide_read(base,b,bv,lane),(imm.y>>2u)&3u);
             uvec2 value=fp64_eval(f,lhs,rhs,mode);
+            if(!narrow)value=fp64_modify_output(value,imm.y>>4u,mode);
             write_v(base,dst,lane,value.x);
             if(!narrow)write_v(base,dst+1u,lane,value.y);
         }
@@ -4357,7 +4381,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 115u || params.discover_resources > 1u || buffer_count > 32u ||
+    if (params.version != 116u || params.discover_resources > 1u || buffer_count > 32u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
