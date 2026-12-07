@@ -656,7 +656,7 @@ struct ReadOnlyBufferSet {
             if (!view || !std::ranges::equal(before.first(view->layout.HeaderWords()),
                                              after.first(view->layout.HeaderWords())))
                 return false;
-            const auto backing = Flat::BackingDescriptor(key.descriptor);
+            const auto backing = Flat::RawBackingDescriptor(key.descriptor);
             const bool writable = b.kind == Kind::ImageWriteLow;
             auto found = std::ranges::find_if(aliases, [&](const auto& alias) {
                 return alias.binding->first == b.first && alias.binding->count == b.count;
