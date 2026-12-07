@@ -2484,7 +2484,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_ADD_NC_U16:
         case Opcode::V_ADD_NC_I16:
         case Opcode::V_SUB_NC_I16:
-        case Opcode::V_MAD_I16: {
+        case Opcode::V_MAD_I16:
+        case Opcode::V_RCP_F16:
+        case Opcode::V_SQRT_F16: {
             using Fn = Half16Function;
             const auto fn = inst.opcode == Opcode::V_LSHLREV_B16 ? Fn::Shl :
                             inst.opcode == Opcode::V_LSHRREV_B16 ? Fn::Shr :
@@ -2502,7 +2504,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                             inst.opcode == Opcode::V_MAD_F16 ? Fn::Mad :
                             inst.opcode == Opcode::V_ADD_NC_U16 ? Fn::AddU :
                             inst.opcode == Opcode::V_ADD_NC_I16 ? Fn::AddS :
-                            inst.opcode == Opcode::V_SUB_NC_I16 ? Fn::SubS : Fn::MadS;
+                            inst.opcode == Opcode::V_SUB_NC_I16 ? Fn::SubS :
+                            inst.opcode == Opcode::V_RCP_F16 ? Fn::Reciprocal :
+                            inst.opcode == Opcode::V_SQRT_F16 ? Fn::Sqrt : Fn::MadS;
             const bool ternary = Half16Ternary(fn);
             const bool floating = Half16Floating(fn);
             // Retain the original compact VOP2 encoding for plain sources.
@@ -2517,8 +2521,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       static_cast<Mask>(f) | (Scalar(a) ? 8u : 0u) | (Mask{*fp64_mode} << 4)};
                 break;
             }
+            const bool unary = Half16Unary(fn);
             if ((inst.encoding != Gcn::InstEncoding::VOP3 &&
-                 (ternary || inst.encoding != Gcn::InstEncoding::VOP2)) ||
+                 (unary ? inst.encoding != Gcn::InstEncoding::VOP1 :
+                  ternary || inst.encoding != Gcn::InstEncoding::VOP2)) ||
                 (floating && (!fp64_mode || *fp64_mode > 15)))
                 return bad();
             auto target = dst;
@@ -2533,7 +2539,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             if (!Vector(target))
                 return bad();
-            const Word count = ternary ? 3 : 2;
+            const Word count = unary ? 1 : ternary ? 3 : 2;
             std::array<Word,3> operands{};
             for (Word k = 0; k < count; ++k) {
                 auto source = inst.src[k];
@@ -2567,7 +2573,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 }
                 flags |= static_cast<Word>(value->kind) << (7+2*k);
             }
-            if (!Half16ControlValid(flags, operands[2]))
+            if (!Half16ControlValid(flags, operands[2], operands[1]))
                 return bad();
             op = {Op::Half16Alu,target.code,operands[0],operands[1],
                   Mask{flags} | (Mask{operands[2]} << 32)};
