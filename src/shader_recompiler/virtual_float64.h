@@ -12,7 +12,16 @@
 namespace Shader::Virtual::Float64 {
 using Word=std::uint32_t;
 using Bits=std::uint64_t;
-enum class Function : Word { Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal, Sqrt, Min, Max };
+enum class Function : Word {
+    Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal, Sqrt, Min, Max,
+    Fract, FrexpExponent, FrexpMantissa, Ldexp,
+};
+constexpr bool NarrowResult(Function fn) {
+    return fn == Function::FrexpExponent;
+}
+constexpr bool IntegerOperand(Function fn) {
+    return fn == Function::Ldexp;
+}
 constexpr Word EncodeFunction(Function fn) {
     const auto value = static_cast<Word>(fn);
     return (value & 7u) | ((value & 8u) << 6);
@@ -21,7 +30,8 @@ constexpr Function DecodeFunction(Bits control) {
     return static_cast<Function>((control & 7u) | ((control >> 6) & 8u));
 }
 constexpr bool IsBinary(Function fn) {
-    return fn <= Function::Mul || fn == Function::Min || fn == Function::Max;
+    return fn <= Function::Mul || fn == Function::Min || fn == Function::Max ||
+           IntegerOperand(fn);
 }
 constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
                Infinity=Bits{0x7ff}<<52;
@@ -127,8 +137,33 @@ constexpr Bits Integral(Function f,Bits x) {
 }
 constexpr Bits Divide(Bits a,Bits b,Word mode);
 constexpr Bits Sqrt(Bits input, Word mode);
+constexpr void Normalize(Bits x, Bits& sig, int& exp);
+constexpr Bits Scale(Bits input, Word exponent, Word mode) {
+    input = Flush(input, mode);
+    Bits sig; int exp;
+    Normalize(input, sig, exp);
+    if (!sig)
+        return input & Sign;
+    const auto delta = std::bit_cast<std::int32_t>(exponent);
+    const int bounded = delta > 4096 ? 4096 : delta < -4096 ? -4096 : delta;
+    return RoundPack(input & Sign, exp + bounded, sig << 3, mode);
+}
 constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
-    a=Flush(a,mode);b=Flush(b,mode);
+    a=Flush(a,mode);
+    if (f == Function::Ldexp)
+        return Scale(a, Word(b), mode);
+    if (f == Function::FrexpExponent || f == Function::FrexpMantissa) {
+        Bits sig; int exp;
+        Normalize(a, sig, exp);
+        if (f == Function::FrexpExponent)
+            return sig ? Word(exp - 1022) : 0u;
+        return (a & Sign) | (sig ? (Bits{1022} << 52) | (sig & Fraction) : 0);
+    }
+    if (f == Function::Fract) {
+        const Bits floor = Integral(Function::Floor, a);
+        return floor == a ? 0 : Add(a, floor ^ Sign, mode);
+    }
+    b=Flush(b,mode);
     if (f == Function::Add) {
         if (IsInfinity(a)) return a;
         if (IsInfinity(b)) return b;
@@ -268,6 +303,8 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
     if ((f == Function::Min || f == Function::Max) && (IsSubnormal(a) || IsSubnormal(b)))
         return false;
     a = Flush(a, mode);
+    if (f >= Function::Fract)
+        return Finite(a);
     b = Flush(b, mode);
     if (IsNaN(a) || IsNaN(b)) return false;
     switch (f) {
