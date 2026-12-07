@@ -262,11 +262,46 @@ struct ReadOnlyBufferSet {
     std::span<Word> resource_updates{};
     std::optional<Word> capture_context;
 
+    static std::uint64_t BufferBase(const Gpu::RawBinding& binding) {
+        return Virtual::Mask{binding.descriptor[0]} |
+               (Virtual::Mask{binding.descriptor[1] & 255u} << 32);
+    }
+
+    static bool SameBufferMapping(const Gpu::RawBinding& a, const Gpu::RawBinding& b) {
+        return a.kind == Virtual::ResourceKind::Buffer &&
+               b.kind == Virtual::ResourceKind::Buffer &&
+               BufferBase(a) + std::uint64_t{b.first} * sizeof(Word) ==
+                   BufferBase(b) + std::uint64_t{a.first} * sizeof(Word);
+    }
+
+    // The ABI validates consecutive image halves. Compare the entire
+    // descriptor, not just storage offsets or a single descriptor half.
+    const Gpu::RawBinding* ImageLow(const Gpu::RawBinding& half) const {
+        using Kind = Virtual::ResourceKind;
+        if (half.kind == Kind::ImageLow || half.kind == Kind::ImageWriteLow)
+            return &half;
+        if (half.kind != Kind::ImageHigh && half.kind != Kind::ImageWriteHigh)
+            return nullptr;
+        const auto index = &half - bindings.data();
+        return index > 0 ? &bindings[index - 1] : nullptr;
+    }
+
+    bool SameImageMapping(const Gpu::RawBinding& a, const Gpu::RawBinding& b) const {
+        const auto* lo_a = ImageLow(a);
+        const auto* lo_b = ImageLow(b);
+        return lo_a && lo_b && lo_a->first == lo_b->first && lo_a->count == lo_b->count &&
+               lo_a->descriptor == lo_b->descriptor &&
+               (lo_a + 1)->descriptor == (lo_b + 1)->descriptor;
+    }
+
     bool Valid() const {
         if (bindings.empty())
-            return storage.empty();
+            return storage.empty() && resource_updates.empty();
         if (storage.empty() || storage.size() > Gpu::MaxGraphicsSnapshotWords ||
             !Gpu::RawBindingsFit(bindings, storage.size()))
+            return false;
+        if (!resource_updates.empty() &&
+            (resource_updates.data() != storage.data() || resource_updates.size() != storage.size()))
             return false;
         using Kind = Virtual::ResourceKind;
         for (const auto& b : bindings) {
@@ -324,25 +359,17 @@ struct ReadOnlyBufferSet {
                 if (&binding == &other || other.first >= binding.first + binding.count ||
                     binding.first >= other.first + other.count)
                     continue;
-                const bool exact_alias =
-                    (image(binding) && Virtual::IsImageSnapshot(other.kind)) ||
-                    (binding.draw_write && other.draw_write && binding.kind == other.kind);
-                if (binding.kind == Virtual::ResourceKind::Buffer &&
-                    other.kind == Virtual::ResourceKind::Buffer && binding.draw_write &&
-                    other.draw_write) {
-                    const auto address = [](const auto& b) {
-                        return Virtual::Mask{b.descriptor[0]} |
-                               (Virtual::Mask{b.descriptor[1] & 255u} << 32);
-                    };
-                    // Both descriptors must refer to the same guest bytes wherever
-                    // their private storage intervals intersect.
-                    if (address(binding) + Virtual::Mask{other.first} * sizeof(Word) !=
-                        address(other) + Virtual::Mask{binding.first} * sizeof(Word))
+                // A read-only alias of a writable buffer sees the same bytes,
+                // but may not widen the mutable interval or authorize stores.
+                // Scalar-readable snapshots have different coherence rules.
+                if (binding.draw_write && SameBufferMapping(binding, other)) {
+                    if (other.scalar_readable || (!other.draw_write && !other.read_only))
                         return false;
-                } else if (!exact_alias || binding.first != other.first ||
-                           binding.count != other.count) {
-                    return false;
+                    continue;
                 }
+                if (image(binding) && SameImageMapping(binding, other))
+                    continue;
+                return false;
             }
             if (draw_write(binding)) {
                 already_present = std::ranges::any_of(surfaces, [&](const auto* surface) {
@@ -403,10 +430,9 @@ struct ReadOnlyBufferSet {
     bool PublishScratch(std::span<const Word> scratch) const {
         if (!Valid() || scratch.size() < storage.size())
             return false;
-        if (resource_updates.empty())
-            return std::ranges::equal(storage, scratch.first(storage.size()));
-        std::ranges::copy(scratch.first(storage.size()), resource_updates.begin());
-        return true;
+        // Validate the original guest prefix again before publishing. The
+        // backend cannot use synthetic surfaces to bypass immutable words.
+        return AcceptOutput(scratch.first(storage.size()));
     }
 
     bool ParallelReadOnly() const {
