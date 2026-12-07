@@ -120,6 +120,8 @@ inline std::optional<Word> Immediate(const Gcn::InstOperand& op) {
         return 0x40800000u;
     case F::ConstFloatNeg_4_0:
         return 0xc0800000u;
+    case F::Inv2Pi:
+        return 0x3e22f983u;
     case F::SignedConstIntPos:
         if (op.code >= Gcn::SignedConstIntPosMin && op.code <= Gcn::SignedConstIntPosMax) {
             return op.code - Gcn::SignedConstIntPosMin + 1u;
@@ -248,6 +250,12 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
     using namespace Detail;
     std::array<std::optional<Word>, ScalarRegisters> sgpr{};
     std::array<std::optional<Word>, VectorRegisters> loads{};
+    // v0 is the incoming copy-shader ring index. A write to it changes
+    // the meaning of subsequent indexed reads, even when the new value
+    // itself has a known ring offset.
+    bool ring_index_written = false;
+    std::optional<Word> ring_descriptor;
+    std::array<std::optional<Word>, 4> ring_descriptor_constants{};
     std::vector<GeometryCopyAttribute> attributes;
     const auto constant = [&](const Gcn::InstOperand& op) -> std::optional<Word> {
         if (Scalar(op))
@@ -285,20 +293,99 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
             *sgpr[d.code] += static_cast<Word>(
                 static_cast<std::int32_t>(static_cast<std::int16_t>(inst.control.sopk.simm)));
             break;
+        case Opcode::S_ADD_U32:
+        case Opcode::S_ADD_I32:
+        case Opcode::S_SUB_U32:
+        case Opcode::S_SUB_I32:
+        case Opcode::S_MUL_I32:
+        case Opcode::S_AND_B32:
+        case Opcode::S_OR_B32:
+        case Opcode::S_XOR_B32:
         case Opcode::S_LSHL_B32:
-        case Opcode::S_BFM_B32:
-            if (!Scalar(d) || !a || !b || (inst.opcode == Opcode::S_LSHL_B32 && *b >= 32))
+        case Opcode::S_LSHR_B32:
+        case Opcode::S_BFM_B32: {
+            if (!Scalar(d) || !a || !b)
                 return std::nullopt;
-            sgpr[d.code] =
-                inst.opcode == Opcode::S_LSHL_B32 ? *a << *b : Bitfield::MakeMask<Word>(*a, *b);
+            Word value{};
+            // This parser accepts no SCC consumers or branches. Constant
+            // folding the arithmetic does not change any admitted export.
+            switch (inst.opcode) {
+            case Opcode::S_ADD_U32:
+            case Opcode::S_ADD_I32:
+                value = *a + *b;
+                break;
+            case Opcode::S_SUB_U32:
+            case Opcode::S_SUB_I32:
+                value = *a - *b;
+                break;
+            case Opcode::S_MUL_I32:
+                value = *a * *b;
+                break;
+            case Opcode::S_AND_B32:
+                value = *a & *b;
+                break;
+            case Opcode::S_OR_B32:
+                value = *a | *b;
+                break;
+            case Opcode::S_XOR_B32:
+                value = *a ^ *b;
+                break;
+            case Opcode::S_LSHL_B32:
+                if (*b >= 32)
+                    return std::nullopt;
+                value = *a << *b;
+                break;
+            case Opcode::S_LSHR_B32:
+                if (*b >= 32)
+                    return std::nullopt;
+                value = *a >> *b;
+                break;
+            case Opcode::S_BFM_B32:
+                value = Bitfield::MakeMask<Word>(*a, *b);
+                break;
+            default:
+                return std::nullopt;
+            }
+            sgpr[d.code] = value;
             break;
+        }
+        case Opcode::S_NOT_B32:
+            if (!Scalar(d) || !a)
+                return std::nullopt;
+            sgpr[d.code] = ~*a;
+            break;
+        case Opcode::V_MOV_B32: {
+            const auto& src = inst.src[0];
+            if (!Vector(d) || !Vector(src) || !loads[src.code])
+                return std::nullopt;
+            loads[d.code] = loads[src.code];
+            ring_index_written |= d.code == 0;
+            break;
+        }
         case Opcode::BUFFER_LOAD_DWORD: {
             const auto& buf = inst.control.mubuf;
+            const auto& index = inst.src[0];
+            const auto& descriptor = inst.src[2];
             const auto offset = constant(inst.src[3]);
-            if (!Vector(inst.src[1]) || !offset || buf.tfe || buf.lds || buf.addr64 ||
+            // An offset-only load, a computed index, or a second resource
+            // cannot be represented by the single ring-offset map.
+            if (inst.encoding != Gcn::InstEncoding::MUBUF || !buf.idxen || buf.offen ||
+                !Vector(index) || index.code != 0 || ring_index_written ||
+                !Vector(inst.src[1]) || !Scalar(descriptor) ||
+                descriptor.code > (ScalarRegisters - 4) / 4 || !offset ||
+                buf.tfe || buf.lds || buf.addr64 ||
                 *offset > std::numeric_limits<Word>::max() - buf.offset)
                 return std::nullopt;
+            const Word base = descriptor.code * 4;
+            std::array<std::optional<Word>, 4> descriptor_constants{};
+            std::copy_n(sgpr.begin() + base, 4, descriptor_constants.begin());
+            if (ring_descriptor &&
+                (*ring_descriptor != base || ring_descriptor_constants != descriptor_constants))
+                return std::nullopt;
+            ring_descriptor = base;
+            ring_descriptor_constants = descriptor_constants;
             loads[inst.src[1].code] = *offset + buf.offset;
+            ring_index_written |= inst.src[1].code == 0;
             break;
         }
         case Opcode::EXP: {
