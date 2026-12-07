@@ -166,7 +166,15 @@ enum class Op : std::uint8_t {
     PackedFloat16Alu,
     PackedInteger16Alu,
     Float32Divide,
+    Half16Alu,
 };
+
+// Single half-word instructions retain the other half of the destination.
+enum class Half16Function : Word { Shl, Shr, Sar, Min3, Max3, Med3 };
+constexpr bool Half16Ternary(Half16Function fn) { return fn >= Half16Function::Min3; }
+constexpr Word Half16DestinationHigh = 1u << 16;
+constexpr Word Half16Clamp = 1u << 23;
+constexpr Word Half16ControlLimit = 1u << 24;
 
 // VOP3P integer arithmetic has two independent 16-bit results. Do
 // not share overflow, shift or sign state between the halves.
@@ -1251,6 +1259,80 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 return Status::UndefinedInput;
             values[lane] = (s.vgpr[i.dst][lane] & 0xffff0000u) |
                            Float16::Evaluate(function, a, b, mode);
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                s.SetVector(i.dst, lane, values[lane]);
+        return next();
+    }
+    case Op::Half16Alu: {
+        const Word flags = static_cast<Word>(i.imm);
+        const auto fn = static_cast<Half16Function>(flags & 7u);
+        const Word mode = (flags >> 3) & 15u;
+        const bool ternary = Half16Ternary(fn);
+        const Word count = ternary ? 3 : 2;
+        const Word destination_shift = flags & Half16DestinationHigh ? 16 : 0;
+        const bool clamp = flags & Half16Clamp;
+        const std::array source{i.a, i.b, static_cast<Word>(i.imm >> 32)};
+        if (flags >= Half16ControlLimit || fn > Half16Function::Med3 || !vr(i.dst) ||
+            (!ternary && (source[2] || mode || clamp || (flags & ((3u << 11) |
+                (1u << 15) | (63u << 17))))))
+            return Status::InvalidProgram;
+        std::array<OperandKind, 3> kinds{};
+        for (Word k = 0; k < count; ++k) {
+            kinds[k] = static_cast<OperandKind>((flags >> (7 + 2 * k)) & 3u);
+            if (kinds[k] == OperandKind::MaskWord || !OperandValid(kinds[k], source[k]))
+                return Status::InvalidProgram;
+        }
+        if (!active)
+            return next();
+        if (!vd(i.dst, active))
+            return Status::UndefinedInput;
+        for (Word k = 0; k < count; ++k)
+            if (!OperandDefined(s, kinds[k], source[k], active))
+                return Status::UndefinedInput;
+        std::array<Word, Width> values{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            std::array<Word, 3> operands{};
+            for (Word k = 0; k < count; ++k) {
+                const Word selector = (flags >> (13 + k)) & 1u;
+                Word half = (ReadOperand(s, kinds[k], source[k], lane) >> (16 * selector)) & 65535u;
+                if (ternary) {
+                    if (flags & (1u << (17 + k)))
+                        half &= 0x7fffu;
+                    if (flags & (1u << (20 + k)))
+                        half ^= 0x8000u;
+                    half = Float16::Flush(half, mode & 4u);
+                    // NaN ordering is not a certified PS4 contract.
+                    if ((half & 0x7fffu) > Float16::Infinity)
+                        return Status::UndefinedInput;
+                }
+                operands[k] = half;
+            }
+            Word result{};
+            if (!ternary) {
+                const auto shift = fn == Half16Function::Shl ? PackedInteger16::Shl :
+                    fn == Half16Function::Shr ? PackedInteger16::Shr : PackedInteger16::Sar;
+                result = EvalPackedInteger16(shift, operands[0], operands[1], 0, false);
+            } else {
+                const auto key = [](Word half) {
+                    return half & Float16::Sign ? half ^ 65535u : half | Float16::Sign;
+                };
+                // Sort three values by their IEEE signed ordering. Flush
+                // the result once, after comparison, not between operands.
+                if (key(operands[1]) < key(operands[0])) std::swap(operands[0], operands[1]);
+                if (key(operands[2]) < key(operands[1])) std::swap(operands[1], operands[2]);
+                if (key(operands[1]) < key(operands[0])) std::swap(operands[0], operands[1]);
+                result = operands[fn == Half16Function::Min3 ? 0 :
+                                  fn == Half16Function::Med3 ? 1 : 2];
+                result = Float16::Flush(result, mode & 8u);
+                if (clamp)
+                    result = result & Float16::Sign ? 0 : std::min(result, 0x3c00u);
+            }
+            const Word mask = 65535u << destination_shift;
+            values[lane] = (s.vgpr[i.dst][lane] & ~mask) | (result << destination_shift);
         }
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))
