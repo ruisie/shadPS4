@@ -634,3 +634,30 @@ The implementation and regression sources are committed. The compiler,
 SPIR-V validation, CPU/Vulkan differential tests, opcode ledger regeneration,
 GTX 1660 Ti execution and PS4 comparison have not been run for this batch.
 The graphics admission remains experimental.
+
+
+## Physical image aliasing (wave ABI 136; verification pending)
+
+- Flat raw image views can share a private coherence domain across different
+  component partitions and numeric formats, provided the texel byte size,
+  physical image layout, cache image identity, tiling and allocation match.
+  Actual components must retain identity selection. Selectors of absent
+  components are not part of the physical identity.
+- CPU and Vulkan reinterpret a texel through its exact little-endian bits.
+  UNORM, UINT, SINT and raw 32-bit fields have complete physical codecs.
+  SNORM, FP16 and packed narrow floats use conditional codecs: ambiguous
+  SNORM minimum encodings and nonfinite narrow floats are not admitted.
+- Instruction-level publication, dispatch validation, and cross-stage draw
+  publication compare physical texels instead of comparing unlike canonical
+  components. Read-only aliases gain no write permission.
+- Store and atomic outputs are staged across the logical wave before any
+  source, alias, or returning VGPR changes. A nonrepresentable result or
+  stale target prevents the whole instruction from publishing.
+- Mutable floating/normalized views may sample their actual identity-mapped
+  components. Missing-channel sampling, arbitrary remapping, compressed
+  aliases, incompatible tile layouts, depth and FMASK/EQAA metadata remain
+  separate admission gates.
+- Regression sources cover physical codecs, selector permutations, mixed
+  image formats, overlapping mips/layers, cross-stage publication, point
+  sampling and failure atomicity. Build, SPIR-V validation, differential
+  execution and game verification are not claimed for this batch.
