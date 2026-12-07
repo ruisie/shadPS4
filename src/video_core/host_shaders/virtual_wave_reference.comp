@@ -940,12 +940,14 @@ bool storage_image_format(uint descriptor_word1, out uint component_bytes,
     case 3u: component_bytes = 1u; components = 2u; break;
     case 5u: component_bytes = 2u; components = 2u; break;
     case 6u: components = 3u; packed_format = 6u; return number == 7u;
-    case 9u: components = 4u; packed_format = 9u; return number == 0u;
+    case 9u: components = 4u; packed_format = 9u;
+        return number == 0u || number == 4u || number == 5u;
     case 10u: component_bytes = 1u; components = 4u; break;
     case 12u: component_bytes = 2u; components = 4u; break;
     default: return false;
     }
-    return number == 0u || (number == 7u && component_bytes == 2u);
+    return number == 0u || number == 4u || number == 5u ||
+           (number == 7u && component_bytes == 2u);
 }
 
 bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
@@ -958,8 +960,8 @@ bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_by
                                          channel, encoded))
             return false;
         uint bits = formatted_field_bits(packed_format, component_bytes, channel);
-        converted[channel] = number == 7u ?
-            fp16_to_fp32(packed_format != 0u ? encoded << (15u - bits) : encoded) :
+        converted[channel] = (number == 4u || number == 5u) ? values[channel] :
+            number == 7u ? fp16_to_fp32(packed_format != 0u ? encoded << (15u - bits) : encoded) :
             normalize_buffer_component(encoded, formatted_field_mask(bits));
     }
     values = converted;
