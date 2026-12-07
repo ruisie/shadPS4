@@ -42,7 +42,20 @@ inline bool CaptureScalarWords(std::map<Mask, Word>& captured, Mask address,
 
 inline bool ReadCapturedScalarWords(const std::map<Mask, Word>& captured, Mask address,
                                     std::span<Word> words) {
+    if (address % sizeof(Word) || address >= BufferAddressLimit ||
+        words.size() > (BufferAddressLimit - address) / sizeof(Word))
+        return false;
+    // Preflight before writing caller memory. A miss must leave all output unchanged.
     auto it = captured.lower_bound(address);
+    const auto first = it;
+    auto cursor = address;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (it == captured.end() || it->first != cursor)
+            return false;
+        ++it;
+        cursor += sizeof(Word);
+    }
+    it = first;
     for (auto& word : words) {
         if (it == captured.end() || it->first != address)
             return false;
@@ -83,7 +96,22 @@ struct ResourcePrologue {
     std::vector<ScalarMemorySnapshot> memory;
     bool reached_end{};
 
+    std::size_t BindingCount() const {
+        return buffers.size() + images.size() * 2 + memory.size();
+    }
+
+    bool HasCapacity(std::size_t count) const {
+        return BindingCount() <= Gpu::MaxRawBuffers &&
+               count <= Gpu::MaxRawBuffers - BindingCount();
+    }
+
+    static bool ValidSlot(Word sgpr, Word width) {
+        return sgpr % 4 == 0 && sgpr <= ScalarRegisters - width;
+    }
+
     bool CaptureBuffer(const BufferBinding& binding) {
+        if (!ValidSlot(binding.sgpr, 4))
+            return false;
         const auto existing = std::ranges::find_if(buffers, [&](const BufferBinding& candidate) {
             return candidate.sgpr == binding.sgpr && candidate.descriptor == binding.descriptor;
         });
@@ -91,19 +119,49 @@ struct ResourcePrologue {
             existing->written |= binding.written;
             return true;
         }
-        if (buffers.size() == Gpu::MaxRawBuffers)
+        if (!HasCapacity(1))
             return false;
         buffers.push_back(binding);
         return true;
     }
 
     bool CaptureBindings(const ResourcePrologue& other, bool allow_image_variants) {
+        // Never retain a partial union after an admission failure.
+        auto next = *this;
         for (const auto& image : other.images)
-            if (!CaptureImage(image, allow_image_variants))
+            if (!next.CaptureImage(image, allow_image_variants))
                 return false;
         for (const auto& buffer : other.buffers)
-            if (!CaptureBuffer(buffer))
+            if (!next.CaptureBuffer(buffer))
                 return false;
+        *this = std::move(next);
+        return true;
+    }
+
+    bool SetMemory(std::vector<ScalarMemorySnapshot> snapshots) {
+        if (buffers.size() + images.size() * 2 > Gpu::MaxRawBuffers ||
+            snapshots.size() > Gpu::MaxRawBuffers - buffers.size() - images.size() * 2)
+            return false;
+        memory = std::move(snapshots);
+        return true;
+    }
+
+    bool MergeMemory(const ResourcePrologue& other) {
+        std::map<Mask, Word> words;
+        for (const auto* list : {&std::as_const(memory), &other.memory})
+            for (const auto& entry : *list)
+                if (!CaptureScalarWords(words, entry.address, entry.words))
+                    return false;
+        return SetMemory(PackScalarSnapshots(words));
+    }
+
+    bool Merge(const ResourcePrologue& other, bool allow_image_variants) {
+        auto next = *this;
+        // The merged scalar intervals can shrink in number. Merge first
+        // so that contiguous captures do not artificially consume slots.
+        if (!next.MergeMemory(other) || !next.CaptureBindings(other, allow_image_variants))
+            return false;
+        *this = std::move(next);
         return true;
     }
 
@@ -139,6 +197,8 @@ struct ResourcePrologue {
     }
 
     bool CaptureImage(const ImageBinding& binding, bool allow_variants) {
+        if (!ValidSlot(binding.sgpr, 8))
+            return false;
         for (const auto& image : images) {
             if (image.sgpr != binding.sgpr)
                 continue;
@@ -147,7 +207,7 @@ struct ResourcePrologue {
             if (!allow_variants)
                 return false;
         }
-        if (images.size() == Gpu::MaxRawBuffers / 2)
+        if (!HasCapacity(2))
             return false;
         images.push_back(binding);
         return true;
@@ -232,11 +292,7 @@ bool CaptureResourceFault(ResourcePrologue& capture, std::span<const Instruction
         !read_memory(read.address, requested) ||
         !CaptureScalarWords(words, read.address, requested))
         return false;
-    auto memory = PackScalarSnapshots(words);
-    if (memory.size() > Gpu::MaxRawBuffers)
-        return false;
-    capture.memory = std::move(memory);
-    return true;
+    return capture.SetMemory(PackScalarSnapshots(words));
 }
 
 inline bool SkipsInvocationEffects(Op op) {
@@ -436,7 +492,8 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
     }
     result.sgpr = wave.sgpr;
     result.defined = wave.scalar_defined;
-    result.memory = PackScalarSnapshots(captured);
+    if (!result.SetMemory(PackScalarSnapshots(captured)))
+        return std::nullopt;
     return result;
 }
 
@@ -497,7 +554,8 @@ std::optional<ResourcePrologue> DiscoverComputeResources(
         if (!combined->CaptureBindings(*discovered, true))
             return std::nullopt;
     }
-    combined->memory = PackScalarSnapshots(captured);
+    if (!combined->SetMemory(PackScalarSnapshots(captured)))
+        return std::nullopt;
     return combined;
 }
 
