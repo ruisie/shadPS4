@@ -283,10 +283,19 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id zero = ctx.u32_zero_value;
-    const auto mips{[&] { return has_mips ? ctx.OpImageQueryLevels(ctx.U32[1], image) : zero; }};
-    const bool uses_lod{texture.view_type != AmdGpu::ImageType::Color2DMsaa &&
-                        texture.view_type != AmdGpu::ImageType::Color2DMsaaArray &&
-                        !texture.is_storage};
+    const bool is_msaa = texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
+                         texture.view_type == AmdGpu::ImageType::Color2DMsaaArray;
+    const bool uses_lod = !is_msaa && !texture.is_storage;
+    // OpImageQueryLevels is valid only on sampled, non-multisampled images.
+    const auto mips = [&] {
+        if (!has_mips) {
+            return zero;
+        }
+        if (is_msaa || texture.is_storage) {
+            return ctx.ConstU32(1);
+        }
+        return ctx.OpImageQueryLevels(ctx.U32[1], image);
+    };
     const auto query{[&](Id type) {
         return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
                         : ctx.OpImageQuerySize(type, image);
@@ -306,6 +315,7 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     case AmdGpu::ImageType::Color2DMsaa:
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[2]), zero, mips());
     case AmdGpu::ImageType::Color2DArray:
+    case AmdGpu::ImageType::Color2DMsaaArray:
     case AmdGpu::ImageType::Cube:
     case AmdGpu::ImageType::Color3D:
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), mips());
@@ -383,17 +393,16 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
         if (texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
             texture.view_type == AmdGpu::ImageType::Color2DMsaaArray) {
             // GCN hardware wraps out-of-range MSAA sample indices
-            if (Sirit::ValidId(ms)) {
-                const Id sample_count = ctx.OpImageQuerySamples(ctx.U32[1], image);
-                const Id wrapped_ms = ctx.OpUMod(ctx.U32[1], ms, sample_count);
-                operands.Add(spv::ImageOperandsMask::Sample, wrapped_ms);
-            }
+            const Id sample_count = ctx.OpImageQuerySamples(ctx.U32[1], image);
+            const Id sample = Sirit::ValidId(ms) ? ms : ctx.u32_zero_value;
+            const Id wrapped_ms = ctx.OpUMod(ctx.U32[1], sample, sample_count);
+            operands.Add(spv::ImageOperandsMask::Sample, wrapped_ms);
         } else {
             if (Sirit::ValidId(ms)) {
                 LOG_ERROR(Render_Recompiler, "image is not MS but ms operand is provided");
             }
-            operands.Add(spv::ImageOperandsMask::Lod, lod);
-            operands.Add(spv::ImageOperandsMask::Sample, ms);
+            operands.Add(spv::ImageOperandsMask::Lod,
+                         Sirit::ValidId(lod) ? lod : ctx.u32_zero_value);
         }
         texel = ctx.OpImageFetch(color_type, image, fixed_coords, operands.mask, operands.operands);
     } else {
@@ -434,7 +443,6 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
     const Id color_type = texture.data_types->Get(4);
     const Id fixed_coords = FixImageCoords<false>(ctx, coords, texture.view_type);
     ImageOperands operands;
-    operands.Add(spv::ImageOperandsMask::Sample, ms);
     if (ctx.profile.supports_image_load_store_lod) {
         operands.Add(spv::ImageOperandsMask::Lod, lod);
     } else if (Sirit::ValidId(lod)) {
@@ -445,6 +453,12 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
         image_ptr = ctx.OpAccessChain(single_image_ptr_type, image_ptr, std::array{lod});
     }
     const Id image = ctx.OpLoad(texture.image_type, image_ptr);
+    if (texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
+        texture.view_type == AmdGpu::ImageType::Color2DMsaaArray) {
+        const Id sample_count = ctx.OpImageQuerySamples(ctx.U32[1], image);
+        const Id sample = Sirit::ValidId(ms) ? ms : ctx.u32_zero_value;
+        operands.Add(spv::ImageOperandsMask::Sample, ctx.OpUMod(ctx.U32[1], sample, sample_count));
+    }
     const Id texel = texture.is_integer ? ctx.OpBitcast(color_type, color) : color;
     ctx.OpImageWrite(image, fixed_coords, texel, operands.mask, operands.operands);
 }
