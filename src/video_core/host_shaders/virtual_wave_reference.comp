@@ -2987,9 +2987,20 @@ uint image_descriptor_word(uint header, uint index) {
     return words[header + (index < 4u ? index : index + 3u)];
 }
 
+uint raw32_image_components(uint descriptor_word1) {
+    uint data = (descriptor_word1 >> 20u) & 63u;
+    uint number = (descriptor_word1 >> 26u) & 15u;
+    if (number != 4u && number != 5u && number != 7u) return 0u;
+    return data == 4u ? 1u : data == 11u ? 2u : data == 14u ? 4u : 0u;
+}
+
 bool flat_alias_same_backing(uint a, uint b) {
+    uint ac = raw32_image_components(image_descriptor_word(a, 1u));
+    uint bc = raw32_image_components(image_descriptor_word(b, 1u));
+    bool raw32 = ac != 0u && ac == bc;
     for (uint k = 0u; k < 8u; ++k) {
-        uint mask = k == 3u ? ~(15u << 12u) : k == 5u ? ~0x03ffffffu : 0xffffffffu;
+        uint mask = k == 1u && raw32 ? ~(15u << 26u) :
+                    k == 3u ? ~(15u << 12u) : k == 5u ? ~0x03ffffffu : 0xffffffffu;
         if ((image_descriptor_word(a, k) & mask) != (image_descriptor_word(b, k) & mask))
             return false;
     }
