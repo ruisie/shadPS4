@@ -40,6 +40,16 @@ constexpr std::optional<IntegerCompare32> DecodeIntegerCompare32(Opcode opcode) 
     return IntegerCompare32{control & 7u, !(control & unsigned_bit), bool(control & exec_bit)};
 }
 
+constexpr std::optional<IntegerCompare32> DecodeIntegerCompare16(Opcode opcode) {
+    const auto value = u32(opcode);
+    const auto signed_base = u32(Opcode::V_CMP_LT_I16);
+    const auto unsigned_base = u32(Opcode::V_CMP_LT_U16);
+    if (value >= signed_base && value <= u32(Opcode::V_CMP_GE_I16))
+        return IntegerCompare32{value - signed_base + 1u, true, false};
+    if (value >= unsigned_base && value <= u32(Opcode::V_CMP_GE_U16))
+        return IntegerCompare32{value - unsigned_base + 1u, false, false};
+    return std::nullopt;
+}
 constexpr std::optional<u32> DecodeFloat16Compare(Opcode opcode) {
     if (opcode < Opcode::V_CMP_F_F16 || opcode > Opcode::V_CMP_O_F16)
         return std::nullopt;
