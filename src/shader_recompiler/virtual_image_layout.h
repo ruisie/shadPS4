@@ -215,7 +215,7 @@ struct FlatImageSnapshot {
 
     static Descriptor RawBackingDescriptor(Descriptor descriptor) {
         if (Raw32Components(descriptor))
-            descriptor[1] &= ~(15u << 26u);
+            descriptor[1] = (descriptor[1] & ~(15u << 26u)) | (4u << 26u);
         return BackingDescriptor(descriptor);
     }
 
