@@ -2401,10 +2401,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                        true))
             return false;
     }
-    if (!vs || !fs || vs.writes_buffer ||
+    // Direct vertex invocations can publish buffer effects after a successful
+    // draw. Multi-stage and indirect replay still require verified resource epochs.
+    const bool vertex_buffer_writes = vs.writes_buffer && !geometry && !tessellated && !indirect;
+    if (!vs || !fs || (vs.writes_buffer && !vertex_buffer_writes) ||
         !R::ReplayShaderAdmissible(vs.code, false, {}, true,
                                    tessellated ? R::LocalMemoryAccess::Read
-                                               : R::LocalMemoryAccess::None) ||
+                                               : R::LocalMemoryAccess::None,
+                                   false, false, vertex_buffer_writes) ||
         !R::ReplayShaderAdmissible(fs.code, true, exports, true,
                                    fragment_lds ? R::LocalMemoryAccess::LanePrivate
                                                 : R::LocalMemoryAccess::None,
@@ -2590,6 +2594,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return !image_alias;
     };
 
+    R::DrawResourceAccesses guest_accesses;
+    constexpr u32 index_capture_context = std::numeric_limits<u32>::max();
     const auto read_indices = [&](R::TriangleDrawInput& input, u32 first_index,
                                   std::vector<u32>& indices) {
         if (!is_indexed)
@@ -2614,6 +2620,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const u64 copy_bytes = (prefix + bytes + 3) & ~u64{3};
         if (indirect ? !indirect_buffer_is_readable(aligned, copy_bytes)
                      : !IsMapped(aligned, copy_bytes))
+            return false;
+        if (vertex_buffer_writes && !guest_accesses.Register(index_capture_context, aligned,
+                                                               copy_bytes, false))
             return false;
         GraphicsStaging read{pool,
                              pool.Request(copy_bytes, VideoCore::MemoryType::HostCached, 4, true)};
@@ -2659,6 +2668,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         u64 bytes;
         u32 first;
         bool written;
+        const Snapshot* owner{};
     };
     std::vector<StorageBuffer> written_buffers;
     std::vector<VirtualStorageImage> written_images;
@@ -2913,6 +2923,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                               std::span<const R::VertexInvocation> invocations = {}) {
         if (program.write_image_mask && !fragment_stage)
             return false;
+        const bool allow_buffer_writes = fragment_stage ||
+                                         (vertex_buffer_writes && &result == &vertex_buffers);
+        const auto register_access = [&](VAddr address, u64 bytes, bool writes) {
+            // Both shader stages have private storage. Even an alias through a
+            // different resource type must not observe stale pre-draw contents.
+            return !vertex_buffer_writes || guest_accesses.Register(context, address, bytes, writes);
+        };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
             prologue = V::DiscoverResourcePrologue(program.code, user_data, read_memory, true);
@@ -2974,7 +2991,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         for (const auto& memory : prologue->memory) {
             if (memory.words.size() > max_bytes / sizeof(u32) - result.storage.size() ||
-                overlaps_storage_buffer(memory.address, std::span{memory.words}.size_bytes()))
+                overlaps_storage_buffer(memory.address, std::span{memory.words}.size_bytes()) ||
+                !register_access(memory.address, std::span{memory.words}.size_bytes(), false))
                 return false;
             result.bindings.push_back(memory.Binding(static_cast<u32>(result.storage.size())));
             result.storage.insert(result.storage.end(), memory.words.begin(), memory.words.end());
@@ -2991,7 +3009,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         for (const auto& binding : prologue->buffers) {
             const auto& [sgpr, descriptor, written] = binding;
             const bool writes = written;
-            if (writes && !fragment_stage)
+            if (writes && !allow_buffer_writes)
                 return false;
             const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
             const VAddr address = sharp.base_address;
@@ -3001,7 +3019,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const u64 copy_bytes = Common::AlignUp(bytes + prefix, sizeof(u32));
             if (!sharp.Valid() || !address || sharp.swizzle_enable || sharp.cache_swizzle ||
                 sharp.add_tid_enable || !bytes || texture_cache.IsMeta(address) ||
-                (!fragment_stage && overlaps_storage_buffer(copy_address, copy_bytes))) {
+                (!fragment_stage && overlaps_storage_buffer(copy_address, copy_bytes)) ||
+                !register_access(copy_address, copy_bytes, writes)) {
                 return false;
             }
             if ((writes && (prefix || bytes % sizeof(u32))) ||
@@ -3052,6 +3071,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             }
             scheduler.EndRendering();
             buffer.first = static_cast<u32>(result.storage.size());
+            buffer.owner = &result;
             result.storage.resize(buffer.first + copy_bytes / sizeof(u32));
             auto copy = std::span{result.storage}.subspan(buffer.first);
             if (!ReadVirtualShaderMemory(copy_address, copy))
@@ -3160,6 +3180,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
                 const auto& info = entry->desc.info;
                 if (!IsMapped(info.guest_address, info.guest_size) ||
+                    !register_access(info.guest_address, info.guest_size, true) ||
                     overlaps_storage_image(info.guest_address, info.guest_size) ||
                     std::ranges::any_of(planes, [&](const auto& plane) {
                         return plane_overlaps(info.guest_address, info.guest_size, plane);
@@ -3233,7 +3254,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             }
             const auto& expected = sampled->expected;
             if (overlaps_storage_image(expected.guest_address, expected.guest_size) ||
-                overlaps_storage_buffer(expected.guest_address, expected.guest_size))
+                overlaps_storage_buffer(expected.guest_address, expected.guest_size) ||
+                !register_access(expected.guest_address, expected.guest_size, false))
                 return false;
             const u32 count = sampled->layout.words;
             if (result.storage.size() > max_bytes / sizeof(u32) ||
@@ -3294,10 +3316,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                       vertex_buffers, max_snapshot_bytes, false,
                       tessellated ? nullptr : &vertex, plan.vertices))
             return false;
-        vertex.resources = vertex_buffers.View();
+        vertex.resources = vertex_buffers.View(vertex_buffer_writes);
     }
     fragment.resources =
-        fragment_buffers.View(!written_buffers.empty() || !written_images.empty() || fs.writes_gds);
+        fragment_buffers.View(fs.writes_buffer || fs.write_image_mask || fs.writes_gds);
     R::GeometryStage geometry_stage{};
     if (geometry) {
         const auto user =
@@ -3684,7 +3706,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     u64 buffer_upload_bytes = 0;
     for (const auto& buffer : written_buffers) {
-        if (!IsMapped(buffer.address, buffer.bytes))
+        if (!buffer.owner || !IsMapped(buffer.address, buffer.bytes) ||
+            buffer.first > buffer.owner->storage.size() ||
+            buffer.bytes / sizeof(u32) > buffer.owner->storage.size() - buffer.first ||
+            buffer.bytes > std::numeric_limits<u64>::max() - buffer_upload_bytes)
             return false;
         buffer_upload_bytes += buffer.bytes;
     }
@@ -3711,7 +3736,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         u64 offset = 0;
         for (const auto& buffer : written_buffers) {
             std::memcpy(buffer_upload.ref.mapped + offset,
-                        fragment_buffers.storage.data() + buffer.first,
+                        buffer.owner->storage.data() + buffer.first,
                         buffer.bytes);
             offset += buffer.bytes;
         }
