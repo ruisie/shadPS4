@@ -207,6 +207,15 @@ static void TestDivisionAndModifiers() {
     constexpr Word one = 0x3f800000u, two = 0x40000000u, four = 0x40800000u;
     constexpr Word half = 0x3f000000u;
     assert(Divide(one, two, 12) == half);
+    assert(Evaluate(Function::LegacyMul, Sign, Infinity, 12)==0);
+    assert(Evaluate(Function::LegacyMul, 0, 0x7fc00001u, 12)==0);
+    assert(Evaluate(Function::LegacyMul, two, two, 12)==four);
+    assert(Evaluate(Function::LegacyMin, 0x7fc00001u, two, 12)==two);
+    assert(Evaluate(Function::LegacyMax, 0x7fc00001u, one, 12)==one);
+    assert(!ValidOperands(Function::LegacyMax,one,0x7fc00001u,12));
+    assert(ValidTernary(Ternary::LegacyMultiplyAdd,0,Infinity,two,12));
+    assert(EvaluateTernary(Ternary::LegacyMultiplyAdd,0,Infinity,two,12)==two);
+    assert(EvaluateTernary(Ternary::LegacyMultiplyAdd,two,two,one,12)==0x40a00000u);
     assert(Divide(one | Sign, two, 12) == (half | Sign));
     assert(Divide(one, Sign, 12) == (Infinity | Sign));
     assert(Divide(Sign, one, 12) == Sign);
