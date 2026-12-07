@@ -1005,8 +1005,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto ka = static_cast<OperandKind>(control & 3);
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
-        const Word mode = control >> 6;
-        if (!vr(i.dst) || mode > 15 || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
+        const Word mode = (control >> 6) & 15u;
+        const auto fn = static_cast<Float32::Ternary>(control >> 10);
+        if (!vr(i.dst) || fn > Float32::Ternary::Median3 || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
             !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -1015,15 +1016,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             !OperandDefined(s, kc, c, active))
             return Status::UndefinedInput;
         for (Word lane = 0; lane < Width; ++lane) {
-            if ((active & LaneBit(lane)) && (!Float32::Finite(ReadOperand(s, ka, i.a, lane)) ||
-                                             !Float32::Finite(ReadOperand(s, kb, i.b, lane)) ||
-                                             !Float32::Finite(ReadOperand(s, kc, c, lane))))
+            if ((active & LaneBit(lane)) &&
+                !Float32::ValidTernary(fn, ReadOperand(s, ka, i.a, lane),
+                                       ReadOperand(s, kb, i.b, lane), ReadOperand(s, kc, c, lane),
+                                       mode))
                 return Status::UndefinedInput;
         }
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))
                 s.SetVector(i.dst, lane,
-                            Float32::Fma(ReadOperand(s, ka, i.a, lane),
+                            Float32::EvaluateTernary(fn, ReadOperand(s, ka, i.a, lane),
                                          ReadOperand(s, kb, i.b, lane), ReadOperand(s, kc, c, lane),
                                          mode));
         return next();
@@ -1175,7 +1177,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
-                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::PackF16Rtz))
+                            (fp_compare ? 31u : static_cast<Word>(Float32::Function::OffsetI4ToF32))
                       : (!compare && !valid_alu)) ||
             (compare && (i.imm & 224u)) || (!vector && compare && (i.imm & 16u)) ||
             (quad_mask && (i.b != 0 || kb != OperandKind::Immediate)) ||
@@ -1285,13 +1287,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (floating) {
             const auto f = static_cast<Float32::Function>(i.imm & 255u);
             const Word mode = static_cast<Word>(i.imm >> 12);
-            if (!Float32::IsConversion(f)) {
-                for (unsigned lane = 0; lane < Width; ++lane) {
-                    if ((active & LaneBit(lane)) && (!Float32::Finite(read(ka, i.a, lane)) ||
-                                                     !Float32::Finite(read(kb, i.b, lane)))) {
-                        return Status::UndefinedInput;
-                    }
-                }
+            for (unsigned lane = 0; lane < Width; ++lane) {
+                if ((active & LaneBit(lane)) &&
+                    !Float32::ValidOperands(f, read(ka, i.a, lane), read(kb, i.b, lane), mode))
+                    return Status::UndefinedInput;
             }
             for (unsigned lane = 0; lane < Width; ++lane) {
                 if (active & LaneBit(lane)) {
