@@ -323,10 +323,10 @@ static void TestInterleavedPollingWorkgroups() {
     constexpr auto I=OperandKind::Immediate;
     constexpr auto V=OperandKind::Vector;
     const Instruction code[]={
-        {Op::ScalarCompare,0,4,producer,CompareControl(0,false,false,S,I)},
+        {Op::ScalarCompare,0,4,producer,CompareControl(2,false,false,S,I)},
         {Op::BranchScc,0,0,0,7},
         {Op::BufferRead32,1,0,0,BufferAddress::NoVector},
-        {Op::VectorCompare,0,1,1,CompareControl(0,false,false,V,I)},
+        {Op::VectorCompare,0,1,1,CompareControl(2,false,false,V,I)},
         {Op::BranchVccZero,0,0,0,2},
         {Op::BufferAtomic32,1,0,0,BufferAddress::NoVector|4u|
             (Word(AtomicFunction::Add)<<13)},
