@@ -334,6 +334,10 @@ inline bool SkipsInvocationEffects(Op op) {
     case Op::VMove:
     case Op::LaneId:
     case Op::VectorAlu:
+    case Op::VectorMaskAlu:
+    case Op::VectorQuadSad:
+    case Op::Half16Alu:
+    case Op::MixedFloatAlu:
     case Op::VectorCompare:
     case Op::FloatAlu:
     case Op::FloatCompare:
