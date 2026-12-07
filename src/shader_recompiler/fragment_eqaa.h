@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <utility>
 #include "shader_recompiler/fragment_merger.h"
 
 namespace Shader::Fragment {
@@ -174,5 +175,365 @@ struct EqaaPixel {
         return true;
     }
 };
+
+// Physical color planes have independent FMASK mappings. Depth and
+// stencil share the explicitly supplied anchor mapping. This adapter
+// keeps guest layout transport separate from the ordered shader merger.
+// There is no synthesized FMASK allocation or eviction policy.
+struct EqaaColorPlane {
+    Raw slots{};
+    std::vector<EqaaMap> maps;
+    std::vector<RawColor> storage;
+    bool operator==(const EqaaColorPlane&) const = default;
+};
+
+struct EqaaDepthPlane {
+    Raw slots{};
+    std::vector<EqaaMap> maps;
+    std::vector<EqaaAnchor> storage;
+    bool operator==(const EqaaDepthPlane&) const = default;
+};
+
+struct EqaaFrame {
+    Raw width{}, height{}, coverage{};
+    std::array<EqaaColorPlane, TargetCount> colors;
+    EqaaDepthPlane depth;
+
+    static constexpr Raw MaxLogicalSamples = 4194304;
+
+    bool operator==(const EqaaFrame&) const = default;
+
+    std::optional<Raw> Pixels() const {
+        if (!width || !height || !coverage || coverage > 16 ||
+            (coverage & (coverage - 1u)))
+            return std::nullopt;
+        const auto count = std::uint64_t{width} * height;
+        if (count > MaxLogicalSamples / coverage)
+            return std::nullopt;
+        return static_cast<Raw>(count);
+    }
+
+    static bool CountValid(Raw slots, Raw coverage) {
+        return slots && slots <= coverage && !(slots & (slots - 1));
+    }
+
+    template <typename Plane>
+    bool PlaneValid(const Plane& plane, Raw pixels, bool enabled) const {
+        if (!enabled)
+            return !plane.slots && plane.maps.empty() && plane.storage.empty();
+        return CountValid(plane.slots, coverage) && plane.maps.size() == pixels &&
+               plane.storage.size() == std::uint64_t{pixels} * plane.slots &&
+               std::ranges::all_of(plane.maps, [&](const EqaaMap& map) {
+                   return ValidEqaaMap(map, coverage, plane.slots);
+               });
+    }
+
+    static bool DepthEnabled(const MergerState& state) {
+        return state.depth_test || state.depth_write || state.depth_bounds || state.stencil_test;
+    }
+
+    bool Valid(const MergerState& state) const {
+        const auto pixels = Pixels();
+        if (!pixels || !ValidState(state) || !PlaneValid(depth, *pixels, DepthEnabled(state)))
+            return false;
+        for (Raw target = 0; target < TargetCount; ++target) {
+            const auto format = state.targets[target].format;
+            if (!PlaneValid(colors[target], *pixels, format != ColorFormat::None))
+                return false;
+            for (const auto& value : colors[target].storage)
+                for (Raw c = 0; c < 4; ++c)
+                    if (value[c] > ColorComponentMask(format, c))
+                        return false;
+        }
+        for (const auto& anchor : depth.storage) {
+            SampleState value{};
+            value.depth = anchor.depth;
+            value.stencil = anchor.stencil;
+            if (state.depth_format == DepthFormat::Unorm16 && anchor.depth > 65535u)
+                return false;
+            if (state.depth_format == DepthFormat::Float32 &&
+                !std::isfinite(DecodeDepth(state.depth_format, anchor.depth)))
+                return false;
+        }
+        return true;
+    }
+
+    // The restricted replay contract requires a defined prior color/depth
+    // value for every logical coverage ID. Undefined FMASK entries need a
+    // separate allocation profile rather than an invented clear value.
+    std::optional<std::vector<SampleState>> Expand(const MergerState& state) const {
+        if (!Valid(state))
+            return std::nullopt;
+        const Raw pixels = *Pixels();
+        std::vector<SampleState> logical(std::size_t{pixels} * coverage);
+        for (Raw pixel = 0; pixel < pixels; ++pixel) {
+            for (Raw sample = 0; sample < coverage; ++sample) {
+                auto& value = logical[std::size_t{pixel} * coverage + sample];
+                if (depth.slots) {
+                    const Raw slot = depth.maps[pixel][sample];
+                    if (slot == UndefinedEqaaSlot)
+                        return std::nullopt;
+                    const auto& anchor = depth.storage[std::size_t{pixel} * depth.slots + slot];
+                    value.depth = anchor.depth;
+                    value.stencil = anchor.stencil;
+                }
+                for (Raw target = 0; target < TargetCount; ++target) {
+                    const auto& plane = colors[target];
+                    if (!plane.slots)
+                        continue;
+                    const Raw slot = plane.maps[pixel][sample];
+                    if (slot == UndefinedEqaaSlot)
+                        return std::nullopt;
+                    value.colors[target] =
+                        plane.storage[std::size_t{pixel} * plane.slots + slot];
+                }
+                if (!ValidSample(state, value))
+                    return std::nullopt;
+            }
+        }
+        return logical;
+    }
+};
+
+// Reassign only the pixels for which a captured map changed. All other
+// mappings remain unchanged. A map update applies after its event epoch;
+// its target/plane identity and pixel are explicit and independently
+// validated. TargetCount denotes the shared depth/stencil anchor plane.
+struct EqaaMapUpdate {
+    Raw pixel{}, target{};
+    EqaaMap next{};
+};
+
+struct EqaaEpoch {
+    std::size_t first_event{}, event_count{};
+    std::span<const EqaaMapUpdate> updates;
+};
+
+enum class EqaaReplayStatus {
+    Success,
+    InvalidFrame,
+    InvalidEpoch,
+    InvalidMap,
+    MergeFailed,
+    ConflictingSlots,
+    CapacityExceeded,
+};
+
+struct EqaaReplayResult {
+    EqaaReplayStatus status = EqaaReplayStatus::Success;
+    std::uint64_t passed{};
+    std::size_t epochs{}, events{};
+};
+
+inline constexpr std::uint64_t MaxEqaaReplayBytes = 512ull * 1024 * 1024;
+
+// Preflight memory and work before allocating a draw-private frame.
+// The caller can choose a lower limit, but never exceed the hard bound.
+inline bool EqaaReplayFits(const EqaaFrame& frame, std::uint64_t limit = MaxEqaaReplayBytes) {
+    const auto pixels = frame.Pixels();
+    if (!pixels)
+        return false;
+    limit = std::min(limit, MaxEqaaReplayBytes);
+    const auto consume = [&](std::uint64_t count, std::uint64_t element,
+                             std::uint64_t copies) {
+        if (count > limit / element / copies)
+            return false;
+        limit -= count * element * copies;
+        return true;
+    };
+    // Expanded logical frame and a backend transactional scratch copy.
+    if (!consume(std::uint64_t{*pixels} * frame.coverage, sizeof(SampleState), 2))
+        return false;
+    if (!consume(frame.depth.maps.size(), sizeof(EqaaMap), 2) ||
+        !consume(frame.depth.storage.size(), sizeof(EqaaAnchor), 2))
+        return false;
+    for (const auto& plane : frame.colors)
+        if (!consume(plane.maps.size(), sizeof(EqaaMap), 2) ||
+            !consume(plane.storage.size(), sizeof(RawColor), 2))
+            return false;
+    return true;
+}
+
+inline bool ApplyEqaaMapUpdates(EqaaFrame& frame, std::span<const EqaaMapUpdate> updates) {
+    const auto pixels = frame.Pixels();
+    if (!pixels)
+        return false;
+    // Reject duplicate updates, including two identical updates. A
+    // captured epoch is a single complete observation of its mappings.
+    std::vector<std::pair<Raw, Raw>> touched;
+    touched.reserve(updates.size());
+    for (const auto& update : updates) {
+        if (update.pixel >= *pixels || update.target > TargetCount)
+            return false;
+        const Raw slots = update.target == TargetCount ? frame.depth.slots
+                                                       : frame.colors[update.target].slots;
+        if (!slots || !ValidEqaaMap(update.next, frame.coverage, slots))
+            return false;
+        for (Raw c = 0; c < frame.coverage; ++c)
+            if (update.next[c] == UndefinedEqaaSlot)
+                return false;
+        touched.emplace_back(update.target, update.pixel);
+    }
+    std::ranges::sort(touched);
+    if (std::adjacent_find(touched.begin(), touched.end()) != touched.end())
+        return false;
+    for (const auto& update : updates) {
+        if (update.target == TargetCount)
+            frame.depth.maps[update.pixel] = update.next;
+        else
+            frame.colors[update.target].maps[update.pixel] = update.next;
+    }
+    return true;
+}
+
+// Compact logical coverage states according to the next observed mapping.
+// Multiple coverage samples may refer to the same physical slot only if
+// all their resulting values agree, including untouched coverage samples.
+// Retain bytes of unused slots and reject contradictions transactionally.
+inline bool CompactEqaaFrame(EqaaFrame& frame, std::span<const SampleState> logical,
+                             const MergerState& state) {
+    const auto pixels = frame.Pixels();
+    if (!pixels || logical.size() != std::uint64_t{*pixels} * frame.coverage ||
+        !frame.Valid(state))
+        return false;
+    auto next = frame;
+    for (Raw pixel = 0; pixel < *pixels; ++pixel) {
+        std::array<std::optional<EqaaAnchor>, 16> anchors{};
+        std::array<std::array<std::optional<RawColor>, 16>, TargetCount> fragments{};
+        for (Raw sample = 0; sample < frame.coverage; ++sample) {
+            const auto& value = logical[std::size_t{pixel} * frame.coverage + sample];
+            if (!ValidSample(state, value))
+                return false;
+            if (next.depth.slots) {
+                const Raw slot = next.depth.maps[pixel][sample];
+                const EqaaAnchor anchor{value.depth, value.stencil};
+                if (slot == UndefinedEqaaSlot || (anchors[slot] && *anchors[slot] != anchor))
+                    return false;
+                anchors[slot] = anchor;
+            }
+            for (Raw target = 0; target < TargetCount; ++target) {
+                const auto& plane = next.colors[target];
+                if (!plane.slots)
+                    continue;
+                const Raw slot = plane.maps[pixel][sample];
+                if (slot == UndefinedEqaaSlot ||
+                    (fragments[target][slot] && *fragments[target][slot] != value.colors[target]))
+                    return false;
+                fragments[target][slot] = value.colors[target];
+            }
+        }
+        for (Raw slot = 0; slot < next.depth.slots; ++slot)
+            if (anchors[slot])
+                next.depth.storage[std::size_t{pixel} * next.depth.slots + slot] = *anchors[slot];
+        for (Raw target = 0; target < TargetCount; ++target) {
+            auto& plane = next.colors[target];
+            for (Raw slot = 0; slot < plane.slots; ++slot)
+                if (fragments[target][slot])
+                    plane.storage[std::size_t{pixel} * plane.slots + slot] = *fragments[target][slot];
+        }
+    }
+    frame = std::move(next);
+    return true;
+}
+
+// Execute the established ordered merger on logical coverage samples.
+// Every epoch ends at an explicitly supplied mapping observation. This
+// supports unequal depth/color slot counts without interpreting a coverage
+// sample as a Vulkan attachment sample. A failed late epoch leaves the
+// entire physical frame and all its mappings unchanged.
+template <typename Merge>
+EqaaReplayResult ReplayEqaa(const MergerState& state, EqaaFrame& frame,
+                            std::span<const OrderedSampleEvent> events,
+                            std::span<const EqaaEpoch> epochs, Merge&& merge,
+                            std::uint64_t max_bytes = MaxEqaaReplayBytes) {
+    const auto pixels = frame.Pixels();
+    if (!pixels || !frame.Valid(state) || state.schedule != Schedule::Late)
+        return {EqaaReplayStatus::InvalidFrame};
+    if (!EqaaReplayFits(frame, max_bytes) || events.size() > EqaaFrame::MaxLogicalSamples ||
+        epochs.size() > EqaaFrame::MaxLogicalSamples)
+        return {EqaaReplayStatus::CapacityExceeded};
+    std::size_t cursor = 0;
+    std::uint64_t last = 0;
+    bool first = true;
+    const auto logical_count = std::uint64_t{*pixels} * frame.coverage;
+    for (const auto& epoch : epochs) {
+        if (epoch.first_event != cursor || epoch.event_count > events.size() - cursor ||
+            (!epoch.event_count && epoch.updates.empty()) ||
+            epoch.updates.size() > std::uint64_t{*pixels} * (TargetCount + 1))
+            return {EqaaReplayStatus::InvalidEpoch};
+        for (const auto& event : events.subspan(cursor, epoch.event_count)) {
+            if ((!first && event.ordinal <= last) || event.sample >= logical_count)
+                return {EqaaReplayStatus::InvalidEpoch};
+            first = false;
+            last = event.ordinal;
+        }
+        cursor += epoch.event_count;
+    }
+    if (cursor != events.size())
+        return {EqaaReplayStatus::InvalidEpoch};
+    auto next = frame;
+    auto logical = next.Expand(state);
+    if (!logical)
+        return {EqaaReplayStatus::InvalidFrame};
+    EqaaReplayResult result;
+    for (const auto& epoch : epochs) {
+        if (epoch.event_count) {
+            const auto merged = merge(state, std::span<SampleState>{*logical},
+                                       events.subspan(epoch.first_event, epoch.event_count));
+            if (merged.status != MergeStatus::Success || merged.passed > epoch.event_count)
+                return {EqaaReplayStatus::MergeFailed};
+            result.passed += merged.passed;
+        }
+        if (!ApplyEqaaMapUpdates(next, epoch.updates))
+            return {EqaaReplayStatus::InvalidMap};
+        if (!CompactEqaaFrame(next, *logical, state))
+            return {EqaaReplayStatus::ConflictingSlots};
+        ++result.epochs;
+        result.events += epoch.event_count;
+    }
+    frame = std::move(next);
+    return result;
+}
+
+inline EqaaReplayResult ReplayEqaaCpu(const MergerState& state, EqaaFrame& frame,
+                                      std::span<const OrderedSampleEvent> events,
+                                      std::span<const EqaaEpoch> epochs) {
+    return ReplayEqaa(state, frame, events, epochs, MergeLateBatch);
+}
+
+// Resolve a physical plane with coverage weights. Unreferenced fragments
+// never contribute; equal fragment IDs are intentionally counted multiple
+// times. Integer render targets cannot use an averaging resolve.
+inline std::optional<std::vector<RawColor>> ResolveEqaaPlane(
+    const EqaaFrame& frame, Raw target, ColorFormat format) {
+    const auto pixels = frame.Pixels();
+    if (!pixels || target >= TargetCount || format == ColorFormat::None ||
+        !ValidColorFormat(format) || IntegerColor(format) ||
+        !frame.PlaneValid(frame.colors[target], *pixels, true))
+        return std::nullopt;
+    const auto& plane = frame.colors[target];
+    std::vector<RawColor> result(*pixels);
+    for (Raw pixel = 0; pixel < *pixels; ++pixel) {
+        std::array<double, 4> total{};
+        for (Raw sample = 0; sample < frame.coverage; ++sample) {
+            const Raw slot = plane.maps[pixel][sample];
+            if (slot == UndefinedEqaaSlot)
+                return std::nullopt;
+            const auto& value = plane.storage[std::size_t{pixel} * plane.slots + slot];
+            for (Raw component = 0; component < 4; ++component) {
+                if (value[component] > ColorComponentMask(format, component))
+                    return std::nullopt;
+                const float decoded = DecodeColor(format, value[component], component);
+                if (!std::isfinite(decoded))
+                    return std::nullopt;
+                total[component] += decoded;
+            }
+        }
+        for (Raw component = 0; component < 4; ++component)
+            result[pixel][component] = EncodeColor(format,
+                static_cast<float>(total[component] / frame.coverage), component);
+    }
+    return result;
+}
 
 } // namespace Shader::Fragment
