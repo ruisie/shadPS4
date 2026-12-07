@@ -393,6 +393,148 @@ struct EqaaFrame {
     }
 };
 
+// Transport canonical physical planes through explicitly pitched word
+// buffers. This does not interpret a tiled texture or infer FMASK; a
+// cache/download adapter supplies the observed physical slot layout.
+// Each color slot has four raw component words. Each depth/stencil slot
+// has one raw depth word and one stencil word.
+struct EqaaPlaneTransfer {
+    Raw width{}, height{}, slots{}, components{};
+    std::size_t row_pitch{}, pixel_stride{}, slot_stride{};
+
+    std::optional<std::size_t> RequiredWords() const {
+        if (!width || !height || !slots || slots > 16 ||
+            (slots & (slots - 1)) || (components != 2 && components != 4) ||
+            slot_stride < components)
+            return std::nullopt;
+        constexpr auto max = std::numeric_limits<std::size_t>::max();
+        if (slots - 1 > (max - components) / slot_stride)
+            return std::nullopt;
+        const auto pixel_words = (slots - 1) * slot_stride + components;
+        if (pixel_stride < pixel_words ||
+            width - 1 > (max - pixel_words) / pixel_stride)
+            return std::nullopt;
+        const auto row_words = (width - 1) * pixel_stride + pixel_words;
+        if (row_pitch < row_words || height - 1 > (max - row_words) / row_pitch)
+            return std::nullopt;
+        if (std::uint64_t{width} * height > EqaaFrame::MaxLogicalSamples / slots)
+            return std::nullopt;
+        return (height - 1) * row_pitch + row_words;
+    }
+
+    std::size_t Offset(Raw x, Raw y, Raw slot) const {
+        return std::size_t{y} * row_pitch + std::size_t{x} * pixel_stride +
+               std::size_t{slot} * slot_stride;
+    }
+
+    std::size_t SlotCount() const {
+        return std::size_t{width} * height * slots;
+    }
+};
+
+template <typename Value, typename Decode>
+std::optional<std::vector<Value>> DecodeEqaaPlane(
+    const EqaaPlaneTransfer& transfer, std::span<const Raw> words, Decode&& decode) {
+    const auto required = transfer.RequiredWords();
+    if (!required || *required > words.size())
+        return std::nullopt;
+    std::vector<Value> result;
+    result.reserve(transfer.SlotCount());
+    for (Raw y = 0; y < transfer.height; ++y)
+        for (Raw x = 0; x < transfer.width; ++x)
+            for (Raw slot = 0; slot < transfer.slots; ++slot) {
+                const auto value = decode(words.subspan(transfer.Offset(x,y,slot),
+                                                         transfer.components));
+                if (!value)
+                    return std::nullopt;
+                result.push_back(*value);
+            }
+    return result;
+}
+
+inline std::optional<std::vector<RawColor>> ImportEqaaColor(
+    const EqaaPlaneTransfer& transfer, std::span<const Raw> words, ColorFormat format) {
+    if (transfer.components != 4 || format == ColorFormat::None || !ValidColorFormat(format))
+        return std::nullopt;
+    return DecodeEqaaPlane<RawColor>(transfer, words,
+        [format](std::span<const Raw> slot) -> std::optional<RawColor> {
+            RawColor result{};
+            for (Raw c = 0; c < 4; ++c) {
+                if (slot[c] > ColorComponentMask(format,c))
+                    return std::nullopt;
+                result[c] = slot[c];
+            }
+            return result;
+        });
+}
+
+inline std::optional<std::vector<EqaaAnchor>> ImportEqaaDepth(
+    const EqaaPlaneTransfer& transfer, std::span<const Raw> words, DepthFormat format) {
+    if (transfer.components != 2 || format > DepthFormat::Float32)
+        return std::nullopt;
+    return DecodeEqaaPlane<EqaaAnchor>(transfer, words,
+        [format](std::span<const Raw> slot) -> std::optional<EqaaAnchor> {
+            if (slot[1] > 255u || (format == DepthFormat::Unorm16 && slot[0] > 65535u) ||
+                (format == DepthFormat::Float32 && !std::isfinite(DecodeDepth(format,slot[0]))))
+                return std::nullopt;
+            return EqaaAnchor{slot[0],static_cast<std::uint8_t>(slot[1])};
+        });
+}
+
+// Validate every slot before touching the caller's transfer buffer. Padding
+// and unmapped words are preserved; malformed late slots cannot result in
+// partial uploads. Source data is staged separately to permit aliasing.
+template <typename Value, typename Encode>
+bool EncodeEqaaPlane(const EqaaPlaneTransfer& transfer, std::span<const Value> values,
+                     std::span<Raw> words, Encode&& encode) {
+    const auto required = transfer.RequiredWords();
+    if (!required || *required > words.size() || values.size() != transfer.SlotCount())
+        return false;
+    std::vector<std::array<Raw,4>> staged;
+    staged.reserve(values.size());
+    for (const auto& value : values) {
+        const auto encoded = encode(value);
+        if (!encoded)
+            return false;
+        staged.push_back(*encoded);
+    }
+    std::size_t index = 0;
+    for (Raw y = 0; y < transfer.height; ++y)
+        for (Raw x = 0; x < transfer.width; ++x)
+            for (Raw slot = 0; slot < transfer.slots; ++slot) {
+                const auto offset = transfer.Offset(x,y,slot);
+                std::ranges::copy(std::span{staged[index++]}.first(transfer.components),
+                                  words.begin() + offset);
+            }
+    return true;
+}
+
+inline bool ExportEqaaColor(const EqaaPlaneTransfer& transfer, std::span<const RawColor> values,
+                            std::span<Raw> words, ColorFormat format) {
+    if (transfer.components != 4 || format == ColorFormat::None || !ValidColorFormat(format))
+        return false;
+    return EncodeEqaaPlane(transfer, values, words,
+        [format](const RawColor& value) -> std::optional<std::array<Raw,4>> {
+            for (Raw c = 0; c < 4; ++c)
+                if (value[c] > ColorComponentMask(format,c))
+                    return std::nullopt;
+            return value;
+        });
+}
+
+inline bool ExportEqaaDepth(const EqaaPlaneTransfer& transfer, std::span<const EqaaAnchor> values,
+                            std::span<Raw> words, DepthFormat format) {
+    if (transfer.components != 2 || format > DepthFormat::Float32)
+        return false;
+    return EncodeEqaaPlane(transfer, values, words,
+        [format](const EqaaAnchor& value) -> std::optional<std::array<Raw,4>> {
+            if ((format == DepthFormat::Unorm16 && value.depth > 65535u) ||
+                (format == DepthFormat::Float32 && !std::isfinite(DecodeDepth(format,value.depth))))
+                return std::nullopt;
+            return std::array<Raw,4>{value.depth,value.stencil,0,0};
+        });
+}
+
 // Reassign only the pixels for which a captured map changed. All other
 // mappings remain unchanged. A map update applies after its event epoch;
 // its target/plane identity and pixel are explicit and independently
@@ -466,7 +608,9 @@ inline bool ApplyEqaaMapUpdates(EqaaFrame& frame, std::span<const EqaaMapUpdate>
             return false;
         const Raw slots = update.target == TargetCount ? frame.depth.slots
                                                        : frame.colors[update.target].slots;
-        if (!slots || !ValidEqaaMap(update.next, frame.coverage, slots))
+        const auto& maps = update.target == TargetCount ? frame.depth.maps
+                                                        : frame.colors[update.target].maps;
+        if (maps.size() != *pixels || !slots || !ValidEqaaMap(update.next, frame.coverage, slots))
             return false;
         for (Raw c = 0; c < frame.coverage; ++c)
             if (update.next[c] == UndefinedEqaaSlot)
