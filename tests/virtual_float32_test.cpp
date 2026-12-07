@@ -203,7 +203,61 @@ static void TestExtended64() {
     }
 }
 
+static void TestDivisionAndModifiers() {
+    constexpr Word one = 0x3f800000u, two = 0x40000000u, four = 0x40800000u;
+    constexpr Word half = 0x3f000000u;
+    assert(Divide(one, two, 12) == half);
+    assert(Divide(one | Sign, two, 12) == (half | Sign));
+    assert(Divide(one, Sign, 12) == (Infinity | Sign));
+    assert(Divide(Sign, one, 12) == Sign);
+    assert(Sqrt(four, 12) == two);
+    assert(Sqrt(Sign, 12) == Sign);
+    assert(Sqrt(Infinity, 12) == Infinity);
+    assert(EvalApproximation(Function::ReciprocalSqrt, four, 12) == half);
+    assert(EvalApproximation(Function::Reciprocal, Infinity, 12) == 0);
+    assert(!ApproximationAdmissible(Function::Sqrt, one | Sign, 12));
+    assert(!ApproximationAdmissible(Function::Reciprocal, 0x7fc00000u, 12));
+    assert(DivisionScale(one, one, two)->value == one);
+    assert(!DivisionScale(one, two, four));
+    assert(!DivisionScale(one, 1, one));
+    assert(DivisionFixup(half, two | Sign, one) == (half | Sign));
+    assert(DivisionFixup(0, Sign, one) == (Infinity | Sign));
+    assert(!DivisionFixup(0, 0, 0));
+    assert(!DivisionFixup(0, Infinity, Infinity));
+    assert(Divide(one, 0x40400000u, 12) == 0x3eaaaaabu);
+    assert(Divide(one, 0x40400000u, 13) == 0x3eaaaaabu);
+    assert(Divide(one, 0x40400000u, 15) == 0x3eaaaaaau);
+    std::mt19937 rng(424242);
+    for (unsigned i = 0; i < 250000; ++i) {
+        const Word a = rng(), b = rng();
+        if (!Finite(a) || !Finite(b)) continue;
+        const volatile float x = std::bit_cast<float>(a);
+        const volatile float y = std::bit_cast<float>(b);
+        if (y != 0.f) {
+            const volatile float z = x / y;
+            assert(Divide(a,b,12) == std::bit_cast<Word>(static_cast<float>(z)));
+        }
+        const Word positive = a & ~Sign;
+        const float z = std::sqrt(std::bit_cast<float>(positive));
+        assert(Sqrt(positive,12) == std::bit_cast<Word>(z));
+    }
+    namespace D = Shader::Virtual::Float64;
+    constexpr D::Bits d_one = 0x3ff0000000000000ull;
+    constexpr D::Bits d_two = 0x4000000000000000ull;
+    assert(D::ModifyInput(d_one | D::Sign,1) == d_one);
+    assert(D::ModifyInput(d_one,2) == (d_one | D::Sign));
+    assert(D::ModifyInput(d_one | D::Sign,3) == (d_one | D::Sign));
+    assert(D::ModifyOutput(d_one,1,12) == d_two);
+    assert(D::ModifyOutput(d_two,3,12) == d_one);
+    assert(D::ModifyOutput(d_two,4,12) == d_one);
+    assert(D::ModifyOutput(d_one | D::Sign,4,12) == 0);
+    assert(!D::ValidModifiers(D::Function::Ldexp,4));
+    assert(!D::ValidModifiers(D::Function::FrexpExponent,64));
+    assert(D::ValidModifiers(D::Function::Add,127));
+}
+
 int main() {
+    TestDivisionAndModifiers();
     TestBinary64();
     TestExtended32();
     TestExtended64();
