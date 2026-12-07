@@ -845,6 +845,7 @@ inline constexpr Word ImageArrayView = 1u << 18;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
 inline constexpr Word ImageGather = 1u << 22;
+inline constexpr Word ImageDepthCompare = 1u << 23;
 
 struct Instruction {
     Op op;
