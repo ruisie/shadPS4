@@ -2934,6 +2934,169 @@ static unsigned TestExtendedAlu(Device& device, Vulkan::VirtualWaveReference& vm
     return checks;
 }
 
+static unsigned TestPackedIntegerAndDivision(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using P = PackedInteger16;
+    using K = OperandKind;
+    constexpr Word budgets[] = {1,3,16};
+    constexpr Mask active = LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+    constexpr Word sentinel=0xbad0bad0u;
+    struct PackedCase {
+        P fn;
+        Word a,b,c,result;
+        bool clamp;
+    };
+    constexpr PackedCase cases[] = {
+        {P::MadS,0xfffe0002u,0x00030004u,0x00010001u,0xfffb0009u,false},
+        {P::MulU,0xffff0004u,0x00020003u,0,0xfffe000cu,false},
+        {P::AddS,0x7fff8000u,0x0001ffffu,0,0x80007fffu,false},
+        {P::AddS,0x7fff8000u,0x0001ffffu,0,0x7fff8000u,true},
+        {P::SubS,0x80007fffu,0x0001ffffu,0,0x80007fffu,true},
+        {P::Shl,0x0010000fu,0x12340001u,0,0x12348000u,false},
+        {P::Shr,0x000f0001u,0x8000ffffu,0,0x00017fffu,false},
+        {P::Sar,0x000f0001u,0x8000fffeu,0,0xffffffffu,false},
+        {P::MaxS,0xffff8000u,0x00017fffu,0,0x00017fffu,false},
+        {P::MinS,0xffff8000u,0x00017fffu,0,0xffff8000u,false},
+        {P::MadU,0xffff0002u,0x00020003u,0x00010004u,0xffff000au,true},
+        {P::AddU,0xffff0002u,0x00010003u,0,0xffff0005u,true},
+        {P::SubU,0x00010000u,0x00000001u,0,0x0001ffffu,false},
+        {P::MaxU,0xffff0002u,0x00010003u,0,0xffff0003u,false},
+        {P::MinU,0xffff0002u,0x00010003u,0,0x00010002u,false},
+    };
+    unsigned checks=0;
+    for(const auto& test:cases) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=active;
+        const bool ternary=PackedIntegerTernary(test.fn);
+        const Word flags=Word(test.fn)|(Word(K::Vector)<<4)|(Word(K::Vector)<<6)|
+            (ternary?(Word(K::Vector)<<8)|(7u<<13):(3u<<13))|
+            (Word(test.clamp)<<16);
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,(active&LaneBit(lane))?test.a:sentinel);
+            if(active&LaneBit(lane)) {
+                wave.SetVector(1,lane,test.b);
+                if(ternary) wave.SetVector(2,lane,test.c);
+            }
+        }
+        const Instruction code[]={
+            {Op::PackedInteger16Alu,0,0,1,Mask{flags}|(Mask{ternary?2u:0u}<<32)},
+            {Op::Halt}
+        };
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word lane=0;lane<64;++lane)
+            assert(wave.vgpr[0][lane]==((active&LaneBit(lane))?test.result:sentinel));
+    }
+    // Cross-half selection and scalar broadcast use independent source selectors.
+    for(bool invalid:{false,true}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=active;
+        wave.SetScalar(3,0x00050007u);
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane))
+                wave.SetVector(1,lane,invalid&&lane==63?0x00010001u:0x00100020u);
+        }
+        const Word flags=Word(P::SubU)|(Word(K::Vector)<<4)|(Word(K::Scalar)<<6)|
+                         (1u<<10)|(1u<<14)|(1u<<16);
+        const Instruction code[]={{Op::PackedInteger16Alu,0,1,3,flags},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,
+                        invalid?Status::UndefinedInput:Status::Halted);
+        for(Word lane=0;lane<64;++lane)
+            assert(wave.vgpr[0][lane]==(!invalid&&(active&LaneBit(lane))?0x001b0009u:sentinel));
+    }
+    using D=Float32::DivisionFunction;
+    struct DivisionCase {
+        D fn;
+        Word a,b,c,result;
+    };
+    constexpr DivisionCase divs[]={
+        {D::Scale,0x3f800000u,0x3f800000u,0x40000000u,0x3f800000u},
+        {D::Fmas,0x3f800000u,0x40000000u,0x3f800000u,0x40400000u},
+        {D::Fixup,0x3f000000u,0xc0000000u,0x3f800000u,0xbf000000u},
+        {D::Fixup,0,0x80000000u,0x3f800000u,0xff800000u},
+    };
+    for(const auto& test:divs) {
+        for(bool invalid:{false,true}) {
+            WorkgroupState group(64,0);
+            auto& wave=group.Waves()[0];
+            wave.exec=active;
+            wave.vcc=0;
+            wave.vcc_defined=3;
+            for(Word lane=0;lane<64;++lane) {
+                wave.SetVector(0,lane,sentinel);
+                if(active&LaneBit(lane)) {
+                    wave.SetVector(1,lane,invalid&&lane==63?0x7fc00000u:test.a);
+                    wave.SetVector(2,lane,test.b);
+                    wave.SetVector(3,lane,test.c);
+                }
+            }
+            const Word flags=42u|(12u<<6)|(Word(test.fn)<<10);
+            const Instruction code[]={
+                {Op::Float32Divide,0,1,2,Mask{3}|(Mask{flags}<<32)},{Op::Halt}};
+            checks+=Compare(device,vm,64,code,group,budgets,
+                            invalid?Status::UndefinedInput:Status::Halted);
+            for(Word lane=0;lane<64;++lane)
+                assert(wave.vgpr[0][lane]==(!invalid&&(active&LaneBit(lane))?test.result:sentinel));
+        }
+    }
+    using F=Float32::Function;
+    for(auto fn:{F::Reciprocal,F::Sqrt,F::ReciprocalSqrt}) {
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=active;
+        for(Word lane=0;lane<64;++lane) {
+            wave.SetVector(0,lane,sentinel);
+            if(active&LaneBit(lane))wave.SetVector(1,lane,0x40800000u);
+        }
+        const Word result=fn==F::Reciprocal?0x3e800000u:fn==F::Sqrt?0x40000000u:0x3f000000u;
+        const Instruction code[]={
+            {Op::FloatAlu,0,1,0,Word(fn)|(Word(K::Vector)<<8)|(12u<<12)},{Op::Halt}};
+        checks+=Compare(device,vm,64,code,group,budgets,Status::Halted);
+        for(Word lane=0;lane<64;++lane)
+            assert(wave.vgpr[0][lane]==((active&LaneBit(lane))?result:sentinel));
+    }
+    return checks;
+}
+
+static void TestIntegerMerger(Device& device,Vulkan::VirtualFragmentMerger& gpu) {
+    namespace F=Shader::Fragment;
+    using C=F::ColorFormat;
+    F::MergerState state;
+    constexpr C formats[]={C::Uint8,C::Sint8,C::Uint16,C::Sint16,C::Uint32,C::Sint32};
+    for(Word t=0;t<6;++t) {
+        state.targets[t].format=formats[t];
+        state.targets[t].write_mask=13;
+    }
+    std::vector<F::SampleState> initial(129);
+    std::vector<F::OrderedSampleEvent> events;
+    for(Word i=0;i<initial.size();++i) {
+        F::ShaderResult result;
+        result.integer_targets=63;
+        for(Word t=0;t<6;++t) {
+            result.written[t]=15;
+            initial[i].colors[t]={0,1,2,3};
+            const Word mask=F::ColorComponentMask(formats[t],0);
+            const Word value=t%2?0xffffffffu:mask;
+            result.integer_colors[t]={value,0,1,2};
+        }
+        result.integer_colors[4][2]=0x7fc00001u;
+        result.integer_colors[5][2]=0x80000000u;
+        events.push_back({i,i,{0.5f,i%5!=0,true},result});
+    }
+    auto expected=initial,actual=initial;
+    const auto ref=F::MergeLateBatch(state,expected,events);
+    const auto got=MergeGpu(device,gpu,state,actual,events);
+    assert(ref.status==F::MergeStatus::Success&&got.status==ref.status&&got.passed==ref.passed);
+    for(Word i=0;i<actual.size();++i)assert(actual[i].colors==expected[i].colors);
+    events.back().shader.integer_colors[3][3]=32768;
+    events.back().input.covered=true;
+    actual=initial;
+    const auto failed=MergeGpu(device,gpu,state,actual,events);
+    assert(failed.status==F::MergeStatus::InvalidExport);
+    for(Word i=0;i<actual.size();++i)assert(actual[i].colors==initial[i].colors);
+}
+
 int main(int argc, char** argv) {
     const bool dedicated_draw_kernel = argc == 13;
     const int attachment_argc = dedicated_draw_kernel ? 12 : argc;
@@ -2966,6 +3129,7 @@ int main(int argc, char** argv) {
     Vulkan::VirtualFragmentMerger gpu_merger;
     Check(gpu_merger.Initialize(device.device, vkGetDeviceProcAddr, device.props.limits, merger_spirv));
     TestMerger(device, gpu_merger);
+    TestIntegerMerger(device, gpu_merger);
     TestImageWrites(device, vm);
     unsigned checks = 0;
     const Instruction code[] = {
@@ -2986,6 +3150,7 @@ int main(int argc, char** argv) {
     }
     const Word short_budget[] = {1, 1, 4};
     checks += TestExtendedAlu(device, vm);
+    checks += TestPackedIntegerAndDivision(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
     checks += Compare(device, vm, 65, bad, fault, short_budget, Status::MemoryFault);
