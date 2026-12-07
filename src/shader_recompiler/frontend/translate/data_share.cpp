@@ -22,6 +22,22 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Sub, false);
     case Opcode::DS_SUB_U64:
         return DS_OP<IR::U64>(inst, AtomicOp::Sub, false);
+    case Opcode::DS_RSUB_U32:
+        return DS_OP(inst, AtomicOp::Rsub, false);
+    case Opcode::DS_RSUB_RTN_U32:
+        return DS_OP(inst, AtomicOp::Rsub, true);
+    case Opcode::DS_MSKOR_B32:
+        return DS_OP(inst, AtomicOp::MaskOr, false);
+    case Opcode::DS_MSKOR_RTN_B32:
+        return DS_OP(inst, AtomicOp::MaskOr, true);
+    case Opcode::DS_RSUB_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Rsub, false);
+    case Opcode::DS_RSUB_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Rsub, true);
+    case Opcode::DS_MSKOR_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::MaskOr, false);
+    case Opcode::DS_MSKOR_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::MaskOr, true);
     case Opcode::DS_INC_U32:
         return DS_OP(inst, AtomicOp::Inc, false);
     case Opcode::DS_INC_U64:
@@ -66,6 +82,14 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Swap, true);
     case Opcode::DS_WRXCHG_RTN_B64:
         return DS_OP<IR::U64>(inst, AtomicOp::Swap, true);
+    case Opcode::DS_WRXCHG2_RTN_B32:
+        return DS_EXCHANGE_PAIR(inst, false);
+    case Opcode::DS_WRXCHG2ST64_RTN_B32:
+        return DS_EXCHANGE_PAIR(inst, true);
+    case Opcode::DS_WRXCHG2_RTN_B64:
+        return DS_EXCHANGE_PAIR<IR::U64>(inst, false);
+    case Opcode::DS_WRXCHG2ST64_RTN_B64:
+        return DS_EXCHANGE_PAIR<IR::U64>(inst, true);
     case Opcode::DS_AND_B32:
         return DS_OP(inst, AtomicOp::And, false);
     case Opcode::DS_AND_B64:
@@ -240,6 +264,18 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
             return ir.SharedAtomicXor(addr_offset, data, is_gds);
         case AtomicOp::Sub:
             return ir.SharedAtomicISub(addr_offset, data, is_gds);
+        case AtomicOp::Rsub:
+            return ir.SharedAtomicRSub(addr_offset, data, is_gds);
+        case AtomicOp::MaskOr: {
+            const T replacement = [&] {
+                if constexpr (std::is_same_v<T, IR::U32>) {
+                    return GetSrc(inst.src[2]);
+                } else {
+                    return GetSrc64(inst.src[2]);
+                }
+            }();
+            return ir.SharedAtomicMaskOr(addr_offset, data, replacement, is_gds);
+        }
         case AtomicOp::Inc:
             return ir.SharedAtomicInc<T>(addr_offset, data, is_gds);
         case AtomicOp::Dec:
@@ -254,6 +290,38 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
         } else {
             SetDst64(inst.dst[0], original_val);
         }
+    }
+}
+
+template <typename T>
+void Translator::DS_EXCHANGE_PAIR(const GcnInst& inst, bool stride64) {
+    constexpr bool wide = std::is_same_v<T, IR::U64>;
+    const bool is_gds = inst.control.ds.gds;
+    const u32 stride = (wide ? 8 : 4) * (stride64 ? 64 : 1);
+    const IR::U32 base{GetSrc(inst.src[0])};
+    const IR::U32 addr0 = ir.IAdd(base, ir.Imm32(u32(inst.control.ds.offset0) * stride));
+    const IR::U32 addr1 = ir.IAdd(base, ir.Imm32(u32(inst.control.ds.offset1) * stride));
+    const auto get_value = [&](const InstOperand& operand) -> T {
+        if constexpr (wide) {
+            return GetSrc64(operand);
+        } else {
+            return GetSrc(operand);
+        }
+    };
+    // Read both operands before either returned word can overwrite a source
+    // register. Each address is an independently atomic exchange.
+    const T value0 = get_value(inst.src[1]);
+    const T value1 = get_value(inst.src[2]);
+    const T old0 = ir.SharedAtomicSwap(addr0, value0, is_gds);
+    const T old1 = ir.SharedAtomicSwap(addr1, value1, is_gds);
+    auto second = inst.dst[0];
+    second.code += wide ? 2 : 1;
+    if constexpr (wide) {
+        SetDst64(inst.dst[0], old0);
+        SetDst64(second, old1);
+    } else {
+        SetDst(inst.dst[0], old0);
+        SetDst(second, old1);
     }
 }
 
