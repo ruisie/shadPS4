@@ -643,6 +643,152 @@ static void CheckOverlappingImagePublication() {
     }
 }
 
+static void CheckConvertedCrossStageImages() {
+    using K=ResourceKind;
+    using View=R::DrawResourceAccesses::ImageView;
+    using Flat=FlatImageSnapshot;
+    using Layout=ImageSnapshotLayout;
+    constexpr Word uint32_format=(4u<<20u)|(4u<<26u);
+    constexpr Word rgba8_format=(10u<<20u)|(4u<<26u);
+    const View full{1,3,3,{0,3,0,2},true};
+    const View partial{1,3,3,{1,2,1,2},true};
+    const auto al=Layout::Create(4,4,2,Layout::Kind::Array2D,3);
+    const auto bl=Layout::Create(2,2,2,Layout::Kind::Array2D,2);
+    assert(al&&bl);
+    const auto descriptor=[](Word format,const View& view) {
+        return Flat::Descriptor{0x100u,format,3u|(3u<<14u),
+            (13u<<28u)|(2u<<16u)|(view.range.base_mip<<12u),2u,
+            view.range.base_layer|((view.range.base_layer+view.range.layer_count-1u)<<13u),0,0};
+    };
+    const auto da=descriptor(uint32_format,full);
+    const auto dc=descriptor(rgba8_format,partial);
+    const auto pair=[](const Flat::Descriptor& d,Word first,Word count,Word sgpr,bool write) {
+        std::array<Word,4> low{},high{};
+        std::copy_n(d.begin(),4,low.begin());std::copy_n(d.begin()+4,4,high.begin());
+        return std::array<Gpu::RawBinding,2>{{
+            {low,first,count,sgpr,write?K::ImageWriteLow:K::ImageLow},
+            {high,first,count,sgpr+4,write?K::ImageWriteHigh:K::ImageHigh},
+        }};
+    };
+    const auto ab=pair(da,0,al->words,0,true);
+    const auto cb=pair(dc,0,bl->words,0,false);
+    const auto ak=R::DrawExactCoherence::Image(ab[0],ab[1]);
+    const auto ck=R::DrawExactCoherence::Image(cb[0],cb[1]);
+    for(Word format:{10u<<20u,10u<<20u|1u<<26u,5u<<20u|7u<<26u,6u<<20u|7u<<26u}) {
+        const auto db=descriptor(format,partial);
+        const auto bb=pair(db,0,bl->words,0,true);
+        const auto bk=R::DrawExactCoherence::Image(bb[0],bb[1]);
+        const auto to_b=CoherentImageTransfer::Describe(uint32_format,format);
+        const auto from_b=CoherentImageTransfer::Describe(format,uint32_format);
+        const auto to_c=CoherentImageTransfer::Describe(uint32_format,rgba8_format);
+        assert(to_b&&from_b&&to_c);
+        const auto fill=[&](const Layout& layout,Word word1) {
+            const auto transfer=CoherentImageTransfer::Describe(uint32_format,word1);
+            assert(transfer);
+            std::vector<Word> words(layout.words);
+            const auto header=layout.Header();
+            std::ranges::copy(std::span{header}.first(layout.HeaderWords()),words.begin());
+            // 0x3c003c00 represents two finite halves, four finite
+            // normalized bytes and one ordinary raw 32-bit integer.
+            const std::array<Word,4> raw{0x3c003c00u,0,0,1};
+            const auto value=transfer->Texel(raw);
+            assert(value);
+            for(Word i=layout.HeaderWords();i<layout.words;i+=4)
+                std::ranges::copy(*value,words.begin()+i);
+            return words;
+        };
+        for(bool reverse:{false,true}) {
+            auto a=fill(*al,uint32_format),b=fill(*bl,format),c=fill(*bl,rgba8_format);
+            const auto orig_a=a,orig_b=b,orig_c=c;
+            R::DrawExactCoherence domain;
+            if(reverse) {
+                assert(domain.Register(bk,b,true,4,partial));
+                assert(domain.Register(ck,c,false,4,partial));
+                assert(domain.Register(ak,a,true,4,full));
+            } else {
+                assert(domain.Register(ak,a,true,4,full));
+                assert(domain.Register(bk,b,true,4,partial));
+                assert(domain.Register(ck,c,false,4,partial));
+            }
+            domain.Seal();
+            R::ReadOnlyBufferSet set_a{ab,a,a,0,nullptr,&domain};
+            R::ReadOnlyBufferSet set_b{bb,b,b,1,nullptr,&domain};
+            R::ReadOnlyBufferSet set_c{cb,c,{},2,nullptr,&domain};
+            assert(set_a.Valid()&&set_b.Valid()&&set_c.Valid());
+            const Word shared_a=*al->Texel(1,1,0,1);
+            const Word shared_b=*bl->Texel(0,1,0,0);
+            const Word only_b=*bl->Texel(0,1,0,1);
+            const std::array<Word,4> valid_bits{0x40004000u,0,0,1};
+            const auto bv=to_b->Texel(valid_bits);
+            const auto cv=to_c->Texel(valid_bits);
+            assert(bv&&cv);
+            auto update=a;
+            std::ranges::copy(valid_bits,update.begin()+shared_a);
+            // Include an earlier valid store and then an invalid
+            // converted texel in the same stage result.
+            if((format>>26u)==1u || (format>>26u)==7u) {
+                const Word invalid_bits=(format>>26u)==1u?0x00000080u:
+                    ((format>>20u)&63u)==6u?0x000007c0u:0x00007c00u;
+                auto invalid=update;
+                invalid[*al->Texel(2,0,0,1)]=invalid_bits;
+                assert(!set_a.AcceptOutput(invalid));
+                assert(a==orig_a&&b==orig_b&&c==orig_c);
+            }
+            assert(set_a.AcceptOutput(update));
+            assert(a==update);
+            assert(std::ranges::equal(*bv,std::span{b}.subspan(shared_b,4)));
+            assert(std::ranges::equal(*cv,std::span{c}.subspan(shared_b,4)));
+            assert(std::ranges::equal(std::span{orig_b}.subspan(only_b,4),
+                                      std::span{b}.subspan(only_b,4)));
+            auto unauthorized=c;
+            unauthorized[shared_b]^=1u;
+            assert(!set_c.AcceptOutput(unauthorized));
+            auto b_update=b;
+            const std::array<Word,4> next_bits{0x00003c00u,0,0,1};
+            const auto next_b=to_b->Texel(next_bits);
+            const auto next_c=to_c->Texel(next_bits);
+            assert(next_b&&next_c);
+            std::ranges::copy(*next_b,b_update.begin()+shared_b);
+            std::ranges::copy(*next_b,b_update.begin()+only_b);
+            assert(set_b.AcceptOutput(b_update));
+            assert(std::ranges::equal(next_bits,std::span{a}.subspan(shared_a,4)));
+            assert(std::ranges::equal(*next_c,std::span{c}.subspan(shared_b,4)));
+            assert(std::ranges::equal(*next_c,std::span{c}.subspan(only_b,4)));
+            assert(b==b_update);
+        }
+        // Within a single stage, a derived read-only image must reflect
+        // the writer's *physical* result, not its canonical float words.
+        std::vector<Word> storage=fill(*al,uint32_format);
+        const auto tail=fill(*bl,format);
+        const Word split=Word(storage.size());
+        storage.insert(storage.end(),tail.begin(),tail.end());
+        auto write_bindings=ab;
+        auto read_bindings=pair(db,split,bl->words,8,false);
+        std::vector<Gpu::RawBinding> all{write_bindings[0],write_bindings[1],
+                                        read_bindings[0],read_bindings[1]};
+        for(auto& binding:all)binding.image_alias=true;
+        R::ReadOnlyBufferSet set{all,storage,storage};
+        assert(set.Valid());
+        auto initial=storage;
+        auto output=storage;
+        const Word ai=*al->Texel(1,0,0,1);
+        const Word bi=split+*bl->Texel(0,0,0,0);
+        const Word disjoint=split+*bl->Texel(0,0,0,1);
+        const std::array<Word,4> bits{0x40004000u,0,0,1};
+        const auto converted=to_b->Texel(bits);
+        assert(converted);
+        std::ranges::copy(bits,output.begin()+ai);
+        std::ranges::copy(*converted,output.begin()+bi);
+        auto stale=output;
+        stale[bi]^=1u;
+        assert(!set.AcceptOutput(stale)&&storage==initial);
+        auto widened=output;
+        std::ranges::copy(*converted,widened.begin()+disjoint);
+        assert(!set.AcceptOutput(widened)&&storage==initial);
+        assert(set.AcceptOutput(output)&&storage==output);
+    }
+}
+
 static void CheckInstructionImageAliasOutput() {
     using K = ResourceKind;
     using Flat = FlatImageSnapshot;
@@ -905,6 +1051,7 @@ int main() {
     CheckCrossStageImageSubresources();
     CheckOverlappingImagePublication();
     CheckInstructionImageAliasOutput();
+    CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
