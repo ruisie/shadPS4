@@ -3176,6 +3176,117 @@ static unsigned TestExtendedSfuAndPacking(Device& device, Vulkan::VirtualWaveRef
     return checks;
 }
 
+static unsigned TestFloatAtomicMemory(Device& device, Vulkan::VirtualWaveReference& vm) {
+    const auto bits=[](float x){return std::bit_cast<Word>(x);};
+    constexpr Word budgets[]={1,2,8};
+    unsigned checks=0;
+    for(auto fn:{AtomicFunction::MinF,AtomicFunction::MaxF}) {
+        for(bool returns:{false,true}) {
+            for(Word n:{1u,33u,64u,65u}) {
+                for(Word failure=0;failure<3;++failure) {
+                    WorkgroupState group(n,4);
+                    const Word initial=failure==2?0x7fc00000u:bits(2.f);
+                    assert(group.InitializeLds(0,initial));
+                    // A faulting last active lane must not publish any earlier
+                    // effects within its logical wave. For multi-wave cases,
+                    // faults are placed in the first wave.
+                    const Word last=std::min(n,64u)-1;
+                    for(auto& wave:group.Waves()) {
+                        for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane)) {
+                            wave.SetVector(0,lane,0);
+                            wave.SetVector(1,lane,failure==1&&lane==last?0x7fc00000u:
+                                                        bits(float(lane)-32.f));
+                            wave.SetVector(2,lane,0xdeadbeefu);
+                        }
+                    }
+                    const Instruction code[]={
+                        {Op::LdsWideAccess,2,0,1,(2u<<17)|(Word(returns)<<19)|(Word(fn)<<20)},
+                        {Op::Halt}};
+                    checks+=Compare(device,vm,n,code,group,budgets,
+                                    failure?Status::UndefinedInput:Status::Halted);
+                    if(failure) {
+                        assert(group.LdsValue(0)==initial);
+                        assert(group.Waves()[0].vgpr[2][0]==0xdeadbeefu);
+                    } else {
+                        Word expected=initial;
+                        for(const auto& wave:group.Waves())
+                            for(Word lane=0;lane<Width;++lane)if(wave.valid&LaneBit(lane))
+                                expected=AtomicValue(fn,expected,bits(float(lane)-32.f),0);
+                        assert(group.LdsValue(0)==expected);
+                    }
+                }
+            }
+        }
+    }
+    // Resource-backed variants use the same validation before committing
+    // the private snapshot. Compare the complete GPU state and raw backing.
+    for(auto fn:{AtomicFunction::MinF,AtomicFunction::MaxF}) {
+        for(Word kind=0;kind<3;++kind) {
+            for(Word failure=0;failure<4;++failure) {
+                const Word initial=failure==2?1u:bits(1.f);
+                const Word second=failure==1?0x7fc00000u:
+                                  failure==3?1u:bits(-3.f);
+                WorkgroupState group(64,0);
+                auto& wave=group.Waves()[0];
+                wave.exec=LaneBit(0)|LaneBit(31)|LaneBit(32)|LaneBit(63);
+                const std::array<Word,4> descriptor{0x1000,0,4,0};
+                std::vector<Word> data=kind==1?
+                    std::vector<Word>{1,1,initial,0,0,1}:std::vector<Word>{initial};
+                std::vector<Gpu::RawBinding> bindings;
+                std::vector<RawBufferView> views;
+                if(kind==0) {
+                    bindings.push_back({descriptor,0,1,0,ResourceKind::Buffer,false,true});
+                    views.push_back({descriptor,data,0});
+                    for(Word i=0;i<4;++i)wave.SetScalar(i,descriptor[i]);
+                } else if(kind==1) {
+                    bindings.push_back({{1,2,3,4},0,6,0,ResourceKind::ImageWriteLow});
+                    bindings.push_back({{5,6,7,8},0,6,4,ResourceKind::ImageWriteHigh});
+                    views.push_back({{1,2,3,4},data,0,ResourceKind::ImageWriteLow});
+                    views.push_back({{5,6,7,8},data,4,ResourceKind::ImageWriteHigh});
+                    for(Word i=0;i<8;++i)wave.SetScalar(i,i+1);
+                } else {
+                    bindings.push_back({{},0,1,0,ResourceKind::GdsAtomicSnapshot});
+                    views.push_back({{},data,0,ResourceKind::GdsAtomicSnapshot});
+                    wave.m0=4;
+                    wave.m0_defined=true;
+                }
+                for(Word lane:{0u,31u,32u,63u}) {
+                    wave.SetVector(0,lane,0);
+                    wave.SetVector(1,lane,0);
+                    wave.SetVector(2,lane,lane==63?second:bits(float(lane)+0.5f));
+                    wave.SetVector(3,lane,0xdeadbeefu);
+                }
+                const Instruction inst=kind==0?
+                    Instruction{Op::BufferAtomic32,2,0,0,BufferAddress::NoVector|
+                                  (Word(fn)<<13)|(1u<<17)}:kind==1?
+                    Instruction{Op::ImageAtomic2D,2,0,0,Word(fn)|16u}:
+                    Instruction{Op::GdsAccess32,3,0,2,GdsWrite|GdsAtomic|GdsReturn|
+                                  (Word(fn)<<GdsFunctionShift)};
+                const Instruction code[]={inst,{Op::Halt}};
+                auto initial_state=Gpu::PackWorkgroup(64,group,Status::Advanced);
+                assert(Gpu::AppendRawBuffers(initial_state,bindings,data));
+                Buffer program(device,Gpu::PackProgram(code)),state(device,initial_state);
+                assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+                const auto status=failure?Status::UndefinedInput:Status::Halted;
+                assert(group.Run(code,8,std::span{views})==status);
+                auto expected=Gpu::PackWorkgroup(64,group,status);
+                assert(Gpu::AppendRawBuffers(expected,bindings,data));
+                device.Execute(vm,{Gpu::AbiVersion,1,64,0,std::size(code),8,
+                                   Word(data.size()),0,Word(bindings.size())});
+                assert(std::equal(expected.begin(),expected.end(),state.mapped));
+                Word expected_value=initial;
+                if(!failure)
+                    for(Word lane:{0u,31u,32u,63u})
+                        expected_value=AtomicValue(fn,expected_value,
+                            lane==63?second:bits(float(lane)+0.5f),0);
+                assert(data[kind==1?2:0]==expected_value);
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestMixedFloatOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Word budgets[]={1,4,16};
     constexpr Word sentinel=0xbeefcafeu;
@@ -3647,6 +3758,7 @@ int main(int argc, char** argv) {
     checks += TestSingleHalfOperations(device, vm);
     checks += TestExtendedSfuAndPacking(device, vm);
     checks += TestMixedFloatOperations(device, vm);
+    checks += TestFloatAtomicMemory(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
     checks += Compare(device, vm, 65, bad, fault, short_budget, Status::MemoryFault);
