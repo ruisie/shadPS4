@@ -319,7 +319,101 @@ static void CheckVertexStorageEffects() {
     assert((guest == std::array<Word,4>{139,20,30,40}));
 }
 
+static void CheckSharedBufferWritePermissions() {
+    using K = ResourceKind;
+    const std::array<Word,4> a{0x1000,0,16,0};
+    const std::array<Word,4> b{0x1008,0,16,0};
+    const std::array<Word,4> c{0x1010,0,8,0};
+    std::array<Word,6> initial{1,2,3,4,5,6};
+    auto storage = initial;
+    std::array<Gpu::RawBinding,3> bindings{{
+        {a,0,4,0,K::Buffer,false,true},
+        {b,2,4,4,K::Buffer,false,false,true},
+        {c,4,2,8,K::Buffer,false,false,true}
+    }};
+    R::ReadOnlyBufferSet view{bindings,storage,storage};
+    assert(view.Valid() && !view.ParallelReadOnly());
+    auto actual = initial;
+    actual[2] = 100;
+    actual[3] = 200;
+    assert(view.AcceptOutput(actual));
+    assert(storage == actual);
+    auto invalid = actual;
+    invalid[4] = 300; // belongs only to the read-only aliases
+    assert(!view.AcceptOutput(invalid));
+    assert(storage == actual);
+    // A failed prefix publication is also transactional.
+    assert(!view.PublishScratch(invalid));
+    assert(storage == actual);
+    // A later wave sees the modified shared word through its read-only SHARP.
+    const Instruction code[] = {
+        {Op::BufferRead32,4,0,4,BufferAddress::NoVector},
+        {Op::Halt}
+    };
+    WorkgroupState group(1,0);
+    for (Word i = 0; i < 4; ++i)
+        group.Waves()[0].SetScalar(i+4,b[i]);
+    R::CpuDrawBackend backend;
+    const auto packed = backend.Execute(group,code,16,view);
+    assert(packed && group.Waves()[0].vgpr[4][0] == 100);
+    const Instruction store[] = {
+        {Op::VImm,4,0,0,999},
+        {Op::BufferWrite32,4,0,4,BufferAddress::NoVector},
+        {Op::Halt}
+    };
+    assert(!R::ReadOnlyBuffersAdmissible(store,view));
+    WorkgroupState denied(1,0);
+    for (Word i = 0; i < 4; ++i)
+        denied.Waves()[0].SetScalar(i+4,b[i]);
+    assert(!backend.Execute(denied,store,16,view));
+    assert(storage == actual);
+    // Incorrect guest address mapping must not be accepted just because the
+    // descriptor shares an offset in private storage.
+    bindings[1].descriptor[0] += 4;
+    assert(!view.AcceptOutput(actual));
+    bindings[1].descriptor = b;
+    bindings[1].read_only = false;
+    assert(!view.AcceptOutput(actual));
+    bindings[1].read_only = true;
+    bindings[1].scalar_readable = true;
+    assert(!view.AcceptOutput(actual));
+    bindings[1].scalar_readable = false;
+    assert(view.AcceptOutput(actual));
+    // Disjoint update buffers cannot impersonate the original storage.
+    auto unrelated = storage;
+    R::ReadOnlyBufferSet invalid_target{bindings,storage,unrelated};
+    assert(!invalid_target.Valid());
+}
+
+static void CheckImageAliasPublication() {
+    using K = ResourceKind;
+    std::array<Word,6> storage{1,1,11,22,33,44};
+    const auto before = storage;
+    std::array<Gpu::RawBinding,4> bindings{{
+        {{1,2,3,4},0,6,0,K::ImageWriteLow},
+        {{5,6,7,8},0,6,4,K::ImageWriteHigh},
+        {{1,2,3,4},0,6,8,K::ImageLow},
+        {{5,6,7,8},0,6,12,K::ImageHigh}
+    }};
+    R::ReadOnlyBufferSet view{bindings,storage,storage};
+    assert(view.Valid());
+    auto actual = storage;
+    actual[2] = 55;
+    auto invalid = actual;
+    invalid[0] = 2;
+    assert(!view.AcceptOutput(invalid));
+    assert(storage == before);
+    bindings[3].descriptor[3] ^= 1;
+    assert(!view.AcceptOutput(actual));
+    assert(storage == before);
+    bindings[3].descriptor[3] ^= 1;
+    assert(view.AcceptOutput(actual));
+    assert(storage == actual);
+}
+
 int main() {
+    CheckSharedBufferWritePermissions();
+    CheckImageAliasPublication();
     CheckDrawResourceAccesses();
     CheckMutableScratchResources();
     CheckVertexStorageEffects();
