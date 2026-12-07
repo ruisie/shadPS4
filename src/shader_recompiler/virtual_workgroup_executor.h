@@ -1656,13 +1656,36 @@ private:
                 values[lane][k] = wave.vgpr[inst.dst + k][lane];
             if (format && !format->Convert(values[lane], static_cast<Word>(payload)))
                 return Status::UndefinedInput;
-            if (atomic && !FloatAtomicAdmissible(fn,data[*offset],values[lane][0]))
-                return Status::UndefinedInput;
             if (!atomic) {
                 for (Word other = 0; other < lane; ++other)
                     if ((active & LaneBit(other)) && offsets[other] == offsets[lane] &&
                         values[other] != values[lane])
                         return Status::ConflictingWrites;
+            }
+        }
+        // Stage all results, including each atomic's observed old value.
+        // An earlier logical lane may have changed the same physical texel.
+        // Never derive a later atomic result from the unmodified snapshot.
+        std::array<std::array<Word, 4>, Width> after{};
+        std::array<Word, Width> atomic_old{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            std::ranges::copy(data.subspan(offsets[lane], 4), after[lane].begin());
+            if (atomic) {
+                for (Word prior = lane; prior > 0;) {
+                    --prior;
+                    if ((active & LaneBit(prior)) && offsets[prior] == offsets[lane]) {
+                        after[lane] = after[prior];
+                        break;
+                    }
+                }
+                atomic_old[lane] = after[lane][0];
+                if (!FloatAtomicAdmissible(fn, atomic_old[lane], values[lane][0]))
+                    return Status::UndefinedInput;
+                after[lane][0] = AtomicValue(fn, atomic_old[lane], values[lane][0], values[lane][1]);
+            } else {
+                std::copy_n(values[lane].begin(), count, after[lane].begin());
             }
         }
         // Plan every target offset and verify the current shared texels
@@ -1695,16 +1718,8 @@ private:
                         const auto before = data.subspan(offsets[lane], 4);
                         if (!pub.transfer.Equal(before, target.words.subspan(*at, 4)))
                             return Status::MemoryFault;
-                        if (!atomic) {
-                            std::array<Word, 4> after{};
-                            std::ranges::copy(before, after.begin());
-                            std::copy_n(values[lane].begin(), count, after.begin());
-                            if (!pub.transfer.Valid(after))
-                                return Status::UndefinedInput;
-                        }
-                        // R32 atomics can generate arbitrary 32-bit patterns.
-                        // Both codecs are total over the admitted physical bits,
-                        // and no unused source component is changed.
+                        if (!pub.transfer.Valid(after[lane]))
+                            return Status::MemoryFault;
                     }
                 }
                 publications.push_back(std::move(pub));
@@ -1713,19 +1728,16 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word offset = offsets[lane];
-            if (atomic) {
-                const Word old = data[offset];
-                data[offset] = AtomicValue(fn, old, values[lane][0], values[lane][1]);
-                if (rtn)
-                    wave.SetVector(inst.dst, lane, old);
-            } else {
-                for (Word k = 0; k < count; ++k)
-                    data[offset + k] = values[lane][k];
-            }
+            std::ranges::copy(after[lane], data.begin() + offsets[lane]);
+            if (rtn)
+                wave.SetVector(inst.dst, lane, atomic_old[lane]);
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
             for (const auto& pub : publications) {
                 if (const auto at = pub.offsets[lane])
-                    pub.transfer.CopyValidated(data.subspan(offset, 4), pub.words.subspan(*at, 4));
+                    pub.transfer.CopyValidated(data.subspan(offsets[lane], 4), pub.words.subspan(*at, 4));
             }
         }
         ++wave.pc;
