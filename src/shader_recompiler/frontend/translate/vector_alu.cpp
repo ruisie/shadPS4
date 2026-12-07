@@ -251,6 +251,27 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
             return LogMissingOpcode(inst);
         }
     }
+    if (const auto cmp = DecodeIntegerCompare16(inst.opcode); cmp) {
+        if (inst.src[0].sdwa || inst.src[0].dpp)
+            return LogMissingOpcode(inst);
+        const auto input = [&](const InstOperand& operand) {
+            return ir.BitFieldExtract(GetSrc(operand), ir.Imm32(operand.op_sel.op_sel ? 16u : 0u),
+                                      ir.Imm32(16u), cmp->is_signed);
+        };
+        const auto lhs = input(inst.src[0]), rhs = input(inst.src[1]);
+        IR::U1 predicate;
+        switch (cmp->predicate) {
+        case 1: predicate = ir.ILessThan(lhs,rhs,cmp->is_signed); break;
+        case 2: predicate = ir.IEqual(lhs,rhs); break;
+        case 3: predicate = ir.ILessThanEqual(lhs,rhs,cmp->is_signed); break;
+        case 4: predicate = ir.IGreaterThan(lhs,rhs,cmp->is_signed); break;
+        case 5: predicate = ir.INotEqual(lhs,rhs); break;
+        case 6: predicate = ir.IGreaterThanEqual(lhs,rhs,cmp->is_signed); break;
+        default: return LogMissingOpcode(inst);
+        }
+        SetDst64(inst.dst[1], ir.Ballot(ir.LogicalAnd(ir.GetExec(),predicate)));
+        return;
+    }
     if (const auto predicate = DecodeFloat16Compare(inst.opcode); predicate) {
         return EmitFloat16Compare(inst, *predicate);
     }
@@ -693,6 +714,30 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return;
 
     // VOP3P
+    case Opcode::V_PK_MAD_I16:
+    case Opcode::V_PK_ASHRREV_I16:
+    case Opcode::V_PK_MAX_I16:
+    case Opcode::V_PK_MIN_I16: {
+        const auto src0 = GetSrcPk<IR::U32,true>(inst.src[0]);
+        const auto src1 = GetSrcPk<IR::U32,true>(inst.src[1]);
+        if(inst.opcode==Opcode::V_PK_MAD_I16) {
+            const auto src2=GetSrcPk<IR::U32,true>(inst.src[2]);
+            SetDstPk<IR::U32,true>(inst.dst[0],
+                {ir.IAdd(ir.IMul(src0.first,src1.first),src2.first),
+                 ir.IAdd(ir.IMul(src0.second,src1.second),src2.second)});
+        } else if(inst.opcode==Opcode::V_PK_ASHRREV_I16) {
+            SetDstPk<IR::U32,true>(inst.dst[0],
+                {ir.ShiftRightArithmetic(src1.first,ir.BitwiseAnd(src0.first,ir.Imm32(15u))),
+                 ir.ShiftRightArithmetic(src1.second,ir.BitwiseAnd(src0.second,ir.Imm32(15u)))});
+        } else if(inst.opcode==Opcode::V_PK_MAX_I16) {
+            SetDstPk<IR::U32,true>(inst.dst[0],
+                {ir.SMax(src0.first,src1.first),ir.SMax(src0.second,src1.second)});
+        } else {
+            SetDstPk<IR::U32,true>(inst.dst[0],
+                {ir.SMin(src0.first,src1.first),ir.SMin(src0.second,src1.second)});
+        }
+        return;
+    }
     case Opcode::V_PK_MUL_LO_U16:
         return V_PK_MUL_LO_U16(inst);
     case Opcode::V_PK_ADD_I16:
