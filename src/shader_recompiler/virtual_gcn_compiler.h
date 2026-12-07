@@ -3270,7 +3270,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word count = atomic ? (inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ? 2 : 1)
                                       : std::popcount(Word(image.dmask));
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
-                a.code > VectorRegisters - (2 + Word(image.da) + Word(has_mip)) ||
+                a.code > VectorRegisters - (1 + Word(image.da) + Word(has_mip)) ||
                 dst.code > VectorRegisters - count ||
                 image.r128 || image.tfe || image.lwe || image.slc || (!atomic && image.glc) ||
                 (atomic ? image.dmask != (count == 2 ? 3u : 1u)
