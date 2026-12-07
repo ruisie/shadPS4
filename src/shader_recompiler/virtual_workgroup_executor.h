@@ -554,10 +554,12 @@ struct StorageImageFormat {
         const Word number = (descriptor_word1 >> 26u) & 15u;
         const bool plain = data == 1u || data == 2u || data == 3u || data == 5u ||
                            data == 10u || data == 12u;
-        if (!plain || (number != 0u && number != 7u))
+        const bool packed = (data == 6u && number == 7u) ||
+                            (data == 9u && number == 0u);
+        if (!(packed || (plain && (number == 0u || number == 7u))))
             return std::nullopt;
         const auto layout = FormattedBufferLayout::Decode(data | (number << 4u), 0);
-        if (!layout || (number == 7u && layout->component_bytes != 2u))
+        if (!layout || (!packed && number == 7u && layout->component_bytes != 2u))
             return std::nullopt;
         return StorageImageFormat{*layout};
     }
@@ -567,7 +569,8 @@ struct StorageImageFormat {
         if (!encoded)
             return std::nullopt;
         if (format.number == 7u)
-            return Float16::ToQuietFloatBits(*encoded);
+            return format.packed_format ? FormattedBufferLayout::DecodeUnsignedFloat(
+                *encoded, format.FieldBits(channel)) : Float16::ToQuietFloatBits(*encoded);
         return FormattedBufferLayout::Normalize(*encoded,
             FormattedBufferLayout::FieldMask(format.FieldBits(channel)));
     }
@@ -1380,7 +1383,7 @@ private:
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             (atomic ? (has_mip || payload > 31 || fn == AtomicFunction::RSub)
-                    : (payload != 1 && payload != 3 && payload != 15)))
+                    : (payload != 1 && payload != 3 && payload != 7 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
         if (!active) {
@@ -1400,7 +1403,7 @@ private:
         bool image_alias = false;
         auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias);
         const auto format = StorageImageFormat::Decode(wave.sgpr[inst.b + 1]);
-        if (format && atomic)
+        if ((format && atomic) || (!format && !atomic && payload == 7u))
             return Status::InvalidProgram;
         const auto layout = ImageSnapshotLayout::Decode(data);
         using Kind = ImageSnapshotLayout::Kind;
