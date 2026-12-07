@@ -1576,6 +1576,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_INC_RTN_U32:
         case Opcode::DS_DEC_U32:
         case Opcode::DS_DEC_RTN_U32:
+        case Opcode::DS_MIN_F32:
+        case Opcode::DS_MAX_F32:
+        case Opcode::DS_MIN_RTN_F32:
+        case Opcode::DS_MAX_RTN_F32:
         case Opcode::DS_MIN_I32:
         case Opcode::DS_MIN_RTN_I32:
         case Opcode::DS_MAX_I32:
@@ -1676,6 +1680,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 wide = false;
                 rtn = true;
                 fn = AtomicFunction::Dec;
+                break;
+            case Opcode::DS_MIN_F32:
+            case Opcode::DS_MIN_RTN_F32:
+                wide = false;
+                rtn = inst.opcode == Opcode::DS_MIN_RTN_F32;
+                fn = AtomicFunction::MinF;
+                break;
+            case Opcode::DS_MAX_F32:
+            case Opcode::DS_MAX_RTN_F32:
+                wide = false;
+                rtn = inst.opcode == Opcode::DS_MAX_RTN_F32;
+                fn = AtomicFunction::MaxF;
                 break;
             case Opcode::DS_MIN_I32:
                 wide = false;
@@ -3070,7 +3086,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_ATOMIC_OR:
         case Opcode::IMAGE_ATOMIC_XOR:
         case Opcode::IMAGE_ATOMIC_INC:
-        case Opcode::IMAGE_ATOMIC_DEC: {
+        case Opcode::IMAGE_ATOMIC_DEC:
+        case Opcode::IMAGE_ATOMIC_FMIN:
+        case Opcode::IMAGE_ATOMIC_FMAX: {
             const bool has_mip = inst.opcode == Opcode::IMAGE_STORE_MIP;
             const bool atomic = inst.opcode != Opcode::IMAGE_STORE && !has_mip;
             const auto& image = inst.control.mimg;
@@ -3129,6 +3147,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::IMAGE_ATOMIC_DEC:
                 fn = AtomicFunction::Dec;
+                break;
+            case Opcode::IMAGE_ATOMIC_FMIN:
+                fn = AtomicFunction::MinF;
+                break;
+            case Opcode::IMAGE_ATOMIC_FMAX:
+                fn = AtomicFunction::MaxF;
                 break;
             default:
                 return bad();
@@ -3292,6 +3316,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::BUFFER_ATOMIC_XOR:
         case Opcode::BUFFER_ATOMIC_INC:
         case Opcode::BUFFER_ATOMIC_DEC:
+        case Opcode::BUFFER_ATOMIC_FMIN:
+        case Opcode::BUFFER_ATOMIC_FMAX:
         case Opcode::BUFFER_ATOMIC_SWAP_X2:
         case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
         case Opcode::BUFFER_ATOMIC_ADD_X2:
@@ -3462,6 +3488,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 case Opcode::BUFFER_ATOMIC_DEC:
                 case Opcode::BUFFER_ATOMIC_DEC_X2:
                     fn = AtomicFunction::Dec;
+                    break;
+                case Opcode::BUFFER_ATOMIC_FMIN:
+                    fn = AtomicFunction::MinF;
+                    break;
+                case Opcode::BUFFER_ATOMIC_FMAX:
+                    fn = AtomicFunction::MaxF;
                     break;
                 default:
                     return bad();
