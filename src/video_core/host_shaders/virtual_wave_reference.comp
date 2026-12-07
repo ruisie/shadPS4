@@ -59,6 +59,9 @@ const uint PACKED_INTEGER16_ALU = 83u;
 const uint FLOAT32_DIVIDE = 84u;
 const uint HALF16_ALU = 85u;
 const uint MIXED_FLOAT_ALU = 86u;
+const uint SCALAR_PC_IMMEDIATE = 87u;
+const uint SCALAR_INDIRECT_PC = 88u;
+const uint GUEST_PC_ENTRY = 89u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -3503,6 +3506,48 @@ uint step_wave(uint w) {
         if (dst >= 128u) return INVALID;
         write_s(base, dst, imm.x);
         break;
+    case SCALAR_PC_IMMEDIATE:
+        if ((dst&1u)!=0u || dst>=103u || a!=0u || b!=0u || (imm.x&3u)!=0u)
+            return INVALID;
+        write_s(base,dst,imm.x);
+        write_s(base,dst+1u,imm.y);
+        break;
+    case SCALAR_INDIRECT_PC: {
+        bool link=dst!=128u;
+        if ((a&1u)!=0u || a>=103u ||
+            (link&&((dst&1u)!=0u||dst>=103u)) ||
+            (!link&&any(notEqual(imm,uvec2(0u)))) || (imm.x&3u)!=0u ||
+            b==0u || pc>=b || b>params.instructions || params.instructions-b!=b)
+            return INVALID;
+        if (!s_defined(base,a)||!s_defined(base,a+1u)) return UNDEFINED_INPUT;
+        uvec2 address=get_mask(base+SGPR+a);
+        if ((address.x&3u)!=0u) return MEMORY_FAULT;
+        uint lo=b,hi=params.instructions;
+        while(lo<hi) {
+            uint mid=lo+(hi-lo)/2u,o=mid*6u;
+            uvec2 candidate=uvec2(code[o+4u],code[o+5u]);
+            if(code[o]!=GUEST_PC_ENTRY || code[o+1u]!=mid-b ||
+               code[o+2u]!=0u || code[o+3u]!=0u || (candidate.x&3u)!=0u)
+                return INVALID;
+            if(candidate.y<address.y || (candidate.y==address.y&&candidate.x<address.x))
+                lo=mid+1u;
+            else hi=mid;
+        }
+        if(lo==params.instructions) return MEMORY_FAULT;
+        uint o=lo*6u,target=code[o+1u];
+        if(any(notEqual(uvec2(code[o+4u],code[o+5u]),address))) return MEMORY_FAULT;
+        if(code[o]!=GUEST_PC_ENTRY || target!=lo-b || code[o+2u]!=0u ||
+           code[o+3u]!=0u || target>=b || code[target*6u]==GUEST_PC_ENTRY)
+            return INVALID;
+        if(link) {
+            write_s(base,dst,imm.x);
+            write_s(base,dst+1u,imm.y);
+        }
+        words[base+PC]=target;
+        return ADVANCED;
+    }
+    case GUEST_PC_ENTRY:
+        return INVALID;
     case CHECK_SGPR_PAIR:
         if (dst != 0u || b != 0u || (a & 1u) != 0u || a >= 103u) return INVALID;
         if (!s_defined(base, a) || !s_defined(base, a + 1u)) return UNDEFINED_INPUT;
@@ -5069,7 +5114,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 126u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 127u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
