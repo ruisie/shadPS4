@@ -144,6 +144,157 @@ static bool IsLaneReplayArithmetic(IR::Opcode op) {
     case IR::Opcode::ConvertU16U32:
     case IR::Opcode::ConvertU32U8:
     case IR::Opcode::ConvertU8U32:
+    case IR::Opcode::CompositeConstructU32x2x2:
+    case IR::Opcode::CompositeInsertU32x2:
+    case IR::Opcode::CompositeInsertU32x3:
+    case IR::Opcode::CompositeInsertU32x4:
+    case IR::Opcode::CompositeShuffleU32x2:
+    case IR::Opcode::CompositeShuffleU32x3:
+    case IR::Opcode::CompositeShuffleU32x4:
+    case IR::Opcode::CompositeConstructF32x2:
+    case IR::Opcode::CompositeConstructF32x3:
+    case IR::Opcode::CompositeConstructF32x4:
+    case IR::Opcode::CompositeConstructF32x2x2:
+    case IR::Opcode::CompositeExtractF32x2:
+    case IR::Opcode::CompositeExtractF32x3:
+    case IR::Opcode::CompositeExtractF32x4:
+    case IR::Opcode::CompositeInsertF32x2:
+    case IR::Opcode::CompositeInsertF32x3:
+    case IR::Opcode::CompositeInsertF32x4:
+    case IR::Opcode::CompositeShuffleF32x2:
+    case IR::Opcode::CompositeShuffleF32x3:
+    case IR::Opcode::CompositeShuffleF32x4:
+    case IR::Opcode::BitCastU16F16:
+    case IR::Opcode::BitCastF16U16:
+    case IR::Opcode::PackDouble2x32:
+    case IR::Opcode::UnpackDouble2x32:
+    case IR::Opcode::PackUnorm2x16:
+    case IR::Opcode::UnpackUnorm2x16:
+    case IR::Opcode::PackSnorm2x16:
+    case IR::Opcode::UnpackSnorm2x16:
+    case IR::Opcode::PackUint2x16:
+    case IR::Opcode::UnpackUint2x16:
+    case IR::Opcode::PackSint2x16:
+    case IR::Opcode::UnpackSint2x16:
+    case IR::Opcode::PackHalf2x16:
+    case IR::Opcode::UnpackHalf2x16:
+    case IR::Opcode::PackUnorm4x8:
+    case IR::Opcode::UnpackUnorm4x8:
+    case IR::Opcode::PackSnorm4x8:
+    case IR::Opcode::UnpackSnorm4x8:
+    case IR::Opcode::PackUint4x8:
+    case IR::Opcode::UnpackUint4x8:
+    case IR::Opcode::PackSint4x8:
+    case IR::Opcode::UnpackSint4x8:
+    case IR::Opcode::PackUfloat10_11_11:
+    case IR::Opcode::UnpackUfloat10_11_11:
+    case IR::Opcode::PackUnorm2_10_10_10:
+    case IR::Opcode::UnpackUnorm2_10_10_10:
+    case IR::Opcode::PackSnorm2_10_10_10:
+    case IR::Opcode::UnpackSnorm2_10_10_10:
+    case IR::Opcode::PackUint2_10_10_10:
+    case IR::Opcode::UnpackUint2_10_10_10:
+    case IR::Opcode::PackSint2_10_10_10:
+    case IR::Opcode::UnpackSint2_10_10_10:
+    case IR::Opcode::FPAbs32:
+    case IR::Opcode::FPAbs64:
+    case IR::Opcode::FPAdd32:
+    case IR::Opcode::FPAdd64:
+    case IR::Opcode::FPSub32:
+    case IR::Opcode::FPFma32:
+    case IR::Opcode::FPFma64:
+    case IR::Opcode::FPMax32:
+    case IR::Opcode::FPMax64:
+    case IR::Opcode::FPMin32:
+    case IR::Opcode::FPMin64:
+    case IR::Opcode::FPMinTri32:
+    case IR::Opcode::FPMaxTri32:
+    case IR::Opcode::FPMul32:
+    case IR::Opcode::FPMul64:
+    case IR::Opcode::FPDiv32:
+    case IR::Opcode::FPDiv64:
+    case IR::Opcode::FPNeg32:
+    case IR::Opcode::FPNeg64:
+    case IR::Opcode::FPRecip32:
+    case IR::Opcode::FPRecip64:
+    case IR::Opcode::FPRecipSqrt32:
+    case IR::Opcode::FPRecipSqrt64:
+    case IR::Opcode::FPSqrt:
+    case IR::Opcode::FPSqrt64:
+    case IR::Opcode::FPSin:
+    case IR::Opcode::FPExp2:
+    case IR::Opcode::FPPow:
+    case IR::Opcode::FPLdexp:
+    case IR::Opcode::FPLdexp64:
+    case IR::Opcode::FPCos:
+    case IR::Opcode::FPLog2:
+    case IR::Opcode::FPSaturate32:
+    case IR::Opcode::FPSaturate64:
+    case IR::Opcode::FPClamp32:
+    case IR::Opcode::FPClamp64:
+    case IR::Opcode::FPRoundEven32:
+    case IR::Opcode::FPRoundEven64:
+    case IR::Opcode::FPFloor32:
+    case IR::Opcode::FPFloor64:
+    case IR::Opcode::FPCeil32:
+    case IR::Opcode::FPCeil64:
+    case IR::Opcode::FPTrunc32:
+    case IR::Opcode::FPTrunc64:
+    case IR::Opcode::FPFract32:
+    case IR::Opcode::FPFract64:
+    case IR::Opcode::FPFrexpSig32:
+    case IR::Opcode::FPFrexpSig64:
+    case IR::Opcode::FPFrexpExp32:
+    case IR::Opcode::FPFrexpExp64:
+    case IR::Opcode::FPOrdEqual32:
+    case IR::Opcode::FPOrdEqual64:
+    case IR::Opcode::FPUnordEqual32:
+    case IR::Opcode::FPUnordEqual64:
+    case IR::Opcode::FPOrdNotEqual32:
+    case IR::Opcode::FPOrdNotEqual64:
+    case IR::Opcode::FPUnordNotEqual32:
+    case IR::Opcode::FPUnordNotEqual64:
+    case IR::Opcode::FPOrdLessThan32:
+    case IR::Opcode::FPOrdLessThan64:
+    case IR::Opcode::FPUnordLessThan32:
+    case IR::Opcode::FPUnordLessThan64:
+    case IR::Opcode::FPOrdGreaterThan32:
+    case IR::Opcode::FPOrdGreaterThan64:
+    case IR::Opcode::FPUnordGreaterThan32:
+    case IR::Opcode::FPUnordGreaterThan64:
+    case IR::Opcode::FPOrdLessThanEqual32:
+    case IR::Opcode::FPOrdLessThanEqual64:
+    case IR::Opcode::FPUnordLessThanEqual32:
+    case IR::Opcode::FPUnordLessThanEqual64:
+    case IR::Opcode::FPOrdGreaterThanEqual32:
+    case IR::Opcode::FPOrdGreaterThanEqual64:
+    case IR::Opcode::FPUnordGreaterThanEqual32:
+    case IR::Opcode::FPUnordGreaterThanEqual64:
+    case IR::Opcode::FPIsNan32:
+    case IR::Opcode::FPIsNan64:
+    case IR::Opcode::FPIsInf32:
+    case IR::Opcode::FPIsInf64:
+    case IR::Opcode::FPCmpClass32:
+    case IR::Opcode::INeg32:
+    case IR::Opcode::INeg64:
+    case IR::Opcode::IAbs32:
+    case IR::Opcode::SClamp32:
+    case IR::Opcode::UClamp32:
+    case IR::Opcode::ConvertS32F32:
+    case IR::Opcode::ConvertS32F64:
+    case IR::Opcode::ConvertU32F32:
+    case IR::Opcode::ConvertU32F64:
+    case IR::Opcode::ConvertF16F32:
+    case IR::Opcode::ConvertF32F16:
+    case IR::Opcode::ConvertF32F64:
+    case IR::Opcode::ConvertF64F32:
+    case IR::Opcode::ConvertF32S32:
+    case IR::Opcode::ConvertF32U32:
+    case IR::Opcode::ConvertF64S32:
+    case IR::Opcode::ConvertF64U32:
+    case IR::Opcode::ConvertF32U16:
+    case IR::Opcode::ConvertS32S8:
+    case IR::Opcode::ConvertS32S16:
         return true;
     default:
         return false;
@@ -182,6 +333,18 @@ public:
         case IR::Opcode::LaneId:
             result = LaneDependency::Lane;
             break;
+        case IR::Opcode::WriteLane:
+            // A scalar write updates exactly one logical lane. Replaying it
+            // at a different lane is sound only if the index and data are
+            // wave-invariant. The previous vector value may vary by lane.
+            if (Analyze(inst->Arg(1), depth + 1) != LaneDependency::Uniform ||
+                Analyze(inst->Arg(2), depth + 1) != LaneDependency::Uniform ||
+                Analyze(inst->Arg(0), depth + 1) == LaneDependency::Unsupported) {
+                result = LaneDependency::Unsupported;
+            } else {
+                result = LaneDependency::Lane;
+            }
+            break;
         default:
             if (!IsLaneReplayArithmetic(inst->GetOpcode())) {
                 result = LaneDependency::Unsupported;
@@ -217,6 +380,14 @@ public:
         }
         if (const auto it = replayed.find(inst); it != replayed.end()) {
             return it->second;
+        }
+        if (inst->GetOpcode() == IR::Opcode::WriteLane) {
+            const auto previous = Replay(inst->Arg(0), target, block, point);
+            IR::IREmitter ir{block, point};
+            const auto index = ir.BitwiseAnd(IR::U32{inst->Arg(2)}, ir.Imm32(63));
+            const auto match = ir.IEqual(target, index);
+            const auto value_at_lane = ir.Select(match, inst->Arg(1), previous);
+            return replayed.emplace(inst, value_at_lane).first->second;
         }
         // Recursively materialize dependencies first. The copy must be
         // dominated by its new operands even when the read was not in entry.
