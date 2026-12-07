@@ -233,7 +233,191 @@ static void TestIntegerAttachments() {
     assert((sample.colors[1]==RawColor{0,127,128,255}));
 }
 
+static EqaaMap MakeEqaaMap(std::initializer_list<Raw> ids) {
+    EqaaMap result;
+    result.fill(UndefinedEqaaSlot);
+    std::ranges::copy(ids,result.begin());
+    return result;
+}
+
+static void TestEqaaMapTransport() {
+    for(Raw coverage:{1u,2u,4u,8u,16u}) {
+        for(Raw slots=1;slots<=coverage;slots*=2) {
+            for(Raw bits=1;bits<=4;++bits) {
+                if(slots>(1u<<bits))continue;
+                const EqaaMapEncoding encoding{coverage,slots,bits,{}};
+                assert(encoding.Valid());
+                for(Raw width:{1u,3u,7u})for(Raw height:{1u,2u,5u}) {
+                    const auto pitch=std::size_t{width}*encoding.Bytes()+3;
+                    auto bytes=encoding.RequiredBytes(width,height,pitch);
+                    assert(bytes&&*bytes==(height-1)*pitch+width*encoding.Bytes());
+                    std::vector<EqaaMap> maps(width*height);
+                    for(Raw pixel=0;pixel<maps.size();++pixel) {
+                        maps[pixel].fill(UndefinedEqaaSlot);
+                        for(Raw c=0;c<coverage;++c)
+                            maps[pixel][c]=(pixel+c*3)%slots;
+                    }
+                    std::vector<std::uint8_t> storage(height*pitch+7,0xa5);
+                    assert(encoding.EncodeRows(maps,storage,width,height,pitch));
+                    assert(encoding.DecodeRows(storage,width,height,pitch)==maps);
+                    for(Raw y=0;y<height;++y) {
+                        for(std::size_t k=width*encoding.Bytes();k<pitch;++k)
+                            assert(storage[y*pitch+k]==0xa5);
+                        if((coverage*bits)&7u) {
+                            const Raw mask=255u<<((coverage*bits)&7u);
+                            for(Raw x=0;x<width;++x)
+                                assert((storage[y*pitch+(x+1)*encoding.Bytes()-1]&mask)==(0xa5u&mask));
+                        }
+                    }
+                    for(std::size_t k=height*pitch;k<storage.size();++k)
+                        assert(storage[k]==0xa5);
+                    const auto before=storage;
+                    maps.back()[coverage-1]=UndefinedEqaaSlot;
+                    assert(!encoding.EncodeRows(maps,storage,width,height,pitch));
+                    assert(storage==before);
+                    assert(!encoding.DecodeRows(std::span{storage}.first(*bytes-1),width,height,pitch));
+                    assert(!encoding.EncodeRows(maps,storage,width,height,1)&&storage==before);
+                }
+                if(slots<(1u<<bits)) {
+                    EqaaMapEncoding with_undefined{coverage,slots,bits,slots};
+                    EqaaMap map;
+                    map.fill(UndefinedEqaaSlot);
+                    for(Raw c=0;c<coverage;c+=2)map[c]=c%slots;
+                    const auto packed=EncodeEqaaMap(map,coverage,slots,bits,slots);
+                    assert(packed&&DecodeEqaaMap(*packed,coverage,slots,bits,slots)==map);
+                    assert(!EncodeEqaaMap(map,coverage,slots,bits));
+                }
+            }
+        }
+    }
+    const EqaaMapEncoding encoding{16,16,4,{}};
+    assert(!encoding.RequiredBytes(1,2,std::numeric_limits<std::size_t>::max()));
+    assert(!encoding.RequiredBytes(0,1,8));
+    assert(!encoding.RequiredBytes(1,1,7));
+}
+
+static void TestEqaaPhysicalReplay() {
+    const auto bits=[](float f){return std::bit_cast<Raw>(f);};
+    MergerState state;
+    state.depth_format=DepthFormat::Float32;
+    state.depth_test=state.depth_write=true;
+    state.depth_compare=Compare::Less;
+    state.stencil_test=true;
+    state.front.pass=StencilOp::ReplaceOp;
+    state.front.op_ref=19;
+    state.targets[0].format=ColorFormat::Unorm8;
+    state.targets[1].format=ColorFormat::Unorm8;
+    EqaaFrame frame;
+    frame.width=2;frame.height=1;frame.coverage=4;
+    const auto all=MakeEqaaMap({0,0,0,0});
+    const auto pairs=MakeEqaaMap({0,0,1,1});
+    const auto alternating=MakeEqaaMap({0,1,0,1});
+    const auto identity=MakeEqaaMap({0,1,2,3});
+    const RawColor black{0,0,0,255},green{0,255,0,255},red{255,0,0,255};
+    frame.colors[0]={2,{all,pairs},{black,green,black,green}};
+    frame.colors[1]={4,{identity,identity},{black,black,black,black,green,green,green,green}};
+    frame.depth={2,{all,alternating},{{bits(1.f),0},{bits(0.9f),11},{bits(1.f),0},{bits(0.5f),7}}};
+    assert(frame.Valid(state)&&EqaaReplayFits(frame));
+    assert(!EqaaReplayFits(frame,1));
+    auto initial=frame;
+    const auto logical=frame.Expand(state);
+    assert(logical&&logical->size()==8);
+    assert((*logical)[0].colors[0]==black&&(*logical)[3].colors[0]==black);
+    assert((*logical)[4].depth==bits(1.f)&&(*logical)[5].depth==bits(0.5f));
+    // All aliases at pixel zero initially share one color and depth slot.
+    // A captured reassignment separates the two passing coverage samples.
+    ShaderResult shader;
+    shader.colors[0]={1.f,0.f,0.f,1.f};
+    shader.colors[1]={1.f,1.f,1.f,1.f};
+    shader.written[0]=shader.written[1]=15;
+    const OrderedSampleEvent events[]={
+        {0,0,{0.25f,true,true},shader},{1,1,{0.25f,true,true},shader},
+        {2,4,{0.75f,true,true},shader},{3,6,{0.75f,true,true},shader}
+    };
+    const EqaaMapUpdate first_updates[]={{0,0,pairs},{0,TargetCount,pairs}};
+    const EqaaMapUpdate second_updates[]={{1,0,alternating}};
+    const EqaaEpoch epochs[]={{0,2,first_updates},{2,2,second_updates}};
+    // Pixel 1's old color map is pairs. Reassigning its untouched samples
+    // to one slot would conflict (their prior values differ); change the
+    // input to the uniform color profile for this explicit observation.
+    frame.colors[0].storage[3]=black;
+    initial=frame;
+    auto reference=frame.Expand(state);
+    assert(reference&&MergeLateBatch(state,*reference,events).status==MergeStatus::Success);
+    const auto result=ReplayEqaaCpu(state,frame,events,epochs);
+    assert(result.status==EqaaReplayStatus::Success&&result.passed==4);
+    assert(result.epochs==2&&result.events==4);
+    auto expanded=frame.Expand(state);
+    assert(expanded&&expanded->size()==reference->size());
+    for(std::size_t k=0;k<expanded->size();++k) {
+        assert((*expanded)[k].depth==(*reference)[k].depth);
+        assert((*expanded)[k].stencil==(*reference)[k].stencil);
+        assert((*expanded)[k].colors==(*reference)[k].colors);
+    }
+    assert(frame.colors[0].storage[0]==red&&frame.colors[0].storage[1]==black);
+    assert(frame.colors[0].storage[2]==red&&frame.colors[0].storage[3]==black);
+    assert(frame.depth.storage[0]==(EqaaAnchor{bits(0.25f),19}));
+    assert(frame.depth.storage[1]==(EqaaAnchor{bits(1.f),0}));
+    const auto resolved=ResolveEqaaPlane(frame,0,ColorFormat::Unorm8);
+    assert(resolved&&resolved->size()==2);
+    for(const auto& p:*resolved)assert((p==RawColor{128,0,0,255}));
+    assert(!ResolveEqaaPlane(frame,0,ColorFormat::Uint8));
+    assert(!ResolveEqaaPlane(frame,TargetCount,ColorFormat::Unorm8));
+    // Every failure, including a failure after an earlier valid epoch,
+    // leaves all physical samples and mappings unchanged.
+    for(Raw failure=0;failure<9;++failure) {
+        auto test=initial;
+        auto batch=std::vector<OrderedSampleEvent>(std::begin(events),std::end(events));
+        auto schedule=std::array{epochs[0],epochs[1]};
+        auto bad_updates=std::vector<EqaaMapUpdate>(std::begin(second_updates),std::end(second_updates));
+        if(failure==0)schedule[1].first_event=1;
+        if(failure==1)schedule[1].event_count=3;
+        if(failure==2)batch[3].ordinal=batch[2].ordinal;
+        if(failure==3)batch[3].sample=8;
+        if(failure==4)bad_updates[0].pixel=2;
+        if(failure==5)bad_updates.push_back(bad_updates[0]);
+        if(failure==6)bad_updates[0].next[3]=2;
+        if(failure==7)bad_updates[0].next=pairs; // red/black slot collision
+        if(failure==8)batch[3].shader.colors[0][0]=std::numeric_limits<float>::quiet_NaN();
+        schedule[1].updates=bad_updates;
+        const auto rejected=ReplayEqaaCpu(state,test,batch,schedule);
+        assert(rejected.status!=EqaaReplayStatus::Success);
+        assert(test==initial);
+    }
+    // An arbitrary backend is not allowed to publish its partial failure.
+    auto failed=initial;
+    unsigned calls=0;
+    const auto rejected=ReplayEqaa(state,failed,events,epochs,
+        [&](const auto& st,auto samples,auto batch) {
+            if(++calls==2) {
+                samples[0].depth=bits(0.f);
+                return BatchResult{MergeStatus::InvalidExport};
+            }
+            return MergeLateBatch(st,samples,batch);
+        });
+    assert(rejected.status==EqaaReplayStatus::MergeFailed&&failed==initial);
+    // A map-only epoch can rotate physical slot IDs without changing any
+    // logical value or overwriting unreferenced storage.
+    EqaaFrame rotate=frame;
+    const EqaaMapUpdate map_only[]={{0,0,MakeEqaaMap({1,1,0,0})}};
+    const EqaaEpoch rotate_epoch{0,0,map_only};
+    const auto rotated=ReplayEqaaCpu(state,rotate,{},std::span{&rotate_epoch,1});
+    assert(rotated.status==EqaaReplayStatus::Success&&rotated.passed==0);
+    assert(rotate.colors[0].storage[0]==black&&rotate.colors[0].storage[1]==red);
+    auto rotated_logical=rotate.Expand(state);
+    for(std::size_t k=0;k<expanded->size();++k)
+        assert((*rotated_logical)[k].colors==(*expanded)[k].colors);
+    auto undefined=initial;
+    undefined.colors[0].maps[0][0]=UndefinedEqaaSlot;
+    assert(undefined.Valid(state)&&!undefined.Expand(state));
+    auto invalid=initial;
+    invalid.colors[0].storage.pop_back();
+    assert(!invalid.Valid(state)&&!invalid.Expand(state));
+}
+
 int main() {
+    TestEqaaMapTransport();
+    TestEqaaPhysicalReplay();
     TestIntegerAttachments();
     TestColorAttachmentLayouts();
     TestEqaaMapping();
