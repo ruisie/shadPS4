@@ -1186,7 +1186,7 @@ private:
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
-            (gather && (!level_zero || unnormalized || std::popcount(dmask) != 1)) ||
+            (gather && (!sampled || unnormalized || std::popcount(dmask) != 1)) ||
             (comparison && (!sampled || unnormalized || (gather && dmask != 1))) ||
             Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
@@ -1273,7 +1273,8 @@ private:
                 ((s0 >> 15) & 1u) != Word(unnormalized) || (!select_lod && (min_lod || lod_bias)) ||
                 min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
                 (unnormalized && mag != min) || mip_filter > 2 ||
-                (integer_snapshot && (mag || min || mip_filter == 2)))
+                (integer_snapshot && (mag || min || mip_filter == 2)) ||
+                (gather && !level_zero && levels > 1 && mip_filter == 2))
                 return Status::InvalidProgram;
             border_ones = border == 2 ? 15 : border == 1 ? 8 : 0;
             linear_mag = mag == 1;
@@ -1359,7 +1360,9 @@ private:
                 const auto biased_lod =
                     std::clamp(*lod + lod_bias, static_cast<std::int32_t>(min_lod),
                                static_cast<std::int32_t>(max_lod));
-                linear = biased_lod > 0 ? linear_min : linear_mag;
+                // Gather always addresses a 2x2 footprint. Mip selection is
+                // independent of the sampler's point/linear texel filter.
+                linear = gather || (biased_lod > 0 ? linear_min : linear_mag);
                 const Word q = std::min(static_cast<Word>(biased_lod), (levels - 1) * 256);
                 if (mip_filter == 1)
                     lo_mip = hi_mip = std::min((q + 128) / 256, levels - 1);
