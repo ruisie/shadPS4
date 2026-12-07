@@ -250,12 +250,38 @@ struct FlatImageSnapshot {
         return ReinterpretableBytes(descriptor[1]);
     }
 
+    // Partial codecs have the same physical identity, but admission
+    // additionally requires every captured and produced texel to
+    // round-trip. SNORM's redundant minimum code and exceptional narrow
+    // float encodings are rejected before publication.
+    static constexpr U32 CoherentBytes(U32 word1) {
+        if (const U32 bytes = ReinterpretableBytes(word1))
+            return bytes;
+        const U32 data = (word1 >> 20u) & 63u;
+        const U32 number = (word1 >> 26u) & 15u;
+        if (number == 1u)
+            return ReinterpretableBytes(word1 & ~(15u << 26u));
+        if (number != 7u)
+            return 0;
+        switch (data) {
+        case 2u: return 2;
+        case 5u:
+        case 6u: return 4;
+        case 12u: return 8;
+        default: return 0;
+        }
+    }
+
+    static constexpr U32 CoherentBytes(const Descriptor& descriptor) {
+        return CoherentBytes(descriptor[1]);
+    }
+
     // Physical identity is independent of component boundaries for the
     // admitted fixed-size, bit-preserving codecs. Use a valid UINT format
     // of the same texel size as the representative key, so an unsupported
     // format can never collide with one of these normalized keys.
     static Descriptor CoherentBackingDescriptor(Descriptor descriptor) {
-        const U32 bytes = ReinterpretableBytes(descriptor);
+        const U32 bytes = CoherentBytes(descriptor);
         if (bytes) {
             const U32 data = bytes == 1 ? 1u : bytes == 2 ? 2u : bytes == 4 ? 4u :
                              bytes == 8 ? 11u : 14u;
