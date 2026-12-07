@@ -168,7 +168,13 @@ enum class Op : std::uint8_t {
     Float32Divide,
     Half16Alu,
     MixedFloatAlu,
+    ScalarPcImmediate,
+    ScalarIndirectPc,
+    GuestPcEntry,
 };
+
+// SETPC has no link destination; SWAPPC writes the next guest byte address.
+inline constexpr Word NoPcLink = 128;
 
 // Single half-word instructions retain the other half of the destination.
 enum class Half16Function : Word { Shl, Shr, Sar, Min3, Max3, Med3 };
@@ -253,6 +259,8 @@ constexpr bool IsGdsAccess(Op op) {
 inline constexpr Word BufferTransferStore = 1u << 15;
 inline constexpr Word BufferTransferSubword = 1u << 16;
 inline constexpr Word BufferTransferSigned = 1u << 17;
+
+constexpr bool HasDynamicBranch(Op op) { return op == Op::ScalarIndirectPc; }
 
 constexpr bool HasBranchTarget(Op op) {
     switch (op) {
@@ -1029,6 +1037,54 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::InvalidProgram;
         s.SetScalar(i.dst, static_cast<Word>(i.imm));
         return next();
+    case Op::ScalarPcImmediate:
+        if ((i.dst & 1u) || i.dst >= OrdinaryScalarRegisters - 1 ||
+            i.a || i.b || (i.imm & 3u))
+            return Status::InvalidProgram;
+        s.SetScalar(i.dst, static_cast<Word>(i.imm));
+        s.SetScalar(i.dst + 1, static_cast<Word>(i.imm >> 32));
+        return next();
+    case Op::ScalarIndirectPc: {
+        const bool link = i.dst != NoPcLink;
+        if ((i.a & 1u) || i.a >= OrdinaryScalarRegisters - 1 ||
+            (link && ((i.dst & 1u) || i.dst >= OrdinaryScalarRegisters - 1)) ||
+            (!link && i.imm) || (i.imm & 3u) ||
+            !i.b || s.pc >= i.b || Mask{i.b} * 2 != code.size())
+            return Status::InvalidProgram;
+        if (!sd(i.a) || !sd(i.a + 1))
+            return Status::UndefinedInput;
+        const Mask address = Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a+1]} << 32);
+        if (address & 3u)
+            return Status::MemoryFault;
+        // The table is immutable program data, not an instruction stream.
+        // Binary search requires the monotonically increasing guest PCs
+        // emitted by the compiler. Check the matched entry before linking.
+        std::size_t lo = i.b, hi = code.size();
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            const auto& entry = code[mid];
+            if (entry.op != Op::GuestPcEntry || entry.a || entry.b ||
+                entry.dst != mid - i.b || (entry.imm & 3u))
+                return Status::InvalidProgram;
+            if (entry.imm < address) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == code.size() || code[lo].imm != address)
+            return Status::MemoryFault;
+        const auto& entry = code[lo];
+        if (entry.op != Op::GuestPcEntry || entry.dst != lo - i.b ||
+            entry.a || entry.b || entry.dst >= i.b ||
+            code[entry.dst].op == Op::GuestPcEntry)
+            return Status::InvalidProgram;
+        if (link) {
+            s.SetScalar(i.dst, static_cast<Word>(i.imm));
+            s.SetScalar(i.dst + 1, static_cast<Word>(i.imm >> 32));
+        }
+        s.pc = entry.dst;
+        return Status::Advanced;
+    }
+    case Op::GuestPcEntry:
+        return Status::InvalidProgram;
     case Op::CheckSgprPair:
         if (i.dst || i.b || (i.a & 1u) || i.a >= OrdinaryScalarRegisters - 1)
             return Status::InvalidProgram;
