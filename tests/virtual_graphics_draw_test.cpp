@@ -125,7 +125,93 @@ static void CheckPointLineReplay() {
         assert(frame[i].colors == saved[i].colors && frame[i].depth == saved[i].depth);
 }
 
+static void CheckStencilExportsAndDepthBounds() {
+    constexpr Word half=0x3f000000u, quarter=0x3e800000u, three_quarters=0x3f400000u;
+    // Verify all combinations of the MRTZ channels. A stencil export uses
+    // raw integer bits, not the numerical float value of its VGPR.
+    for(Word flags=0;flags<16;++flags) {
+        R::FragmentExportLayout layout;
+        layout.depth=(flags&1u)!=0;
+        layout.stencil_test_ref=(flags&2u)!=0;
+        layout.stencil_op_ref=(flags&4u)!=0;
+        layout.sample_mask=(flags&8u)!=0;
+        layout.mask_log2_samples=2;
+        const Word mask=layout.Components();
+        for(Word reference:{0u,1u,127u,255u,256u,0x3f800000u}) {
+            WorkgroupState group(65,0);
+            for(auto& wave:group.Waves()) {
+                for(Word lane=0;lane<64;++lane) {
+                    if(!(wave.valid&LaneBit(lane)))continue;
+                    wave.SetVector(0,lane,half);
+                    wave.SetVector(1,lane,reference);
+                    wave.SetVector(2,lane,5u);
+                }
+            }
+            const Instruction program[]={{Op::Export,8,mask,ExportDoneBit,0x00020100u},
+                                         {Op::Halt}};
+            assert(group.Run(program,8)==Status::Halted);
+            const auto packed=Gpu::PackWorkgroup(65,group,Status::Halted);
+            for(Word lane:{0u,31u,32u,63u,64u}) {
+                for(Word sample=0;sample<4;++sample) {
+                    const auto shader=R::ReadFragmentColor(packed,65,lane,layout,sample);
+                    if((layout.stencil_test_ref||layout.stencil_op_ref)&&reference>255) {
+                        assert(!shader);
+                        continue;
+                    }
+                    assert(shader);
+                    assert(shader->depth.has_value()==layout.depth);
+                    if(layout.depth)assert(*shader->depth==0.5f);
+                    assert(shader->stencil_test_ref.has_value()==layout.stencil_test_ref);
+                    assert(shader->stencil_op_ref.has_value()==layout.stencil_op_ref);
+                    if(layout.stencil_test_ref)assert(*shader->stencil_test_ref==reference);
+                    if(layout.stencil_op_ref)assert(*shader->stencil_op_ref==reference);
+                    assert(shader->sample_enabled==(!layout.sample_mask||!(sample&1u)));
+                }
+            }
+        }
+    }
+    for(bool stored:{false,true}) {
+        F::MergerState merger;
+        merger.depth_format=F::DepthFormat::Float32;
+        merger.depth_test=merger.depth_write=true;
+        merger.depth_compare=F::Compare::Always;
+        merger.depth_bounds=true;
+        merger.depth_bounds_stored=stored;
+        merger.min_depth=0.375f;
+        merger.max_depth=0.625f;
+        merger.stencil_test=true;
+        merger.front.compare=F::Compare::Equal;
+        merger.front.test_ref=4;
+        merger.front.op_ref=5;
+        merger.front.fail=F::StencilOp::Zero;
+        merger.front.depth_fail=F::StencilOp::ReplaceOp;
+        merger.front.pass=F::StencilOp::ReplaceTest;
+        merger.targets[0].format=F::ColorFormat::Unorm8;
+        for(Word old_depth:{quarter,half,three_quarters}) {
+            for(Word exported_depth:{quarter,half,three_quarters}) {
+                F::SampleState sample;
+                sample.depth=old_depth;
+                sample.stencil=7;
+                F::ShaderResult shader;
+                shader.depth=std::bit_cast<float>(exported_depth);
+                shader.stencil_test_ref=7;
+                shader.stencil_op_ref=23;
+                shader.colors[0]={1.f,0.f,0.f,1.f};
+                shader.written[0]=15;
+                const F::SampleInput input{0.5f,true,true};
+                const bool pass=(stored?old_depth:exported_depth)==half;
+                const auto result=F::Finish(merger,input,F::Admit(merger,input,sample),shader,sample);
+                assert(result.status==F::MergeStatus::Success&&result.query_pass==pass);
+                assert(sample.depth==(pass?exported_depth:old_depth));
+                assert(sample.stencil==(pass?7:23));
+                assert((sample.colors[0]==(pass?F::RawColor{255,0,0,255}:F::RawColor{})));
+            }
+        }
+    }
+}
+
 int main() {
+    CheckStencilExportsAndDepthBounds();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     namespace Tex = Shader::Virtual::Texture;
