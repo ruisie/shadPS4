@@ -140,26 +140,40 @@ constexpr std::uint8_t ApplyStencil(StencilOp op, std::uint8_t old, const Stenci
 
 enum class DepthFormat : std::uint8_t { None, Unorm16, Float32 };
 enum class ColorFormat : std::uint8_t {
-    None, Unorm8, Srgb8, Float32, Unorm16, Float16, Unorm1010102, Snorm8, Snorm16
+    None, Unorm8, Srgb8, Float32, Unorm16, Float16, Unorm1010102, Snorm8, Snorm16,
+    Uint8, Sint8, Uint16, Sint16, Uint32, Sint32,
 };
+
+constexpr bool IntegerColor(ColorFormat f) {
+    return f >= ColorFormat::Uint8 && f <= ColorFormat::Sint32;
+}
+constexpr bool SignedColor(ColorFormat f) {
+    return f == ColorFormat::Sint8 || f == ColorFormat::Sint16 || f == ColorFormat::Sint32;
+}
 
 constexpr Raw ColorComponentMask(ColorFormat f, unsigned c) {
     switch (f) {
     case ColorFormat::None: return 0;
     case ColorFormat::Unorm8:
     case ColorFormat::Srgb8:
-    case ColorFormat::Snorm8: return 255;
+    case ColorFormat::Snorm8:
+    case ColorFormat::Uint8:
+    case ColorFormat::Sint8: return 255;
     case ColorFormat::Unorm16:
     case ColorFormat::Float16:
-    case ColorFormat::Snorm16: return 65535;
+    case ColorFormat::Snorm16:
+    case ColorFormat::Uint16:
+    case ColorFormat::Sint16: return 65535;
     case ColorFormat::Unorm1010102: return c == 3 ? 3u : 1023u;
-    case ColorFormat::Float32: return 0xffffffffu;
+    case ColorFormat::Float32:
+    case ColorFormat::Uint32:
+    case ColorFormat::Sint32: return 0xffffffffu;
     }
     return 0;
 }
 
 constexpr bool ValidColorFormat(ColorFormat f) {
-    return static_cast<unsigned>(f) <= static_cast<unsigned>(ColorFormat::Snorm16);
+    return static_cast<unsigned>(f) <= static_cast<unsigned>(ColorFormat::Sint32);
 }
 
 // Integer binary32 -> binary16, round-to-nearest-even, with defined
@@ -245,7 +259,7 @@ struct ColorTarget {
 constexpr bool SupportsGuestColorLogic(Raw rop3, ColorFormat format, bool blend,
                                        bool rop3_disabled) {
     return rop3 == 0xccu || ((format == ColorFormat::Unorm8 || format == ColorFormat::Unorm16 ||
-                              format == ColorFormat::Unorm1010102) && !blend && !rop3_disabled &&
+                              format == ColorFormat::Unorm1010102 || IntegerColor(format)) && !blend && !rop3_disabled &&
                              rop3 <= 0xffu && (rop3 >> 4) == (rop3 & 15u));
 }
 
@@ -405,6 +419,9 @@ struct ShaderResult {
     std::array<Color, TargetCount> colors{};
     std::array<Raw, TargetCount> written{};
     std::optional<Color> source1;
+    // Raw integer exports never transit an FP register or a float bit cast.
+    std::array<RawColor, TargetCount> integer_colors{};
+    Raw integer_targets{};
 };
 
 enum class MergeStatus : std::uint8_t {
@@ -445,7 +462,7 @@ inline bool ValidState(const MergerState& s) {
     for (const auto& t : s.targets) {
         if (!ValidColorFormat(t.format) ||
             (t.write_mask & ~15u) || !ValidEquation(t.rgb) || !ValidEquation(t.alpha) ||
-            (t.blend && t.logic)) {
+            (t.blend && (t.logic || IntegerColor(t.format)))) {
             return false;
         }
     }
@@ -479,6 +496,31 @@ inline bool ValidSample(const MergerState& s, const SampleState& sample) {
                 if (sample.colors[t][c] > ColorComponentMask(f, c))
                     return false;
         }
+    }
+    return true;
+}
+
+// Narrow integer writes are admitted only when representable. Saturation
+// or truncation outside the destination range needs guest-specific evidence.
+constexpr std::optional<Raw> EncodeIntegerColor(ColorFormat format, Raw value, unsigned c) {
+    if (!IntegerColor(format) || c >= 4)
+        return std::nullopt;
+    const Raw mask = ColorComponentMask(format, c);
+    if (mask == 0xffffffffu)
+        return value;
+    if (!SignedColor(format))
+        return value <= mask ? std::optional<Raw>{value} : std::nullopt;
+    const Raw sign = (mask + 1u) >> 1;
+    const Raw narrowed = value & mask;
+    return ((narrowed ^ sign) - sign) == value ? std::optional<Raw>{narrowed} : std::nullopt;
+}
+inline bool ValidIntegerExports(const MergerState& state, const ShaderResult& shader) {
+    if (shader.integer_targets & ~255u)
+        return false;
+    for (unsigned t = 0; t < TargetCount; ++t) {
+        if (state.targets[t].format != ColorFormat::None && shader.written[t] &&
+            bool(shader.integer_targets & (1u << t)) != IntegerColor(state.targets[t].format))
+            return false;
     }
     return true;
 }
@@ -591,6 +633,7 @@ struct ColorAttachmentLayout {
     }
 
     constexpr Raw DefaultAlpha() const {
+        if (IntegerColor(format)) return 1u;
         switch (format) {
         case ColorFormat::Float32: return 0x3f800000u;
         case ColorFormat::Float16: return 0x3c00u;
@@ -803,6 +846,8 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
     if (!admission.invoke || !input.covered || shader.killed || !shader.sample_enabled) {
         return {MergeStatus::Success, early_pass};
     }
+    if (!ValidIntegerExports(s, shader))
+        return {MergeStatus::InvalidExport};
     if (shader.depth && !std::isfinite(*shader.depth))
         return {MergeStatus::InvalidExport};
     if (shader.source1 &&
@@ -823,6 +868,22 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
         const Raw mask = shader.written[t] & target.write_mask;
         if (target.format == ColorFormat::None || !mask || !outcome.color_allowed)
             continue;
+        if (IntegerColor(target.format)) {
+            for (unsigned c = 0; c < 4; ++c) {
+                if (!(mask & (1u << c)))
+                    continue;
+                const auto encoded = EncodeIntegerColor(target.format, shader.integer_colors[t][c], c);
+                if (!encoded)
+                    return {MergeStatus::InvalidExport};
+                Raw raw = *encoded;
+                if (target.logic)
+                    raw = Logic(target.rop3, raw, sample.colors[t][c], target.brush[c]) &
+                          ColorComponentMask(target.format, c);
+                next.colors[t][c] = raw;
+            }
+            result.targets_written |= 1u << t;
+            continue;
+        }
         const auto& src = shader.colors[t];
         Color dst{};
         for (unsigned c = 0; c < 4; ++c) {
