@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 122;
+constexpr Word AbiVersion = 123;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -336,21 +336,9 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             }))
             return false;
     }
-    // Validate split image descriptors as pairs. Equal low halves are
-    // legal, but the complete low/high tuple must never select conflicting
-    // storage intervals. An orphan half cannot represent a guest image.
-    const auto low_half = [](ResourceKind kind) {
-        return kind == ResourceKind::ImageLow || kind == ResourceKind::ImageWriteLow;
-    };
-    const auto peer_kind = [](ResourceKind kind) {
-        switch (kind) {
-        case ResourceKind::ImageLow: return ResourceKind::ImageHigh;
-        case ResourceKind::ImageHigh: return ResourceKind::ImageLow;
-        case ResourceKind::ImageWriteLow: return ResourceKind::ImageWriteHigh;
-        case ResourceKind::ImageWriteHigh: return ResourceKind::ImageWriteLow;
-        default: return kind;
-        }
-    };
+    // Pairs occupy consecutive table entries. Matching only a low and a
+    // high half with the same backing would synthesize unobserved descriptors
+    // when multiple views of that backing share an SGPR slot.
     struct ImageTuple {
         Word sgpr;
         std::array<Word, 8> descriptor;
@@ -358,38 +346,30 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
         Word count;
     };
     std::vector<ImageTuple> images;
-    for (const auto& half : bindings) {
-        if (!IsImageSnapshot(half.kind))
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+        const auto& lo = bindings[i];
+        if (!IsImageSnapshot(lo.kind))
             continue;
-        const bool low = low_half(half.kind);
-        if (low ? half.sgpr > ScalarRegisters - 8 : half.sgpr < 4)
+        const bool writable = lo.kind == ResourceKind::ImageWriteLow;
+        if ((!writable && lo.kind != ResourceKind::ImageLow) ||
+            lo.sgpr > ScalarRegisters - 8 || lo.count < 2 || i + 1 == bindings.size())
             return false;
-        if (half.count < 2)
+        const auto& hi = bindings[++i];
+        if (hi.kind != (writable ? ResourceKind::ImageWriteHigh : ResourceKind::ImageHigh) ||
+            hi.sgpr != lo.sgpr + 4 || hi.first != lo.first || hi.count != lo.count)
             return false;
-        const Word peer_slot = low ? half.sgpr + 4 : half.sgpr - 4;
-        bool found = false;
-        for (const auto& peer : bindings) {
-            if (peer.kind != peer_kind(half.kind) || peer.sgpr != peer_slot ||
-                peer.first != half.first || peer.count != half.count)
-                continue;
-            found = true;
-            if (!low)
-                continue;
-            ImageTuple image{half.sgpr, {}, half.first, half.count};
-            std::ranges::copy(half.descriptor, image.descriptor.begin());
-            std::ranges::copy(peer.descriptor, image.descriptor.begin() + 4);
-            const auto previous = std::ranges::find_if(images, [&](const ImageTuple& other) {
-                return other.sgpr == image.sgpr && other.descriptor == image.descriptor;
-            });
-            if (previous != images.end()) {
-                if (previous->first != image.first || previous->count != image.count)
-                    return false;
-            } else {
-                images.push_back(image);
-            }
+        ImageTuple image{lo.sgpr, {}, lo.first, lo.count};
+        std::ranges::copy(lo.descriptor, image.descriptor.begin());
+        std::ranges::copy(hi.descriptor, image.descriptor.begin() + 4);
+        const auto previous = std::ranges::find_if(images, [&](const ImageTuple& other) {
+            return other.sgpr == image.sgpr && other.descriptor == image.descriptor;
+        });
+        if (previous != images.end()) {
+            if (previous->first != image.first || previous->count != image.count)
+                return false;
+        } else {
+            images.push_back(image);
         }
-        if (!found)
-            return false;
     }
     return true;
 }
