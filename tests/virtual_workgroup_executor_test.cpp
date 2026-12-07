@@ -150,7 +150,7 @@ static void TestBoundedImageAtomics() {
                 const Instruction code[]={
                     {Op::ImageAtomic2D,2,0,0,Word(fn)|(returns?16u:0u)},
                     {Op::Halt}};
-                assert(group.Run(code,4,bindings)==Status::Halted);
+                assert(group.Run(code,4,std::span{bindings})==Status::Halted);
                 const Word intermediate=AtomicValue(fn,initial,2,0);
                 assert(data[2]==AtomicValue(fn,intermediate,2,0));
                 assert(wave.vgpr[2][0]==(returns?initial:2));
