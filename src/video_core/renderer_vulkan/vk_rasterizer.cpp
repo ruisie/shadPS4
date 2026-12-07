@@ -1447,7 +1447,8 @@ static std::optional<Shader::Virtual::ResourcePrologue> CaptureVertexDescriptors
     }
     result.sgpr = uniform.sgpr;
     result.defined = uniform.defined;
-    result.memory = V::PackScalarSnapshots(captured);
+    if (!result.SetMemory(V::PackScalarSnapshots(captured)))
+        return std::nullopt;
     if (!result.CompleteBuffers(program.buffer_mask, program.write_buffer_mask) ||
         !result.CompleteImages(program.image_mask))
         return std::nullopt;
@@ -2843,16 +2844,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         result.context = context;
         const auto existing = capture.stages.find(context);
         if (existing != capture.stages.end()) {
-            if (!prologue->CaptureBindings(existing->second, true))
+            if (!prologue->Merge(existing->second, true))
                 return false;
-            std::map<V::Mask, u32> words;
-            for (const auto* snapshots : {&prologue->memory, &existing->second.memory}) {
-                for (const auto& memory : *snapshots) {
-                    if (!V::CaptureScalarWords(words, memory.address, memory.words))
-                        return false;
-                }
-            }
-            prologue->memory = V::PackScalarSnapshots(words);
         }
         if (prologue->memory.size() + prologue->buffers.size() + prologue->images.size() * 2 +
                     program.uses_gds > V::Gpu::MaxRawBuffers)
@@ -3978,6 +3971,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
     const auto& compiled = virtual_compute_code->program;
+    if (!capture.HasCapacity(compiled.uses_gds ? 1u : 0u))
+        return false;
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
     const auto limits = instance.GetPhysicalDevice().getProperties().limits;
     struct Resource {
