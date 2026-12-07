@@ -58,7 +58,96 @@ static void TestEqaaMapping() {
     assert(invalid.Valid() && !invalid.ColorAt(7) && !invalid.Resolve(ColorFormat::Unorm8));
 }
 
+static void TestColorAttachmentLayouts() {
+    using F = ColorFormat;
+    constexpr std::array formats{F::Unorm8, F::Srgb8, F::Snorm8, F::Unorm16,
+                                 F::Snorm16, F::Float16, F::Float32, F::Unorm1010102};
+    for (auto format : formats) {
+        for (Raw channels : {1u, 2u, 4u}) {
+            const auto layout = ColorAttachmentLayout::Describe(format, channels);
+            if (format == F::Unorm1010102 && channels != 4) {
+                assert(!layout);
+                continue;
+            }
+            assert(layout && layout->Valid());
+            assert(layout->PresentMask() == (1u << channels) - 1);
+            std::array<std::uint8_t, 16> bytes{};
+            const auto region = std::span(bytes).first(layout->bytes_per_pixel);
+            const auto initial = layout->Decode(region);
+            assert(initial);
+            for (Raw c = 0; c < channels; ++c)
+                assert((*initial)[c] == 0);
+            if (channels < 4) {
+                assert((*initial)[2] == 0);
+                assert(DecodeColor(format, (*initial)[3], 3) == 1.f);
+            }
+            // Exercise every physical bit independently. Missing channels may
+            // never appear in the serialized texel.
+            for (Raw bit = 0; bit < 8 * layout->bytes_per_pixel; ++bit) {
+                bytes.fill(0);
+                bytes[bit / 8] = static_cast<std::uint8_t>(1u << (bit % 8));
+                const auto decoded = layout->Decode(region);
+                assert(decoded);
+                std::array<std::uint8_t, 16> encoded;
+                encoded.fill(0xa5);
+                assert(layout->Encode(*decoded, std::span(encoded).first(region.size())));
+                assert(std::equal(region.begin(), region.end(), encoded.begin()));
+                for (std::size_t i = region.size(); i < encoded.size(); ++i)
+                    assert(encoded[i] == 0xa5);
+            }
+            RawColor maximum{};
+            for (Raw c = 0; c < channels; ++c)
+                maximum[c] = ColorComponentMask(format, c);
+            assert(layout->Encode(maximum, region));
+            for (auto byte : region) assert(byte == 255);
+            const auto saved = bytes;
+            assert(!layout->Encode(maximum, region.first(region.size() - 1)));
+            assert(bytes == saved);
+            assert(!layout->Decode(region.first(region.size() - 1)));
+            if (format != F::Float32) {
+                maximum[channels - 1]++;
+                assert(!layout->Encode(maximum, region));
+                assert(bytes == saved);
+            }
+        }
+    }
+    assert(!ColorAttachmentLayout::Describe(F::None, 4));
+    assert(!ColorAttachmentLayout::Describe(F::Unorm8, 0));
+    assert(!ColorAttachmentLayout::Describe(F::Unorm8, 3));
+    assert(!ColorAttachmentLayout::Describe(F::Unorm8, 5));
+    const ColorAttachmentLayout malformed{F::Unorm8, 1, 4};
+    assert(!malformed.Valid());
+    assert(malformed.PresentMask() == 0);
+    const auto packed = ColorAttachmentLayout::Describe(F::Unorm1010102, 4);
+    std::array<std::uint8_t, 4> packed_bytes{};
+    assert(packed->Encode(RawColor{1, 2, 3, 2}, packed_bytes));
+    assert((packed_bytes == std::array<std::uint8_t, 4>{1, 8, 48, 128}));
+    assert(packed->Decode(packed_bytes) == (RawColor{1, 2, 3, 2}));
+
+    // A narrow attachment still provides the conventional missing alpha
+    // of one to the blending unit, without writing a nonexistent channel.
+    const auto rg = ColorAttachmentLayout::Describe(F::Unorm8, 2);
+    std::array<std::uint8_t, 2> rg_bytes{32, 64};
+    MergerState state;
+    state.targets[0].format = F::Unorm8;
+    state.targets[0].write_mask = rg->PresentMask();
+    state.targets[0].blend = true;
+    state.targets[0].rgb = {BlendFactor::DstAlpha, BlendFactor::Zero, BlendOp::Add};
+    SampleState sample;
+    sample.colors[0] = *rg->Decode(rg_bytes);
+    ShaderResult shader;
+    shader.colors[0] = {1.f, 0.5f, 0.25f, 0.f};
+    shader.written[0] = 15;
+    const SampleInput input{0.5f, true, true};
+    const auto admission = Admit(state, input, sample);
+    assert(Finish(state, input, admission, shader, sample).status == MergeStatus::Success);
+    assert(sample.colors[0][2] == 0 && sample.colors[0][3] == 255);
+    assert(rg->Encode(sample.colors[0], rg_bytes));
+    assert((rg_bytes == std::array<std::uint8_t, 2>{255, 128}));
+}
+
 int main() {
+    TestColorAttachmentLayouts();
     TestEqaaMapping();
     AlphaCoverageProfile profile;
     profile.samples = 4;
