@@ -1988,14 +1988,32 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 Mask{third->token}|(Mask{control}<<32)};
             break;
         }
-        case Opcode::V_FMA_F32: {
-            const auto lhs = EncodeOperand(a, true), rhs = EncodeOperand(b, true);
-            const auto third = EncodeOperand(inst.src[2], true);
+        case Opcode::V_FMA_F32:
+        case Opcode::V_MAD_F32:
+        case Opcode::V_MAC_F32:
+        case Opcode::V_MADMK_F32:
+        case Opcode::V_MADAK_F32:
+        case Opcode::V_MIN3_F32:
+        case Opcode::V_MAX3_F32:
+        case Opcode::V_MED3_F32: {
+            using Fn = Float32::Ternary;
+            const auto fn = inst.opcode == Opcode::V_FMA_F32 ? Fn::Fused :
+                            inst.opcode == Opcode::V_MIN3_F32 ? Fn::Min3 :
+                            inst.opcode == Opcode::V_MAX3_F32 ? Fn::Max3 :
+                            inst.opcode == Opcode::V_MED3_F32 ? Fn::Median3 : Fn::MultiplyAdd;
+            const auto lhs = EncodeOperand(a, true);
+            auto rhs = EncodeOperand(b, true);
+            auto third = inst.opcode == Opcode::V_MAC_F32
+                             ? std::optional{EncodedOperand{OperandKind::Vector, Word(dst.code)}}
+                             : EncodeOperand(inst.src[2], true);
+            if (inst.opcode == Opcode::V_MADMK_F32)
+                std::swap(rhs, third);
             if (!fp32_mode || *fp32_mode > 15 || !Vector(dst) || !lhs || !rhs || !third)
                 return bad();
             const Word control = static_cast<Word>(lhs->kind) |
                                  (static_cast<Word>(rhs->kind) << 2) |
-                                 (static_cast<Word>(third->kind) << 4) | (*fp32_mode << 6);
+                                 (static_cast<Word>(third->kind) << 4) | (*fp32_mode << 6) |
+                                 (static_cast<Word>(fn) << 10);
             op = {Op::FloatFma, dst.code, lhs->value, rhs->value,
                   Mask{third->value} | (Mask{control} << 32)};
             break;
@@ -2170,6 +2188,40 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::FloatAlu, dst.code, lhs->value, rhs->value,
                   static_cast<Mask>(fn) | (static_cast<Mask>(lhs->kind) << 8) |
                       (static_cast<Mask>(rhs->kind) << 10) | (Mask{rounding} << 12)};
+            break;
+        }
+        case Opcode::V_MIN_F32:
+        case Opcode::V_MAX_F32:
+        case Opcode::V_FRACT_F32:
+        case Opcode::V_FREXP_EXP_I32_F32:
+        case Opcode::V_FREXP_MANT_F32:
+        case Opcode::V_LDEXP_F32:
+        case Opcode::V_CVT_FLR_I32_F32:
+        case Opcode::V_CVT_RPI_I32_F32:
+        case Opcode::V_CVT_OFF_F32_I4: {
+            using Fn = Float32::Function;
+            Fn fn{};
+            switch (inst.opcode) {
+            case Opcode::V_MIN_F32: fn = Fn::Min; break;
+            case Opcode::V_MAX_F32: fn = Fn::Max; break;
+            case Opcode::V_FRACT_F32: fn = Fn::Fract; break;
+            case Opcode::V_FREXP_EXP_I32_F32: fn = Fn::FrexpExponent; break;
+            case Opcode::V_FREXP_MANT_F32: fn = Fn::FrexpMantissa; break;
+            case Opcode::V_LDEXP_F32: fn = Fn::Ldexp; break;
+            case Opcode::V_CVT_FLR_I32_F32: fn = Fn::FloorToI32; break;
+            case Opcode::V_CVT_RPI_I32_F32: fn = Fn::RoundPlusHalfToI32; break;
+            default: fn = Fn::OffsetI4ToF32; break;
+            }
+            const bool binary = fn == Fn::Min || fn == Fn::Max || fn == Fn::Ldexp;
+            const auto lhs = EncodeOperand(a, true);
+            const auto rhs = binary ? EncodeOperand(b, true)
+                                    : std::optional{EncodedOperand{OperandKind::Immediate, 0}};
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(dst) || !lhs || !rhs ||
+                (fn == Fn::OffsetI4ToF32 && lhs->kind != OperandKind::Immediate))
+                return bad();
+            op = {Op::FloatAlu, dst.code, lhs->value, rhs->value,
+                  static_cast<Mask>(fn) | (static_cast<Mask>(lhs->kind) << 8) |
+                      (static_cast<Mask>(rhs->kind) << 10) | (Mask{*fp32_mode} << 12)};
             break;
         }
         case Opcode::V_TRUNC_F32:
