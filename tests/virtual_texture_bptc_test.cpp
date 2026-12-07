@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <cmath>
+#include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::cerr << "FAIL line " << __LINE__ << ": " << #x << '\n'; std::abort(); } } while (false)
 using namespace Shader::Virtual::Texture;
@@ -307,6 +308,183 @@ void TestLinearRejection() {
     CHECK(!PlainFormat(Encoding::Float32, 32, 3).Valid());
 }
 
+void TestIntegerScalarLinear() {
+    for (const auto encoding : {Encoding::Uint, Encoding::Sint}) {
+        for (const unsigned bits : {8u, 16u}) {
+            const auto format = PlainFormat(encoding, bits, 1);
+            CHECK(format.Valid() && format.Integer() && format.Components() == 1);
+            const Word count = 1u << bits;
+            for (Word raw = 0; raw < count; ++raw) {
+                std::array<std::uint8_t, 2> original{};
+                auto bytes = std::span{original}.first(format.bytes);
+                StoreLittle(bytes, raw);
+                std::array<Word, 4> value{};
+                CHECK(DecodeLinearImage(format, 1, 1, bytes, value));
+                const Word expected = encoding == Encoding::Sint && raw >= count / 2
+                                          ? raw - count : raw;
+                CHECK((value == std::array<Word, 4>{expected, 0, 0, 1}));
+                std::array<std::uint8_t, 2> encoded{0x55, 0xaa};
+                auto destination = std::span{encoded}.first(format.bytes);
+                CHECK(EncodeLinearIntegerImage(format, 1, 1, value, destination));
+                CHECK(std::ranges::equal(destination, bytes));
+            }
+        }
+        const auto format = PlainFormat(encoding, 32, 1);
+        for (const Word raw : {0u, 1u, 0x7fffffffu, 0x80000000u, 0xffffffffu,
+                               0x7f800000u, 0x7fc12345u}) {
+            std::array<std::uint8_t, 4> bytes{};
+            StoreLittle(bytes, raw);
+            std::array<Word, 4> value{};
+            CHECK(DecodeLinearImage(format, 1, 1, bytes, value));
+            CHECK((value == std::array<Word, 4>{raw, 0, 0, 1}));
+            std::array<std::uint8_t, 4> encoded{};
+            CHECK(EncodeLinearIntegerImage(format, 1, 1, value, encoded));
+            CHECK(encoded == bytes);
+        }
+    }
+}
+
+void TestIntegerPackedLinear() {
+    for (const bool signed_format : {false, true}) {
+        const auto& format = signed_format ? A2B10G10R10Sint : A2B10G10R10Uint;
+        CHECK(format.Valid() && format.Integer() && format.Components() == 4);
+        constexpr std::array<unsigned, 4> shifts{0, 10, 20, 30};
+        constexpr std::array<unsigned, 4> widths{10, 10, 10, 2};
+        // Exhaust every component code while the other components contain
+        // distinct values. This detects fields crossing byte boundaries
+        // and inadvertent modification of neighboring components.
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            const Word count = 1u << widths[channel];
+            for (Word value = 0; value < count; ++value) {
+                std::array<Word, 4> raw{0x155, 0x2aa, 0x3ff, 2};
+                raw[channel] = value;
+                Word packed = 0;
+                for (unsigned c = 0; c < 4; ++c)
+                    packed |= raw[c] << shifts[c];
+                const auto decoded = DecodeSingle(format, packed);
+                std::array<Word, 4> expected{};
+                for (unsigned c = 0; c < 4; ++c) {
+                    const Word limit = 1u << widths[c];
+                    expected[c] = signed_format && raw[c] >= limit / 2
+                                      ? raw[c] - limit : raw[c];
+                }
+                CHECK(decoded == expected);
+                std::array<std::uint8_t, 4> encoded{};
+                CHECK(EncodeLinearIntegerImage(format, 1, 1, expected, encoded));
+                CHECK(ReadLittle(encoded) == packed);
+            }
+        }
+    }
+}
+
+void TestIntegerMultichannelLinear() {
+    // Use independently encoded byte patterns for the formats that have
+    // 1, 2 or 4 components. Distinct values on every pixel and channel
+    // expose accidental widening, swizzle or texel-stride errors.
+    Word rng = 0x274bc801;
+    constexpr unsigned width = 7, height = 3, pixels = width * height;
+    for (const auto encoding : {Encoding::Uint, Encoding::Sint}) {
+        for (const unsigned bits : {8u, 16u, 32u}) {
+            for (const unsigned channels : {1u, 2u, 4u}) {
+                const auto format = PlainFormat(encoding, bits, channels);
+                CHECK(format.Valid() && format.Integer() && format.Components() == channels);
+                const Word mask = bits == 32 ? ~Word{0} : (1u << bits) - 1;
+                std::vector<std::uint8_t> bytes(pixels * format.bytes);
+                std::array<Word, pixels * 4> expected{};
+                for (unsigned pixel = 0; pixel < pixels; ++pixel) {
+                    expected[pixel * 4 + 3] = 1;
+                    for (unsigned channel = 0; channel < channels; ++channel) {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 17;
+                        rng ^= rng << 5;
+                        const Word raw = rng & mask;
+                        const Word sign = 1u << (bits - 1);
+                        const Word canonical =
+                            encoding == Encoding::Sint && (raw & sign) ? raw | ~mask : raw;
+                        expected[pixel * 4 + channel] = canonical;
+                        StoreLittle(std::span{bytes}.subspan(
+                                        pixel * format.bytes + channel * (bits / 8), bits / 8),
+                                    raw);
+                    }
+                }
+                std::array<Word, pixels * 4> actual{};
+                CHECK(DecodeLinearImage(format, width, height, bytes, actual));
+                CHECK(actual == expected);
+                std::vector<std::uint8_t> encoded(bytes.size(), 0xff);
+                CHECK(EncodeLinearIntegerImage(format, width, height, actual, encoded));
+                CHECK(encoded == bytes);
+                const auto preserved = actual;
+                // Select blue, red, one, zero. Missing channels have
+                // already been supplied by canonical decoding.
+                CHECK(SwizzleRgba32f(actual, 0x0146, true));
+                for (unsigned pixel = 0; pixel < pixels; ++pixel) {
+                    CHECK(actual[pixel * 4] == preserved[pixel * 4 + 2]);
+                    CHECK(actual[pixel * 4 + 1] == preserved[pixel * 4]);
+                    CHECK(actual[pixel * 4 + 2] == 1u);
+                    CHECK(actual[pixel * 4 + 3] == 0u);
+                }
+            }
+        }
+    }
+}
+
+void TestIntegerEncodingRejection() {
+    // Reject both positive overflow and negative values in unsigned
+    // formats; signed formats accept only correctly sign-extended values.
+    for (const auto encoding : {Encoding::Uint, Encoding::Sint}) {
+        for (const unsigned bits : {8u, 16u}) {
+            const auto format = PlainFormat(encoding, bits, 2);
+            const Word sign = 1u << (bits - 1);
+            const Word max = encoding == Encoding::Sint ? sign - 1 : sign * 2 - 1;
+            const Word min = encoding == Encoding::Sint ? Word{0} - sign : 0;
+            std::array<Word, 8> values{max, min, 0, 1, min, max, 0, 1};
+            std::vector<std::uint8_t> bytes(2 * format.bytes, 0x55);
+            CHECK(EncodeLinearIntegerImage(format, 2, 1, values, bytes));
+            std::array<Word, 8> decoded{};
+            CHECK(DecodeLinearImage(format, 2, 1, bytes, decoded));
+            CHECK(decoded == values);
+
+            // Corrupt the last component, not the first. An encoder
+            // which checks while writing would mutate the first pixel.
+            const auto original = bytes;
+            values[5] = max + 1;
+            CHECK(!EncodeLinearIntegerImage(format, 2, 1, values, bytes));
+            CHECK(bytes == original);
+            values[5] = min - 1;
+            CHECK(!EncodeLinearIntegerImage(format, 2, 1, values, bytes));
+            CHECK(bytes == original);
+            values[5] = max;
+            CHECK(!EncodeLinearIntegerImage(format, 0, 1, values, bytes));
+            CHECK(!EncodeLinearIntegerImage(format, 2, 1,
+                                            std::span{values}.first(7), bytes));
+            CHECK(!EncodeLinearIntegerImage(format, 2, 1, values,
+                                            std::span{bytes}.first(bytes.size() - 1)));
+            CHECK(bytes == original);
+        }
+    }
+    for (const auto& format : {A2B10G10R10Uint, A2B10G10R10Sint}) {
+        std::array<Word, 4> value{0, 0, 0, 4};
+        std::array<std::uint8_t, 4> bytes{11, 22, 33, 44};
+        const auto original = bytes;
+        CHECK(!EncodeLinearIntegerImage(format, 1, 1, value, bytes));
+        CHECK(bytes == original);
+        value[3] = 0;
+        value[2] = 1024;
+        CHECK(!EncodeLinearIntegerImage(format, 1, 1, value, bytes));
+        CHECK(bytes == original);
+    }
+    auto mixed = PlainFormat(Encoding::Uint, 8, 4);
+    mixed.fields[2].encoding = Encoding::Unorm;
+    CHECK(!mixed.Valid());
+    std::array<Word, 4> source{1, 2, 3, 4};
+    std::array<std::uint8_t, 4> dest{5, 6, 7, 8};
+    const auto before = dest;
+    CHECK(!EncodeLinearIntegerImage(mixed, 1, 1, source, dest));
+    CHECK(!EncodeLinearIntegerImage(PlainFormat(Encoding::Unorm, 8, 4),
+                                    1, 1, source, dest));
+    CHECK(dest == before);
+}
+
 int main() {
     // Validate conversion for every binary16 encoding, including signed zeros,
     // infinities and NaN payloads (the decoder's format conversion is bitwise).
@@ -317,5 +495,9 @@ int main() {
     TestPackedNormalizedLinear();
     TestPackedFloatLinear();
     TestLinearRejection();
+    TestIntegerScalarLinear();
+    TestIntegerPackedLinear();
+    TestIntegerMultichannelLinear();
+    TestIntegerEncodingRejection();
     std::cout << "PASS: BC6H 14 modes x 2 x 512; BC7 8 modes x 512; 65536 binary16 patterns; reserved modes; image bounds and sRGB\n";
 }
