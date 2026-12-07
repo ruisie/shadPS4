@@ -182,14 +182,17 @@ inline constexpr Word NoPcLink = 128;
 enum class Half16Function : Word {
     Shl, Shr, Sar, Min3, Max3, Med3,
     Add, Sub, SubReverse, Mul, Min, Max, Ldexp, Mad,
-    AddU, AddS, SubS, MadS,
+    AddU, AddS, SubS, MadS, Reciprocal, Sqrt,
 };
 constexpr bool Half16Ternary(Half16Function fn) {
     return (fn >= Half16Function::Min3 && fn <= Half16Function::Med3) ||
            fn == Half16Function::Mad || fn == Half16Function::MadS;
 }
+constexpr bool Half16Unary(Half16Function fn) {
+    return fn == Half16Function::Reciprocal || fn == Half16Function::Sqrt;
+}
 constexpr bool Half16Floating(Half16Function fn) {
-    return fn >= Half16Function::Min3 && fn <= Half16Function::Mad;
+    return (fn >= Half16Function::Min3 && fn <= Half16Function::Mad) || Half16Unary(fn);
 }
 constexpr bool Half16FloatOperand(Half16Function fn, Word index) {
     return Half16Floating(fn) && !(fn == Half16Function::Ldexp && index == 1);
@@ -205,12 +208,15 @@ constexpr Word Half16DestinationHigh = 1u << 16;
 constexpr Word Half16Clamp = 1u << 23;
 constexpr Word Half16ControlLimit = 1u << 26;
 
-constexpr bool Half16ControlValid(Word flags, Word third_source) {
+constexpr bool Half16ControlValid(Word flags, Word third_source, Word second_source = 0) {
     const auto fn = DecodeHalf16Function(flags);
-    if (flags >= Half16ControlLimit || fn > Half16Function::MadS)
+    if (flags >= Half16ControlLimit || fn > Half16Function::Sqrt)
         return false;
     if (!Half16Ternary(fn) && (third_source || (flags & ((3u << 11) | (1u << 15) |
                                                         (1u << 19) | (1u << 22)))))
+        return false;
+    if (Half16Unary(fn) && (second_source || (flags & ((3u << 9) | (1u << 14) |
+                                                       (1u << 18) | (1u << 21)))))
         return false;
     if (!Half16Floating(fn) && (flags & ((15u << 3) | (63u << 17))))
         return false;
@@ -1543,11 +1549,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto fn = DecodeHalf16Function(flags);
         const Word mode = (flags >> 3) & 15u;
         const bool ternary = Half16Ternary(fn);
-        const Word count = ternary ? 3 : 2;
+        const Word count = Half16Unary(fn) ? 1 : ternary ? 3 : 2;
         const Word destination_shift = flags & Half16DestinationHigh ? 16 : 0;
         const bool clamp = flags & Half16Clamp;
         const std::array source{i.a, i.b, static_cast<Word>(i.imm >> 32)};
-        if (!Half16ControlValid(flags, source[2]) || !vr(i.dst))
+        if (!Half16ControlValid(flags, source[2], source[1]) || !vr(i.dst))
             return Status::InvalidProgram;
         std::array<OperandKind, 3> kinds{};
         for (Word k = 0; k < count; ++k) {
@@ -1592,7 +1598,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                     fn == Half16Function::SubS ? PackedInteger16::SubS : PackedInteger16::MadS;
                 result = EvalPackedInteger16(integer, operands[0], operands[1], operands[2], clamp);
             } else if (fn >= Half16Function::Add) {
-                if (fn == Half16Function::Ldexp) {
+                if (Half16Unary(fn)) {
+                    const auto f = fn == Half16Function::Reciprocal ?
+                        Float16::UnaryFunction::Reciprocal : Float16::UnaryFunction::Sqrt;
+                    if (!Float16::UnaryAdmissible(f, operands[0], mode))
+                        return Status::UndefinedInput;
+                    result = Float16::EvaluateUnary(f, operands[0], mode);
+                } else if (fn == Half16Function::Ldexp) {
                     result = Float16::Ldexp(operands[0], operands[1], mode);
                 } else if (fn == Half16Function::Mad) {
                     if (!Float16::UnambiguousMad(operands[0], operands[1], operands[2], mode, result))
