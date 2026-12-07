@@ -3061,6 +3061,12 @@ bool flat_alias_view(uint header, out FlatAliasView view) {
            view.image.height == max(1u, height >> view.base_mip);
 }
 
+bool flat_alias_same_descriptor(uint a, uint b) {
+    for (uint k = 0u; k < 8u; ++k)
+        if (image_descriptor_word(a, k) != image_descriptor_word(b, k)) return false;
+    return true;
+}
+
 bool flat_alias_same_view(FlatAliasView a, FlatAliasView b) {
     return a.first == b.first && a.count == b.count && a.base_mip == b.base_mip &&
            a.base_layer == b.base_layer && a.image.levels == b.image.levels &&
@@ -3106,7 +3112,10 @@ bool flat_alias_publish(uint source_header, uvec2 effect_mask, uint offsets[64],
             continue;
         FlatAliasView target;
         if (!flat_alias_view(header, target)) return false;
-        if (flat_alias_same_view(source, target)) continue;
+        if (flat_alias_same_view(source, target)) {
+            if (!flat_alias_same_descriptor(source_header, header)) return false;
+            continue;
+        }
         if (flat_alias_storage_overlap(source, target)) return false;
         if (!publish) {
             // Different physical views cannot share overlapping canonical
@@ -3122,7 +3131,8 @@ bool flat_alias_publish(uint source_header, uvec2 effect_mask, uint offsets[64],
                 FlatAliasView prior;
                 if (!flat_alias_view(prior_header, prior)) return false;
                 if (flat_alias_storage_overlap(prior, target) &&
-                    !flat_alias_same_view(prior, target))
+                    !(flat_alias_same_view(prior, target) &&
+                      flat_alias_same_descriptor(prior_header, header)))
                     return false;
             }
         }
