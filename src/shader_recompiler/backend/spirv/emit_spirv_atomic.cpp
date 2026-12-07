@@ -29,10 +29,13 @@ static std::pair<Id, Id> BufferAtomicArgs(EmitContext& ctx) {
     return {scope, semantics};
 }
 
+Id FixImageAtomicCoords(EmitContext& ctx, Id coords, AmdGpu::ImageType image_type);
+
 static Id GetImageAtomicPointer(EmitContext& ctx, u32 handle, Id coords, bool is_float) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id spv_pointer_type = is_float ? ctx.image_f32 : ctx.image_u32;
-    return ctx.OpImageTexelPointer(spv_pointer_type, texture.id, coords, ctx.ConstU32(0U));
+    const Id fixed_coords = FixImageAtomicCoords(ctx, coords, texture.view_type);
+    return ctx.OpImageTexelPointer(spv_pointer_type, texture.id, fixed_coords, ctx.u32_zero_value);
 }
 
 static Id SharedAtomicB32(EmitContext& ctx, Id offset, Id value, AtomicFunc atomic_func,
