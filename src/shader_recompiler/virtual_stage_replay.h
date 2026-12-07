@@ -299,6 +299,7 @@ struct FragmentExportLayout {
     bool dual_source{};
     Word packed_unorm16_targets{}, packed_snorm16_targets{};
     bool valid_mask_required{};
+    Word integer_targets{}, packed_uint16_targets{}, packed_sint16_targets{};
     // Guest EXP register enable bits are intersected with the configured
     // export format, then mapped to attachment component order. Keep the
     // defaults identical to the previous ABGR32/identity profile.
@@ -307,6 +308,11 @@ struct FragmentExportLayout {
         0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654, 0x7654};
 
     constexpr bool ValidComponents() const {
+        if ((integer_targets & ~255u) || (packed_uint16_targets & packed_sint16_targets) ||
+            ((packed_uint16_targets | packed_sint16_targets) & ~integer_targets) ||
+            (integer_targets & (packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets)) ||
+            (dual_source && (integer_targets & 3u)))
+            return false;
         for (Word t = 0; t < Fragment::TargetCount; ++t) {
             if ((component_masks[t] & ~15u) || component_maps[t] > 0xffffu ||
                 ((PackedTargets() & (1u << t)) && component_masks[t] != 15))
@@ -326,7 +332,8 @@ struct FragmentExportLayout {
         return selector >= 4 ? selector - 4 : component;
     }
     constexpr Word PackedTargets() const {
-        return packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets;
+        return packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets |
+               packed_uint16_targets | packed_sint16_targets;
     }
     constexpr Word Components() const {
         return (depth ? 1u : 0u) | (sample_mask ? 4u : 0u);
@@ -368,6 +375,7 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         (layout.packed_unorm16_targets & layout.packed_snorm16_targets))
         return std::nullopt;
     Fragment::ShaderResult result;
+    result.integer_targets = layout.integer_targets;
     const auto wave = state.subspan(
         Gpu::HeaderWords + (lane / Virtual::Width) * Gpu::WaveWords, Gpu::WaveWords);
     if (!wave[Gpu::Halted] || !(wave[Gpu::ExportDone] & Virtual::ExportDoneBit))
@@ -385,6 +393,7 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
         if (!value) {
             return std::nullopt;
         }
+        const bool integer = (layout.integer_targets & (1u << target)) != 0;
         if (layout.PackedTargets() & (1u << target)) {
             const Word bit = 1u << target;
             const auto format = (layout.packed_unorm16_targets & bit) ? Fragment::ColorFormat::Unorm16
@@ -395,29 +404,45 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
             for (Word pair = 0; pair < 4; pair += 2) {
                 if (value->written & (1u << pair)) {
                     result.written[target] |= 3u << pair;
-                    result.colors[target][pair] =
-                        Fragment::DecodeColor(format, value->values[pair] & 65535u, pair);
-                    result.colors[target][pair + 1] =
-                        Fragment::DecodeColor(format, value->values[pair] >> 16, pair + 1);
+                    if (integer) {
+                        const Word lo = value->values[pair] & 65535u;
+                        const Word hi = value->values[pair] >> 16;
+                        const bool sign = (layout.packed_sint16_targets & bit) != 0;
+                        result.integer_colors[target][pair] = sign ? (lo ^ 32768u) - 32768u : lo;
+                        result.integer_colors[target][pair + 1] = sign ? (hi ^ 32768u) - 32768u : hi;
+                    } else {
+                        result.colors[target][pair] =
+                            Fragment::DecodeColor(format, value->values[pair] & 65535u, pair);
+                        result.colors[target][pair + 1] =
+                            Fragment::DecodeColor(format, value->values[pair] >> 16, pair + 1);
+                    }
                 }
             }
         } else {
             result.written[target] = value->written & layout.component_masks[target];
             for (Word c = 0; c < 4; ++c) {
                 if (result.written[target] & (1u << c)) {
-                    result.colors[target][c] = std::bit_cast<float>(value->values[c]);
+                    if (integer)
+                        result.integer_colors[target][c] = value->values[c];
+                    else
+                        result.colors[target][c] = std::bit_cast<float>(value->values[c]);
                 }
             }
         }
         const auto guest_values = result.colors[target];
+        const auto guest_integer_values = result.integer_colors[target];
         const Word guest_mask = result.written[target];
         result.colors[target] = {};
+        result.integer_colors[target] = {};
         result.written[target] = 0;
         for (Word c = 0; c < 4; ++c) {
             const Word source = layout.MapComponent(target, c);
             if (!(guest_mask & (1u << source)))
                 continue;
-            result.colors[target][c] = guest_values[source];
+            if (integer)
+                result.integer_colors[target][c] = guest_integer_values[source];
+            else
+                result.colors[target][c] = guest_values[source];
             result.written[target] |= 1u << c;
         }
     }
