@@ -554,9 +554,8 @@ static void CheckOverlappingImagePublication() {
         } else {
             assert(a() && b());
         }
-        // The same shader cannot execute two distinct overlapping mutable
-        // views until its instruction-level storage aliases are supported.
-        assert(!access.Register(0, base, bytes, false, A::ExactImage, 2, part));
+        // Both instruction-level and cross-stage raw aliases are now admitted.
+        assert(access.Register(0, base, bytes, false, A::ExactImage, 2, part));
         auto sampled = part;
         sampled.coherent_raw = false;
         assert(!access.Register(2, base, bytes, false, A::ExactImage, 3, sampled));
@@ -641,6 +640,104 @@ static void CheckOverlappingImagePublication() {
         assert(std::ranges::equal(std::span{a}.first(4),std::span{original_a}.first(4)));
         assert(std::ranges::equal(std::span{b}.first(4),std::span{original_b}.first(4)));
         assert(std::ranges::equal(std::span{c}.first(4),std::span{original_c}.first(4)));
+    }
+}
+
+static void CheckInstructionImageAliasOutput() {
+    using K = ResourceKind;
+    using Flat = FlatImageSnapshot;
+    using Layout = ImageSnapshotLayout;
+    constexpr Flat::Descriptor a{0x100,0,3u|(3u<<14u),(13u<<28u)|(2u<<16u),3,2u<<13u,0,0};
+    constexpr Flat::Descriptor b{0x100,0,3u|(3u<<14u),(13u<<28u)|(2u<<16u)|(1u<<12u),
+                                 3,1u|(3u<<13u),0,0};
+    const auto al=Layout::Create(4,4,3,Layout::Kind::Array2D,3);
+    const auto bl=Layout::Create(2,2,3,Layout::Kind::Array2D,2);
+    assert(al && bl);
+    const Word split=al->words;
+    const auto make = [&] {
+        std::vector<Word> storage(split+bl->words);
+        const auto ah=al->Header(), bh=bl->Header();
+        std::ranges::copy(ah,storage.begin());
+        std::ranges::copy(bh,storage.begin()+split);
+        for (Word i=4;i<split;++i) storage[i]=1;
+        for (Word i=split+4;i<storage.size();++i) storage[i]=1;
+        return storage;
+    };
+    const auto original=make();
+    const auto av=Flat::FromDescriptor(a,std::span{original}.first(split));
+    const auto bv=Flat::FromDescriptor(b,std::span{original}.subspan(split));
+    assert(av && bv);
+    for (bool reverse:{false,true}) for (bool peer_writable:{false,true}) {
+        auto storage=original;
+        std::vector<Gpu::RawBinding> bindings;
+        const auto bind=[&](const Flat::Descriptor& descriptor,Word first,Word count,
+                            Word sgpr,bool writable) {
+            std::array<Word,4> lo{},hi{};
+            std::copy_n(descriptor.begin(),4,lo.begin());
+            std::copy_n(descriptor.begin()+4,4,hi.begin());
+            bindings.push_back({lo,first,count,sgpr,writable?K::ImageWriteLow:K::ImageLow});
+            bindings.back().image_alias=true;
+            bindings.push_back({hi,first,count,sgpr+4,writable?K::ImageWriteHigh:K::ImageHigh});
+            bindings.back().image_alias=true;
+        };
+        if (reverse) {
+            bind(b,split,bl->words,8,peer_writable);
+            bind(a,0,al->words,0,false);
+            bind(a,0,al->words,16,true);
+        } else {
+            bind(a,0,al->words,16,true);
+            bind(a,0,al->words,0,false);
+            bind(b,split,bl->words,8,peer_writable);
+        }
+        R::ReadOnlyBufferSet set{bindings,storage,storage};
+        assert(set.Valid());
+        auto valid=original;
+        // The two different descriptors address one physical texel.
+        const Word lhs=*al->Texel(1,0,0,1);
+        const Word rhs=split+*bl->Texel(0,0,0,0);
+        const Word only_b=split+*bl->Texel(0,0,0,2);
+        valid[lhs]=1234;
+        valid[rhs]=1234;
+        if (peer_writable)
+            valid[only_b]=5678;
+        auto inconsistent=valid;
+        inconsistent[rhs]^=1u;
+        assert(!set.AcceptOutput(inconsistent));
+        assert(storage==original);
+        auto header=valid;
+        header[split+1]^=1u;
+        assert(!set.AcceptOutput(header));
+        assert(storage==original);
+        if (!peer_writable) {
+            auto widened=valid;
+            widened[only_b]=5678;
+            assert(!set.AcceptOutput(widened));
+            assert(storage==original);
+        }
+        assert(set.AcceptOutput(valid));
+        assert(storage==valid);
+        // Scratch publication must retain the original guest permissions.
+        auto scratch=storage;
+        auto scratch_set=set.WithScratch(bindings,scratch);
+        auto next=scratch;
+        next[lhs]=8888;
+        next[rhs]=8888;
+        assert(scratch_set.AcceptOutput(next));
+        assert(storage==valid);
+        assert(set.PublishScratch(scratch));
+        assert(storage==next);
+        // A read-only descriptor cannot become a store instruction merely
+        // because its snapshot has a derived update interval.
+        WorkgroupState group(64,0);
+        auto& wave=group.Waves()[0];
+        wave.exec=LaneBit(32);
+        for(Word k=0;k<8;++k) wave.SetScalar(k,a[k]);
+        for(Word k=0;k<4;++k) wave.SetVector(k,32,0);
+        wave.SetVector(8,32,0xdeadbeefu);
+        const Instruction code[]={{Op::ImageStore2D,8,0,0,ImageArrayView|1u},{Op::Halt}};
+        R::CpuDrawBackend backend;
+        assert(!backend.Execute(group,code,8,set));
+        assert(storage==next);
     }
 }
 
@@ -807,6 +904,7 @@ int main() {
     CheckCrossStageAccessDomains();
     CheckCrossStageImageSubresources();
     CheckOverlappingImagePublication();
+    CheckInstructionImageAliasOutput();
     CheckCrossStageBufferCoherence();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
