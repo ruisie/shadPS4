@@ -440,6 +440,350 @@ struct Virtual2DImageView {
     }
 };
 
+// Canonical read-only texture transfer shared by graphics replay and the
+// ordinary compute fallback. The backing allocation and the visible view
+// are different objects: copy only visible subresources, but validate the
+// complete backing before any download. No writeback uses this conversion.
+struct VirtualSampledImage {
+    using Desc = VideoCore::TextureCache::ImageDesc;
+    using Layout = Shader::Virtual::ImageSnapshotLayout;
+    using Info = decltype(std::declval<Desc>().info);
+
+    struct Format {
+        std::optional<Shader::Virtual::Texture::BlockFormat> compressed;
+        std::optional<Shader::Virtual::Texture::LinearFormat> linear;
+        bool srgb{};
+
+        static std::optional<Format> Describe(vk::Format format) {
+            namespace Tex = Shader::Virtual::Texture;
+            std::optional<Tex::BlockFormat> compressed;
+            std::optional<Tex::LinearFormat> linear;
+            bool srgb = false;
+            switch (format) {
+            case vk::Format::eR8Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
+                break;
+            case vk::Format::eR8Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 1);
+                break;
+            case vk::Format::eR8G8Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 2);
+                break;
+            case vk::Format::eR8G8Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 2);
+                break;
+            case vk::Format::eR8G8B8A8Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 4);
+                break;
+            case vk::Format::eR8G8B8A8Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 4);
+                break;
+            case vk::Format::eR16Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 1);
+                break;
+            case vk::Format::eR16Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 1);
+                break;
+            case vk::Format::eR16Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 1);
+                break;
+            case vk::Format::eR16G16Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 2);
+                break;
+            case vk::Format::eR16G16Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 2);
+                break;
+            case vk::Format::eR16G16Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 2);
+                break;
+            case vk::Format::eR16G16B16A16Unorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 4);
+                break;
+            case vk::Format::eR16G16B16A16Snorm:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 4);
+                break;
+            case vk::Format::eR16G16B16A16Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 4);
+                break;
+            case vk::Format::eR32Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 1);
+                break;
+            case vk::Format::eR32G32Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 2);
+                break;
+            case vk::Format::eR32G32B32A32Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 4);
+                break;
+            case vk::Format::eR8Srgb:
+                srgb = true;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
+                break;
+            case vk::Format::eR8G8Srgb:
+                srgb = true;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 2);
+                break;
+            case vk::Format::eR8G8B8A8Srgb:
+                srgb = true;
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 4);
+                break;
+            case vk::Format::eR5G6B5UnormPack16:
+                linear = Tex::R5G6B5Unorm;
+                break;
+            case vk::Format::eA1R5G5B5UnormPack16:
+                linear = Tex::A1R5G5B5Unorm;
+                break;
+            case vk::Format::eR5G5B5A1UnormPack16:
+                linear = Tex::R5G5B5A1Unorm;
+                break;
+            case vk::Format::eB4G4R4A4UnormPack16:
+                linear = Tex::B4G4R4A4Unorm;
+                break;
+            case vk::Format::eA2B10G10R10UnormPack32:
+                linear = Tex::A2B10G10R10Unorm;
+                break;
+            case vk::Format::eA2B10G10R10SnormPack32:
+                linear = Tex::A2B10G10R10Snorm;
+                break;
+            case vk::Format::eB10G11R11UfloatPack32:
+                linear = Tex::B10G11R11Float;
+                break;
+            case vk::Format::eE5B9G9R9UfloatPack32:
+                linear = Tex::E5B9G9R9Float;
+                break;
+            case vk::Format::eBc1RgbSrgbBlock:
+                srgb = true;
+                [[fallthrough]];
+            case vk::Format::eBc1RgbUnormBlock:
+                compressed = Tex::BlockFormat::BC1Rgb;
+                break;
+            case vk::Format::eBc1RgbaSrgbBlock:
+                srgb = true;
+                [[fallthrough]];
+            case vk::Format::eBc1RgbaUnormBlock:
+                compressed = Tex::BlockFormat::BC1Rgba;
+                break;
+            case vk::Format::eBc2SrgbBlock:
+                srgb = true;
+                [[fallthrough]];
+            case vk::Format::eBc2UnormBlock:
+                compressed = Tex::BlockFormat::BC2;
+                break;
+            case vk::Format::eBc3SrgbBlock:
+                srgb = true;
+                [[fallthrough]];
+            case vk::Format::eBc3UnormBlock:
+                compressed = Tex::BlockFormat::BC3;
+                break;
+            case vk::Format::eBc4UnormBlock:
+                compressed = Tex::BlockFormat::BC4U;
+                break;
+            case vk::Format::eBc4SnormBlock:
+                compressed = Tex::BlockFormat::BC4S;
+                break;
+            case vk::Format::eBc5UnormBlock:
+                compressed = Tex::BlockFormat::BC5U;
+                break;
+            case vk::Format::eBc5SnormBlock:
+                compressed = Tex::BlockFormat::BC5S;
+                break;
+            case vk::Format::eBc6HUfloatBlock:
+                compressed = Tex::BlockFormat::BC6U;
+                break;
+            case vk::Format::eBc6HSfloatBlock:
+                compressed = Tex::BlockFormat::BC6S;
+                break;
+            case vk::Format::eBc7SrgbBlock:
+                srgb = true;
+                [[fallthrough]];
+            case vk::Format::eBc7UnormBlock:
+                compressed = Tex::BlockFormat::BC7;
+                break;
+            default:
+                return std::nullopt;
+            }
+            if (bool(compressed) == bool(linear) || (linear && !linear->Valid()))
+                return std::nullopt;
+            return Format{compressed, linear, srgb};
+        }
+
+        u64 LayerBytes(u32 width, u32 height) const {
+            namespace Tex = Shader::Virtual::Texture;
+            if (compressed)
+                return u64{(width + 3) / 4} * ((height + 3) / 4) * Tex::BlockBytes(*compressed);
+            return u64{width} * height * linear->bytes;
+        }
+
+        bool Decode(u32 width, u32 height, std::span<const u8> source,
+                    std::span<u32> destination, u16 mapping) const {
+            namespace Tex = Shader::Virtual::Texture;
+            const bool decoded = compressed
+                                     ? Tex::DecodeImage(*compressed, width, height, source, destination)
+                                     : Tex::DecodeLinearImage(*linear, width, height, source,
+                                                              destination);
+            return decoded && (!srgb || Tex::LinearizeSrgbImage(destination)) &&
+                   Tex::SwizzleRgba32f(destination, mapping);
+        }
+    };
+
+    Desc desc;
+    Info expected;
+    Layout layout;
+    Format format;
+    u32 base_mip;
+    u32 base_layer;
+    u16 swizzle;
+    bool fixed_border;
+
+    static std::optional<VirtualSampledImage> Describe(const std::array<u32, 8>& descriptor) {
+        namespace V = Shader::Virtual;
+        const auto sharp = std::bit_cast<AmdGpu::Image>(descriptor);
+        const auto type = sharp.GetType();
+        const bool array = type == AmdGpu::ImageType::Color2DArray;
+        const bool volume = type == AmdGpu::ImageType::Color3D;
+        const bool cube = type == AmdGpu::ImageType::Cube;
+        const bool layered = array || cube;
+        const bool image_2d = type == AmdGpu::ImageType::Color2D || array;
+        const auto view = image_2d ? Virtual2DImageView::Describe(sharp) : std::nullopt;
+        const u32 backing_slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
+        const u32 slices = view ? view->layer_count : backing_slices;
+        if (!sharp.Valid() || !sharp.Address() || (!image_2d && !volume && !cube) ||
+            (image_2d && !view) || !slices || backing_slices > 16384 ||
+            (!image_2d && (sharp.base_level || sharp.base_array)) ||
+            (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
+                                           sharp.width + 1, sharp.height + 1, slices))) ||
+            (cube && sharp.NumViewLayers(true) != slices) ||
+            (volume && (sharp.last_array || sharp.NumLayers() != 1)) ||
+            sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
+            sharp.interlaced || sharp.color_transform ||
+            sharp.GetNumberConversion() != AmdGpu::NumberConversion::None ||
+            AmdGpu::IsInteger(AmdGpu::NumberFormat(sharp.num_format)))
+            return std::nullopt;
+        const auto swizzle = sharp.LoadSwizzle();
+        if (!V::Texture::CanSwizzleRgba32f(swizzle.raw))
+            return std::nullopt;
+
+        Desc desc(sharp, Shader::ImageResource{.is_array = layered});
+        const auto expected = desc.info;
+        const auto format = Format::Describe(expected.pixel_format);
+        if (!format || bool(format->compressed) != bool(expected.props.is_block) ||
+            !expected.guest_size || expected.props.is_depth ||
+            expected.size.width != sharp.width + 1 || expected.size.height != sharp.height + 1 ||
+            expected.size.depth != (volume ? slices : 1u) ||
+            expected.resources.layers != (layered ? backing_slices : 1u) ||
+            expected.resources.levels != sharp.NumLevels() || expected.num_samples != 1)
+            return std::nullopt;
+        const auto kind = cube ? Layout::Kind::Cube : array ? Layout::Kind::Array2D
+                                  : volume ? Layout::Kind::Volume : Layout::Kind::Image2D;
+        const auto layout = Layout::Create(view ? view->width : u32(sharp.width + 1),
+                                           view ? view->height : u32(sharp.height + 1),
+                                           slices, kind,
+                                           view ? view->mip_count : sharp.NumLevels());
+        if (!layout)
+            return std::nullopt;
+        const bool fixed_border =
+            !cube && !volume && swizzle == AmdGpu::IdentityMapping &&
+            (expected.pixel_format == vk::Format::eR8G8B8A8Unorm ||
+             expected.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+             expected.pixel_format == vk::Format::eR32G32B32A32Sfloat);
+        return VirtualSampledImage{desc, expected, *layout, *format,
+                                   view ? view->base_mip : 0, view ? view->base_layer : 0,
+                                   swizzle.raw, fixed_border};
+    }
+
+    bool Accepts(const Shader::Virtual::Instruction& inst) const {
+        namespace V = Shader::Virtual;
+        if (inst.op == V::Op::ImageStore2D || inst.op == V::Op::ImageAtomic2D)
+            return false;
+        if (inst.op != V::Op::ImageLoad2D)
+            return true;
+        const bool cube = layout.kind == Layout::Kind::Cube;
+        const bool volume = layout.kind == Layout::Kind::Volume;
+        const bool array = layout.kind == Layout::Kind::Array2D;
+        return (cube || bool(inst.imm & V::ImageArrayView) == array) &&
+               (!(cube || volume) || !(inst.imm & V::ImageGather)) &&
+               (!cube || !(inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)));
+    }
+
+    bool Matches(const VideoCore::Image& image) const {
+        return image.backing && image.info.guest_address == expected.guest_address &&
+               image.info.guest_size == expected.guest_size && image.info.size == expected.size &&
+               image.info.type == expected.type &&
+               image.info.resources.layers == expected.resources.layers &&
+               image.info.resources.levels == expected.resources.levels &&
+               image.info.num_samples == 1 && image.backing->num_samples == 1 &&
+               image.backing->image.image_ci.format == expected.pixel_format &&
+               image.info.pixel_format == expected.pixel_format;
+    }
+
+    // Align the beginning of each mip independently. BC texels need their
+    // block alignment and 8/16-bit formats need Vulkan's four-byte offset.
+    u64 TransferBytes() const {
+        u64 bytes = 0;
+        for (u32 mip = 0; mip < layout.levels; ++mip) {
+            bytes = (bytes + 15) & ~u64{15};
+            bytes += format.LayerBytes(layout.Width(mip), layout.Height(mip)) *
+                     layout.Slices(mip);
+        }
+        return bytes;
+    }
+
+    std::vector<vk::BufferImageCopy> Copies(u64 offset) const {
+        std::vector<vk::BufferImageCopy> copies;
+        copies.reserve(layout.levels);
+        const bool volume = layout.kind == Layout::Kind::Volume;
+        const bool layered = layout.kind == Layout::Kind::Array2D || layout.kind == Layout::Kind::Cube;
+        u64 relative = 0;
+        for (u32 mip = 0; mip < layout.levels; ++mip) {
+            relative = (relative + 15) & ~u64{15};
+            copies.push_back({.bufferOffset = offset + relative,
+                              .imageSubresource = {vk::ImageAspectFlagBits::eColor,
+                                                   base_mip + mip, base_layer,
+                                                   layered ? layout.slices : 1u},
+                              .imageExtent = {layout.Width(mip), layout.Height(mip),
+                                              volume ? layout.Slices(mip) : 1u}});
+            relative += format.LayerBytes(layout.Width(mip), layout.Height(mip)) *
+                        layout.Slices(mip);
+        }
+        return copies;
+    }
+
+    std::array<u32, 4> Header() const {
+        auto header = layout.Header();
+        if (fixed_border)
+            header[0] |= Shader::Virtual::ImageSnapshotFixedBorder;
+        return header;
+    }
+
+    bool MatchesHeader(std::span<const u32> snapshot) const {
+        const auto header = Header();
+        return snapshot.size() == layout.words &&
+               std::ranges::equal(snapshot.first(layout.HeaderWords()),
+                                  std::span{header}.first(layout.HeaderWords()));
+    }
+
+    bool Pack(std::span<u32> snapshot, const u8* texels) const {
+        if (snapshot.size() != layout.words || !texels)
+            return false;
+        const auto header = Header();
+        std::ranges::copy(std::span{header}.first(layout.HeaderWords()), snapshot.begin());
+        const auto copies = Copies(0);
+        for (u32 mip = 0; mip < layout.levels; ++mip) {
+            const auto& copy = copies[mip];
+            const auto width = layout.Width(mip), height = layout.Height(mip);
+            const auto layer_bytes = format.LayerBytes(width, height);
+            const u64 words = u64{width} * height * 4;
+            for (u32 layer = 0; layer < layout.Slices(mip); ++layer) {
+                const auto* src = texels + copy.bufferOffset + layer * layer_bytes;
+                const auto dest = snapshot.subspan(layout.offsets[mip] + layer * words, words);
+                if (!format.Decode(width, height, {src, static_cast<size_t>(layer_bytes)},
+                                   dest, swizzle))
+                    return false;
+            }
+        }
+        return true;
+    }
+};
+
 struct VirtualStorageImage {
     using Desc = VideoCore::TextureCache::ImageDesc;
     using Layout = Shader::Virtual::ImageSnapshotLayout;
@@ -454,6 +798,7 @@ struct VirtualStorageImage {
     bool written;
     ImageId id{};
     u32 first{};
+    std::optional<VirtualSampledImage> sampled;
 
     static u32 RawComponents(vk::Format format) {
         switch (format) {
@@ -513,8 +858,20 @@ struct VirtualStorageImage {
                                    components * u32{sizeof(u32)}, written};
     }
 
+    static std::optional<VirtualStorageImage> DescribeReadOnly(
+        const std::array<u32, 8>& descriptor) {
+        auto sampled = VirtualSampledImage::Describe(descriptor);
+        if (!sampled)
+            return std::nullopt;
+        VirtualStorageImage result{sampled->desc, descriptor, sampled->layout, {}, 0, false};
+        result.sampled = std::move(sampled);
+        return result;
+    }
+
     bool Accepts(const Shader::Virtual::Instruction& inst) const {
         namespace V = Shader::Virtual;
+        if (sampled)
+            return sampled->Accepts(inst);
         if (inst.op != V::Op::ImageLoad2D && inst.op != V::Op::ImageStore2D &&
             inst.op != V::Op::ImageAtomic2D)
             return true;
@@ -539,6 +896,8 @@ struct VirtualStorageImage {
     }
 
     bool Matches(const VideoCore::Image& image) const {
+        if (sampled)
+            return sampled->Matches(image);
         const auto& expected = desc.info;
         return image.backing && image.info.guest_address == expected.guest_address &&
                image.info.guest_size == expected.guest_size && image.info.size == expected.size &&
@@ -553,10 +912,14 @@ struct VirtualStorageImage {
     }
 
     u64 TransferBytes() const {
+        if (sampled)
+            return sampled->TransferBytes();
         return u64{(layout.words - layout.HeaderWords()) / 4} * texel_bytes;
     }
 
     std::vector<vk::BufferImageCopy> Copies(u64 offset) const {
+        if (sampled)
+            return sampled->Copies(offset);
         std::vector<vk::BufferImageCopy> copies;
         copies.reserve(layout.levels);
         for (u32 level = 0; level < layout.levels; ++level) {
@@ -570,7 +933,11 @@ struct VirtualStorageImage {
         return copies;
     }
 
-    void Pack(std::span<u32> snapshot, const u8* texels) const {
+    bool Pack(std::span<u32> snapshot, const u8* texels) const {
+        if (sampled)
+            return sampled->Pack(snapshot, texels);
+        if (snapshot.size() != layout.words || !texels)
+            return false;
         const auto header = layout.Header();
         std::ranges::copy(std::span{header}.first(layout.HeaderWords()), snapshot.begin());
         auto data = snapshot.subspan(layout.HeaderWords());
@@ -583,9 +950,12 @@ struct VirtualStorageImage {
                 std::ranges::copy(texel, data.begin() + pixel * 4);
             }
         }
+        return true;
     }
 
     bool MatchesHeader(std::span<const u32> snapshot) const {
+        if (sampled)
+            return sampled->MatchesHeader(snapshot);
         const auto header = layout.Header();
         return snapshot.size() == layout.words &&
                std::ranges::equal(snapshot.first(layout.HeaderWords()),
@@ -593,7 +963,7 @@ struct VirtualStorageImage {
     }
 
     bool Unpack(std::span<const u32> snapshot, u8* texels) const {
-        if (!MatchesHeader(snapshot))
+        if (sampled || !MatchesHeader(snapshot))
             return false;
         const auto data = snapshot.subspan(layout.HeaderWords());
         if (texel_bytes == 16) {
@@ -2399,7 +2769,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 read.ref.Invalidate();
                 entry->first = static_cast<u32>(result.storage.size());
                 result.storage.resize(entry->first + entry->layout.words);
-                entry->Pack(std::span{result.storage}.subspan(entry->first), read.ref.mapped);
+                if (!entry->Pack(std::span{result.storage}.subspan(entry->first), read.ref.mapped))
+                    return false;
                 written_images.push_back(std::move(*entry));
             }
         }
@@ -2412,39 +2783,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 bind_image(binding, entry->first, entry->layout.words, true);
                 continue;
             }
-            const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
-            // Canonical snapshots contain only the descriptor's visible subresources.
-            const auto type = sharp.GetType();
-            const bool array = type == AmdGpu::ImageType::Color2DArray;
-            const bool volume = type == AmdGpu::ImageType::Color3D;
-            const bool cube = type == AmdGpu::ImageType::Cube;
-            const bool layered = array || cube;
-            const bool extended = layered || volume;
-            const u32 backing_slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
-            const bool image_2d = type == AmdGpu::ImageType::Color2D || array;
-            const auto view = image_2d ? Virtual2DImageView::Describe(sharp) : std::nullopt;
-            const u32 slices = view ? view->layer_count : backing_slices;
-            if (!sharp.Valid() || !sharp.Address() ||
-                (!image_2d && !extended) || (image_2d && !view) || !slices ||
-                backing_slices > 16384 ||
-                (!image_2d && (sharp.base_level || sharp.base_array)) ||
-                (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
-                                               sharp.width + 1, sharp.height + 1, slices))) ||
-                (cube && sharp.NumViewLayers(true) != slices) ||
-                (volume && (sharp.last_array || sharp.NumLayers() != 1)) ||
-                sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
-                sharp.interlaced || sharp.color_transform ||
-                sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
-                return false;
-            const auto swizzle = sharp.LoadSwizzle();
-            if (!V::Texture::CanSwizzleRgba32f(swizzle.raw))
+            auto sampled = VirtualSampledImage::Describe(binding.descriptor);
+            if (!sampled)
                 return false;
             for (const auto& inst : program.code) {
-                if (inst.op == V::Op::ImageLoad2D && inst.b == binding.sgpr &&
-                    ((!cube && bool(inst.imm & 262144u) != array) ||
-                     ((cube || volume) && (inst.imm & V::ImageGather)) ||
-                     (cube &&
-                      (inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)))))
+                if (inst.b == binding.sgpr && !sampled->Accepts(inst))
                     return false;
             }
             if (const auto found = captured_images.find(binding.descriptor);
@@ -2453,275 +2796,39 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 bind_image(binding, first, count);
                 continue;
             }
-            ImageDesc desc(sharp, Shader::ImageResource{.is_array = layered});
-            const auto expected = desc.info;
+            const auto& expected = sampled->expected;
             if (overlaps_storage_image(expected.guest_address, expected.guest_size) ||
                 overlaps_storage_buffer(expected.guest_address, expected.guest_size))
                 return false;
-            const u32 backing_width = sharp.width + 1, backing_height = sharp.height + 1;
-            const u32 backing_levels = sharp.NumLevels();
-            const u32 width = view ? view->width : backing_width;
-            const u32 height = view ? view->height : backing_height;
-            const u32 levels = view ? view->mip_count : backing_levels;
-            const u32 base_mip = view ? view->base_mip : 0;
-            const u32 base_layer = view ? view->base_layer : 0;
-            if (!levels || levels > 15)
+            const u32 count = sampled->layout.words;
+            if (result.storage.size() > max_bytes / sizeof(u32) ||
+                count > max_bytes / sizeof(u32) - result.storage.size() ||
+                !IsMapped(expected.guest_address, expected.guest_size))
                 return false;
-            const auto depth_at = [&](u32 mip) {
-                return volume ? std::max(1u, slices >> mip) : slices;
-            };
-            u64 count = 0;
-            for (u32 mip = 0; mip < levels; ++mip)
-                count +=
-                    u64{std::max(1u, width >> mip)} * std::max(1u, height >> mip) * depth_at(mip);
-            const u64 needed = (extended ? 4 : 2) + count * 4;
-            const u64 remaining = max_bytes / 4 - result.storage.size();
-            if (needed > remaining || !expected.guest_size ||
-                !IsMapped(expected.guest_address, expected.guest_size) || expected.props.is_depth ||
-                expected.size.width != backing_width || expected.size.height != backing_height ||
-                expected.size.depth != (volume ? slices : 1u) ||
-                expected.resources.layers != (layered ? backing_slices : 1u) ||
-                expected.resources.levels != backing_levels)
-                return false;
-            namespace Tex = V::Texture;
-            std::optional<Tex::BlockFormat> compressed;
-            std::optional<Tex::LinearFormat> linear;
-            bool srgb = false;
-            switch (expected.pixel_format) {
-            case vk::Format::eR8Unorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
-                break;
-            case vk::Format::eR8Snorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 1);
-                break;
-            case vk::Format::eR8G8Unorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 2);
-                break;
-            case vk::Format::eR8G8Snorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 2);
-                break;
-            case vk::Format::eR8G8B8A8Unorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 4);
-                break;
-            case vk::Format::eR8G8B8A8Snorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 8, 4);
-                break;
-            case vk::Format::eR16Unorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 1);
-                break;
-            case vk::Format::eR16Snorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 1);
-                break;
-            case vk::Format::eR16Sfloat:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 1);
-                break;
-            case vk::Format::eR16G16Unorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 2);
-                break;
-            case vk::Format::eR16G16Snorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 2);
-                break;
-            case vk::Format::eR16G16Sfloat:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 2);
-                break;
-            case vk::Format::eR16G16B16A16Unorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 16, 4);
-                break;
-            case vk::Format::eR16G16B16A16Snorm:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Snorm, 16, 4);
-                break;
-            case vk::Format::eR16G16B16A16Sfloat:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float16, 16, 4);
-                break;
-            case vk::Format::eR32Sfloat:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 1);
-                break;
-            case vk::Format::eR32G32Sfloat:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 2);
-                break;
-            case vk::Format::eR32G32B32A32Sfloat:
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 4);
-                break;
-            case vk::Format::eR8Srgb:
-                srgb = true;
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 1);
-                break;
-            case vk::Format::eR8G8Srgb:
-                srgb = true;
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 2);
-                break;
-            case vk::Format::eR8G8B8A8Srgb:
-                srgb = true;
-                linear = Tex::PlainFormat(Tex::ComponentEncoding::Unorm, 8, 4);
-                break;
-            case vk::Format::eR5G6B5UnormPack16:
-                linear = Tex::R5G6B5Unorm;
-                break;
-            case vk::Format::eA1R5G5B5UnormPack16:
-                linear = Tex::A1R5G5B5Unorm;
-                break;
-            case vk::Format::eR5G5B5A1UnormPack16:
-                linear = Tex::R5G5B5A1Unorm;
-                break;
-            case vk::Format::eB4G4R4A4UnormPack16:
-                linear = Tex::B4G4R4A4Unorm;
-                break;
-            case vk::Format::eA2B10G10R10UnormPack32:
-                linear = Tex::A2B10G10R10Unorm;
-                break;
-            case vk::Format::eA2B10G10R10SnormPack32:
-                linear = Tex::A2B10G10R10Snorm;
-                break;
-            case vk::Format::eB10G11R11UfloatPack32:
-                linear = Tex::B10G11R11Float;
-                break;
-            case vk::Format::eE5B9G9R9UfloatPack32:
-                linear = Tex::E5B9G9R9Float;
-                break;
-            case vk::Format::eBc1RgbSrgbBlock:
-                srgb = true;
-                [[fallthrough]];
-            case vk::Format::eBc1RgbUnormBlock:
-                compressed = Tex::BlockFormat::BC1Rgb;
-                break;
-            case vk::Format::eBc1RgbaSrgbBlock:
-                srgb = true;
-                [[fallthrough]];
-            case vk::Format::eBc1RgbaUnormBlock:
-                compressed = Tex::BlockFormat::BC1Rgba;
-                break;
-            case vk::Format::eBc2SrgbBlock:
-                srgb = true;
-                [[fallthrough]];
-            case vk::Format::eBc2UnormBlock:
-                compressed = Tex::BlockFormat::BC2;
-                break;
-            case vk::Format::eBc3SrgbBlock:
-                srgb = true;
-                [[fallthrough]];
-            case vk::Format::eBc3UnormBlock:
-                compressed = Tex::BlockFormat::BC3;
-                break;
-            case vk::Format::eBc4UnormBlock:
-                compressed = Tex::BlockFormat::BC4U;
-                break;
-            case vk::Format::eBc4SnormBlock:
-                compressed = Tex::BlockFormat::BC4S;
-                break;
-            case vk::Format::eBc5UnormBlock:
-                compressed = Tex::BlockFormat::BC5U;
-                break;
-            case vk::Format::eBc5SnormBlock:
-                compressed = Tex::BlockFormat::BC5S;
-                break;
-            case vk::Format::eBc6HUfloatBlock:
-                compressed = Tex::BlockFormat::BC6U;
-                break;
-            case vk::Format::eBc6HSfloatBlock:
-                compressed = Tex::BlockFormat::BC6S;
-                break;
-            case vk::Format::eBc7SrgbBlock:
-                srgb = true;
-                [[fallthrough]];
-            case vk::Format::eBc7UnormBlock:
-                compressed = Tex::BlockFormat::BC7;
-                break;
-            default:
-                return false;
-            }
-            if (bool(compressed) != bool(expected.props.is_block) ||
-                bool(compressed) == bool(linear) ||
-                (linear && (!linear->Valid() ||
-                            AmdGpu::IsInteger(AmdGpu::NumberFormat(sharp.num_format)))))
-                return false;
-            const u32 bpp = linear ? linear->bytes : 0;
-            const auto transfer_size = [&](u32 w, u32 h) -> u64 {
-                return compressed ? u64{(w + 3) / 4} * ((h + 3) / 4) * Tex::BlockBytes(*compressed)
-                                  : u64{w} * h * bpp;
-            };
             for (const auto& plane : planes) {
                 if (plane_overlaps(expected.guest_address, expected.guest_size, plane))
                     return false;
             }
-            const auto id = texture_cache.FindImage(desc, true);
+            const auto id = texture_cache.FindImage(sampled->desc, true);
             if (!id)
                 return false;
             texture_cache.UpdateImage(id);
             auto& image = texture_cache.GetImage(id);
-            if (!image.backing || image.info.guest_address != expected.guest_address ||
-                image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
-                image.info.resources.layers != (layered ? backing_slices : 1u) ||
-                image.info.resources.levels != backing_levels || image.info.num_samples != 1 ||
-                image.backing->num_samples != 1 ||
-                image.backing->image.image_ci.format != expected.pixel_format ||
-                image.info.pixel_format != expected.pixel_format)
+            if (!sampled->Matches(image))
                 return false;
-            std::vector<vk::BufferImageCopy> copies;
-            u64 staging_bytes = 0;
-            for (u32 mip = 0; mip < levels; ++mip) {
-                staging_bytes = (staging_bytes + 15) & ~u64{15};
-                const u32 w = std::max(1u, width >> mip), h = std::max(1u, height >> mip);
-                copies.push_back({.bufferOffset = staging_bytes,
-                                  .imageSubresource = {vk::ImageAspectFlagBits::eColor,
-                                                       base_mip + mip, base_layer,
-                                                       layered ? slices : 1u},
-                                  .imageExtent = {w, h, volume ? depth_at(mip) : 1u}});
-                staging_bytes += transfer_size(w, h) * depth_at(mip);
-            }
             GraphicsStaging read{
-                pool, pool.Request(staging_bytes, VideoCore::MemoryType::HostCached, 16, true)};
+                pool, pool.Request(sampled->TransferBytes(), VideoCore::MemoryType::HostCached,
+                                   16, true)};
             if (!read.ref.mapped)
                 return false;
-            for (auto& copy : copies)
-                copy.bufferOffset += read.ref.offset;
+            const auto copies = sampled->Copies(read.ref.offset);
             runtime.DownloadImage(&image, read.ref.buffer, copies);
             host_read();
             read.ref.Invalidate();
             const u32 first = static_cast<u32>(result.storage.size());
-            // Retain the already-admitted border profile. New component
-            // layouts need a separate check of missing-channel border rules.
-            const bool fixed_border =
-                !cube && !volume && swizzle == AmdGpu::IdentityMapping &&
-                (expected.pixel_format == vk::Format::eR8G8B8A8Unorm ||
-                 expected.pixel_format == vk::Format::eR8G8B8A8Srgb ||
-                 expected.pixel_format == vk::Format::eR32G32B32A32Sfloat);
-            result.storage.push_back(width | (extended ? 0x80000000u : 0u) |
-                                     (fixed_border ? V::ImageSnapshotFixedBorder : 0u));
-            result.storage.push_back(height);
-            if (extended) {
-                result.storage.push_back(slices);
-                result.storage.push_back(cube ? 3u : array ? 1u : 2u);
-            }
-            result.storage.resize(first + needed);
-            u64 dest = first + (extended ? 4 : 2);
-            for (const auto& copy : copies) {
-                const auto* src = read.ref.mapped + copy.bufferOffset - read.ref.offset;
-                const u64 texel_count = u64{copy.imageExtent.width} * copy.imageExtent.height;
-                const u32 layers = copy.imageSubresource.layerCount * copy.imageExtent.depth;
-                const u64 layer_bytes =
-                    transfer_size(copy.imageExtent.width, copy.imageExtent.height);
-                for (u32 layer = 0; layer < layers; ++layer) {
-                    const auto* layer_src = src + layer_bytes * layer;
-                    const auto rgba = std::span{result.storage}.subspan(dest, texel_count * 4);
-                    if (compressed) {
-                        if (!Tex::DecodeImage(
-                                *compressed, copy.imageExtent.width, copy.imageExtent.height,
-                                std::span<const u8>{layer_src, static_cast<size_t>(layer_bytes)},
-                                rgba))
-                            return false;
-                    } else if (!Tex::DecodeLinearImage(
-                                   *linear, copy.imageExtent.width, copy.imageExtent.height,
-                                   std::span<const u8>{layer_src, static_cast<size_t>(layer_bytes)},
-                                   rgba)) {
-                        return false;
-                    }
-                    if ((srgb && !Tex::LinearizeSrgbImage(rgba)) ||
-                        !Tex::SwizzleRgba32f(rgba, swizzle.raw))
-                        return false;
-                    dest += texel_count * 4;
-                }
-            }
-            const auto count = static_cast<u32>(needed);
+            result.storage.resize(first + count);
+            if (!sampled->Pack(std::span{result.storage}.subspan(first), read.ref.mapped))
+                return false;
             captured_images.emplace(binding.descriptor, std::pair{first, count});
             bind_image(binding, first, count);
         }
@@ -3660,7 +3767,14 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const bool atomic = std::ranges::any_of(compiled.code, [aliased_slots](const auto& inst) {
             return inst.op == V::Op::ImageAtomic2D && (aliased_slots & (1u << (inst.b / 4)));
         });
-        auto entry = VirtualStorageImage::Describe(words, image_written, atomic);
+        // Read-only floating/normalized textures use canonical RGBA32F
+        // snapshots, including BC formats, arrays, cube maps and volumes.
+        // Integer loads and all writable images retain the raw storage ABI.
+        auto entry = !image_written && !atomic
+                         ? VirtualStorageImage::DescribeReadOnly(words)
+                         : std::nullopt;
+        if (!entry)
+            entry = VirtualStorageImage::Describe(words, image_written, atomic);
         if (!entry)
             return false;
         const auto& info = entry->desc.info;
@@ -3877,7 +3991,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         scheduler.Finish();
         read.ref.Invalidate();
         auto* dest = reinterpret_cast<u32*>(state.mapped + resource_offset) + entry.first;
-        entry.Pack({dest, entry.layout.words}, read.ref.mapped);
+        if (!entry.Pack({dest, entry.layout.words}, read.ref.mapped))
+            return false;
     }
     for (const auto& shifted : shifted_buffers) {
         const auto& resource = resources[shifted.resource];
