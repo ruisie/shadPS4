@@ -2276,6 +2276,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_FLOOR_F64:
         case Opcode::V_RCP_F64:
         case Opcode::V_SQRT_F64:
+        case Opcode::V_FRACT_F64:
+        case Opcode::V_FREXP_EXP_I32_F64:
+        case Opcode::V_FREXP_MANT_F64:
+        case Opcode::V_LDEXP_F64:
         case Opcode::V_RNDNE_F64: {
             using Fn=Float64::Function;
             const auto fn=inst.opcode==Opcode::V_ADD_F64?Fn::Add:
@@ -2286,15 +2290,33 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           inst.opcode==Opcode::V_CEIL_F64?Fn::Ceil:
                           inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:
                           inst.opcode==Opcode::V_SQRT_F64?Fn::Sqrt:
-                          inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:Fn::RoundEven;
-            const bool binary = Float64::IsBinary(fn);
-            const auto lhs=EncodeWideOperand(a),rhs=binary?EncodeWideOperand(b):
-                std::optional{EncodedWideOperand{}};
-            if(!fp64_mode||*fp64_mode>15||!Vector(dst)||dst.code>=VectorRegisters-1||
-               !lhs||!rhs)return bad();
-            op={Op::Float64Alu,dst.code,lhs->token,rhs->token,
-                Float64::EncodeFunction(fn)|(Mask{lhs->vector}<<3)|(Mask{rhs->vector}<<4)|
-                    (Mask{*fp64_mode}<<5)};
+                          inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:
+                          inst.opcode==Opcode::V_FRACT_F64?Fn::Fract:
+                          inst.opcode==Opcode::V_FREXP_EXP_I32_F64?Fn::FrexpExponent:
+                          inst.opcode==Opcode::V_FREXP_MANT_F64?Fn::FrexpMantissa:
+                          inst.opcode==Opcode::V_LDEXP_F64?Fn::Ldexp:Fn::RoundEven;
+            const bool binary = Float64::IsBinary(fn), integer = Float64::IntegerOperand(fn);
+            const auto lhs = EncodeWideOperand(a);
+            if (!fp64_mode || *fp64_mode > 15 || !Vector(dst) ||
+                dst.code >= VectorRegisters - Word(!Float64::NarrowResult(fn)) || !lhs)
+                return bad();
+            Word rhs_token = 0;
+            Mask control = Float64::EncodeFunction(fn) | (Mask{lhs->vector} << 3) |
+                           (Mask{*fp64_mode} << 5);
+            if (integer) {
+                const auto rhs = EncodeOperand(b, true);
+                if (!rhs)
+                    return bad();
+                rhs_token = rhs->value;
+                control |= static_cast<Mask>(rhs->kind) << 10;
+            } else if (binary) {
+                const auto rhs = EncodeWideOperand(b);
+                if (!rhs)
+                    return bad();
+                rhs_token = rhs->token;
+                control |= Mask{rhs->vector} << 4;
+            }
+            op = {Op::Float64Alu, dst.code, lhs->token, rhs_token, control};
             break;
         }
         case Opcode::V_ADD_F32:
