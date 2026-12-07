@@ -1843,6 +1843,131 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                       std::array<Word, 4>{}});
     }
 
+    // 1D snapshots carry an explicit kind, not a synthetic Y coordinate.
+    // Each lane tests a distinct X and array layer; there must be no
+    // dependency on an unused Y or array-layer derivative.
+    struct LineCase {
+        bool array;
+        Word flags;
+        Word sampler0;
+        Word sampler1;
+        Word sampler2;
+        Word x;
+        Word layer;
+        Word mip_or_lod;
+        Word expected;
+        bool linear = false;
+    };
+    const auto check_line = [&](const LineCase& test) {
+        constexpr Word quarter = 0x3e800000u;
+        constexpr Word three_quarters = 0x3f400000u;
+        const Word layers = test.array ? 2u : 1u;
+        const auto kind = test.array ? ImageSnapshotLayout::Kind::Array1D
+                                     : ImageSnapshotLayout::Kind::Image1D;
+        const auto layout = ImageSnapshotLayout::Create(4, 1, layers, kind, 3);
+        assert(layout);
+        const auto header = layout->Header();
+        std::vector<Word> pixels(layout->words);
+        std::ranges::copy(header, pixels.begin());
+        pixels[0] |= ImageSnapshotFixedBorder;
+        constexpr std::array<Word, 4> colors{0, quarter, half, one};
+        constexpr std::array<Word, 4> other{one, half, quarter, 0};
+        for (Word mip = 0; mip < layout->levels; ++mip) {
+            for (Word layer = 0; layer < layers; ++layer) {
+                for (Word x = 0; x < layout->Width(mip); ++x) {
+                    const Word at = *layout->Texel(mip, x, 0, layer);
+                    pixels[at] = mip == 0 ? (layer ? other[x] : colors[x])
+                                          : mip == 1 ? (layer ? one : three_quarters)
+                                                     : (layer ? half : quarter);
+                    pixels[at + 3] = one;
+                }
+            }
+        }
+        const Word count = static_cast<Word>(pixels.size());
+        const Gpu::RawBinding bindings[] = {
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+        };
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        auto user = sampled_user;
+        user[8] = test.sampler0;
+        user[9] = test.sampler1;
+        user[10] = test.sampler2 | (test.linear ? (1u << 20) | (1u << 22) : 0u);
+        user[11] = 2u << 30;
+        for (Word i = 0; i < user.size(); ++i)
+            wave.SetScalar(i, user[i]);
+        Word at = 0;
+        if (test.flags & ImageTexelOffset)
+            wave.SetVector(at++, 0, 1u | (23u << 8));
+        if (test.flags & ImageExplicitGradients) {
+            wave.SetVector(at++, 0, half);
+            wave.SetVector(at++, 0, quarter);
+        }
+        wave.SetVector(at++, 0, test.x);
+        if (test.array)
+            wave.SetVector(at++, 0, test.layer);
+        if (test.flags & (64u | 32768u))
+            wave.SetVector(at++, 0, test.mip_or_lod);
+        // The source register immediately after the real address is undefined.
+        // A 2D or 3D operand-count assumption would reject this wave.
+        const Word flags = test.flags | (test.array ? ImageArrayView : 0u) | 1u |
+                           ((test.flags & 16u) ? (8u << 8) : 0u);
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 8, 0, 0, flags},
+            {Op::Export, 0, 15, 1, 0x08080808u},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {bindings, pixels});
+        assert(result && R::ReadTarget(*result, 1, 0, 0)->values[0] == test.expected);
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, pixels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, pixels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) == Status::Halted);
+        assert(wave.vgpr[8][0] == test.expected);
+    };
+    {
+        constexpr Word quarter = 0x3e800000u;
+        constexpr Word three_quarters = 0x3f400000u;
+        constexpr Word three_eighths = 0x3ec00000u;
+        constexpr Word seven_eighths = 0x3f600000u;
+        constexpr Word lz = 16u | 128u;
+        constexpr Word explicit_lod = 16u | 32768u;
+        constexpr Word explicit_mip = 64u;
+        constexpr Word point_mip = 1u << 26;
+        constexpr Word max_lod = 512u << 12;
+        for (bool array : {false, true}) {
+            const Word layer = array ? one : 0u;
+            check_line({array, 0, 0, 0, 0, 2, array ? 1u : 0u, 0,
+                        array ? quarter : half});
+            check_line({array, explicit_mip, 0, 0, 0, 0, array ? 1u : 0u, 1,
+                        array ? one : three_quarters});
+            check_line({array, lz, 2, 0, 0, half, layer, 0, array ? quarter : half});
+            check_line({array, lz, 2, 0, 0, half, layer, 0, three_eighths, true});
+            check_line({array, lz | ImageTexelOffset, 2, 0, 0, quarter, layer, 0,
+                        array ? quarter : half});
+            check_line({array, explicit_lod, 2, max_lod, point_mip, half, layer, one,
+                        array ? one : three_quarters});
+            check_line({array, explicit_lod, 2, max_lod, point_mip, half, layer, 0x40000000u,
+                        array ? half : quarter});
+            check_line({array, 16u | ImageExplicitGradients, 2, max_lod, point_mip,
+                        half, layer, 0, array ? one : three_quarters});
+            check_line({array, 131072u, 0, 0, 0, 1, 0, 0, 2});
+        }
+        // Repeat, mirror, clamp-to-edge and border use only the horizontal mode.
+        check_line({false, lz, 0, 0, 0, 0x3fa00000u, 0, 0, quarter});
+        check_line({false, lz, 1, 0, 0, 0x3fa00000u, 0, 0, half});
+        check_line({false, lz, 2, 0, 0, 0xbf000000u, 0, 0, 0});
+        check_line({false, lz, 6, 0, 0, 0xbf000000u, 0, 0, one});
+        // Filtering against the white border and across the last texel.
+        check_line({false, lz, 6, 0, 0, 0, 0, 0, half, true});
+        check_line({false, lz, 2, 0, 0, seven_eighths, 0, 0, one, true});
+        // Unnormalized point sampling is valid for a non-array 1D view.
+        check_line({false, lz | 32u, 2u | (1u << 15), 0, 0,
+                    0x40200000u, 0, 0, half});
+    }
+
     // Guest face IDs 0..5, 8..13 map to dense layers 0..11.
     // Distinct face and mip values make wrong face/LOD selection observable.
     {
