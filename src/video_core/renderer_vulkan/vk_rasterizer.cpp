@@ -3008,7 +3008,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         u64{V::Gpu::MaxGraphicsSnapshotWords} * sizeof(u32), limits.maxStorageBufferRange / 2);
     std::vector<u32> gds_snapshot;
     const Snapshot* gds_owner = nullptr;
-    std::map<std::array<u32, 8>, u64> exact_image_ids;
+    // Exact snapshot identity includes the representation, whereas backing
+    // identity excludes only the flat view fields. The cache must agree
+    // that all admitted views refer to the same physical Vulkan image.
+    std::map<std::pair<std::array<u32, 8>, bool>, u64> exact_image_ids;
+    using ImageBackingKey = std::pair<std::array<u32, 8>, vk::Format>;
+    using ImageBackingEntry = std::pair<u64, VirtualStorageImage::ImageId>;
+    std::map<ImageBackingKey, ImageBackingEntry> flat_image_backings;
     const auto read_memory = [&](VAddr address, std::span<u32> words) {
         return !overlaps_storage_buffer(address, words.size_bytes()) &&
                std::ranges::none_of(planes, [&](const auto& plane) {
@@ -3029,12 +3035,31 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return !has_resource_writes ||
                    guest_accesses.Register(context, address, bytes, writes, kind, identity);
         };
-        const auto register_image = [&](const VirtualStorageImage& image, bool writes) {
-            auto [it, inserted] = exact_image_ids.try_emplace(
-                image.descriptor, static_cast<u64>(exact_image_ids.size()) + 1);
-            const auto& info = image.desc.info;
-            return register_access(info.guest_address, info.guest_size, writes,
-                                   R::DrawAccessKind::ExactImage, it->second);
+        const auto register_image_view = [&](const std::array<u32, 8>& descriptor,
+                                             const VideoCore::ImageInfo& info,
+                                             VirtualStorageImage::ImageId id,
+                                             bool writes, bool sampled) {
+            if (!has_resource_writes)
+                return true;
+            const auto view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor));
+            if (!view || info.props.is_depth) {
+                // Non-flat and depth conversions do not participate in
+                // mutable color image coherence.
+                return !writes && register_access(info.guest_address, info.guest_size, false);
+            }
+            const auto key = ImageBackingKey{VirtualStorageImage::BackingDescriptor(descriptor),
+                                             info.pixel_format};
+            const auto [backing, added] = flat_image_backings.try_emplace(
+                key, ImageBackingEntry{static_cast<u64>(flat_image_backings.size()) + 1, id});
+            if (backing->second.second != id)
+                return false;
+            const auto [exact, inserted] = exact_image_ids.try_emplace(
+                std::pair{descriptor, sampled}, static_cast<u64>(exact_image_ids.size()) + 1);
+            const R::DrawResourceAccesses::ImageView range{
+                backing->second.first, info.resources.levels, info.resources.layers,
+                {view->base_mip, view->mip_count, view->base_layer, view->layer_count}};
+            return guest_accesses.Register(context, info.guest_address, info.guest_size, writes,
+                                           R::DrawAccessKind::ExactImage, exact->second, range);
         };
         std::optional<V::ResourcePrologue> prologue;
         if (capture.use_static_capture)
@@ -3280,12 +3305,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                        writable ? V::ResourceKind::ImageWriteHigh
                                                 : V::ResourceKind::ImageHigh});
         };
-        const auto overlaps_storage_image = [&](VAddr address, u64 size) {
-            return std::ranges::any_of(written_images, [&](const auto& entry) {
-                return overlaps(address, size, entry.image.desc.info.guest_address,
-                                entry.image.desc.info.guest_size);
-            });
-        };
         const auto find_stage_image = [&](const auto& descriptor) {
             return std::ranges::find_if(written_images, [&](const auto& entry) {
                 return entry.owner == &result && entry.image.descriptor == descriptor;
@@ -3309,7 +3328,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
                 const auto& info = entry->desc.info;
                 if (!IsMapped(info.guest_address, info.guest_size) ||
-                    !register_image(*entry, true) ||
                     overlaps_storage_buffer(info.guest_address, info.guest_size) ||
                     std::ranges::any_of(planes, [&](const auto& plane) {
                         return plane_overlaps(info.guest_address, info.guest_size, plane);
@@ -3336,7 +3354,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
                 texture_cache.UpdateImage(entry->id);
                 auto& image = texture_cache.GetImage(entry->id);
-                if (!entry->Matches(image))
+                if (!entry->Matches(image) ||
+                    !register_image_view(entry->descriptor, info, entry->id, true, false))
                     return false;
                 GraphicsStaging read{
                     pool, pool.Request(entry->TransferBytes(), VideoCore::MemoryType::HostCached,
@@ -3383,7 +3402,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     if (result.storage.size() > max_bytes / sizeof(u32) ||
                         raw->layout.words > max_bytes / sizeof(u32) - result.storage.size() ||
                         !IsMapped(info.guest_address, info.guest_size) ||
-                        !register_image(*raw, false) ||
                         overlaps_storage_buffer(info.guest_address, info.guest_size) ||
                         std::ranges::any_of(planes, [&](const auto& plane) {
                             return plane_overlaps(info.guest_address, info.guest_size, plane);
@@ -3394,7 +3412,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         return false;
                     texture_cache.UpdateImage(id);
                     auto& image = texture_cache.GetImage(id);
-                    if (!raw->Matches(image))
+                    if (!raw->Matches(image) ||
+                        !register_image_view(binding.descriptor, info, id, false, false))
                         return false;
                     GraphicsStaging read{pool, pool.Request(raw->TransferBytes(),
                         VideoCore::MemoryType::HostCached, 16, true)};
@@ -3429,9 +3448,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 continue;
             }
             const auto& expected = sampled->expected;
-            if (overlaps_storage_image(expected.guest_address, expected.guest_size) ||
-                overlaps_storage_buffer(expected.guest_address, expected.guest_size) ||
-                !register_access(expected.guest_address, expected.guest_size, false))
+            if (overlaps_storage_buffer(expected.guest_address, expected.guest_size))
                 return false;
             const u32 count = sampled->layout.words;
             if (result.storage.size() > max_bytes / sizeof(u32) ||
@@ -3447,7 +3464,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             texture_cache.UpdateImage(id);
             auto& image = texture_cache.GetImage(id);
-            if (!sampled->Matches(image))
+            if (!sampled->Matches(image) ||
+                !register_image_view(binding.descriptor, expected, id, false, true))
                 return false;
             GraphicsStaging read{
                 pool, pool.Request(sampled->TransferBytes(), VideoCore::MemoryType::HostCached,
