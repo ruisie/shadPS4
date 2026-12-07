@@ -171,6 +171,7 @@ enum class Op : std::uint8_t {
     ScalarPcImmediate,
     ScalarIndirectPc,
     GuestPcEntry,
+    LdsSource2,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
