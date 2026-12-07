@@ -35,9 +35,13 @@ public:
                                 (VkDeviceSize{group_words} * sizeof(Shader::Virtual::Word))) {
             return false;
         }
+        const bool parallel_read_only = params.serial_group == ParallelReadOnlyGroups;
+        if (parallel_read_only && params.gds_group)
+            return false;
         if (params.buffer_words != 0) {
             const auto count = std::max(1u, params.buffer_count);
-            if (params.serial_group >= params.groups || count > MaxRawBuffers ||
+            if ((!parallel_read_only && params.serial_group >= params.groups) ||
+                (parallel_read_only && params.buffer_count == 0) || count > MaxRawBuffers ||
                 (VkDeviceSize{group_words} * params.groups + RawBufferHeader * count +
                  params.buffer_words) *
                         sizeof(Shader::Virtual::Word) >
@@ -46,8 +50,12 @@ public:
             }
             // One group at a time when resources are shared. The caller must
             // order subsequent group dispatches with storage-buffer dependencies.
-            return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
+            return kernel.Record(cmd, std::as_bytes(std::span{&params, 1}),
+                                 parallel_read_only ? params.groups : 1u);
         }
+        if (parallel_read_only)
+            return !params.buffer_count && !params.gds_group &&
+                   kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), params.groups);
         if (params.discover_resources) {
             return !params.buffer_count && !params.gds_group && params.serial_group < params.groups &&
                    kernel.Record(cmd, std::as_bytes(std::span{&params, 1}), 1);
