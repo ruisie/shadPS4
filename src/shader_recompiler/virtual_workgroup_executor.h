@@ -328,6 +328,85 @@ struct FormattedBufferLayout {
         return ((exponent - 1) << 23) + fraction;
     }
 
+    // Only whole-format writes with identity component selection are admitted.
+    // Partial writes and swizzled stores need a separate guest format contract.
+    bool SupportsStore(Word count) const {
+        if (count != components)
+            return false;
+        if (typed)
+            return true;
+        for (Word channel = 0; channel < components; ++channel)
+            if (((swizzle >> (channel * 3)) & 7u) != 4u + channel)
+                return false;
+        return true;
+    }
+
+    // Round an exact binary32 significand times the integer normalization
+    // maximum to nearest-even without host floating-point or denormal modes.
+    static Word EncodeNormalizedMagnitude(Word bits, Word maximum) {
+        if (bits >= 0x3f800000u)
+            return maximum;
+        const Word exponent = (bits >> 23) & 255u;
+        if (!exponent)
+            return 0;
+        const Word shift = 150u - exponent;
+        if (shift >= 64)
+            return 0;
+        const Mask product = Mask{(bits & 0x7fffffu) | 0x800000u} * maximum;
+        const Mask quotient = product >> shift;
+        const Mask remainder = product & ((Mask{1} << shift) - 1);
+        const Mask halfway = Mask{1} << (shift - 1);
+        return static_cast<Word>(quotient +
+                                 (remainder > halfway ||
+                                  (remainder == halfway && (quotient & 1))));
+    }
+
+    std::optional<Word> Encode(Word value) const {
+        if (component_bytes == 4)
+            return value;
+        const Word bits = component_bytes * 8;
+        const Word mask = (1u << bits) - 1;
+        if (number == 4) {
+            // Keep out-of-range integer conversion outside the admitted profile.
+            if (value > mask)
+                return std::nullopt;
+            return value;
+        }
+        if (number == 5) {
+            const Word truncated = value & mask;
+            const Word sign = 1u << (bits - 1);
+            if (((truncated ^ sign) - sign) != value)
+                return std::nullopt;
+            return truncated;
+        }
+        const Word magnitude = value & 0x7fffffffu;
+        if (magnitude >= 0x7f800000u)
+            return std::nullopt;
+        if (number == 7) {
+            const Word half = Float16::FromFloatBits(value, Float16::Rounding::NearestEven);
+            if ((half & 0x7c00u) == 0x7c00u)
+                return std::nullopt;
+            return half;
+        }
+        if (number == 0 && (value & 0x80000000u))
+            return 0;
+        const Word maximum = number == 0 ? mask : mask >> 1;
+        const Word quantized = EncodeNormalizedMagnitude(magnitude, maximum);
+        return (number == 1 && (value & 0x80000000u) ? 0u - quantized : quantized) & mask;
+    }
+
+    void Store(std::span<Word> data, Word address, Word channel, Word value) const {
+        const Word at = address + channel * component_bytes;
+        if (component_bytes == 4) {
+            data[at / 4] = value;
+            return;
+        }
+        const Word shift = (at & 3u) * 8;
+        const Word mask = (1u << (component_bytes * 8)) - 1;
+        auto& word = data[at / 4];
+        word = (word & ~(mask << shift)) | ((value & mask) << shift);
+    }
+
     Word Read(std::span<const Word> data, Word address, Word channel) const {
         Word select = typed ? 4 + channel : (swizzle >> (channel * 3)) & 7u;
         if (select == 3)
@@ -1071,7 +1150,7 @@ private:
         if (inst.a > VectorRegisters - (coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (has_mip || payload > 31 || static_cast<Word>(fn) > 10)
+            (atomic ? (has_mip || payload > 31 || fn > AtomicFunction::Dec)
                     : (payload != 1 && payload != 3 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
@@ -1715,7 +1794,7 @@ private:
                           inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
                     : (is_signed && (!subword || store)) || (subword && count > 2) ||
-                          (formatted && (store || subword)) || !address.Valid(inst.a) ||
+                          (formatted && subword) || !address.Valid(inst.a) ||
                           inst.dst > VectorRegisters - width))
             return Status::InvalidProgram;
         const Mask active = store ? wave.exec & wave.export_lanes : wave.exec;
@@ -1756,7 +1835,7 @@ private:
         const auto layout = formatted ? FormattedBufferLayout::Decode(
                                             (inst.imm >> BufferFormatShift) & 127u, descriptor[3])
                                       : std::optional<FormattedBufferLayout>{};
-        if (formatted && !layout)
+        if (formatted && (!layout || (store && !layout->SupportsStore(width))))
             return Status::InvalidProgram;
         const Word alignment = layout ? layout->component_bytes : subword ? count : 4;
         const Word bytes = layout ? layout->components * alignment : subword ? count : width * 4;
@@ -1790,10 +1869,18 @@ private:
                 values[lane][0] = (value ^ sign) - sign;
                 continue;
             }
-            for (Word k = 0; k < width; ++k)
-                values[lane][k] = store    ? wave.vgpr[inst.dst + k][lane] & value_mask
-                                  : layout ? layout->Read(data, *byte, k)
-                                           : data[*byte / 4 + k];
+            for (Word k = 0; k < width; ++k) {
+                if (store && layout) {
+                    const auto encoded = layout->Encode(wave.vgpr[inst.dst + k][lane]);
+                    if (!encoded)
+                        return Status::InvalidProgram;
+                    values[lane][k] = *encoded;
+                } else {
+                    values[lane][k] = store    ? wave.vgpr[inst.dst + k][lane] & value_mask
+                                      : layout ? layout->Read(data, *byte, k)
+                                               : data[*byte / 4 + k];
+                }
+            }
         }
         if (store) {
             for (Word lane = 0; lane < Width; ++lane) {
@@ -1804,7 +1891,8 @@ private:
                         continue;
                     for (Word k = 0; k < width; ++k)
                         for (Word j = 0; j < width; ++j)
-                            if (addresses[lane] + k * 4 == addresses[other] + j * 4 &&
+                            if (addresses[lane] + k * alignment ==
+                                    addresses[other] + j * alignment &&
                                 values[lane][k] != values[other][j])
                                 return Status::ConflictingWrites;
                 }
@@ -1821,7 +1909,9 @@ private:
                 continue;
             }
             for (Word k = 0; k < width; ++k) {
-                if (store)
+                if (store && layout)
+                    layout->Store(data, address, k, values[lane][k]);
+                else if (store)
                     data[address / 4 + k] = values[lane][k];
                 else
                     wave.SetVector(inst.dst + k, lane, values[lane][k]);
