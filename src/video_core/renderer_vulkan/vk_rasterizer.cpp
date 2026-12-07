@@ -998,8 +998,8 @@ struct VirtualStorageImage {
                 using Encoding = Shader::Virtual::Texture::ComponentEncoding;
                 if (field.width != converted->format.FieldBits(c) ||
                     field.offset != converted->format.FieldShift(c) ||
-                    field.encoding != (converted->format.number == 0u ?
-                        Encoding::Unorm : Encoding::Float16))
+                    field.encoding != (converted->format.number == 0u ? Encoding::Unorm :
+                        converted->format.packed_format ? Encoding::UnsignedFloat : Encoding::Float16))
                     return std::nullopt;
             }
         }
@@ -1229,7 +1229,7 @@ struct VirtualStorageImage {
                         std::array<u32, 4> check{};
                         format.Store(check, 0, c, *encoded);
                         const u32 bits = format.FieldBits(c);
-                        const u32 at = c * bits;
+                        const u32 at = format.FieldShift(c);
                         const u32 mask = format.FieldMask(bits) << (at % 32);
                         if ((check[at / 32] & mask) != (raw[at / 32] & mask))
                             return false;
