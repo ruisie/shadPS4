@@ -172,6 +172,7 @@ enum class Op : std::uint8_t {
     ScalarIndirectPc,
     GuestPcEntry,
     LdsSource2,
+    VectorQuadSad,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -433,6 +434,9 @@ enum class TernaryFunction : unsigned {
     Sad8,
     Sad16,
     PackByte,
+    SadHigh8,
+    MaskedSad8,
+    Lerp8,
 };
 static_assert(static_cast<Word>(TernaryFunction::ExtractU) == 15);
 static_assert(static_cast<Word>(TernaryFunction::ExtractS) == 16);
@@ -452,6 +456,52 @@ constexpr Mask TernaryControl(TernaryFunction fn, OperandKind a, OperandKind b, 
                          (static_cast<Word>(c) << 4) | (static_cast<Word>(fn) << 6);
     return Mask{value} | (Mask{control} << 32);
 }
+constexpr Word ByteSad(Word a, Word b, bool masked) {
+    Word sum = 0;
+    for (Word shift = 0; shift < 32; shift += 8) {
+        const Word x = (a >> shift) & 255u, y = (b >> shift) & 255u;
+        if (!masked || y)
+            sum += x >= y ? x - y : y - x;
+    }
+    return sum;
+}
+
+constexpr Word ByteLerp(Word a, Word b, Word rounding) {
+    Word result = 0;
+    for (Word shift = 0; shift < 32; shift += 8) {
+        const Word x = (a >> shift) & 255u, y = (b >> shift) & 255u;
+        result |= ((x + y + ((rounding >> shift) & 1u)) >> 1u) << shift;
+    }
+    return result;
+}
+
+enum class QuadSadFunction : Word { Packed, MaskedPacked, MaskedWide };
+
+constexpr Word QuadSadWords(QuadSadFunction fn) {
+    return fn == QuadSadFunction::MaskedWide ? 4u : 2u;
+}
+
+// An eight-byte reference contains four overlapping four-byte windows.
+// Every window accumulates independently into its 16- or 32-bit field.
+// No carry may escape one packed half into the adjacent half.
+constexpr std::array<Word, 4> EvalQuadSad(QuadSadFunction fn, Mask reference, Word query,
+                                          const std::array<Word, 4>& accumulator) {
+    std::array<Word, 4> result{};
+    const bool wide = fn == QuadSadFunction::MaskedWide;
+    for (Word window = 0; window < 4; ++window) {
+        const Word difference = ByteSad(static_cast<Word>(reference >> (8u * window)), query,
+                                        fn != QuadSadFunction::Packed);
+        if (wide) {
+            result[window] = accumulator[window] + difference;
+        } else {
+            const Word shift = (window & 1u) * 16u;
+            const Word sum = ((accumulator[window / 2] >> shift) & 65535u) + difference;
+            result[window / 2] |= (sum & 65535u) << shift;
+        }
+    }
+    return result;
+}
+
 inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
     if (IsCubeFunction(fn))
         return Cube::Evaluate(ToCubeFunction(fn), a, b, c);
@@ -474,6 +524,12 @@ inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
         return Bitfield::Sad(a, b, c);
     case TernaryFunction::PackByte:
         return Float32::PackByte(a, b, c);
+    case TernaryFunction::SadHigh8:
+        return c + (ByteSad(a, b, false) << 16u);
+    case TernaryFunction::MaskedSad8:
+        return c + ByteSad(a, b, true);
+    case TernaryFunction::Lerp8:
+        return ByteLerp(a, b, c);
     case TernaryFunction::Sad8:
     case TernaryFunction::Sad16: {
         const unsigned width = fn == TernaryFunction::Sad8 ? 8 : 16;
@@ -1182,7 +1238,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const auto fn = static_cast<TernaryFunction>(control >> 6);
-        if (!vr(i.dst) || fn > TernaryFunction::PackByte || !OperandValid(ka, i.a) ||
+        if (!vr(i.dst) || fn > TernaryFunction::Lerp8 || !OperandValid(ka, i.a) ||
             !OperandValid(kb, i.b) || !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -1207,6 +1263,49 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                                         ReadOperand(s, kc, c, lane)));
             }
         }
+        return next();
+    }
+    case Op::VectorQuadSad: {
+        const Word accumulator = static_cast<Word>(i.imm);
+        const Word control = static_cast<Word>(i.imm >> 32);
+        const auto fn = static_cast<QuadSadFunction>(control & 3u);
+        const bool reference_vector = control & 4u;
+        const auto query_kind = static_cast<OperandKind>((control >> 3u) & 3u);
+        const bool accumulator_vector = control & 32u;
+        const Word count = QuadSadWords(fn);
+        const Word limit = accumulator_vector ? VectorRegisters : ScalarRegisters;
+        if (control >= 64u || fn > QuadSadFunction::MaskedWide ||
+            i.dst > VectorRegisters - count ||
+            !WideOperandValid(i.a, reference_vector, false) ||
+            !OperandValid(query_kind, i.b) || accumulator > limit - count)
+            return Status::InvalidProgram;
+        if (!active)
+            return next();
+        if (!WideOperandDefined(s, i.a, reference_vector, active) ||
+            !OperandDefined(s, query_kind, i.b, active))
+            return Status::UndefinedInput;
+        for (Word k = 0; k < count; ++k) {
+            if (accumulator_vector ? !vd(accumulator + k, active)
+                                   : !s.scalar_defined[accumulator + k])
+                return Status::UndefinedInput;
+        }
+        // Stage complete tuples so overlapping destination/source ranges
+        // do not corrupt later components of the same guest instruction.
+        std::array<std::array<Word, 4>, Width> results{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            std::array<Word, 4> accum{};
+            for (Word k = 0; k < count; ++k)
+                accum[k] = accumulator_vector ? s.vgpr[accumulator + k][lane]
+                                              : s.sgpr[accumulator + k];
+            results[lane] = EvalQuadSad(fn, ReadWideOperand(s, i.a, reference_vector, lane),
+                                       ReadOperand(s, query_kind, i.b, lane), accum);
+        }
+        for (Word lane = 0; lane < Width; ++lane)
+            if (active & LaneBit(lane))
+                for (Word k = 0; k < count; ++k)
+                    s.SetVector(i.dst + k, lane, results[lane][k]);
         return next();
     }
     case Op::Float32Divide: {
