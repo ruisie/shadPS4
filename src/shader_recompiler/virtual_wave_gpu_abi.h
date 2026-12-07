@@ -406,6 +406,25 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
         ImageTuple image{lo.sgpr, {}, lo.first, lo.count, lo.image_alias};
         std::ranges::copy(lo.descriptor, image.descriptor.begin());
         std::ranges::copy(hi.descriptor, image.descriptor.begin() + 4);
+        if (image.image_alias) {
+            for (const auto& other : images) {
+                if (!other.image_alias)
+                    continue;
+                const bool same_descriptor = other.descriptor == image.descriptor;
+                const bool same_storage = other.first == image.first && other.count == image.count;
+                const bool storage_overlap = std::uint64_t{image.first} <
+                                                 std::uint64_t{other.first} + other.count &&
+                                             std::uint64_t{other.first} <
+                                                 std::uint64_t{image.first} + image.count;
+                // Distinct views use private canonical snapshots. Only
+                // repeated SGPR bindings for an identical view may share
+                // their storage interval. Different numeric descriptors
+                // are still distinct views even when their bits agree.
+                if ((same_descriptor && !same_storage) ||
+                    (storage_overlap && !(same_descriptor && same_storage)))
+                    return false;
+            }
+        }
         const auto previous = std::ranges::find_if(images, [&](const ImageTuple& other) {
             return other.sgpr == image.sgpr && other.descriptor == image.descriptor;
         });
