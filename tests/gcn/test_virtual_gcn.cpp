@@ -2034,3 +2034,126 @@ TEST(VirtualGcn, LowersQuadMaskCompressionWithoutTreatingItAsWqm) {
         EXPECT_TRUE(wave.scc_defined&&wave.scc);
     }
 }
+
+TEST(VirtualGcn, DecodesExplicitVop3CarryDestinations) {
+    using namespace Shader::Gcn;
+    using F=AluFunction;
+    struct Case { OpcodeVOP3 encoding; Opcode opcode; F fn; };
+    const Case cases[]={
+        {OpcodeVOP3::V_ADD_I32,Opcode::V_ADD_I32,F::AddU},
+        {OpcodeVOP3::V_SUB_I32,Opcode::V_SUB_I32,F::SubU},
+        {OpcodeVOP3::V_SUBREV_I32,Opcode::V_SUBREV_I32,F::SubU},
+        {OpcodeVOP3::V_ADDC_U32,Opcode::V_ADDC_U32,F::AddC},
+        {OpcodeVOP3::V_SUBB_U32,Opcode::V_SUBB_U32,F::SubB},
+        {OpcodeVOP3::V_SUBBREV_U32,Opcode::V_SUBBREV_U32,F::SubB},
+    };
+    for(const auto& test:cases)
+        for(Word sdst:{0u,2u,16u,32u,64u,102u,106u}) {
+            const bool reverse=test.opcode==Opcode::V_SUBREV_I32||
+                               test.opcode==Opcode::V_SUBBREV_U32;
+            const Word src2=VectorMaskReads(test.fn)?16u:0u;
+            const u32 raw[]={0xd0000000u|(Word(test.encoding)<<17u)|(sdst<<8u)|3u,
+                             256u|(257u<<9u)|(src2<<18u),0xbf810000u};
+            GcnCodeSlice slice(raw,raw+std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice),decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[0].opcode,test.opcode);
+            EXPECT_FALSE(decoded[0].dst[0].op_sel.op_sel);
+            for(Word k=0;k<3;++k)EXPECT_FALSE(decoded[0].src[k].op_sel.op_sel);
+            const auto program=CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program) << sdst << " " << Word(test.encoding);
+            ASSERT_EQ(program.code.size(),2u);
+            const auto& op=program.code[0];
+            EXPECT_EQ(op.op,Op::VectorMaskAlu);
+            EXPECT_EQ(op.dst,3u);
+            EXPECT_EQ(op.a,reverse?1u:0u);
+            EXPECT_EQ(op.b,reverse?0u:1u);
+            EXPECT_EQ(op.imm,VectorMaskAluControl(test.fn,OperandKind::Vector,OperandKind::Vector,
+                VectorMaskReads(test.fn)?17u:0u,sdst==106u?0u:sdst+1u));
+            auto malformed=decoded;
+            malformed[0].dst[1].field=OperandField::ScalarGPR;
+            malformed[0].dst[1].code=3;
+            EXPECT_FALSE(CompileVirtualProgram(malformed));
+        }
+}
+
+TEST(VirtualGcn, LowersHalfUnaryWithVop1AndVop3Modifiers) {
+    using namespace Shader::Gcn;
+    for(auto opcode:{Opcode::V_RCP_F16,Opcode::V_SQRT_F16})
+        for(auto encoding:{InstEncoding::VOP1,InstEncoding::VOP3}) {
+            GcnInst inst{};
+            inst.opcode=opcode;inst.encoding=encoding;
+            inst.src_count=inst.dst_count=1;
+            inst.length=encoding==InstEncoding::VOP1?4:8;
+            inst.dst[0].field=OperandField::VectorGPR;
+            inst.dst[0].code=3;
+            inst.src[0].field=OperandField::ScalarGPR;
+            inst.src[0].code=2;
+            const bool extended=encoding==InstEncoding::VOP3;
+            inst.src[0].op_sel.op_sel=extended;
+            inst.src[0].input_modifier.abs=extended;
+            inst.dst[0].op_sel.op_sel=extended;
+            GcnInst halt{};
+            halt.opcode=Opcode::S_ENDPGM;halt.length=4;
+            const std::array source{inst,halt};
+            const auto result=CompileVirtualProgram(source,12,false,0,{},{},{},{},12);
+            ASSERT_TRUE(result);
+            const auto& op=result.code[0];
+            EXPECT_EQ(op.op,Op::Half16Alu);
+            EXPECT_EQ(op.a,2u);
+            EXPECT_EQ(op.b,0u);
+            EXPECT_EQ(Word(op.imm>>32),0u);
+            EXPECT_EQ(DecodeHalf16Function(Word(op.imm)),opcode==Opcode::V_RCP_F16?
+                      Half16Function::Reciprocal:Half16Function::Sqrt);
+            WaveState wave(64);
+            wave.exec=LaneBit(31)|LaneBit(32);
+            wave.SetScalar(2,extended?0xc4000000u:0x4400u);
+            for(Word lane:{31u,32u})wave.SetVector(3,lane,0xdeadbeefu);
+            ASSERT_EQ(Shader::Virtual::Run(wave,result.code,8),Status::Halted);
+            const Word value=opcode==Opcode::V_RCP_F16?0x3400u:0x4000u;
+            for(Word lane:{31u,32u})
+                EXPECT_EQ(wave.vgpr[3][lane],extended?(value<<16)|0xbeefu:0xdead0000u|value);
+            EXPECT_FALSE(CompileVirtualProgram(source));
+        }
+}
+
+TEST(VirtualGcn, WideMaskDestinationsShareEncodingContract) {
+    using namespace Shader::Gcn;
+    const Opcode cases[]={Opcode::V_CMP_EQ_U64,Opcode::V_CMP_LT_F64,
+                          Opcode::V_MAD_U64_U32,Opcode::V_DIV_SCALE_F32,
+                          Opcode::V_DIV_SCALE_F64};
+    for(auto opcode:cases)for(Word destination:{0u,16u,102u}) {
+        GcnInst inst{};
+        inst.opcode=opcode;inst.encoding=InstEncoding::VOP3;inst.length=8;
+        inst.dst[0].field=OperandField::VectorGPR;
+        inst.dst[0].code=12;
+        inst.dst[1].field=OperandField::ScalarGPR;
+        inst.dst[1].code=destination;
+        for(Word k=0;k<3;++k) {
+            inst.src[k].field=OperandField::VectorGPR;
+            inst.src[k].code=k*2;
+        }
+        inst.src_count=(opcode==Opcode::V_CMP_EQ_U64||opcode==Opcode::V_CMP_LT_F64)?2:3;
+        inst.dst_count=2;
+        GcnInst halt{};halt.opcode=Opcode::S_ENDPGM;halt.length=4;
+        const std::array source{inst,halt};
+        const auto result=CompileVirtualProgram(source,12,false,0,{},{},{},{},12);
+        ASSERT_TRUE(result);
+        const auto& op=result.code[0];
+        switch(opcode) {
+        case Opcode::V_CMP_EQ_U64:
+            EXPECT_EQ(op.op,Op::Int64Compare);EXPECT_EQ(op.dst,destination+1);break;
+        case Opcode::V_CMP_LT_F64:
+            EXPECT_EQ(op.op,Op::Float64Compare);EXPECT_EQ(op.dst,destination+1);break;
+        case Opcode::V_MAD_U64_U32:
+            EXPECT_EQ(op.op,Op::Vector64Mad);EXPECT_EQ(Word(op.imm>>40),destination+1);break;
+        case Opcode::V_DIV_SCALE_F32:
+            EXPECT_EQ(op.op,Op::Float32Divide);EXPECT_EQ(Word(op.imm>>48),destination+1);break;
+        case Opcode::V_DIV_SCALE_F64:
+            EXPECT_EQ(op.op,Op::Float64Divide);EXPECT_EQ(Word(op.imm>>48),destination+1);break;
+        default:FAIL();break;
+        }
+        auto malformed=source;malformed[0].dst[1].code=destination+1;
+        EXPECT_FALSE(CompileVirtualProgram(malformed,12,false,0,{},{},{},{},12));
+    }
+}
