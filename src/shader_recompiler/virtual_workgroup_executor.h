@@ -678,6 +678,132 @@ struct StorageImageFormat {
     }
 };
 
+// Convert through the physical little-endian texel, never through a
+// floating cast. A coherent snapshot may expose a different component
+// partition (e.g. R32_UINT and RGBA8_UNORM). Every physical bit survives.
+struct CoherentImageCodec {
+    StorageImageFormat codec;
+    bool raw32{};
+
+    static std::optional<CoherentImageCodec> Decode(Word word1) {
+        const Word bytes = FlatImageSnapshot::ReinterpretableBytes(word1);
+        if (!bytes)
+            return std::nullopt;
+        const Word data = (word1 >> 20u) & 63u;
+        const Word number = (word1 >> 26u) & 15u;
+        if (const auto narrow = StorageImageFormat::Decode(word1))
+            return CoherentImageCodec{*narrow, false};
+        const auto format = FormattedBufferLayout::Decode(data | (number << 4u), 0);
+        if (!format || format->component_bytes != 4 || format->Bytes() != bytes)
+            return std::nullopt;
+        return CoherentImageCodec{StorageImageFormat{*format}, true};
+    }
+
+    Word Bytes() const { return codec.format.Bytes(); }
+
+    // The raw 32-bit ABI historically supplies integer 1 in an absent
+    // alpha channel, even for a float view. Retain that ABI here; only
+    // actual components have physical bits.
+    std::optional<std::array<std::uint8_t, 16>> Encode(std::span<const Word> words) const {
+        if (words.size() != 4)
+            return std::nullopt;
+        if (!raw32)
+            return codec.EncodeTexel(words);
+        std::array<std::uint8_t, 16> result{};
+        for (Word c = 0; c < codec.format.components; ++c)
+            for (Word b = 0; b < 4; ++b)
+                result[c * 4 + b] = static_cast<std::uint8_t>(words[c] >> (8 * b));
+        for (Word c = codec.format.components; c < 4; ++c)
+            if (words[c] != (c == 3 ? 1u : 0u))
+                return std::nullopt;
+        return result;
+    }
+
+    std::optional<std::array<Word, 4>> Decode(std::span<const std::uint8_t> bytes) const {
+        if (bytes.size() != Bytes())
+            return std::nullopt;
+        if (!raw32)
+            return codec.DecodeTexel(bytes);
+        std::array<Word, 4> result{0, 0, 0, 1};
+        for (Word c = 0; c < codec.format.components; ++c) {
+            result[c] = 0;
+            for (Word b = 0; b < 4; ++b)
+                result[c] |= Word{bytes[c * 4 + b]} << (8 * b);
+        }
+        return result;
+    }
+};
+
+struct CoherentImageTransfer {
+    std::optional<CoherentImageCodec> source;
+    std::optional<CoherentImageCodec> target;
+
+    static std::optional<CoherentImageTransfer> Describe(Word a, Word b) {
+        // Identical format fields use the existing canonical ABI, also
+        // for formats outside the bit-preserving reinterpretation set.
+        constexpr Word format_mask = 1023u << 20u;
+        if ((a & format_mask) == (b & format_mask))
+            return CoherentImageTransfer{};
+        const auto from = CoherentImageCodec::Decode(a);
+        const auto to = CoherentImageCodec::Decode(b);
+        if (!from || !to || from->Bytes() != to->Bytes())
+            return std::nullopt;
+        return CoherentImageTransfer{from, to};
+    }
+
+    std::optional<std::array<Word, 4>> Texel(std::span<const Word> words) const {
+        if (words.size() != 4)
+            return std::nullopt;
+        if (!source) {
+            std::array<Word, 4> result{};
+            std::ranges::copy(words, result.begin());
+            return result;
+        }
+        const auto bytes = source->Encode(words);
+        if (!bytes)
+            return std::nullopt;
+        return target->Decode(std::span{*bytes}.first(source->Bytes()));
+    }
+
+    bool Equal(std::span<const Word> a, std::span<const Word> b) const {
+        if (a.size() != b.size() || a.size() % 4)
+            return false;
+        if (!source)
+            return std::ranges::equal(a, b);
+        for (std::size_t p = 0; p < a.size(); p += 4) {
+            const auto converted = Texel(a.subspan(p, 4));
+            if (!converted || !std::ranges::equal(*converted, b.subspan(p, 4)))
+                return false;
+        }
+        return true;
+    }
+
+    bool Valid(std::span<const Word> words) const {
+        if (words.size() % 4)
+            return false;
+        if (!source)
+            return true;
+        for (std::size_t p = 0; p < words.size(); p += 4)
+            if (!Texel(words.subspan(p, 4)))
+                return false;
+        return true;
+    }
+
+    // Call only after Valid on the same immutable source. Publication
+    // itself cannot fail after another destination has been modified.
+    void CopyValidated(std::span<const Word> a, std::span<Word> b) const {
+        if (!source) {
+            if (a.data() != b.data())
+                std::ranges::copy(a, b.begin());
+            return;
+        }
+        for (std::size_t p = 0; p < a.size(); p += 4) {
+            const auto converted = Texel(a.subspan(p, 4));
+            std::ranges::copy(*converted, b.begin() + p);
+        }
+    }
+};
+
 enum class LdsMode {
     Reference,
     GuestWorkgroup,
@@ -1399,7 +1525,7 @@ private:
     static std::optional<std::vector<ImageAliasTarget>> ImageAliasTargets(
         std::span<RawBufferView> resources, std::span<Word> source,
         const FlatImageSnapshot::Descriptor& descriptor) {
-        const auto backing = FlatImageSnapshot::RawBackingDescriptor(descriptor);
+        const auto backing = FlatImageSnapshot::CoherentBackingDescriptor(descriptor);
         const auto source_view = FlatImageSnapshot::FromDescriptor(descriptor, source);
         if (!source_view)
             return std::nullopt;
@@ -1413,7 +1539,7 @@ private:
             FlatImageSnapshot::Descriptor candidate{};
             std::ranges::copy(lo.descriptor, candidate.begin());
             std::ranges::copy(hi.descriptor, candidate.begin() + 4);
-            if (FlatImageSnapshot::RawBackingDescriptor(candidate) != backing)
+            if (FlatImageSnapshot::CoherentBackingDescriptor(candidate) != backing)
                 continue;
             const auto high_kind = lo.kind == ResourceKind::ImageLow
                                       ? ResourceKind::ImageHigh : ResourceKind::ImageWriteHigh;
@@ -1544,6 +1670,7 @@ private:
         // partially executed instruction or a partially updated VGPR.
         struct Publication {
             std::span<Word> words;
+            CoherentImageTransfer transfer;
             std::array<std::optional<Word>, Width> offsets{};
         };
         std::vector<Publication> publications;
@@ -1555,16 +1682,30 @@ private:
             if (!source || !targets)
                 return Status::MemoryFault;
             for (const auto& target : *targets) {
-                Publication pub{target.words};
+                const auto transfer = CoherentImageTransfer::Describe(descriptor[1], target.descriptor[1]);
+                if (!transfer)
+                    return Status::MemoryFault;
+                Publication pub{target.words, *transfer};
                 for (Word lane = 0; lane < Width; ++lane) {
                     if (!(active & LaneBit(lane)))
                         continue;
                     const auto& c = coordinates[lane];
                     pub.offsets[lane] = source->MapTexel(target.snapshot, c[0], c[1], c[2], c[3]);
-                    if (const auto at = pub.offsets[lane]; at &&
-                        !std::ranges::equal(data.subspan(offsets[lane], 4),
-                                            target.words.subspan(*at, 4)))
-                        return Status::MemoryFault;
+                    if (const auto at = pub.offsets[lane]; at) {
+                        const auto before = data.subspan(offsets[lane], 4);
+                        if (!pub.transfer.Equal(before, target.words.subspan(*at, 4)))
+                            return Status::MemoryFault;
+                        if (!atomic) {
+                            std::array<Word, 4> after{};
+                            std::ranges::copy(before, after.begin());
+                            std::copy_n(values[lane].begin(), count, after.begin());
+                            if (!pub.transfer.Valid(after))
+                                return Status::UndefinedInput;
+                        }
+                        // R32 atomics can generate arbitrary 32-bit patterns.
+                        // Both codecs are total over the admitted physical bits,
+                        // and no unused source component is changed.
+                    }
                 }
                 publications.push_back(std::move(pub));
             }
@@ -1584,7 +1725,7 @@ private:
             }
             for (const auto& pub : publications) {
                 if (const auto at = pub.offsets[lane])
-                    std::ranges::copy(data.subspan(offset, 4), pub.words.begin() + *at);
+                    pub.transfer.CopyValidated(data.subspan(offset, 4), pub.words.subspan(*at, 4));
             }
         }
         ++wave.pc;
