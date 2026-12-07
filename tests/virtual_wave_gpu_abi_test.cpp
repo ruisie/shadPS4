@@ -2,9 +2,213 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
 #include <iostream>
+#include "shader_recompiler/virtual_resource_prologue.h"
 #include "shader_recompiler/virtual_wave_gpu_abi.h"
 
+using namespace Shader::Virtual;
+using namespace Shader::Virtual::Gpu;
+
+static void TestDescriptorTable() {
+    using K = ResourceKind;
+    std::vector<RawBinding> table;
+    for (Word i = 0; i < MaxRawBuffers; ++i) {
+        // All variants intentionally reuse the same four SGPRs.
+        table.push_back({{0x1000u + 4 * i, 0, 4, i}, i, 1, 0, K::Buffer,
+                         false, false, true});
+    }
+    assert(RawBindingsFit(table, MaxRawBuffers));
+    auto overflow = table;
+    overflow.push_back({{0x8000, 0, 4, 0}, 0, 1, 0});
+    assert(!RawBindingsFit(overflow, MaxRawBuffers));
+    auto duplicate = table;
+    duplicate.back().descriptor = duplicate.front().descriptor;
+    assert(!RawBindingsFit(duplicate, MaxRawBuffers));
+    assert(table.front().Pack()[6] == (1u << 17));
+    auto illegal = table.front();
+    illegal.draw_write = true;
+    assert(!RawBindingsFit(std::span{&illegal, 1}, MaxRawBuffers));
+
+    // A single slot can be reused by buffers and images. The two image
+    // variants share one backing but have different full descriptors.
+    const RawBinding buf{{1,2,3,4}, 0, 1, 0, K::Buffer};
+    const RawBinding a_lo{{1,2,3,4}, 1, 6, 0, K::ImageLow};
+    const RawBinding a_hi{{5,6,7,8}, 1, 6, 4, K::ImageHigh};
+    const RawBinding b_lo{{9,10,11,12}, 1, 6, 0, K::ImageLow};
+    const RawBinding b_hi{{13,14,15,16}, 1, 6, 4, K::ImageHigh};
+    const std::array bindings{buf,a_lo,a_hi,b_lo,b_hi};
+    assert(RawBindingsFit(bindings,7));
+    assert(!RawBindingsFit(std::span{bindings}.first(2),7));
+    auto invalid = bindings;
+    std::swap(invalid[2],invalid[3]);
+    assert(!RawBindingsFit(invalid,7));
+    invalid = bindings;
+    invalid[2].first++;
+    assert(!RawBindingsFit(invalid,8));
+    invalid = bindings;
+    invalid[2].kind = K::ImageWriteHigh;
+    assert(!RawBindingsFit(invalid,7));
+    invalid = bindings;
+    invalid[2].sgpr = 8;
+    assert(!RawBindingsFit(invalid,7));
+    invalid = bindings;
+    invalid[3] = a_lo;
+    invalid[4] = a_hi;
+    invalid[3].first = invalid[4].first = 7;
+    assert(!RawBindingsFit(invalid,13));
+    auto valid = bindings;
+    valid[3].kind = K::ImageWriteLow;
+    valid[4].kind = K::ImageWriteHigh;
+    assert(RawBindingsFit(valid,7));
+    WorkgroupState group(1,0);
+    auto state = PackWorkgroup(1,group,Status::Advanced);
+    const auto size = state.size();
+    std::vector<Word> storage(MaxRawBuffers,0);
+    assert(AppendRawBuffers(state,table,storage));
+    assert(state.size() == size + MaxRawBuffers * RawBufferHeader + storage.size());
+    const auto plan = PlanComputeBatches({8,4,2}, GroupWords(1,0), MaxRawBuffers,
+                                         storage.size()*sizeof(Word), 16*1024*1024);
+    assert(plan && plan->groups == 64 && plan->capacity > 0);
+}
+
+static void TestDiscoveryTransactions() {
+    ResourcePrologue capture{};
+    const std::array<Word,4> first{1,2,3,4};
+    auto second = first;
+    second[0]++;
+    assert(capture.CaptureBuffer({0,first,false}));
+    assert(capture.CaptureBuffer({0,second,false}));
+    assert(capture.CompleteBuffers(1,1));
+    assert(!capture.buffers[0].written && !capture.buffers[1].written);
+    assert(capture.CaptureBuffer({0,second,true}));
+    assert(!capture.buffers[0].written && capture.buffers[1].written);
+    assert(!capture.CaptureBuffer({125,first,false}));
+    assert(!capture.CaptureBuffer({128,first,false}));
+    std::array<Word,8> a{1,2,3,4,5,6,7,8},b{9,10,11,12,13,14,15,16};
+    assert(capture.CaptureImage({0,a},true));
+    assert(!capture.CaptureImage({0,b},false));
+    assert(capture.CaptureImage({0,b},true));
+    assert(capture.CaptureImage({0,b,true,true},true));
+    assert(!capture.images[0].written && !capture.images[0].atomic);
+    assert(capture.images[1].written && capture.images[1].atomic);
+    assert(!capture.CaptureImage({124,a},true));
+
+    const std::array<Word,4> data{10,20,30,40};
+    std::map<Mask,Word> words;
+    assert(CaptureScalarWords(words,0x1000,data));
+    std::array<Word,4> destination{99,99,99,99};
+    assert(!ReadCapturedScalarWords(words,0x1004,destination));
+    assert((destination == std::array<Word,4>{99,99,99,99}));
+    assert(ReadCapturedScalarWords(words,0x1000,destination));
+    assert(destination==data);
+    auto conflict=data;
+    conflict.back()++;
+    const auto before=words;
+    assert(!CaptureScalarWords(words,0x1000,conflict));
+    assert(words==before);
+    assert(capture.SetMemory(PackScalarSnapshots(words)));
+    ResourcePrologue other{};
+    assert(other.CaptureBuffer({4,first,true}));
+    assert(other.SetMemory({{0x100c,{40,50,60}}}));
+    assert(capture.Merge(other,true));
+    assert(capture.memory.size()==1 && capture.memory.front().words.size()==6);
+    assert(capture.buffers.size()==3);
+    other.memory[0].words[0]=41;
+    const auto count=capture.BindingCount();
+    assert(!capture.Merge(other,true));
+    assert(capture.BindingCount()==count);
+    assert(capture.memory.front().words[3]==40);
+
+    // Exhaust the combined slot budget, rather than separate budgets for
+    // buffers, images and scalar memory.
+    ResourcePrologue full{};
+    for(Word i=0;i<MaxRawBuffers-2;++i)
+        assert(full.CaptureBuffer({0,{i,0,4,0},false}));
+    assert(full.CaptureImage({0,a},true));
+    assert(full.BindingCount()==MaxRawBuffers);
+    assert(!full.CaptureImage({0,b},true));
+    assert(!full.SetMemory({{0x1000,{1}}}));
+    assert(full.CaptureBuffer({0,{0,0,4,0},true}));
+    assert(full.buffers[0].written);
+    assert(!full.CaptureBuffer({0,{999,0,4,0},true}));
+
+    // Upgrade a discovered descriptor on a real write fault. A different
+    // descriptor at the same slot must not inherit that permission.
+    const Instruction code[]={{Op::BufferWrite32,0,0,0},{Op::ImageAtomic2D,0,0,0},{Op::Halt}};
+    WorkgroupState group(1,0);
+    auto& wave=group.Waves()[0];
+    for(Word i=0;i<8;++i)wave.SetScalar(i,b[i]);
+    auto state=PackWorkgroup(1,group,Status::ResourceUnavailable);
+    auto fault=std::span{state}.subspan(HeaderWords,WaveWords);
+    const auto no_memory=[](Mask,std::span<Word>){return false;};
+    ResourcePrologue observed{};
+    std::array<Word,4> low{9,10,11,12};
+    assert(observed.CaptureBuffer({0,low,false}));
+    assert(CaptureResourceFault(observed,code,fault,no_memory));
+    assert(observed.buffers[0].written);
+    assert(!CaptureResourceFault(observed,code,fault,no_memory));
+    fault[Pc]=1;
+    assert(observed.CaptureImage({0,b},true));
+    assert(CaptureResourceFault(observed,code,fault,no_memory));
+    assert(observed.images[0].written && observed.images[0].atomic);
+    assert(!CaptureResourceFault(observed,code,fault,no_memory));
+}
+
+static void TestScalarSnapshotAliases() {
+    constexpr Mask address=0x1fffffffcull;
+    const Instruction code[]={{Op::ScalarMemoryRead,8,0,0,4},{Op::Halt}};
+    std::array<Word,2> first{10,20},second{30,40};
+    std::array<Word,2> overlap{20,30};
+    const auto descriptor=[](Mask a) {
+        return std::array<Word,4>{Word(a),Word(a>>32),0,0};
+    };
+    for(unsigned mode=0;mode<3;++mode) {
+        WorkgroupState group(1,0);
+        auto& wave=group.Waves()[0];
+        wave.SetScalar(0,Word(address));
+        wave.SetScalar(1,Word(address>>32));
+        for(Word i=8;i<12;++i)wave.SetScalar(i,99);
+        RawBufferView resources[]={
+            {descriptor(address),first,0,ResourceKind::ScalarMemory},
+            {descriptor(address+8),second,0,ResourceKind::ScalarMemory},
+            {descriptor(address+4),overlap,0,ResourceKind::ScalarMemory}
+        };
+        overlap[1]=mode==1?31u:30u;
+        const auto bindings=mode==2?std::span{resources}.first(1):std::span{resources};
+        const auto status=group.Run(code,8,bindings);
+        assert(status==(mode==0?Status::Halted:Status::MemoryFault));
+        const std::array<Word,4> expected=mode==0?std::array<Word,4>{10,20,30,40}
+                                                :std::array<Word,4>{99,99,99,99};
+        assert(std::equal(expected.begin(),expected.end(),wave.sgpr.begin()+8));
+    }
+}
+
+static void TestExactImagePairs() {
+    const Instruction code[]={{Op::ImageLoad2D,8,0,0,1},{Op::Halt}};
+    std::array<Word,6> data{1,1,11,22,33,44};
+    const std::array<Word,4> a_lo{1,2,3,4},a_hi{5,6,7,8};
+    const std::array<Word,4> b_lo{9,10,11,12},b_hi{13,14,15,16};
+    RawBufferView resources[]={
+        {a_lo,data,0,ResourceKind::ImageLow},{a_hi,data,4,ResourceKind::ImageHigh},
+        {b_lo,data,0,ResourceKind::ImageLow},{b_hi,data,4,ResourceKind::ImageHigh}
+    };
+    for(Word combination=0;combination<4;++combination) {
+        WorkgroupState group(1,0);
+        auto& wave=group.Waves()[0];
+        const auto& lo=combination&1?a_lo:b_lo;
+        const auto& hi=combination&2?a_hi:b_hi;
+        for(Word i=0;i<4;++i){wave.SetScalar(i,lo[i]);wave.SetScalar(4+i,hi[i]);}
+        wave.SetVector(0,0,0);wave.SetVector(1,0,0);wave.SetVector(8,0,99);
+        const bool matched=combination==0||combination==3;
+        assert(group.Run(code,8,std::span{resources})==(matched?Status::Halted:Status::MemoryFault));
+        assert(wave.vgpr[8][0]==(matched?11u:99u));
+    }
+}
+
 int main() {
+    TestDescriptorTable();
+    TestDiscoveryTransactions();
+    TestScalarSnapshotAliases();
+    TestExactImagePairs();
     using namespace Shader::Virtual;
     using namespace Shader::Virtual::Gpu;
     assert(GroupWords(0, 0) == 0);
