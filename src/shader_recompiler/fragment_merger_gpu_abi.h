@@ -7,7 +7,7 @@
 
 namespace Shader::Fragment::GpuMerge {
 
-constexpr Raw AbiVersion = 2;
+constexpr Raw AbiVersion = 3;
 constexpr Raw ConfigWords = 137;
 constexpr Raw SampleWords = 36;
 constexpr Raw EventWords = 49;
@@ -133,6 +133,9 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
     for (const auto& event : events) {
         const auto at = event_base + std::size_t{cursor[event.sample]++} * EventWords;
         const auto& shader = event.shader;
+        if (event.input.covered && !shader.killed && shader.sample_enabled &&
+            !ValidIntegerExports(state, shader))
+            return fail(MergeStatus::InvalidExport);
         data[at] = std::bit_cast<Raw>(event.input.depth);
         data[at + 1] =
             Raw{event.input.covered} | (Raw{event.input.front_face} << 1) |
@@ -152,7 +155,8 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
         for (Raw t = 0; t < TargetCount; ++t) {
             data[at + 9 + t * 5] = shader.written[t];
             for (Raw c = 0; c < 4; ++c) {
-                data[at + 10 + t * 5 + c] = std::bit_cast<Raw>(shader.colors[t][c]);
+                data[at + 10 + t * 5 + c] = (shader.integer_targets & (1u << t))
+                    ? shader.integer_colors[t][c] : std::bit_cast<Raw>(shader.colors[t][c]);
             }
         }
     }
