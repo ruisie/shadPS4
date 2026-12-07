@@ -2092,24 +2092,31 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_FMA_F32:
         case Opcode::V_MAD_F32:
         case Opcode::V_MAC_F32:
+        case Opcode::V_MAC_LEGACY_F32:
+        case Opcode::V_MAD_LEGACY_F32:
         case Opcode::V_MADMK_F32:
         case Opcode::V_MADAK_F32:
         case Opcode::V_MIN3_F32:
         case Opcode::V_MAX3_F32:
         case Opcode::V_MED3_F32: {
             using Fn = Float32::Ternary;
-            const auto fn = inst.opcode == Opcode::V_FMA_F32 ? Fn::Fused :
+            const bool mac = inst.opcode == Opcode::V_MAC_F32 ||
+                             inst.opcode == Opcode::V_MAC_LEGACY_F32;
+            const bool legacy = inst.opcode == Opcode::V_MAC_LEGACY_F32 ||
+                                inst.opcode == Opcode::V_MAD_LEGACY_F32;
+            const auto fn = legacy ? Fn::LegacyMultiplyAdd :
+                            inst.opcode == Opcode::V_FMA_F32 ? Fn::Fused :
                             inst.opcode == Opcode::V_MIN3_F32 ? Fn::Min3 :
                             inst.opcode == Opcode::V_MAX3_F32 ? Fn::Max3 :
                             inst.opcode == Opcode::V_MED3_F32 ? Fn::Median3 : Fn::MultiplyAdd;
             auto x = a, y = b, z = inst.src[2], target = dst;
             const Word mx = TakeFloatSignModifier(x);
             Word my = TakeFloatSignModifier(y);
-            Word mz = inst.opcode == Opcode::V_MAC_F32 ? 0 : TakeFloatSignModifier(z);
+            Word mz = mac ? 0 : TakeFloatSignModifier(z);
             const auto mo = TakeFloatOutputModifier(target);
             const auto lhs = EncodeOperand(x, true);
             auto rhs = EncodeOperand(y, true);
-            auto third = inst.opcode == Opcode::V_MAC_F32
+            auto third = mac
                              ? std::optional{EncodedOperand{OperandKind::Vector, Word(dst.code)}}
                              : EncodeOperand(z, true);
             if (inst.opcode == Opcode::V_MADMK_F32) {
@@ -2364,6 +2371,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (static_cast<Mask>(rhs->kind) << 10) | (Mask{rounding} << 12)};
             break;
         }
+        case Opcode::V_MUL_LEGACY_F32:
+        case Opcode::V_MIN_LEGACY_F32:
+        case Opcode::V_MAX_LEGACY_F32:
         case Opcode::V_RCP_F32:
         case Opcode::V_SQRT_F32:
         case Opcode::V_RSQ_F32:
@@ -2379,6 +2389,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             using Fn = Float32::Function;
             Fn fn{};
             switch (inst.opcode) {
+            case Opcode::V_MUL_LEGACY_F32: fn = Fn::LegacyMul; break;
+            case Opcode::V_MIN_LEGACY_F32: fn = Fn::LegacyMin; break;
+            case Opcode::V_MAX_LEGACY_F32: fn = Fn::LegacyMax; break;
             case Opcode::V_RCP_F32: fn = Fn::Reciprocal; break;
             case Opcode::V_SQRT_F32: fn = Fn::Sqrt; break;
             case Opcode::V_RSQ_F32: fn = Fn::ReciprocalSqrt; break;
@@ -2392,7 +2405,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::V_CVT_RPI_I32_F32: fn = Fn::RoundPlusHalfToI32; break;
             default: fn = Fn::OffsetI4ToF32; break;
             }
-            const bool binary = fn == Fn::Min || fn == Fn::Max || fn == Fn::Ldexp;
+            const bool binary = fn == Fn::Min || fn == Fn::Max || fn == Fn::Ldexp ||
+                                (fn >= Fn::LegacyMul && fn <= Fn::LegacyMax);
             auto x = a, y = b, target = dst;
             const Word mx = TakeFloatSignModifier(x);
             const Word my = binary ? TakeFloatSignModifier(y) : 0u;
