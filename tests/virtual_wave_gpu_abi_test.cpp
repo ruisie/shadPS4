@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
 #include <iostream>
+#include "shader_recompiler/virtual_image_layout.h"
 #include "shader_recompiler/virtual_resource_prologue.h"
 #include "shader_recompiler/virtual_wave_gpu_abi.h"
 
@@ -393,7 +394,68 @@ static void TestInterleavedPollingWorkgroups() {
     }
 }
 
+static void TestIndependentImageSubresources() {
+    using Range = ImageSubresourceRange;
+    const Range full{0, 4, 0, 8};
+    const Range first{0, 4, 0, 3};
+    const Range last{0, 4, 3, 5};
+    const Range tail{2, 2, 2, 2};
+    const Range first_mip{0, 1, 0, 8};
+    assert(full.Valid(4, 8));
+    assert(first.Valid(4, 8) && last.Valid(4, 8));
+    assert(!first.Overlaps(last));
+    assert(!last.Overlaps(first));
+    assert(full.Overlaps(first) && full.Overlaps(last));
+    assert(tail.Overlaps(first) && tail.Overlaps(last));
+    assert(!tail.Overlaps(first_mip));
+    for (bool writes : {false, true}) {
+        for (bool other_writes : {false, true}) {
+            assert(first.CanSnapshotSeparately(last, 4, 8, writes, other_writes));
+            assert(last.CanSnapshotSeparately(first, 4, 8, writes, other_writes));
+            assert(first_mip.CanSnapshotSeparately(tail, 4, 8, writes, other_writes));
+            assert(full.CanSnapshotSeparately(tail, 4, 8, writes, other_writes) ==
+                   (!writes && !other_writes));
+        }
+    }
+    for (const Range invalid : {Range{}, Range{4, 1, 0, 1}, Range{0, 1, 8, 1},
+                                Range{3, 2, 0, 1}, Range{0, 1, 7, 2},
+                                Range{1, 0xffffffffu, 0, 1},
+                                Range{0, 1, 1, 0xffffffffu}}) {
+        assert(!invalid.Valid(4, 8));
+        assert(!full.CanSnapshotSeparately(invalid, 4, 8, false, false));
+        assert(!invalid.CanSnapshotSeparately(full, 4, 8, true, true));
+    }
+    // Compare the interval rule to an explicit enumerated subresource set.
+    std::vector<Range> views;
+    constexpr Word mips = 4, layers = 5;
+    for (Word m = 0; m < mips; ++m)
+        for (Word mc = 1; mc <= mips - m; ++mc)
+            for (Word l = 0; l < layers; ++l)
+                for (Word lc = 1; lc <= layers - l; ++lc)
+                    views.push_back({m, mc, l, lc});
+    for (const auto& a : views) {
+        for (const auto& b : views) {
+            bool overlap = false;
+            for (Word m = 0; m < mips; ++m) {
+                for (Word l = 0; l < layers; ++l) {
+                    const auto contains = [m, l](const Range& r) {
+                        return m >= r.base_mip && m - r.base_mip < r.mip_count &&
+                               l >= r.base_layer && l - r.base_layer < r.layer_count;
+                    };
+                    overlap |= contains(a) && contains(b);
+                }
+            }
+            assert(a.Overlaps(b) == overlap);
+            assert(b.Overlaps(a) == overlap);
+            assert(a.CanSnapshotSeparately(b, mips, layers, true, false) == !overlap);
+            assert(a.CanSnapshotSeparately(b, mips, layers, false, true) == !overlap);
+            assert(a.CanSnapshotSeparately(b, mips, layers, false, false));
+        }
+    }
+}
+
 int main() {
+    TestIndependentImageSubresources();
     TestComputeReplaySchedule();
     TestInterleavedPollingWorkgroups();
     TestReadOnlyBatchCapacity();
