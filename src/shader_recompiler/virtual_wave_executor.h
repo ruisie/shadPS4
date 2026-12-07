@@ -314,6 +314,8 @@ enum class AluFunction : unsigned {
     BitSet,
     WholeQuadMask,
     ConditionalMove,
+    MulHigh24U,
+    MulHigh24S,
 };
 static_assert(static_cast<Word>(AluFunction::ExtractU) == 37);
 static_assert(static_cast<Word>(AluFunction::ExtractS) == 38);
@@ -374,6 +376,8 @@ enum class TernaryFunction : unsigned {
     ShiftLeftOr,
     AndOr,
     Or3,
+    Sad8,
+    Sad16,
 };
 static_assert(static_cast<Word>(TernaryFunction::ExtractU) == 15);
 static_assert(static_cast<Word>(TernaryFunction::ExtractS) == 16);
@@ -413,6 +417,15 @@ inline Word EvalTernary(TernaryFunction fn, Word a, Word b, Word c) {
         return Bitfield::VectorExtract(a, b, c, fn == TernaryFunction::ExtractS);
     case TernaryFunction::SadU:
         return Bitfield::Sad(a, b, c);
+    case TernaryFunction::Sad8:
+    case TernaryFunction::Sad16: {
+        const unsigned width = fn == TernaryFunction::Sad8 ? 8 : 16;
+        const Word mask = (1u << width) - 1;
+        Word sum = c;
+        for (unsigned shift = 0; shift < 32; shift += width)
+            sum = Bitfield::Sad((a >> shift) & mask,(b >> shift) & mask,sum);
+        return sum;
+    }
     case TernaryFunction::ShiftLeftAdd: return (a << (b & 31u)) + c;
     case TernaryFunction::AddShiftLeft: return (a + b) << (c & 31u);
     case TernaryFunction::Add3: return a + b + c;
@@ -629,6 +642,13 @@ inline AluResult EvalAlu(AluFunction f, Word a, Word b, bool condition, bool vec
         return {static_cast<Word>((Mask{a} * b) >> 32), false, false};
     case AluFunction::MulHighS:
         return {static_cast<Word>(static_cast<Mask>(std::int64_t{sa} * sb) >> 32), false, false};
+    case AluFunction::MulHigh24U:
+        return {Word((Mask{a & 0xffffffu} * (b & 0xffffffu)) >> 32), false, false};
+    case AluFunction::MulHigh24S: {
+        const auto x = std::bit_cast<std::int32_t>(((a & 0xffffffu) ^ 0x800000u) - 0x800000u);
+        const auto y = std::bit_cast<std::int32_t>(((b & 0xffffffu) ^ 0x800000u) - 0x800000u);
+        return {Word(static_cast<Mask>(std::int64_t{x} * y) >> 32), false, false};
+    }
     case AluFunction::Mul24U:
         return {(a & 0xffffffu) * (b & 0xffffffu), false, false};
     case AluFunction::Mul24S: {
@@ -1057,7 +1077,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto kb = static_cast<OperandKind>((control >> 2) & 3);
         const auto kc = static_cast<OperandKind>((control >> 4) & 3);
         const auto fn = static_cast<TernaryFunction>(control >> 6);
-        if (!vr(i.dst) || fn > TernaryFunction::Or3 || !OperandValid(ka, i.a) ||
+        if (!vr(i.dst) || fn > TernaryFunction::Sad16 || !OperandValid(ka, i.a) ||
             !OperandValid(kb, i.b) || !OperandValid(kc, c))
             return Status::InvalidProgram;
         if (!active)
@@ -1338,7 +1358,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool valid_alu =
             function <= (vector ? AluFunction::MaskCountHi : AluFunction::Ff0) ||
             (vector
-                 ? (function == AluFunction::PackU16 || function == AluFunction::PackS16)
+                 ? (function == AluFunction::PackU16 || function == AluFunction::PackS16 ||
+                    function == AluFunction::MulHigh24U || function == AluFunction::MulHigh24S)
                  : (function >= AluFunction::SignExtend8 && function <= AluFunction::ConditionalMove));
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
