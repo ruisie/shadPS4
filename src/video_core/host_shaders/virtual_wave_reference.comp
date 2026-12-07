@@ -4004,6 +4004,15 @@ uint byte_lerp(uint a, uint b, uint rounding) {
 bool vector_mask_token_valid(uint token) {
     return token == 0u || ((token & 1u) != 0u && token < 104u);
 }
+void write_vector_mask(uint base, uint token, uvec2 mask) {
+    if (token == 0u) {
+        put_mask(base+VCC,mask);
+        words[base+VCC_DEFINED]=3u;
+    } else {
+        write_s(base,token-1u,mask.x);
+        write_s(base,token,mask.y);
+    }
+}
 uint step_vector_mask_alu(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     uint fn = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     uint input_token = imm.y & 255u, output_token = (imm.y >> 8u) & 255u;
@@ -4324,12 +4333,14 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT32_DIVIDE: {
-        uint c=imm.x,control=imm.y,fn=control>>10u,mode=(control>>6u)&15u;
+        uint c=imm.x,control=imm.y,fn=(control>>10u)&3u,mode=(control>>6u)&15u;
+        uint output_token=control>>16u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>2u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+        if(dst>=256u||(control&0xf000u)!=0u||!vector_mask_token_valid(output_token)||
+           (fn!=0u&&output_token!=0u)||fn>2u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
            !valid_operand(kc,c,true))return INVALID;
         if(empty_mask(exec_mask)) {
-            if(fn==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+            if(fn==0u)write_vector_mask(base,output_token,uvec2(0u));
             break;
         }
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
@@ -4354,7 +4365,7 @@ uint step_wave(uint w) {
         }
         for(uint lane=0u;lane<64u;++lane)
             if(lane_set(exec_mask,lane))write_v(base,dst,lane,values[lane]);
-        if(fn==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+        if(fn==0u)write_vector_mask(base,output_token,uvec2(0u));
         break;
     }
     case FLOAT_FMA: {
@@ -4484,13 +4495,15 @@ uint step_wave(uint w) {
     case FLOAT64_DIVIDE:
     case FLOAT64_FMA: {
         bool division=op==FLOAT64_DIVIDE;
-        uint c=imm.x,control=imm.y,f=division?control>>7u:0u;
+        uint c=imm.x,control=imm.y,f=division?(control>>7u)&3u:0u;
+        uint output_token=division?control>>16u:0u;
         uint modifiers=division?0u:control>>7u;
         bool av=(control&1u)!=0u,bv=(control&2u)!=0u,cv=(control&4u)!=0u;
-        if((division?f>2u:modifiers>511u)||dst>=255u||!wide_valid(a,av)||!wide_valid(b,bv)||
+        if((division?(f>2u||(control&0xfe00u)!=0u||!vector_mask_token_valid(output_token)||
+                      (f!=0u&&output_token!=0u)):modifiers>511u)||dst>=255u||!wide_valid(a,av)||!wide_valid(b,bv)||
            !wide_valid(c,cv))return INVALID;
         if(empty_mask(exec_mask)){
-            if(division&&f==0u){put_mask(base+VCC,uvec2(0u));words[base+VCC_DEFINED]=3u;}
+            if(division&&f==0u)write_vector_mask(base,output_token,uvec2(0u));
             break;
         }
         if(division&&f==1u&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
@@ -4524,8 +4537,7 @@ uint step_wave(uint w) {
             write_v(base, dst + 1u, lane, values[lane].y);
         }
         if (division && f == 0u) {
-            put_mask(base + VCC, scale_flags);
-            words[base + VCC_DEFINED] = 3u;
+            write_vector_mask(base,output_token,scale_flags);
         }
         break;
     }
@@ -4653,7 +4665,8 @@ uint step_wave(uint w) {
     case VECTOR64_MAD: {
         uint c=imm.x,control=imm.y,ka=control&3u,kb=(control>>2u)&3u;
         bool cv=(control&16u)!=0u,sign=(control&32u)!=0u;
-        if(control>=64u||dst>=255u||c>=256u||!wide_valid(c,cv)||
+        uint output_token=control>>8u;
+        if((control&192u)!=0u||!vector_mask_token_valid(output_token)||dst>=255u||c>=256u||!wide_valid(c,cv)||
            !valid_operand(ka,a,true)||!valid_operand(kb,b,true))return INVALID;
         if(!empty_mask(exec_mask)&&(!defined_operand(base,ka,a,exec_mask)||
            !defined_operand(base,kb,b,exec_mask)||!wide_defined(base,c,cv,exec_mask)))
@@ -4669,12 +4682,12 @@ uint step_wave(uint w) {
             if(overflow)carry[lane>>5u]|=1u<<(lane&31u);
             write_v(base,dst,lane,v.x);write_v(base,dst+1u,lane,v.y);
         }
-        put_mask(base+VCC,carry);words[base+VCC_DEFINED]=3u;
+        write_vector_mask(base,output_token,carry);
         break;
     }
     case INT64_COMPARE: {
         bool av=(imm.x&32u)!=0u,bv=(imm.x&64u)!=0u,sign=(imm.x&8u)!=0u;
-        if(dst!=0u||imm.y!=0u||imm.x>=128u||a>=256u||b>=256u||
+        if(!vector_mask_token_valid(dst)||imm.y!=0u||imm.x>=128u||a>=256u||b>=256u||
            !wide_valid(a,av)||!wide_valid(b,bv))return INVALID;
         if(!empty_mask(exec_mask)&&(!wide_defined(base,a,av,exec_mask)||
            !wide_defined(base,b,bv,exec_mask)))return UNDEFINED_INPUT;
@@ -4684,13 +4697,13 @@ uint step_wave(uint w) {
             uint relation=all(equal(x,y))?2u:less_pair(x,y,sign)?1u:4u;
             if((imm.x&relation)!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
         }
-        put_mask(base+VCC,predicate);words[base+VCC_DEFINED]=3u;
+        write_vector_mask(base,dst,predicate);
         if((imm.x&16u)!=0u)put_mask(base+EXEC,predicate);
         break;
     }
     case FLOAT64_COMPARE: {
         bool av=(imm.x&32u)!=0u,bv=(imm.x&64u)!=0u;
-        if(dst!=0u||imm.y!=0u||imm.x>=2048u||
+        if(!vector_mask_token_valid(dst)||imm.y!=0u||imm.x>=2048u||
            !wide_valid(a,av)||!wide_valid(b,bv)) return INVALID;
         if(!empty_mask(exec_mask)) {
             if(!wide_defined(base,a,av,exec_mask)) return UNDEFINED_INPUT;
@@ -4704,8 +4717,7 @@ uint step_wave(uint w) {
             if((imm.x&fp64_relation(lhs,rhs,imm.x>>7u))!=0u)
                 predicate[lane>>5u]|=1u<<(lane&31u);
         }
-        put_mask(base+VCC,predicate);
-        words[base+VCC_DEFINED]=3u;
+        write_vector_mask(base,dst,predicate);
         if((imm.x&16u)!=0u)put_mask(base+EXEC,predicate);
         break;
     }
