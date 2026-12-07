@@ -2157,3 +2157,184 @@ TEST(VirtualGcn, WideMaskDestinationsShareEncodingContract) {
         EXPECT_FALSE(CompileVirtualProgram(malformed,12,false,0,{},{},{},{},12));
     }
 }
+
+
+TEST(VirtualGcn, InlineInverseTwoPiRetainsExactBinary32Bits) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0x7e0002f8u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    ASSERT_EQ(decoded[0].opcode, Opcode::V_MOV_B32);
+    ASSERT_EQ(decoded[0].src[0].field, OperandField::Inv2Pi);
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    for (Word count : {1u, 32u, 33u, 64u}) {
+        WaveState wave(count);
+        ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 4), Status::Halted);
+        EXPECT_EQ(wave.vector_defined[0], ValidMask(count));
+        for (Word lane = 0; lane < count; ++lane)
+            EXPECT_EQ(wave.vgpr[0][lane], 0x3e22f983u);
+    }
+}
+
+namespace {
+std::array<Shader::Gcn::GcnInst, 3> DecodeGeometryCopyFixture() {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xe0302008u, 0x80000100u, 0xf8000bf1u, 1u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    return {decoder.decodeInstruction(slice), decoder.decodeInstruction(slice),
+            decoder.decodeInstruction(slice)};
+}
+
+Shader::Gcn::InstOperand CopyImmediate(Word value) {
+    Shader::Gcn::InstOperand operand{};
+    operand.field = Shader::Gcn::OperandField::LiteralConst;
+    operand.code = value;
+    return operand;
+}
+
+Shader::Gcn::InstOperand CopyRegister(Shader::Gcn::OperandField field, Word reg) {
+    Shader::Gcn::InstOperand operand{};
+    operand.field = field;
+    operand.code = reg;
+    return operand;
+}
+
+Shader::Gcn::GcnInst CopyMove(Word dst, Word src) {
+    using namespace Shader::Gcn;
+    GcnInst move{};
+    move.opcode = Opcode::V_MOV_B32;
+    move.encoding = InstEncoding::VOP1;
+    move.length = 4;
+    move.dst[0] = CopyRegister(OperandField::VectorGPR, dst);
+    move.src[0] = CopyRegister(OperandField::VectorGPR, src);
+    return move;
+}
+} // namespace
+
+TEST(VirtualGcn, GeometryCopyFoldsConstantAddressArithmetic) {
+    using namespace Shader::Gcn;
+    using F = OperandField;
+    struct Case {
+        Opcode op;
+        Word lhs, rhs, expected;
+    };
+    const Case cases[] = {
+        {Opcode::S_ADD_U32, 0xffffffffu, 1, 0},
+        {Opcode::S_ADD_U32, 64, 16, 80},
+        {Opcode::S_ADD_I32, 0xfffffff0u, 32, 16},
+        {Opcode::S_SUB_U32, 128, 32, 96},
+        {Opcode::S_SUB_I32, 0, 0xfffffff0u, 16},
+        {Opcode::S_MUL_I32, 8, 16, 128},
+        {Opcode::S_MUL_I32, 0xffffffffu, 0xffffffffu, 1},
+        {Opcode::S_AND_B32, 0xabcdu, 0xffu, 0xcdu},
+        {Opcode::S_OR_B32, 0x10u, 0x80u, 0x90u},
+        {Opcode::S_XOR_B32, 0xffu, 0x0fu, 0xf0u},
+        {Opcode::S_LSHL_B32, 3, 5, 96},
+        {Opcode::S_LSHR_B32, 0x80000000u, 28, 8},
+        {Opcode::S_BFM_B32, 3, 4, 0x70u},
+        {Opcode::S_NOT_B32, 0xfffffff7u, 0, 8},
+    };
+    for (const auto& item : cases) {
+        auto fixture = DecodeGeometryCopyFixture();
+        auto& load = fixture[0];
+        load.control.mubuf.offset = 0;
+        load.src[3] = CopyRegister(F::ScalarGPR, 8);
+        GcnInst fold{};
+        fold.opcode = item.op;
+        fold.length = 4;
+        fold.dst[0] = CopyRegister(F::ScalarGPR, 8);
+        fold.src[0] = CopyImmediate(item.lhs);
+        fold.src[1] = CopyImmediate(item.rhs);
+        const std::array code{fold, fixture[0], fixture[1], fixture[2]};
+        const auto mapping = ParseVirtualGeometryCopy(code);
+        ASSERT_TRUE(mapping) << static_cast<unsigned>(item.op);
+        ASSERT_EQ(mapping->size(), 1u);
+        EXPECT_EQ(mapping->front().byte_offset, item.expected);
+        EXPECT_EQ(mapping->front().target, 63u);
+        EXPECT_EQ(mapping->front().component, 0u);
+    }
+}
+
+TEST(VirtualGcn, GeometryCopyRejectsUnknownOrOverflowingAddressArithmetic) {
+    using namespace Shader::Gcn;
+    using F = OperandField;
+    auto fixture = DecodeGeometryCopyFixture();
+    fixture[0].src[3] = CopyRegister(F::ScalarGPR, 8);
+    GcnInst fold{};
+    fold.opcode = Opcode::S_ADD_U32;
+    fold.length = 4;
+    fold.dst[0] = CopyRegister(F::ScalarGPR, 8);
+    fold.src[0] = CopyRegister(F::ScalarGPR, 9);
+    fold.src[1] = CopyImmediate(0);
+    EXPECT_FALSE(ParseVirtualGeometryCopy(
+        std::array{fold, fixture[0], fixture[1], fixture[2]}));
+    fold.src[0] = CopyImmediate(0xffffffffu);
+    EXPECT_FALSE(ParseVirtualGeometryCopy(
+        std::array{fold, fixture[0], fixture[1], fixture[2]}));
+    for (auto opcode : {Opcode::S_LSHL_B32, Opcode::S_LSHR_B32}) {
+        fold.opcode = opcode;
+        fold.src[0] = CopyImmediate(1);
+        fold.src[1] = CopyImmediate(32);
+        EXPECT_FALSE(ParseVirtualGeometryCopy(
+            std::array{fold, fixture[0], fixture[1], fixture[2]}));
+    }
+}
+
+TEST(VirtualGcn, GeometryCopyTracksVectorMovesAndOverwrite) {
+    using namespace Shader::Gcn;
+    auto fixture = DecodeGeometryCopyFixture();
+    fixture[1].src[0].code = 3;
+    const auto copy = CopyMove(2, 1);
+    const auto second = CopyMove(3, 2);
+    const std::array code{fixture[0], copy, second, fixture[1], fixture[2]};
+    const auto mapping = ParseVirtualGeometryCopy(code);
+    ASSERT_TRUE(mapping);
+    ASSERT_EQ(mapping->size(), 1u);
+    EXPECT_EQ(mapping->front().byte_offset, 8u);
+    // A different load into the original source must not change the
+    // provenance already copied to another VGPR.
+    auto overwrite = fixture[0];
+    overwrite.control.mubuf.offset = 16;
+    const auto preserved = ParseVirtualGeometryCopy(
+        std::array{fixture[0], copy, overwrite, second, fixture[1], fixture[2]});
+    ASSERT_TRUE(preserved);
+    EXPECT_EQ(preserved->front().byte_offset, 8u);
+    const auto unknown = CopyMove(2, 4);
+    EXPECT_FALSE(ParseVirtualGeometryCopy(
+        std::array{fixture[0], unknown, second, fixture[1], fixture[2]}));
+}
+
+TEST(VirtualGcn, GeometryCopyRejectsUnrepresentableRingAddressing) {
+    using namespace Shader::Gcn;
+    auto fixture = DecodeGeometryCopyFixture();
+    for (Word mode = 0; mode < 5; ++mode) {
+        auto bad = fixture;
+        switch (mode) {
+        case 0: bad[0].control.mubuf.idxen = false; break;
+        case 1: bad[0].control.mubuf.offen = true; break;
+        case 2: bad[0].src[0].code = 1; break;
+        case 3: bad[0].control.mubuf.addr64 = true; break;
+        case 4: bad[0].control.mubuf.tfe = true; break;
+        }
+        EXPECT_FALSE(ParseVirtualGeometryCopy(bad)) << mode;
+    }
+    const auto clobber = CopyMove(0, 1);
+    EXPECT_FALSE(ParseVirtualGeometryCopy(
+        std::array{fixture[0], clobber, fixture[0], fixture[1], fixture[2]}));
+    // A second resource cannot be merged into the first ring map.
+    auto other = fixture[0];
+    other.src[2].code++;
+    EXPECT_FALSE(ParseVirtualGeometryCopy(
+        std::array{fixture[0], other, fixture[1], fixture[2]}));
+    // Nor may the same descriptor be changed between loads.
+    GcnInst change{};
+    change.opcode = Opcode::S_MOV_B32;
+    change.length = 4;
+    change.dst[0] = CopyRegister(OperandField::ScalarGPR, fixture[0].src[2].code * 4);
+    change.src[0] = CopyImmediate(1);
+    EXPECT_FALSE(ParseVirtualGeometryCopy(
+        std::array{fixture[0], change, fixture[0], fixture[1], fixture[2]}));
+}
