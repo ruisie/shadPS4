@@ -161,6 +161,71 @@ private:
     bool sealed{};
 };
 
+// Exact-layout resources cannot be joined by byte address: image tiling
+// and GDS have different address spaces and canonical snapshot layouts.
+// Match the complete descriptor and require identical initial contents.
+class DrawExactCoherence {
+public:
+    enum class Kind { Image, Gds };
+    struct Key {
+        Kind kind;
+        std::array<Word, 8> descriptor{};
+        bool operator==(const Key&) const = default;
+    };
+    static Key Image(const Gpu::RawBinding& low, const Gpu::RawBinding& high) {
+        Key key{Kind::Image};
+        std::ranges::copy(low.descriptor, key.descriptor.begin());
+        std::ranges::copy(high.descriptor, key.descriptor.begin() + 4);
+        return key;
+    }
+    static Key Gds() { return {Kind::Gds}; }
+
+    bool Register(Key key, std::span<Word> words, bool writable, Word header) {
+        if (sealed || words.empty() || header > words.size() ||
+            (key.kind == Kind::Gds && header))
+            return false;
+        for (const auto& prior : mappings) {
+            if (prior.key != key)
+                continue;
+            if (prior.header != header || !std::ranges::equal(prior.words, words))
+                return false;
+            if (prior.words.data() == words.data() && prior.writable == writable)
+                return true;
+        }
+        mappings.push_back({key, words, writable, header});
+        return true;
+    }
+
+    void Seal() { sealed = true; }
+
+    bool CanPublish(const Key& key, std::span<const Word> local, Word header) const {
+        return sealed && std::ranges::any_of(mappings, [&](const auto& m) {
+            return m.key == key && m.writable && m.header == header &&
+                   m.words.data() == local.data() && m.words.size() == local.size();
+        });
+    }
+
+    void Publish(const Key& key, std::span<const Word> payload, Word header) const {
+        for (const auto& m : mappings) {
+            if (m.key != key)
+                continue;
+            auto target = m.words.subspan(header);
+            if (target.data() != payload.data())
+                std::ranges::copy(payload, target.begin());
+        }
+    }
+
+private:
+    struct Mapping {
+        Key key;
+        std::span<Word> words;
+        bool writable;
+        Word header;
+    };
+    std::vector<Mapping> mappings;
+    bool sealed{};
+};
+
 enum class Topology { TriangleList, TriangleStrip, TriangleFan, PointList, LineList, LineStrip };
 struct DrawLimits {
     Word vertices = 65536;
@@ -368,6 +433,7 @@ struct ReadOnlyBufferSet {
     std::span<Word> resource_updates{};
     std::optional<Word> capture_context;
     const DrawBufferCoherence* coherence{};
+    const DrawExactCoherence* exact_coherence{};
 
     static std::uint64_t BufferBase(const Gpu::RawBinding& binding) {
         return Virtual::Mask{binding.descriptor[0]} |
@@ -510,6 +576,24 @@ struct ReadOnlyBufferSet {
                     return false;
             }
         }
+        const auto exact_key = [&](const Gpu::RawBinding& b)
+            -> std::optional<DrawExactCoherence::Key> {
+            if (b.kind == Virtual::ResourceKind::ImageWriteLow) {
+                const auto* low = ImageLow(b);
+                return DrawExactCoherence::Image(*low, *(low + 1));
+            }
+            if (b.kind == Virtual::ResourceKind::GdsAtomicSnapshot)
+                return DrawExactCoherence::Gds();
+            return std::nullopt;
+        };
+        if (exact_coherence) {
+            for (const auto* surface : surfaces) {
+                const auto key = exact_key(*surface);
+                if (key && !exact_coherence->CanPublish(*key,
+                        storage.subspan(surface->first, surface->count), header(*surface)))
+                    return false;
+            }
+        }
         for (const auto* surface : surfaces) {
             if (draw_write(*surface)) {
                 const Word prefix = header(*surface);
@@ -517,6 +601,8 @@ struct ReadOnlyBufferSet {
                 if (coherence && surface->kind == Virtual::ResourceKind::Buffer &&
                     surface->draw_write) {
                     coherence->Publish(BufferBase(*surface), words);
+                } else if (exact_coherence && exact_key(*surface)) {
+                    exact_coherence->Publish(*exact_key(*surface), words, prefix);
                 } else {
                     std::ranges::copy(words, resource_updates.begin() + surface->first + prefix);
                 }
