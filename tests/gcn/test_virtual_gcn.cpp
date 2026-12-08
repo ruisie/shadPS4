@@ -2874,3 +2874,39 @@ TEST(VirtualGcn, WrapAtomicRejectsNonReturningAndWideEncodings) {
         EXPECT_EQ(wave.vgpr[6][0], 99u);
     }
 }
+
+TEST(VirtualGcn, DecodesAllPackedImageTransfersWithoutConflatingDmaskAndComponents) {
+    using namespace Shader::Gcn;
+    struct Case {
+        Word encoding;
+        Opcode opcode;
+        bool store;
+        bool mip;
+        bool sign;
+    };
+    const Case cases[] = {
+        {2, Opcode::IMAGE_LOAD_PCK, false, false, false},
+        {3, Opcode::IMAGE_LOAD_PCK_SGN, false, false, true},
+        {4, Opcode::IMAGE_LOAD_MIP_PCK, false, true, false},
+        {5, Opcode::IMAGE_LOAD_MIP_PCK_SGN, false, true, true},
+        {10, Opcode::IMAGE_STORE_PCK, true, false, false},
+        {11, Opcode::IMAGE_STORE_MIP_PCK, true, true, false},
+    };
+    for (const auto& c : cases) {
+        for (Word dmask : {1u, 3u, 5u, 15u}) {
+            const u32 raw[] = {0xf0000000u | (c.encoding << 18) | (dmask << 8),
+                               0x00000800u, 0xbf810000u};
+            GcnCodeSlice slice(raw, raw + std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[0].opcode, c.opcode);
+            const auto program = CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program);
+            EXPECT_EQ(program.image_mask, 1u);
+            EXPECT_EQ(program.write_image_mask, c.store ? 1u : 0u);
+            EXPECT_EQ(program.code[0].op, c.store ? Op::ImageStore2D : Op::ImageLoad2D);
+            EXPECT_EQ(program.code[0].imm, dmask | ImagePacked |
+                      (c.mip ? ImageMipOperand : 0u) | (c.sign ? ImagePackedSigned : 0u));
+        }
+    }
+}

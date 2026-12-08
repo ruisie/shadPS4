@@ -3255,6 +3255,124 @@ static unsigned TestConvertedImageReinterpretation(Device& device,
     return checks;
 }
 
+static unsigned TestPackedImageTransfers(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using Layout = ImageSnapshotLayout;
+    using K = ResourceKind;
+    constexpr Word identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
+    struct Case {
+        Word data;
+        Word number;
+        std::array<Word,4> initial;
+        std::array<Word,4> changed;
+    };
+    const Case cases[] = {
+        {1, 4, {0x80, 0, 0, 0}, {0xfe, 0, 0, 0}},
+        {2, 5, {0x8001, 0, 0, 0}, {0x7ffe, 0, 0, 0}},
+        {3, 4, {0x807f, 0, 0, 0}, {0xfedc, 0, 0, 0}},
+        {5, 7, {0x40003c00, 0, 0, 0}, {0x4400bc00, 0, 0, 0}},
+        {9, 4, {0x837fde12, 0, 0, 0}, {0xa592c417, 0, 0, 0}},
+        {10, 0, {0x010280ff, 0, 0, 0}, {0xdeadbeef, 0, 0, 0}},
+        {12, 5, {0x80017fff, 0x0000ffff, 0, 0}, {0xdead1234, 0x8123beef, 0, 0}},
+        {4, 7, {0x7fc12345, 0, 0, 0}, {0x80000000, 0, 0, 0}},
+        {14, 4, {0x11223344, 0x55667788, 0x9900aabb, 0xdeadbeef},
+                {0x89abcdef, 0x01234567, 0xfedcba98, 0x76543210}},
+    };
+    unsigned checks = 0;
+    for (const auto& c : cases) {
+        const Word format = (c.data << 20) | (c.number << 26);
+        const auto transfer = PackedImageTransfer::Describe(format, identity);
+        assert(transfer);
+        const Word n = transfer->WordCount();
+        const auto initial = transfer->Store(std::span{c.initial}.first(n));
+        const auto changed = transfer->Store(std::span{c.changed}.first(n));
+        assert(initial && changed);
+        for (bool array : {false, true}) for (bool explicit_mip : {false, true})
+            for (bool write : {false, true}) for (bool sign : {false, true}) {
+                const auto kind = array ? Layout::Kind::Array2D : Layout::Kind::Image2D;
+                const Word layers = array ? 2u : 1u;
+                const Word levels = explicit_mip ? 2u : 1u;
+                const auto layout = Layout::Create(4, 2, layers, kind, levels);
+                assert(layout);
+                const std::array<Word,8> descriptor{0x100, format, 3u | (1u << 14),
+                    identity | ((array ? 13u : 9u) << 28) | ((levels-1) << 16),
+                    layers-1, (layers-1) << 13, 0, 0};
+                for (Word mask = 1; mask <= transfer->FullMask(); ++mask) {
+                    std::vector<Word> pixels(layout->words);
+                    const auto header = layout->Header();
+                    std::ranges::copy(std::span{header}.first(layout->HeaderWords()), pixels.begin());
+                    for (Word m = 0; m < levels; ++m)
+                        for (Word z = 0; z < layers; ++z)
+                            for (Word y = 0; y < layout->Height(m); ++y)
+                                for (Word x = 0; x < layout->Width(m); ++x) {
+                                    const Word at = *layout->Texel(m, x, y, z);
+                                    std::ranges::copy(*initial, pixels.begin() + at);
+                                }
+                    const auto before = pixels;
+                    std::array<Word,4> lo{}, hi{};
+                    std::copy_n(descriptor.begin(), 4, lo.begin());
+                    std::copy_n(descriptor.begin()+4, 4, hi.begin());
+                    const std::vector<Gpu::RawBinding> bindings = {
+                        {lo,0,layout->words,0,write?K::ImageWriteLow:K::ImageLow},
+                        {hi,0,layout->words,4,write?K::ImageWriteHigh:K::ImageHigh},
+                    };
+                    RawBufferView views[] = {
+                        {lo,pixels,0,write?K::ImageWriteLow:K::ImageLow},
+                        {hi,pixels,4,write?K::ImageWriteHigh:K::ImageHigh},
+                    };
+                    WorkgroupState group(64,0);
+                    auto& wave = group.Waves()[0];
+                    wave.exec = LaneBit(31) | LaneBit(32);
+                    for (Word k = 0; k < 8; ++k) wave.SetScalar(k,descriptor[k]);
+                    const Word flags = ImagePacked | (array?ImageArrayView:0u) |
+                                       (explicit_mip?ImageMipOperand:0u);
+                    std::vector<Instruction> code;
+                    for (Word lane : {31u,32u}) {
+                        wave.SetVector(0,lane,lane-31u);
+                        wave.SetVector(1,lane,0);
+                        if (array) wave.SetVector(2,lane,lane-31u);
+                        if (explicit_mip) wave.SetVector(array?3u:2u,lane,1);
+                        for (Word k=0;k<n;++k) {
+                            wave.SetVector(8+k,lane,c.changed[k]);
+                            wave.SetVector(16+k,lane,0xfeedfaceu);
+                        }
+                    }
+                    if (write)
+                        code.push_back({Op::ImageStore2D,8,0,0,flags|mask});
+                    code.push_back({Op::ImageLoad2D,16,0,0,
+                                    flags|mask|(sign?ImagePackedSigned:0u)});
+                    code.push_back({Op::Halt});
+                    auto initial_state=Gpu::PackWorkgroup(64,group,Status::Advanced);
+                    assert(Gpu::AppendRawBuffers(initial_state,bindings,pixels));
+                    Buffer program(device,Gpu::PackProgram(code)),state(device,initial_state);
+                    assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
+                    const bool valid=!write||mask==transfer->FullMask();
+                    const auto status=valid?Status::Halted:Status::InvalidProgram;
+                    assert(group.Run(code,8,std::span{views})==status);
+                    if(!valid)assert(pixels==before);
+                    else {
+                        auto expected=write?c.changed:c.initial;
+                        if(sign&&transfer->codec.Bytes()<4) {
+                            const Word bits=transfer->codec.Bytes()*8;
+                            if(expected[0]&(1u<<(bits-1)))expected[0]|=~0u<<bits;
+                        }
+                        for(Word lane:{31u,32u}) {
+                            Word reg=16;
+                            for(Word k=0;k<n;++k)
+                                if(mask&(1u<<k))assert(wave.vgpr[reg++][lane]==expected[k]);
+                        }
+                    }
+                    auto expected=Gpu::PackWorkgroup(64,group,status);
+                    assert(Gpu::AppendRawBuffers(expected,bindings,pixels));
+                    device.Execute(vm,{Gpu::AbiVersion,1,64,0,Word(code.size()),8,
+                        Word(pixels.size()),0,Word(bindings.size())});
+                    assert(std::equal(expected.begin(),expected.end(),state.mapped));
+                    ++checks;
+                }
+            }
+    }
+    return checks;
+}
+
 static unsigned TestConditionalImageAliasAtomicity(Device& device,
                                                    Vulkan::VirtualWaveReference& vm) {
     using Flat=FlatImageSnapshot;
@@ -5649,6 +5767,7 @@ int main(int argc, char** argv) {
     checks += TestRaw32ImageReinterpretation(device, vm);
     checks += TestConvertedImageReinterpretation(device, vm);
     checks += TestConditionalImageAliasAtomicity(device, vm);
+    checks += TestPackedImageTransfers(device, vm);
     const Instruction code[] = {
         {Op::LaneId, 0}, {Op::VImm, 1, 0, 0, 0}, {Op::VImm, 2, 0, 0, 1},
         {Op::LdsAtomicAdd32, 3, 1, 2}, {Op::Barrier}, {Op::LdsRead32, 4, 1},

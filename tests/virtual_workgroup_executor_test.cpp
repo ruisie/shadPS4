@@ -276,7 +276,142 @@ static void TestFloatAtomicTransactions() {
     }
 }
 
+static void TestPackedImageCodec() {
+    constexpr Word identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
+    // Every narrow integer encoding must survive the canonical snapshot.
+    // The expected signed extension is derived independently of the codec.
+    for (Word format : {1u, 2u, 3u}) {
+        const Word bits = format == 1 ? 8u : 16u;
+        const Word limit = 1u << bits;
+        for (Word number : {4u, 5u}) {
+            const Word word1 = (format << 20) | (number << 26);
+            const auto transfer = PackedImageTransfer::Describe(word1, identity);
+            assert(transfer && transfer->WordCount() == 1 && transfer->FullMask() == 1);
+            assert(!PackedImageTransfer::Describe(word1, identity ^ 1u));
+            assert(!transfer->Accepts(0, false) && !transfer->Accepts(2, false));
+            for (Word raw = 0; raw < limit; ++raw) {
+                const Word words[] = {0xbeef0000u | raw};
+                const auto canonical = transfer->Store(words);
+                assert(canonical);
+                const auto unsigned_result = transfer->Load(*canonical, false);
+                const auto signed_result = transfer->Load(*canonical, true);
+                assert(unsigned_result && signed_result);
+                assert((*unsigned_result)[0] == raw);
+                const Word expected = raw & (limit / 2) ? raw | ~(limit - 1) : raw;
+                assert((*signed_result)[0] == expected);
+                for (Word c = 1; c < 4; ++c)
+                    assert((*unsigned_result)[c] == 0 && (*signed_result)[c] == 0);
+            }
+        }
+    }
+
+    // Noninteger, unequal fields, raw 32-bit float and multicomponent
+    // integer views use physical bytes rather than typed register order.
+    struct Case {
+        Word format;
+        Word number;
+        Word bytes;
+        std::array<Word, 4> raw;
+    };
+    const Case cases[] = {
+        {1, 0, 1, {0x80, 0, 0, 0}},
+        {2, 7, 2, {0xbc00, 0, 0, 0}},
+        {5, 7, 4, {0x40003c00, 0, 0, 0}},
+        {6, 7, 4, {0, 0, 0, 0}},
+        {9, 4, 4, {0xe1f3a507, 0, 0, 0}},
+        {10, 0, 4, {0xff807f01, 0, 0, 0}},
+        {12, 4, 8, {0x0011ffff, 0xabcd1234, 0, 0}},
+        {4, 7, 4, {0x7fc12345, 0, 0, 0}},
+        {11, 4, 8, {0xabcdef01, 0x12345678, 0, 0}},
+        {14, 7, 16, {0x80000000, 0x3f800000, 0x7f800000, 0x7fc12345}},
+    };
+    for (const auto& c : cases) {
+        const auto transfer = PackedImageTransfer::Describe((c.format << 20) | (c.number << 26),
+                                                            identity);
+        assert(transfer && transfer->codec.Bytes() == c.bytes);
+        const Word n = (c.bytes + 3) / 4;
+        assert(transfer->WordCount() == n);
+        const auto canonical = transfer->Store(std::span{c.raw}.first(n));
+        assert(canonical);
+        const auto raw = transfer->Load(*canonical, false);
+        assert(raw && *raw == c.raw);
+        for (Word mask = 0; mask < 16; ++mask) {
+            assert(transfer->Accepts(mask, false) == (mask && !(mask & ~transfer->FullMask())));
+            assert(transfer->Accepts(mask, true) == (mask == transfer->FullMask()));
+        }
+        auto broken = *canonical;
+        if (transfer->codec.codec.format.components < 4) {
+            broken[3] ^= 1u;
+            assert(!transfer->Load(broken, false));
+        }
+    }
+
+    // Redundant SNORM -1 and nonfinite half cannot be represented by the
+    // lossless snapshot. Do not silently modify these physical encodings.
+    const auto snorm = PackedImageTransfer::Describe((1u << 20) | (1u << 26), identity);
+    const auto half = PackedImageTransfer::Describe((2u << 20) | (7u << 26), identity);
+    assert(snorm && half);
+    const Word snorm_min[] = {0x80};
+    const Word half_inf[] = {0x7c00};
+    const Word half_nan[] = {0x7e01};
+    assert(!snorm->Store(snorm_min));
+    assert(!half->Store(half_inf));
+    assert(!half->Store(half_nan));
+}
+
+static void TestPackedImageTransactions() {
+    using K = ResourceKind;
+    constexpr Word identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
+    constexpr Word format = (2u << 20) | (7u << 26);
+    const std::array<Word, 8> descriptor{1, format, 1, identity | (9u << 28), 0, 0, 0, 0};
+    const auto transfer = PackedImageTransfer::Describe(format, identity);
+    assert(transfer);
+    const std::array<Word, 4> initial{FloatBits(1.f), 0, 0, FloatBits(1.f)};
+    for (bool invalid : {false, true}) {
+        for (bool conflict : {false, true}) {
+            WorkgroupState group(64, 0);
+            auto& wave = group.Waves()[0];
+            wave.exec = LaneBit(31) | LaneBit(32);
+            for (Word k = 0; k < 8; ++k) wave.SetScalar(k, descriptor[k]);
+            std::vector<Word> image{2, 1};
+            image.insert(image.end(), initial.begin(), initial.end());
+            image.insert(image.end(), initial.begin(), initial.end());
+            const auto before = image;
+            RawBufferView bindings[] = {
+                {{descriptor[0], descriptor[1], descriptor[2], descriptor[3]}, image, 0,
+                 K::ImageWriteLow},
+                {{descriptor[4], descriptor[5], descriptor[6], descriptor[7]}, image, 4,
+                 K::ImageWriteHigh},
+            };
+            for (Word lane : {31u, 32u}) {
+                wave.SetVector(0, lane, conflict ? 0u : lane - 31u);
+                wave.SetVector(1, lane, 0u);
+                wave.SetVector(4, lane, lane == 31 ? 0x4000u :
+                                             invalid ? 0x7e01u : 0xbc00u);
+                wave.SetVector(8, lane, 0xdeadbeefu);
+            }
+            const Instruction code[] = {
+                {Op::ImageStore2D, 4, 0, 0, ImagePacked | 1u},
+                {Op::ImageLoad2D, 8, 0, 0, ImagePacked | ImagePackedSigned | 1u},
+                {Op::Halt},
+            };
+            const auto expected = invalid ? Status::UndefinedInput :
+                                  conflict ? Status::ConflictingWrites : Status::Halted;
+            assert(group.Run(code, 8, std::span{bindings}) == expected);
+            if (expected != Status::Halted) {
+                assert(image == before && wave.pc == 0);
+                assert(wave.vgpr[8][31] == 0xdeadbeefu && wave.vgpr[8][32] == 0xdeadbeefu);
+            } else {
+                assert(image[2] == FloatBits(2.f) && image[6] == FloatBits(-1.f));
+                assert(wave.vgpr[8][31] == 0x4000u && wave.vgpr[8][32] == 0xffffbc00u);
+            }
+        }
+    }
+}
+
 int main() {
+    TestPackedImageCodec();
+    TestPackedImageTransactions();
     TestUnequalPackedBufferFormats();
     TestFloatAtomicTransactions();
     TestFormattedStoreConversions();
