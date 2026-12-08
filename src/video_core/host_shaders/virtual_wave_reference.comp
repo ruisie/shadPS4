@@ -282,14 +282,16 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
 
 const uint ATOMIC_MASKED_OR = 16u;
 const uint ATOMIC_FLOAT_CAS = 17u;
+const uint ATOMIC_WRAP = 18u;
 bool atomic_two_operand(uint fn) {
-    return fn == 1u || fn == ATOMIC_MASKED_OR || fn == ATOMIC_FLOAT_CAS;
+    return fn == 1u || fn == ATOMIC_MASKED_OR || fn == ATOMIC_FLOAT_CAS || fn == ATOMIC_WRAP;
 }
 bool valid_ds_atomic(uint base, uint extension) {
-    return extension <= 2u && (extension == 0u || base == 1u);
+    return extension <= 3u && (extension == 0u || base == 1u);
 }
 uint decode_ds_atomic(uint base, uint extension) {
-    return extension == 1u ? ATOMIC_MASKED_OR : extension == 2u ? ATOMIC_FLOAT_CAS : base;
+    return extension == 1u ? ATOMIC_MASKED_OR : extension == 2u ? ATOMIC_FLOAT_CAS :
+           extension == 3u ? ATOMIC_WRAP : base;
 }
 uint decode_buffer_image_atomic(uint fn) { return fn == 13u ? ATOMIC_FLOAT_CAS : fn; }
 bool float_atomic(uint fn) {return fn==14u||fn==15u;}
@@ -304,6 +306,7 @@ uint atomic_value(uint fn, uint old, uint value, uint cmp) {
     if (fn == 0u) return value;
     if (fn == 1u) return old == cmp ? value : old;
     if (fn == ATOMIC_MASKED_OR) return (old & ~cmp) | value;
+    if (fn == ATOMIC_WRAP) return old >= cmp ? old - cmp : old + value;
     if (fn == ATOMIC_FLOAT_CAS) return old == cmp || ((old | cmp) & 0x7fffffffu) == 0u ? value : old;
     if (fn == 2u) return old + value;
     if (fn == 3u) return old - value;
@@ -529,6 +532,7 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint fn=decode_ds_atomic(encoded, imm.y);
     bool cmp=atom&&atomic_two_operand(fn);
     if(!valid_ds_atomic(encoded, imm.y)||(!atom&&imm.y!=0u)||kind>2u||
+       (fn==ATOMIC_WRAP&&(width!=1u||!rtn))||
        (!atom&&(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
@@ -5444,7 +5448,8 @@ uint step_wave(uint w) {
         uint compare = imm.x >> 24u;
         bool counter = (imm.x & (1u << 23u)) != 0u;
         bool cmp = atom && atomic_two_operand(fn);
-        if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u)) return INVALID;
+        if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
+            (fn == ATOMIC_WRAP && (wide || !rtn))) return INVALID;
         if (a >= 256u || (store ? b > 256u - width : b != 0u) ||
             (store && !rtn ? dst != 0u : dst > 256u - width) ||
             (counter && (wide || !store || !atom || !rtn || a!=0u || b!=0u ||
@@ -6067,7 +6072,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 143u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 144u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

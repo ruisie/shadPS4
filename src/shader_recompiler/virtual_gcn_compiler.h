@@ -1942,6 +1942,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_CMPST_RTN_B64:
         case Opcode::DS_WRXCHG_RTN_B32:
         case Opcode::DS_WRXCHG_RTN_B64:
+        case Opcode::DS_WRAP_RTN_B32:
         case Opcode::DS_MSKOR_B32:
         case Opcode::DS_MSKOR_RTN_B32:
         case Opcode::DS_MSKOR_B64:
@@ -2240,6 +2241,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 wide = true;
                 rtn = true;
                 fn = AtomicFunction::CmpSwap;
+                break;
+            case Opcode::DS_WRAP_RTN_B32:
+                wide = false;
+                rtn = true;
+                fn = AtomicFunction::Wrap;
                 break;
             case Opcode::DS_MSKOR_B32:
                 wide = false;

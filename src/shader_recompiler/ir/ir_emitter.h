@@ -118,6 +118,8 @@ public:
     [[nodiscard]] U32U64 SharedAtomicOr(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicXor(const U32& address, const U32U64& data, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds);
+    [[nodiscard]] U32 SharedAtomicWrap(const U32& address, const U32& increment,
+                                       const U32& limit, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicMaskedOr(const U32& address, const U32U64& value,
                                              const U32U64& mask, bool is_gds);
     // Raw integer representations avoid requiring host floating-point atomics.
@@ -184,6 +186,9 @@ public:
                                         const Value& value, BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicSwap(const Value& handle, const Value& address,
                                          const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicWrap(const Value& handle, const Value& address,
+                                         const Value& increment, const Value& limit,
+                                         BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicMaskedOr(const Value& handle, const Value& address,
                                              const Value& value, const Value& mask,
                                              BufferInstInfo info);

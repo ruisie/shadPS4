@@ -461,6 +461,11 @@ U32U64 IREmitter::SharedAtomicSwap(const U32& address, const U32U64& value, bool
     }
 }
 
+U32 IREmitter::SharedAtomicWrap(const U32& address, const U32& increment,
+                                 const U32& limit, bool is_gds) {
+    return Inst<U32>(Opcode::SharedAtomicWrap32, Flags{is_gds}, address, increment, limit);
+}
+
 U32U64 IREmitter::SharedAtomicMaskedOr(const U32& address, const U32U64& value,
                                         const U32U64& mask, bool is_gds) {
     switch (value.Type()) {
@@ -789,6 +794,11 @@ Value IREmitter::BufferAtomicSwap(const Value& handle, const Value& address, con
     default:
         ThrowInvalidType(value.Type());
     }
+}
+
+Value IREmitter::BufferAtomicWrap(const Value& handle, const Value& address,
+                                   const Value& increment, const Value& limit, BufferInstInfo info) {
+    return Inst(Opcode::BufferAtomicWrap32, Flags{info}, handle, address, increment, limit);
 }
 
 Value IREmitter::BufferAtomicMaskedOr(const Value& handle, const Value& address, const Value& value,

@@ -68,6 +68,7 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicOr32:
     case IR::Opcode::BufferAtomicXor32:
     case IR::Opcode::BufferAtomicSwap32:
+    case IR::Opcode::BufferAtomicWrap32:
     case IR::Opcode::BufferAtomicMaskedOr32:
     case IR::Opcode::BufferAtomicFCmpSwapBits32:
     case IR::Opcode::BufferAtomicCmpSwap32:
@@ -136,6 +137,7 @@ inline bool IsDataRingInstruction(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicDec32:
     case IR::Opcode::SharedAtomicDec64:
     case IR::Opcode::SharedAtomicSwap32:
+    case IR::Opcode::SharedAtomicWrap32:
     case IR::Opcode::SharedAtomicMaskedOr32:
     case IR::Opcode::SharedAtomicFCmpSwapBits32:
     case IR::Opcode::SharedAtomicCmpSwap32:

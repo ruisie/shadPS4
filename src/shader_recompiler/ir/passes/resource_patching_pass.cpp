@@ -580,6 +580,10 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
         inst.ReplaceUsesWithAndRemove(
             ir.BufferAtomicSwap(handle, atomic_address, inst.Arg(1), {}));
         break;
+    case IR::Opcode::SharedAtomicWrap32:
+        inst.ReplaceUsesWithAndRemove(
+            ir.BufferAtomicWrap(handle, atomic_address, inst.Arg(1), inst.Arg(2), {}));
+        break;
     case IR::Opcode::SharedAtomicMaskedOr32:
     case IR::Opcode::SharedAtomicMaskedOr64:
         inst.ReplaceUsesWithAndRemove(

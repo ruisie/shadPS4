@@ -179,6 +179,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_EXCHANGE_PAIR(64, false, inst);
     case Opcode::DS_WRXCHG2ST64_RTN_B64:
         return DS_EXCHANGE_PAIR(64, true, inst);
+    case Opcode::DS_WRAP_RTN_B32:
+        return DS_WRAP(inst);
     case Opcode::DS_MSKOR_B32:
         return DS_MASKED_OR(32, false, inst);
     case Opcode::DS_MSKOR_RTN_B32:
@@ -393,6 +395,17 @@ void Translator::DS_EXCHANGE_PAIR(int bit_size, bool stride64, const GcnInst& in
         ir.SetVectorReg(dst++, old0);
         ir.SetVectorReg(dst, old1);
     }
+}
+
+void Translator::DS_WRAP(const GcnInst& inst) {
+    const IR::U32 addr{GetSrc(inst.src[0])};
+    const IR::U32 offset =
+        ir.Imm32((u32(inst.control.ds.offset1) << 8u) + u32(inst.control.ds.offset0));
+    const IR::U32 address = ir.IAdd(addr, offset);
+    const IR::U32 limit{GetSrc(inst.src[1])};
+    const IR::U32 increment{GetSrc(inst.src[2])};
+    const IR::U32 old = ir.SharedAtomicWrap(address, increment, limit, inst.control.ds.gds);
+    SetDst(inst.dst[0], old);
 }
 
 void Translator::DS_MASKED_OR(int bit_size, bool rtn, const GcnInst& inst) {

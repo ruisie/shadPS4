@@ -358,6 +358,7 @@ public:
     void DS_APPEND(const GcnInst& inst);
     void DS_CONSUME(const GcnInst& inst);
     void DS_EXCHANGE_PAIR(int bit_size, bool stride64, const GcnInst& inst);
+    void DS_WRAP(const GcnInst& inst);
     void DS_MASKED_OR(int bit_size, bool rtn, const GcnInst& inst);
     void DS_CMPST(int bit_size, bool rtn, const GcnInst& inst, bool floating = false);
 

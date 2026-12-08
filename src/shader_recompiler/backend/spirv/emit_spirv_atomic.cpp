@@ -274,6 +274,22 @@ Id EmitSharedAtomicSwap64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicExchange);
 }
 
+static Id WrapAtomic(EmitContext& ctx, Id ptr, Id scope, Id semantics,
+                     Id increment, Id limit) {
+    const Id type = ctx.U32[1];
+    return AtomicTransform(ctx, type, ptr, scope, semantics, [&](Id old) {
+        const Id wraps = ctx.OpUGreaterThanEqual(ctx.U1, old, limit);
+        return ctx.OpSelect(type, wraps, ctx.OpISub(type, old, limit),
+                            ctx.OpIAdd(type, old, increment));
+    });
+}
+
+Id EmitSharedAtomicWrap32(EmitContext& ctx, Id offset, Id increment, Id limit) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return WrapAtomic(ctx, ptr, scope, semantics, increment, limit);
+}
+
 static Id MaskedOrAtomic(EmitContext& ctx, Id type, Id ptr, Id scope, Id semantics,
                          Id value, Id mask) {
     return AtomicTransform(ctx, type, ptr, scope, semantics, [&](Id old) {
@@ -542,6 +558,13 @@ Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
 
 Id EmitBufferAtomicSwap64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU64(ctx, handle, address, value, &Sirit::Module::OpAtomicExchange);
+}
+
+Id EmitBufferAtomicWrap32(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                          Id increment, Id limit) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return WrapAtomic(ctx, ptr, scope, semantics, increment, limit);
 }
 
 Id EmitBufferAtomicMaskedOr32(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
