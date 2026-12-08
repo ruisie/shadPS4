@@ -286,6 +286,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
             ctx.AddCapability(spv::Capability::ImageReadWriteLodAMD);
         }
     }
+    if (profile.supports_shader_resource_min_lod) {
+        ctx.AddCapability(spv::Capability::MinLod);
+    }
     if (info.has_image_gather) {
         ctx.AddCapability(spv::Capability::ImageGatherExtended);
     }

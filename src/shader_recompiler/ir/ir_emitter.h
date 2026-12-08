@@ -411,7 +411,7 @@ public:
 
     [[nodiscard]] Value ImageSampleImplicitLod(const Value& handle, const Value& body,
                                                const F32& bias, const Value& offset,
-                                               TextureInstInfo info);
+                                               TextureInstInfo info, const F32& lod_clamp = {});
 
     [[nodiscard]] Value ImageSampleExplicitLod(const Value& handle, const Value& body,
                                                const F32& lod, const Value& offset,
@@ -419,7 +419,8 @@ public:
 
     [[nodiscard]] Value ImageSampleDrefImplicitLod(const Value& handle, const Value& body,
                                                    const F32& dref, const F32& bias,
-                                                   const Value& offset, TextureInstInfo info);
+                                                   const Value& offset, TextureInstInfo info,
+                                                   const F32& lod_clamp = {});
 
     [[nodiscard]] Value ImageSampleDrefExplicitLod(const Value& handle, const Value& body,
                                                    const F32& dref, const F32& lod,
@@ -434,6 +435,10 @@ public:
                                     TextureInstInfo info);
     [[nodiscard]] Value ImageGatherDref(const Value& handle, const Value& coords,
                                         const Value& offset, const F32& dref, TextureInstInfo info);
+    [[nodiscard]] Value ImageGradientDref(const Value& handle, const Value& coords,
+                                          const Value& derivatives_dx, const Value& derivatives_dy,
+                                          const Value& offset, const F32& dref,
+                                          const F32& lod_clamp, TextureInstInfo info);
     [[nodiscard]] Value ImageGradient(const Value& handle, const Value& coords,
                                       const Value& derivatives_dx, const Value& derivatives_dy,
                                       const Value& offset, const F32& lod_clamp,

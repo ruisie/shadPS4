@@ -2329,8 +2329,9 @@ Value IREmitter::ImageSampleRaw(const Value& image_handle, const Value& sampler_
 }
 
 Value IREmitter::ImageSampleImplicitLod(const Value& handle, const Value& coords, const F32& bias,
-                                        const Value& offset, TextureInstInfo info) {
-    return Inst(Opcode::ImageSampleImplicitLod, Flags{info}, handle, coords, bias, offset);
+                                        const Value& offset, TextureInstInfo info, const F32& lod_clamp) {
+    return Inst(Opcode::ImageSampleImplicitLod, Flags{info}, handle, coords, bias, offset,
+                lod_clamp);
 }
 
 Value IREmitter::ImageSampleExplicitLod(const Value& handle, const Value& coords, const F32& lod,
@@ -2340,9 +2341,9 @@ Value IREmitter::ImageSampleExplicitLod(const Value& handle, const Value& coords
 
 Value IREmitter::ImageSampleDrefImplicitLod(const Value& handle, const Value& coords,
                                             const F32& dref, const F32& bias, const Value& offset,
-                                            TextureInstInfo info) {
+                                            TextureInstInfo info, const F32& lod_clamp) {
     return Inst(Opcode::ImageSampleDrefImplicitLod, Flags{info}, handle, coords, dref, bias,
-                offset);
+                offset, lod_clamp);
 }
 
 Value IREmitter::ImageSampleDrefExplicitLod(const Value& handle, const Value& coords,
@@ -2368,6 +2369,17 @@ Value IREmitter::ImageQueryDimension(const Value& handle, const IR::U32& lod,
 
 Value IREmitter::ImageQueryLod(const Value& handle, const Value& coords, TextureInstInfo info) {
     return Inst(Opcode::ImageQueryLod, Flags{info}, handle, coords);
+}
+
+Value IREmitter::ImageGradientDref(const Value& handle, const Value& coords,
+                                   const Value& derivatives_dx, const Value& derivatives_dy,
+                                   const Value& offset, const F32& dref, const F32& lod_clamp,
+                                   TextureInstInfo info) {
+    // IR instructions have six argument slots. Carry the two scalar texture
+    // operands in a typed pair rather than widening every instruction.
+    const Value compare_clamp = CompositeConstruct(dref, lod_clamp.IsEmpty() ? Imm32(0.f) : lod_clamp);
+    return Inst(Opcode::ImageGradientDref, Flags{info}, handle, coords, derivatives_dx,
+                derivatives_dy, offset, compare_clamp);
 }
 
 Value IREmitter::ImageGradient(const Value& handle, const Value& coords,

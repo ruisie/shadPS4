@@ -207,6 +207,10 @@ public:
         return image_load_store_lod;
     }
 
+    bool IsShaderResourceMinLodSupported() const {
+        return features.shaderResourceMinLod;
+    }
+
     /// Returns true when VK_AMD_gcn_shader is supported.
     bool IsAmdGcnShaderSupported() const {
         return amd_gcn_shader;

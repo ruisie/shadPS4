@@ -213,6 +213,23 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_SAMPLE_LZ_O:
     case Opcode::IMAGE_SAMPLE_C_O:
     case Opcode::IMAGE_SAMPLE_C_LZ_O:
+    case Opcode::IMAGE_SAMPLE_CL:
+    case Opcode::IMAGE_SAMPLE_B_CL:
+    case Opcode::IMAGE_SAMPLE_C_CL:
+    case Opcode::IMAGE_SAMPLE_C_D:
+    case Opcode::IMAGE_SAMPLE_C_D_CL:
+    case Opcode::IMAGE_SAMPLE_C_L:
+    case Opcode::IMAGE_SAMPLE_C_B:
+    case Opcode::IMAGE_SAMPLE_C_B_CL:
+    case Opcode::IMAGE_SAMPLE_CL_O:
+    case Opcode::IMAGE_SAMPLE_D_CL_O:
+    case Opcode::IMAGE_SAMPLE_B_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_D_O:
+    case Opcode::IMAGE_SAMPLE_C_D_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_L_O:
+    case Opcode::IMAGE_SAMPLE_C_B_O:
+    case Opcode::IMAGE_SAMPLE_C_B_CL_O:
     case Opcode::IMAGE_SAMPLE_CD:
         return IMAGE_SAMPLE(inst);
 
@@ -758,6 +775,14 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
     const IR::ScalarReg sampler_reg{inst.src[3].code * 4};
     const auto flags = MimgModifierFlags(mimg.mod);
+    if (flags.test(MimgModifier::LodClamp) &&
+        (!profile.supports_shader_resource_min_lod || mimg.unrm ||
+         (!flags.test(MimgModifier::Derivative) &&
+          !flags.test(MimgModifier::CoarseDerivative) && info.sw_stage != SwStage::Fragment))) {
+        // The virtual path has its own admission rules; do not silently
+        // discard a shader operand when native execution lacks the feature.
+        return LogMissingOpcode(inst);
+    }
 
     const IR::Value texel = EmitImageSample(ir, inst, tsharp_reg, sampler_reg, addr_reg, false, pc);
     for (u32 i = 0; i < 4; i++) {
