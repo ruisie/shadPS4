@@ -2507,3 +2507,94 @@ TEST(VirtualGcn, DecodesBinary64LdsSourceTwoMinMax) {
         EXPECT_EQ(group.LdsValue(3), 0xbff00000u);
     }
 }
+
+TEST(VirtualGcn, DecodesTrailingShaderLodClampVariants) {
+    using namespace Shader::Gcn;
+    struct Variant {
+        Word encoding;
+        Word flags;
+        Word operands;
+    };
+    constexpr Word implicit = 65536u, gradient = ImageExplicitGradients;
+    constexpr Word bias = ImageShaderLodBias, offset = ImageTexelOffset;
+    constexpr Word depth = ImageDepthCompare, gather = ImageGather;
+    constexpr Variant variants[] = {
+        {33, implicit, 3},
+        {35, gradient, 7},
+        {38, implicit | bias, 4},
+        {41, implicit | depth, 4},
+        {43, gradient | depth, 8},
+        {46, implicit | depth | bias, 5},
+        {49, implicit | offset, 4},
+        {51, gradient | offset, 8},
+        {54, implicit | bias | offset, 5},
+        {57, implicit | depth | offset, 5},
+        {59, gradient | depth | offset, 9},
+        {62, implicit | depth | bias | offset, 6},
+        {65, implicit | gather, 3},
+        {70, implicit | gather | bias, 4},
+        {73, implicit | gather | depth, 4},
+        {78, implicit | gather | depth | bias, 5},
+        {81, implicit | gather | offset, 4},
+        {86, implicit | gather | offset | bias, 5},
+        {89, implicit | gather | offset | depth, 5},
+        {94, implicit | gather | offset | depth | bias, 6},
+    };
+    for (const auto& variant : variants) {
+        SCOPED_TRACE(variant.encoding);
+        const u32 raw[] = {0xf0000100u | (variant.encoding << 18), 0x00400800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        const auto program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        ASSERT_EQ(program.code[0].op, Op::ImageLoad2D);
+        EXPECT_EQ(program.code[0].imm,
+                  1u | 16u | ImageShaderLodClamp | variant.flags | (8u << 8));
+        EXPECT_EQ(bool(CompileVirtualProgram(decoded, 12, false)), bool(variant.flags & gradient));
+        decoded[0].src[0].code = 256 - variant.operands;
+        EXPECT_TRUE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].src[0].code++;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].src[0].code = 0;
+        decoded[0].control.mimg.unrm = true;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+    }
+}
+
+TEST(VirtualGcn, ExplicitGradientShaderLodClampSelectsTrailingMinimum) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xf0000100u | (35u << 18), 0x00400800u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    const auto program = CompileVirtualProgram(decoded, 12, false);
+    ASSERT_TRUE(program);
+    for (const Word clamp : {0u, 0x3f800000u, 0x40000000u, 0x7fc00000u}) {
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word reg = 0; reg < 8; ++reg)
+            wave.SetScalar(reg, reg + 1);
+        wave.SetScalar(8, 0);
+        wave.SetScalar(9, 256u << 12);
+        wave.SetScalar(10, 1u << 26);
+        wave.SetScalar(11, 0);
+        for (Word reg = 0; reg < 6; ++reg)
+            wave.SetVector(reg, 0, 0);
+        wave.SetVector(6, 0, clamp);
+        wave.SetVector(8, 0, 0xdeadbeefu);
+        Word data[] = {2, 1, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0};
+        RawBufferView bindings[] = {
+            {{1, 2, 3, 4}, data, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, data, 4, ResourceKind::ImageHigh},
+        };
+        const auto status = group.Run(program.code, 8, std::span{bindings});
+        if (clamp == 0 || clamp == 0x3f800000u) {
+            EXPECT_EQ(status, Status::Halted);
+            EXPECT_EQ(wave.vgpr[8][0], clamp ? 30u : 10u);
+        } else {
+            EXPECT_EQ(status, Status::UndefinedInput);
+            EXPECT_EQ(wave.vgpr[8][0], 0xdeadbeefu);
+        }
+    }
+}

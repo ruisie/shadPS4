@@ -661,3 +661,23 @@ The graphics admission remains experimental.
   image formats, overlapping mips/layers, cross-stage publication, point
   sampling and failure atomicity. Build, SPIR-V validation, differential
   execution and game verification are not claimed for this batch.
+
+## December 8 virtual execution extensions (not yet verified)
+
+- ABI 138: paired LDS exchanges for 32- and 64-bit elements, ordinary and
+  stride-64 forms. Reject GDS and equal offsets pending guest-policy evidence.
+- ABI 139: binary64 min/max atomics for LDS (including source-two forms), GDS
+  snapshot access, and buffer atomics. The normal/zero/infinity candidate
+  uses ordered-bit keys in CPU and Vulkan; NaNs and denormals are rejected.
+  Native FP32 LDS min/max now distinguishes the returning/non-returning forms.
+- ABI 140: twenty sample/gather shader-LOD-clamp encodings, including bias,
+  explicit derivatives, PCF and packed offsets. Clamp follows coordinates.
+  The minimum-LOD candidate is based on LLVM/Mesa lowering (Mesa
+  `ac_llvm_build.c`, `a->min_lod`, and LLVM AMDGPU
+  `llvm.amdgcn.image.sample.dim.indexed.sample.ll`); the Sea Islands
+  ISA suffix table describes an upper clamp. Hardware confirmation is
+  required before claiming exact PS4 behavior. Nonnegative clamp values
+  within the sampler's maximum are admitted; coarse-derivative encodings
+  remain separate.
+- No build, SPIR-V validation, differential execution or game testing
+  has been performed for these changes.

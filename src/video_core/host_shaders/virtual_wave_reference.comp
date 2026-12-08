@@ -98,6 +98,7 @@ const uint IMAGE_MIP_OPERAND = 1u << 6u;
 const uint IMAGE_ARRAY_VIEW = 1u << 18u;
 const uint IMAGE_GATHER = 1u << 22u;
 const uint IMAGE_DEPTH_COMPARE = 1u << 23u;
+const uint IMAGE_SHADER_LOD_CLAMP = 1u << 24u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -3359,12 +3360,14 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool has_offset=(imm.x&2097152u)!=0u;
     bool gather=(imm.x&IMAGE_GATHER)!=0u;
     bool comparison=(imm.x&IMAGE_DEPTH_COMPARE)!=0u;
+    bool lod_clamp=(imm.x&IMAGE_SHADER_LOD_CLAMP)!=0u;
     uint output_mask=gather?15u:dmask;
     bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_DEPTH_COMPARE*2u||(explicit_mip&&sampled)||
+    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_SHADER_LOD_CLAMP*2u||(explicit_mip&&sampled)||
        (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
        (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
        (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
+       (lod_clamp&&(!sampled||(!implicit_lod&&!explicit_gradients)))||
        (gather&&(!sampled||unnormalized||bitCount(dmask)!=1))||
        (comparison&&(!sampled||unnormalized||(gather&&dmask!=1u)))||
        uint(explicit_lod)+uint(implicit_lod)+uint(explicit_gradients)>1u||
@@ -3397,7 +3400,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     uint derivative_reg=reference_reg+uint(comparison);
     uint prefix=derivative_count+uint(sample_bias)+uint(has_offset)+uint(comparison);
     uint coordinate_reg=a+prefix;
-    uint operands=prefix+coords+uint(explicit_mip||explicit_lod);
+    uint operands=prefix+coords+uint(explicit_mip||explicit_lod||lod_clamp);
     if(a>256u-operands)return INVALID;
     for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
     uint levels = image_layout.levels;
@@ -3489,7 +3492,15 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                 if(!texture_coordinate(read_v(base,modifiers,lane),1u,bias))return UNDEFINED_INPUT;
                 lod+=bias;
             }
-            int biased_lod=clamp(lod+lod_bias,int(min_lod),int(max_lod));
+            int lower = int(min_lod);
+            if (lod_clamp) {
+                int shader_min;
+                if (!texture_coordinate(read_v(base, coordinate_reg + coords, lane), 1u, shader_min) ||
+                    shader_min < 0 || shader_min > int(max_lod))
+                    return UNDEFINED_INPUT;
+                lower = max(lower, shader_min);
+            }
+            int biased_lod = clamp(lod + lod_bias, lower, int(max_lod));
             linear=gather||(biased_lod>0?linear_min:linear_mag);
             uint q=min(uint(biased_lod),(levels-1u)*256u);
             if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
@@ -5934,7 +5945,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 139u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 140u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

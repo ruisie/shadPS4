@@ -3616,8 +3616,96 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_GATHER4_C_O:
         case Opcode::IMAGE_GATHER4_C_L_O:
         case Opcode::IMAGE_GATHER4_C_B_O:
-        case Opcode::IMAGE_GATHER4_C_LZ_O: {
-            const auto opcode = inst.opcode;
+        case Opcode::IMAGE_GATHER4_C_LZ_O:
+        case Opcode::IMAGE_SAMPLE_CL:
+        case Opcode::IMAGE_SAMPLE_D_CL:
+        case Opcode::IMAGE_SAMPLE_B_CL:
+        case Opcode::IMAGE_SAMPLE_C_CL:
+        case Opcode::IMAGE_SAMPLE_C_D_CL:
+        case Opcode::IMAGE_SAMPLE_C_B_CL:
+        case Opcode::IMAGE_SAMPLE_CL_O:
+        case Opcode::IMAGE_SAMPLE_D_CL_O:
+        case Opcode::IMAGE_SAMPLE_B_CL_O:
+        case Opcode::IMAGE_SAMPLE_C_CL_O:
+        case Opcode::IMAGE_SAMPLE_C_D_CL_O:
+        case Opcode::IMAGE_SAMPLE_C_B_CL_O:
+        case Opcode::IMAGE_GATHER4_CL:
+        case Opcode::IMAGE_GATHER4_B_CL:
+        case Opcode::IMAGE_GATHER4_C_CL:
+        case Opcode::IMAGE_GATHER4_C_B_CL:
+        case Opcode::IMAGE_GATHER4_CL_O:
+        case Opcode::IMAGE_GATHER4_B_CL_O:
+        case Opcode::IMAGE_GATHER4_C_CL_O:
+        case Opcode::IMAGE_GATHER4_C_B_CL_O: {
+            // The clamp is a trailing VADDR operand, after the image coordinates.
+            // Normalize to the existing operation families, keeping the clamp
+            // distinct so the executor can combine it with the sampler LOD range.
+            auto opcode = inst.opcode;
+            switch (opcode) {
+            case Opcode::IMAGE_SAMPLE_CL:
+                opcode = Opcode::IMAGE_SAMPLE;
+                break;
+            case Opcode::IMAGE_SAMPLE_D_CL:
+                opcode = Opcode::IMAGE_SAMPLE_D;
+                break;
+            case Opcode::IMAGE_SAMPLE_B_CL:
+                opcode = Opcode::IMAGE_SAMPLE_B;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_CL:
+                opcode = Opcode::IMAGE_SAMPLE_C;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_D_CL:
+                opcode = Opcode::IMAGE_SAMPLE_C_D;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_B_CL:
+                opcode = Opcode::IMAGE_SAMPLE_C_B;
+                break;
+            case Opcode::IMAGE_SAMPLE_CL_O:
+                opcode = Opcode::IMAGE_SAMPLE_O;
+                break;
+            case Opcode::IMAGE_SAMPLE_D_CL_O:
+                opcode = Opcode::IMAGE_SAMPLE_D_O;
+                break;
+            case Opcode::IMAGE_SAMPLE_B_CL_O:
+                opcode = Opcode::IMAGE_SAMPLE_B_O;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_CL_O:
+                opcode = Opcode::IMAGE_SAMPLE_C_O;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_D_CL_O:
+                opcode = Opcode::IMAGE_SAMPLE_C_D_O;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_B_CL_O:
+                opcode = Opcode::IMAGE_SAMPLE_C_B_O;
+                break;
+            case Opcode::IMAGE_GATHER4_CL:
+                opcode = Opcode::IMAGE_GATHER4;
+                break;
+            case Opcode::IMAGE_GATHER4_B_CL:
+                opcode = Opcode::IMAGE_GATHER4_B;
+                break;
+            case Opcode::IMAGE_GATHER4_C_CL:
+                opcode = Opcode::IMAGE_GATHER4_C;
+                break;
+            case Opcode::IMAGE_GATHER4_C_B_CL:
+                opcode = Opcode::IMAGE_GATHER4_C_B;
+                break;
+            case Opcode::IMAGE_GATHER4_CL_O:
+                opcode = Opcode::IMAGE_GATHER4_O;
+                break;
+            case Opcode::IMAGE_GATHER4_B_CL_O:
+                opcode = Opcode::IMAGE_GATHER4_B_O;
+                break;
+            case Opcode::IMAGE_GATHER4_C_CL_O:
+                opcode = Opcode::IMAGE_GATHER4_C_O;
+                break;
+            case Opcode::IMAGE_GATHER4_C_B_CL_O:
+                opcode = Opcode::IMAGE_GATHER4_C_B_O;
+                break;
+            default:
+                break;
+            }
+            const bool lod_clamp = opcode != inst.opcode;
             const bool gather =
                 opcode == Opcode::IMAGE_GATHER4 || opcode == Opcode::IMAGE_GATHER4_L ||
                 opcode == Opcode::IMAGE_GATHER4_B || opcode == Opcode::IMAGE_GATHER4_LZ ||
@@ -3672,9 +3760,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (image.da ? 3u : 2u) -
                              Word(explicit_mip || explicit_lod || sample_bias) - Word(offset) -
-                             Word(comparison) -
+                             Word(comparison) - Word(lod_clamp) -
                              (explicit_gradients ? 4u : 0u) ||
                 (explicit_gradients && image.unrm) ||
+                (lod_clamp && (image.unrm || (!explicit_gradients && !allow_interpolation))) ||
                 (gather && (image.unrm || std::popcount(Word(image.dmask)) != 1)) ||
                 (comparison && (image.unrm || (gather && image.dmask != 1))) ||
                 (sample_bias && (!allow_interpolation || image.unrm)) || !image.dmask ||
@@ -3702,7 +3791,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (explicit_gradients ? ImageExplicitGradients : 0u) |
                       (sample_bias ? ImageShaderLodBias : 0u) | (offset ? ImageTexelOffset : 0u) |
                       (gather ? ImageGather : 0u) |
-                      (comparison ? ImageDepthCompare : 0u) | (Mask{sampler} << 8)};
+                      (comparison ? ImageDepthCompare : 0u) |
+                      (lod_clamp ? ImageShaderLodClamp : 0u) | (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:
