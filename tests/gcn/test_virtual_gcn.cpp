@@ -2412,3 +2412,98 @@ TEST(VirtualGcn, DecodesPairedLdsExchangeWithAliasedDestination) {
         }
     }
 }
+
+TEST(VirtualGcn, Binary64AtomicMinMaxOrderedBitPatterns) {
+    constexpr Mask negative_inf = 0xfff0000000000000ull;
+    constexpr Mask negative_one = 0xbff0000000000000ull;
+    constexpr Mask negative_zero = 0x8000000000000000ull;
+    constexpr Mask positive_zero = 0;
+    constexpr Mask positive_one = 0x3ff0000000000000ull;
+    constexpr Mask positive_inf = 0x7ff0000000000000ull;
+    constexpr std::array ordered{negative_inf, negative_one, negative_zero,
+                                 positive_zero, positive_one, positive_inf};
+    for (std::size_t a = 0; a < ordered.size(); ++a) {
+        for (std::size_t b = 0; b < ordered.size(); ++b) {
+            ASSERT_TRUE(FloatAtomicWidthAdmissible(AtomicFunction::MinF, ordered[a], ordered[b], true));
+            EXPECT_EQ(AtomicValue64(AtomicFunction::MinF, ordered[a], ordered[b], 0),
+                      ordered[std::min(a, b)]);
+            EXPECT_EQ(AtomicValue64(AtomicFunction::MaxF, ordered[a], ordered[b], 0),
+                      ordered[std::max(a, b)]);
+        }
+    }
+    for (Mask invalid : {Mask{1}, Mask{0x8000000000000001ull}, Mask{0x7ff8000000000000ull},
+                         Mask{0xfff0000000000001ull}}) {
+        EXPECT_FALSE(FloatAtomicWidthAdmissible(AtomicFunction::MinF, invalid, positive_one, true));
+        EXPECT_FALSE(FloatAtomicWidthAdmissible(AtomicFunction::MaxF, positive_one, invalid, true));
+        EXPECT_TRUE(FloatAtomicWidthAdmissible(AtomicFunction::Add, positive_one, invalid, true));
+    }
+}
+
+TEST(VirtualGcn, DecodesBinary64LdsFloatingMinMax) {
+    using namespace Shader::Gcn;
+    for (bool maximum : {false, true}) {
+        for (bool returns : {false, true}) {
+            Word opcode = 82 + Word{maximum} + (returns ? 32u : 0u);
+            const u32 raw[] = {0xd8000008u | (opcode << 18), 0x06000200u, 0xbf810000u};
+            GcnCodeSlice slice(raw, raw + std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            const auto program = CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program) << opcode;
+            WorkgroupState group(64, 16);
+            auto& wave = group.Waves()[0];
+            wave.exec = LaneBit(0) | LaneBit(40);
+            ASSERT_TRUE(group.InitializeLds(8, 0));
+            ASSERT_TRUE(group.InitializeLds(12, 0x3ff00000u));
+            for (Word lane : {0u, 40u}) {
+                wave.SetVector(0, lane, 0);
+                wave.SetVector(2, lane, 0);
+                wave.SetVector(3, lane, lane == 0 ? 0xbff00000u : 0x40000000u);
+                wave.SetVector(6, lane, 11);
+                wave.SetVector(7, lane, 12);
+            }
+            ASSERT_EQ(group.Run(program.code, 8), Status::Halted);
+            EXPECT_EQ(group.LdsValue(2), 0u);
+            EXPECT_EQ(group.LdsValue(3), maximum ? 0x40000000u : 0xbff00000u);
+            EXPECT_EQ(wave.vgpr[6][0], returns ? 0u : 11u);
+            EXPECT_EQ(wave.vgpr[7][0], returns ? 0x3ff00000u : 12u);
+            EXPECT_EQ(wave.vgpr[7][40], returns ? (maximum ? 0x3ff00000u : 0xbff00000u) : 12u);
+
+            WorkgroupState invalid(64, 16);
+            ASSERT_TRUE(invalid.InitializeLds(8, 0));
+            ASSERT_TRUE(invalid.InitializeLds(12, 0x3ff00000u));
+            auto& bad = invalid.Waves()[0];
+            bad.exec = LaneBit(0) | LaneBit(40);
+            for (Word lane : {0u, 40u}) {
+                bad.SetVector(0, lane, 0);
+                bad.SetVector(2, lane, 0);
+                bad.SetVector(3, lane, lane == 0 ? 0xbff00000u : 0x7ff80000u);
+            }
+            EXPECT_EQ(invalid.Run(program.code, 8), Status::UndefinedInput);
+            EXPECT_EQ(invalid.LdsValue(3), 0x3ff00000u);
+        }
+    }
+}
+
+TEST(VirtualGcn, DecodesBinary64LdsSourceTwoMinMax) {
+    using namespace Shader::Gcn;
+    for (bool maximum : {false, true}) {
+        const Word opcode = 210 + Word{maximum};
+        const u32 raw[] = {0xd8000002u | (opcode << 18), 0u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program) << opcode;
+        WorkgroupState group(1, 16);
+        auto& wave = group.Waves()[0];
+        wave.SetVector(0, 0, 0);
+        ASSERT_TRUE(group.InitializeLds(0, 0));
+        ASSERT_TRUE(group.InitializeLds(4, 0x3ff00000u));
+        ASSERT_TRUE(group.InitializeLds(8, 0));
+        ASSERT_TRUE(group.InitializeLds(12, 0xbff00000u));
+        ASSERT_EQ(group.Run(program.code, 8), Status::Halted);
+        EXPECT_EQ(group.LdsValue(1), maximum ? 0x3ff00000u : 0xbff00000u);
+        EXPECT_EQ(group.LdsValue(3), 0xbff00000u);
+    }
+}

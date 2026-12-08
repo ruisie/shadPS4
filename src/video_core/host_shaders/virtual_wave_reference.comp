@@ -318,6 +318,19 @@ bool less_pair(uvec2 a,uvec2 b,bool sign) {
     if(a.y==b.y)return a.x<b.x;
     return sign?int(a.y)<int(b.y):a.y<b.y;
 }
+bool float64_atomic_operand(uvec2 bits) {
+    uint magnitude = bits.y & 0x7fffffffu;
+    return (magnitude == 0u && bits.x == 0u) ||
+           (magnitude >= 0x00100000u &&
+            (magnitude < 0x7ff00000u || (magnitude == 0x7ff00000u && bits.x == 0u)));
+}
+uvec2 float64_atomic_key(uvec2 bits) {
+    return (bits.y & 0x80000000u) != 0u ? ~bits : bits ^ uvec2(0u, 0x80000000u);
+}
+bool float_atomic_width_admissible(uint fn, uvec2 old, uvec2 value, bool wide) {
+    return wide ? !float_atomic(fn) || (float64_atomic_operand(old) && float64_atomic_operand(value))
+                : float_atomic_admissible(fn, old.x, value.x);
+}
 uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
     if (fn == 0u) return value;
     if (fn == 1u) return all(equal(old,cmp))?value:old;
@@ -333,6 +346,10 @@ uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
     if (fn == 10u) return old^value;
     if (fn == 11u) return !less_pair(old,value,false)?uvec2(0u):add_pair(old,uvec2(1u,0u));
     if (fn == 12u) return empty_mask(old)||less_pair(value,old,false)?value:sub_pair(old,uvec2(1u,0u));
+    if (float_atomic(fn)) {
+        bool less = less_pair(float64_atomic_key(old), float64_atomic_key(value), false);
+        return less == (fn == 14u) ? old : value;
+    }
     return old;
 }
 // Paired LDS exchange uses the same logical serialization as LDS atomics.
@@ -483,7 +500,7 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint fn=(flags>>20u)&15u,cmp_reg=flags>>24u;
     bool cmp=atom&&fn==1u;
     if(imm.y!=0u||kind>2u||
-       (atom?(width==2u&&float_atomic(fn)):(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
+       (!atom&&(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
     if(!defined_mask(base,a,mask))return UNDEFINED_INPUT;
@@ -521,7 +538,10 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
             if(!read)values[lane][k]=read_v(base,b+k,lane);
             if(cmp)comparisons[lane][k]=read_v(base,cmp_reg+k,lane);
         }
-        if(atom&&!float_atomic_admissible(fn,words[lds_base+addresses[lane]],values[lane].x))
+        uint at = lds_base + addresses[lane];
+        if (atom && !float_atomic_width_admissible(fn,
+                    uvec2(words[at], width == 2u ? words[at + 1u] : 0u),
+                    values[lane], width == 2u))
             return UNDEFINED_INPUT;
     }
     if (atom) {
@@ -571,7 +591,7 @@ uint step_lds_source2(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint flags=imm.x,width=(flags&(1u<<15u))!=0u?2u:1u;
     uint fn=(flags>>16u)&15u;
     if(imm.y!=0u || flags>>20u!=0u || dst!=0u || b!=0u || a>=256u ||
-       lane_private_lds || fn==1u || (width==2u&&float_atomic(fn))) return INVALID;
+       lane_private_lds || fn==1u) return INVALID;
     if(empty_mask(mask)) return ADVANCED;
     if(!defined_mask(base,a,mask)) return UNDEFINED_INPUT;
     uint limit;
@@ -598,7 +618,9 @@ uint step_lds_source2(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
                 return UNDEFINED_INPUT;
         }
         operands[lane]=uvec2(words[y],width==2u?words[y+1u]:0u);
-        if(!float_atomic_admissible(fn,words[x],operands[lane].x))return UNDEFINED_INPUT;
+        if (!float_atomic_width_admissible(fn,
+                uvec2(words[x], width == 2u ? words[x + 1u] : 0u),
+                operands[lane], width == 2u)) return UNDEFINED_INPUT;
     }
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(mask,lane))continue;
@@ -690,7 +712,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if ((params.buffer_words == 0u && params.discover_resources == 0u) ||
         dst > 256u - operands || b > 124u ||
         !buffer_address_valid(imm, a) || (!atom && (imm.x & (31u << 13u)) != 0u) ||
-        (atom && (fn==13u||(wide&&float_atomic(fn))))) return INVALID;
+        (atom && fn==13u)) return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
     uint selected = 0xffffffffu;
@@ -728,7 +750,9 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         if (cmp)
             comparisons[lane] = uvec2(read_v(base, dst + width, lane),
                                       wide ? read_v(base, dst + width + 1u, lane) : 0u);
-        if(atom&&!float_atomic_admissible(fn,words[buffer_data+addresses[lane]],values[lane].x))
+        uint at = buffer_data + addresses[lane];
+        if (atom && !float_atomic_width_admissible(fn,
+                uvec2(words[at], wide ? words[at + 1u] : 0u), values[lane], wide))
             return UNDEFINED_INPUT;
     }
     if(!read && !atom) {
@@ -5295,7 +5319,7 @@ uint step_wave(uint w) {
             (store && !rtn ? dst != 0u : dst > 256u - width) || imm.y != 0u ||
             (counter && (wide || !store || !atom || !rtn || a!=0u || b!=0u ||
                          (fn!=2u && fn!=3u))) ||
-            (atom ? !store || (wide&&float_atomic(fn)) ||
+            (atom ? !store ||
                         (cmp ? compare > 256u - width : compare != 0u)
                   : imm.x >= GDS_ATOMIC))
             return INVALID;
@@ -5385,7 +5409,9 @@ uint step_wave(uint w) {
                 }
                 values[lane][k] = store && !counter ? read_v(base, b + k, lane) : words[index];
             }
-            if(atom&&!float_atomic_admissible(fn,words[indices[lane]],values[lane].x))
+            uint at = indices[lane];
+            if (atom && !float_atomic_width_admissible(fn,
+                    uvec2(words[at], wide ? words[at + 1u] : 0u), values[lane], wide))
                 return UNDEFINED_INPUT;
             if (store && !atom) {
                 for (uint other = 0u; other < lane; ++other) {
@@ -5750,7 +5776,10 @@ void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, ui
                     lane_lds_value[lane][k] = read_v(base, b + k, lane);
                     if (cmp) lane_lds_compare[lane][k] = read_v(base, cmp_reg + k, lane);
                 }
-                if(!float_atomic_admissible(fn,words[lane_address[lane]],lane_lds_value[lane].x))
+                uint at = lane_address[lane];
+                if (!float_atomic_width_admissible(fn,
+                        uvec2(words[at], width == 2u ? words[at + 1u] : 0u),
+                        lane_lds_value[lane], width == 2u))
                     lane_error[lane]=UNDEFINED_INPUT;
             }
         }
@@ -5905,7 +5934,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 138u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 139u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

@@ -808,7 +808,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_XOR_SRC2_B64:
         case Opcode::DS_WRITE_SRC2_B64:
         case Opcode::DS_MIN_SRC2_F32:
-        case Opcode::DS_MAX_SRC2_F32: {
+        case Opcode::DS_MAX_SRC2_F32:
+        case Opcode::DS_MIN_SRC2_F64:
+        case Opcode::DS_MAX_SRC2_F64: {
             if (inst.control.ds.gds || !Vector(a) || (inst.control.ds.offset1 & 128u))
                 return bad();
             bool wide = false;
@@ -892,8 +894,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::DS_WRITE_SRC2_B32:
                 fn = AtomicFunction::Swap;
                 break;
-            case Opcode::DS_MIN_SRC2_F32: fn = AtomicFunction::MinF; break;
-            case Opcode::DS_MAX_SRC2_F32: fn = AtomicFunction::MaxF; break;
+            case Opcode::DS_MIN_SRC2_F64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_MIN_SRC2_F32:
+                fn = AtomicFunction::MinF;
+                break;
+            case Opcode::DS_MAX_SRC2_F64:
+                wide = true;
+                [[fallthrough]];
+            case Opcode::DS_MAX_SRC2_F32:
+                fn = AtomicFunction::MaxF;
+                break;
             default: return bad();
             }
             const Word offset = (Word(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
@@ -1882,6 +1894,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_MAX_F32:
         case Opcode::DS_MIN_RTN_F32:
         case Opcode::DS_MAX_RTN_F32:
+        case Opcode::DS_MIN_F64:
+        case Opcode::DS_MAX_F64:
+        case Opcode::DS_MIN_RTN_F64:
+        case Opcode::DS_MAX_RTN_F64:
         case Opcode::DS_MIN_I32:
         case Opcode::DS_MIN_RTN_I32:
         case Opcode::DS_MAX_I32:
@@ -1993,6 +2009,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::DS_MAX_RTN_F32:
                 wide = false;
                 rtn = inst.opcode == Opcode::DS_MAX_RTN_F32;
+                fn = AtomicFunction::MaxF;
+                break;
+            case Opcode::DS_MIN_F64:
+            case Opcode::DS_MIN_RTN_F64:
+                wide = true;
+                rtn = inst.opcode == Opcode::DS_MIN_RTN_F64;
+                fn = AtomicFunction::MinF;
+                break;
+            case Opcode::DS_MAX_F64:
+            case Opcode::DS_MAX_RTN_F64:
+                wide = true;
+                rtn = inst.opcode == Opcode::DS_MAX_RTN_F64;
                 fn = AtomicFunction::MaxF;
                 break;
             case Opcode::DS_MIN_I32:
@@ -3706,7 +3734,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::BUFFER_ATOMIC_OR_X2:
         case Opcode::BUFFER_ATOMIC_XOR_X2:
         case Opcode::BUFFER_ATOMIC_INC_X2:
-        case Opcode::BUFFER_ATOMIC_DEC_X2: {
+        case Opcode::BUFFER_ATOMIC_DEC_X2:
+        case Opcode::BUFFER_ATOMIC_FMIN_X2:
+        case Opcode::BUFFER_ATOMIC_FMAX_X2: {
             const auto& buf = inst.control.mubuf;
             const auto soffset = Immediate(inst.src[3]);
             const Word sharp = inst.src[2].code * 4;
@@ -3714,8 +3744,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // per-thread implicit indexing, trap/status, or nonzero scalar offset.
             const bool atomic = inst.opcode != Opcode::BUFFER_LOAD_DWORD &&
                                 inst.opcode != Opcode::BUFFER_STORE_DWORD;
-            const bool wide = inst.opcode >= Opcode::BUFFER_ATOMIC_SWAP_X2 &&
-                              inst.opcode <= Opcode::BUFFER_ATOMIC_DEC_X2;
+            const bool wide = (inst.opcode >= Opcode::BUFFER_ATOMIC_SWAP_X2 &&
+                               inst.opcode <= Opcode::BUFFER_ATOMIC_DEC_X2) ||
+                              inst.opcode == Opcode::BUFFER_ATOMIC_FMIN_X2 ||
+                              inst.opcode == Opcode::BUFFER_ATOMIC_FMAX_X2;
             if (offchip && sharp == offchip->descriptor_sgpr) {
                 const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORD;
                 const bool scalar_ok =
@@ -3866,9 +3898,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                     fn = AtomicFunction::Dec;
                     break;
                 case Opcode::BUFFER_ATOMIC_FMIN:
+                case Opcode::BUFFER_ATOMIC_FMIN_X2:
                     fn = AtomicFunction::MinF;
                     break;
                 case Opcode::BUFFER_ATOMIC_FMAX:
+                case Opcode::BUFFER_ATOMIC_FMAX_X2:
                     fn = AtomicFunction::MaxF;
                     break;
                 default:
