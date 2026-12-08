@@ -352,6 +352,7 @@ public:
     void DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn);
     void DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
     void DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
+    void DS_SOURCE2(const GcnInst& inst, AtomicOp op, u32 bit_size);
     void DS_WIDE(const GcnInst& inst, bool store);
     void DS_NARROW(const GcnInst& inst, bool store);
     void DS_SWIZZLE_B32(const GcnInst& inst);
@@ -421,6 +422,8 @@ private:
         u32 offset;
         u32 size;
         bool store;
+        // Relative LDS source-two has two addresses evaluated from one VGPR.
+        std::optional<s32> source2_displacement{};
     };
 
 private:

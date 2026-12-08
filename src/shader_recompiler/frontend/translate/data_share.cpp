@@ -46,6 +46,66 @@ void Translator::EmitDataShare(const GcnInst& inst) {
     has_other_lds |= !inst.control.ds.gds;
     switch (inst.opcode) {
         // DS
+    case Opcode::DS_ADD_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Add, 32);
+    case Opcode::DS_ADD_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Add, 64);
+    case Opcode::DS_SUB_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Sub, 32);
+    case Opcode::DS_SUB_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Sub, 64);
+    case Opcode::DS_RSUB_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Rsub, 32);
+    case Opcode::DS_RSUB_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Rsub, 64);
+    case Opcode::DS_INC_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Inc, 32);
+    case Opcode::DS_INC_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Inc, 64);
+    case Opcode::DS_DEC_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Dec, 32);
+    case Opcode::DS_DEC_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Dec, 64);
+    case Opcode::DS_MIN_SRC2_I32:
+        return DS_SOURCE2(inst, AtomicOp::Smin, 32);
+    case Opcode::DS_MIN_SRC2_I64:
+        return DS_SOURCE2(inst, AtomicOp::Smin, 64);
+    case Opcode::DS_MAX_SRC2_I32:
+        return DS_SOURCE2(inst, AtomicOp::Smax, 32);
+    case Opcode::DS_MAX_SRC2_I64:
+        return DS_SOURCE2(inst, AtomicOp::Smax, 64);
+    case Opcode::DS_MIN_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Umin, 32);
+    case Opcode::DS_MIN_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Umin, 64);
+    case Opcode::DS_MAX_SRC2_U32:
+        return DS_SOURCE2(inst, AtomicOp::Umax, 32);
+    case Opcode::DS_MAX_SRC2_U64:
+        return DS_SOURCE2(inst, AtomicOp::Umax, 64);
+    case Opcode::DS_AND_SRC2_B32:
+        return DS_SOURCE2(inst, AtomicOp::And, 32);
+    case Opcode::DS_AND_SRC2_B64:
+        return DS_SOURCE2(inst, AtomicOp::And, 64);
+    case Opcode::DS_OR_SRC2_B32:
+        return DS_SOURCE2(inst, AtomicOp::Or, 32);
+    case Opcode::DS_OR_SRC2_B64:
+        return DS_SOURCE2(inst, AtomicOp::Or, 64);
+    case Opcode::DS_XOR_SRC2_B32:
+        return DS_SOURCE2(inst, AtomicOp::Xor, 32);
+    case Opcode::DS_XOR_SRC2_B64:
+        return DS_SOURCE2(inst, AtomicOp::Xor, 64);
+    case Opcode::DS_WRITE_SRC2_B32:
+        return DS_SOURCE2(inst, AtomicOp::Swap, 32);
+    case Opcode::DS_WRITE_SRC2_B64:
+        return DS_SOURCE2(inst, AtomicOp::Swap, 64);
+    case Opcode::DS_MIN_SRC2_F32:
+        return DS_SOURCE2(inst, AtomicOp::Fmin, 32);
+    case Opcode::DS_MIN_SRC2_F64:
+        return DS_SOURCE2(inst, AtomicOp::Fmin, 64);
+    case Opcode::DS_MAX_SRC2_F32:
+        return DS_SOURCE2(inst, AtomicOp::Fmax, 32);
+    case Opcode::DS_MAX_SRC2_F64:
+        return DS_SOURCE2(inst, AtomicOp::Fmax, 64);
     case Opcode::DS_ADD_U32:
         return DS_OP(inst, AtomicOp::Add, false);
     case Opcode::DS_ADD_U64:
@@ -324,6 +384,94 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
         } else {
             SetDst64(inst.dst[0], original_val);
         }
+    }
+}
+
+// Source-two forms read another LDS location, not a data VGPR. Native
+// lowering is admitted only after both byte ranges and cross-invocation
+// ownership are proven by ValidateLdsAccesses. The alternate address-derived
+// displacement form remains on the unsupported path.
+void Translator::DS_SOURCE2(const GcnInst& inst, AtomicOp op, u32 bit_size) {
+    const auto& ds = inst.control.ds;
+    const auto& addr = inst.src[0];
+    const bool wide = bit_size == 64;
+    if (info.hw_stage != HwStage::Compute || ds.gds || (ds.offset1 & 128u) ||
+        addr.field != OperandField::VectorGPR ||
+        addr.code >= runtime_info.props.num_allocated_vgprs ||
+        (wide && (!profile.support_int64 || !profile.supports_shared_int64_atomics))) {
+        return LogMissingOpcode(inst);
+    }
+
+    const u32 encoded = (u32(ds.offset1) << 8u) | u32(ds.offset0);
+    const s32 displacement = (s32(encoded & 0x3fffu) - s32(encoded & 0x4000u)) * 4;
+    const IR::U32 address = ir.GetVectorReg(IR::VectorReg(addr.code));
+    lds_accesses.push_back({address.TryInst(), inst.opcode, pc >= inst.length ? pc - inst.length : 0,
+                            0, bit_size / 8, true, displacement});
+    const IR::U32 source = ir.IAdd(address, ir.Imm32(static_cast<u32>(displacement)));
+
+    // Read the entire source value before the destination is modified. Do not
+    // split the 64-bit atomic into two independent 32-bit operations.
+    const auto emit = [&]<typename T>(const T& operand) {
+        switch (op) {
+        case AtomicOp::Swap:
+            static_cast<void>(ir.SharedAtomicSwap(address, operand, false));
+            break;
+        case AtomicOp::Add:
+            static_cast<void>(ir.SharedAtomicIAdd(address, operand, false));
+            break;
+        case AtomicOp::Sub:
+            static_cast<void>(ir.SharedAtomicISub(address, operand, false));
+            break;
+        case AtomicOp::Rsub:
+            static_cast<void>(ir.SharedAtomicIRSub(address, operand, false));
+            break;
+        case AtomicOp::Smin:
+        case AtomicOp::Umin:
+            static_cast<void>(ir.SharedAtomicIMin(address, operand, op == AtomicOp::Smin, false));
+            break;
+        case AtomicOp::Smax:
+        case AtomicOp::Umax:
+            static_cast<void>(ir.SharedAtomicIMax(address, operand, op == AtomicOp::Smax, false));
+            break;
+        case AtomicOp::And:
+            static_cast<void>(ir.SharedAtomicAnd(address, operand, false));
+            break;
+        case AtomicOp::Or:
+            static_cast<void>(ir.SharedAtomicOr(address, operand, false));
+            break;
+        case AtomicOp::Xor:
+            static_cast<void>(ir.SharedAtomicXor(address, operand, false));
+            break;
+        case AtomicOp::Inc:
+            static_cast<void>(ir.SharedAtomicInc<T>(address, operand, false));
+            break;
+        case AtomicOp::Dec:
+            static_cast<void>(ir.SharedAtomicDec<T>(address, operand, false));
+            break;
+        case AtomicOp::Fmin:
+        case AtomicOp::Fmax:
+            if constexpr (std::is_same_v<T, IR::U64>) {
+                if (op == AtomicOp::Fmin)
+                    static_cast<void>(ir.SharedAtomicFMinBits64(address, operand, false));
+                else
+                    static_cast<void>(ir.SharedAtomicFMaxBits64(address, operand, false));
+            } else {
+                const auto value = ir.BitCast<IR::F32>(operand);
+                if (op == AtomicOp::Fmin)
+                    static_cast<void>(ir.SharedAtomicFMin(address, value, false));
+                else
+                    static_cast<void>(ir.SharedAtomicFMax(address, value, false));
+            }
+            break;
+        default:
+            UNREACHABLE();
+        }
+    };
+
+    if (wide) {
+        emit(IR::U64{ir.LoadShared(64, false, source, false)});
+    } else {
+        emit(IR::U32{ir.LoadShared(32, false, source, false)});
     }
 }
 
@@ -713,6 +861,20 @@ AddressFact ScaleAddress(const LdsAddress& a, u32 factor, const Dimensions& dims
     return result.Maximum(dims) ? AddressFact{result} : std::nullopt;
 }
 
+// Signed address arithmetic must not wrap a negative displacement into
+// another allocation. Enumerating the finite workgroup also handles
+// nonlinear address expressions already represented as a table.
+AddressFact DisplaceAddress(const LdsAddress& address, s32 displacement, const Dimensions& dims) {
+    if (displacement >= 0)
+        return AddAddress(address, LdsAddress{.base = static_cast<u32>(displacement)}, dims);
+    return EnumerateLdsAddress(dims, [&](u32 x, u32 y, u32 z) -> std::optional<u32> {
+        const s64 result = s64{address.At(x, y, z, dims)} + displacement;
+        if (result < 0 || result > std::numeric_limits<u32>::max())
+            return std::nullopt;
+        return static_cast<u32>(result);
+    });
+}
+
 struct LdsRegisters {
     std::array<AddressFact, IR::NumVectorRegs> vgprs{};
     std::array<AddressFact, IR::NumScalarRegs> sgprs{};
@@ -767,6 +929,29 @@ bool ProvePackedLdsAccess(std::unordered_map<u32, LdsByteAccess>& bytes, const L
         }
     }
     return true;
+}
+
+// Reject a native source-two operation if another invocation can update
+// any of its source bytes. Also require destination ownership even for
+// commutative atomics: guest serial ordering may be observable by a later
+// instruction. The source may alias the destination of the *same* lane.
+bool ProveSource2Access(const LdsAddress& dst, const LdsAddress& src, const Dimensions& dims,
+                        u32 size, u32 limit) {
+    if (u64{dims[0]} * dims[1] > MaxLdsAnalysisInvocations / dims[2])
+        return false;
+    if (!dst.Aligned(size) || !src.Aligned(size))
+        return false;
+    const auto dst_max = dst.Maximum(dims);
+    const auto src_max = src.Maximum(dims);
+    if (!dst_max || !src_max || u64{*dst_max} + size > limit || u64{*src_max} + size > limit)
+        return false;
+
+    std::unordered_map<u32, LdsByteAccess> bytes;
+    // Record all writers first and then all readers. Shared read-only
+    // source ranges are legal, whereas inter-invocation source/dst overlap
+    // would require guest-specific atomic arbitration.
+    return ProvePackedLdsAccess(bytes, dst, dims, size, true) &&
+           ProvePackedLdsAccess(bytes, src, dims, size, false);
 }
 
 template <typename Observe>
@@ -970,13 +1155,23 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
                 }
                 const auto effective =
                     AddAddress(*address, LdsAddress{.base = access.offset}, dims);
-                const u32 alignment = access.size < 4 ? access.size : 16;
+                const u32 alignment = access.source2_displacement ? access.size :
+                                      access.size < 4 ? access.size : 16;
                 const u32 limit = *m0 == 0xffffffffu ? cs.shared_memory_size
                                                      : std::min(cs.shared_memory_size, *m0);
                 if (!effective || !effective->Aligned(alignment)) {
                     return reject(access);
                 }
-                const u32 maximum = *effective->Maximum(dims);
+                if (access.source2_displacement) {
+                    const auto source = DisplaceAddress(*effective, *access.source2_displacement, dims);
+                    if (!source || !ProveSource2Access(*effective, *source, dims, access.size, limit))
+                        reject(access);
+                    return;
+                }
+                const auto maximum_fact = effective->Maximum(dims);
+                if (!maximum_fact)
+                    return reject(access);
+                const u32 maximum = *maximum_fact;
                 if (u64{maximum} + access.size > limit ||
                     (access.size < 4 && u64{maximum & ~3u} + 4 > limit) ||
                     (packed && !ProvePackedLdsAccess(byte_accesses, *effective, dims, access.size,
