@@ -804,6 +804,8 @@ struct VirtualSampledImage {
             return false;
         if (inst.op != V::Op::ImageLoad2D)
             return true;
+        if (inst.imm & V::ImagePacked)
+            return false; // Typed sampled snapshots cannot retain every physical bit.
         const bool cube = layout.kind == Layout::Kind::Cube;
         const bool volume = layout.kind == Layout::Kind::Volume;
         const bool array = layout.IsArray();
@@ -1218,6 +1220,12 @@ struct VirtualStorageImage {
         if (bool(inst.imm & V::ImageArrayView) != layout.IsArray() ||
             (inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare)))
             return false;
+        if (inst.imm & V::ImagePacked) {
+            const auto transfer = V::PackedImageTransfer::Describe(descriptor[1], descriptor[3]);
+            return inst.op != V::Op::ImageAtomic2D && transfer &&
+                   transfer->Accepts(static_cast<u32>(inst.imm & 15u),
+                                     inst.op == V::Op::ImageStore2D);
+        }
         const u32 mask = (1u << components) - 1;
         if (inst.op == V::Op::ImageStore2D)
             return (inst.imm & 15u) == mask;
@@ -4843,7 +4851,11 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const bool coherent = std::ranges::any_of(capture.images, overlaps_view);
         if (coherent && depth)
             return false; // Depth comparisons require a distinct representation.
-        auto entry = !image_written && !atomic && !coherent
+        const bool packed = std::ranges::any_of(compiled.code, [aliased_slots](const auto& inst) {
+            return inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImagePacked) &&
+                   inst.b < V::ScalarRegisters && (aliased_slots & (1u << (inst.b / 4)));
+        });
+        auto entry = !image_written && !atomic && !coherent && !packed
                          ? VirtualStorageImage::DescribeReadOnly(words, depth)
                          : std::nullopt;
         if (!entry && !depth)

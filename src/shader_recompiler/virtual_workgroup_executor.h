@@ -807,6 +807,55 @@ struct CoherentImageCodec {
     }
 };
 
+// Packed image operations transfer physical little-endian texel words rather
+// than the typed components used by IMAGE_LOAD and IMAGE_STORE. Restrict this
+// candidate to lossless snapshot codecs and complete packed stores.
+struct PackedImageTransfer {
+    CoherentImageCodec codec;
+
+    static std::optional<PackedImageTransfer> Describe(Word word1, Word word3) {
+        const auto decoded = CoherentImageCodec::Decode(word1);
+        if (!decoded || !decoded->Bytes() || decoded->Bytes() > 16)
+            return std::nullopt;
+        for (Word c = 0; c < decoded->codec.format.components; ++c)
+            if (((word3 >> (c * 3)) & 7u) != c + 4u)
+                return std::nullopt;
+        return PackedImageTransfer{*decoded};
+    }
+
+    Word WordCount() const { return (codec.Bytes() + 3) / 4; }
+    Word FullMask() const { return (1u << WordCount()) - 1u; }
+
+    bool Accepts(Word mask, bool store) const {
+        return mask && !(mask & ~FullMask()) && (!store || mask == FullMask());
+    }
+
+    std::optional<std::array<Word, 4>> Load(std::span<const Word> canonical,
+                                           bool sign) const {
+        const auto raw = codec.Encode(canonical);
+        if (!raw)
+            return std::nullopt;
+        std::array<Word, 4> packed{};
+        for (Word b = 0; b < codec.Bytes(); ++b)
+            packed[b / 4] |= Word{(*raw)[b]} << ((b % 4) * 8);
+        if (sign && codec.Bytes() < 4) {
+            const Word bits = codec.Bytes() * 8;
+            if (packed[0] & (1u << (bits - 1)))
+                packed[0] |= ~0u << bits;
+        }
+        return packed;
+    }
+
+    std::optional<std::array<Word, 4>> Store(std::span<const Word> packed) const {
+        if (packed.size() != WordCount())
+            return std::nullopt;
+        std::array<std::uint8_t, 16> raw{};
+        for (Word b = 0; b < codec.Bytes(); ++b)
+            raw[b] = static_cast<std::uint8_t>(packed[b / 4] >> ((b % 4) * 8));
+        return codec.Decode(std::span{raw}.first(codec.Bytes()));
+    }
+};
+
 struct CoherentImageTransfer {
     std::optional<CoherentImageCodec> source;
     std::optional<CoherentImageCodec> target;
@@ -1662,7 +1711,8 @@ private:
         const bool atomic = inst.op == Op::ImageAtomic2D;
         const bool array_view = inst.imm & ImageArrayView;
         const bool has_mip = inst.imm & ImageMipOperand;
-        const Mask payload = inst.imm & ~Mask{ImageArrayView | ImageMipOperand};
+        const bool packed = inst.imm & ImagePacked;
+        const Mask payload = inst.imm & ~Mask{ImageArrayView | ImageMipOperand | ImagePacked};
         const auto fn = DecodeBufferImageAtomic(static_cast<Word>(payload & 15u));
         const bool cmp = atomic && AtomicTwoOperand(fn);
         const bool rtn = atomic && (payload & 16u);
@@ -1671,7 +1721,7 @@ private:
         if (inst.a > VectorRegisters - (minimum_coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (has_mip || payload > 31)
+            (atomic ? (has_mip || packed || payload > 31)
                     : (payload != 1 && payload != 3 && payload != 7 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
@@ -1692,7 +1742,11 @@ private:
         bool image_alias = false;
         auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias);
         const auto format = StorageImageFormat::Decode(wave.sgpr[inst.b + 1]);
-        if ((format && atomic) || (!format && !atomic && payload == 7u))
+        const auto packed_transfer = packed ?
+            PackedImageTransfer::Describe(wave.sgpr[inst.b + 1], wave.sgpr[inst.b + 3]) :
+            std::nullopt;
+        if ((packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
+            (format && atomic) || (!packed && !format && !atomic && payload == 7u))
             return Status::InvalidProgram;
         const auto layout = ImageSnapshotLayout::Decode(data);
         using Kind = ImageSnapshotLayout::Kind;
@@ -1727,8 +1781,14 @@ private:
             coordinates[lane] = {mip, x, y, layer};
             for (Word k = 0; k < count; ++k)
                 values[lane][k] = wave.vgpr[inst.dst + k][lane];
-            if (format && !format->Convert(values[lane], static_cast<Word>(payload)))
+            if (packed) {
+                const auto decoded = packed_transfer->Store(std::span{values[lane]}.first(count));
+                if (!decoded)
+                    return Status::UndefinedInput;
+                values[lane] = *decoded;
+            } else if (format && !format->Convert(values[lane], static_cast<Word>(payload))) {
                 return Status::UndefinedInput;
+            }
             if (!atomic) {
                 for (Word other = 0; other < lane; ++other)
                     if ((active & LaneBit(other)) && offsets[other] == offsets[lane] &&
@@ -1758,7 +1818,7 @@ private:
                     return Status::UndefinedInput;
                 after[lane][0] = AtomicValue(fn, atomic_old[lane], values[lane][0], values[lane][1]);
             } else {
-                std::copy_n(values[lane].begin(), count, after[lane].begin());
+                std::copy_n(values[lane].begin(), packed ? 4u : count, after[lane].begin());
             }
         }
         // Plan every target offset and verify the current shared texels
@@ -1861,12 +1921,16 @@ private:
         const bool comparison = (inst.imm & ImageDepthCompare) != 0;
         const bool lod_clamp = (inst.imm & ImageShaderLodClamp) != 0;
         const bool lod_query = (inst.imm & ImageQueryLod) != 0;
+        const bool packed = (inst.imm & ImagePacked) != 0;
+        const bool packed_signed = (inst.imm & ImagePackedSigned) != 0;
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= Mask{ImageQueryLod} * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= Mask{ImagePackedSigned} * 2u || (explicit_mip && sampled) ||
+            (packed && (sampled || query)) || (packed_signed && !packed) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
-                                      (array_view ? 262144u : 0u))) ||
+                                      (array_view ? 262144u : 0u) | (packed ? ImagePacked : 0u) |
+                                      (packed_signed ? ImagePackedSigned : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
@@ -1911,6 +1975,13 @@ private:
         const bool integer_snapshot = (data[0] & ImageSnapshotInteger) != 0;
         if (!query && comparison != depth_snapshot)
             return Status::MemoryFault;
+        const auto packed_transfer = packed ?
+            PackedImageTransfer::Describe(wave.sgpr[inst.b + 1], wave.sgpr[inst.b + 3]) :
+            std::nullopt;
+        if (packed && (!packed_transfer || !packed_transfer->Accepts(dmask, false) ||
+                       cube || depth_snapshot || integer_snapshot ||
+                       (data[0] & ImageSnapshotFixedBorder)))
+            return Status::InvalidProgram;
         const Word coords = query ? 1 : one_d ? (array ? 2u : 1u) : (extended ? 3u : 2u);
         const Word derivative_count = explicit_gradients ? (volume ? 6u : one_d ? 2u : 4u) : 0u;
         const Word modifiers = inst.a + Word(has_offset);
@@ -2001,8 +2072,15 @@ private:
                 if (x >= width || y >= height || z >= depth_at(mip))
                     return Status::MemoryFault;
                 const auto at = start + ((Mask{z} * height + y) * width + x) * 4;
-                for (Word component = 0; component < 4; ++component)
-                    values[lane][component] = data[at + component];
+                if (packed) {
+                    const auto result = packed_transfer->Load(data.subspan(at, 4), packed_signed);
+                    if (!result)
+                        return Status::UndefinedInput;
+                    values[lane] = *result;
+                } else {
+                    for (Word component = 0; component < 4; ++component)
+                        values[lane][component] = data[at + component];
+                }
                 continue;
             }
             if (cube && !CubeTexture::FixCoordinates(x, y, z, slices))

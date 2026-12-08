@@ -3665,6 +3665,35 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   131072u | Word(image.dmask) | (image.da ? 262144u : 0u)};
             break;
         }
+        case Opcode::IMAGE_LOAD_PCK:
+        case Opcode::IMAGE_LOAD_PCK_SGN:
+        case Opcode::IMAGE_LOAD_MIP_PCK:
+        case Opcode::IMAGE_LOAD_MIP_PCK_SGN:
+        case Opcode::IMAGE_STORE_PCK:
+        case Opcode::IMAGE_STORE_MIP_PCK: {
+            const auto& image = inst.control.mimg;
+            const bool store = inst.opcode == Opcode::IMAGE_STORE_PCK ||
+                               inst.opcode == Opcode::IMAGE_STORE_MIP_PCK;
+            const bool mip = inst.opcode == Opcode::IMAGE_LOAD_MIP_PCK ||
+                             inst.opcode == Opcode::IMAGE_LOAD_MIP_PCK_SGN ||
+                             inst.opcode == Opcode::IMAGE_STORE_MIP_PCK;
+            const bool sign = inst.opcode == Opcode::IMAGE_LOAD_PCK_SGN ||
+                              inst.opcode == Opcode::IMAGE_LOAD_MIP_PCK_SGN;
+            const Word sharp = inst.src[2].code * 4;
+            if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) ||
+                sharp > ScalarRegisters - 8 || !image.dmask ||
+                a.code > VectorRegisters - (1 + Word(image.da) + Word(mip)) ||
+                dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
+                image.r128 || image.tfe || image.lwe || image.slc || image.glc)
+                return bad();
+            result.image_mask |= 1u << (sharp / 4);
+            if (store)
+                result.write_image_mask |= 1u << (sharp / 4);
+            op = {store ? Op::ImageStore2D : Op::ImageLoad2D, dst.code, a.code, sharp,
+                  Word(image.dmask) | ImagePacked | (sign ? ImagePackedSigned : 0u) |
+                      (mip ? ImageMipOperand : 0u) | (image.da ? ImageArrayView : 0u)};
+            break;
+        }
         case Opcode::IMAGE_LOAD:
         case Opcode::IMAGE_LOAD_MIP:
         case Opcode::IMAGE_SAMPLE:

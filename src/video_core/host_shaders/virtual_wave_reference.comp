@@ -100,6 +100,8 @@ const uint IMAGE_GATHER = 1u << 22u;
 const uint IMAGE_DEPTH_COMPARE = 1u << 23u;
 const uint IMAGE_SHADER_LOD_CLAMP = 1u << 24u;
 const uint IMAGE_QUERY_LOD = 1u << 25u;
+const uint IMAGE_PACKED = 1u << 26u;
+const uint IMAGE_PACKED_SIGNED = 1u << 27u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -3302,6 +3304,60 @@ bool coherent_image_transfer(uint from, uint to, uvec4 source, out uvec4 target)
     return true;
 }
 
+// Same physical transfer contract as PackedImageTransfer on the CPU.
+// Reject canonical snapshots whose typed values cannot round-trip.
+bool packed_image_encode(uint word1, uvec4 canonical, bool sign, out uvec4 raw) {
+    uint cb, components, number, pf;
+    bool raw32;
+    if (!coherent_image_format(word1, cb, components, number, pf, raw32)) return false;
+    uint bytes = pf != 0u ? 4u : cb * components;
+    raw = uvec4(0u);
+    uint one = raw32 || number == 4u || number == 5u ? 1u : 0x3f800000u;
+    for (uint c = 0u; c < 4u; ++c) {
+        if (c >= components) {
+            if (canonical[c] != (c == 3u ? one : 0u)) return false;
+            continue;
+        }
+        uint bits = formatted_field_bits(pf, cb, c);
+        uint at = formatted_field_shift(pf, cb, c), encoded;
+        if (!encode_formatted_component(canonical[c], cb, number, pf, c, encoded) ||
+            decode_storage_image_field(encoded, bits, number, pf) != canonical[c])
+            return false;
+        raw[at / 32u] |= encoded << (at % 32u);
+    }
+    if (sign && bytes < 4u) {
+        uint bits = bytes * 8u;
+        if ((raw.x & (1u << (bits - 1u))) != 0u)
+            raw.x |= 0xffffffffu << bits;
+    }
+    return true;
+}
+
+bool packed_image_decode(uint word1, uvec4 raw, out uvec4 canonical) {
+    uint cb, components, number, pf;
+    bool raw32;
+    if (!coherent_image_format(word1, cb, components, number, pf, raw32)) return false;
+    uint one = raw32 || number == 4u || number == 5u ? 1u : 0x3f800000u;
+    canonical = uvec4(0u, 0u, 0u, one);
+    for (uint c = 0u; c < components; ++c) {
+        uint bits = formatted_field_bits(pf, cb, c);
+        uint at = formatted_field_shift(pf, cb, c);
+        uint encoded = (raw[at / 32u] >> (at % 32u)) & formatted_field_mask(bits);
+        canonical[c] = decode_storage_image_field(encoded, bits, number, pf);
+        uint reencoded;
+        if (!encode_formatted_component(canonical[c], cb, number, pf, c, reencoded) ||
+            reencoded != encoded) return false;
+    }
+    return true;
+}
+
+bool packed_image_mask(uint word1, uint word3, uint mask, bool store) {
+    uint bytes = coherent_image_bytes(word1);
+    if (bytes == 0u || bytes > 16u || !coherent_identity_selection(word1, word3)) return false;
+    uint full = (1u << ((bytes + 3u) / 4u)) - 1u;
+    return mask != 0u && (mask & ~full) == 0u && (!store || mask == full);
+}
+
 struct FlatAliasView {
     ImageSnapshotLayout image;
     uint first;
@@ -3465,10 +3521,13 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool comparison=(imm.x&IMAGE_DEPTH_COMPARE)!=0u;
     bool lod_clamp=(imm.x&IMAGE_SHADER_LOD_CLAMP)!=0u;
     bool lod_query=(imm.x&IMAGE_QUERY_LOD)!=0u;
+    bool packed=(imm.x&IMAGE_PACKED)!=0u,packed_signed=(imm.x&IMAGE_PACKED_SIGNED)!=0u;
     uint output_mask=gather?15u:dmask;
     bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_QUERY_LOD*2u||(explicit_mip&&sampled)||
-       (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
+    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_PACKED_SIGNED*2u||(explicit_mip&&sampled)||
+       (packed&&(sampled||query))||(packed_signed&&!packed)||
+       (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)|(packed?IMAGE_PACKED:0u)|
+                            (packed_signed?IMAGE_PACKED_SIGNED:0u)))||
        (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
        (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
        (lod_clamp&&(!sampled||(!implicit_lod&&!explicit_gradients)))||
@@ -3500,6 +3559,9 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;
+    uint packed_format_word=words[base+SGPR+b+1u];
+    if(packed&&(!packed_image_mask(packed_format_word,words[base+SGPR+b+3u],dmask,false)||
+               cube||depth_snapshot||integer_snapshot||(words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u))return INVALID;
     uint coords=query?1u:one_d?(array?2u:1u):(extended?3u:2u);
     uint derivative_count=explicit_gradients?(volume?6u:one_d?2u:4u):0u;
     uint modifiers=a+uint(has_offset);
@@ -3564,8 +3626,13 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         if(!sampled) {
             if(x>=w||y>=h||z>=(volume?max(1u,slices>>mip):slices))return MEMORY_FAULT;
             uint offset=mip_start+((z*h+y)*w+x)*4u;
+            uvec4 texel;
             for(uint component=0u;component<4u;++component)
-                values[lane][component]=words[offset+component];
+                texel[component]=words[offset+component];
+            if(packed) {
+                if(!packed_image_encode(packed_format_word,texel,packed_signed,values[lane]))
+                    return UNDEFINED_INPUT;
+            } else values[lane]=texel;
             continue;
         }
         if(cube&&!fix_cube_coordinates(x,y,z,slices))return UNDEFINED_INPUT;
@@ -5338,13 +5405,14 @@ uint step_wave(uint w) {
         bool atom=op==IMAGE_ATOMIC_2D;
         bool array_view = (imm.x & IMAGE_ARRAY_VIEW) != 0u;
         bool has_mip = (imm.x & IMAGE_MIP_OPERAND) != 0u;
-        uint payload = imm.x & ~(IMAGE_ARRAY_VIEW | IMAGE_MIP_OPERAND);
+        bool packed = (imm.x & IMAGE_PACKED) != 0u;
+        uint payload = imm.x & ~(IMAGE_ARRAY_VIEW | IMAGE_MIP_OPERAND | IMAGE_PACKED);
         uint minimum_coords = 1u + uint(array_view);
         uint fn=decode_buffer_image_atomic(payload&15u);
         bool cmp=atom&&atomic_two_operand(fn),rtn=atom&&(payload&16u)!=0u;
         uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
         if(imm.y!=0u||a>256u-minimum_coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
-           (atom?(has_mip||payload>31u):(payload!=1u&&payload!=3u&&payload!=7u&&payload!=15u)))return INVALID;
+           (atom?(has_mip||packed||payload>31u):(payload!=1u&&payload!=3u&&payload!=7u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
         for (uint k = 0u; k < minimum_coords; ++k)
@@ -5357,7 +5425,9 @@ uint step_wave(uint w) {
         uint component_bytes, components, number, packed_format;
         bool converted_format = storage_image_format(words[base + SGPR + b + 1u],
             component_bytes, components, number, packed_format);
-        if ((converted_format && atom) || (!converted_format && !atom && payload == 7u))
+        uint packed_word = words[base+SGPR+b+1u];
+        if ((packed && !packed_image_mask(packed_word,words[base+SGPR+b+3u],payload,true)) ||
+            (converted_format && atom) || (!packed && !converted_format && !atom && payload == 7u))
             return INVALID;
         uint start = buffer_data + first;
         ImageSnapshotLayout image_layout;
@@ -5389,7 +5459,11 @@ uint step_wave(uint w) {
             coordinates[lane] = uvec4(mip, x, y, layer);
             values[lane]=uvec4(0);
             for(uint k=0u;k<n;++k)values[lane][k]=read_v(base,dst+k,lane);
-            if (converted_format && !canonicalize_storage_image(values[lane], payload,
+            if (packed) {
+                uvec4 decoded;
+                if (!packed_image_decode(packed_word, values[lane], decoded)) return UNDEFINED_INPUT;
+                values[lane] = decoded;
+            } else if (converted_format && !canonicalize_storage_image(values[lane], payload,
                     component_bytes, components, number, packed_format)) return UNDEFINED_INPUT;
             if(!atom)for(uint other=0u;other<lane;++other)
                 if(lane_set(effect_mask,other)&&offsets[lane]==offsets[other]&&
@@ -5416,7 +5490,7 @@ uint step_wave(uint w) {
                     return UNDEFINED_INPUT;
                 after[lane].x=atomic_value(fn,atomic_old[lane],values[lane].x,values[lane].y);
             } else {
-                for (uint c=0u;c<n;++c) after[lane][c]=values[lane][c];
+                for (uint c=0u;c<(packed?4u:n);++c) after[lane][c]=values[lane][c];
             }
         }
         bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
@@ -6072,7 +6146,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 144u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 145u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
