@@ -2338,3 +2338,77 @@ TEST(VirtualGcn, GeometryCopyRejectsUnrepresentableRingAddressing) {
     EXPECT_FALSE(ParseVirtualGeometryCopy(
         std::array{fixture[0], change, fixture[0], fixture[1], fixture[2]}));
 }
+
+TEST(VirtualGcn, DecodesPairedLdsExchangeWithAliasedDestination) {
+    using namespace Shader::Gcn;
+    for (const bool wide : {false, true}) {
+        for (const bool stride64 : {false, true}) {
+            const Word width = wide ? 2u : 1u;
+            const Word bytes = width * 4u;
+            const Word offset = bytes * (stride64 ? 64u : 1u);
+            const Word opcode = 46 + (wide ? 64 : 0) + (stride64 ? 1 : 0);
+            // Offset0=0, offset1=1, address v0, data v2 and v4, destination v0.
+            const u32 raw[] = {0xd8000100u | (opcode << 18), 0x00040200u, 0xbf810000u};
+            GcnCodeSlice slice(raw, raw + std::size(raw));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            const auto program = CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program) << opcode;
+            ASSERT_EQ(program.code[0].op, Op::LdsTransfer);
+            EXPECT_EQ(program.code[0].imm >> 32, 1u);
+
+            WorkgroupState group(64, offset + bytes);
+            auto& wave = group.Waves()[0];
+            wave.exec = LaneBit(0) | LaneBit(40);
+            for (Word k = 0; k < width; ++k) {
+                ASSERT_TRUE(group.InitializeLds(k * 4, 10 + k));
+                ASSERT_TRUE(group.InitializeLds(offset + k * 4, 20 + k));
+            }
+            for (Word lane : {0u, 40u}) {
+                wave.SetVector(0, lane, 0);
+                for (Word k = 0; k < width; ++k) {
+                    wave.SetVector(2 + k, lane, 100 + lane + k);
+                    wave.SetVector(4 + k, lane, 200 + lane + k);
+                }
+            }
+            ASSERT_EQ(group.Run(program.code, 8), Status::Halted);
+            for (Word k = 0; k < width; ++k) {
+                EXPECT_EQ(wave.vgpr[k][0], 10 + k);
+                EXPECT_EQ(wave.vgpr[width + k][0], 20 + k);
+                EXPECT_EQ(wave.vgpr[k][40], 100 + k);
+                EXPECT_EQ(wave.vgpr[width + k][40], 200 + k);
+                EXPECT_EQ(group.LdsValue(k), 140 + k);
+                EXPECT_EQ(group.LdsValue(offset / 4 + k), 240 + k);
+            }
+            EXPECT_FALSE(wave.vector_defined[0] & LaneBit(1));
+
+            auto equal = decoded;
+            equal[0].control.ds.offset1 = 0;
+            EXPECT_FALSE(CompileVirtualProgram(equal));
+            auto gds = decoded;
+            gds[0].control.ds.gds = true;
+            EXPECT_FALSE(CompileVirtualProgram(gds));
+
+            // A later lane's invalid address cannot commit an earlier exchange.
+            WorkgroupState failed(64, offset + bytes);
+            auto& fw = failed.Waves()[0];
+            fw.exec = LaneBit(0) | LaneBit(40);
+            for (Word k = 0; k < width; ++k) {
+                ASSERT_TRUE(failed.InitializeLds(k * 4, 10 + k));
+                ASSERT_TRUE(failed.InitializeLds(offset + k * 4, 20 + k));
+            }
+            for (Word lane : {0u, 40u}) {
+                fw.SetVector(0, lane, lane == 0 ? 0 : offset + bytes);
+                for (Word k = 0; k < width; ++k) {
+                    fw.SetVector(2 + k, lane, 100 + k);
+                    fw.SetVector(4 + k, lane, 200 + k);
+                }
+            }
+            EXPECT_EQ(failed.Run(program.code, 8), Status::MemoryFault);
+            for (Word k = 0; k < width; ++k) {
+                EXPECT_EQ(failed.LdsValue(k), 10 + k);
+                EXPECT_EQ(failed.LdsValue(offset / 4 + k), 20 + k);
+            }
+        }
+    }
+}

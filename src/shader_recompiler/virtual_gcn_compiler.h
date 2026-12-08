@@ -1756,6 +1756,29 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
             break;
         }
+        case Opcode::DS_WRXCHG2_RTN_B32:
+        case Opcode::DS_WRXCHG2ST64_RTN_B32:
+        case Opcode::DS_WRXCHG2_RTN_B64:
+        case Opcode::DS_WRXCHG2ST64_RTN_B64: {
+            const bool wide = inst.opcode == Opcode::DS_WRXCHG2_RTN_B64 ||
+                              inst.opcode == Opcode::DS_WRXCHG2ST64_RTN_B64;
+            const bool stride64 = inst.opcode == Opcode::DS_WRXCHG2ST64_RTN_B32 ||
+                                  inst.opcode == Opcode::DS_WRXCHG2ST64_RTN_B64;
+            const Word width = wide ? 2u : 1u;
+            const auto& second = inst.src[2];
+            // Equal-offset exchange ordering is not established by the guest profile.
+            if (inst.control.ds.gds || inst.control.ds.offset0 == inst.control.ds.offset1 ||
+                !Vector(a) || !Vector(b) || !Vector(second) || !Vector(dst) ||
+                b.code > VectorRegisters - width || second.code > VectorRegisters - width ||
+                dst.code > VectorRegisters - 2 * width)
+                return bad();
+            const Word flags = Word(inst.control.ds.offset0) |
+                               (Word(inst.control.ds.offset1) << 8) |
+                               ((wide ? 3u : 2u) << 16) | (1u << 18) | (1u << 20) |
+                               (Word{stride64} << 21) | (Word{second.code} << 24);
+            op = {Op::LdsTransfer, dst.code, a.code, b.code, (Mask{1} << 32) | flags};
+            break;
+        }
         case Opcode::DS_READ_I8:
         case Opcode::DS_READ_U8:
         case Opcode::DS_READ_I16:

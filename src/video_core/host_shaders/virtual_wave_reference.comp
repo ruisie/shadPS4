@@ -335,7 +335,68 @@ uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
     if (fn == 12u) return empty_mask(old)||less_pair(value,old,false)?value:sub_pair(old,uvec2(1u,0u));
     return old;
 }
+// Paired LDS exchange uses the same logical serialization as LDS atomics.
+uint step_lds_exchange_pair(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
+    uint flags = imm.x;
+    uint log_size = (flags >> 16u) & 3u;
+    uint width = log_size == 3u ? 2u : 1u;
+    uint size = width * 4u;
+    uint stride = (flags & (1u << 21u)) != 0u ? 64u : 1u;
+    uint second = flags >> 24u;
+    uvec2 offsets = uvec2(flags & 255u, (flags >> 8u) & 255u);
+    if (imm.y != 1u || log_size < 2u || (flags & 0x00d80000u) != (1u << 20u) ||
+        (flags & (1u << 18u)) == 0u || offsets.x == offsets.y ||
+        a >= 256u || b > 256u - width || second > 256u - width || dst > 256u - 2u * width)
+        return INVALID;
+    if (!defined_mask(base, a, mask)) return UNDEFINED_INPUT;
+    for (uint k = 0u; k < width; ++k) {
+        if (!defined_mask(base, b + k, mask) || !defined_mask(base, second + k, mask))
+            return UNDEFINED_INPUT;
+    }
+    uint byte_limit;
+    if (!lds_byte_limit(base, mask, byte_limit)) return UNDEFINED_INPUT;
+
+    uvec2 addresses[64];
+    uvec4 values[64];
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(mask, lane)) continue;
+        for (uint part = 0u; part < 2u; ++part) {
+            uint offset = offsets[part] * stride * size;
+            uint address = read_v(base, a, lane);
+            if (address > 0xffffffffu - offset) return MEMORY_FAULT;
+            address += offset;
+            if (address % size != 0u || address > byte_limit || size > byte_limit - address)
+                return MEMORY_FAULT;
+            uint first = lds_base + address / 4u;
+            addresses[lane][part] = first;
+            for (uint k = 0u; k < width; ++k) {
+                uint state = words[first + k + params.lds_words];
+                if (lds_owned_by_another_lane(state, lane, 15u)) return MEMORY_FAULT;
+                if ((state & 15u) != 15u) return UNDEFINED_INPUT;
+                values[lane][part * width + k] = read_v(base, (part == 0u ? b : second) + k, lane);
+            }
+        }
+    }
+    for (uint lane = 0u; lane < 64u; ++lane) {
+        if (!lane_set(mask, lane)) continue;
+        uvec4 old = uvec4(0u);
+        for (uint part = 0u; part < 2u; ++part) {
+            for (uint k = 0u; k < width; ++k) {
+                uint at = addresses[lane][part] + k;
+                uint slot = part * width + k;
+                old[slot] = words[at];
+                words[at] = values[lane][slot];
+                words[at + params.lds_words] = lds_mark_written(0u, lane, 15u);
+            }
+        }
+        for (uint k = 0u; k < width * 2u; ++k)
+            write_v(base, dst + k, lane, old[k]);
+    }
+    return ADVANCED;
+}
+
 uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    if (imm.y == 1u) return step_lds_exchange_pair(base, mask, dst, a, b, imm);
     uint flags=imm.x,log_size=(flags>>16u)&3u,extended=(flags>>22u)&3u;
     uint size = extended != 0u ? 4u * (2u + extended) : 1u << log_size;
     uint alignment = extended != 0u ? 16u : size;
@@ -5844,7 +5905,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 137u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 138u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

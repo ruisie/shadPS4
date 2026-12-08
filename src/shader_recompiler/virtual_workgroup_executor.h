@@ -2611,11 +2611,91 @@ private:
         return std::min(allocation, std::size_t{wave.m0 & 0xffffu});
     }
 
+    // Two independent exchanges share an address VGPR and return consecutive
+    // old-value tuples. Validate every lane before mutating LDS or VGPRs.
+    // The reference scheduler uses logical lane order for overlapping atomics.
+    Status StepLdsExchangePair(WaveState& wave, const Instruction& inst) {
+        const Word flags = static_cast<Word>(inst.imm);
+        const Word log_size = (flags >> 16) & 3u;
+        const Word width = log_size == 3 ? 2u : 1u;
+        const Word bytes = width * sizeof(Word);
+        const Word stride = (flags & (1u << 21)) ? 64u : 1u;
+        const Word second = flags >> 24;
+        const std::array<Word, 2> offsets{flags & 255u, (flags >> 8) & 255u};
+        if ((inst.imm >> 32) != 1 || log_size < 2 ||
+            (flags & 0x00d80000u) != (1u << 20) ||
+            !(flags & (1u << 18)) || offsets[0] == offsets[1] ||
+            inst.a >= VectorRegisters || inst.b > VectorRegisters - width ||
+            second > VectorRegisters - width || inst.dst > VectorRegisters - 2 * width)
+            return Status::InvalidProgram;
+
+        const Mask active = wave.exec;
+        const auto has = [&](Word reg) { return (wave.vector_defined[reg] & active) == active; };
+        if (!has(inst.a))
+            return Status::UndefinedInput;
+        for (Word k = 0; k < width; ++k) {
+            if (!has(inst.b + k) || !has(second + k))
+                return Status::UndefinedInput;
+        }
+        const auto byte_limit = LdsByteLimit(wave);
+        if (!byte_limit)
+            return Status::UndefinedInput;
+
+        struct Transaction {
+            std::array<std::size_t, 2> address{};
+            std::array<Word, 4> value{};
+        };
+        std::array<Transaction, Width> transactions{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            auto& transaction = transactions[lane];
+            for (Word part = 0; part < 2; ++part) {
+                const Mask address = Mask{wave.vgpr[inst.a][lane]} +
+                                     Mask{offsets[part]} * stride * bytes;
+                if (address % bytes || address + bytes > *byte_limit)
+                    return Status::MemoryFault;
+                const auto first = static_cast<std::size_t>(address / sizeof(Word));
+                transaction.address[part] = first;
+                for (Word k = 0; k < width; ++k) {
+                    const Word state = defined[first + k];
+                    if (LdsOwnedByAnotherLane(state, lane))
+                        return Status::MemoryFault;
+                    if ((state & 15u) != 15u)
+                        return Status::UndefinedInput;
+                    transaction.value[part * width + k] =
+                        wave.vgpr[(part ? second : inst.b) + k][lane];
+                }
+            }
+        }
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const auto& transaction = transactions[lane];
+            std::array<Word, 4> old{};
+            for (Word part = 0; part < 2; ++part) {
+                for (Word k = 0; k < width; ++k) {
+                    const auto at = transaction.address[part] + k;
+                    const auto slot = part * width + k;
+                    old[slot] = lds[at];
+                    lds[at] = transaction.value[slot];
+                    defined[at] = LdsMarkWritten(0, lane, 15u);
+                }
+            }
+            for (Word k = 0; k < 2 * width; ++k)
+                wave.SetVector(inst.dst + k, lane, old[k]);
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
     // Low 16 bits: byte offset or two encoded offsets; 16..17: log2(size).
     // Bits 18/19/20/21: store, signed load, dual, stride64. Bits 22..23
     // specify the extended single-address size (1 for 12 bytes, 2 for 16).
     // Second data VGPR in bits 24..31. Check the full transaction before writing.
     Status StepLdsTransfer(WaveState& wave, const Instruction& inst) {
+        if ((inst.imm >> 32) == 1)
+            return StepLdsExchangePair(wave, inst);
         const Word flags = static_cast<Word>(inst.imm);
         const Word log_size = (flags >> 16) & 3u;
         const Word extended = (flags >> 22) & 3u;
