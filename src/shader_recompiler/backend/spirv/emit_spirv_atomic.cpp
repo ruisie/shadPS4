@@ -278,7 +278,7 @@ static Id WrapAtomic(EmitContext& ctx, Id ptr, Id scope, Id semantics,
                      Id increment, Id limit) {
     const Id type = ctx.U32[1];
     return AtomicTransform(ctx, type, ptr, scope, semantics, [&](Id old) {
-        const Id wraps = ctx.OpUGreaterThanEqual(ctx.U1, old, limit);
+        const Id wraps = ctx.OpUGreaterThanEqual(ctx.U1[1], old, limit);
         return ctx.OpSelect(type, wraps, ctx.OpISub(type, old, limit),
                             ctx.OpIAdd(type, old, increment));
     });

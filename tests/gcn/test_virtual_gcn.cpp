@@ -2812,3 +2812,65 @@ TEST(VirtualGcn, ImageQueryLodPreservesClampedAndRawResultsAcrossUpperQuad) {
         EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
     }
 }
+
+TEST(VirtualGcn, WrapAtomicPreservesOldValueAndSerializesAcrossHalfWaves) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xd8000000u | (52u << 18), 0x06040200u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].imm >> 32, 3u);
+    EXPECT_EQ(program.code[0].b, 4u);
+
+    for (const auto initial : {0u, 7u, 8u, 9u, 0xffffffffu}) {
+        WorkgroupState group(64, 8);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(0) | LaneBit(40);
+        ASSERT_TRUE(group.InitializeLds(0, initial));
+        wave.SetVector(0, 0, 0);
+        wave.SetVector(0, 40, 0);
+        wave.SetVector(2, 0, 8);
+        wave.SetVector(2, 40, 5);
+        wave.SetVector(4, 0, 3);
+        wave.SetVector(4, 40, 2);
+        wave.SetVector(6, 1, 0xdeadbeefu);
+        const Word first = initial >= 8 ? initial - 8 : initial + 3;
+        const Word second = first >= 5 ? first - 5 : first + 2;
+        ASSERT_EQ(group.Run(program.code, 8), Status::Halted);
+        EXPECT_EQ(wave.vgpr[6][0], initial);
+        EXPECT_EQ(wave.vgpr[6][40], first);
+        EXPECT_EQ(wave.vgpr[6][1], 0xdeadbeefu);
+        EXPECT_EQ(group.LdsValue(0), second);
+    }
+}
+
+TEST(VirtualGcn, WrapAtomicRejectsNonReturningAndWideEncodings) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xd8000000u | (52u << 18), 0x06040200u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    for (const bool wide : {false, true}) {
+        auto invalid = program.code;
+        if (wide) {
+            invalid[0].imm |= Mask{1} << 16;
+        } else {
+            invalid[0].imm &= ~(Mask{1} << 19);
+        }
+        WorkgroupState group(64, 8);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(0);
+        wave.SetVector(0, 0, 0);
+        wave.SetVector(2, 0, 8);
+        wave.SetVector(4, 0, 3);
+        wave.SetVector(6, 0, 99);
+        ASSERT_TRUE(group.InitializeLds(0, 7));
+        EXPECT_EQ(group.Run(invalid, 8), Status::InvalidProgram);
+        EXPECT_EQ(group.LdsValue(0), 7u);
+        EXPECT_EQ(wave.vgpr[6][0], 99u);
+    }
+}
