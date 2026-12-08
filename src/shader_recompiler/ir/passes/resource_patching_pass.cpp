@@ -36,6 +36,9 @@ IR::Type BufferDataType(const IR::Inst& inst, const Profile& profile) {
     case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor64:
     case IR::Opcode::BufferAtomicMaskedOr64:
+    case IR::Opcode::BufferAtomicFMinBits64:
+    case IR::Opcode::BufferAtomicFMaxBits64:
+    case IR::Opcode::BufferAtomicFCmpSwapBits64:
     case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicSMax64:
@@ -74,6 +77,9 @@ u32 BufferAddressShift(const IR::Inst& inst, AmdGpu::DataFormat data_format) {
     case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor64:
     case IR::Opcode::BufferAtomicMaskedOr64:
+    case IR::Opcode::BufferAtomicFMinBits64:
+    case IR::Opcode::BufferAtomicFMaxBits64:
+    case IR::Opcode::BufferAtomicFCmpSwapBits64:
     case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicSMax64:
@@ -578,6 +584,16 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
     case IR::Opcode::SharedAtomicMaskedOr64:
         inst.ReplaceUsesWithAndRemove(
             ir.BufferAtomicMaskedOr(handle, atomic_address, inst.Arg(1), inst.Arg(2), {}));
+        break;
+    case IR::Opcode::SharedAtomicFMinBits64:
+        inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMinBits64(handle, atomic_address, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicFMaxBits64:
+        inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFMaxBits64(handle, atomic_address, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicFCmpSwapBits32:
+    case IR::Opcode::SharedAtomicFCmpSwapBits64:
+        inst.ReplaceUsesWithAndRemove(ir.BufferAtomicFCmpSwapBits(handle, atomic_address, inst.Arg(1), inst.Arg(2), {}));
         break;
     case IR::Opcode::SharedAtomicCmpSwap32:
     case IR::Opcode::SharedAtomicCmpSwap64:

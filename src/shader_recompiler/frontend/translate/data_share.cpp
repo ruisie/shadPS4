@@ -82,6 +82,14 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Umax, false);
     case Opcode::DS_MAX_U64:
         return DS_OP<IR::U64>(inst, AtomicOp::Umax, false);
+    case Opcode::DS_MIN_F64:
+        return DS_OP_F64(inst, AtomicOp::Fmin, false);
+    case Opcode::DS_MAX_F64:
+        return DS_OP_F64(inst, AtomicOp::Fmax, false);
+    case Opcode::DS_MIN_RTN_F64:
+        return DS_OP_F64(inst, AtomicOp::Fmin, true);
+    case Opcode::DS_MAX_RTN_F64:
+        return DS_OP_F64(inst, AtomicOp::Fmax, true);
     case Opcode::DS_MAX_F32:
         return DS_OP_F32(inst, AtomicOp::Fmax, false);
     case Opcode::DS_MIN_F32:
@@ -179,6 +187,14 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_MASKED_OR(64, false, inst);
     case Opcode::DS_MSKOR_RTN_B64:
         return DS_MASKED_OR(64, true, inst);
+    case Opcode::DS_CMPST_F32:
+        return DS_CMPST(32, false, inst, true);
+    case Opcode::DS_CMPST_RTN_F32:
+        return DS_CMPST(32, true, inst, true);
+    case Opcode::DS_CMPST_F64:
+        return DS_CMPST(64, false, inst, true);
+    case Opcode::DS_CMPST_RTN_F64:
+        return DS_CMPST(64, true, inst, true);
     case Opcode::DS_CMPST_B32:
         return DS_CMPST(32, false, inst);
     case Opcode::DS_CMPST_RTN_B32:
@@ -309,6 +325,20 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     }
 }
 
+void Translator::DS_OP_F64(const GcnInst& inst, AtomicOp op, bool rtn) {
+    const bool is_gds = inst.control.ds.gds;
+    const IR::U32 addr{GetSrc(inst.src[0])};
+    const IR::U32 offset = ir.Imm32((u32(inst.control.ds.offset1) << 8u) |
+                                   u32(inst.control.ds.offset0));
+    const IR::U32 address = ir.IAdd(addr, offset);
+    const IR::U64 data{GetSrc64(inst.src[1])};
+    const IR::U64 old = op == AtomicOp::Fmin ? ir.SharedAtomicFMinBits64(address, data, is_gds)
+                                            : ir.SharedAtomicFMaxBits64(address, data, is_gds);
+    if (rtn) {
+        SetDst64(inst.dst[0], old);
+    }
+}
+
 void Translator::DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn) {
     const bool is_gds = inst.control.ds.gds;
     const IR::U32 addr{GetSrc(inst.src[0])};
@@ -388,7 +418,7 @@ void Translator::DS_MASKED_OR(int bit_size, bool rtn, const GcnInst& inst) {
     }
 }
 
-void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst) {
+void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst, bool floating) {
     const bool is_gds = inst.control.ds.gds;
     const IR::U32 addr{GetSrc(inst.src[0])};
     const IR::U32 offset =
@@ -398,7 +428,8 @@ void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst) {
         const IR::U64 cmp_value{GetSrc64(inst.src[1])};
         const IR::U64 write_value{GetSrc64(inst.src[2])};
         const IR::U64 original_val =
-            ir.SharedAtomicCmpSwap(addr_offset, write_value, cmp_value, is_gds);
+            floating ? ir.SharedAtomicFCmpSwapBits(addr_offset, write_value, cmp_value, is_gds)
+                     : ir.SharedAtomicCmpSwap(addr_offset, write_value, cmp_value, is_gds);
         if (rtn) {
             SetDst64(inst.dst[0], original_val);
         }
@@ -406,7 +437,8 @@ void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst) {
         const IR::U32 cmp_value{GetSrc(inst.src[1])};
         const IR::U32 write_value{GetSrc(inst.src[2])};
         const IR::U32 original_val =
-            ir.SharedAtomicCmpSwap(addr_offset, write_value, cmp_value, is_gds);
+            floating ? ir.SharedAtomicFCmpSwapBits(addr_offset, write_value, cmp_value, is_gds)
+                     : ir.SharedAtomicCmpSwap(addr_offset, write_value, cmp_value, is_gds);
         if (rtn) {
             SetDst(inst.dst[0], original_val);
         }

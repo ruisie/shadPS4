@@ -28,6 +28,9 @@ static bool Requires64BitSharedAtomic(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicXor64:
     case IR::Opcode::SharedAtomicSwap64:
     case IR::Opcode::SharedAtomicMaskedOr64:
+    case IR::Opcode::SharedAtomicFMinBits64:
+    case IR::Opcode::SharedAtomicFMaxBits64:
+    case IR::Opcode::SharedAtomicFCmpSwapBits64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         return true;
     default:

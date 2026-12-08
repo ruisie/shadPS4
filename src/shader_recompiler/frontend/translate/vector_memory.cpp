@@ -136,6 +136,12 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return BUFFER_ATOMIC(AtomicOp::Dec, inst);
     case Opcode::BUFFER_ATOMIC_DEC_X2:
         return BUFFER_ATOMIC<IR::U64>(AtomicOp::Dec, inst);
+    case Opcode::BUFFER_ATOMIC_FMIN_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Fmin, inst);
+    case Opcode::BUFFER_ATOMIC_FMAX_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Fmax, inst);
+    case Opcode::BUFFER_ATOMIC_FCMPSWAP_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::FCmpSwap, inst);
     case Opcode::BUFFER_ATOMIC_FMIN:
         return BUFFER_ATOMIC<IR::F32>(AtomicOp::Fmin, inst);
     case Opcode::BUFFER_ATOMIC_FMAX:
@@ -374,7 +380,7 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mubuf = inst.control.mubuf;
     constexpr bool wide = std::is_same_v<T, IR::U64>;
     if constexpr (wide) {
-        const u32 data_count = op == AtomicOp::CmpSwap ? 4 : 2;
+        const u32 data_count = (op == AtomicOp::CmpSwap || op == AtomicOp::FCmpSwap) ? 4 : 2;
         if (mubuf.addr64 || mubuf.lds || mubuf.tfe || inst.src[1].code + data_count > 256 ||
             (mubuf.idxen && mubuf.offen && inst.src[0].code == 255)) {
             LOG_ERROR(Render_Recompiler, "Unsupported 64-bit buffer atomic operands at PC {}",
@@ -422,8 +428,13 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
             return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
         }
         case AtomicOp::FCmpSwap: {
-            const IR::Value cmp_val = ir.GetVectorReg<IR::F32>(vdata + 1);
-            return ir.BufferAtomicFCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
+            if constexpr (wide) {
+                const IR::Value cmp_val = read_data(vdata + 2);
+                return ir.BufferAtomicFCmpSwapBits(handle, address, vdata_val, cmp_val, buffer_info);
+            } else {
+                const IR::Value cmp_val = ir.GetVectorReg<IR::F32>(vdata + 1);
+                return ir.BufferAtomicFCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
+            }
         }
         case AtomicOp::Add:
             return ir.BufferAtomicIAdd(handle, address, vdata_val, buffer_info);
@@ -448,9 +459,17 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         case AtomicOp::Dec:
             return ir.BufferAtomicDec(handle, address, vdata_val, buffer_info);
         case AtomicOp::Fmin:
-            return ir.BufferAtomicFMin(handle, address, vdata_val, buffer_info);
+            if constexpr (wide) {
+                return ir.BufferAtomicFMinBits64(handle, address, vdata_val, buffer_info);
+            } else {
+                return ir.BufferAtomicFMin(handle, address, vdata_val, buffer_info);
+            }
         case AtomicOp::Fmax:
-            return ir.BufferAtomicFMax(handle, address, vdata_val, buffer_info);
+            if constexpr (wide) {
+                return ir.BufferAtomicFMaxBits64(handle, address, vdata_val, buffer_info);
+            } else {
+                return ir.BufferAtomicFMax(handle, address, vdata_val, buffer_info);
+            }
         default:
             UNREACHABLE();
         }

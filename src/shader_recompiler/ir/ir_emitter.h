@@ -120,6 +120,11 @@ public:
     [[nodiscard]] U32U64 SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicMaskedOr(const U32& address, const U32U64& value,
                                              const U32U64& mask, bool is_gds);
+    // Raw integer representations avoid requiring host floating-point atomics.
+    [[nodiscard]] U64 SharedAtomicFMinBits64(const U32& address, const U64& value, bool is_gds);
+    [[nodiscard]] U64 SharedAtomicFMaxBits64(const U32& address, const U64& value, bool is_gds);
+    [[nodiscard]] U32U64 SharedAtomicFCmpSwapBits(const U32& address, const U32U64& value,
+                                                const U32U64& compare, bool is_gds);
     [[nodiscard]] U32U64 SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                              const U32U64& cmp_value, bool is_gds);
 
@@ -182,6 +187,13 @@ public:
     [[nodiscard]] Value BufferAtomicMaskedOr(const Value& handle, const Value& address,
                                              const Value& value, const Value& mask,
                                              BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicFMinBits64(const Value& handle, const Value& address,
+                                               const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicFMaxBits64(const Value& handle, const Value& address,
+                                               const Value& value, BufferInstInfo info);
+    [[nodiscard]] Value BufferAtomicFCmpSwapBits(const Value& handle, const Value& address,
+                                                const Value& value, const Value& compare,
+                                                BufferInstInfo info);
     [[nodiscard]] Value BufferAtomicCmpSwap(const Value& handle, const Value& address,
                                             const Value& value, const Value& cmp_value,
                                             BufferInstInfo info);

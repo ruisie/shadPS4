@@ -348,6 +348,7 @@ public:
     // DS
     template <typename T = IR::U32>
     void DS_OP(const GcnInst& inst, AtomicOp op, bool rtn);
+    void DS_OP_F64(const GcnInst& inst, AtomicOp op, bool rtn);
     void DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn);
     void DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
     void DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride64, const GcnInst& inst);
@@ -358,7 +359,7 @@ public:
     void DS_CONSUME(const GcnInst& inst);
     void DS_EXCHANGE_PAIR(int bit_size, bool stride64, const GcnInst& inst);
     void DS_MASKED_OR(int bit_size, bool rtn, const GcnInst& inst);
-    void DS_CMPST(int bit_size, bool rtn, const GcnInst& inst);
+    void DS_CMPST(int bit_size, bool rtn, const GcnInst& inst, bool floating = false);
 
     // Buffer Memory
     // MUBUF / MTBUF

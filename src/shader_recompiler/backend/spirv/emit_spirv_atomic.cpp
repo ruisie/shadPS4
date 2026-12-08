@@ -294,6 +294,100 @@ Id EmitSharedAtomicMaskedOr64(EmitContext& ctx, Id offset, Id value, Id mask) {
     return MaskedOrAtomic(ctx, ctx.U64, ptr, scope, semantics, value, mask);
 }
 
+// Integer-bit floating comparisons are independent of the host FP64
+// arithmetic mode. For numerical CAS, NaNs never compare equal and both
+// encodings of zero compare equal. The guest's special-value policy still
+// needs a hardware oracle; finite normals match the virtual executor.
+struct AtomicFloatBits {
+    Id type, sign, magnitude, infinity, zero;
+
+    static AtomicFloatBits Make(EmitContext& ctx, bool wide) {
+        if (wide) {
+            return {ctx.U64,
+                    ctx.Constant(ctx.U64, u64{0x8000000000000000ull}),
+                    ctx.Constant(ctx.U64, u64{0x7fffffffffffffffull}),
+                    ctx.Constant(ctx.U64, u64{0x7ff0000000000000ull}), ctx.u64_zero_value};
+        }
+        return {ctx.U32[1], ctx.ConstU32(0x80000000u), ctx.ConstU32(0x7fffffffu),
+                ctx.ConstU32(0x7f800000u), ctx.u32_zero_value};
+    }
+
+    Id Magnitude(EmitContext& ctx, Id bits) const {
+        return ctx.OpBitwiseAnd(type, bits, magnitude);
+    }
+
+    Id IsNan(EmitContext& ctx, Id bits) const {
+        return ctx.OpUGreaterThan(ctx.U1[1], Magnitude(ctx, bits), infinity);
+    }
+
+    Id IsZero(EmitContext& ctx, Id bits) const {
+        return ctx.OpIEqual(ctx.U1[1], Magnitude(ctx, bits), zero);
+    }
+
+    Id Key(EmitContext& ctx, Id bits) const {
+        const Id negative = ctx.OpINotEqual(ctx.U1[1], ctx.OpBitwiseAnd(type, bits, sign), zero);
+        return ctx.OpSelect(type, negative, ctx.OpNot(type, bits),
+                            ctx.OpBitwiseXor(type, bits, sign));
+    }
+
+    Id Equal(EmitContext& ctx, Id a, Id b) const {
+        const Id both_zero = ctx.OpLogicalAnd(ctx.U1[1], IsZero(ctx, a), IsZero(ctx, b));
+        const Id same = ctx.OpLogicalOr(ctx.U1[1], ctx.OpIEqual(ctx.U1[1], a, b), both_zero);
+        const Id ordered = ctx.OpLogicalNot(ctx.U1[1],
+            ctx.OpLogicalOr(ctx.U1[1], IsNan(ctx, a), IsNan(ctx, b)));
+        return ctx.OpLogicalAnd(ctx.U1[1], same, ordered);
+    }
+};
+
+static Id FloatCompareAtomicBits(EmitContext& ctx, Id pointer, Id scope, Id semantics,
+                                 Id value, Id compare, bool wide) {
+    const auto bits = AtomicFloatBits::Make(ctx, wide);
+    return AtomicTransform(ctx, bits.type, pointer, scope, semantics, [&](Id old) {
+        return ctx.OpSelect(bits.type, bits.Equal(ctx, old, compare), value, old);
+    });
+}
+
+static Id FloatMinMaxAtomicBits(EmitContext& ctx, Id pointer, Id scope, Id semantics,
+                                Id value, bool is_min) {
+    const auto bits = AtomicFloatBits::Make(ctx, true);
+    const Id key = bits.Key(ctx, value);
+    const Id value_nan = bits.IsNan(ctx, value);
+    return AtomicTransform(ctx, bits.type, pointer, scope, semantics, [&](Id old) {
+        const Id old_key = bits.Key(ctx, old);
+        const Id better = is_min ? ctx.OpULessThan(ctx.U1[1], key, old_key)
+                                 : ctx.OpUGreaterThan(ctx.U1[1], key, old_key);
+        // Preserve the old bits for equal values. Prefer the numeric operand
+        // over a NaN; unlike native arithmetic this never canonicalizes it.
+        const Id use_value = ctx.OpLogicalAnd(ctx.U1[1], ctx.OpLogicalNot(ctx.U1[1], value_nan),
+            ctx.OpLogicalOr(ctx.U1[1], bits.IsNan(ctx, old), better));
+        return ctx.OpSelect(bits.type, use_value, value, old);
+    });
+}
+
+Id EmitSharedAtomicFMinBits64(EmitContext& ctx, Id offset, Id value) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return FloatMinMaxAtomicBits(ctx, ptr, scope, semantics, value, true);
+}
+
+Id EmitSharedAtomicFMaxBits64(EmitContext& ctx, Id offset, Id value) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return FloatMinMaxAtomicBits(ctx, ptr, scope, semantics, value, false);
+}
+
+Id EmitSharedAtomicFCmpSwapBits32(EmitContext& ctx, Id offset, Id value, Id compare) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return FloatCompareAtomicBits(ctx, ptr, scope, semantics, value, compare, false);
+}
+
+Id EmitSharedAtomicFCmpSwapBits64(EmitContext& ctx, Id offset, Id value, Id compare) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return FloatCompareAtomicBits(ctx, ptr, scope, semantics, value, compare, true);
+}
+
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value) {
     return SharedAtomicU32CmpSwap(ctx, offset, value, cmp_value);
 }
@@ -464,6 +558,34 @@ Id EmitBufferAtomicMaskedOr64(EmitContext& ctx, IR::Inst*, u32 handle, Id addres
     return MaskedOrAtomic(ctx, ctx.U64, ptr, scope, semantics, value, mask);
 }
 
+Id EmitBufferAtomicFMinBits64(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                                Id value) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return FloatMinMaxAtomicBits(ctx, ptr, scope, semantics, value, true);
+}
+
+Id EmitBufferAtomicFMaxBits64(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                                Id value) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return FloatMinMaxAtomicBits(ctx, ptr, scope, semantics, value, false);
+}
+
+Id EmitBufferAtomicFCmpSwapBits32(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                                Id value, Id compare) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return FloatCompareAtomicBits(ctx, ptr, scope, semantics, value, compare, false);
+}
+
+Id EmitBufferAtomicFCmpSwapBits64(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                                Id value, Id compare) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return FloatCompareAtomicBits(ctx, ptr, scope, semantics, value, compare, true);
+}
+
 Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
                              Id cmp_value) {
     return BufferAtomicU32CmpSwap(ctx, handle, address, value, cmp_value,
@@ -482,11 +604,8 @@ Id EmitBufferAtomicFCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
     const auto [scope, semantics]{BufferAtomicArgs(ctx)};
     const Id bits{ctx.OpBitcast(ctx.U32[1], value)};
-    const Id result{AtomicTransform(ctx, ctx.U32[1], ptr, scope, semantics, [&](Id old) {
-        const Id old_float{ctx.OpBitcast(ctx.F32[1], old)};
-        const Id equal{ctx.OpFOrdEqual(ctx.U1[1], old_float, cmp_value)};
-        return ctx.OpSelect(ctx.U32[1], equal, bits, old);
-    })};
+    const Id compare_bits{ctx.OpBitcast(ctx.U32[1], cmp_value)};
+    const Id result{FloatCompareAtomicBits(ctx, ptr, scope, semantics, bits, compare_bits, false)};
     return ctx.OpBitcast(ctx.F32[1], result);
 }
 

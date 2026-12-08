@@ -475,6 +475,28 @@ U32U64 IREmitter::SharedAtomicMaskedOr(const U32& address, const U32U64& value,
     }
 }
 
+U64 IREmitter::SharedAtomicFMinBits64(const U32& address, const U64& value, bool is_gds) {
+    return Inst<U64>(Opcode::SharedAtomicFMinBits64, Flags{is_gds}, address, value);
+}
+
+U64 IREmitter::SharedAtomicFMaxBits64(const U32& address, const U64& value, bool is_gds) {
+    return Inst<U64>(Opcode::SharedAtomicFMaxBits64, Flags{is_gds}, address, value);
+}
+
+U32U64 IREmitter::SharedAtomicFCmpSwapBits(const U32& address, const U32U64& value,
+                                          const U32U64& compare, bool is_gds) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicFCmpSwapBits32, Flags{is_gds},
+                            address, value, compare);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicFCmpSwapBits64, Flags{is_gds},
+                            address, value, compare);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
 U32U64 IREmitter::SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                       const U32U64& cmp_value, bool is_gds) {
     switch (value.Type()) {
@@ -778,6 +800,30 @@ Value IREmitter::BufferAtomicMaskedOr(const Value& handle, const Value& address,
     case Type::U64:
         return Inst(Opcode::BufferAtomicMaskedOr64, Flags{info},
                             handle, address, value, mask);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+Value IREmitter::BufferAtomicFMinBits64(const Value& handle, const Value& address,
+                                          const Value& value, BufferInstInfo info) {
+    return Inst(Opcode::BufferAtomicFMinBits64, Flags{info}, handle, address, value);
+}
+
+Value IREmitter::BufferAtomicFMaxBits64(const Value& handle, const Value& address,
+                                          const Value& value, BufferInstInfo info) {
+    return Inst(Opcode::BufferAtomicFMaxBits64, Flags{info}, handle, address, value);
+}
+
+Value IREmitter::BufferAtomicFCmpSwapBits(const Value& handle, const Value& address,
+                                          const Value& value, const Value& compare, BufferInstInfo info) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicFCmpSwapBits32, Flags{info},
+                            handle, address, value, compare);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicFCmpSwapBits64, Flags{info},
+                            handle, address, value, compare);
     default:
         ThrowInvalidType(value.Type());
     }
