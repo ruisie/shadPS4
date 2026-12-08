@@ -1106,6 +1106,7 @@ inline constexpr Word ImageTexelOffset = 1u << 21;
 inline constexpr Word ImageGather = 1u << 22;
 inline constexpr Word ImageDepthCompare = 1u << 23;
 inline constexpr Word ImageShaderLodClamp = 1u << 24;
+inline constexpr Word ImageQueryLod = 1u << 25;
 
 struct Instruction {
     Op op;

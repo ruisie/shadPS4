@@ -1853,16 +1853,20 @@ private:
         const bool gather = (inst.imm & ImageGather) != 0;
         const bool comparison = (inst.imm & ImageDepthCompare) != 0;
         const bool lod_clamp = (inst.imm & ImageShaderLodClamp) != 0;
+        const bool lod_query = (inst.imm & ImageQueryLod) != 0;
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= Mask{ImageShaderLodClamp} * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= Mask{ImageQueryLod} * 2u || (explicit_mip && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
             (lod_clamp && (!sampled || (!implicit_lod && !explicit_gradients))) ||
+            (lod_query && (!sampled || !implicit_lod || (dmask & ~3u) || query || explicit_mip ||
+                           unnormalized || level_zero || explicit_lod || explicit_gradients ||
+                           sample_bias || has_offset || gather || comparison || lod_clamp)) ||
             (gather && (!sampled || unnormalized || std::popcount(dmask) != 1)) ||
             (comparison && (!sampled || unnormalized || (gather && dmask != 1))) ||
             Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
@@ -1960,7 +1964,7 @@ private:
         }
         const bool select_texel_filter = linear_mag != linear_min && !min_lod && max_lod != 0;
         const bool needs_implicit_lod =
-            implicit_lod && ((levels > 1 && mip_filter) || select_texel_filter);
+            implicit_lod && (lod_query || (levels > 1 && mip_filter) || select_texel_filter);
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
@@ -2013,6 +2017,28 @@ private:
                     if (!CubeTexture::FixCoordinates(qx, qy, qz, slices) || qz != z)
                         return Status::UndefinedInput;
                 }
+            }
+            if (lod_query) {
+                const auto raw = QuadLodQ8(wave, coordinate_reg, lane, base_width,
+                                          one_d ? 0u : base_height, volume ? slices : 0);
+                // -8192 is the zero-gradient sentinel of the sampling
+                // profile, not a certified guest-visible log(0) result.
+                if (!raw || *raw == -8192)
+                    return Status::UndefinedInput;
+                const auto biased = *raw + lod_bias;
+                const auto clamped = std::clamp(biased, static_cast<std::int32_t>(min_lod),
+                                                static_cast<std::int32_t>(max_lod));
+                Word level = std::min(static_cast<Word>(clamped), (levels - 1) * 256);
+                if (mip_filter == 0)
+                    level = 0;
+                else if (mip_filter == 1)
+                    level = std::min((level + 128) / 256, levels - 1) * 256;
+                // Q8 values are exactly representable here as binary32.
+                const auto to_bits = [](std::int32_t q) {
+                    return std::bit_cast<Word>(static_cast<float>(q) / 256.f);
+                };
+                values[lane] = {to_bits(static_cast<std::int32_t>(level)), to_bits(biased), 0, 0};
+                continue;
             }
             Word lo_mip = mip, hi_mip = mip, blend = 0;
             bool linear = gather || linear_mag;

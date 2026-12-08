@@ -99,6 +99,7 @@ const uint IMAGE_ARRAY_VIEW = 1u << 18u;
 const uint IMAGE_GATHER = 1u << 22u;
 const uint IMAGE_DEPTH_COMPARE = 1u << 23u;
 const uint IMAGE_SHADER_LOD_CLAMP = 1u << 24u;
+const uint IMAGE_QUERY_LOD = 1u << 25u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -3459,13 +3460,17 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool gather=(imm.x&IMAGE_GATHER)!=0u;
     bool comparison=(imm.x&IMAGE_DEPTH_COMPARE)!=0u;
     bool lod_clamp=(imm.x&IMAGE_SHADER_LOD_CLAMP)!=0u;
+    bool lod_query=(imm.x&IMAGE_QUERY_LOD)!=0u;
     uint output_mask=gather?15u:dmask;
     bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_SHADER_LOD_CLAMP*2u||(explicit_mip&&sampled)||
+    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_QUERY_LOD*2u||(explicit_mip&&sampled)||
        (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)))||
        (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
        (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
        (lod_clamp&&(!sampled||(!implicit_lod&&!explicit_gradients)))||
+       (lod_query&&(!sampled||!implicit_lod||(dmask&~3u)!=0u||query||explicit_mip||
+                   unnormalized||level_zero||explicit_lod||explicit_gradients||
+                   sample_bias||has_offset||gather||comparison||lod_clamp))||
        (gather&&(!sampled||unnormalized||bitCount(dmask)!=1))||
        (comparison&&(!sampled||unnormalized||(gather&&dmask!=1u)))||
        uint(explicit_lod)+uint(implicit_lod)+uint(explicit_gradients)>1u||
@@ -3534,7 +3539,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         seamless_cube=cube&&(s0&(1u<<28u))==0u;
     }
     bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
-    bool needs_implicit_lod=implicit_lod&&((levels>1u&&mip_filter!=0u)||select_texel_filter);
+    bool needs_implicit_lod=implicit_lod&&(lod_query||(levels>1u&&mip_filter!=0u)||select_texel_filter);
     uvec4 values[64];
     for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
         uint x=read_v(base,coordinate_reg,lane);
@@ -3571,6 +3576,19 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                 uint qz=read_v(base,coordinate_reg+2u,i);
                 if(!fix_cube_coordinates(qx,qy,qz,slices)||qz!=z)return UNDEFINED_INPUT;
             }
+        }
+        if (lod_query) {
+            int raw;
+            if (!quad_lod_q8(base, coordinate_reg, lane, bw, one_d ? 0u : bh,
+                             volume ? slices : 0u, valid, raw) || raw == -8192)
+                return UNDEFINED_INPUT;
+            int biased = raw + lod_bias;
+            uint level = min(uint(clamp(biased, int(min_lod), int(max_lod))), (levels - 1u) * 256u);
+            if (mip_filter == 0u) level = 0u;
+            else if (mip_filter == 1u) level = min((level + 128u) / 256u, levels - 1u) * 256u;
+            values[lane] = uvec4(floatBitsToUint(float(level) / 256.0),
+                                  floatBitsToUint(float(biased) / 256.0), 0u, 0u);
+            continue;
         }
         uint lo=mip,hi=mip,blend=0u;
         bool linear=gather||linear_mag;
@@ -6049,7 +6067,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 142u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 143u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

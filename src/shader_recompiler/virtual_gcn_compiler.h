@@ -3627,6 +3627,26 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   payload | (image.da ? ImageArrayView : 0u) | (has_mip ? ImageMipOperand : 0u)};
             break;
         }
+        case Opcode::IMAGE_GET_LOD: {
+            const auto& image = inst.control.mimg;
+            const Word sharp = inst.src[2].code * 4;
+            const Word sampler = inst.src[3].code * 4;
+            // Implicit derivatives require a fragment quad. The raw and
+            // clamped outputs occupy channels Y and X, respectively.
+            if (!allow_interpolation || !Vector(dst) || !Vector(a) ||
+                !Scalar(inst.src[2]) || !Scalar(inst.src[3]) ||
+                sharp > ScalarRegisters - 8 || sampler > ScalarRegisters - 4 ||
+                !image.dmask || (image.dmask & ~3u) || image.unrm ||
+                dst.code > VectorRegisters - std::popcount(Word(image.dmask)) ||
+                a.code > VectorRegisters - (image.da ? 3u : 2u) ||
+                image.r128 || image.tfe || image.lwe || image.glc || image.slc)
+                return bad();
+            result.image_mask |= 1u << (sharp / 4);
+            op = {Op::ImageLoad2D, dst.code, a.code, sharp,
+                  Mask{image.dmask} | 16u | 65536u | ImageQueryLod |
+                      (image.da ? ImageArrayView : 0u) | (Mask{sampler} << 8)};
+            break;
+        }
         case Opcode::IMAGE_GET_RESINFO: {
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;

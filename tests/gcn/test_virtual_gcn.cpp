@@ -2749,3 +2749,66 @@ TEST(VirtualGcn, Binary64ReciprocalClampAndRsqrtDecodeAndUpperLanes) {
         }
     }
 }
+
+TEST(VirtualGcn, ImageQueryLodPreservesClampedAndRawResultsAcrossUpperQuad) {
+    using namespace Shader::Gcn;
+    for (Word dmask : {1u, 2u, 3u}) {
+        const u32 raw[] = {0xf0000000u | (96u << 18) | (dmask << 8),
+                           0x00400800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        auto decoded = std::array{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode, Opcode::IMAGE_GET_LOD);
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, false));
+        const auto program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        EXPECT_EQ(program.code[0].op, Op::ImageLoad2D);
+        EXPECT_EQ(program.code[0].imm, dmask | 16u | 65536u | ImageQueryLod | (8u << 8));
+        for (bool linear : {false, true}) {
+            for (Word gradient : {0x3e800000u, 0x3f800000u, 0u}) {
+                WorkgroupState group(64, 0);
+                auto& wave = group.Waves()[0];
+                wave.exec = LaneBit(0) | LaneBit(32);
+                for (Word reg = 0; reg < 8; ++reg)
+                    wave.SetScalar(reg, reg + 1);
+                wave.SetScalar(8, 0);
+                wave.SetScalar(9, 256u << 12);
+                wave.SetScalar(10, ((linear ? 2u : 1u) << 26) | 128u);
+                wave.SetScalar(11, 0);
+                for (Word first : {0u, 32u}) {
+                    for (Word i = 0; i < 4; ++i) {
+                        wave.SetVector(0, first + i, (i & 1) ? gradient : 0u);
+                        wave.SetVector(1, first + i, 0);
+                        wave.SetVector(8, first + i, 0xdeadbeefu);
+                        wave.SetVector(9, first + i, 0xcafebabeu);
+                    }
+                }
+                Word data[] = {2, 1, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0};
+                RawBufferView bindings[] = {
+                    {{1, 2, 3, 4}, data, 0, ResourceKind::ImageLow},
+                    {{5, 6, 7, 8}, data, 4, ResourceKind::ImageHigh},
+                };
+                const auto status = group.Run(program.code, 8, std::span{bindings});
+                if (!gradient) {
+                    EXPECT_EQ(status, Status::UndefinedInput);
+                    EXPECT_EQ(wave.vgpr[8][0], 0xdeadbeefu);
+                    EXPECT_EQ(wave.vgpr[8][32], 0xdeadbeefu);
+                    continue;
+                }
+                ASSERT_EQ(status, Status::Halted);
+                const Word clamped = gradient == 0x3e800000u ? 0u : 0x3f800000u;
+                const Word raw_lod = gradient == 0x3e800000u ? 0xbf000000u : 0x3fc00000u;
+                for (Word lane : {0u, 32u}) {
+                    Word dest = 8;
+                    if (dmask & 1) EXPECT_EQ(wave.vgpr[dest++][lane], clamped);
+                    if (dmask & 2) EXPECT_EQ(wave.vgpr[dest++][lane], raw_lod);
+                }
+            }
+        }
+        decoded[0].control.mimg.dmask = 4;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+        decoded[0].control.mimg.dmask = dmask;
+        decoded[0].control.mimg.unrm = 1;
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, true));
+    }
+}

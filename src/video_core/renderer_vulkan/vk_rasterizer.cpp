@@ -1242,6 +1242,8 @@ struct VirtualStorageImage {
             const auto sampling = VirtualSampledImage::Describe(descriptor);
             if (!sampling || !sampling->Accepts(inst))
                 return false;
+            if (inst.imm & V::ImageQueryLod)
+                return true;
             for (u32 c = 0; c < components; ++c) {
                 if ((inst.imm & (1u << c)) &&
                     ((sampling->swizzle >> (4u * c)) & 15u) != 4u + c)
