@@ -2410,6 +2410,16 @@ Value IREmitter::ImageGradient(const Value& handle, const Value& coords,
                 offset, lod_clamp);
 }
 
+Value IREmitter::ImageReadPackedRaw(const Value& handle, const Value& coords,
+                                    const U32& control, TextureInstInfo info) {
+    return Inst(Opcode::ImageReadPackedRaw, Flags{info}, handle, coords, control);
+}
+
+void IREmitter::ImageWritePackedRaw(const Value& handle, const Value& coords, const Value& words,
+                                   const U32& control, TextureInstInfo info) {
+    Inst(Opcode::ImageWritePackedRaw, Flags{info}, handle, coords, words, control);
+}
+
 Value IREmitter::ImageRead(const Value& handle, const Value& coords, const U32& lod,
                            const U32& multisampling, TextureInstInfo info) {
     return Inst(Opcode::ImageRead, Flags{info}, handle, coords, lod, multisampling);

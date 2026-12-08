@@ -151,6 +151,18 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
 
         // MIMG
         // Image load operations
+    case Opcode::IMAGE_LOAD_PCK:
+        return IMAGE_PACKED(false, false, false, inst);
+    case Opcode::IMAGE_LOAD_PCK_SGN:
+        return IMAGE_PACKED(false, false, true, inst);
+    case Opcode::IMAGE_LOAD_MIP_PCK:
+        return IMAGE_PACKED(false, true, false, inst);
+    case Opcode::IMAGE_LOAD_MIP_PCK_SGN:
+        return IMAGE_PACKED(false, true, true, inst);
+    case Opcode::IMAGE_STORE_PCK:
+        return IMAGE_PACKED(true, false, false, inst);
+    case Opcode::IMAGE_STORE_MIP_PCK:
+        return IMAGE_PACKED(true, true, false, inst);
     case Opcode::IMAGE_LOAD:
         return IMAGE_LOAD(false, inst);
     case Opcode::IMAGE_LOAD_MIP:
@@ -507,6 +519,48 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
 
 // Image Memory
 // MIMG
+
+void Translator::IMAGE_PACKED(bool store, bool mip, bool sign, const GcnInst& inst) {
+    const auto& mimg = inst.control.mimg;
+    const u32 mask = mimg.dmask;
+    // As with virtual replay, reject status-return and unusual coherence
+    // forms until their packed-result register ABI is established.
+    if (!mask || mimg.r128 || mimg.tfe || mimg.lwe || mimg.glc || mimg.slc ||
+        inst.src[0].code > 252 || inst.src[2].code * 4 > 120 ||
+        inst.dst[0].code + std::popcount(mask) > 256) {
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return;
+    }
+
+    IR::VectorReg addr{inst.src[0].code};
+    IR::VectorReg data{inst.dst[0].code};
+    const IR::ScalarReg sharp{inst.src[2].code * 4};
+    const auto low = ir.CompositeConstruct(ir.GetScalarReg(sharp), ir.GetScalarReg(sharp + 1),
+                                           ir.GetScalarReg(sharp + 2), ir.GetScalarReg(sharp + 3));
+    const auto high = ir.CompositeConstruct(ir.GetScalarReg(sharp + 4), ir.GetScalarReg(sharp + 5),
+                                            ir.GetScalarReg(sharp + 6), ir.GetScalarReg(sharp + 7));
+    const auto handle = ir.ImageHandle(low, high);
+    const auto body = ir.CompositeConstruct(ir.GetVectorReg(addr), ir.GetVectorReg(addr + 1),
+                                            ir.GetVectorReg(addr + 2), ir.GetVectorReg(addr + 3));
+    IR::TextureInstInfo flags{};
+    flags.has_lod.Assign(mip);
+    flags.is_array.Assign(mimg.da);
+    const auto control = ir.Imm32(mask | (sign ? 16u : 0u));
+    if (store) {
+        std::array<IR::U32, 4> words{};
+        for (u32 c = 0; c < 4; ++c)
+            words[c] = (mask & (1u << c)) ? ir.GetVectorReg(data++) : ir.Imm32(0u);
+        ir.ImageWritePackedRaw(handle, body,
+                               ir.CompositeConstruct(words[0], words[1], words[2], words[3]),
+                               control, flags);
+    } else {
+        const auto words = ir.ImageReadPackedRaw(handle, body, control, flags);
+        for (u32 c = 0; c < 4; ++c)
+            if (mask & (1u << c))
+                ir.SetVectorReg(data++, IR::U32{ir.CompositeExtract(words, c)});
+    }
+}
 
 void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;

@@ -199,6 +199,8 @@ inline bool IsImageAtomicInstruction(const IR::Inst& inst) {
 
 inline bool IsImageInstruction(const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
+    case IR::Opcode::ImageReadPackedRaw:
+    case IR::Opcode::ImageWritePackedRaw:
     case IR::Opcode::ImageRead:
     case IR::Opcode::ImageWrite:
     case IR::Opcode::ImageQueryDimensions:

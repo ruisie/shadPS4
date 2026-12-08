@@ -453,6 +453,10 @@ public:
                                       const Value& derivatives_dx, const Value& derivatives_dy,
                                       const Value& offset, const F32& lod_clamp,
                                       TextureInstInfo info);
+    [[nodiscard]] Value ImageReadPackedRaw(const Value& handle, const Value& coords,
+                                           const U32& control, TextureInstInfo info);
+    void ImageWritePackedRaw(const Value& handle, const Value& coords, const Value& words,
+                             const U32& control, TextureInstInfo info);
     [[nodiscard]] Value ImageRead(const Value& handle, const Value& coords, const U32& lod,
                                   const U32& multisampling, TextureInstInfo info);
     void ImageWrite(const Value& handle, const Value& coords, const U32& lod,

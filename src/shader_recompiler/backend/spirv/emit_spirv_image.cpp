@@ -346,6 +346,14 @@ Id EmitImageGradientDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
                                    ctx.f32_zero_value, ctx.f32_zero_value);
 }
 
+Id EmitImageReadPackedRaw(EmitContext&, IR::Inst*, Id, Id, Id) {
+    UNREACHABLE_MSG("Unpatched packed image read");
+}
+
+void EmitImageWritePackedRaw(EmitContext&, IR::Inst*, Id, Id, Id, Id) {
+    UNREACHABLE_MSG("Unpatched packed image write");
+}
+
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod, Id ms) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id color_type = texture.data_types->Get(4);

@@ -255,6 +255,103 @@ void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors
     inst.SetArg(0, ir.Imm32(buffer_binding));
 }
 
+// Native packed lowering is admitted only for plain integer components.
+// Their typed Vulkan read/write is reversible without normalized/float
+// rounding. Other formats can still use the physical virtual codec.
+struct NativePackedImageLayout {
+    u32 bits;
+    u32 components;
+    bool signed_components;
+
+    u32 Bytes() const { return bits * components / 8; }
+    u32 Words() const { return (Bytes() + 3) / 4; }
+    u32 Mask() const { return (1u << Words()) - 1u; }
+
+    static std::optional<NativePackedImageLayout> Describe(const AmdGpu::Image& image) {
+        const auto number = image.GetNumberFmt();
+        if (number != AmdGpu::NumberFormat::Uint && number != AmdGpu::NumberFormat::Sint)
+            return std::nullopt;
+        using D = AmdGpu::DataFormat;
+        u32 bits = 0, count = 0;
+        switch (image.GetDataFmt()) {
+        case D::Format8: bits = 8; count = 1; break;
+        case D::Format8_8: bits = 8; count = 2; break;
+        case D::Format8_8_8_8: bits = 8; count = 4; break;
+        case D::Format16: bits = 16; count = 1; break;
+        case D::Format16_16: bits = 16; count = 2; break;
+        case D::Format16_16_16_16: bits = 16; count = 4; break;
+        case D::Format32: bits = 32; count = 1; break;
+        case D::Format32_32: bits = 32; count = 2; break;
+        case D::Format32_32_32_32: bits = 32; count = 4; break;
+        default: return std::nullopt;
+        }
+        if (image.GetNumberConversion() != AmdGpu::NumberConversion::None ||
+            image.GetDataFmt() != AmdGpu::DataFormat(image.data_format) ||
+            image.compression_en || image.interlaced || image.color_transform)
+            return std::nullopt;
+        const auto selection = image.DstSelect();
+        for (u32 c = 0; c < count; ++c)
+            if (selection.Get(c) != AmdGpu::Channel(c))
+                return std::nullopt;
+        return NativePackedImageLayout{bits, count, number == AmdGpu::NumberFormat::Sint};
+    }
+
+    bool Accepts(u32 control, bool store) const {
+        const u32 mask = control & 15u;
+        return mask && !(mask & ~Mask()) && control < 32u &&
+               (!store || (control == Mask()));
+    }
+
+    // Pack low-width typed components into successive physical dwords.
+    // Truncate signed components before shifting, irrespective of _SGN.
+    IR::Value Pack(IR::IREmitter& ir, const IR::Value& texel, bool sign) const {
+        std::array<IR::U32, 4> words{ir.Imm32(0u), ir.Imm32(0u),
+                                     ir.Imm32(0u), ir.Imm32(0u)};
+        for (u32 c = 0; c < components; ++c) {
+            auto component = ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(texel, c)});
+            const u32 at = c * bits;
+            if (bits == 32) {
+                words[at / 32] = component;
+            } else {
+                component = ir.BitFieldExtract(component, ir.Imm32(0u), ir.Imm32(bits), false);
+                words[at / 32] = IR::U32{ir.BitFieldInsert(words[at / 32], component,
+                                                           ir.Imm32(at % 32), ir.Imm32(bits))};
+            }
+        }
+        if (sign && Bytes() < 4)
+            words[0] = ir.BitFieldExtract(words[0], ir.Imm32(0u), ir.Imm32(Bytes() * 8), true);
+        return ir.CompositeConstruct(words[0], words[1], words[2], words[3]);
+    }
+
+    // Recover each physical component, including signed narrow fields,
+    // before the normal integer storage-image emitter consumes the vec4.
+    IR::Value Unpack(IR::IREmitter& ir, const IR::Value& words) const {
+        std::array<IR::F32, 4> texel{ir.Imm32(0.f), ir.Imm32(0.f),
+                                      ir.Imm32(0.f), ir.BitCast<IR::F32>(ir.Imm32(1u))};
+        for (u32 c = 0; c < components; ++c) {
+            const u32 at = c * bits;
+            auto component = IR::U32{ir.CompositeExtract(words, at / 32)};
+            if (bits < 32)
+                component = ir.BitFieldExtract(component, ir.Imm32(at % 32), ir.Imm32(bits),
+                                               signed_components);
+            texel[c] = ir.BitCast<IR::F32>(component);
+        }
+        return ir.CompositeConstruct(texel[0], texel[1], texel[2], texel[3]);
+    }
+};
+
+bool IsPackedImageInstruction(const IR::Inst& inst) {
+    return inst.GetOpcode() == IR::Opcode::ImageReadPackedRaw ||
+           inst.GetOpcode() == IR::Opcode::ImageWritePackedRaw;
+}
+
+void RejectPackedImage(Info& info) {
+    LOG_ERROR(Render_Recompiler, "Packed image view requires virtual execution at shader {:#x}",
+              info.pgm_hash);
+    info.translation_failed = true;
+    info.requires_virtual_execution = true;
+}
+
 void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
                      const Profile& profile) {
     IR::Inst& inst = *resource.user;
@@ -262,7 +359,8 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
     // Read image sharp.
     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
     const bool is_atomic = IsImageAtomicInstruction(inst);
-    const bool is_written = inst.GetOpcode() == IR::Opcode::ImageWrite || is_atomic;
+    const bool packed_store = inst.GetOpcode() == IR::Opcode::ImageWritePackedRaw;
+    const bool is_written = inst.GetOpcode() == IR::Opcode::ImageWrite || packed_store || is_atomic;
     // ImageRead with !is_written gets emitted as OpImageFetch with LOD operand, doesn't
     // need fallback (TODO is this 100% true?)
     const bool needs_mip_storage_fallback =
@@ -282,6 +380,18 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     auto image = image_res.GetSharp(info);
     ASSERT(image.GetType() != AmdGpu::ImageType::Invalid);
+
+    if (IsPackedImageInstruction(inst)) {
+        const auto layout = NativePackedImageLayout::Describe(image);
+        const auto type = image.GetViewType(image_res.is_array);
+        const auto control = inst.Arg(packed_store ? 3 : 2);
+        if (!layout || !control.IsImmediate() || !layout->Accepts(control.U32(), packed_store) ||
+            type == AmdGpu::ImageType::Cube || type == AmdGpu::ImageType::Color2DMsaa ||
+            type == AmdGpu::ImageType::Color2DMsaaArray) {
+            RejectPackedImage(info);
+            return;
+        }
+    }
 
     if (is_atomic) {
         // Vulkan integer CAS requires the image sampled type to match the
@@ -961,7 +1071,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     inst.ReplaceUsesWith(converted);
 }
 
-void PatchImageArgs(IR::Inst& inst, Info& info) {
+void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
     // Nothing to patch for dimension query.
     if (inst.GetOpcode() == IR::Opcode::ImageQueryDimensions) {
         return;
@@ -1074,6 +1184,28 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
 
     const auto is_storage = image_res.is_written;
     const bool is_integer = AmdGpu::IsInteger(image.GetNumberFmt());
+    if (IsPackedImageInstruction(inst)) {
+        const auto layout = NativePackedImageLayout::Describe(image);
+        const bool store = inst.GetOpcode() == IR::Opcode::ImageWritePackedRaw;
+        // Do not let a merged floating atomic or incompatible sampled view
+        // silently change the packed interpretation. Storage read with LOD
+        // needs the extension in the existing SPIR-V image backend.
+        if (!layout || image_res.atomic_uint_view ||
+            (!store && is_storage && inst_info.has_lod && !profile.supports_image_load_store_lod)) {
+            RejectPackedImage(info);
+            return;
+        }
+        if (store) {
+            const auto value = layout->Unpack(ir, inst.Arg(2));
+            ir.ImageWrite(image_handle, coords, lod, ms, value, inst_info);
+            inst.Invalidate();
+        } else {
+            const auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info);
+            const bool sign = (inst.Arg(2).U32() & 16u) != 0;
+            inst.ReplaceUsesWith(layout->Pack(ir, texel, sign));
+        }
+        return;
+    }
     if (inst.GetOpcode() == IR::Opcode::ImageRead) {
         const auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info);
         auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
@@ -1122,7 +1254,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         if (IsBufferInstruction(inst)) {
             PatchBufferArgs(inst, info);
         } else if (IsImageInstruction(inst)) {
-            PatchImageArgs(inst, info);
+            PatchImageArgs(inst, info, profile);
         } else if (IsDataRingInstruction(inst)) {
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }

@@ -374,6 +374,7 @@ public:
 
     // Image Memory
     // MIMG
+    void IMAGE_PACKED(bool store, bool mip, bool sign, const GcnInst& inst);
     void IMAGE_LOAD(bool has_mip, const GcnInst& inst);
     void IMAGE_STORE(bool has_mip, const GcnInst& inst);
     void IMAGE_GET_RESINFO(const GcnInst& inst);
