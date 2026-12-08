@@ -434,6 +434,8 @@ public:
     [[nodiscard]] Value ImageQueryDimension(const Value& handle, const U32& lod,
                                             const U1& skip_mips, TextureInstInfo info);
 
+    [[nodiscard]] Value ImageQueryLodRaw(const Value& image, const Value& sampler,
+                                          const Value& body, TextureInstInfo info);
     [[nodiscard]] Value ImageQueryLod(const Value& handle, const Value& coords,
                                       TextureInstInfo info);
     [[nodiscard]] Value ImageGather(const Value& handle, const Value& coords, const Value& offset,

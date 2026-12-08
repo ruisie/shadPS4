@@ -364,7 +364,8 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
 
     MarkReadConstBufferSharpSources(tsharp);
 
-    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw) {
+    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw &&
+        inst.GetOpcode() != IR::Opcode::ImageQueryLodRaw) {
         return;
     }
 

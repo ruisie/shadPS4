@@ -2377,6 +2377,11 @@ Value IREmitter::ImageQueryDimension(const Value& handle, const IR::U32& lod,
     return Inst(Opcode::ImageQueryDimensions, Flags{info}, handle, lod, skip_mips);
 }
 
+Value IREmitter::ImageQueryLodRaw(const Value& image, const Value& sampler,
+                                   const Value& body, TextureInstInfo info) {
+    return Inst(Opcode::ImageQueryLodRaw, Flags{info}, image, sampler, body);
+}
+
 Value IREmitter::ImageQueryLod(const Value& handle, const Value& coords, TextureInstInfo info) {
     return Inst(Opcode::ImageQueryLod, Flags{info}, handle, coords);
 }

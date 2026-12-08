@@ -201,6 +201,7 @@ inline bool IsImageInstruction(const IR::Inst& inst) {
     case IR::Opcode::ImageRead:
     case IR::Opcode::ImageWrite:
     case IR::Opcode::ImageQueryDimensions:
+    case IR::Opcode::ImageQueryLodRaw:
     case IR::Opcode::ImageQueryLod:
     case IR::Opcode::ImageSampleRaw:
         return true;

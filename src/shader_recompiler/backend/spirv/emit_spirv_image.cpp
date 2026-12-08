@@ -278,12 +278,28 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     }
 }
 
+Id EmitImageQueryLodRaw(EmitContext&, IR::Inst*, Id, Id, Id) {
+    UNREACHABLE_MSG("Unpatched image LOD query");
+}
+
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-    const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+    // The resource pass has removed array layers. Pad emulated 1D
+    // textures to 2D without reintroducing the layer coordinate.
+    Id fixed_coords = coords;
+    if (texture.view_type == AmdGpu::ImageType::Color1D ||
+        texture.view_type == AmdGpu::ImageType::Color1DArray) {
+        fixed_coords = ctx.OpCompositeConstruct(ctx.F32[2], coords, ctx.f32_zero_value);
+    } else if (texture.view_type == AmdGpu::ImageType::Cube) {
+        const Id one = ctx.ConstF32(1.0f);
+        const Id x = ctx.OpCompositeExtract(ctx.F32[1], coords, 0u);
+        const Id y = ctx.OpCompositeExtract(ctx.F32[1], coords, 1u);
+        fixed_coords = ctx.OpCompositeConstruct(ctx.F32[2],
+            ctx.OpFSub(ctx.F32[1], x, one), ctx.OpFSub(ctx.F32[1], y, one));
+    }
     return ctx.OpImageQueryLod(ctx.F32[2], sampled_image, fixed_coords);
 }
 

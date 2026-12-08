@@ -328,8 +328,10 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
             inst.ReplaceUsesWith(ir.CompositeConstruct(fmaskx, fmasky));
             return;
         }
+        case IR::Opcode::ImageQueryLodRaw:
         case IR::Opcode::ImageQueryLod:
-            inst.ReplaceUsesWith(ir.Imm32(1));
+            // FMask has no mip hierarchy. Keep the two-component result type.
+            inst.ReplaceUsesWith(ir.CompositeConstruct(ir.Imm32(0.0f), ir.Imm32(0.0f)));
             return;
         case IR::Opcode::ImageQueryDimensions: {
             IR::Value dims = ir.CompositeConstruct(ir.Imm32(static_cast<u32>(image.width)),  // x
@@ -352,7 +354,8 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
 
-    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+    if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw ||
+        inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
         auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
         const u32 sampler_binding = descriptors.Add(SamplerResource{
             .sharp_fetch = ConstructSharpFetch<AmdGpu::Sampler>(resource.sharps[1]),
@@ -945,6 +948,35 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     auto inst_info = inst.Flags<IR::TextureInstInfo>();
     const auto view_type = image.GetViewType(image_res.is_array);
+
+    if (inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
+        // Array layer is not part of OpImageQueryLod's coordinate. The
+        // backend also represents cube images as 2D arrays, so omit face.
+        auto* body = inst.Arg(2).Inst();
+        IR::Value coords;
+        switch (view_type) {
+        case AmdGpu::ImageType::Color1D:
+        case AmdGpu::ImageType::Color1DArray:
+            coords = body->Arg(0);
+            break;
+        case AmdGpu::ImageType::Color2D:
+        case AmdGpu::ImageType::Color2DArray:
+        case AmdGpu::ImageType::Cube:
+            coords = ir.CompositeConstruct(body->Arg(0), body->Arg(1));
+            break;
+        case AmdGpu::ImageType::Color3D:
+            coords = ir.CompositeConstruct(body->Arg(0), body->Arg(1), body->Arg(2));
+            break;
+        case AmdGpu::ImageType::Color2DMsaa:
+        case AmdGpu::ImageType::Color2DMsaaArray:
+            inst.ReplaceUsesWith(ir.CompositeConstruct(ir.Imm32(0.0f), ir.Imm32(0.0f)));
+            return;
+        default:
+            UNREACHABLE_MSG("Unknown query LOD image type {}", view_type);
+        }
+        inst.ReplaceUsesWith(ir.ImageQueryLod(image_handle, coords, inst_info));
+        return;
+    }
 
     // Now that we know the image type, adjust texture coordinate vector.
     IR::Inst* body = inst.Arg(1).Inst();
