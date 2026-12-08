@@ -1249,8 +1249,8 @@ struct VirtualStorageImage {
             }
             return true;
         }
-        const auto fn = static_cast<V::AtomicFunction>(inst.imm & 15u);
-        if (V::FloatAtomic(fn))
+        const auto fn = V::DecodeBufferImageAtomic(static_cast<u32>(inst.imm & 15u));
+        if (V::FloatAtomic(fn) || fn == V::AtomicFunction::CmpSwapF)
             return desc.info.pixel_format == vk::Format::eR32Sfloat;
         if (fn == V::AtomicFunction::MinS || fn == V::AtomicFunction::MaxS)
             return desc.info.pixel_format == vk::Format::eR32Sint;

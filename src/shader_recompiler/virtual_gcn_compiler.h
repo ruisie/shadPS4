@@ -1941,7 +1941,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_CMPST_B64:
         case Opcode::DS_CMPST_RTN_B64:
         case Opcode::DS_WRXCHG_RTN_B32:
-        case Opcode::DS_WRXCHG_RTN_B64: {
+        case Opcode::DS_WRXCHG_RTN_B64:
+        case Opcode::DS_MSKOR_B32:
+        case Opcode::DS_MSKOR_RTN_B32:
+        case Opcode::DS_MSKOR_B64:
+        case Opcode::DS_MSKOR_RTN_B64:
+        case Opcode::DS_CMPST_F32:
+        case Opcode::DS_CMPST_RTN_F32:
+        case Opcode::DS_CMPST_F64:
+        case Opcode::DS_CMPST_RTN_F64: {
             bool wide = false, rtn = false;
             Word kind = 2;
             AtomicFunction fn{};
@@ -2233,6 +2241,46 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 rtn = true;
                 fn = AtomicFunction::CmpSwap;
                 break;
+            case Opcode::DS_MSKOR_B32:
+                wide = false;
+                rtn = false;
+                fn = AtomicFunction::MaskedOr;
+                break;
+            case Opcode::DS_MSKOR_RTN_B32:
+                wide = false;
+                rtn = true;
+                fn = AtomicFunction::MaskedOr;
+                break;
+            case Opcode::DS_MSKOR_B64:
+                wide = true;
+                rtn = false;
+                fn = AtomicFunction::MaskedOr;
+                break;
+            case Opcode::DS_MSKOR_RTN_B64:
+                wide = true;
+                rtn = true;
+                fn = AtomicFunction::MaskedOr;
+                break;
+            case Opcode::DS_CMPST_F32:
+                wide = false;
+                rtn = false;
+                fn = AtomicFunction::CmpSwapF;
+                break;
+            case Opcode::DS_CMPST_RTN_F32:
+                wide = false;
+                rtn = true;
+                fn = AtomicFunction::CmpSwapF;
+                break;
+            case Opcode::DS_CMPST_F64:
+                wide = true;
+                rtn = false;
+                fn = AtomicFunction::CmpSwapF;
+                break;
+            case Opcode::DS_CMPST_RTN_F64:
+                wide = true;
+                rtn = true;
+                fn = AtomicFunction::CmpSwapF;
+                break;
             case Opcode::DS_WRXCHG_RTN_B32:
                 wide = false;
                 rtn = true;
@@ -2247,7 +2295,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             }
             const bool read = kind == 0;
-            const bool cmp = kind == 2 && fn == AtomicFunction::CmpSwap;
+            const bool cmp = kind == 2 && AtomicTwoOperand(fn);
             const auto& value = cmp ? inst.src[2] : b;
             const Word width = wide ? 2u : 1u;
             if (!Vector(a) ||
@@ -2262,18 +2310,19 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 result.writes_gds |= !read;
                 const Word flags = offset | (read ? 0u : GdsWrite) |
                                    (kind == 2 ? GdsAtomic | (rtn ? GdsReturn : 0u) |
-                                                    (static_cast<Word>(fn) << GdsFunctionShift) |
+                                                    (EncodeDataShareAtomic(fn) << GdsFunctionShift) |
                                                     (cmp ? Word{b.code} << GdsCompareShift : 0u)
                                               : 0u);
                 op = {wide ? Op::GdsAccess64 : Op::GdsAccess32, read || rtn ? dst.code : 0u,
-                      a.code, read ? 0u : value.code, flags};
+                      a.code, read ? 0u : value.code,
+                      flags | (Mask{DataShareAtomicExtension(fn)} << 32)};
                 break;
             }
             const Word flags = offset | (Word{wide} << 16) | (kind << 17) | (Word{rtn} << 19) |
-                               (kind == 2 ? (static_cast<Word>(fn) << 20) : 0u) |
+                               (kind == 2 ? (EncodeDataShareAtomic(fn) << 20) : 0u) |
                                (cmp ? Word{b.code} << 24 : 0u);
             op = {Op::LdsWideAccess, read || rtn ? dst.code : 0u, a.code, read ? 0u : value.code,
-                  flags};
+                  flags | (Mask{DataShareAtomicExtension(fn)} << 32)};
             break;
         }
         case Opcode::V_QSAD_PK_U16_U8:
@@ -3480,6 +3529,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_STORE_MIP:
         case Opcode::IMAGE_ATOMIC_SWAP:
         case Opcode::IMAGE_ATOMIC_CMPSWAP:
+        case Opcode::IMAGE_ATOMIC_FCMPSWAP:
         case Opcode::IMAGE_ATOMIC_ADD:
         case Opcode::IMAGE_ATOMIC_SUB:
         case Opcode::IMAGE_ATOMIC_SMIN:
@@ -3497,7 +3547,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool atomic = inst.opcode != Opcode::IMAGE_STORE && !has_mip;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
-            const Word count = atomic ? (inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ? 2 : 1)
+            const Word count = atomic ? ((inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ||
+                                          inst.opcode == Opcode::IMAGE_ATOMIC_FCMPSWAP) ? 2 : 1)
                                       : std::popcount(Word(image.dmask));
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (1 + Word(image.da) + Word(has_mip)) ||
@@ -3518,6 +3569,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             case Opcode::IMAGE_ATOMIC_CMPSWAP:
                 fn = AtomicFunction::CmpSwap;
+                break;
+            case Opcode::IMAGE_ATOMIC_FCMPSWAP:
+                fn = AtomicFunction::CmpSwapF;
                 break;
             case Opcode::IMAGE_ATOMIC_ADD:
                 fn = AtomicFunction::Add;
@@ -3561,7 +3615,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             default:
                 return bad();
             }
-            const Word payload = atomic ? (static_cast<Word>(fn) | (image.glc ? 16u : 0u))
+            const Word payload = atomic ? (EncodeBufferImageAtomic(fn) | (image.glc ? 16u : 0u))
                                         : Word(image.dmask);
             op = {atomic ? Op::ImageAtomic2D : Op::ImageStore2D, dst.code, a.code, sharp,
                   payload | (image.da ? ImageArrayView : 0u) | (has_mip ? ImageMipOperand : 0u)};
@@ -3799,6 +3853,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::BUFFER_STORE_DWORD:
         case Opcode::BUFFER_ATOMIC_SWAP:
         case Opcode::BUFFER_ATOMIC_CMPSWAP:
+        case Opcode::BUFFER_ATOMIC_FCMPSWAP:
         case Opcode::BUFFER_ATOMIC_ADD:
         case Opcode::BUFFER_ATOMIC_SUB:
         case Opcode::BUFFER_ATOMIC_SMIN:
@@ -3826,6 +3881,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::BUFFER_ATOMIC_INC_X2:
         case Opcode::BUFFER_ATOMIC_DEC_X2:
         case Opcode::BUFFER_ATOMIC_FMIN_X2:
+        case Opcode::BUFFER_ATOMIC_FCMPSWAP_X2:
         case Opcode::BUFFER_ATOMIC_FMAX_X2: {
             const auto& buf = inst.control.mubuf;
             const auto soffset = Immediate(inst.src[3]);
@@ -3837,6 +3893,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool wide = (inst.opcode >= Opcode::BUFFER_ATOMIC_SWAP_X2 &&
                                inst.opcode <= Opcode::BUFFER_ATOMIC_DEC_X2) ||
                               inst.opcode == Opcode::BUFFER_ATOMIC_FMIN_X2 ||
+                              inst.opcode == Opcode::BUFFER_ATOMIC_FCMPSWAP_X2 ||
                               inst.opcode == Opcode::BUFFER_ATOMIC_FMAX_X2;
             if (offchip && sharp == offchip->descriptor_sgpr) {
                 const bool store = inst.opcode == Opcode::BUFFER_STORE_DWORD;
@@ -3943,6 +4000,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
                     fn = AtomicFunction::CmpSwap;
                     break;
+                case Opcode::BUFFER_ATOMIC_FCMPSWAP:
+                case Opcode::BUFFER_ATOMIC_FCMPSWAP_X2:
+                    fn = AtomicFunction::CmpSwapF;
+                    break;
                 case Opcode::BUFFER_ATOMIC_ADD:
                 case Opcode::BUFFER_ATOMIC_ADD_X2:
                     fn = AtomicFunction::Add;
@@ -3998,10 +4059,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 default:
                     return bad();
                 }
-                const Word operands = (wide ? 2u : 1u) * (fn == AtomicFunction::CmpSwap ? 2u : 1u);
+                const Word operands = (wide ? 2u : 1u) * (AtomicTwoOperand(fn) ? 2u : 1u);
                 if (b.code > VectorRegisters - operands)
                     return bad();
-                flags |= (static_cast<Mask>(fn) << 13) | (buf.glc ? 1u << 17 : 0u);
+                flags |= (Mask{EncodeBufferImageAtomic(fn)} << 13) | (buf.glc ? 1u << 17 : 0u);
             }
             op = {wide    ? Op::BufferAtomic64
                   : atomic ? Op::BufferAtomic32

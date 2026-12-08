@@ -2598,3 +2598,86 @@ TEST(VirtualGcn, ExplicitGradientShaderLodClampSelectsTrailingMinimum) {
         }
     }
 }
+
+TEST(VirtualGcn, MaskedOrAndFloatCompareAtomicAreDistinctFromIntegerCompare) {
+    EXPECT_EQ(AtomicValue(AtomicFunction::MaskedOr, 0xf0u, 0x81u, 0xf0u), 0x81u);
+    EXPECT_EQ(AtomicValue64(AtomicFunction::MaskedOr, 0xffff0000ffff0000ull,
+                           0x100000002ull, 0xffff000000000000ull), 0x1ffff0002ull);
+    EXPECT_EQ(AtomicValue(AtomicFunction::CmpSwapF, 0x80000000u, 0x3f800000u, 0), 0x3f800000u);
+    EXPECT_EQ(AtomicValue(AtomicFunction::CmpSwap, 0x80000000u, 0x3f800000u, 0), 0x80000000u);
+    EXPECT_EQ(AtomicValue64(AtomicFunction::CmpSwapF, 0x8000000000000000ull,
+                           0x3ff0000000000000ull, 0), 0x3ff0000000000000ull);
+    EXPECT_EQ(AtomicValue64(AtomicFunction::CmpSwapF, 0x3ff0000000000000ull, 0, 0),
+              0x3ff0000000000000ull);
+    EXPECT_FALSE(AtomicInputsAdmissible(AtomicFunction::CmpSwapF, 0, 0x3f800000u, 1, false));
+    EXPECT_FALSE(AtomicInputsAdmissible(AtomicFunction::CmpSwapF, 0, 0, 0x7ff8000000000000ull, true));
+}
+
+TEST(VirtualGcn, DecodesMaskedOrAndFloatCompareLdsAllWidthsAndReturnForms) {
+    using namespace Shader::Gcn;
+    for (bool floating : {false, true}) {
+        for (bool wide : {false, true}) {
+            for (bool returns : {false, true}) {
+                const Word opcode = (floating ? 17u : 12u) + (wide ? 64u : 0u) +
+                                    (returns ? 32u : 0u);
+                const u32 raw[] = {0xd8000000u | (opcode << 18), 0x06040200u, 0xbf810000u};
+                GcnCodeSlice slice(raw, raw + std::size(raw));
+                GcnDecodeContext decoder;
+                const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+                const auto program = CompileVirtualProgram(decoded);
+                ASSERT_TRUE(program) << opcode;
+                EXPECT_EQ(program.code[0].imm >> 32, floating ? 2u : 1u);
+                EXPECT_EQ(program.code[0].b, 4u);
+                WorkgroupState group(64, 8);
+                auto& wave = group.Waves()[0];
+                wave.exec = LaneBit(0) | LaneBit(40);
+                const Word old_lo = floating && wide ? 0 : floating ? 0x80000000u : 0xf0u;
+                const Word old_hi = floating ? 0x80000000u : 0xffffu;
+                ASSERT_TRUE(group.InitializeLds(0, old_lo));
+                ASSERT_TRUE(group.InitializeLds(4, old_hi));
+                for (Word lane : {0u, 40u}) {
+                    wave.SetVector(0, lane, 0);
+                    wave.SetVector(2, lane, floating ? 0u : 0xf0u);
+                    wave.SetVector(3, lane, floating ? 0u : 0xffu);
+                    wave.SetVector(4, lane, floating ? (wide ? 0u : 0x3f800000u) : 0x81u);
+                    wave.SetVector(5, lane, floating ? 0x3ff00000u : 0x10000u);
+                    wave.SetVector(6, lane, 77);
+                    wave.SetVector(7, lane, 88);
+                }
+                ASSERT_EQ(group.Run(program.code, 8), Status::Halted);
+                const Word result_lo = floating ? (wide ? 0u : 0x3f800000u) : 0x81u;
+                const Word result_hi = floating ? 0x3ff00000u : 0x1ff00u;
+                EXPECT_EQ(group.LdsValue(0), result_lo);
+                EXPECT_EQ(group.LdsValue(1), wide ? result_hi : old_hi);
+                EXPECT_EQ(wave.vgpr[6][0], returns ? old_lo : 77u);
+                EXPECT_EQ(wave.vgpr[6][40], returns ? result_lo : 77u);
+                EXPECT_EQ(wave.vgpr[7][0], returns && wide ? old_hi : 88u);
+                EXPECT_EQ(wave.vgpr[7][40], returns && wide ? result_hi : 88u);
+            }
+        }
+    }
+}
+
+TEST(VirtualGcn, DecodesBufferAndImageFloatCompareWithoutIntegerFallback) {
+    using namespace Shader::Gcn;
+    for (Word opcode : {62u, 94u}) {
+        // Buffer atomics consume replacement followed by comparison.
+        const u32 raw[] = {0xe0004000u | (opcode << 18), 0x80000800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program) << opcode;
+        EXPECT_EQ(program.code[0].op, opcode == 94 ? Op::BufferAtomic64 : Op::BufferAtomic32);
+        EXPECT_EQ((program.code[0].imm >> 13) & 15u, 13u);
+        EXPECT_EQ(DecodeBufferImageAtomic(13u), AtomicFunction::CmpSwapF);
+    }
+    const u32 raw[] = {0xf0000300u | (29u << 18), 0x00000800u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].op, Op::ImageAtomic2D);
+    EXPECT_EQ(program.code[0].imm & 15u, 13u);
+}

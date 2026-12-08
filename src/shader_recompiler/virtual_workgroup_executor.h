@@ -41,8 +41,37 @@ enum class AtomicFunction : Word {
     RSub,
     MinF,
     MaxF,
+    MaskedOr,
+    CmpSwapF,
 };
 
+constexpr bool AtomicTwoOperand(AtomicFunction fn) {
+    return fn == AtomicFunction::CmpSwap || fn == AtomicFunction::CmpSwapF ||
+           fn == AtomicFunction::MaskedOr;
+}
+// Data-share uses the four-bit integer compare/store selector plus an
+// extension in the high immediate word. Buffer/image atomics use their
+// otherwise-invalid reverse-subtract selector for floating compare/store.
+constexpr Word DataShareAtomicExtension(AtomicFunction fn) {
+    return fn == AtomicFunction::MaskedOr ? 1u : fn == AtomicFunction::CmpSwapF ? 2u : 0u;
+}
+constexpr Word EncodeDataShareAtomic(AtomicFunction fn) {
+    return DataShareAtomicExtension(fn) ? static_cast<Word>(AtomicFunction::CmpSwap)
+                                       : static_cast<Word>(fn);
+}
+constexpr bool ValidDataShareAtomic(Word base, Mask extension) {
+    return extension <= 2 && (!extension || base == static_cast<Word>(AtomicFunction::CmpSwap));
+}
+constexpr AtomicFunction DecodeDataShareAtomic(Word base, Mask extension) {
+    return extension == 1 ? AtomicFunction::MaskedOr : extension == 2 ? AtomicFunction::CmpSwapF
+                                                                    : static_cast<AtomicFunction>(base);
+}
+constexpr Word EncodeBufferImageAtomic(AtomicFunction fn) {
+    return fn == AtomicFunction::CmpSwapF ? 13u : static_cast<Word>(fn);
+}
+constexpr AtomicFunction DecodeBufferImageAtomic(Word code) {
+    return code == 13u ? AtomicFunction::CmpSwapF : static_cast<AtomicFunction>(code);
+}
 constexpr bool FloatAtomic(AtomicFunction fn) {
     return fn == AtomicFunction::MinF || fn == AtomicFunction::MaxF;
 }
@@ -70,12 +99,31 @@ constexpr bool FloatAtomicWidthAdmissible(AtomicFunction fn, Mask old, Mask valu
                 : FloatAtomicAdmissible(fn, static_cast<Word>(old), static_cast<Word>(value));
 }
 
+// The candidate profile admits normal values, infinities and signed zeros.
+// Validate the replacement too, because a later lane may observe it.
+constexpr bool AtomicInputsAdmissible(AtomicFunction fn, Mask old, Mask value, Mask compare,
+                                      bool wide) {
+    if (fn == AtomicFunction::CmpSwapF) {
+        if (wide)
+            return Float64AtomicOperand(old) && Float64AtomicOperand(value) &&
+                   Float64AtomicOperand(compare);
+        return FloatAtomicOperand(static_cast<Word>(old)) &&
+               FloatAtomicOperand(static_cast<Word>(value)) &&
+               FloatAtomicOperand(static_cast<Word>(compare));
+    }
+    return FloatAtomicWidthAdmissible(fn, old, value, wide);
+}
+
 inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
     switch (fn) {
     case AtomicFunction::Swap:
         return value;
     case AtomicFunction::CmpSwap:
         return old == compare ? value : old;
+    case AtomicFunction::MaskedOr:
+        return (old & ~compare) | value;
+    case AtomicFunction::CmpSwapF:
+        return old == compare || ((old | compare) & 0x7fffffffu) == 0 ? value : old;
     case AtomicFunction::Add:
         return old + value;
     case AtomicFunction::Sub:
@@ -115,6 +163,10 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
         return value;
     case AtomicFunction::CmpSwap:
         return old == compare ? value : old;
+    case AtomicFunction::MaskedOr:
+        return (old & ~compare) | value;
+    case AtomicFunction::CmpSwapF:
+        return old == compare || ((old | compare) & 0x7fffffffffffffffull) == 0 ? value : old;
     case AtomicFunction::Add:
         return old + value;
     case AtomicFunction::Sub:
@@ -1604,15 +1656,15 @@ private:
         const bool array_view = inst.imm & ImageArrayView;
         const bool has_mip = inst.imm & ImageMipOperand;
         const Mask payload = inst.imm & ~Mask{ImageArrayView | ImageMipOperand};
-        const auto fn = static_cast<AtomicFunction>(payload & 15u);
-        const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
+        const auto fn = DecodeBufferImageAtomic(static_cast<Word>(payload & 15u));
+        const bool cmp = atomic && AtomicTwoOperand(fn);
         const bool rtn = atomic && (payload & 16u);
         const Word minimum_coords = 1 + Word(array_view);
         const Word count = atomic ? (cmp ? 2u : 1u) : std::popcount(payload);
         if (inst.a > VectorRegisters - (minimum_coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (has_mip || payload > 31 || fn == AtomicFunction::RSub)
+            (atomic ? (has_mip || payload > 31)
                     : (payload != 1 && payload != 3 && payload != 7 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
@@ -1695,7 +1747,7 @@ private:
                     }
                 }
                 atomic_old[lane] = after[lane][0];
-                if (!FloatAtomicAdmissible(fn, atomic_old[lane], values[lane][0]))
+                if (!AtomicInputsAdmissible(fn, atomic_old[lane], values[lane][0], values[lane][1], false))
                     return Status::UndefinedInput;
                 after[lane][0] = AtomicValue(fn, atomic_old[lane], values[lane][0], values[lane][1]);
             } else {
@@ -2190,10 +2242,14 @@ private:
         const bool store = (inst.imm & GdsWrite) != 0;
         const bool atomic = (inst.imm & GdsAtomic) != 0;
         const bool rtn = (inst.imm & GdsReturn) != 0;
-        const auto fn = static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u);
-        const Word compare = inst.imm >> GdsCompareShift;
+        const Word encoded = (inst.imm >> GdsFunctionShift) & 15u;
+        const Mask extension = inst.imm >> 32;
+        const auto fn = DecodeDataShareAtomic(encoded, extension);
+        const Word compare = (inst.imm >> GdsCompareShift) & 255u;
         const bool counter = (inst.imm & GdsWaveCounter) != 0;
-        const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
+        const bool cmp = atomic && AtomicTwoOperand(fn);
+        if (!ValidDataShareAtomic(encoded, extension) || (!atomic && extension))
+            return Status::InvalidProgram;
         if (inst.a >= VectorRegisters || (store ? inst.b > VectorRegisters - width : inst.b != 0) ||
             (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - width) ||
             (counter && (wide || !store || !atomic || !rtn || inst.a || inst.b ||
@@ -2300,8 +2356,8 @@ private:
                 }
             }
             values[lane] = store && !counter ? read(inst.b, lane) : read_memory(indices[lane]);
-            if (atomic && !FloatAtomicWidthAdmissible(fn, read_memory(indices[lane]),
-                                                       values[lane], wide))
+            if (atomic && !AtomicInputsAdmissible(fn, read_memory(indices[lane]), values[lane],
+                                                    cmp ? read(compare, lane) : 0, wide))
                 return Status::UndefinedInput;
             if (store && !atomic) {
                 for (Word other = 0; other < lane; ++other) {
@@ -2502,15 +2558,14 @@ private:
         const bool read = inst.op == Op::BufferRead32;
         const bool wide = inst.op == Op::BufferAtomic64;
         const bool atomic = inst.op == Op::BufferAtomic32 || wide;
-        const auto fn = static_cast<AtomicFunction>((inst.imm >> 13) & 15);
-        const bool cmp = atomic && fn == AtomicFunction::CmpSwap;
+        const auto fn = DecodeBufferImageAtomic(static_cast<Word>((inst.imm >> 13) & 15));
+        const bool cmp = atomic && AtomicTwoOperand(fn);
         const bool rtn = atomic && (inst.imm & (1u << 17));
         const Word width = wide ? 2 : 1;
         const Word operands = width * (cmp ? 2 : 1);
         const BufferAddress address{inst.imm};
         if (inst.dst > VectorRegisters - operands || !address.Valid(inst.a) ||
-            inst.b > ScalarRegisters - 4 || (!atomic && (address.control & (31u << 13))) ||
-            (atomic && fn == AtomicFunction::RSub)) {
+            inst.b > ScalarRegisters - 4 || (!atomic && (address.control & (31u << 13)))) {
             return Status::InvalidProgram;
         }
         const Mask active = read ? wave.exec : wave.exec & wave.export_lanes;
@@ -2560,11 +2615,11 @@ private:
                 values[lane] = read_value(inst.dst, lane);
             if (cmp)
                 comparisons[lane] = read_value(inst.dst + width, lane);
-            if (atomic && FloatAtomic(fn)) {
+            if (atomic && (FloatAtomic(fn) || fn == AtomicFunction::CmpSwapF)) {
                 const auto at = addresses[lane];
                 const Mask old = Mask{buffer.data[at]} |
                                  (wide ? Mask{buffer.data[at + 1]} << 32 : 0);
-                if (!FloatAtomicWidthAdmissible(fn, old, values[lane], wide))
+                if (!AtomicInputsAdmissible(fn, old, values[lane], comparisons[lane], wide))
                     return Status::UndefinedInput;
             }
         }
@@ -2935,10 +2990,12 @@ private:
         const bool read = kind == 0, atom = kind == 2;
         const bool lane_private = HasLanePrivateLds();
         const bool rtn = (flags & (1u << 19)) != 0;
-        const auto fn = static_cast<AtomicFunction>((flags >> 20) & 15u);
-        const bool cmp = atom && fn == AtomicFunction::CmpSwap;
+        const Word encoded = (flags >> 20) & 15u;
+        const Mask extension = inst.imm >> 32;
+        const auto fn = DecodeDataShareAtomic(encoded, extension);
+        const bool cmp = atom && AtomicTwoOperand(fn);
         const Word compare_reg = flags >> 24;
-        if (inst.imm > std::numeric_limits<Word>::max() || kind > 2 ||
+        if (!ValidDataShareAtomic(encoded, extension) || (!atom && extension) || kind > 2 ||
             (!atom && (flags >> 19) != 0) || (!cmp && compare_reg) ||
             inst.a >= VectorRegisters || ((!read) && inst.b > VectorRegisters - width) ||
             ((read || rtn) && inst.dst > VectorRegisters - width) ||
@@ -2979,10 +3036,10 @@ private:
                 values[lane] = get(inst.b, lane);
             if (cmp)
                 comparisons[lane] = get(compare_reg, lane);
-            if (atom && FloatAtomic(fn)) {
+            if (atom && (FloatAtomic(fn) || fn == AtomicFunction::CmpSwapF)) {
                 const auto at = addresses[lane];
                 const Mask old = Mask{lds[at]} | (width == 2 ? Mask{lds[at + 1]} << 32 : 0);
-                if (!FloatAtomicWidthAdmissible(fn, old, values[lane], width == 2))
+                if (!AtomicInputsAdmissible(fn, old, values[lane], comparisons[lane], width == 2))
                     return Status::UndefinedInput;
             }
         }
