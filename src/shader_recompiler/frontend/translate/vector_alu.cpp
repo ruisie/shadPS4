@@ -456,6 +456,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_RCP_LEGACY_F32:
         return V_RCP_LEGACY_F32(inst);
     case Opcode::V_RCP_F64:
+    case Opcode::V_RCP_CLAMP_F64:
+    case Opcode::V_RSQ_F64:
+    case Opcode::V_RSQ_CLAMP_F64:
         return V_RCP_F64(inst);
     case Opcode::V_RCP_IFLAG_F32:
         return V_RCP_F32(inst);
@@ -1383,7 +1386,19 @@ void Translator::V_RCP_LEGACY_F32(const GcnInst& inst) {
 
 void Translator::V_RCP_F64(const GcnInst& inst) {
     const IR::F64 src0{GetSrc64<IR::F64>(inst.src[0])};
-    SetDst64(inst.dst[0], ir.FPRecip(src0));
+    const bool rsqrt = inst.opcode == Opcode::V_RSQ_F64 ||
+                       inst.opcode == Opcode::V_RSQ_CLAMP_F64;
+    const bool clamp = inst.opcode == Opcode::V_RCP_CLAMP_F64 ||
+                       inst.opcode == Opcode::V_RSQ_CLAMP_F64;
+    const IR::F64 result{rsqrt ? ir.FPRecipSqrt(src0) : ir.FPRecip(src0)};
+    if (!clamp) {
+        SetDst64(inst.dst[0], result);
+        return;
+    }
+    const auto maximum = std::numeric_limits<double>::max();
+    const IR::F64 finite{ir.Select(ir.FPLessThan(result, ir.Imm64(0.0)),
+                                   ir.Imm64(-maximum), ir.Imm64(maximum))};
+    SetDst64(inst.dst[0], IR::F64{ir.Select(ir.FPIsInf(result), finite, result)});
 }
 
 void Translator::V_RSQ_LEGACY_F32(const GcnInst& inst) {

@@ -2598,6 +2598,10 @@ uvec2 fp64_integral(uint f,uvec2 x){
 }
 uvec2 fp64_divide(uvec2 a,uvec2 b,uint mode);
 uvec2 fp64_sqrt(uvec2 input_value, uint mode);
+uvec2 fp64_rsqrt(uvec2 input_value, uint mode);
+uvec2 fp64_clamp_infinity(uvec2 value) {
+    return fp64_infinity(value) ? uvec2(0xffffffffu, (value.y & 0x80000000u) | 0x7fefffffu) : value;
+}
 void fp64_normalize(uvec2 x,out uvec2 sig,out int exp);
 uvec2 fp64_scale(uvec2 a,uint exponent,uint mode) {
     a=fp64_flush(a,mode);
@@ -2661,10 +2665,15 @@ uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
         uvec2 kb = (b.y & 0x80000000u) != 0u ? ~b : b ^ uvec2(0u, 0x80000000u);
         return less_pair(ka, kb, false) == minimum ? a : b;
     }
-    if (f == 6u) {
-        if (fp64_infinity(a)) return uvec2(0u, a.y & 0x80000000u);
-        if (fp64_zero(a)) return uvec2(0u, a.y | 0x7ff00000u);
-        return fp64_divide(uvec2(0u, 0x3ff00000u), a, mode);
+    if (f == 6u || f == 15u) {
+        uvec2 result = fp64_infinity(a) ? uvec2(0u, a.y & 0x80000000u) :
+                       fp64_zero(a) ? uvec2(0u, a.y | 0x7ff00000u) :
+                       fp64_divide(uvec2(0u, 0x3ff00000u), a, mode);
+        return f == 15u ? fp64_clamp_infinity(result) : result;
+    }
+    if (f == 14u || f == 16u) {
+        uvec2 result = fp64_rsqrt(a, mode);
+        return f == 16u ? fp64_clamp_infinity(result) : result;
     }
     if (f == 7u) return fp64_sqrt(a, mode);
     return fp64_integral(f,a);
@@ -2748,6 +2757,66 @@ uvec2 fp64_sqrt(uvec2 input_value, uint mode) {
     root.x |= uint(!empty_mask(remainder));
     return fp64_round(0u, (exponent - int(odd)) / 2 + 1023, root, mode);
 }
+// Portable 192-bit square-times-significand comparison. All intermediate
+// products use umulExtended; no native FP64 or int64 feature is required.
+int fp64_compare_rsqrt_target(uvec2 q, uvec2 m) {
+    uvec4 square = fp64_product(q, q);
+    uint product[6];
+    for (uint i = 0u; i < 6u; ++i) product[i] = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            uint hi, lo;
+            umulExtended(square[i], m[j], hi, lo);
+            uint k = i + j;
+            uint old = product[k];
+            product[k] += lo;
+            uint carry = uint(product[k] < old);
+            old = product[k + 1u];
+            product[k + 1u] += hi;
+            uint high_carry = uint(product[k + 1u] < old);
+            old = product[k + 1u];
+            product[k + 1u] += carry;
+            carry = high_carry | uint(product[k + 1u] < old);
+            for (uint n = k + 2u; n < 6u; ++n) {
+                old = product[n];
+                product[n] += carry;
+                carry = uint(product[n] < old);
+            }
+        }
+    }
+    // 2^164 = limb five, bit four.
+    if (product[5] != 16u) return product[5] < 16u ? -1 : 1;
+    for (int i = 4; i >= 0; --i)
+        if (product[i] != 0u) return 1;
+    return 0;
+}
+
+uvec2 fp64_rsqrt(uvec2 input_value, uint mode) {
+    input_value = fp64_flush(input_value, mode);
+    if (fp64_zero(input_value)) return uvec2(0u, input_value.y | 0x7ff00000u);
+    if (all(equal(input_value, uvec2(0u, 0x7ff00000u)))) return uvec2(0u);
+    if (!fp64_sqrt_admissible(input_value, mode)) return uvec2(0u, 0x7ff80000u);
+
+    uvec2 significand;
+    int biased_exponent;
+    fp64_normalize(input_value, significand, biased_exponent);
+    int exponent = biased_exponent - 1023;
+    uint odd = uint(exponent) & 1u;
+    uvec2 m = fp_shl64(significand, odd);
+    int half_exp = (exponent - int(odd)) / 2;
+    if (all(equal(m, uvec2(0u, 0x00100000u))))
+        return fp64_round(0u, 1023 - half_exp, uvec2(0u, 0x00800000u), mode);
+    uvec2 q = uvec2(0u);
+    for (int bit = 55; bit >= 0; --bit) {
+        uvec2 trial = q;
+        trial[uint(bit) >> 5u] |= 1u << (uint(bit) & 31u);
+        if (fp64_compare_rsqrt_target(trial, m) <= 0)
+            q = trial;
+    }
+    q.x |= uint(fp64_compare_rsqrt_target(q, m) != 0);
+    return fp64_round(0u, 1022 - half_exp, q, mode);
+}
+
 bool fp64_normal(uvec2 x){return (x.y&0x7ff00000u)!=0u&&fp64_finite(x);}
 int fp64_exponent(uvec2 x){return int((x.y>>20u)&2047u);}
 uvec2 fp64_divide(uvec2 a,uvec2 b,uint mode){
@@ -2774,13 +2843,14 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
         (((a.y & 0x7ff00000u) == 0u && !fp64_zero(a)) ||
          ((b.y & 0x7ff00000u) == 0u && !fp64_zero(b)))) return false;
     a = fp64_flush(a, mode);
-    if (f >= 10u) return fp64_finite(a);
+    if (f >= 10u && f <= 13u) return fp64_finite(a);
     b = fp64_flush(b, mode);
     if (fp64_nan(a) || fp64_nan(b)) return false;
     if (f == 0u) return !fp64_infinity(a) || !fp64_infinity(b) || all(equal(a, b));
     if (f == 1u) return !(fp64_infinity(a) && fp64_zero(b)) && !(fp64_infinity(b) && fp64_zero(a));
     if (f == 6u) return fp64_zero(a) || fp64_infinity(a) || fp64_rcp_admissible(a);
-    if (f == 7u) return fp64_sqrt_admissible(a, mode);
+    if (f == 15u) return fp64_zero(a) || fp64_infinity(a) || fp64_normal(a);
+    if (f == 7u || f == 14u || f == 16u) return fp64_sqrt_admissible(a, mode);
     return true;
 }
 bool fp64_div_ordinary(uvec2 denominator, uvec2 numerator) {
@@ -4688,12 +4758,12 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT64_ALU: {
-        uint f = (imm.x & 7u) | ((imm.x >> 6u) & 8u);
+        uint f = (imm.x & 7u) | ((imm.x >> 6u) & 8u) | ((imm.x >> 8u) & 16u);
         bool integer=f==13u,narrow=f==11u;
         bool binary = f <= 1u || f == 8u || f == 9u || integer,
              av = (imm.x & 8u) != 0u, bv = (imm.x & 16u) != 0u;
         uint kind=(imm.x>>10u)&3u;
-        if(!fp64_valid_modifiers(f,imm.y)||imm.x>=(integer?4096u:1024u)||f>13u||
+        if(!fp64_valid_modifiers(f,imm.y)||(imm.x & ~(integer?8191u:5119u))!=0u||f>16u||
            dst>=256u-uint(!narrow)||!wide_valid(a,av)||
            (integer?(bv||!valid_operand(kind,b,true)):
             binary?!wide_valid(b,bv):(b!=0u||bv)))return INVALID;
@@ -5979,7 +6049,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 141u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 142u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

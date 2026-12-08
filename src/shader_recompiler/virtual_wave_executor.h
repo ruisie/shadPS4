@@ -2206,7 +2206,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool integer = Float64::IntegerOperand(fn), narrow = Float64::NarrowResult(fn);
         const auto kind = static_cast<OperandKind>((i.imm >> 10) & 3u);
         const Word modifiers = Word(i.imm >> 32);
-        if (Word(i.imm) >= (integer ? 4096u : 1024u) || fn > Float64::Function::Ldexp ||
+        if ((Word(i.imm) & ~(integer ? 8191u : 5119u)) || fn > Float64::Function::ReciprocalSqrtClamp ||
             !Float64::ValidModifiers(fn, modifiers) ||
             i.dst >= VectorRegisters - Word(!narrow) || !WideOperandValid(i.a, av) ||
             (integer ? (bv || !OperandValid(kind, i.b))

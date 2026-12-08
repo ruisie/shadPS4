@@ -3080,6 +3080,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_CEIL_F64:
         case Opcode::V_FLOOR_F64:
         case Opcode::V_RCP_F64:
+        case Opcode::V_RCP_CLAMP_F64:
+        case Opcode::V_RSQ_F64:
+        case Opcode::V_RSQ_CLAMP_F64:
         case Opcode::V_SQRT_F64:
         case Opcode::V_FRACT_F64:
         case Opcode::V_FREXP_EXP_I32_F64:
@@ -3096,6 +3099,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                           inst.opcode==Opcode::V_FLOOR_F64?Fn::Floor:
                           inst.opcode==Opcode::V_SQRT_F64?Fn::Sqrt:
                           inst.opcode==Opcode::V_RCP_F64?Fn::Reciprocal:
+                          inst.opcode==Opcode::V_RCP_CLAMP_F64?Fn::ReciprocalClamp:
+                          inst.opcode==Opcode::V_RSQ_F64?Fn::ReciprocalSqrt:
+                          inst.opcode==Opcode::V_RSQ_CLAMP_F64?Fn::ReciprocalSqrtClamp:
                           inst.opcode==Opcode::V_FRACT_F64?Fn::Fract:
                           inst.opcode==Opcode::V_FREXP_EXP_I32_F64?Fn::FrexpExponent:
                           inst.opcode==Opcode::V_FREXP_MANT_F64?Fn::FrexpMantissa:

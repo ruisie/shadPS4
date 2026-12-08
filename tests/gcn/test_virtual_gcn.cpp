@@ -2681,3 +2681,71 @@ TEST(VirtualGcn, DecodesBufferAndImageFloatCompareWithoutIntegerFallback) {
     EXPECT_EQ(program.code[0].op, Op::ImageAtomic2D);
     EXPECT_EQ(program.code[0].imm & 15u, 13u);
 }
+
+TEST(VirtualGcn, Binary64ReciprocalSqrtIntegerCandidateRounding) {
+    using namespace Shader::Virtual::Float64;
+    constexpr Bits one = 0x3ff0000000000000ull;
+    constexpr Bits two = 0x4000000000000000ull;
+    constexpr Bits quarter = 0x3fd0000000000000ull;
+    constexpr Bits four = 0x4010000000000000ull;
+    constexpr Bits half = 0x3fe0000000000000ull;
+    for (Word mode : {12u, 13u, 14u, 15u}) {
+        EXPECT_EQ(ReciprocalSqrt(one, mode), one);
+        EXPECT_EQ(ReciprocalSqrt(four, mode), half);
+        EXPECT_EQ(ReciprocalSqrt(quarter, mode), two);
+        EXPECT_EQ(ReciprocalSqrt(0x0010000000000000ull, mode), 0x5fe0000000000000ull);
+        EXPECT_EQ(ReciprocalSqrt(0, mode), Infinity);
+        EXPECT_EQ(ReciprocalSqrt(Sign, mode), Sign | Infinity);
+        EXPECT_EQ(ReciprocalSqrt(Infinity, mode), 0u);
+        EXPECT_EQ(Eval(Function::ReciprocalSqrtClamp, 0, 0, mode), Infinity - 1);
+        EXPECT_EQ(Eval(Function::ReciprocalSqrtClamp, Sign, 0, mode), Sign | (Infinity - 1));
+        EXPECT_EQ(Eval(Function::ReciprocalClamp, 0, 0, mode), Infinity - 1);
+        EXPECT_EQ(Eval(Function::ReciprocalClamp, Sign, 0, mode), Sign | (Infinity - 1));
+        EXPECT_FALSE(AluAdmissible(Function::ReciprocalSqrt, Sign | one, 0, mode));
+        EXPECT_FALSE(AluAdmissible(Function::ReciprocalSqrt, Infinity | 1, 0, mode));
+    }
+    EXPECT_EQ(ReciprocalSqrt(two, 12), 0x3fe6a09e667f3bcdull);
+    EXPECT_EQ(ReciprocalSqrt(two, 13), 0x3fe6a09e667f3bcdull);
+    EXPECT_EQ(ReciprocalSqrt(two, 14), 0x3fe6a09e667f3bccull);
+    EXPECT_EQ(ReciprocalSqrt(two, 15), 0x3fe6a09e667f3bccull);
+}
+
+TEST(VirtualGcn, Binary64ReciprocalClampAndRsqrtDecodeAndUpperLanes) {
+    using namespace Shader::Gcn;
+    using F = Float64::Function;
+    struct Case {
+        Opcode opcode;
+        Word encoding;
+        F function;
+        Mask input, result;
+    };
+    constexpr Case cases[] = {
+        {Opcode::V_RCP_CLAMP_F64, 48, F::ReciprocalClamp, 0, 0x7fefffffffffffffull},
+        {Opcode::V_RSQ_F64, 49, F::ReciprocalSqrt, 0x4000000000000000ull, 0x3fe6a09e667f3bcdull},
+        {Opcode::V_RSQ_CLAMP_F64, 50, F::ReciprocalSqrtClamp, 0x8000000000000000ull,
+         0xffefffffffffffffull},
+    };
+    for (const auto& c : cases) {
+        for (bool vop3 : {false, true}) {
+            const u32 raw[] = {vop3 ? (0xd0000002u | ((c.encoding + 384u) << 17))
+                                   : (0x7e040100u | (c.encoding << 9)),
+                               vop3 ? 0x00000100u : 0xbf810000u, 0xbf810000u};
+            GcnCodeSlice slice(raw, raw + (vop3 ? 3 : 2));
+            GcnDecodeContext decoder;
+            const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[0].opcode, c.opcode);
+            const auto program = CompileVirtualProgram(decoded, 12, false, 0, {}, {}, {}, {}, 12);
+            ASSERT_TRUE(program) << c.encoding;
+            EXPECT_EQ(Float64::DecodeFunction(program.code[0].imm), c.function);
+            WaveState wave(64);
+            wave.exec = LaneBit(0) | LaneBit(32) | LaneBit(63);
+            for (Word lane : {0u, 32u, 63u}) {
+                wave.SetVector(0, lane, Word(c.input));
+                wave.SetVector(1, lane, Word(c.input >> 32));
+            }
+            ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 4), Status::Halted);
+            for (Word lane : {0u, 32u, 63u})
+                EXPECT_EQ(Mask{wave.vgpr[2][lane]} | (Mask{wave.vgpr[3][lane]} << 32), c.result);
+        }
+    }
+}

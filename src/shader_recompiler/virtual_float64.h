@@ -15,6 +15,7 @@ using Bits=std::uint64_t;
 enum class Function : Word {
     Add, Mul, Trunc, Ceil, Floor, RoundEven, Reciprocal, Sqrt, Min, Max,
     Fract, FrexpExponent, FrexpMantissa, Ldexp,
+    ReciprocalSqrt, ReciprocalClamp, ReciprocalSqrtClamp,
 };
 constexpr bool NarrowResult(Function fn) {
     return fn == Function::FrexpExponent;
@@ -24,10 +25,11 @@ constexpr bool IntegerOperand(Function fn) {
 }
 constexpr Word EncodeFunction(Function fn) {
     const auto value = static_cast<Word>(fn);
-    return (value & 7u) | ((value & 8u) << 6);
+    return (value & 7u) | ((value & 8u) << 6) | ((value & 16u) << 8);
 }
 constexpr Function DecodeFunction(Bits control) {
-    return static_cast<Function>((control & 7u) | ((control >> 6) & 8u));
+    return static_cast<Function>((control & 7u) | ((control >> 6) & 8u) |
+                                 ((control >> 8) & 16u));
 }
 constexpr bool IsBinary(Function fn) {
     return fn <= Function::Mul || fn == Function::Min || fn == Function::Max ||
@@ -137,6 +139,10 @@ constexpr Bits Integral(Function f,Bits x) {
 }
 constexpr Bits Divide(Bits a,Bits b,Word mode);
 constexpr Bits Sqrt(Bits input, Word mode);
+constexpr Bits ReciprocalSqrt(Bits input, Word mode);
+constexpr Bits ClampInfinity(Bits value) {
+    return IsInfinity(value) ? (value & Sign) | (Infinity - 1) : value;
+}
 constexpr void Normalize(Bits x, Bits& sig, int& exp);
 constexpr Bits Scale(Bits input, Word exponent, Word mode) {
     input = Flush(input, mode);
@@ -206,10 +212,14 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
         const Bits kb = (b & Sign) ? ~b : b ^ Sign;
         return (ka < kb) == minimum ? a : b;
     }
-    if (f == Function::Reciprocal) {
-        if (IsInfinity(a)) return a & Sign;
-        if (IsZero(a)) return a | Infinity;
-        return Divide(Bits{1023} << 52, a, mode);
+    if (f == Function::Reciprocal || f == Function::ReciprocalClamp) {
+        const Bits result = IsInfinity(a) ? a & Sign :
+                            IsZero(a) ? a | Infinity : Divide(Bits{1023} << 52, a, mode);
+        return f == Function::ReciprocalClamp ? ClampInfinity(result) : result;
+    }
+    if (f == Function::ReciprocalSqrt || f == Function::ReciprocalSqrtClamp) {
+        const Bits result = ReciprocalSqrt(a, mode);
+        return f == Function::ReciprocalSqrtClamp ? ClampInfinity(result) : result;
     }
     if (f == Function::Sqrt) return Sqrt(a, mode);
     return Integral(f,a);
@@ -297,6 +307,73 @@ constexpr Bits Sqrt(Bits input, Word mode) {
     return RoundPack(0, (exponent - static_cast<int>(odd)) / 2 + 1023,
                      root | Bits{remainder != 0}, mode);
 }
+// Exact integer reciprocal-square-root candidate. The 56-bit fixed-point
+// quotient q satisfies q*q*m <= 2^164. Here m is a normalized significand
+// (53 or 54 bits), with the exponent made even. Six limbs cover every
+// trial product without a host FP64 operation, double rounding, or __int128.
+using TripleProduct = std::array<Word, 6>;
+constexpr TripleProduct SquareTimes(Bits q, Bits m) {
+    const auto square = Product(q, q);
+    TripleProduct result{};
+    for (unsigned i = 0; i < square.size(); ++i) {
+        for (unsigned j = 0; j < 2; ++j) {
+            const Bits product = Bits{square[i]} * Word(m >> (j * 32));
+            const unsigned k = i + j;
+            Bits sum = Bits{result[k]} + Word(product);
+            result[k] = Word(sum);
+            sum = Bits{result[k + 1]} + Word(product >> 32) + (sum >> 32);
+            result[k + 1] = Word(sum);
+            for (unsigned n = k + 2; n < result.size(); ++n) {
+                sum = Bits{result[n]} + (sum >> 32);
+                result[n] = Word(sum);
+            }
+        }
+    }
+    return result;
+}
+
+// Compare with the exact power of two rather than an approximation to it.
+constexpr int CompareReciprocalSqrtTarget(const TripleProduct& value) {
+    constexpr TripleProduct target{0, 0, 0, 0, 0, 16};
+    for (unsigned i = value.size(); i > 0; --i) {
+        if (value[i - 1] != target[i - 1])
+            return value[i - 1] < target[i - 1] ? -1 : 1;
+    }
+    return 0;
+}
+
+constexpr Bits ReciprocalSqrt(Bits input, Word mode) {
+    input = Flush(input, mode);
+    if (IsZero(input))
+        return input | Infinity;
+    if (input == Infinity)
+        return 0;
+    if (!SqrtAdmissible(input, mode))
+        return Infinity | (Hidden >> 1); // guarded by AluAdmissible
+
+    Bits significand;
+    int biased_exponent;
+    Normalize(input, significand, biased_exponent);
+    const int exponent = biased_exponent - 1023;
+    const unsigned odd = static_cast<unsigned>(exponent) & 1u;
+    const Bits m = significand << odd;
+    const int half = (exponent - static_cast<int>(odd)) / 2;
+    if (m == Hidden)
+        return RoundPack(0, 1023 - half, Hidden << 3, mode);
+
+    // The normalized result is 2/sqrt(m/2^52), strictly between 1 and 2.
+    // Choose each bit from most to least significant, preserving the exact
+    // remainder information for all four rounding modes.
+    Bits q = 0;
+    for (int bit = 55; bit >= 0; --bit) {
+        const Bits trial = q | (Bits{1} << bit);
+        if (CompareReciprocalSqrtTarget(SquareTimes(trial, m)) <= 0)
+            q = trial;
+    }
+    const bool inexact = CompareReciprocalSqrtTarget(SquareTimes(q, m)) != 0;
+    return RoundPack(0, 1022 - half, q | Bits{inexact}, mode);
+}
+
 constexpr bool Normal(Bits x) {return (x&Infinity)!=0&&Finite(x);}
 constexpr int Exponent(Bits x) {return int((x>>52)&2047u);}
 // Normalized long division with 53 significand bits and three GRS bits.
@@ -327,7 +404,7 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
     if ((f == Function::Min || f == Function::Max) && (IsSubnormal(a) || IsSubnormal(b)))
         return false;
     a = Flush(a, mode);
-    if (f >= Function::Fract)
+    if (f >= Function::Fract && f <= Function::Ldexp)
         return Finite(a);
     b = Flush(b, mode);
     if (IsNaN(a) || IsNaN(b)) return false;
@@ -338,6 +415,11 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
         return !(IsInfinity(a) && IsZero(b)) && !(IsInfinity(b) && IsZero(a));
     case Function::Reciprocal:
         return IsZero(a) || IsInfinity(a) || ReciprocalAdmissible(a);
+    case Function::ReciprocalClamp:
+        return IsZero(a) || IsInfinity(a) || Normal(a);
+    case Function::ReciprocalSqrt:
+    case Function::ReciprocalSqrtClamp:
+        return SqrtAdmissible(a, mode);
     case Function::Sqrt:
         return SqrtAdmissible(a, mode);
     default:
