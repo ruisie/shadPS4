@@ -403,6 +403,9 @@ public:
                                        TextureInstInfo info);
     [[nodiscard]] Value ImageAtomicExchange(const Value& handle, const Value& coords,
                                             const Value& value, TextureInstInfo info);
+    [[nodiscard]] Value ImageAtomicFCmpSwapBits(const Value& handle, const Value& coords,
+                                                const Value& value, const Value& compare,
+                                                TextureInstInfo info);
     [[nodiscard]] Value ImageAtomicCmpSwap(const Value& handle, const Value& coords,
                                            const Value& value, const Value& cmp_value,
                                            TextureInstInfo info);

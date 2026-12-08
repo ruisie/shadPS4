@@ -390,6 +390,14 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
         const Id image = ctx.OpLoad(texture.image_type, image_ptr);
         texel = ctx.OpImageRead(color_type, image, fixed_coords, operands.mask, operands.operands);
     }
+    if (texture.atomic_float_bits) {
+        // An R32_UINT view supplies integer default channels. Restore the
+        // R32_SFLOAT default channels before guest float swizzle/conversion.
+        const Id x = ctx.OpCompositeExtract(ctx.U32[1], texel, 0u);
+        return ctx.OpCompositeConstruct(ctx.F32[4], ctx.OpBitcast(ctx.F32[1], x),
+                                       ctx.f32_zero_value, ctx.f32_zero_value,
+                                       ctx.ConstF32(1.0f));
+    }
     return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texel) : texel;
 }
 

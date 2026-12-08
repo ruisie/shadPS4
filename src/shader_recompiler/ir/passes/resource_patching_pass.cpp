@@ -147,6 +147,7 @@ public:
         })};
         auto& image = image_resources[index];
         image.is_atomic |= desc.is_atomic;
+        image.atomic_uint_view |= desc.atomic_uint_view;
         image.is_written |= desc.is_written;
         return index;
     }
@@ -281,6 +282,37 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     auto image = image_res.GetSharp(info);
     ASSERT(image.GetType() != AmdGpu::ImageType::Invalid);
+
+    if (is_atomic) {
+        // Vulkan integer CAS requires the image sampled type to match the
+        // texel pointer. Reinterpret only a compatible 32-bit scalar storage
+        // image. Preserve the original descriptor for physical allocation,
+        // number conversion, and swizzle semantics.
+        const auto opcode = inst.GetOpcode();
+        const bool floating = opcode == IR::Opcode::ImageAtomicFCmpSwapBits32 ||
+                              opcode == IR::Opcode::ImageAtomicFMin32 ||
+                              opcode == IR::Opcode::ImageAtomicFMax32;
+        const auto format = image.GetNumberFmt();
+        const auto view_type = image.GetViewType(image_res.is_array);
+        const bool integer = format == AmdGpu::NumberFormat::Uint ||
+                             format == AmdGpu::NumberFormat::Sint;
+        const bool raw_float = format == AmdGpu::NumberFormat::Float;
+        if (image.GetDataFmt() != AmdGpu::DataFormat::Format32 ||
+            (floating ? !raw_float : !integer && !raw_float) ||
+            view_type == AmdGpu::ImageType::Color2DMsaa ||
+            view_type == AmdGpu::ImageType::Color2DMsaaArray ||
+            image.compression_en || image_res.is_depth) {
+            LOG_ERROR(Render_Recompiler, "Unsupported scalar image atomic format at shader {:#x}",
+                      info.pgm_hash);
+            info.translation_failed = true;
+            info.requires_virtual_execution = true;
+            return;
+        }
+        // Always use the same raw bit view for integer operations on float
+        // or signed scalar images and float CAS. Min/max uses the same CAS
+        // fallback for float storage, so different atomics can share a binding.
+        image_res.atomic_uint_view = format != AmdGpu::NumberFormat::Uint;
+    }
 
     if (needs_mip_storage_fallback) {
         // If the mip level to IMAGE_(LOAD/STORE)_MIP is a constant, set up ImageResource
@@ -942,6 +974,14 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
 
     // Sample instructions must be handled separately using address register data.
     if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+        // A sampled image and an atomic storage image cannot share a single
+        // SPIR-V descriptor declaration. Reject rather than binding an
+        // integer storage view as a sampled float image.
+        if (image_res.atomic_uint_view) {
+            info.translation_failed = true;
+            info.requires_virtual_execution = true;
+            return;
+        }
         return PatchImageSampleArgs(inst, info, image_res, image);
     }
 
@@ -950,6 +990,11 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     const auto view_type = image.GetViewType(image_res.is_array);
 
     if (inst.GetOpcode() == IR::Opcode::ImageQueryLodRaw) {
+        if (image_res.is_written) {
+            info.translation_failed = true;
+            info.requires_virtual_execution = true;
+            return;
+        }
         // Array layer is not part of OpImageQueryLod's coordinate. The
         // backend also represents cube images as 2D arrays, so omit face.
         auto* body = inst.Arg(2).Inst();
@@ -1067,6 +1112,8 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         } else if (IsImageInstruction(inst)) {
             PatchImageSharp(usage, info, descriptors, profile);
         }
+        if (info.translation_failed)
+            return;
     }
 
     // Pass 2: Patch instruction args
@@ -1079,6 +1126,8 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         } else if (IsDataRingInstruction(inst)) {
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }
+        if (info.translation_failed)
+            return;
     }
 }
 

@@ -153,6 +153,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::ImageAtomicOr32:
     case Opcode::ImageAtomicXor32:
     case Opcode::ImageAtomicExchange32:
+    case Opcode::ImageAtomicFCmpSwapBits32:
     case Opcode::ImageAtomicCmpSwap32:
     case Opcode::DataAppend:
     case Opcode::DataConsume:

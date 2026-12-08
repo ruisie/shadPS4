@@ -92,10 +92,14 @@ static Id ReverseSubtractAtomic(EmitContext& ctx, Id type, Id pointer, Id scope,
                            [&](Id old) { return ctx.OpISub(type, value, old); });
 }
 
+Id FixImageAtomicCoords(EmitContext& ctx, Id coords, AmdGpu::ImageType image_type);
+
 static Id GetImageAtomicPointer(EmitContext& ctx, u32 handle, Id coords, bool is_float) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id spv_pointer_type = is_float ? ctx.image_f32 : ctx.image_u32;
-    return ctx.OpImageTexelPointer(spv_pointer_type, texture.id, coords, ctx.ConstU32(0U));
+    return ctx.OpImageTexelPointer(spv_pointer_type, texture.id,
+                                   FixImageAtomicCoords(ctx, coords, texture.view_type),
+                                   ctx.ConstU32(0U));
 }
 
 static Id SharedAtomicB32(EmitContext& ctx, Id offset, Id value, AtomicFunc atomic_func,
@@ -364,8 +368,8 @@ static Id FloatCompareAtomicBits(EmitContext& ctx, Id pointer, Id scope, Id sema
 }
 
 static Id FloatMinMaxAtomicBits(EmitContext& ctx, Id pointer, Id scope, Id semantics,
-                                Id value, bool is_min) {
-    const auto bits = AtomicFloatBits::Make(ctx, true);
+                                Id value, bool is_min, bool wide = true) {
+    const auto bits = AtomicFloatBits::Make(ctx, wide);
     const Id key = bits.Key(ctx, value);
     const Id value_nan = bits.IsNan(ctx, value);
     return AtomicTransform(ctx, bits.type, pointer, scope, semantics, [&](Id old) {
@@ -682,6 +686,13 @@ Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id co
     return ImageAtomicB32(ctx, inst, handle, coords, value, &Sirit::Module::OpAtomicExchange);
 }
 
+Id EmitImageAtomicFCmpSwapBits32(EmitContext& ctx, IR::Inst*, u32 handle, Id coords,
+                                  Id value, Id compare) {
+    const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return FloatCompareAtomicBits(ctx, ptr, scope, semantics, value, compare, false);
+}
+
 Id EmitImageAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
                             Id cmp_value) {
     return ImageAtomicU32CmpSwap(ctx, inst, handle, coords, value, cmp_value,
@@ -732,13 +743,18 @@ static Id FMinMaxFallback(EmitContext& ctx, Id ptr, Id value, bool is_min) {
 
 static Id ImageAtomicFMinMax(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
                              bool is_min) {
-    if (ctx.profile.supports_image_fp32_atomic_min_max) {
+    const auto& texture = ctx.images[handle & 0xffffu];
+    if (!texture.atomic_float_bits && ctx.profile.supports_image_fp32_atomic_min_max) {
         auto atomic_fn = is_min ? &Sirit::Module::OpAtomicFMin : &Sirit::Module::OpAtomicFMax;
         return ImageAtomicB32(ctx, inst, handle, coords, value, atomic_fn, true);
-    } else {
-        const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
-        return FMinMaxFallback(ctx, ptr, value, is_min);
     }
+    // Raw R32_UINT view and a same-width CAS loop. In particular, this
+    // does not use integer atomics with a pointer into an R32_SFLOAT image.
+    const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const Id bits{ctx.OpBitcast(ctx.U32[1], value)};
+    return ctx.OpBitcast(ctx.F32[1],
+                        FloatMinMaxAtomicBits(ctx, ptr, scope, semantics, bits, is_min, false));
 }
 
 Id EmitImageAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {

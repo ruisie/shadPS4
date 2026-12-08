@@ -49,6 +49,8 @@ struct ImageSpecialization {
     AmdGpu::ImageType type = AmdGpu::ImageType::Color2D;
     bool is_integer = false;
     bool is_storage = false;
+    bool atomic_uint_view = false;
+    AmdGpu::NumberFormat number_format{};
     bool is_srgb = false;
     AmdGpu::DataFormat data_format{};
     AmdGpu::CompMapping dst_sel{};
@@ -137,6 +139,8 @@ struct StageSpecialization {
                          spec.type = sharp.GetViewType(desc.is_array);
                          spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
                          spec.is_storage = desc.is_written;
+                         spec.atomic_uint_view = desc.atomic_uint_view;
+                         spec.number_format = sharp.GetNumberFmt();
                          if (spec.is_storage) {
                              spec.data_format = AmdGpu::DataFormat(sharp.data_format);
                              spec.dst_sel = sharp.DstSelect();

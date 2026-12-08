@@ -130,6 +130,7 @@ struct ImageResource {
     SharpFetch<AmdGpu::Image> sharp_fetch{};
     bool is_depth{};
     bool is_atomic{};
+    bool atomic_uint_view{};
     bool is_array{};
     bool is_written{};
     bool is_r128{};
@@ -172,6 +173,10 @@ struct ImageResource {
         }
         out->pitch = out->width;
         return true;
+    }
+
+    AmdGpu::NumberFormat ViewNumberFormat(const AmdGpu::Image& image) const {
+        return atomic_uint_view ? AmdGpu::NumberFormat::Uint : image.GetNumberFmt();
     }
 
     u32 NumBindings(const auto& info) const {
