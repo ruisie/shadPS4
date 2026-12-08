@@ -88,6 +88,8 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::SharedAtomicAnd32:
     case IR::Opcode::SharedAtomicOr32:
     case IR::Opcode::SharedAtomicXor32:
+    case IR::Opcode::SharedAtomicSwap32:
+    case IR::Opcode::SharedAtomicMaskedOr32:
     case IR::Opcode::SharedAtomicCmpSwap32:
         RecordSharedMemInfo(info, inst, IR::Type::U32);
         break;
@@ -103,6 +105,8 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::SharedAtomicAnd64:
     case IR::Opcode::SharedAtomicOr64:
     case IR::Opcode::SharedAtomicXor64:
+    case IR::Opcode::SharedAtomicSwap64:
+    case IR::Opcode::SharedAtomicMaskedOr64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         info.uses_shared_int64_atomics = true;
         [[fallthrough]];
@@ -214,6 +218,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::BufferAtomicAnd64:
     case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicMaskedOr64:
     case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicSMax64:

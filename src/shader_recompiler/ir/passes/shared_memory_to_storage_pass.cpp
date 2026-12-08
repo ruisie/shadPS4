@@ -44,7 +44,11 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicAnd64:
     case IR::Opcode::SharedAtomicOr64:
     case IR::Opcode::SharedAtomicXor64:
+    case IR::Opcode::SharedAtomicSwap32:
+    case IR::Opcode::SharedAtomicMaskedOr32:
     case IR::Opcode::SharedAtomicCmpSwap32:
+    case IR::Opcode::SharedAtomicSwap64:
+    case IR::Opcode::SharedAtomicMaskedOr64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         return true;
     default:
@@ -78,6 +82,8 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program) {
             case IR::Opcode::SharedAtomicAnd32:
             case IR::Opcode::SharedAtomicOr32:
             case IR::Opcode::SharedAtomicXor32:
+            case IR::Opcode::SharedAtomicSwap32:
+            case IR::Opcode::SharedAtomicMaskedOr32:
             case IR::Opcode::SharedAtomicCmpSwap32:
                 used_types |= IR::Type::U32;
                 break;
@@ -99,6 +105,8 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program) {
             case IR::Opcode::SharedAtomicAnd64:
             case IR::Opcode::SharedAtomicOr64:
             case IR::Opcode::SharedAtomicXor64:
+            case IR::Opcode::SharedAtomicSwap64:
+            case IR::Opcode::SharedAtomicMaskedOr64:
             case IR::Opcode::SharedAtomicCmpSwap64:
                 used_types |= IR::Type::U64;
                 break;
@@ -232,6 +240,15 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
             case IR::Opcode::SharedAtomicXor32:
             case IR::Opcode::SharedAtomicXor64:
                 inst.ReplaceUsesWithAndRemove(ir.BufferAtomicXor(handle, address, inst.Arg(1), {}));
+                continue;
+            case IR::Opcode::SharedAtomicSwap32:
+            case IR::Opcode::SharedAtomicSwap64:
+                inst.ReplaceUsesWithAndRemove(ir.BufferAtomicSwap(handle, address, inst.Arg(1), {}));
+                continue;
+            case IR::Opcode::SharedAtomicMaskedOr32:
+            case IR::Opcode::SharedAtomicMaskedOr64:
+                inst.ReplaceUsesWithAndRemove(
+                    ir.BufferAtomicMaskedOr(handle, address, inst.Arg(1), inst.Arg(2), {}));
                 continue;
             case IR::Opcode::SharedAtomicCmpSwap32:
             case IR::Opcode::SharedAtomicCmpSwap64:

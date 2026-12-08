@@ -448,6 +448,33 @@ U32U64 IREmitter::SharedAtomicIRSub(const U32& address, const U32U64& data, bool
     }
 }
 
+U32U64 IREmitter::SharedAtomicSwap(const U32& address, const U32U64& value, bool is_gds) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicSwap32, Flags{is_gds},
+                            address, value);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicSwap64, Flags{is_gds},
+                            address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+U32U64 IREmitter::SharedAtomicMaskedOr(const U32& address, const U32U64& value,
+                                        const U32U64& mask, bool is_gds) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst<U32>(Opcode::SharedAtomicMaskedOr32, Flags{is_gds},
+                            address, value, mask);
+    case Type::U64:
+        return Inst<U64>(Opcode::SharedAtomicMaskedOr64, Flags{is_gds},
+                            address, value, mask);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
 U32U64 IREmitter::SharedAtomicCmpSwap(const U32& address, const U32U64& value,
                                       const U32U64& cmp_value, bool is_gds) {
     switch (value.Type()) {
@@ -737,6 +764,20 @@ Value IREmitter::BufferAtomicSwap(const Value& handle, const Value& address, con
         return Inst(Opcode::BufferAtomicSwap32, Flags{info}, handle, address, value);
     case Type::U64:
         return Inst(Opcode::BufferAtomicSwap64, Flags{info}, handle, address, value);
+    default:
+        ThrowInvalidType(value.Type());
+    }
+}
+
+Value IREmitter::BufferAtomicMaskedOr(const Value& handle, const Value& address, const Value& value,
+                                        const Value& mask, BufferInstInfo info) {
+    switch (value.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicMaskedOr32, Flags{info},
+                            handle, address, value, mask);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicMaskedOr64, Flags{info},
+                            handle, address, value, mask);
     default:
         ThrowInvalidType(value.Type());
     }

@@ -266,6 +266,34 @@ Id EmitSharedAtomicIRSub64(EmitContext& ctx, Id offset, Id value) {
     return ReverseSubtractAtomic(ctx, ctx.U64, pointer, scope, semantics, value);
 }
 
+Id EmitSharedAtomicSwap32(EmitContext& ctx, Id offset, Id value) {
+    return SharedAtomicB32(ctx, offset, value, &Sirit::Module::OpAtomicExchange);
+}
+
+Id EmitSharedAtomicSwap64(EmitContext& ctx, Id offset, Id value) {
+    return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicExchange);
+}
+
+static Id MaskedOrAtomic(EmitContext& ctx, Id type, Id ptr, Id scope, Id semantics,
+                         Id value, Id mask) {
+    return AtomicTransform(ctx, type, ptr, scope, semantics, [&](Id old) {
+        const Id keep{ctx.OpNot(type, mask)};
+        return ctx.OpBitwiseOr(type, ctx.OpBitwiseAnd(type, old, keep), value);
+    });
+}
+
+Id EmitSharedAtomicMaskedOr32(EmitContext& ctx, Id offset, Id value, Id mask) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U32)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return MaskedOrAtomic(ctx, ctx.U32[1], ptr, scope, semantics, value, mask);
+}
+
+Id EmitSharedAtomicMaskedOr64(EmitContext& ctx, Id offset, Id value, Id mask) {
+    const Id ptr{ctx.EmitSharedMemoryAccess(offset, PointerType::U64)};
+    const auto [scope, semantics]{SharedAtomicArgs(ctx)};
+    return MaskedOrAtomic(ctx, ctx.U64, ptr, scope, semantics, value, mask);
+}
+
 Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value) {
     return SharedAtomicU32CmpSwap(ctx, offset, value, cmp_value);
 }
@@ -420,6 +448,20 @@ Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
 
 Id EmitBufferAtomicSwap64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU64(ctx, handle, address, value, &Sirit::Module::OpAtomicExchange);
+}
+
+Id EmitBufferAtomicMaskedOr32(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                               Id value, Id mask) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U32)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return MaskedOrAtomic(ctx, ctx.U32[1], ptr, scope, semantics, value, mask);
+}
+
+Id EmitBufferAtomicMaskedOr64(EmitContext& ctx, IR::Inst*, u32 handle, Id address,
+                               Id value, Id mask) {
+    const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    return MaskedOrAtomic(ctx, ctx.U64, ptr, scope, semantics, value, mask);
 }
 
 Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,

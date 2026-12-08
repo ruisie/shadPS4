@@ -159,6 +159,26 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Xor, true);
     case Opcode::DS_XOR_RTN_B64:
         return DS_OP<IR::U64>(inst, AtomicOp::Xor, true);
+    case Opcode::DS_WRXCHG_RTN_B32:
+        return DS_OP(inst, AtomicOp::Swap, true);
+    case Opcode::DS_WRXCHG_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Swap, true);
+    case Opcode::DS_WRXCHG2_RTN_B32:
+        return DS_EXCHANGE_PAIR(32, false, inst);
+    case Opcode::DS_WRXCHG2ST64_RTN_B32:
+        return DS_EXCHANGE_PAIR(32, true, inst);
+    case Opcode::DS_WRXCHG2_RTN_B64:
+        return DS_EXCHANGE_PAIR(64, false, inst);
+    case Opcode::DS_WRXCHG2ST64_RTN_B64:
+        return DS_EXCHANGE_PAIR(64, true, inst);
+    case Opcode::DS_MSKOR_B32:
+        return DS_MASKED_OR(32, false, inst);
+    case Opcode::DS_MSKOR_RTN_B32:
+        return DS_MASKED_OR(32, true, inst);
+    case Opcode::DS_MSKOR_B64:
+        return DS_MASKED_OR(64, false, inst);
+    case Opcode::DS_MSKOR_RTN_B64:
+        return DS_MASKED_OR(64, true, inst);
     case Opcode::DS_CMPST_B32:
         return DS_CMPST(32, false, inst);
     case Opcode::DS_CMPST_RTN_B32:
@@ -250,6 +270,8 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     const IR::U32 addr_offset = ir.IAdd(addr, offset);
     const T original_val = [&] -> T {
         switch (op) {
+        case AtomicOp::Swap:
+            return ir.SharedAtomicSwap(addr_offset, data, is_gds);
         case AtomicOp::Add:
             return ir.SharedAtomicIAdd(addr_offset, data, is_gds);
         case AtomicOp::Umin:
@@ -307,6 +329,62 @@ void Translator::DS_OP_F32(const GcnInst& inst, AtomicOp op, bool rtn) {
     }();
     if (rtn) {
         SetDst(inst.dst[0], original_val);
+    }
+}
+
+void Translator::DS_EXCHANGE_PAIR(int bit_size, bool stride64, const GcnInst& inst) {
+    // Keep the same admission boundary as virtual execution. Equal addresses
+    // require guest-specific collision semantics that are not established.
+    if (inst.control.ds.gds || inst.control.ds.offset0 == inst.control.ds.offset1) {
+        return LogMissingOpcode(inst);
+    }
+    const IR::U32 addr{GetSrc(inst.src[0])};
+    const u32 scale = (bit_size / 8) * (stride64 ? 64 : 1);
+    const IR::U32 addr0 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset0) * scale));
+    const IR::U32 addr1 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset1) * scale));
+    IR::VectorReg dst{inst.dst[0].code};
+    // Snapshot both source values before producing any destination registers.
+    if (bit_size == 64) {
+        const IR::U64 src0{GetSrc64(inst.src[1])};
+        const IR::U64 src1{GetSrc64(inst.src[2])};
+        const IR::U64 old0{ir.SharedAtomicSwap(addr0, src0, false)};
+        const IR::U64 old1{ir.SharedAtomicSwap(addr1, src1, false)};
+        const auto pair0 = ir.UnpackUint2x32(old0);
+        const auto pair1 = ir.UnpackUint2x32(old1);
+        ir.SetVectorReg(dst++, IR::U32{ir.CompositeExtract(pair0, 0)});
+        ir.SetVectorReg(dst++, IR::U32{ir.CompositeExtract(pair0, 1)});
+        ir.SetVectorReg(dst++, IR::U32{ir.CompositeExtract(pair1, 0)});
+        ir.SetVectorReg(dst, IR::U32{ir.CompositeExtract(pair1, 1)});
+    } else {
+        const IR::U32 src0{GetSrc(inst.src[1])};
+        const IR::U32 src1{GetSrc(inst.src[2])};
+        const IR::U32 old0{ir.SharedAtomicSwap(addr0, src0, false)};
+        const IR::U32 old1{ir.SharedAtomicSwap(addr1, src1, false)};
+        ir.SetVectorReg(dst++, old0);
+        ir.SetVectorReg(dst, old1);
+    }
+}
+
+void Translator::DS_MASKED_OR(int bit_size, bool rtn, const GcnInst& inst) {
+    const bool is_gds = inst.control.ds.gds;
+    const IR::U32 addr{GetSrc(inst.src[0])};
+    const IR::U32 offset =
+        ir.Imm32((u32(inst.control.ds.offset1) << 8u) + u32(inst.control.ds.offset0));
+    const IR::U32 address = ir.IAdd(addr, offset);
+    if (bit_size == 64) {
+        const IR::U64 mask{GetSrc64(inst.src[1])};
+        const IR::U64 data{GetSrc64(inst.src[2])};
+        const IR::U64 old{ir.SharedAtomicMaskedOr(address, data, mask, is_gds)};
+        if (rtn) {
+            SetDst64(inst.dst[0], old);
+        }
+    } else {
+        const IR::U32 mask{GetSrc(inst.src[1])};
+        const IR::U32 data{GetSrc(inst.src[2])};
+        const IR::U32 old{ir.SharedAtomicMaskedOr(address, data, mask, is_gds)};
+        if (rtn) {
+            SetDst(inst.dst[0], old);
+        }
     }
 }
 

@@ -44,6 +44,7 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicAnd64:
     case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor64:
+    case IR::Opcode::BufferAtomicMaskedOr64:
     case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicSwap64:
     case IR::Opcode::BufferAtomicISub32:
@@ -64,6 +65,7 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicOr32:
     case IR::Opcode::BufferAtomicXor32:
     case IR::Opcode::BufferAtomicSwap32:
+    case IR::Opcode::BufferAtomicMaskedOr32:
     case IR::Opcode::BufferAtomicCmpSwap32:
     case IR::Opcode::BufferAtomicFCmpSwap32:
         return true;
@@ -129,7 +131,11 @@ inline bool IsDataRingInstruction(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicInc64:
     case IR::Opcode::SharedAtomicDec32:
     case IR::Opcode::SharedAtomicDec64:
+    case IR::Opcode::SharedAtomicSwap32:
+    case IR::Opcode::SharedAtomicMaskedOr32:
     case IR::Opcode::SharedAtomicCmpSwap32:
+    case IR::Opcode::SharedAtomicSwap64:
+    case IR::Opcode::SharedAtomicMaskedOr64:
     case IR::Opcode::SharedAtomicCmpSwap64:
         return inst.Flags<bool>(); // is_gds
     default:
