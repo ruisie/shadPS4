@@ -1119,6 +1119,7 @@ inline constexpr Word ImageShaderLodClamp = 1u << 24;
 inline constexpr Word ImageQueryLod = 1u << 25;
 inline constexpr Word ImagePacked = 1u << 26;
 inline constexpr Word ImagePackedSigned = 1u << 27;
+inline constexpr Word ImageCoarseGradients = 1u << 28;
 
 struct Instruction {
     Op op;

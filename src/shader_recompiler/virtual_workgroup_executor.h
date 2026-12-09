@@ -2346,6 +2346,7 @@ private:
         const bool query = (inst.imm & 131072u) != 0;
         const bool array_view = (inst.imm & 262144u) != 0;
         const bool explicit_gradients = (inst.imm & ImageExplicitGradients) != 0;
+        const bool coarse_gradients = (inst.imm & ImageCoarseGradients) != 0;
         const bool sample_bias = (inst.imm & ImageShaderLodBias) != 0;
         const bool has_offset = (inst.imm & ImageTexelOffset) != 0;
         const bool gather = (inst.imm & ImageGather) != 0;
@@ -2357,7 +2358,7 @@ private:
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= Mask{ImagePackedSigned} * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= Mask{ImageCoarseGradients} * 2u || (explicit_mip && sampled) ||
             (packed && (sampled || query)) || (packed_signed && !packed) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u) | (packed ? ImagePacked : 0u) |
@@ -2365,6 +2366,7 @@ private:
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
+            (coarse_gradients && (!explicit_gradients || gather)) ||
             (lod_clamp && (!sampled || (!implicit_lod && !explicit_gradients))) ||
             (lod_query && (!sampled || !implicit_lod || (dmask & ~3u) || query || explicit_mip ||
                            unnormalized || level_zero || explicit_lod || explicit_gradients ||
@@ -2427,6 +2429,29 @@ private:
         for (Word k = 0; k < operands; ++k)
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
+        // CD shares the gradient-derived LOD within a quad. Equal operands
+        // make the result independent of which lane the texture unit selects.
+        if (coarse_gradients) {
+            for (Word first = 0; first < Width; first += 4) {
+                const Mask quad = Mask{15} << first;
+                if (!(active & quad))
+                    continue;
+                if ((wave.valid & quad) != quad)
+                    return Status::UndefinedInput;
+                const auto agrees = [&](Word reg) {
+                    if ((wave.vector_defined[reg] & quad) != quad)
+                        return false;
+                    const auto& lanes = wave.vgpr[reg];
+                    return lanes[first] == lanes[first + 1] && lanes[first] == lanes[first + 2] &&
+                           lanes[first] == lanes[first + 3];
+                };
+                for (Word k = 0; k < derivative_count; ++k)
+                    if (!agrees(derivative_reg + k))
+                        return Status::UndefinedInput;
+                if (lod_clamp && !agrees(coordinate_reg + coords))
+                    return Status::UndefinedInput;
+            }
+        }
         const auto depth_at = [&](Word level) { return layout->Slices(level); };
         const auto& mip_offsets = layout->offsets;
         const Word levels = layout->levels;

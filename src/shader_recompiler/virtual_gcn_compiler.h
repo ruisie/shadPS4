@@ -3879,12 +3879,50 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::IMAGE_GATHER4_CL_O:
         case Opcode::IMAGE_GATHER4_B_CL_O:
         case Opcode::IMAGE_GATHER4_C_CL_O:
-        case Opcode::IMAGE_GATHER4_C_B_CL_O: {
+        case Opcode::IMAGE_GATHER4_C_B_CL_O:
+        case Opcode::IMAGE_SAMPLE_CD:
+        case Opcode::IMAGE_SAMPLE_CD_CL:
+        case Opcode::IMAGE_SAMPLE_C_CD:
+        case Opcode::IMAGE_SAMPLE_C_CD_CL:
+        case Opcode::IMAGE_SAMPLE_CD_O:
+        case Opcode::IMAGE_SAMPLE_CD_CL_O:
+        case Opcode::IMAGE_SAMPLE_C_CD_O:
+        case Opcode::IMAGE_SAMPLE_C_CD_CL_O: {
             // The clamp is a trailing VADDR operand, after the image coordinates.
             // Normalize to the existing operation families, keeping the clamp
             // distinct so the executor can combine it with the sampler LOD range.
             auto opcode = inst.opcode;
+            bool lod_clamp = false;
+            bool coarse_gradients = false;
             switch (opcode) {
+            case Opcode::IMAGE_SAMPLE_CD_CL:
+                lod_clamp = true;
+                [[fallthrough]];
+            case Opcode::IMAGE_SAMPLE_CD:
+                opcode = Opcode::IMAGE_SAMPLE_D;
+                coarse_gradients = true;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_CD_CL:
+                lod_clamp = true;
+                [[fallthrough]];
+            case Opcode::IMAGE_SAMPLE_C_CD:
+                opcode = Opcode::IMAGE_SAMPLE_C_D;
+                coarse_gradients = true;
+                break;
+            case Opcode::IMAGE_SAMPLE_CD_CL_O:
+                lod_clamp = true;
+                [[fallthrough]];
+            case Opcode::IMAGE_SAMPLE_CD_O:
+                opcode = Opcode::IMAGE_SAMPLE_D_O;
+                coarse_gradients = true;
+                break;
+            case Opcode::IMAGE_SAMPLE_C_CD_CL_O:
+                lod_clamp = true;
+                [[fallthrough]];
+            case Opcode::IMAGE_SAMPLE_C_CD_O:
+                opcode = Opcode::IMAGE_SAMPLE_C_D_O;
+                coarse_gradients = true;
+                break;
             case Opcode::IMAGE_SAMPLE_CL:
                 opcode = Opcode::IMAGE_SAMPLE;
                 break;
@@ -3948,7 +3986,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             default:
                 break;
             }
-            const bool lod_clamp = opcode != inst.opcode;
+            lod_clamp |= !coarse_gradients && opcode != inst.opcode;
             const bool gather =
                 opcode == Opcode::IMAGE_GATHER4 || opcode == Opcode::IMAGE_GATHER4_L ||
                 opcode == Opcode::IMAGE_GATHER4_B || opcode == Opcode::IMAGE_GATHER4_LZ ||
@@ -4005,7 +4043,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                              Word(explicit_mip || explicit_lod || sample_bias) - Word(offset) -
                              Word(comparison) - Word(lod_clamp) -
                              (explicit_gradients ? 4u : 0u) ||
-                (explicit_gradients && image.unrm) ||
+                (explicit_gradients && image.unrm) || (coarse_gradients && !allow_interpolation) ||
                 (lod_clamp && (image.unrm || (!explicit_gradients && !allow_interpolation))) ||
                 (gather && (image.unrm || std::popcount(Word(image.dmask)) != 1)) ||
                 (comparison && (image.unrm || (gather && image.dmask != 1))) ||
@@ -4032,6 +4070,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                            : 0u) |
                       (image.da ? 262144u : 0u) |
                       (explicit_gradients ? ImageExplicitGradients : 0u) |
+                      (coarse_gradients ? ImageCoarseGradients : 0u) |
                       (sample_bias ? ImageShaderLodBias : 0u) | (offset ? ImageTexelOffset : 0u) |
                       (gather ? ImageGather : 0u) |
                       (comparison ? ImageDepthCompare : 0u) |

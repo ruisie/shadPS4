@@ -244,7 +244,6 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_SAMPLE_C_L_O:
     case Opcode::IMAGE_SAMPLE_C_B_O:
     case Opcode::IMAGE_SAMPLE_C_B_CL_O:
-    case Opcode::IMAGE_SAMPLE_CD:
         return IMAGE_SAMPLE(inst);
 
         // Image gather operations
@@ -771,8 +770,7 @@ IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::Scal
         info.gather_comp.Assign(std::bit_width(mimg.dmask) - 1);
         info.is_gather.Assign(true);
     } else {
-        info.has_derivatives.Assign(flags.test(MimgModifier::Derivative) ||
-                                    flags.test(MimgModifier::CoarseDerivative));
+        info.has_derivatives.Assign(flags.test(MimgModifier::Derivative));
     }
 
     // Load all dwords of T# and S#. We will use them as the handle that will guide
@@ -844,8 +842,7 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const auto flags = MimgModifierFlags(mimg.mod);
     if (flags.test(MimgModifier::LodClamp) &&
         (!profile.supports_shader_resource_min_lod || mimg.unrm ||
-         (!flags.test(MimgModifier::Derivative) &&
-          !flags.test(MimgModifier::CoarseDerivative) && info.sw_stage != SwStage::Fragment))) {
+         (!flags.test(MimgModifier::Derivative) && info.sw_stage != SwStage::Fragment))) {
         // The virtual path has its own admission rules; do not silently
         // discard a shader operand when native execution lacks the feature.
         return LogMissingOpcode(inst);

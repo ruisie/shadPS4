@@ -131,6 +131,7 @@ const uint IMAGE_SHADER_LOD_CLAMP = 1u << 24u;
 const uint IMAGE_QUERY_LOD = 1u << 25u;
 const uint IMAGE_PACKED = 1u << 26u;
 const uint IMAGE_PACKED_SIGNED = 1u << 27u;
+const uint IMAGE_COARSE_GRADIENTS = 1u << 28u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -2206,6 +2207,13 @@ bool explicit_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uint de
     lod=max(lods[0],lods[1]);
     return true;
 }
+bool quad_register_agrees(uint base, uint reg, uint first, uvec2 quad) {
+    if (!defined_mask(base, reg, quad)) return false;
+    const uint first_value = read_v(base, reg, first);
+    for (uint k = 1u; k < 4u; ++k)
+        if (read_v(base, reg, first + k) != first_value) return false;
+    return true;
+}
 bool quad_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uint depth,uvec2 valid,out int lod) {
     uint first=lane&~3u;
     uvec2 mask=first<32u?uvec2(15u<<first,0u):uvec2(0u,15u<<(first-32u));
@@ -3788,6 +3796,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool explicit_lod=(imm.x&32768u)!=0u,implicit_lod=(imm.x&65536u)!=0u;
     bool query=(imm.x&131072u)!=0u,array_view=(imm.x&262144u)!=0u;
     bool explicit_gradients=(imm.x&524288u)!=0u;
+    bool coarse_gradients=(imm.x&IMAGE_COARSE_GRADIENTS)!=0u;
     bool sample_bias=(imm.x&1048576u)!=0u;
     bool has_offset=(imm.x&2097152u)!=0u;
     bool gather=(imm.x&IMAGE_GATHER)!=0u;
@@ -3797,12 +3806,13 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool packed=(imm.x&IMAGE_PACKED)!=0u,packed_signed=(imm.x&IMAGE_PACKED_SIGNED)!=0u;
     uint output_mask=gather?15u:dmask;
     bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_PACKED_SIGNED*2u||(explicit_mip&&sampled)||
+    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_COARSE_GRADIENTS*2u||(explicit_mip&&sampled)||
        (packed&&(sampled||query))||(packed_signed&&!packed)||
        (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)|(packed?IMAGE_PACKED:0u)|
                             (packed_signed?IMAGE_PACKED_SIGNED:0u)))||
        (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
        (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
+       (coarse_gradients&&(!explicit_gradients||gather))||
        (lod_clamp&&(!sampled||(!implicit_lod&&!explicit_gradients)))||
        (lod_query&&(!sampled||!implicit_lod||(dmask&~3u)!=0u||query||explicit_mip||
                    unnormalized||level_zero||explicit_lod||explicit_gradients||
@@ -3845,6 +3855,19 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     uint operands=prefix+coords+uint(explicit_mip||explicit_lod||lod_clamp);
     if(a>256u-operands)return INVALID;
     for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
+    if (coarse_gradients) {
+        for (uint first_lane = 0u; first_lane < 64u; first_lane += 4u) {
+            uvec2 quad = first_lane < 32u ? uvec2(15u << first_lane, 0u)
+                                         : uvec2(0u, 15u << (first_lane - 32u));
+            if (empty_mask(exec_mask & quad)) continue;
+            if (!empty_mask(quad & ~valid)) return UNDEFINED_INPUT;
+            for (uint k = 0u; k < derivative_count; ++k)
+                if (!quad_register_agrees(base, derivative_reg + k, first_lane, quad))
+                    return UNDEFINED_INPUT;
+            if (lod_clamp && !quad_register_agrees(base, coordinate_reg + coords, first_lane, quad))
+                return UNDEFINED_INPUT;
+        }
+    }
     uint levels = image_layout.levels;
     if (sampled && !level_zero && !select_lod && levels != 1u) return MEMORY_FAULT;
     uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
