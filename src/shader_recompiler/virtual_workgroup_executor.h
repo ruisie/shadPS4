@@ -9,6 +9,7 @@
 #include <vector>
 #include "shader_recompiler/virtual_cube_edges.h"
 #include "shader_recompiler/virtual_image_layout.h"
+#include "shader_recompiler/virtual_gws.h"
 #include "shader_recompiler/virtual_wave_executor.h"
 
 namespace Shader::Virtual {
@@ -226,6 +227,7 @@ enum class ResourceKind : Word {
     GdsSynchronizedSnapshot,
     GdsDispatchSnapshot,
     GdsAtomicSnapshot,
+    GwsSnapshot,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
@@ -1115,6 +1117,30 @@ public:
                 const auto status = StepScalarMemoryRead(wave, inst, buffers);
                 if (status != Status::Advanced)
                     return status;
+                break;
+            }
+            case Op::Gws: {
+                RawBufferView* binding = nullptr;
+                for (auto& resource : buffers) {
+                    if (resource.kind != ResourceKind::GwsSnapshot)
+                        continue;
+                    if (binding || resource.descriptor != std::array<Word, 4>{} ||
+                        resource.sgpr || resource.scalar_readable || resource.read_only ||
+                        resource.image_alias || !resource.gds_group)
+                        return Status::InvalidProgram;
+                    binding = &resource;
+                }
+                if (!binding || HasLanePrivateLds())
+                    return Status::InvalidProgram;
+                const auto step = ExecuteGws(binding->data, binding->gds_group - 1,
+                                             static_cast<Word>(index), static_cast<Word>(waves.size()),
+                                             wave, inst);
+                if (step.status != Status::Advanced)
+                    return step.status;
+                if (step.retired)
+                    ++wave.pc;
+                // A pending wave yields its turn without marking S_BARRIER
+                // arrival. Other waves and workgroups remain runnable.
                 break;
             }
             case Op::GdsAccess32:
