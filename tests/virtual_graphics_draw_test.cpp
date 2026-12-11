@@ -1230,14 +1230,16 @@ static void CheckDrawBufferOrderingTrace() {
         R::DrawBufferCoherence domain;
         assert(domain.Register(base, words, true));
         domain.Seal();
-        auto first = domain.PrepareTrace(make_trace(base + 4, 4, first_access));
+        const Word first_bytes = first_access == wide ? 8u : 4u;
+        auto first = domain.PrepareTrace(make_trace(base + 8, first_bytes, first_access));
         assert(first);
         domain.CommitTrace(*first);
         for (Word next_access : {DrawTraceRead, DrawTraceExclusive, add, wide}) {
-            const auto overlap = domain.PrepareTrace(make_trace(base + 7, 1, next_access));
+            const Word next_bytes = next_access == wide ? 8u : 4u;
+            const auto overlap = domain.PrepareTrace(make_trace(base + 8, next_bytes, next_access));
             assert(bool(overlap) == (first_access == next_access &&
                                       next_access != DrawTraceExclusive));
-            assert(domain.PrepareTrace(make_trace(base + 8, 4, next_access)));
+            assert(domain.PrepareTrace(make_trace(base + 16, next_bytes, next_access)));
         }
         // A non-writable region does not create an ordering obligation.
         const auto outside = domain.PrepareTrace(make_trace(base + 4096, 4, DrawTraceExclusive));
@@ -1247,6 +1249,31 @@ static void CheckDrawBufferOrderingTrace() {
         assert(!domain.PrepareTrace(malformed));
         malformed = make_trace(BufferAddressLimit - 1, 4, 1);
         assert(!domain.PrepareTrace(malformed));
+        assert(!domain.PrepareTrace(make_trace(base + 1, 4, add)));
+        assert(!domain.PrepareTrace(make_trace(base, 1, add)));
+        assert(!domain.PrepareTrace(make_trace(base + 4, 8, wide)));
+    }
+
+    // Different bytes in one dword can be independently accessed.
+    // A prior read of byte zero must not prohibit a store to byte one.
+    {
+        std::array<Word, count> words{};
+        R::DrawBufferCoherence domain;
+        assert(domain.Register(base, words, true));
+        domain.Seal();
+        auto first = domain.PrepareTrace(make_trace(base, 1, DrawTraceRead));
+        assert(first);
+        domain.CommitTrace(*first);
+        auto second = domain.PrepareTrace(make_trace(base + 1, 1, DrawTraceExclusive));
+        assert(second);
+        domain.CommitTrace(*second);
+        auto third = domain.PrepareTrace(make_trace(base + 2, 2, DrawTraceExclusive));
+        assert(third);
+        domain.CommitTrace(*third);
+        assert(domain.PrepareTrace(make_trace(base, 1, DrawTraceRead)));
+        assert(!domain.PrepareTrace(make_trace(base, 2, DrawTraceRead)));
+        assert(!domain.PrepareTrace(make_trace(base, 4, add)));
+        assert(!domain.PrepareTrace(make_trace(base + 2, 1, DrawTraceExclusive)));
     }
 
     std::vector<Word> a(count + DrawTraceWords), b(count + DrawTraceWords);

@@ -221,10 +221,45 @@ public:
         }
     }
 
-    // Every trace describes one independently replayed workgroup. Merge
-    // accesses by physical dword, ignoring regions that have no writer
-    // anywhere in this draw. A mixed intra-group history is exclusive.
+    // Pack four independent byte access classes into each physical dword.
+    // The snapshot/writeback unit remains a dword, but disjoint byte
+    // stores do not depend on invocation ordering. Atomic certificates
+    // must name an entire naturally aligned operand, never a subrange.
+    static constexpr Word AccessBits = 5;
+    static constexpr Word AccessMask = (1u << AccessBits) - 1;
+    static_assert(Virtual::DrawTraceMaxClass <= AccessMask);
+
     using AccessHistory = std::unordered_map<Address, Word>;
+
+    static constexpr Word ByteAccess(Word packed, Word byte) {
+        return (packed >> (byte * AccessBits)) & AccessMask;
+    }
+
+    static constexpr Word MergeAccess(Word prior, Word next) {
+        if (!prior || prior == next)
+            return next;
+        if (!next)
+            return prior;
+        return Virtual::DrawTraceExclusive;
+    }
+
+    static constexpr Word MergeWord(Word prior, Word next) {
+        Word result = 0;
+        for (Word byte = 0; byte < 4; ++byte)
+            result |= MergeAccess(ByteAccess(prior, byte), ByteAccess(next, byte)) <<
+                      (byte * AccessBits);
+        return result;
+    }
+
+    static constexpr bool Compatible(Word prior, Word next) {
+        for (Word byte = 0; byte < 4; ++byte) {
+            const Word a = ByteAccess(prior, byte), b = ByteAccess(next, byte);
+            if (a && b && (a != b || a == Virtual::DrawTraceExclusive))
+                return false;
+        }
+        return true;
+    }
+
     std::optional<AccessHistory> PrepareTrace(std::span<const Word> trace) const {
         using namespace Virtual;
         if (!sealed || trace.size() != DrawTraceWords || trace[0] > DrawTraceCapacity)
@@ -239,32 +274,42 @@ public:
             if (!bytes || bytes > 64 || !access || access > DrawTraceMaxClass ||
                 address >= BufferAddressLimit || bytes > BufferAddressLimit - address)
                 return std::nullopt;
+            if (access > DrawTraceExclusive) {
+                const Word atomic_bytes = access > DrawTraceExclusive + 8 ? 8u : 4u;
+                if (bytes != atomic_bytes || address % atomic_bytes)
+                    return std::nullopt;
+            }
             const Address first = address & ~Address{3};
-            const Address end = (address + bytes + 3) & ~Address{3};
-            // A writable buffer is aligned, so whole-word tracking also
-            // covers partial-byte and formatted accesses conservatively.
+            const Address limit = address + bytes;
+            const Address end = (limit + 3) & ~Address{3};
             if (!HasWritableAlias(first, (end - first) / sizeof(Word)))
                 continue;
             for (Address word = first; word < end; word += sizeof(Word)) {
                 if (!HasWritableAlias(word, 1))
                     continue;
-                auto [entry, inserted] = local.try_emplace(word, access);
-                if (!inserted && entry->second != access)
-                    entry->second = DrawTraceExclusive;
+                Word packed = 0;
+                for (Word byte = 0; byte < 4; ++byte)
+                    if (word + byte >= address && word + byte < limit)
+                        packed |= access << (byte * AccessBits);
+                auto [entry, inserted] = local.try_emplace(word, packed);
+                if (!inserted)
+                    entry->second = MergeWord(entry->second, packed);
             }
         }
         for (const auto& [word, access] : local) {
             const auto previous = access_history.find(word);
-            if (previous != access_history.end() &&
-                (access == DrawTraceExclusive || previous->second != access))
+            if (previous != access_history.end() && !Compatible(previous->second, access))
                 return std::nullopt;
         }
         return local;
     }
 
     void CommitTrace(const AccessHistory& local) const {
-        for (const auto& [word, access] : local)
-            access_history.try_emplace(word, access);
+        for (const auto& [word, access] : local) {
+            auto [entry, inserted] = access_history.try_emplace(word, access);
+            if (!inserted)
+                entry->second = MergeWord(entry->second, access);
+        }
     }
 
     struct WritebackSlice {
