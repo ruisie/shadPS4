@@ -2910,3 +2910,54 @@ TEST(VirtualGcn, DecodesAllPackedImageTransfersWithoutConflatingDmaskAndComponen
         }
     }
 }
+
+TEST(VirtualGcn, SignedSopkImmediatePreservesNegativeValueAndOverflow) {
+    using namespace Shader::Gcn;
+    const auto run = [](u32 opcode, u32 immediate, u32 input, bool initial_scc) {
+        // SOPK s0, simm16 followed by S_ENDPGM.
+        const u32 raw[] = {0xb0000000u | (opcode << 23) | immediate, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        const auto program = CompileVirtualProgram(decoded);
+        EXPECT_TRUE(program);
+        WaveState wave(64);
+        wave.SetScalar(0, input);
+        wave.scc = initial_scc;
+        wave.scc_defined = true;
+        if (program) {
+            EXPECT_EQ(Run(wave, program.code, 8), Status::Halted);
+        }
+        return std::pair{wave.sgpr[0], wave.scc};
+    };
+    for (const u32 immediate : {0u, 1u, 0x7fffu, 0x8000u, 0xffffu}) {
+        const u32 signed_value = immediate & 0x8000u ? immediate | 0xffff0000u : immediate;
+        for (const u32 input : {0u, 1u, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+            for (const bool scc : {false, true}) {
+                SCOPED_TRACE(immediate);
+                SCOPED_TRACE(input);
+                SCOPED_TRACE(scc);
+                const auto mov = run(0, immediate, input, scc);
+                EXPECT_EQ(mov.first, signed_value);
+                EXPECT_EQ(mov.second, scc);
+                const auto cmov = run(2, immediate, input, scc);
+                EXPECT_EQ(cmov.first, scc ? signed_value : input);
+                EXPECT_EQ(cmov.second, scc);
+                const auto add = run(15, immediate, input, scc);
+                const u32 sum = input + signed_value;
+                const bool overflow = ((input ^ sum) & (signed_value ^ sum) & 0x80000000u) != 0;
+                EXPECT_EQ(add.first, sum);
+                EXPECT_EQ(add.second, overflow);
+                const auto mul = run(16, immediate, input, scc);
+                EXPECT_EQ(mul.first, input * signed_value);
+                EXPECT_EQ(mul.second, scc);
+                const auto signed_equal = run(3, immediate, input, scc);
+                const auto unsigned_equal = run(9, immediate, input, scc);
+                EXPECT_EQ(signed_equal.first, input);
+                EXPECT_EQ(unsigned_equal.first, input);
+                EXPECT_EQ(signed_equal.second, input == signed_value);
+                EXPECT_EQ(unsigned_equal.second, input == immediate);
+            }
+        }
+    }
+}
