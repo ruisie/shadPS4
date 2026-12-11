@@ -2429,6 +2429,9 @@ private:
         const RawBufferView& sync, std::span<const RawBufferView> buffers) {
         if (sync.data.size() < GwsWaitBase ||
             sync.data.size() != GwsStorageWords(sync.data[0], sync.data[1]) ||
+            !sync.data[2] || sync.data[2] > GwsMaxResources ||
+            sync.sgpr || sync.scalar_readable || sync.read_only || sync.image_alias ||
+            sync.descriptor != std::array<Word, 4>{} ||
             !sync.gds_group || sync.gds_group > sync.data[0])
             return std::nullopt;
         const auto overlaps = [](std::span<const Word> a, std::span<const Word> b) {
