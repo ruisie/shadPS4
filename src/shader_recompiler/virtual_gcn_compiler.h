@@ -1868,7 +1868,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto& second = inst.src[2];
             const bool has_second_data =
                 store && dual && inst.control.ds.offset0 != inst.control.ds.offset1;
-            if (inst.control.ds.gds || !Vector(a) ||
+            if (inst.control.ds.gds) {
+                // Dual GDS addresses use the same byte interval in M0 as
+                // the single-address forms. Preserve each encoded offset.
+                // Narrow and equal-offset store semantics are not admitted.
+                if (!dual || !Vector(a) ||
+                    (store ? !has_second_data || !Vector(b) || !Vector(second) ||
+                                 b.code > VectorRegisters - regs ||
+                                 second.code > VectorRegisters - regs
+                           : !Vector(dst) || dst.code > VectorRegisters - 2 * regs))
+                    return bad();
+                const Word flags = Word(inst.control.ds.offset0) |
+                                   (Word(inst.control.ds.offset1) << 8) |
+                                   (store ? GdsWrite : 0u);
+                const Word pair = GdsPairControl(stride64, store ? second.code : 0u);
+                result.uses_gds = true;
+                result.writes_gds |= store;
+                op = {regs == 2 ? Op::GdsAccess64 : Op::GdsAccess32,
+                      store ? 0u : dst.code, a.code, store ? b.code : 0u,
+                      Mask{flags} | (Mask{pair} << 32)};
+                break;
+            }
+            if (!Vector(a) ||
                 (store ? !Vector(b) || b.code > VectorRegisters - regs ||
                              (has_second_data &&
                               (!Vector(second) || second.code > VectorRegisters - regs))
