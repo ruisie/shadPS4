@@ -10,6 +10,9 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     switch (inst.opcode) {
     case Opcode::S_BARRIER:
         return S_BARRIER();
+    case Opcode::DS_GWS_BARRIER:
+        // A cross-workgroup rendezvous is not a Vulkan workgroup barrier.
+        return LogMissingOpcode(inst);
     case Opcode::S_TTRACEDATA:
         LOG_WARNING(Render_Vulkan, "S_TTRACEDATA instruction!");
         return;
