@@ -72,6 +72,7 @@ const uint GWS_RESOURCE_BASE = 3u;
 const uint GWS_RESOURCE_WORDS = 6u;
 const uint GWS_WAIT_BASE = GWS_RESOURCE_BASE + 64u * GWS_RESOURCE_WORDS;
 const uint GWS_WAIT_WORDS = 4u;
+const uint GWS_DRAINS_GDS = 1u << 9u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -4427,60 +4428,111 @@ uint step_quad_sad(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     return ADVANCED;
 }
 
+// Find and validate the synchronization resource and its optional
+// dispatch-private GDS ledger. All storage intervals are checked before
+// any GWS operation can publish a release.
+bool gws_dispatch_backing(out uint backing, out uint count,
+                          out uint metadata, out uint metadata_words) {
+    backing = count = metadata = metadata_words = 0u;
+    uint sync_first = 0u, gds_first = 0u, gds_count = 0u;
+    bool seen_gds = false;
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint at = buffer_base + r * 7u;
+        uint tag = words[at + 6u];
+        if (tag == GWS_BINDING) {
+            if (count != 0u ||
+                (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
+                return false;
+            sync_first = words[at + 4u];
+            count = words[at + 5u];
+            if (sync_first > params.buffer_words || count < GWS_WAIT_BASE ||
+                count > params.buffer_words - sync_first)
+                return false;
+        } else if (tag == GDS_SNAPSHOT_BINDING || tag == GDS_ATOMIC_BINDING ||
+                   tag == GDS_DISPATCH_BINDING || tag == GDS_SYNC_BINDING ||
+                   tag == GDS_DRAW_BINDING || tag == GDS_SNAPSHOT_WRITE_BINDING) {
+            if (seen_gds || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
+                return false;
+            seen_gds = true;
+            if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_ATOMIC_BINDING &&
+                tag != GDS_DISPATCH_BINDING)
+                return false;
+            uint first = words[at + 4u], logical = words[at + 5u];
+            uint multiplier = tag == GDS_DISPATCH_BINDING ? 4u : 1u;
+            if (first > params.buffer_words || logical == 0u || logical > 16384u ||
+                logical > (params.buffer_words - first) / multiplier)
+                return false;
+            if (tag == GDS_DISPATCH_BINDING) {
+                gds_first = first;
+                gds_count = logical * 4u;
+                metadata = buffer_data + first + logical;
+                metadata_words = logical * 3u;
+            }
+        }
+    }
+    if (count == 0u) return false;
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint at = buffer_base + r * 7u;
+        uint tag = words[at + 6u];
+        if (tag == GWS_BINDING) continue;
+        uint first = words[at + 4u], logical = words[at + 5u];
+        uint multiplier = tag == GDS_DISPATCH_BINDING || tag == GDS_DRAW_BINDING ? 4u :
+                          tag == GDS_SYNC_BINDING ? 2u : 1u;
+        if (first > params.buffer_words ||
+            logical > (params.buffer_words - first) / multiplier)
+            return false;
+        uint end = first + logical * multiplier;
+        if (sync_first < end && first < sync_first + count)
+            return false;
+        if (gds_count != 0u && tag != GDS_DISPATCH_BINDING &&
+            gds_first < end && first < gds_first + gds_count)
+            return false;
+    }
+    backing = buffer_data + sync_first;
+    uint groups = words[backing], waves = words[backing + 1u];
+    uint resources = words[backing + 2u];
+    return groups != 0u && groups <= 16384u && waves != 0u && waves <= 16u &&
+        waves == wave_count && params.gds_group != 0u && params.gds_group <= groups &&
+        resources != 0u && resources <= 64u &&
+        count == GWS_WAIT_BASE + groups * waves * GWS_WAIT_WORDS;
+}
+
+bool gws_all_peers_drained(uint backing, uint participants, uint self, uint rid, uint epoch) {
+    for (uint i = 0u; i < participants; ++i) {
+        if (i == self) continue;
+        uint wait_at = backing + GWS_WAIT_BASE + i * GWS_WAIT_WORDS;
+        if (words[wait_at] != 3u || words[wait_at + 1u] != rid ||
+            words[wait_at + 2u] != epoch)
+            return false;
+    }
+    return true;
+}
+
 // Serialized dispatches own the complete synchronization table. Pending
 // GWS operations leave PC unchanged, so they can resume after any number
 // of workgroup slices or a host checkpoint/restore.
 uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm,
               out bool retired) {
     retired = false;
-    if (dst != 0u || b != 0u || imm.y != 0u || imm.x >= (6u << 6u) ||
+    if (dst != 0u || b != 0u || imm.y != 0u || (imm.x & ~0x3ffu) != 0u ||
         lane_private_lds || params.gds_group == 0u || params.serial_group == 0xffffffffu)
         return INVALID;
-    uint fn = imm.x >> 6u;
+    uint fn = (imm.x >> 6u) & 7u;
+    bool drains_gds = (imm.x & GWS_DRAINS_GDS) != 0u;
+    if (fn > 5u || (drains_gds && fn != 5u)) return INVALID;
     bool has_value = fn == 0u || fn == 2u || fn == 5u;
     if (has_value ? a >= 256u : a != 0u) return INVALID;
-    uint first = 0u, count = 0u;
-    for (uint r = 0u; r < buffer_count; ++r) {
-        uint at = buffer_base + r * 7u;
-        if (words[at + 6u] != GWS_BINDING) continue;
-        if (count != 0u ||
-            (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
-            return INVALID;
-        first = words[at + 4u];
-        count = words[at + 5u];
-        if (first > params.buffer_words || count < GWS_WAIT_BASE ||
-            count > params.buffer_words - first)
-            return INVALID;
-    }
-    if (count < GWS_WAIT_BASE) return INVALID;
-    // The virtual synchronization table is separate from ordinary guest
-    // memory. Check direct ABI submissions as well as renderer-packed ones.
-    for (uint r = 0u; r < buffer_count; ++r) {
-        uint at = buffer_base + r * 7u;
-        uint tag = words[at + 6u];
-        if (tag == GWS_BINDING) continue;
-        uint other_first = words[at + 4u], other_count = words[at + 5u];
-        uint multiplier = tag == GDS_DISPATCH_BINDING || tag == GDS_DRAW_BINDING ? 4u :
-                          tag == GDS_SYNC_BINDING ? 2u : 1u;
-        if (other_first > params.buffer_words ||
-            other_count > (params.buffer_words - other_first) / multiplier)
-            return INVALID;
-        if (first < other_first + other_count * multiplier && other_first < first + count)
-            return INVALID;
-    }
-    uint backing = buffer_data + first;
+    uint backing, count, metadata, metadata_words;
+    if (!gws_dispatch_backing(backing, count, metadata, metadata_words))
+        return INVALID;
     uint groups = words[backing], waves = words[backing + 1u];
     uint resources = words[backing + 2u];
-    if (groups == 0u || groups > 16384u || waves == 0u || waves > 16u ||
-        waves != wave_count || params.gds_group > groups || w >= waves ||
-        resources == 0u || resources > 64u ||
-        count != GWS_WAIT_BASE + groups * waves * GWS_WAIT_WORDS)
-        return INVALID;
+    if (w >= waves) return INVALID;
     uint waiter = backing + GWS_WAIT_BASE +
         ((params.gds_group - 1u) * waves + w) * GWS_WAIT_WORDS;
     uint wait_mode = words[waiter];
     uint pc = words[base + PC];
-    if (wait_mode > 2u || (wait_mode != 0u && words[waiter + 3u] != pc)) return INVALID;
+    if (wait_mode > 3u || (wait_mode != 0u && words[waiter + 3u] != pc)) return INVALID;
     if (empty_mask(mask)) {
         if (wait_mode != 0u) return INVALID;
         retired = true;
@@ -4502,8 +4554,9 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     if (wait_mode != 0u) {
         if (words[waiter + 1u] != rid || outstanding == 0u) return INVALID;
         uint stamp = words[waiter + 2u];
-        if (wait_mode == 2u) {
-            if (fn != 5u || mode != 3u || stamp > epoch) return INVALID;
+        if (wait_mode == 2u || wait_mode == 3u) {
+            if (fn != 5u || mode != 3u || drains_gds != (wait_mode == 3u) || stamp > epoch)
+                return INVALID;
             if (stamp == epoch) return ADVANCED;
             --outstanding;
         } else {
@@ -4546,6 +4599,12 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         if (mode != 1u && mode != 3u) return BARRIER_MISMATCH;
         if (counter == 0u) {
             if (epoch == 0xffffffffu) return INVALID;
+            bool full_dispatch = drains_gds && outstanding == max_waiters - 1u &&
+                gws_all_peers_drained(backing, max_waiters,
+                    (params.gds_group - 1u) * waves + w, rid, epoch);
+            // Clear only the race-tracking planes; never discard GDS data.
+            if (full_dispatch)
+                for (uint i = 0u; i < metadata_words; ++i) words[metadata + i] = 0u;
             words[resource] = 3u;
             words[resource + 2u] = epoch + 1u;
             words[resource + 1u] = value;
@@ -4556,7 +4615,7 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         words[resource] = 3u;
         words[resource + 1u] = counter - 1u;
         words[resource + 3u] = outstanding + 1u;
-        words[waiter] = 2u;
+        words[waiter] = drains_gds ? 3u : 2u;
         words[waiter + 1u] = rid;
         words[waiter + 2u] = epoch;
         words[waiter + 3u] = pc;
@@ -5822,6 +5881,14 @@ uint step_wave(uint w) {
             }
         }
         bool dispatch_gds = kind == GDS_DISPATCH_BINDING || draw_gds;
+        if (kind == GDS_DISPATCH_BINDING) {
+            for (uint r = 0u; r < buffer_count; ++r) {
+                if (words[buffer_base + r * 7u + 6u] != GWS_BINDING) continue;
+                uint sync, sync_count, metadata, metadata_words;
+                if (!gws_dispatch_backing(sync, sync_count, metadata, metadata_words))
+                    return INVALID;
+            }
+        }
         bool atomic_snapshot = kind == GDS_ATOMIC_BINDING;
         bool tracked = kind == GDS_SYNC_BINDING || dispatch_gds;
         if ((store && kind == GDS_SNAPSHOT_BINDING) ||
@@ -6548,7 +6615,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 152u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 153u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
