@@ -20,6 +20,21 @@
 namespace Shader::Gcn {
 
 void Translator::EmitDataShare(const GcnInst& inst) {
+    if (inst.control.ds.gds) {
+        switch (inst.opcode) {
+        case Opcode::DS_READ_I8:
+        case Opcode::DS_READ_U8:
+        case Opcode::DS_READ_I16:
+        case Opcode::DS_READ_U16:
+        case Opcode::DS_WRITE_B8:
+        case Opcode::DS_WRITE_B16:
+            // GDS subword stores use a masked transaction in the virtual path.
+            // Native LDS lowering cannot model the separate global address space.
+            return LogMissingOpcode(inst);
+        default:
+            break;
+        }
+    }
     switch (inst.opcode) {
     case Opcode::DS_READ_I8:
     case Opcode::DS_READ_U8:
