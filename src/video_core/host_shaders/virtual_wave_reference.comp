@@ -5804,6 +5804,23 @@ uint step_wave(uint w) {
             kind = tag;
         }
         bool draw_gds = kind == GDS_DRAW_BINDING;
+        if (draw_gds) {
+            // The data, phase, ownership and last-group planes form
+            // one private resource. Other descriptors cannot alias them.
+            for (uint r = 0u; r < buffer_count; ++r) {
+                uint at = buffer_base + r * 7u;
+                uint tag = words[at + 6u];
+                if (tag == GDS_DRAW_BINDING) continue;
+                uint other_first = words[at + 4u], other_count = words[at + 5u];
+                uint multiplier = tag == GDS_DISPATCH_BINDING ? 4u :
+                                  tag == GDS_SYNC_BINDING ? 2u : 1u;
+                if (other_first > params.buffer_words ||
+                    other_count > (params.buffer_words - other_first) / multiplier ||
+                    (first < other_first + other_count * multiplier &&
+                     other_first < first + count * 4u))
+                    return INVALID;
+            }
+        }
         bool dispatch_gds = kind == GDS_DISPATCH_BINDING || draw_gds;
         bool atomic_snapshot = kind == GDS_ATOMIC_BINDING;
         bool tracked = kind == GDS_SYNC_BINDING || dispatch_gds;
