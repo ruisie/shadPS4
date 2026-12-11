@@ -352,6 +352,16 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 b.count < GwsWaitBase + GwsWaitWords ||
                 b.count > GwsStorageWords(GwsMaxGroups, GwsMaxWaves))
                 return false;
+            // Synchronization bookkeeping is never a shader-visible
+            // memory alias, including the extra GDS race-tracking planes.
+            for (const auto& other : bindings) {
+                if (&other == &b)
+                    continue;
+                const Mask end = Mask{other.first} +
+                                 Mask{other.count} * GdsStorageMultiplier(other.kind);
+                if (Mask{b.first} < end && Mask{other.first} < Mask{b.first} + b.count)
+                    return false;
+            }
             seen_gws = true;
             continue;
         }
@@ -375,7 +385,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             return false;
         if (std::ranges::any_of(bindings.first(i), [&](const RawBinding& previous) {
                 if (previous.sgpr != b.sgpr || previous.kind == ResourceKind::ScalarMemory ||
-                    IsGdsSnapshot(previous.kind))
+                    IsGdsSnapshot(previous.kind) || previous.kind == ResourceKind::GwsSnapshot)
                     return false;
                 // Dynamic SGPR reuse may alternate an ordinary buffer
                 // descriptor and an image descriptor at the same register.
