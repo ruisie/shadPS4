@@ -726,6 +726,51 @@ static void CheckImageOrderingTrace() {
     }
 }
 
+static void CheckCompressedImageTrace() {
+    using K = ResourceKind;
+    constexpr Word count = 2 + 16 * 4;
+    std::vector<Word> a(count + DrawTraceWords), b(count + DrawTraceWords);
+    a[0] = a[1] = b[0] = b[1] = 4;
+    const std::array<Gpu::RawBinding, 3> bindings{{
+        {{1, 2, 3, 4}, 0, count, 0, K::ImageWriteLow},
+        {{5, 6, 7, 8}, 0, count, 4, K::ImageWriteHigh},
+        {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+    }};
+    R::DrawExactCoherence domain;
+    const auto key = R::DrawExactCoherence::Image(bindings[0], bindings[1]);
+    assert(domain.Register(key, std::span{a}.first(count), true, 2));
+    assert(domain.Register(key, std::span{b}.first(count), true, 2));
+    domain.Seal();
+    R::ReadOnlyBufferSet av{bindings, a, a, {}, nullptr, &domain};
+    R::ReadOnlyBufferSet bv{bindings, b, b, {}, nullptr, &domain};
+    const auto record = [&](std::vector<Word>& output, Word offset, Word run, Word access) {
+        output[count] = 1;
+        output[count + 1] = 0;
+        output[count + 2] = DrawTraceImageTag | (run - 1);
+        output[count + 3] = offset;
+        output[count + 4] = access;
+    };
+    auto output = a;
+    record(output, 6, 3, DrawTraceRead);
+    assert(av.AcceptOutput(output)); // texels 1, 2, 3
+    for (Word texel = 0; texel < 16; ++texel) {
+        auto peer = b;
+        peer[2 + texel * 4] = 77 + texel;
+        record(peer, 2 + texel * 4, 1, DrawTraceExclusive);
+        const bool admitted = texel < 1 || texel > 3;
+        assert(bv.AcceptOutput(peer) == admitted);
+        assert(a[2 + texel * 4] == (admitted ? 77 + texel : 0));
+    }
+    for (Word offset : {0u, count - 4, DrawTraceWholeImage}) {
+        auto malformed = a;
+        record(malformed, offset, 2, DrawTraceRead);
+        assert(!av.AcceptOutput(malformed));
+    }
+    auto malformed = a;
+    record(malformed, 2, 2, DrawTraceExclusive);
+    assert(!av.AcceptOutput(malformed));
+}
+
 static void CheckConvertedCrossStageImages() {
     using K=ResourceKind;
     using View=R::DrawResourceAccesses::ImageView;
@@ -1223,6 +1268,7 @@ int main() {
     CheckCrossStageImageSubresources();
     CheckOverlappingImagePublication();
     CheckImageOrderingTrace();
+    CheckCompressedImageTrace();
     CheckInstructionImageAliasOutput();
     CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();

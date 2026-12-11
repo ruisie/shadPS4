@@ -711,3 +711,26 @@ The graphics admission remains experimental.
   are rejected, rather than executed under invented PS4 ordering.
   No build, shader compiler/SPIR-V validation, CPU/Vulkan differential
   execution, game test or hardware comparison has been run for this batch.
+
+## Sampled image footprints (wave ABI 161–162; verification pending)
+
+- Instrument actual point, linear, gather, PCF, volume, mip interpolation,
+  and seamless cube texel fetches instead of recording a complete view.
+  Resource-info and LOD queries do not fetch texels. Border constants do
+  not create a memory access.
+- Per-instruction staging deduplicates component accesses for each lane;
+  sorting and coalescing across Wave64 encodes adjacent texels as a
+  single bounded read-range record. CPU and Vulkan produce the same
+  canonical order by construction; runtime differential testing remains
+  required. The renderer expands the range only as needed when comparing
+  physical aliases. Raw stores and atomics retain exclusive single-texel
+  records.
+- A footprint overflow or insufficient invocation trace capacity is
+  rejected before recording any partial result or modifying destination
+  registers. The 4096-record invocation bound and experimental admission
+  policy are unchanged.
+- Added source regression cases for filtering, mip selection, array and
+  volume reads, seamless cube corners, border constants, range merging,
+  invalid ranges, cross-wave conflicts and trace exhaustion.
+- No build, SPIR-V validation, differential execution or PS4 comparison
+  has been performed for this batch.

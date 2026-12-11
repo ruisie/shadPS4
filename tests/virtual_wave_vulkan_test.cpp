@@ -2473,6 +2473,129 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
     return 1;
 }
 
+static unsigned TestSampledImageFootprints(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using Layout = ImageSnapshotLayout;
+    using Kind = Layout::Kind;
+    constexpr Word n = 64;
+    constexpr Mask lanes = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+    unsigned checks = 0;
+    struct Scenario {
+        Kind kind;
+        Word width, height, slices, levels;
+        float x, y, z, lod;
+        Word sampler, filter, flags;
+        bool fixed_border;
+        std::vector<std::array<Word, 4>> taps; // mip, x, y, slice
+    };
+    constexpr Word linear = (1u << 20) | (1u << 22);
+    constexpr Word lz = 128u, explicit_lod = 32768u;
+    constexpr Word clamp = 2u | (2u << 3) | (2u << 6);
+    const std::vector<Scenario> cases{
+        {Kind::Image2D, 4, 4, 1, 1, .5f, .5f, 0, 0, clamp, 0, lz, false,
+            {{0, 2, 2, 0}}},
+        {Kind::Image2D, 4, 4, 1, 1, .5f, .5f, 0, 0, clamp, linear, lz, false,
+            {{0, 1, 1, 0}, {0, 2, 1, 0}, {0, 1, 2, 0}, {0, 2, 2, 0}}},
+        {Kind::Image2D, 4, 4, 1, 1, .5f, .5f, 0, 0, clamp, 0, lz | ImageGather, false,
+            {{0, 1, 1, 0}, {0, 2, 1, 0}, {0, 1, 2, 0}, {0, 2, 2, 0}}},
+        {Kind::Image2D, 4, 4, 1, 3, .5f, .5f, 0, .5f, clamp, 2u << 26, explicit_lod, false,
+            {{0, 2, 2, 0}, {1, 1, 1, 0}}},
+        {Kind::Image1D, 4, 1, 1, 1, .5f, 0, 0, 0, clamp, linear, lz, false,
+            {{0, 1, 0, 0}, {0, 2, 0, 0}}},
+        {Kind::Array1D, 4, 1, 2, 1, .5f, 1.f, 0, 0, clamp, linear, lz | 262144u, false,
+            {{0, 1, 0, 1}, {0, 2, 0, 1}}},
+        {Kind::Volume, 2, 2, 2, 1, .5f, .5f, .5f, 0, clamp, linear, lz, false,
+            {{0, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 1, 1, 0},
+             {0, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {0, 1, 1, 1}}},
+        {Kind::Cube, 1, 1, 6, 1, 1.f, 1.f, 0, 0, clamp, linear, lz, false,
+            {{0, 0, 0, 0}, {0, 0, 0, 2}, {0, 0, 0, 4}}},
+        {Kind::Image2D, 4, 4, 1, 1, -1.f, -1.f, 0, 0, 6u | (6u << 3), 0, lz, true,
+            {}},
+    };
+    for (const auto& test : cases) {
+        const auto layout = Layout::Create(test.width, test.height, test.slices, test.kind, test.levels);
+        assert(layout);
+        const Word count = layout->words;
+        std::vector<Word> initial(count + DrawTraceWords);
+        const auto header = layout->Header();
+        std::copy_n(header.begin(), layout->HeaderWords(), initial.begin());
+        if (test.fixed_border) initial[0] |= Layout::FixedBorder;
+        std::fill(initial.begin() + layout->HeaderWords(), initial.begin() + count, 0x3f800000u);
+        const std::array<Gpu::RawBinding, 3> bindings{{
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageHigh},
+            {{}, count, DrawTraceWords, 0, ResourceKind::DrawBufferTrace, false, true},
+        }};
+        WorkgroupState group(n, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = lanes;
+        for (Word i = 0; i < 8; ++i) wave.SetScalar(i, i + 1);
+        wave.SetScalar(8, test.sampler);
+        wave.SetScalar(9, test.levels > 1 ? 512u << 12 : 0u);
+        wave.SetScalar(10, test.filter);
+        wave.SetScalar(11, 0);
+        for (Word lane = 0; lane < n; ++lane) {
+            if (!(lanes & LaneBit(lane))) continue;
+            wave.SetVector(0, lane, std::bit_cast<Word>(test.x));
+            wave.SetVector(1, lane, std::bit_cast<Word>(test.y));
+            wave.SetVector(2, lane, std::bit_cast<Word>(
+                test.kind == Kind::Image2D ? test.lod : test.z));
+        }
+        const Word dmask = test.flags & ImageGather ? 1u : 15u;
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 8, 0, 0, dmask | 16u | (8u << 8) | test.flags},
+            {Op::Halt},
+        };
+        std::vector<Word> offsets;
+        for (const auto& t : test.taps) {
+            const auto at = layout->Texel(t[0], t[1], t[2], t[3]);
+            assert(at);
+            offsets.push_back(*at);
+        }
+        std::ranges::sort(offsets);
+        std::vector<std::array<Word, 4>> records;
+        for (Word i = 0; i < offsets.size();) {
+            const Word start = offsets[i++];
+            Word end = start;
+            while (i < offsets.size() && offsets[i] == end + 4)
+                end = offsets[i++];
+            records.push_back({0, DrawTraceImageTag | ((end - start) / 4), start, DrawTraceRead});
+        }
+        for (bool exhausted : {false, true}) {
+            if (exhausted && records.empty()) continue;
+            auto storage = initial;
+            if (exhausted) storage[count] = DrawTraceCapacity;
+            auto cpu_data = storage;
+            auto cpu = group;
+            std::array<RawBufferView, 3> views{{
+                {bindings[0].descriptor, std::span{cpu_data}.first(count), 0, ResourceKind::ImageLow},
+                {bindings[1].descriptor, std::span{cpu_data}.first(count), 4, ResourceKind::ImageHigh},
+                {{}, std::span{cpu_data}.subspan(count), 0, ResourceKind::DrawBufferTrace},
+            }};
+            const auto status = cpu.Run(code, 4, views);
+            assert(status == (exhausted ? Status::InvalidProgram : Status::Halted));
+            if (exhausted) {
+                assert(cpu_data == storage && cpu.Waves()[0].pc == 0);
+            } else {
+                assert(cpu_data[count] == records.size());
+                for (Word i = 0; i < records.size(); ++i)
+                    assert(std::ranges::equal(records[i],
+                        std::span{cpu_data}.subspan(count + 1 + i * DrawTraceRecordWords, 4)));
+            }
+            auto packed = Gpu::PackWorkgroup(n, group, Status::Advanced);
+            assert(Gpu::AppendRawBuffers(packed, bindings, storage));
+            Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            device.Execute(vm, {Gpu::AbiVersion, 1, n, 0, Word(std::size(code)), 4,
+                                Word(storage.size()), 0, Word(bindings.size()), 0});
+            auto expected = Gpu::PackWorkgroup(n, cpu, status);
+            assert(Gpu::AppendRawBuffers(expected, bindings, cpu_data));
+            assert(std::equal(expected.begin(), expected.end(), state.mapped));
+            ++checks;
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWaveReference& vm) {
     namespace R = Shader::Replay;
     constexpr Word count = 18, invocations = 64;
@@ -7784,6 +7907,7 @@ int main(int argc, char** argv) {
     TestBoundedImageAtomics(device, vm);
     unsigned checks = TestIndependentImageViews(device, vm);
     checks += TestGraphicsImageOrderingTrace(device, vm);
+    checks += TestSampledImageFootprints(device, vm);
     checks += TestStorageImageDimensions(device, vm);
     checks += TestCoherentImageAliases(device, vm);
     checks += TestFormattedStorageImageWrites(device, vm);
