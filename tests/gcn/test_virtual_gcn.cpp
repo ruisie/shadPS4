@@ -1797,6 +1797,8 @@ TEST(VirtualGcn, LowersRelativeLdsSourceTwoInstructions) {
         {Opcode::DS_WRITE_SRC2_B64,AtomicFunction::Swap,true},
         {Opcode::DS_MIN_SRC2_F32,AtomicFunction::MinF,false},
         {Opcode::DS_MAX_SRC2_F32,AtomicFunction::MaxF,false},
+        {Opcode::DS_MIN_SRC2_F64,AtomicFunction::MinF,true},
+        {Opcode::DS_MAX_SRC2_F64,AtomicFunction::MaxF,true},
     };
     for(const auto& test:cases) {
         for(Word offset:{0u,4u,0x3ffeu,0x4000u,0x7ffeu}) {
@@ -1834,9 +1836,20 @@ TEST(VirtualGcn, LowersRelativeLdsSourceTwoInstructions) {
             EXPECT_EQ(gds.code[0].imm, Mask{offset|GdsWrite} |
                       (Mask{GdsSource2Control(test.fn)}<<32));
             source[0].control.ds.offset1|=128u;
-            EXPECT_FALSE(CompileVirtualProgram(source));
+            const auto packed_gds = CompileVirtualProgram(source);
+            ASSERT_TRUE(packed_gds);
+            EXPECT_EQ(packed_gds.code[0].op,gds.code[0].op);
+            EXPECT_EQ(packed_gds.code[0].a,7u);
+            EXPECT_EQ(packed_gds.code[0].imm,Mask{GdsWrite} |
+                      (Mask{GdsSource2Control(test.fn,true)}<<32));
             source[0].control.ds.gds=false;
-            EXPECT_FALSE(CompileVirtualProgram(source));
+            const auto packed_lds = CompileVirtualProgram(source);
+            ASSERT_TRUE(packed_lds);
+            EXPECT_EQ(packed_lds.code[0].op,Op::LdsSource2);
+            EXPECT_EQ(packed_lds.code[0].a,7u);
+            EXPECT_EQ(packed_lds.code[0].imm,LdsSource2AddressOffset |
+                      (test.wide?LdsSource2Wide:0u) |
+                      (Word(test.fn)<<LdsSource2FunctionShift));
         }
     }
 }
