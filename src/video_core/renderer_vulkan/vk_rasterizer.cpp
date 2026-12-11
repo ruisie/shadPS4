@@ -411,6 +411,25 @@ bool VirtualGraphicsEnabled(u32 subgroup_size) {
     return subgroup_size != 0 && subgroup_size != Shader::Virtual::Width;
 }
 
+// Until Liverpool's physical resource allocation and persistence are
+// verified, GWS replay is an explicit dispatch-private experiment.
+bool AllowExperimentalGwsReplay() {
+    static const bool enabled = [] {
+#ifdef _WIN32
+        char* value = nullptr;
+        size_t length = 0;
+        const auto error = _dupenv_s(&value, &length, "SHADPS4_EXPERIMENTAL_VIRTUAL_GWS");
+        const bool result = !error && value && std::string_view(value) == "1";
+        std::free(value);
+        return result;
+#else
+        const char* value = std::getenv("SHADPS4_EXPERIMENTAL_VIRTUAL_GWS");
+        return value && std::string_view(value) == "1";
+#endif
+    }();
+    return enabled;
+}
+
 struct GraphicsStaging {
     StagingBufferPool& pool;
     StagingBufferRef ref;
@@ -2507,6 +2526,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto compiled = V::CompileVirtualProgram(decoded, fp32, fragment,
                                                      fragment ? packed_targets : 0, factor, {},
                                                      ring, {}, fp64, limits, fetch, pgm.Address<VAddr>());
+            if (compiled.uses_gws)
+                return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
             if (compiled.writes_gds && std::ranges::any_of(compiled.code, [](const auto& inst) {
                     return V::IsGdsAccess(inst.op) && (inst.imm & V::GdsWrite) &&
                            !(inst.imm & V::GdsAtomic);
@@ -4555,8 +4576,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         virtual_compute_code = std::move(cache);
     }
     const auto& compiled = virtual_compute_code->program;
-    if (!compiled || (!compiled.writes_buffer && !compiled.write_image_mask && !compiled.writes_gds) ||
-        (!compiled.buffer_mask && !compiled.image_mask && !compiled.uses_gds) ||
+    if (!compiled || (compiled.uses_gws && !AllowExperimentalGwsReplay()) ||
+        (!compiled.writes_buffer && !compiled.write_image_mask && !compiled.writes_gds &&
+         !compiled.uses_gws) ||
+        (!compiled.buffer_mask && !compiled.image_mask && !compiled.uses_gds && !compiled.uses_gws) ||
         (compiled.buffer_mask && !compiled.raw_buffer_sgpr)) {
         return false;
     }
@@ -4614,7 +4637,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const bool prefer_virtual =
         needs_virtual_execution &&
         (!native_wave64 || (needs_buffer_atomic64 && !native_buffer_atomic64));
-    if (prefer_virtual == native_rejected ||
+    if ((!compiled.uses_gws && prefer_virtual == native_rejected) ||
         std::ranges::any_of(compiled.code,
                             [](const auto& inst) { return inst.op == V::Op::Export; })) {
         return false;
@@ -4690,7 +4713,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
     const auto& compiled = virtual_compute_code->program;
-    if (!capture.HasCapacity(compiled.uses_gds ? 1u : 0u))
+    if (!capture.HasCapacity(u32{compiled.uses_gds} + u32{compiled.uses_gws}))
         return false;
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
     const auto limits = instance.GetPhysicalDevice().getProperties().limits;
@@ -4949,6 +4972,30 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
              0});
         bytes += gds_bytes * V::GdsStorageMultiplier(gds_kind);
     }
+    const u64 gws_offset = bytes;
+    std::vector<u32> gws_initial;
+    if (compiled.uses_gws) {
+        // The experimental partition is private to this dispatch. The
+        // shader must initialize each resource before its first use.
+        // Do not assume that a GWS barrier certifies an otherwise racy
+        // cross-workgroup GDS byte transfer.
+        if (tracked_gds)
+            return false;
+        u32 groups = 1;
+        for (u32 dimension : dimensions) {
+            if (!dimension || dimension > V::GwsMaxGroups / groups)
+                return false;
+            groups *= dimension;
+        }
+        gws_initial = V::MakeGwsStorage(groups, G::WaveCount(invocations), V::GwsMaxResources);
+        const u64 gws_bytes = u64{gws_initial.size()} * sizeof(u32);
+        if (gws_initial.empty() || bytes > max_buffer_bytes || gws_bytes > max_buffer_bytes - bytes)
+            return false;
+        resources.push_back({{{}, static_cast<u32>(gws_offset / sizeof(u32)),
+                              static_cast<u32>(gws_initial.size()), 0, V::ResourceKind::GwsSnapshot},
+                             0, 0});
+        bytes += gws_bytes;
+    }
     if (bytes > max_buffer_bytes)
         return false;
     const u32 lds_words = cs.SharedMemSize() / 4;
@@ -4984,13 +5031,15 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             return false;
     }
     const u32 acyclic_steps = static_cast<u32>(compiled.code.size()) * G::WaveCount(invocations);
-    const u32 slices = has_backedge ? max_loop_slices
+    const u32 slices = (has_backedge || compiled.uses_gws) ? max_loop_slices
                                     : std::max(1u, (acyclic_steps + slice_steps - 1) / slice_steps);
     // Explicit latency policy, not a guest architectural limitation.
     if (u64{group_count} * slices > dispatch_budget) {
         return false;
     }
-    auto replay_schedule = V::ComputeReplaySchedule::Create(*batches, slices, has_backedge);
+    auto replay_schedule = V::ComputeReplaySchedule::Create(
+        *batches, slices, has_backedge, V::ComputeReplaySchedule::MaxCheckpointBytes,
+        compiled.uses_gws);
     if (!replay_schedule)
         return false;
     const auto fill_batch = [&](u8* mapped, u32 first) {
@@ -5048,6 +5097,9 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     if (!fill_batch(state.mapped, 0)) {
         return false;
     }
+    if (compiled.uses_gws)
+        std::memcpy(state.mapped + resource_offset + gws_offset, gws_initial.data(),
+                    gws_initial.size() * sizeof(u32));
     if (synchronized_gds) {
         auto* access_state = state.mapped + resource_offset + gds_offset + gds->SizeBytes();
         std::memset(access_state, 0, gds->SizeBytes() * (V::GdsStorageMultiplier(gds_kind) - 1));
@@ -5243,7 +5295,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             if (!replay_schedule->Live(absolute))
                 continue;
             dispatch.serial_group = index;
-            dispatch.gds_group = dispatch_gds ? absolute + 1 : 0;
+            dispatch.gds_group = (dispatch_gds || compiled.uses_gws) ? absolute + 1 : 0;
             // Acyclic programs can execute their complete bounded slice
             // sequence at once. Polling programs yield to other groups.
             const u32 count = replay_schedule->Interleaved() ? 1u : slices;
@@ -5309,6 +5361,11 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     }
     if (!replay_schedule->Done() || !validate_image_aliases())
         return false;
+    if (compiled.uses_gws) {
+        const auto* sync = reinterpret_cast<const u32*>(state.mapped + resource_offset + gws_offset);
+        if (!V::GwsQuiescent({sync, gws_initial.size()}))
+            return false;
+    }
     for (std::size_t i = 0; i < capture.memory.size(); ++i) {
         const auto& memory = capture.memory[i];
         const auto& binding = resources[scalar_bindings_first + i].binding;
