@@ -646,14 +646,14 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
 int source2_displacement(uint flags) {
     return (int(flags & 0x3fffu) - int(flags & 0x4000u)) * 4;
 }
-uint source2_target(uint address, bool packed) {
-    return packed ? address & 0x1ffffu : address;
+uint source2_target(uint address, bool packed_address) {
+    return packed_address ? address & 0x1ffffu : address;
 }
 uint step_lds_source2(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint flags=imm.x,width=(flags&(1u<<15u))!=0u?2u:1u;
     uint fn=(flags>>16u)&15u;
-    bool packed = (flags & (1u << 20u)) != 0u;
-    if(imm.y!=0u || flags>>21u!=0u || (packed && (flags & 0x7fffu) != 0u) ||
+    bool packed_address = (flags & (1u << 20u)) != 0u;
+    if(imm.y!=0u || flags>>21u!=0u || (packed_address && (flags & 0x7fffu) != 0u) ||
        dst!=0u || b!=0u || a>=256u ||
        lane_private_lds || fn==1u) return INVALID;
     if(empty_mask(mask)) return ADVANCED;
@@ -666,8 +666,8 @@ uint step_lds_source2(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(mask,lane))continue;
         uint address = read_v(base,a,lane);
-        uint target = source2_target(address, packed);
-        int displacement = source2_displacement(packed ? address >> 17u : flags);
+        uint target = source2_target(address, packed_address);
+        int displacement = source2_displacement(packed_address ? address >> 17u : flags);
         if(target>limit || bytes>limit-target || target%bytes!=0u) return MEMORY_FAULT;
         // Target is already bounded by the small LDS allocation; signed
         // addition cannot overflow even on a host without shaderInt64.
