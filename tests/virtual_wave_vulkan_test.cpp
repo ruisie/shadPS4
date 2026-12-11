@@ -2667,9 +2667,9 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
     constexpr Word count = 18, invocations = 64;
     const Word gw = Gpu::GroupWords(invocations, 0);
     unsigned checks = 0;
-    for (Word mode = 0; mode < 4; ++mode) {
+    for (Word mode = 0; mode < 9; ++mode) {
         const std::array<Gpu::RawBinding, 3> bindings{{
-            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageWriteLow},
+            {{1, (4u << 20) | (4u << 26), 3, 4}, 0, count, 0, ResourceKind::ImageWriteLow},
             {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageWriteHigh},
             {{}, count, DrawTraceWords, 0, ResourceKind::DrawBufferTrace, false, true},
         }};
@@ -2685,18 +2685,20 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
         }
         cpu_domain.Seal();
         gpu_domain.Seal();
-        const auto run = [&](Word stage, bool writes, Word x, bool admitted) {
+        const auto run = [&](Word stage, Op op, Word flags, Word x, bool admitted) {
+            const bool writes = op != Op::ImageLoad2D;
             WorkgroupState cpu(invocations, 0), gpu(invocations, 0);
             for (auto* group : {&cpu, &gpu}) {
                 auto& wave = group->Waves()[0];
                 wave.exec = LaneBit(32);
-                for (Word k = 0; k < 8; ++k) wave.SetScalar(k, k + 1);
+                for (Word k = 0; k < 8; ++k)
+                    wave.SetScalar(k, bindings[k / 4].descriptor[k % 4]);
                 wave.SetVector(0, 32, x);
                 wave.SetVector(1, 32, 0);
                 wave.SetVector(2, 32, 42 + stage);
             }
             const Instruction code[] = {
-                {writes ? Op::ImageStore2D : Op::ImageLoad2D, 2, 0, 0, 1},
+                {op, 2, 0, 0, flags},
                 {Op::Halt},
             };
             R::ReadOnlyBufferSet cv{bindings, cpu_storage[stage], cpu_storage[stage],
@@ -2714,7 +2716,10 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
             assert(actual_cpu[count] == 1 && actual_cpu[count + 1] == 0 &&
                    actual_cpu[count + 2] == DrawTraceImageTag &&
                    actual_cpu[count + 3] == 2 + x * 4 &&
-                   actual_cpu[count + 4] == (writes ? DrawTraceExclusive : DrawTraceRead));
+                   actual_cpu[count + 4] == (op == Op::ImageAtomic2D ?
+                       DrawImageAtomicAccess(DecodeBufferImageAtomic(flags & 15u), flags & 16u,
+                           bindings[0].descriptor[1], bindings[0].descriptor[3]) :
+                       writes ? DrawTraceExclusive : DrawTraceRead));
             auto packed = Gpu::PackWorkgroup(invocations, gpu, Status::Advanced);
             assert(Gpu::AppendRawBuffers(packed, bindings, gv.storage));
             Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
@@ -2735,8 +2740,25 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
             assert(cpu_storage[stage][count] == 0);
             ++checks;
         };
-        run(0, mode != 1 && mode != 2, 0, true);
-        run(1, mode != 2 && mode != 3, mode == 0 ? 1u : 0u, mode == 0 || mode == 2);
+        if (mode < 4) {
+            run(0, mode != 1 && mode != 2 ? Op::ImageStore2D : Op::ImageLoad2D,
+                1, 0, true);
+            run(1, mode != 2 && mode != 3 ? Op::ImageStore2D : Op::ImageLoad2D,
+                1, mode == 0 ? 1u : 0u, mode == 0 || mode == 2);
+        } else {
+            const Word add = EncodeBufferImageAtomic(AtomicFunction::Add);
+            const Word sub = EncodeBufferImageAtomic(AtomicFunction::Sub);
+            const Word min = EncodeBufferImageAtomic(AtomicFunction::MinU);
+            run(0, Op::ImageAtomic2D, add, 0, true);
+            switch (mode) {
+            case 4: run(1, Op::ImageAtomic2D, sub, 0, true); break;
+            case 5: run(1, Op::ImageAtomic2D, min, 0, false); break;
+            case 6: run(1, Op::ImageAtomic2D, add | 16u, 0, false); break;
+            case 7: run(1, Op::ImageLoad2D, 1, 0, false); break;
+            case 8: run(1, Op::ImageAtomic2D, add, 0, true); break;
+            }
+            assert(cpu_storage[0][2] == (mode == 4 ? Word(-1) : mode == 8 ? 85u : 42u));
+        }
     }
     return checks;
 }

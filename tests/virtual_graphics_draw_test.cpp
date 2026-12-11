@@ -766,6 +766,63 @@ static void CheckImmutableTracePolicy() {
     assert(storage == initial);
 }
 
+static void CheckImageAtomicReductionTrace() {
+    using K = ResourceKind;
+    using View = R::DrawResourceAccesses::ImageView;
+    constexpr Word count = 18;
+    constexpr Word r32u = (4u << 20) | (4u << 26);
+    constexpr Word r32s = (4u << 20) | (5u << 26);
+    constexpr Word rgba8u = (10u << 20) | (4u << 26);
+    const Word add = DrawImageAtomicAccess(AtomicFunction::Add, false, r32u, 4);
+    assert(add > DrawTraceExclusive);
+    assert(add == DrawImageAtomicAccess(AtomicFunction::Sub, false, r32s, 4));
+    assert(DrawImageAtomicAccess(AtomicFunction::Add, true, r32u, 4) == DrawTraceExclusive);
+    assert(DrawImageAtomicAccess(AtomicFunction::Add, false, rgba8u, 4) == DrawTraceExclusive);
+    assert(DrawImageAtomicAccess(AtomicFunction::Add, false, r32u, 5) == DrawTraceExclusive);
+    for (bool raw_peer : {false, true}) {
+        std::vector<Word> a(count + DrawTraceWords), b(count + DrawTraceWords);
+        a[0] = a[1] = b[0] = b[1] = 2;
+        const auto bind = [](Word format, Word selection) {
+            return std::array<Gpu::RawBinding, 3>{{
+                {{1, format, 3, selection}, 0, count, 0, K::ImageWriteLow},
+                {{5, 6, 7, 8}, 0, count, 4, K::ImageWriteHigh},
+                {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+            }};
+        };
+        const auto ab = bind(r32u, 4);
+        const auto bb = bind(raw_peer ? r32s : rgba8u, raw_peer ? 4u : 0xfacu);
+        const View view{1, 1, 1, {0, 1, 0, 1}, true};
+        const auto ak = R::DrawExactCoherence::Image(ab[0], ab[1]);
+        const auto bk = R::DrawExactCoherence::Image(bb[0], bb[1]);
+        // Raw R32 snapshots use canonical missing components; initialize
+        // those to the same values used by the physical conversion.
+        for (Word at = 2; at < count; at += 4) {
+            a[at + 3] = 1;
+            if (raw_peer) b[at + 3] = 1;
+        }
+        R::DrawExactCoherence domain;
+        assert(domain.Register(ak, std::span{a}.first(count), true, 2, view));
+        assert(domain.Register(bk, std::span{b}.first(count), true, 2, view));
+        domain.Seal();
+        const auto trace = [&](Word access) {
+            std::vector<Word> words(DrawTraceWords);
+            words[0] = 1;
+            words[2] = DrawTraceImageTag;
+            words[3] = 2;
+            words[4] = access;
+            return words;
+        };
+        const auto first = domain.PrepareImageTrace(trace(add), ab, a);
+        assert(first);
+        domain.CommitImageTrace(*first);
+        assert(bool(domain.PrepareImageTrace(trace(add), bb, b)) == raw_peer);
+        assert(!domain.PrepareImageTrace(trace(DrawTraceExclusive), bb, b));
+        assert(!domain.PrepareImageTrace(trace(DrawTraceRead), bb, b));
+        const Word min = DrawImageAtomicAccess(AtomicFunction::MinU, false, r32u, 4);
+        assert(!domain.PrepareImageTrace(trace(min), ab, a));
+    }
+}
+
 static void CheckCompressedImageTrace() {
     using K = ResourceKind;
     constexpr Word count = 2 + 16 * 4;
@@ -1309,6 +1366,7 @@ int main() {
     CheckOverlappingImagePublication();
     CheckImageOrderingTrace();
     CheckCompressedImageTrace();
+    CheckImageAtomicReductionTrace();
     CheckImmutableTracePolicy();
     CheckInstructionImageAliasOutput();
     CheckConvertedCrossStageImages();

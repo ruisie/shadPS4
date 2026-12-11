@@ -749,3 +749,18 @@ The graphics admission remains experimental.
 - Added regression sources for scalar/vector reads, full trace capacity,
   write non-suppression, sampled reads, immutable policy preservation and
   scratch publication. Compilation and execution remain deferred.
+
+## R32 image atomic admission (wave ABI 164; verification pending)
+
+- Image hazard history now records a width-qualified integer reduction
+  family instead of a binary read/write flag. Identity-selected R32 UINT
+  and SINT fields can share a matching non-returning reduction across
+  independently replayed graphics groups. Modular ADD/SUB commute.
+- Returning operations, incompatible functions, ordinary stores,
+  read/write mixtures and unproved image representations remain
+  exclusive. Physical alias projection downgrades a reduction to exclusive
+  when its target view does not preserve the same R32 atomic field.
+- Added differential regression sources for image atomics and host-side
+  checks for signed/unsigned raw aliases and packed-format rejection.
+  This is an admission extension, not an implementation of guest
+  inter-wave scheduling. Build and hardware validation remain deferred.
