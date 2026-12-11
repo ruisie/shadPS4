@@ -68,6 +68,10 @@ const uint VECTOR_MASK_ALU = 92u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
+const uint GDS_PAIR = 1u << 8u;
+const uint GDS_PAIR_STRIDE64 = 1u << 9u;
+const uint GDS_PAIR_SECOND_SHIFT = 16u;
+const uint GDS_PAIR_CONTROL_MASK = GDS_PAIR | GDS_PAIR_STRIDE64 | (255u << GDS_PAIR_SECOND_SHIFT);
 const uint SCALAR_READABLE = 1u << 16u;
 const uint READ_ONLY_BUFFER = 1u << 17u;
 const uint BUFFER_PERMISSIONS = SCALAR_READABLE | READ_ONLY_BUFFER;
@@ -5518,19 +5522,33 @@ uint step_wave(uint w) {
         bool atom = (imm.x & GDS_ATOMIC) != 0u;
         bool rtn = (imm.x & GDS_RETURN) != 0u;
         uint encoded = (imm.x >> 19u) & 15u;
-        uint fn = decode_ds_atomic(encoded, imm.y);
+        bool pair = (imm.y & GDS_PAIR) != 0u;
+        bool stride64 = (imm.y & GDS_PAIR_STRIDE64) != 0u;
+        uint second = (imm.y >> GDS_PAIR_SECOND_SHIFT) & 255u;
+        uint transfers = pair ? 2u : 1u;
+        uint words_per_lane = transfers * width;
+        uint fn = decode_ds_atomic(encoded, pair ? 0u : imm.y);
         uint compare = imm.x >> 24u;
         bool counter = (imm.x & (1u << 23u)) != 0u;
         bool cmp = atom && atomic_two_operand(fn);
-        if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
-            (fn == ATOMIC_WRAP && (wide || !rtn))) return INVALID;
+        if (pair) {
+            if ((imm.y & ~GDS_PAIR_CONTROL_MASK) != 0u ||
+                (imm.x & ~(65535u | GDS_STORE)) != 0u ||
+                (store ? second > 256u - width ||
+                             (imm.x & 255u) == ((imm.x >> 8u) & 255u)
+                       : second != 0u))
+                return INVALID;
+        } else if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
+                   (fn == ATOMIC_WRAP && (wide || !rtn))) {
+            return INVALID;
+        }
         if (a >= 256u || (store ? b > 256u - width : b != 0u) ||
-            (store && !rtn ? dst != 0u : dst > 256u - width) ||
-            (counter && (wide || !store || !atom || !rtn || a!=0u || b!=0u ||
-                         (fn!=2u && fn!=3u))) ||
-            (atom ? !store ||
-                        (cmp ? compare > 256u - width : compare != 0u)
-                  : imm.x >= GDS_ATOMIC))
+            (store && !rtn ? dst != 0u : dst > 256u - words_per_lane) ||
+            (counter && (wide || !store || !atom || !rtn || a != 0u || b != 0u ||
+                         (fn != 2u && fn != 3u))) ||
+            (!pair && (atom ? !store ||
+                                (cmp ? compare > 256u - width : compare != 0u)
+                          : imm.x >= GDS_ATOMIC)))
             return INVALID;
         uvec2 original_exec=exec_mask;
         if (store) exec_mask &= get_mask(base + EXPORT_LANES);
@@ -5539,6 +5557,8 @@ uint step_wave(uint w) {
         if (words[base + M0_DEFINED] == 0u || (!counter && !defined_mask(base, a, exec_mask)) ||
             (store && !counter && (!defined_mask(base, b, exec_mask) ||
                        (wide && !defined_mask(base, b + 1u, exec_mask)))) ||
+            (pair && store && (!defined_mask(base, second, exec_mask) ||
+                               (wide && !defined_mask(base, second + 1u, exec_mask)))) ||
             (cmp && (!defined_mask(base, compare, exec_mask) ||
                      (wide && !defined_mask(base, compare + 1u, exec_mask)))))
             return UNDEFINED_INPUT;
@@ -5576,94 +5596,125 @@ uint step_wave(uint w) {
         uint generation = words[group_base + 2u] & (GUEST_LDS_M0_BOUND - 1u);
         if (tracked && generation >= GDS_PHASE_LIMIT) return INVALID;
         uint phase = generation << GDS_PHASE_SHIFT;
-        uint wave_bit = 1u << ((base - (group_base + 3u)) / WAVE_WORDS);
+        uint wave_bit = tracked ? 1u << ((base - (group_base + 3u)) / WAVE_WORDS) : 0u;
         uint m0 = words[base + M0], start = m0 >> 16u, size = m0 & 65535u;
         if ((start & (bytes - 1u)) != 0u || start + size > count * 4u) return MEMORY_FAULT;
         uint offset = imm.x & 65535u;
-        uint indices[64];
-        uvec2 values[64], next_access[64], next_owner[64];
+        uvec4 indices[64], values[64], next_access[64], next_owner[64];
+        uvec2 comparisons[64], loaded[64], stored[64];
         uint access = atom ? GDS_ATOMIC_ACCESS : store ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
+        uint scale = bytes * (stride64 ? 64u : 1u);
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
-            uint address = counter ? 0u : read_v(base, a, lane);
-            if (address > 0xffffffffu - offset) return MEMORY_FAULT;
-            address += offset;
-            if ((address & (bytes - 1u)) != 0u || address > size || bytes > size - address)
-                return MEMORY_FAULT;
-            indices[lane] = buffer_data + first + (start + address) / 4u;
-            values[lane] = uvec2(0u);
-            for (uint k = 0u; k < width; ++k) {
-                uint index = indices[lane] + k;
-                if (dispatch_gds) {
-                    next_owner[lane][k] = track_dispatch_gds(words[index + count * 2u],
-                                                            params.gds_group, access);
-                    if (next_owner[lane][k] == 0u) return CONFLICTING_WRITES;
+            uint relative = counter ? 0u : read_v(base, a, lane);
+            for (uint transfer = 0u; transfer < transfers; ++transfer) {
+                uint delta = pair ? ((offset >> (transfer * 8u)) & 255u) * scale : offset;
+                if (relative > 0xffffffffu - delta) return MEMORY_FAULT;
+                uint address = relative + delta;
+                if ((address & (bytes - 1u)) != 0u || address > size || bytes > size - address)
+                    return MEMORY_FAULT;
+                uint first_word = buffer_data + first + (start + address) / 4u;
+                for (uint k = 0u; k < width; ++k) {
+                    uint slot = transfer * width + k;
+                    uint index = first_word + k;
+                    indices[lane][slot] = index;
+                    if (dispatch_gds) {
+                        next_owner[lane][slot] = track_dispatch_gds(words[index + count * 2u],
+                                                                  params.gds_group, access);
+                        if (next_owner[lane][slot] == 0u) return CONFLICTING_WRITES;
+                    }
+                    if (tracked) {
+                        uint state = words[index + count];
+                        bool same_group = !dispatch_gds ||
+                                          words[index + count * 3u] == params.gds_group;
+                        uint previous = same_group && (state >> GDS_PHASE_SHIFT) == generation
+                                            ? state : phase;
+                        uint waves_in_phase = previous & (GDS_WRITTEN_IN_PHASE - 1u);
+                        uint other_waves = waves_in_phase & ~wave_bit;
+                        bool all_atomic = atom && (waves_in_phase == 0u ||
+                                                   (previous & GDS_ATOMIC_ONLY_IN_PHASE) != 0u);
+                        if (other_waves != 0u && !all_atomic &&
+                            (store || (previous & GDS_WRITTEN_IN_PHASE) != 0u))
+                            return CONFLICTING_WRITES;
+                        next_access[lane][slot] =
+                            (previous & ~GDS_ATOMIC_ONLY_IN_PHASE) | wave_bit |
+                            (store ? GDS_WRITTEN_IN_PHASE : 0u) |
+                            (all_atomic ? GDS_ATOMIC_ONLY_IN_PHASE : 0u);
+                    }
+                    uint source = transfer != 0u ? second : b;
+                    values[lane][slot] = store && !counter ? read_v(base, source + k, lane)
+                                                          : words[index];
                 }
-                if (tracked) {
-                    uint state = words[index + count];
-                    bool same_group = !dispatch_gds ||
-                                      words[index + count * 3u] == params.gds_group;
-                    uint previous = same_group && (state >> GDS_PHASE_SHIFT) == generation
-                                        ? state : phase;
-                    uint waves_in_phase = previous & (GDS_WRITTEN_IN_PHASE - 1u);
-                    uint other_waves = waves_in_phase & ~wave_bit;
-                    bool all_atomic = atom && (waves_in_phase == 0u ||
-                                               (previous & GDS_ATOMIC_ONLY_IN_PHASE) != 0u);
-                    if (other_waves != 0u && !all_atomic &&
-                        (store || (previous & GDS_WRITTEN_IN_PHASE) != 0u))
-                        return CONFLICTING_WRITES;
-                    next_access[lane][k] = (previous & ~GDS_ATOMIC_ONLY_IN_PHASE) | wave_bit |
-                                           (store ? GDS_WRITTEN_IN_PHASE : 0u) |
-                                           (all_atomic ? GDS_ATOMIC_ONLY_IN_PHASE : 0u);
-                }
-                values[lane][k] = store && !counter ? read_v(base, b + k, lane) : words[index];
             }
-            uint at = indices[lane];
-            uvec2 compare_value = cmp ? uvec2(read_v(base, compare, lane),
-                                        wide ? read_v(base, compare + 1u, lane) : 0u) : uvec2(0u);
-            if (atom && !atomic_inputs_admissible(fn,
-                    uvec2(words[at], wide ? words[at + 1u] : 0u), values[lane], compare_value, wide))
-                return UNDEFINED_INPUT;
+            comparisons[lane] = cmp ? uvec2(read_v(base, compare, lane),
+                                     wide ? read_v(base, compare + 1u, lane) : 0u) : uvec2(0u);
             if (store && !atom) {
-                for (uint other = 0u; other < lane; ++other) {
-                    if (lane_set(exec_mask, other) && indices[other] == indices[lane] &&
-                        any(notEqual(values[other], values[lane])))
-                        return CONFLICTING_WRITES;
+                // A first address can alias another lane's second address.
+                // Check all touched dwords before writing either transfer.
+                for (uint other = 0u; other <= lane; ++other) {
+                    if (!lane_set(exec_mask, other)) continue;
+                    for (uint slot = 0u; slot < words_per_lane; ++slot) {
+                        uint prior_count = other == lane ? slot : words_per_lane;
+                        for (uint prior = 0u; prior < prior_count; ++prior) {
+                            if (indices[other][prior] == indices[lane][slot] &&
+                                values[other][prior] != values[lane][slot])
+                                return CONFLICTING_WRITES;
+                        }
+                    }
+                }
+            }
+        }
+        // Reconstruct the logical lane order in registers. Validate all
+        // arithmetic and all addresses before publishing any side effect.
+        if (atom) {
+            for (uint lane = 0u; lane < 64u; ++lane) {
+                if (!lane_set(exec_mask, lane)) continue;
+                uint index = indices[lane][0];
+                uvec2 old = uvec2(words[index], wide ? words[index + 1u] : 0u);
+                uvec2 operand = uvec2(values[lane][0], wide ? values[lane][1] : 0u);
+                if (!counter) {
+                    for (uint prior = lane; prior != 0u;) {
+                        --prior;
+                        if (lane_set(exec_mask, prior) && indices[prior][0] == index) {
+                            old = stored[prior];
+                            break;
+                        }
+                    }
+                }
+                if (!atomic_inputs_admissible(fn, old, operand, comparisons[lane], wide))
+                    return UNDEFINED_INPUT;
+                loaded[lane] = old;
+                if (counter) {
+                    stored[lane] = uvec2(atomic_value(fn, old.x,
+                        uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)), 0u), 0u);
+                } else if (wide) {
+                    stored[lane] = atomic_pair(fn, old, operand, comparisons[lane]);
+                } else {
+                    stored[lane] = uvec2(atomic_value(fn, old.x, operand.x,
+                                                     comparisons[lane].x), 0u);
                 }
             }
         }
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
-            uint index = indices[lane];
-            for (uint k = 0u; k < width; ++k) {
+            for (uint slot = 0u; slot < words_per_lane; ++slot) {
+                uint index = indices[lane][slot];
                 if (dispatch_gds) {
-                    words[index + k + count * 2u] = next_owner[lane][k];
-                    words[index + k + count * 3u] = params.gds_group;
+                    words[index + count * 2u] = next_owner[lane][slot];
+                    words[index + count * 3u] = params.gds_group;
                 }
-                if (tracked) words[index + k + count] = next_access[lane][k];
-            }
-            uvec2 loaded = values[lane], stored = loaded;
-            if (counter) {
-                uint first_lane=exec_mask.x!=0u?uint(findLSB(exec_mask.x)):
-                                                32u+uint(findLSB(exec_mask.y));
-                if(lane==first_lane)
-                    words[index]=atomic_value(fn,loaded.x,
-                        uint(bitCount(exec_mask.x)+bitCount(exec_mask.y)),0u);
-                write_v(base,dst,lane,loaded.x);
-                continue;
-            }
-            if (atom) {
-                loaded = uvec2(words[index], wide ? words[index + 1u] : 0u);
-                uvec2 comparison = uvec2(cmp ? read_v(base, compare, lane) : 0u,
-                                          cmp && wide ? read_v(base, compare + 1u, lane) : 0u);
-                if (wide)
-                    stored = atomic_pair(fn, loaded, stored, comparison);
-                else
-                    stored.x = atomic_value(fn, loaded.x, stored.x, comparison.x);
-            }
-            for (uint k = 0u; k < width; ++k) {
-                if (store) words[index + k] = stored[k];
-                if (!store || rtn) write_v(base, dst + k, lane, loaded[k]);
+                if (tracked) words[index + count] = next_access[lane][slot];
+                if (atom) {
+                    uint first_lane = exec_mask.x != 0u ? uint(findLSB(exec_mask.x)) :
+                                      32u + uint(findLSB(exec_mask.y));
+                    if (!counter || lane == first_lane)
+                        words[index] = stored[lane][slot];
+                    if (rtn) write_v(base, dst + slot, lane, loaded[lane][slot]);
+                } else if (store) {
+                    words[index] = values[lane][slot];
+                } else {
+                    write_v(base, dst + slot, lane, values[lane][slot]);
+                }
             }
         }
         break;
@@ -6146,7 +6197,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 145u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 146u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
