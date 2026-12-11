@@ -609,6 +609,11 @@ void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst, bool floa
 void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64,
                           const GcnInst& inst) {
     const bool is_gds = inst.control.ds.gds;
+    if (is_gds && is_pair) {
+        // Paired GDS transactions require M0 bounds and joint validation.
+        // The virtual path preserves both addresses as one guest operation.
+        return LogMissingOpcode(inst);
+    }
     const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
     const IR::VectorReg data0{inst.src[1].code};
     const IR::VectorReg data1{inst.src[2].code};
@@ -662,6 +667,11 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
 void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride64,
                          const GcnInst& inst) {
     const bool is_gds = inst.control.ds.gds;
+    if (is_gds && is_pair) {
+        // Paired GDS transactions require M0 bounds and joint validation.
+        // The virtual path preserves both addresses as one guest operation.
+        return LogMissingOpcode(inst);
+    }
     const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
