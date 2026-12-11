@@ -1025,6 +1025,63 @@ inline LocalMemoryAccess FragmentLocalMemory(const FragmentStage& stage) {
     return stage.lds_bytes ? LocalMemoryAccess::LanePrivate : LocalMemoryAccess::None;
 }
 
+// Several graphics stages may share GDS only when their visible effects
+// are invariant under interleaving. Different integer reductions generally
+// do not commute (e.g. MIN followed by ADD), so all participating stages
+// must use the same reduction and width. No result may feed shader control
+// flow or addressing, and no ordinary GDS read may observe intermediate data.
+class DrawGdsReduction {
+public:
+    bool Observe(const Virtual::Instruction& inst) {
+        using namespace Virtual;
+        if (!IsGdsAccess(inst.op))
+            return inst.op != Op::Gws;
+        constexpr Mask allowed = 0xffffu | GdsWrite | GdsAtomic |
+                                 (15u << GdsFunctionShift);
+        if ((inst.imm & ~allowed) || (inst.imm & (GdsWrite | GdsAtomic)) !=
+                (GdsWrite | GdsAtomic) || inst.dst)
+            return false;
+        const auto fn = static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u);
+        switch (fn) {
+        case AtomicFunction::Add:
+        case AtomicFunction::Sub:
+        case AtomicFunction::MinS:
+        case AtomicFunction::MinU:
+        case AtomicFunction::MaxS:
+        case AtomicFunction::MaxU:
+        case AtomicFunction::And:
+        case AtomicFunction::Or:
+        case AtomicFunction::Xor:
+            break;
+        default:
+            return false;
+        }
+        const Word width = inst.op == Op::GdsAccess64 ? 2u : 1u;
+        if (inst.a >= VectorRegisters || inst.b > VectorRegisters - width)
+            return false;
+        if (function && (*function != fn || words != width))
+            return false;
+        function = fn;
+        words = width;
+        return true;
+    }
+
+    bool Observe(std::span<const Virtual::Instruction> code) {
+        // Admission is transactional: a rejected stage must not change the
+        // reduction signature established by previously admitted stages.
+        auto candidate = *this;
+        for (const auto& inst : code)
+            if (!candidate.Observe(inst))
+                return false;
+        *this = candidate;
+        return true;
+    }
+
+private:
+    std::optional<Virtual::AtomicFunction> function;
+    Word words{};
+};
+
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,
                                    FragmentExportLayout exports = {}, bool allow_reads = false,
                                    LocalMemoryAccess local = LocalMemoryAccess::None,
@@ -1053,6 +1110,9 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             if (!allow_reads)
                 return false;
             break;
+        case Op::Gws:
+            // The graphics orchestrator has no global wave scheduler.
+            return false;
         case Op::GdsAccess32:
         case Op::GdsAccess64:
             if (!allow_reads || ((inst.imm & Virtual::GdsWrite) &&
