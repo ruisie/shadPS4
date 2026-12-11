@@ -4627,8 +4627,9 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
                         expected = Status::InvalidProgram;
                         break;
                     case 7:
-                        // Read the same element twice into independent output words.
+                        // Equal-offset reads have an unresolved second-destination contract.
                         inst.imm = (inst.imm & ~Mask{65535}) | 0x101u;
+                        expected = Status::InvalidProgram;
                         break;
                     case 8:
                         inst.dst = 256u - 2u * width + 1u;
@@ -4701,6 +4702,125 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
                     }
                     ++checks;
                 }
+            }
+        }
+    }
+    return checks;
+}
+
+static unsigned TestExtendedGdsTransfers(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word sentinel = 0xdeadbeefu;
+    unsigned checks = 0;
+    struct Mode { Word bytes; bool sign; Word extension; };
+    const Mode modes[] = {
+        {1, false, GdsNarrowControl(false, false)},
+        {1, true, GdsNarrowControl(false, true)},
+        {2, false, GdsNarrowControl(true, false)},
+        {2, true, GdsNarrowControl(true, true)},
+        {12, false, GdsWideControl(3)},
+        {16, false, GdsWideControl(4)},
+    };
+    for (const auto& mode : modes) {
+        const bool narrow = mode.bytes < 4;
+        const Word width = narrow ? 1u : mode.bytes / 4u;
+        const Word align = narrow ? mode.bytes : 16u;
+        const Word count = 32, start = 4;
+        for (bool store : {false, true}) {
+            if (store && mode.sign) continue;
+            for (Word fault = 0; fault < 8; ++fault) {
+                if (!store && (fault == 3 || fault == 4 || fault == 5)) continue;
+                WorkgroupState group(64, 0);
+                auto& wave = group.Waves()[0];
+                wave.exec = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+                wave.m0 = (start * 4u << 16u) | ((count - start) * 4u);
+                wave.m0_defined = true;
+                const Word lanes[] = {0, 31, 32, 63};
+                std::vector<Word> data(count, 0x807fa5f0u);
+                auto kind = store ? ResourceKind::GdsSnapshotWrite : ResourceKind::GdsSnapshot;
+                Instruction inst{Op::GdsAccess32, store ? 0u : 8u, 0, store ? 4u : 0u,
+                    Mask{store ? GdsWrite : 0u} | (Mask{mode.extension} << 32)};
+                for (Word i = 0; i < 4; ++i) {
+                    wave.SetVector(0, lanes[i], i * align);
+                    for (Word k = 0; k < width; ++k) {
+                        wave.SetVector(4 + k, lanes[i], 0x12348080u + i * 17u + k);
+                        wave.SetVector(8 + k, lanes[i], sentinel);
+                    }
+                }
+                Status expected = Status::Halted;
+                switch (fault) {
+                case 0: break;
+                case 1:
+                    wave.SetVector(0, 63, (count - start) * 4u);
+                    expected = Status::MemoryFault;
+                    break;
+                case 2:
+                    wave.vector_defined[0] &= ~LaneBit(63);
+                    expected = Status::UndefinedInput;
+                    break;
+                case 3:
+                    wave.vector_defined[4 + width - 1] &= ~LaneBit(63);
+                    expected = Status::UndefinedInput;
+                    break;
+                case 4:
+                    wave.SetVector(0, 63, 0);
+                    expected = Status::ConflictingWrites;
+                    break;
+                case 5:
+                    kind = ResourceKind::GdsSnapshot;
+                    expected = Status::InvalidProgram;
+                    break;
+                case 6:
+                    inst.imm |= Mask{1} << 63;
+                    expected = Status::InvalidProgram;
+                    break;
+                case 7:
+                    wave.m0_defined = false;
+                    expected = Status::UndefinedInput;
+                    break;
+                }
+                auto expected_data = data;
+                std::array<std::array<Word, 4>, 4> returned{};
+                if (expected == Status::Halted) {
+                    for (Word i = 0; i < 4; ++i) {
+                        const Word absolute = start * 4u + wave.vgpr[0][lanes[i]];
+                        const Word at = absolute / 4u;
+                        if (narrow) {
+                            const Word bits = mode.bytes * 8u, shift = (absolute & 3u) * 8u;
+                            const Word mask = (1u << bits) - 1u;
+                            if (store) {
+                                expected_data[at] = (expected_data[at] & ~(mask << shift)) |
+                                    ((wave.vgpr[4][lanes[i]] & mask) << shift);
+                            } else {
+                                Word value = (data[at] >> shift) & mask;
+                                if (mode.sign && (value & (1u << (bits - 1u)))) value |= ~mask;
+                                returned[i][0] = value;
+                            }
+                        } else for (Word k = 0; k < width; ++k) {
+                            if (store) expected_data[at + k] = wave.vgpr[4 + k][lanes[i]];
+                            else returned[i][k] = data[at + k];
+                        }
+                    }
+                }
+                const Instruction code[] = {inst, {Op::Halt}};
+                RawBufferView view{{}, data, 0, kind};
+                const Gpu::RawBinding binding{{}, 0, count, 0, kind};
+                auto packed = Gpu::PackWorkgroup(64, group, Status::Advanced);
+                assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, data));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                const auto status = group.Run(code, 8, &view);
+                assert(status == expected);
+                device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0, Word(std::size(code)),
+                                    8, Word(data.size()), 0, 1});
+                auto cpu = Gpu::PackWorkgroup(64, group, status);
+                assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, data));
+                assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
+                assert(data == expected_data);
+                for (Word i = 0; i < 4; ++i)
+                    for (Word k = 0; k < width; ++k)
+                        assert(wave.vgpr[8 + k][lanes[i]] ==
+                               (!store && expected == Status::Halted ? returned[i][k] : sentinel));
+                ++checks;
             }
         }
     }
@@ -5966,6 +6086,7 @@ int main(int argc, char** argv) {
     checks += TestGuestPcOperations(device, vm);
     checks += TestGdsWaveCounters(device, vm);
     checks += TestPairedGdsTransactions(device, vm);
+    checks += TestExtendedGdsTransfers(device, vm);
     checks += TestLdsSourceTwo(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
