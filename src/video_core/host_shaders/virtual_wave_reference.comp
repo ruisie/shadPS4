@@ -4439,6 +4439,21 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
             return INVALID;
     }
     if (count < GWS_WAIT_BASE) return INVALID;
+    // The virtual synchronization table is separate from ordinary guest
+    // memory. Check direct ABI submissions as well as renderer-packed ones.
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint at = buffer_base + r * 7u;
+        uint tag = words[at + 6u];
+        if (tag == GWS_BINDING) continue;
+        uint other_first = words[at + 4u], other_count = words[at + 5u];
+        uint multiplier = tag == GDS_DISPATCH_BINDING ? 4u :
+                          tag == GDS_SYNC_BINDING ? 2u : 1u;
+        if (other_first > params.buffer_words ||
+            other_count > (params.buffer_words - other_first) / multiplier)
+            return INVALID;
+        if (first < other_first + other_count * multiplier && other_first < first + count)
+            return INVALID;
+    }
     uint backing = buffer_data + first;
     uint groups = words[backing], waves = words[backing + 1u];
     uint resources = words[backing + 2u];
