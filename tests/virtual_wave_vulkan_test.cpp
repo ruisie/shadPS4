@@ -5145,7 +5145,7 @@ static unsigned TestPackedSourceTwo(Device& device, Vulkan::VirtualWaveReference
         const Word width = wide ? 2u : 1u;
         constexpr Word count = 128, base = 4;
         for (auto fn : functions) {
-            WorkgroupState group(64, gds ? 0 : count);
+            WorkgroupState group(64, gds ? 0 : count * sizeof(Word));
             auto& wave = group.Waves()[0];
             wave.exec = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
             wave.m0_defined = true;
@@ -5218,7 +5218,7 @@ static unsigned TestPackedSourceTwo(Device& device, Vulkan::VirtualWaveReference
         // Both signed endpoints, misalignment, cross-lane memory
         // dependencies, and invalid ABI fields must reject transactionally.
         for (Word mode = 0; mode < 9; ++mode) {
-            WorkgroupState group(64, gds ? 0 : count);
+            WorkgroupState group(64, gds ? 0 : count * sizeof(Word));
             auto& wave = group.Waves()[0];
             wave.exec = LaneBit(0) | LaneBit(63);
             wave.m0_defined = true;
