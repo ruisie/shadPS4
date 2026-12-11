@@ -72,6 +72,11 @@ const uint GDS_PAIR = 1u << 8u;
 const uint GDS_PAIR_STRIDE64 = 1u << 9u;
 const uint GDS_PAIR_SECOND_SHIFT = 16u;
 const uint GDS_PAIR_CONTROL_MASK = GDS_PAIR | GDS_PAIR_STRIDE64 | (255u << GDS_PAIR_SECOND_SHIFT);
+const uint GDS_WIDE_TRANSFER = 1u << 10u;
+const uint GDS_WIDE_128 = 1u << 11u;
+const uint GDS_NARROW_TRANSFER = 1u << 12u;
+const uint GDS_NARROW_16 = 1u << 13u;
+const uint GDS_NARROW_SIGNED = 1u << 14u;
 const uint SCALAR_READABLE = 1u << 16u;
 const uint READ_ONLY_BUFFER = 1u << 17u;
 const uint BUFFER_PERMISSIONS = SCALAR_READABLE | READ_ONLY_BUFFER;
@@ -5516,8 +5521,12 @@ uint step_wave(uint w) {
     case GDS_ACCESS:
     case GDS_ACCESS64: {
         bool wide = op == GDS_ACCESS64;
-        uint width = wide ? 2u : 1u;
-        uint bytes = width * 4u;
+        bool extended = (imm.y & GDS_WIDE_TRANSFER) != 0u;
+        bool narrow = (imm.y & GDS_NARROW_TRANSFER) != 0u;
+        bool sign = narrow && (imm.y & GDS_NARROW_SIGNED) != 0u;
+        uint width = extended ? ((imm.y & GDS_WIDE_128) != 0u ? 4u : 3u) : wide ? 2u : 1u;
+        uint bytes = narrow ? ((imm.y & GDS_NARROW_16) != 0u ? 2u : 1u) : width * 4u;
+        uint alignment = extended ? 16u : bytes;
         bool store = (imm.x & GDS_STORE) != 0u;
         bool atom = (imm.x & GDS_ATOMIC) != 0u;
         bool rtn = (imm.x & GDS_RETURN) != 0u;
@@ -5527,7 +5536,7 @@ uint step_wave(uint w) {
         uint second = (imm.y >> GDS_PAIR_SECOND_SHIFT) & 255u;
         uint transfers = pair ? 2u : 1u;
         uint words_per_lane = transfers * width;
-        uint fn = decode_ds_atomic(encoded, pair ? 0u : imm.y);
+        uint fn = decode_ds_atomic(encoded, pair || extended || narrow ? 0u : imm.y);
         uint compare = imm.x >> 24u;
         bool counter = (imm.x & (1u << 23u)) != 0u;
         bool cmp = atom && atomic_two_operand(fn);
@@ -5536,9 +5545,14 @@ uint step_wave(uint w) {
             uint exchange = GDS_STORE | GDS_ATOMIC | GDS_RETURN;
             if ((imm.y & ~GDS_PAIR_CONTROL_MASK) != 0u ||
                 (mode != 0u && mode != GDS_STORE && mode != exchange) ||
-                (store ? second > 256u - width ||
-                             (imm.x & 255u) == ((imm.x >> 8u) & 255u)
-                       : second != 0u))
+                (imm.x & 255u) == ((imm.x >> 8u) & 255u) ||
+                (store ? second > 256u - width : second != 0u))
+                return INVALID;
+        } else if (extended || narrow) {
+            uint allowed = extended ? GDS_WIDE_TRANSFER | GDS_WIDE_128 :
+                                      GDS_NARROW_TRANSFER | GDS_NARROW_16 | GDS_NARROW_SIGNED;
+            if (wide || (imm.y & ~allowed) != 0u || (store && sign) ||
+                (imm.x & ~(65535u | GDS_STORE)) != 0u)
                 return INVALID;
         } else if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
                    (fn == ATOMIC_WRAP && (wide || !rtn))) {
@@ -5548,7 +5562,7 @@ uint step_wave(uint w) {
             (store && !rtn ? dst != 0u : dst > 256u - words_per_lane) ||
             (counter && (wide || !store || !atom || !rtn || a != 0u || b != 0u ||
                          (fn != 2u && fn != 3u))) ||
-            (!pair && (atom ? !store ||
+            (!pair && !extended && !narrow && (atom ? !store ||
                                 (cmp ? compare > 256u - width : compare != 0u)
                           : imm.x >= GDS_ATOMIC)))
             return INVALID;
@@ -5556,14 +5570,14 @@ uint step_wave(uint w) {
         if (store) exec_mask &= get_mask(base + EXPORT_LANES);
         if (empty_mask(exec_mask)) break;
         if (counter && any(notEqual(exec_mask,original_exec))) return UNDEFINED_INPUT;
-        if (words[base + M0_DEFINED] == 0u || (!counter && !defined_mask(base, a, exec_mask)) ||
-            (store && !counter && (!defined_mask(base, b, exec_mask) ||
-                       (wide && !defined_mask(base, b + 1u, exec_mask)))) ||
-            (pair && store && (!defined_mask(base, second, exec_mask) ||
-                               (wide && !defined_mask(base, second + 1u, exec_mask)))) ||
-            (cmp && (!defined_mask(base, compare, exec_mask) ||
-                     (wide && !defined_mask(base, compare + 1u, exec_mask)))))
+        if (words[base + M0_DEFINED] == 0u || (!counter && !defined_mask(base, a, exec_mask)))
             return UNDEFINED_INPUT;
+        for (uint k = 0u; k < width; ++k) {
+            if ((store && !counter && !defined_mask(base, b + k, exec_mask)) ||
+                (pair && store && !defined_mask(base, second + k, exec_mask)) ||
+                (cmp && !defined_mask(base, compare + k, exec_mask)))
+                return UNDEFINED_INPUT;
+        }
 
         uint first = 0u, count = 0u;
         uint kind = GDS_SNAPSHOT_BINDING;
@@ -5600,9 +5614,9 @@ uint step_wave(uint w) {
         uint phase = generation << GDS_PHASE_SHIFT;
         uint wave_bit = tracked ? 1u << ((base - (group_base + 3u)) / WAVE_WORDS) : 0u;
         uint m0 = words[base + M0], start = m0 >> 16u, size = m0 & 65535u;
-        if ((start & (bytes - 1u)) != 0u || start + size > count * 4u) return MEMORY_FAULT;
+        if ((start & (alignment - 1u)) != 0u || start + size > count * 4u) return MEMORY_FAULT;
         uint offset = imm.x & 65535u;
-        uvec4 indices[64], values[64], next_access[64], next_owner[64];
+        uvec4 indices[64], values[64], next_access[64], next_owner[64], write_masks[64];
         uvec2 comparisons[64], loaded[64], stored[64];
         uvec4 exchange_old[64];
         uint access = atom ? GDS_ATOMIC_ACCESS : store ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
@@ -5614,9 +5628,12 @@ uint step_wave(uint w) {
                 uint delta = pair ? ((offset >> (transfer * 8u)) & 255u) * scale : offset;
                 if (relative > 0xffffffffu - delta) return MEMORY_FAULT;
                 uint address = relative + delta;
-                if ((address & (bytes - 1u)) != 0u || address > size || bytes > size - address)
+                if ((address & (alignment - 1u)) != 0u || address > size || bytes > size - address)
                     return MEMORY_FAULT;
                 uint first_word = buffer_data + first + (start + address) / 4u;
+                uint shift = ((start + address) & 3u) * 8u;
+                uint component_mask = 0xffffffffu;
+                if (narrow) component_mask = (1u << (bytes * 8u)) - 1u;
                 for (uint k = 0u; k < width; ++k) {
                     uint slot = transfer * width + k;
                     uint index = first_word + k;
@@ -5645,8 +5662,23 @@ uint step_wave(uint w) {
                             (all_atomic ? GDS_ATOMIC_ONLY_IN_PHASE : 0u);
                     }
                     uint source = transfer != 0u ? second : b;
-                    values[lane][slot] = store && !counter ? read_v(base, source + k, lane)
-                                                          : words[index];
+                    if (narrow) {
+                        if (store) {
+                            values[lane][slot] = (read_v(base, source, lane) & component_mask) << shift;
+                            write_masks[lane][slot] = component_mask << shift;
+                        } else {
+                            uint value = (words[index] >> shift) & component_mask;
+                            if (sign) {
+                                uint sign_bit = 1u << (bytes * 8u - 1u);
+                                value = (value ^ sign_bit) - sign_bit;
+                            }
+                            values[lane][slot] = value;
+                        }
+                    } else {
+                        values[lane][slot] = store && !counter ? read_v(base, source + k, lane)
+                                                              : words[index];
+                        write_masks[lane][slot] = 0xffffffffu;
+                    }
                 }
             }
             comparisons[lane] = cmp ? uvec2(read_v(base, compare, lane),
@@ -5660,7 +5692,8 @@ uint step_wave(uint w) {
                         uint prior_count = other == lane ? slot : words_per_lane;
                         for (uint prior = 0u; prior < prior_count; ++prior) {
                             if (indices[other][prior] == indices[lane][slot] &&
-                                values[other][prior] != values[lane][slot])
+                                ((values[other][prior] ^ values[lane][slot]) &
+                                 write_masks[other][prior] & write_masks[lane][slot]) != 0u)
                                 return CONFLICTING_WRITES;
                         }
                     }
@@ -5754,7 +5787,8 @@ uint step_wave(uint w) {
                         words[index] = stored[lane][slot];
                     if (rtn) write_v(base, dst + slot, lane, loaded[lane][slot]);
                 } else if (store) {
-                    words[index] = values[lane][slot];
+                    uint mask = write_masks[lane][slot];
+                    words[index] = (words[index] & ~mask) | values[lane][slot];
                 } else {
                     write_v(base, dst + slot, lane, values[lane][slot]);
                 }
@@ -6240,7 +6274,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 147u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 148u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
