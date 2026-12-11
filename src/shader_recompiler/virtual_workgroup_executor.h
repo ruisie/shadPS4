@@ -228,6 +228,7 @@ enum class ResourceKind : Word {
     GdsDispatchSnapshot,
     GdsAtomicSnapshot,
     GwsSnapshot,
+    GdsDrawSnapshot,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
@@ -302,7 +303,8 @@ inline constexpr Word GdsWriteAccess = 1u << 31;
 constexpr bool IsGdsSnapshot(ResourceKind kind) {
     return kind == ResourceKind::GdsSnapshot || kind == ResourceKind::GdsSnapshotWrite ||
            kind == ResourceKind::GdsSynchronizedSnapshot ||
-           kind == ResourceKind::GdsDispatchSnapshot || kind == ResourceKind::GdsAtomicSnapshot;
+           kind == ResourceKind::GdsDispatchSnapshot || kind == ResourceKind::GdsAtomicSnapshot ||
+           kind == ResourceKind::GdsDrawSnapshot;
 }
 
 constexpr bool IsImageSnapshot(ResourceKind kind) {
@@ -311,15 +313,17 @@ constexpr bool IsImageSnapshot(ResourceKind kind) {
 }
 
 constexpr Word GdsStorageMultiplier(ResourceKind kind) {
-    if (kind == ResourceKind::GdsDispatchSnapshot)
+    if (kind == ResourceKind::GdsDispatchSnapshot || kind == ResourceKind::GdsDrawSnapshot)
         return 4;
     return kind == ResourceKind::GdsSynchronizedSnapshot ? 2 : 1;
 }
 
-constexpr Word TrackDispatchGds(Word previous, Word group, Word access) {
+constexpr Word TrackDispatchGds(Word previous, Word group, Word access,
+                                bool exclusive_writes = false) {
     if (!previous || (previous & GdsOwnerMask) == group)
         return previous | group | access;
-    if (access != GdsWriteAccess && (previous & ~GdsOwnerMask) == access)
+    if (access != GdsWriteAccess && (!exclusive_writes || access == GdsReadAccess) &&
+        (previous & ~GdsOwnerMask) == access)
         return access;
     return 0;
 }
@@ -1273,7 +1277,8 @@ private:
             if ((halted || code[barrier_pc].imm != BarrierDrainsGds) &&
                 std::ranges::any_of(buffers, [](const RawBufferView& buffer) {
                     return buffer.kind == ResourceKind::GdsSynchronizedSnapshot ||
-                           buffer.kind == ResourceKind::GdsDispatchSnapshot;
+                           buffer.kind == ResourceKind::GdsDispatchSnapshot ||
+                           buffer.kind == ResourceKind::GdsDrawSnapshot;
                 }))
                 return Status::BarrierMismatch;
             for (std::size_t i = 0; i < waves.size(); ++i) {
@@ -2515,7 +2520,8 @@ private:
             snapshot = buffer.data.first(words);
             if (multiplier > 1)
                 access_state = buffer.data.subspan(words, words);
-            if (buffer.kind == ResourceKind::GdsDispatchSnapshot) {
+            if (buffer.kind == ResourceKind::GdsDispatchSnapshot ||
+                buffer.kind == ResourceKind::GdsDrawSnapshot) {
                 if (!buffer.gds_group || buffer.gds_group > GdsOwnerMask)
                     return Status::InvalidProgram;
                 owners = buffer.data.subspan(words * 2, words);
@@ -2578,7 +2584,8 @@ private:
                     const Word index = first + k;
                     indices[lane][slot] = index;
                     if (!owners.empty()) {
-                        next_owner[lane][slot] = TrackDispatchGds(owners[index], owner, access);
+                        next_owner[lane][slot] = TrackDispatchGds(
+                            owners[index], owner, access, kind == ResourceKind::GdsDrawSnapshot);
                         if (!next_owner[lane][slot])
                             return Status::ConflictingWrites;
                     }
