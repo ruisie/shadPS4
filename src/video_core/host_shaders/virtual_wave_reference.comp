@@ -65,6 +65,13 @@ const uint GUEST_PC_ENTRY = 89u;
 const uint LDS_SOURCE2 = 90u;
 const uint VECTOR_QUAD_SAD = 91u;
 const uint VECTOR_MASK_ALU = 92u;
+const uint GWS = 93u;
+const uint GWS_BINDING = 16u << 8u;
+const uint GWS_MAX_COUNTER = 65535u;
+const uint GWS_RESOURCE_BASE = 3u;
+const uint GWS_RESOURCE_WORDS = 6u;
+const uint GWS_WAIT_BASE = GWS_RESOURCE_BASE + 64u * GWS_RESOURCE_WORDS;
+const uint GWS_WAIT_WORDS = 4u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
@@ -4406,6 +4413,157 @@ uint step_quad_sad(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     return ADVANCED;
 }
 
+// Serialized dispatches own the complete synchronization table. Pending
+// GWS operations leave PC unchanged, so they can resume after any number
+// of workgroup slices or a host checkpoint/restore.
+uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm,
+              out bool retired) {
+    retired = false;
+    if (dst != 0u || b != 0u || imm.y != 0u || imm.x >= (6u << 6u) ||
+        lane_private_lds || params.gds_group == 0u || params.serial_group == 0xffffffffu)
+        return INVALID;
+    uint fn = imm.x >> 6u;
+    bool has_value = fn == 0u || fn == 2u || fn == 5u;
+    if (has_value ? a >= 256u : a != 0u) return INVALID;
+    uint first = 0u, count = 0u;
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint at = buffer_base + r * 7u;
+        if (words[at + 6u] != GWS_BINDING) continue;
+        if (count != 0u ||
+            (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
+            return INVALID;
+        first = words[at + 4u];
+        count = words[at + 5u];
+        if (first > params.buffer_words || count < GWS_WAIT_BASE ||
+            count > params.buffer_words - first)
+            return INVALID;
+    }
+    if (count < GWS_WAIT_BASE) return INVALID;
+    uint backing = buffer_data + first;
+    uint groups = words[backing], waves = words[backing + 1u];
+    uint resources = words[backing + 2u];
+    if (groups == 0u || groups > 16384u || waves == 0u || waves > 16u ||
+        waves != wave_count || params.gds_group > groups || w >= waves ||
+        resources == 0u || resources > 64u ||
+        count != GWS_WAIT_BASE + groups * waves * GWS_WAIT_WORDS)
+        return INVALID;
+    uint waiter = backing + GWS_WAIT_BASE +
+        ((params.gds_group - 1u) * waves + w) * GWS_WAIT_WORDS;
+    uint wait_mode = words[waiter];
+    uint pc = words[base + PC];
+    if (wait_mode > 2u || (wait_mode != 0u && words[waiter + 3u] != pc)) return INVALID;
+    if (empty_mask(mask)) {
+        if (wait_mode != 0u) return INVALID;
+        retired = true;
+        return ADVANCED;
+    }
+    if (words[base + M0_DEFINED] == 0u ||
+        !empty_mask(mask & ~get_mask(base + EXPORT_LANES)))
+        return UNDEFINED_INPUT;
+    uint rid = ((words[base + M0] >> 16u) + (imm.x & 63u)) & 63u;
+    if (rid >= resources) return MEMORY_FAULT;
+    uint resource = backing + GWS_RESOURCE_BASE + rid * GWS_RESOURCE_WORDS;
+    uint mode = words[resource], counter = words[resource + 1u];
+    uint epoch = words[resource + 2u], outstanding = words[resource + 3u];
+    uint head = words[resource + 4u], tail = words[resource + 5u];
+    uint max_waiters = groups * waves;
+    if (mode > 3u || counter > GWS_MAX_COUNTER || outstanding > max_waiters ||
+        head > tail || (mode == 2u && tail - head != outstanding))
+        return INVALID;
+    if (wait_mode != 0u) {
+        if (words[waiter + 1u] != rid || outstanding == 0u) return INVALID;
+        uint stamp = words[waiter + 2u];
+        if (wait_mode == 2u) {
+            if (fn != 5u || mode != 3u || stamp > epoch) return INVALID;
+            if (stamp == epoch) return ADVANCED;
+            --outstanding;
+        } else {
+            if (fn != 3u || mode != 2u || stamp < head || stamp >= tail) return INVALID;
+            if (counter == 0u || stamp != head) return ADVANCED;
+            --counter;
+            ++head;
+            --outstanding;
+            if (outstanding == 0u) { head = 0u; tail = 0u; }
+        }
+        for (uint k = 0u; k < GWS_WAIT_WORDS; ++k) words[waiter + k] = 0u;
+        words[resource + 1u] = counter;
+        words[resource + 3u] = outstanding;
+        words[resource + 4u] = head;
+        words[resource + 5u] = tail;
+        retired = true;
+        return ADVANCED;
+    }
+    uint value = 0u;
+    if (has_value) {
+        uint lane = mask.x != 0u ? uint(findLSB(mask.x)) : 32u + uint(findLSB(mask.y));
+        uvec2 first_lane = uvec2(0u);
+        first_lane[lane >> 5u] = 1u << (lane & 31u);
+        if (!defined_mask(base, a, first_lane)) return UNDEFINED_INPUT;
+        value = read_v(base, a, lane);
+        if (value > GWS_MAX_COUNTER) return UNDEFINED_INPUT;
+    }
+    if (fn == 0u) {
+        if (outstanding != 0u) return BARRIER_MISMATCH;
+        words[resource] = 1u;
+        words[resource + 1u] = value;
+        words[resource + 2u] = 0u;
+        words[resource + 4u] = 0u;
+        words[resource + 5u] = 0u;
+        retired = true;
+        return ADVANCED;
+    }
+    if (mode == 0u) return UNDEFINED_INPUT;
+    if (fn == 5u) {
+        if (mode != 1u && mode != 3u) return BARRIER_MISMATCH;
+        if (counter == 0u) {
+            if (epoch == 0xffffffffu) return INVALID;
+            words[resource] = 3u;
+            words[resource + 2u] = epoch + 1u;
+            words[resource + 1u] = value;
+            retired = true;
+            return ADVANCED;
+        }
+        if (outstanding >= max_waiters) return INVALID;
+        words[resource] = 3u;
+        words[resource + 1u] = counter - 1u;
+        words[resource + 3u] = outstanding + 1u;
+        words[waiter] = 2u;
+        words[waiter + 1u] = rid;
+        words[waiter + 2u] = epoch;
+        words[waiter + 3u] = pc;
+        return ADVANCED;
+    }
+    if (mode != 1u && mode != 2u) return BARRIER_MISMATCH;
+    if (fn == 1u || fn == 2u) {
+        uint amount = fn == 1u ? 1u : value;
+        if (amount > GWS_MAX_COUNTER - counter) return UNDEFINED_INPUT;
+        counter += amount;
+    } else if (fn == 4u) {
+        if (outstanding > GWS_MAX_COUNTER) return INVALID;
+        if (outstanding != 0u) counter = outstanding;
+    } else if (fn == 3u) {
+        if (counter != 0u && outstanding == 0u) {
+            --counter;
+        } else {
+            if (outstanding >= max_waiters || tail == 0xffffffffu) return INVALID;
+            words[resource] = 2u;
+            words[waiter] = 1u;
+            words[waiter + 1u] = rid;
+            words[waiter + 2u] = tail;
+            words[waiter + 3u] = pc;
+            words[resource + 5u] = tail + 1u;
+            words[resource + 3u] = outstanding + 1u;
+            return ADVANCED;
+        }
+    } else {
+        return INVALID;
+    }
+    words[resource] = 2u;
+    words[resource + 1u] = counter;
+    retired = true;
+    return ADVANCED;
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -4415,6 +4573,12 @@ uint step_wave(uint w) {
     uint offset = pc * 6u;
     uint op = code[offset], dst = code[offset + 1u], a = code[offset + 2u], b = code[offset + 3u];
     uvec2 imm = uvec2(code[offset + 4u], code[offset + 5u]);
+    if (op == GWS) {
+        bool retired;
+        uint status = step_gws(w, base, exec_mask, dst, a, b, imm, retired);
+        if (status == ADVANCED && retired) words[base + PC] = pc + 1u;
+        return status;
+    }
     // llvmpipe with LLVM 20 miscompiled some atomics inside the full opcode switch.
     if (op == IMAGE_LOAD_2D) {
         uint status = step_image_load(base, exec_mask, valid, dst, a, b, imm);
@@ -6332,7 +6496,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 149u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 150u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
