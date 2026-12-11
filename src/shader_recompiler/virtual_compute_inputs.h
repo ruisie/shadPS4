@@ -67,7 +67,7 @@ public:
 
     static std::optional<ComputeReplaySchedule> Create(
         const ComputeBatchPlan& plan, Word slices, bool has_backedge,
-        std::uint64_t checkpoint_limit = MaxCheckpointBytes) {
+        std::uint64_t checkpoint_limit = MaxCheckpointBytes, bool requires_global_sync = false) {
         if (!plan.groups || plan.groups > MaxTrackedGroups || !plan.capacity ||
             plan.capacity > plan.groups ||
             !plan.group_words || !slices)
@@ -75,7 +75,9 @@ public:
         ComputeReplaySchedule schedule;
         schedule.plan = plan;
         schedule.slice_limit = slices;
-        schedule.interleaved = has_backedge && plan.groups > 1;
+        // Even an acyclic shader can suspend at a GWS instruction.
+        // Such dispatches must never finish one group before starting peers.
+        schedule.interleaved = (has_backedge || requires_global_sync) && plan.groups > 1;
         if (schedule.interleaved && plan.capacity < plan.groups) {
             const std::uint64_t bytes_per_group = std::uint64_t{plan.group_words} * sizeof(Word);
             if (plan.groups > checkpoint_limit / bytes_per_group)
