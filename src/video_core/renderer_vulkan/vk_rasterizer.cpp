@@ -2762,6 +2762,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool nonfragment_writes = writes_resources(vs) || writes_resources(gs) ||
                                     writes_resources(ls) || writes_resources(hs);
     const bool has_resource_writes = nonfragment_writes || writes_resources(fs);
+    const bool track_buffer_order = vs.writes_buffer || fs.writes_buffer || gs.writes_buffer ||
+                                    ls.writes_buffer || hs.writes_buffer;
     if (!vs || !fs || (attachmentless && !has_resource_writes) ||
         !R::ReplayShaderAdmissible(vs.code, false, {}, true,
                                    tessellated ? R::LocalMemoryAccess::Read
@@ -3051,7 +3053,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         R::ReadOnlyBufferSet View(bool writes_resources = false) {
             auto& owner = shared ? *shared : *this;
             const bool tracks_gds = std::ranges::any_of(owner.bindings, [](const auto& binding) {
-                return binding.kind == V::ResourceKind::GdsDrawSnapshot;
+                return binding.kind == V::ResourceKind::GdsDrawSnapshot ||
+                       binding.kind == V::ResourceKind::DrawBufferTrace;
             });
             return {owner.bindings, owner.storage,
                     (writes_resources || tracks_gds) ? std::span<u32>{owner.storage} : std::span<u32>{},
@@ -3816,6 +3819,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             captured_images.emplace(key, std::pair{first, count});
             bind_image(binding, first, count);
+        }
+        if (track_buffer_order && std::ranges::any_of(result.bindings, [](const auto& b) {
+                return b.kind == V::ResourceKind::Buffer;
+            })) {
+            const u64 limit = max_bytes / sizeof(u32);
+            if (result.storage.size() > limit || V::DrawTraceWords > limit - result.storage.size())
+                return false;
+            const u32 first = static_cast<u32>(result.storage.size());
+            result.storage.resize(first + V::DrawTraceWords);
+            result.bindings.push_back({{}, first, V::DrawTraceWords, 0,
+                V::ResourceKind::DrawBufferTrace, false, true});
         }
         if (result.bindings.size() > V::Gpu::MaxRawBuffers)
             return false;

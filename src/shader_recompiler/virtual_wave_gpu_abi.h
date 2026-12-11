@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 158;
+constexpr Word AbiVersion = 159;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -298,6 +298,7 @@ static_assert(static_cast<Word>(ResourceKind::GdsDispatchSnapshot) == 14);
 static_assert(static_cast<Word>(ResourceKind::GdsAtomicSnapshot) == 15);
 static_assert(static_cast<Word>(ResourceKind::GwsSnapshot) == 16);
 static_assert(static_cast<Word>(ResourceKind::GdsDrawSnapshot) == 17);
+static_assert(static_cast<Word>(ResourceKind::DrawBufferTrace) == 18);
 
 inline bool ParallelReadOnlyBinding(const RawBinding& binding) {
     if (binding.draw_write)
@@ -336,19 +337,35 @@ inline Word ReadOnlyBatchCapacity(Word group_words, Word binding_count, Word sto
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
         return false;
-    bool seen_gds = false, seen_gws = false;
+    bool seen_gds = false, seen_gws = false, seen_trace = false;
     const RawBinding* sync_gds = nullptr;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
-        if (b.kind > ResourceKind::GdsDrawSnapshot ||
+        if (b.kind > ResourceKind::DrawBufferTrace ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             (b.draw_write && b.kind != ResourceKind::Buffer &&
-             b.kind != ResourceKind::GdsAtomicSnapshot && b.kind != ResourceKind::GdsDrawSnapshot) ||
+             b.kind != ResourceKind::GdsAtomicSnapshot && b.kind != ResourceKind::GdsDrawSnapshot &&
+             b.kind != ResourceKind::DrawBufferTrace) ||
             ((b.scalar_readable || b.read_only) && b.draw_write) ||
             (b.read_only && b.kind != ResourceKind::Buffer) ||
             (b.image_alias && !IsImageSnapshot(b.kind)) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
+        if (b.kind == ResourceKind::DrawBufferTrace) {
+            if (seen_trace || !b.draw_write || b.sgpr || b.count != DrawTraceWords ||
+                b.descriptor != std::array<Word, 4>{})
+                return false;
+            for (const auto& other : bindings) {
+                if (&other == &b)
+                    continue;
+                const Mask end = Mask{other.first} +
+                                 Mask{other.count} * GdsStorageMultiplier(other.kind);
+                if (Mask{b.first} < end && Mask{other.first} < Mask{b.first} + b.count)
+                    return false;
+            }
+            seen_trace = true;
+            continue;
+        }
         if (b.kind == ResourceKind::GwsSnapshot) {
             if (seen_gws || b.sgpr || b.descriptor != std::array<Word, 4>{} ||
                 b.count < GwsStorageWords(1, 1) ||
@@ -400,7 +417,8 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             return false;
         if (std::ranges::any_of(bindings.first(i), [&](const RawBinding& previous) {
                 if (previous.sgpr != b.sgpr || previous.kind == ResourceKind::ScalarMemory ||
-                    IsGdsSnapshot(previous.kind) || previous.kind == ResourceKind::GwsSnapshot)
+                    IsGdsSnapshot(previous.kind) || previous.kind == ResourceKind::GwsSnapshot ||
+                    previous.kind == ResourceKind::DrawBufferTrace)
                     return false;
                 // Dynamic SGPR reuse may alternate an ordinary buffer
                 // descriptor and an image descriptor at the same register.
@@ -515,7 +533,7 @@ inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffe
         return false;
     const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size() / multiplier),
                              buffer.sgpr, buffer.kind, buffer.scalar_readable,
-                             buffer.kind == ResourceKind::GdsDrawSnapshot,
+                             buffer.kind == ResourceKind::GdsDrawSnapshot || buffer.kind == ResourceKind::DrawBufferTrace,
                              buffer.read_only, buffer.image_alias};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }

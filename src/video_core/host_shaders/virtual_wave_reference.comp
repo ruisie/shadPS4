@@ -100,6 +100,9 @@ const uint GDS_SYNC_BINDING = 13u << 8u;
 const uint GDS_DISPATCH_BINDING = 14u << 8u;
 const uint GDS_ATOMIC_BINDING = 15u << 8u;
 const uint GDS_DRAW_BINDING = 17u << 8u;
+const uint DRAW_TRACE_BINDING = 18u << 8u;
+const uint DRAW_TRACE_CAPACITY = 4096u;
+const uint DRAW_TRACE_WORDS = 1u + DRAW_TRACE_CAPACITY * 4u;
 const uint GDS_PHASE_SHIFT = 18u;
 const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
@@ -800,6 +803,65 @@ bool buffer_byte_address(uint base, uint a, uint lane, uint control, uint stride
     return true;
 }
 
+// Trace records are appended only after instruction validation. The
+// renderer validates the whole invocation before publishing any writes.
+uint draw_trace_begin(uint entries, out uint trace, out uint cursor) {
+    trace = 0xffffffffu;
+    cursor = 0u;
+    for (uint r = 0u; r < buffer_count; ++r) {
+        uint at = buffer_base + r * 7u;
+        if (words[at + 6u] != DRAW_TRACE_BINDING) continue;
+        uint first = words[at + 4u], count = words[at + 5u];
+        if (trace != 0xffffffffu || params.groups != 1u || params.serial_group != 0u ||
+            (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u ||
+            count != DRAW_TRACE_WORDS || first > params.buffer_words ||
+            count > params.buffer_words - first) return INVALID;
+        for (uint j = 0u; j < buffer_count; ++j) {
+            if (j == r) continue;
+            uint other = buffer_base + j * 7u;
+            uint tag = words[other + 6u];
+            uint start = words[other + 4u], size = words[other + 5u];
+            uint multiplier = tag == GDS_DRAW_BINDING || tag == GDS_DISPATCH_BINDING ? 4u :
+                              tag == GDS_SYNC_BINDING ? 2u : 1u;
+            if (start > params.buffer_words || size > (params.buffer_words - start) / multiplier ||
+                (first < start + size * multiplier && start < first + count)) return INVALID;
+        }
+        trace = buffer_data + first;
+        cursor = words[trace];
+        if (cursor > DRAW_TRACE_CAPACITY || entries > DRAW_TRACE_CAPACITY - cursor)
+            return INVALID;
+    }
+    return ADVANCED;
+}
+
+bool draw_trace_address_valid(uint selected, uint offset, uint bytes) {
+    uint low = words[selected] + offset;
+    uint high = (words[selected + 1u] & 255u) + uint(low < words[selected]);
+    return high < 256u && (bytes - 1u <= 0xffffffffu - low || high < 255u);
+}
+
+void draw_trace_record(uint trace, inout uint cursor, uint selected,
+                       uint offset, uint bytes, uint access) {
+    if (trace == 0xffffffffu) return;
+    uint low = words[selected] + offset;
+    uint high = (words[selected + 1u] & 255u) + uint(low < words[selected]);
+    uint at = trace + 1u + cursor++ * 4u;
+    words[at] = low;
+    words[at + 1u] = high;
+    words[at + 2u] = bytes;
+    words[at + 3u] = access;
+    words[trace] = cursor;
+}
+
+uint draw_trace_atomic_class(uint fn, uint width, bool returning) {
+    uint family = 0u;
+    if (!returning) {
+        if (fn == 2u || fn == 3u) family = 1u;
+        else if (fn >= 4u && fn <= 10u) family = fn - 2u;
+    }
+    return family == 0u ? 2u : 2u + family + (width == 2u ? 8u : 0u);
+}
+
 uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool wide = op == BUFFER_ATOMIC64;
     bool read = op == BUFFER_READ, atom = op == BUFFER_ATOMIC || wide;
@@ -862,6 +924,20 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
                    values[other].x!=values[lane].x) return CONFLICTING_WRITES;
             }
         }
+    }
+    uint trace, cursor;
+    uint trace_status = draw_trace_begin(uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)), trace, cursor);
+    if (trace_status != ADVANCED) return trace_status;
+    if (trace != 0xffffffffu) {
+        uint access = read ? 1u : atom ? draw_trace_atomic_class(fn, width, rtn) : 2u;
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(exec_mask, lane) &&
+                !draw_trace_address_valid(selected, (addresses[lane] - first) * 4u, width * 4u))
+                return MEMORY_FAULT;
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(exec_mask, lane))
+                draw_trace_record(trace, cursor, selected, (addresses[lane] - first) * 4u,
+                                  width * 4u, access);
     }
     if (atom) {
         // One workgroup owns this snapshot. Carry the old value in lane order
@@ -1223,6 +1299,12 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         if((byte_offset&3u)!=0u)return MEMORY_FAULT;
         uint offset=reg_offset?byte_offset/4u:a;
         if(offset>count||width>count-offset)return MEMORY_FAULT;
+        uint trace, cursor;
+        uint trace_status = draw_trace_begin(1u, trace, cursor);
+        if (trace_status != ADVANCED) return trace_status;
+        if (trace != 0xffffffffu && !draw_trace_address_valid(selected, offset * 4u, width * 4u))
+            return MEMORY_FAULT;
+        draw_trace_record(trace, cursor, selected, offset * 4u, width * 4u, 1u);
         for(uint k=0u;k<width;++k)write_s(base,dst+k,words[buffer_data+first+offset+k]);
         return ADVANCED;
     }
@@ -1309,6 +1391,17 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
                     values[lane * 4u + k] != values[other * 4u + j])
                     return CONFLICTING_WRITES;
         }
+    }
+    uint trace, cursor;
+    uint trace_status = draw_trace_begin(uint(bitCount(mask.x) + bitCount(mask.y)), trace, cursor);
+    if (trace_status != ADVANCED) return trace_status;
+    if (trace != 0xffffffffu) {
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(mask, lane) && !draw_trace_address_valid(selected, addresses[lane], bytes))
+                return MEMORY_FAULT;
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(mask, lane))
+                draw_trace_record(trace, cursor, selected, addresses[lane], bytes, store ? 2u : 1u);
     }
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(mask,lane))continue;
@@ -6796,7 +6889,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 158u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 159u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

@@ -229,6 +229,7 @@ enum class ResourceKind : Word {
     GdsAtomicSnapshot,
     GwsSnapshot,
     GdsDrawSnapshot,
+    DrawBufferTrace,
 };
 
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
@@ -333,18 +334,9 @@ constexpr Word TrackDispatchGds(Word previous, Word group, Word access,
 inline constexpr Word GdsDrawGroupBits = 27;
 inline constexpr Word GdsDrawGroupMask = (1u << GdsDrawGroupBits) - 1;
 
-constexpr Word GdsReductionClass(const Instruction& inst) {
-    if (inst.op != Op::GdsAccess32 && inst.op != Op::GdsAccess64)
-        return 0;
-    constexpr Mask allowed = 0xffffu | GdsWrite | GdsAtomic | (15u << GdsFunctionShift);
-    if ((inst.imm & ~allowed) || (inst.imm & (GdsWrite | GdsAtomic)) !=
-            (GdsWrite | GdsAtomic) || inst.dst)
-        return 0;
-    const Word width = inst.op == Op::GdsAccess64 ? 2u : 1u;
-    if (inst.a >= VectorRegisters || inst.b > VectorRegisters - width)
-        return 0;
+constexpr Word IntegerReductionClass(AtomicFunction fn, Word width) {
     Word family = 0;
-    switch (static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u)) {
+    switch (fn) {
     // Both are translations modulo the operand width.
     case AtomicFunction::Add: case AtomicFunction::Sub: family = 1; break;
     case AtomicFunction::MinS: family = 2; break;
@@ -358,6 +350,20 @@ constexpr Word GdsReductionClass(const Instruction& inst) {
     }
     return family + (width == 2 ? 8u : 0u);
 }
+
+constexpr Word GdsReductionClass(const Instruction& inst) {
+    if (inst.op != Op::GdsAccess32 && inst.op != Op::GdsAccess64)
+        return 0;
+    constexpr Mask allowed = 0xffffu | GdsWrite | GdsAtomic | (15u << GdsFunctionShift);
+    if ((inst.imm & ~allowed) || (inst.imm & (GdsWrite | GdsAtomic)) !=
+            (GdsWrite | GdsAtomic) || inst.dst)
+        return 0;
+    const Word width = inst.op == Op::GdsAccess64 ? 2u : 1u;
+    if (inst.a >= VectorRegisters || inst.b > VectorRegisters - width)
+        return 0;
+    return IntegerReductionClass(static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u), width);
+}
+
 
 struct GdsDrawAccess {
     Word owner{};
@@ -423,6 +429,72 @@ struct RawBufferView {
     // The renderer proved a flat, raw representation of a shared physical image.
     bool image_alias{};
 };
+
+// A trace is private to one replay invocation, not shader-visible memory.
+// The host uses its physical byte ranges to validate draw-wide ordering.
+inline constexpr Word DrawTraceCapacity = 4096;
+inline constexpr Word DrawTraceRecordWords = 4;
+inline constexpr Word DrawTraceWords = 1 + DrawTraceCapacity * DrawTraceRecordWords;
+inline constexpr Word DrawTraceRead = 1;
+inline constexpr Word DrawTraceExclusive = 2;
+inline constexpr Word DrawTraceMaxClass = 18;
+
+constexpr Word DrawTraceAtomicClass(AtomicFunction fn, Word width, bool returning) {
+    const Word reduction = returning ? 0u : IntegerReductionClass(fn, width);
+    return reduction ? reduction + DrawTraceExclusive : DrawTraceExclusive;
+}
+
+template <typename Address>
+Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
+                             const std::array<Word, 4>& descriptor,
+                             std::span<const Address> offsets, Mask active,
+                             Word scale, Word bytes, Word access) {
+    RawBufferView* trace = nullptr;
+    for (auto& binding : buffers) {
+        if (binding.kind != ResourceKind::DrawBufferTrace)
+            continue;
+        if (trace || binding.data.size() != DrawTraceWords || binding.sgpr ||
+            binding.descriptor != std::array<Word, 4>{} || binding.read_only ||
+            binding.scalar_readable || binding.image_alias)
+            return Status::InvalidProgram;
+        trace = &binding;
+    }
+    if (!trace)
+        return Status::Advanced;
+    const auto x = reinterpret_cast<std::uintptr_t>(trace->data.data());
+    for (const auto& other : buffers) {
+        if (&other == trace || other.data.empty())
+            continue;
+        const auto y = reinterpret_cast<std::uintptr_t>(other.data.data());
+        if (x <= y ? y - x < trace->data.size_bytes() : x - y < other.data.size_bytes())
+            return Status::InvalidProgram;
+    }
+    auto data = trace->data;
+    Word cursor = data[0];
+    if (cursor > DrawTraceCapacity || std::popcount(active) > DrawTraceCapacity - cursor ||
+        !bytes || bytes > 64 || !access || access > DrawTraceMaxClass)
+        return Status::InvalidProgram;
+    const Mask base = descriptor[0] | (Mask{descriptor[1] & 255u} << 32);
+    for (Word lane = 0; lane < offsets.size(); ++lane) {
+        if (!(active & LaneBit(lane)))
+            continue;
+        const Mask offset = Mask{offsets[lane]} * scale;
+        if (offset >= BufferAddressLimit - base || bytes > BufferAddressLimit - base - offset)
+            return Status::MemoryFault;
+    }
+    for (Word lane = 0; lane < offsets.size(); ++lane) {
+        if (!(active & LaneBit(lane)))
+            continue;
+        const Mask address = base + Mask{offsets[lane]} * scale;
+        const Word at = 1 + cursor++ * DrawTraceRecordWords;
+        data[at] = static_cast<Word>(address);
+        data[at + 1] = static_cast<Word>(address >> 32);
+        data[at + 2] = bytes;
+        data[at + 3] = access;
+    }
+    data[0] = cursor;
+    return Status::Advanced;
+}
 
 struct BufferAddress {
     static constexpr Word Indexed = 1u << 12;
@@ -2981,6 +3053,10 @@ private:
             const Word offset = reg_offset ? byte_offset / 4 : inst.a;
             if (offset > data.size() || width > data.size() - offset)
                 return Status::MemoryFault;
+            const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
+                std::span<const Word>{&offset, 1}, LaneBit(0), 4, width * 4, DrawTraceRead);
+            if (recorded != Status::Advanced)
+                return recorded;
             for (Word k = 0; k < width; ++k)
                 wave.SetScalar(inst.dst + k, data[offset + k]);
             ++wave.pc;
@@ -3054,6 +3130,11 @@ private:
                 }
             }
         }
+        const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
+            std::span<const Word>{addresses}, active, 1, bytes,
+            store ? DrawTraceExclusive : DrawTraceRead);
+        if (recorded != Status::Advanced)
+            return recorded;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -3160,6 +3241,12 @@ private:
                 }
             }
         }
+        const Word access = read ? DrawTraceRead : atomic ? DrawTraceAtomicClass(fn, width, rtn)
+                                                         : DrawTraceExclusive;
+        const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
+            std::span<const std::size_t>{addresses}, active, 4, width * 4, access);
+        if (recorded != Status::Advanced)
+            return recorded;
         for (unsigned lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;

@@ -220,6 +220,50 @@ public:
         }
     }
 
+    // Every trace describes one independently replayed workgroup. Merge
+    // accesses by physical dword, ignoring regions that have no writer
+    // anywhere in this draw. A mixed intra-group history is exclusive.
+    using AccessHistory = std::unordered_map<Address, Word>;
+    std::optional<AccessHistory> PrepareTrace(std::span<const Word> trace) const {
+        using namespace Virtual;
+        if (!sealed || trace.size() != DrawTraceWords || trace[0] > DrawTraceCapacity)
+            return std::nullopt;
+        AccessHistory local;
+        for (Word i = 0; i < trace[0]; ++i) {
+            const Word at = 1 + i * DrawTraceRecordWords;
+            const Address address = trace[at] | (Address{trace[at + 1]} << 32);
+            const Word bytes = trace[at + 2], access = trace[at + 3];
+            if (!bytes || bytes > 64 || !access || access > DrawTraceMaxClass ||
+                address >= BufferAddressLimit || bytes > BufferAddressLimit - address)
+                return std::nullopt;
+            const Address first = address & ~Address{3};
+            const Address end = (address + bytes + 3) & ~Address{3};
+            // A writable buffer is aligned, so whole-word tracking also
+            // covers partial-byte and formatted accesses conservatively.
+            if (!HasWritableAlias(first, (end - first) / sizeof(Word)))
+                continue;
+            for (Address word = first; word < end; word += sizeof(Word)) {
+                if (!HasWritableAlias(word, 1))
+                    continue;
+                auto [entry, inserted] = local.try_emplace(word, access);
+                if (!inserted && entry->second != access)
+                    entry->second = DrawTraceExclusive;
+            }
+        }
+        for (const auto& [word, access] : local) {
+            const auto previous = access_history.find(word);
+            if (previous != access_history.end() &&
+                (access == DrawTraceExclusive || previous->second != access))
+                return std::nullopt;
+        }
+        return local;
+    }
+
+    void CommitTrace(const AccessHistory& local) const {
+        for (const auto& [word, access] : local)
+            access_history.try_emplace(word, access);
+    }
+
     struct WritebackSlice {
         Address address{};
         std::span<const Word> words;
@@ -273,6 +317,7 @@ public:
 
 private:
     std::vector<Mapping> mappings;
+    mutable AccessHistory access_history;
     bool sealed{};
 };
 
@@ -881,8 +926,17 @@ struct ReadOnlyBufferSet {
         }
         if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
             return false;
+        std::optional<DrawBufferCoherence::AccessHistory> trace_history;
         if (coherence) {
             for (const auto* surface : surfaces) {
+                if (surface->kind == Virtual::ResourceKind::DrawBufferTrace) {
+                    if (storage[surface->first] != 0)
+                        return false;
+                    trace_history = coherence->PrepareTrace(
+                        actual.subspan(surface->first, surface->count));
+                    if (!trace_history)
+                        return false;
+                }
                 if (surface->kind == Virtual::ResourceKind::Buffer && surface->draw_write &&
                     !coherence->CanPublish(BufferBase(*surface),
                                            storage.subspan(surface->first, surface->count)))
@@ -913,11 +967,17 @@ struct ReadOnlyBufferSet {
                 }
             }
         }
+        if (trace_history)
+            coherence->CommitTrace(*trace_history);
         for (const auto* surface : surfaces) {
             if (draw_write(*surface)) {
                 const Word prefix = header(*surface);
                 const auto words = actual.subspan(surface->first + prefix, StorageWords(*surface) - prefix);
-                if (coherence && surface->kind == Virtual::ResourceKind::Buffer &&
+                if (coherence && surface->kind == Virtual::ResourceKind::DrawBufferTrace) {
+                    // Scratch traces are copied back below; canonical
+                    // traces are consumed once and cleared for the next wave.
+                    std::ranges::fill(resource_updates.subspan(surface->first, surface->count), 0u);
+                } else if (coherence && surface->kind == Virtual::ResourceKind::Buffer &&
                     surface->draw_write) {
                     coherence->Publish(BufferBase(*surface), words);
                 } else if (exact_coherence && exact_key(*surface)) {
