@@ -853,15 +853,20 @@ void draw_trace_record(uint trace, inout uint cursor, uint selected,
     words[trace] = cursor;
 }
 
-void draw_image_trace_record(uint trace, inout uint cursor, uint binding_header,
-                             uint offset, bool writes) {
+void draw_image_trace_run(uint trace, inout uint cursor, uint binding_header,
+                          uint offset, uint texels, bool writes) {
     if (trace == 0xffffffffu) return;
     uint at = trace + 1u + cursor++ * 4u;
     words[at] = (binding_header - buffer_base) / 7u;
-    words[at + 1u] = 0x80000000u;
+    words[at + 1u] = 0x80000000u | (texels - 1u);
     words[at + 2u] = offset;
     words[at + 3u] = writes ? 2u : 1u;
     words[trace] = cursor;
+}
+
+void draw_image_trace_record(uint trace, inout uint cursor, uint binding_header,
+                             uint offset, bool writes) {
+    draw_image_trace_run(trace, cursor, binding_header, offset, 1u, writes);
 }
 
 uint draw_trace_atomic_class(uint fn, uint width, bool returning) {
@@ -2226,6 +2231,41 @@ void sample_trace_tap(uint absolute_offset) {
         return;
     }
     sample_trace_offsets[sample_trace_count++] = offset;
+}
+
+// Bounded heapsort: no recursion and no extra array, with O(n log n)
+// worst-case work even when every logical lane reads a different texel.
+void sample_trace_sift(uint root, uint count) {
+    for (;;) {
+        uint child = root * 2u + 1u;
+        if (child >= count) return;
+        if (child + 1u < count && sample_trace_offsets[child] < sample_trace_offsets[child + 1u])
+            ++child;
+        if (sample_trace_offsets[root] >= sample_trace_offsets[child]) return;
+        uint old = sample_trace_offsets[root];
+        sample_trace_offsets[root] = sample_trace_offsets[child];
+        sample_trace_offsets[child] = old;
+        root = child;
+    }
+}
+
+void sample_trace_sort() {
+    for (uint i = sample_trace_count / 2u; i > 0u; --i)
+        sample_trace_sift(i - 1u, sample_trace_count);
+    for (uint i = sample_trace_count; i > 1u; --i) {
+        uint old = sample_trace_offsets[0];
+        sample_trace_offsets[0] = sample_trace_offsets[i - 1u];
+        sample_trace_offsets[i - 1u] = old;
+        sample_trace_sift(0u, i - 1u);
+    }
+}
+
+uint sample_trace_next_run(inout uint index, out uint first) {
+    first = sample_trace_offsets[index++];
+    uint last = first;
+    while (index < sample_trace_count && sample_trace_offsets[index] - last <= 4u)
+        last = sample_trace_offsets[index++];
+    return (last - first) / 4u + 1u;
 }
 
 uint fetch_texel(uint start,uint w,uint h,int x,int y,uint cx,uint cy,uint component,uint border) {
@@ -3928,13 +3968,25 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         }
     }
     if (!query && !lod_query) {
-        uint entries = sampled ? sample_trace_count : uint(bitCount(exec_mask.x) + bitCount(exec_mask.y));
+        uint entries = uint(bitCount(exec_mask.x) + bitCount(exec_mask.y));
         if (sample_trace_overflow) return INVALID;
+        if (sampled) {
+            sample_trace_sort();
+            entries = 0u;
+            for (uint i = 0u; i < sample_trace_count;) {
+                uint first;
+                sample_trace_next_run(i, first);
+                ++entries;
+            }
+        }
         trace_status = draw_trace_begin(entries, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
         if (sampled) {
-            for (uint i = 0u; i < sample_trace_count; ++i)
-                draw_image_trace_record(trace, cursor, binding_header, sample_trace_offsets[i], false);
+            for (uint i = 0u; i < sample_trace_count;) {
+                uint first;
+                uint texels = sample_trace_next_run(i, first);
+                draw_image_trace_run(trace, cursor, binding_header, first, texels, false);
+            }
         } else {
             for (uint lane = 0u; lane < 64u; ++lane)
                 if (lane_set(exec_mask, lane))
@@ -6962,7 +7014,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 161u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 162u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

@@ -439,6 +439,10 @@ inline constexpr Word DrawTraceRead = 1;
 inline constexpr Word DrawTraceExclusive = 2;
 inline constexpr Word DrawTraceMaxClass = 18;
 inline constexpr Word DrawTraceImageTag = 0x80000000u;
+inline constexpr Word DrawTraceImageRunMask = 0xffffu;
+constexpr bool IsDrawTraceImage(Word tag) {
+    return (tag & ~DrawTraceImageRunMask) == DrawTraceImageTag;
+}
 inline constexpr Word DrawTraceWholeImage = ~Word{0};
 
 constexpr Word DrawTraceAtomicClass(AtomicFunction fn, Word width, bool returning) {
@@ -565,7 +569,7 @@ public:
         }
         offsets[count++] = offset;
     }
-    Status Commit(std::span<RawBufferView> resources, Word binding) const {
+    Status Commit(std::span<RawBufferView> resources, Word binding) {
         if (!enabled)
             return Status::Advanced;
         const auto trace = FindDrawTrace(resources);
@@ -573,15 +577,31 @@ public:
             return Status::InvalidProgram;
         auto data = *trace;
         Word cursor = data[0];
-        if (cursor > DrawTraceCapacity || count > DrawTraceCapacity - cursor)
+        // Canonicalize across lanes as well as components. Adjacent texels
+        // occupy contiguous snapshot words, including across mip slices.
+        auto taps = std::span{offsets}.first(count);
+        std::ranges::sort(taps);
+        const auto visit_runs = [&](auto&& visit) {
+            for (Word i = 0; i < count;) {
+                const Word start = offsets[i++];
+                Word last = start;
+                while (i < count && Mask{offsets[i]} <= Mask{last} + 4) {
+                    last = offsets[i++];
+                }
+                visit(start, (last - start) / 4 + 1);
+            }
+        };
+        Word records = 0;
+        visit_runs([&](Word, Word) { ++records; });
+        if (cursor > DrawTraceCapacity || records > DrawTraceCapacity - cursor)
             return Status::InvalidProgram;
-        for (Word i = 0; i < count; ++i) {
+        visit_runs([&](Word start, Word texels) {
             const Word at = 1 + cursor++ * DrawTraceRecordWords;
             data[at] = binding;
-            data[at + 1] = DrawTraceImageTag;
-            data[at + 2] = offsets[i];
+            data[at + 1] = DrawTraceImageTag | (texels - 1);
+            data[at + 2] = start;
             data[at + 3] = DrawTraceRead;
-        }
+        });
         data[0] = cursor;
         return Status::Advanced;
     }

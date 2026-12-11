@@ -232,7 +232,7 @@ public:
         AccessHistory local;
         for (Word i = 0; i < trace[0]; ++i) {
             const Word at = 1 + i * DrawTraceRecordWords;
-            if (trace[at + 1] == DrawTraceImageTag)
+            if (IsDrawTraceImage(trace[at + 1]))
                 continue;
             const Address address = trace[at] | (Address{trace[at + 1]} << 32);
             const Word bytes = trace[at + 2], access = trace[at + 3];
@@ -414,7 +414,7 @@ public:
         ImageAccesses local;
         for (Word record = 0; record < trace[0]; ++record) {
             const Word at = 1 + record * DrawTraceRecordWords;
-            if (trace[at + 1] != DrawTraceImageTag)
+            if (!IsDrawTraceImage(trace[at + 1]))
                 continue;
             const Word index = trace[at], offset = trace[at + 2], access = trace[at + 3];
             if (index >= bindings.size() || bindings.size() - index < 2 ||
@@ -424,6 +424,9 @@ public:
             const auto& high = bindings[index + 1];
             const bool writes = access == DrawTraceExclusive;
             const bool whole = offset == DrawTraceWholeImage;
+            const Word texels = 1 + (trace[at + 1] & DrawTraceImageRunMask);
+            if ((whole || writes) && texels != 1)
+                return std::nullopt;
             if ((low.kind != ResourceKind::ImageLow && low.kind != ResourceKind::ImageWriteLow) ||
                 (writes && (whole || low.kind != ResourceKind::ImageWriteLow)) ||
                 low.first > storage.size() || low.count > storage.size() - low.first ||
@@ -444,10 +447,11 @@ public:
             if (writes && !source->writable)
                 return std::nullopt;
             const Word first = whole ? source->header : offset;
-            const Word end = whole ? low.count : offset + 4;
-            if (first < source->header || first > low.count || end < first ||
-                end > low.count || (first - source->header) % 4)
+            const Mask limit = whole ? low.count : Mask{offset} + Mask{texels} * 4;
+            if (first < source->header || first > low.count || limit < first ||
+                limit > low.count || (first - source->header) % 4)
                 return std::nullopt;
+            const Word end = static_cast<Word>(limit);
             for (std::size_t i = 0; i < mappings.size(); ++i) {
                 const auto& target = mappings[i];
                 if (!target.writable || target.key.kind != Kind::Image)
@@ -1054,8 +1058,8 @@ struct ReadOnlyBufferSet {
                 if (trace[0] > Virtual::DrawTraceCapacity)
                     return false;
                 for (Word i = 0; i < trace[0]; ++i) {
-                    const bool image_record = trace[2 + i * Virtual::DrawTraceRecordWords] ==
-                                              Virtual::DrawTraceImageTag;
+                    const bool image_record = Virtual::IsDrawTraceImage(
+                        trace[2 + i * Virtual::DrawTraceRecordWords]);
                     if (image_record ? !exact_coherence : !coherence)
                         return false;
                 }
