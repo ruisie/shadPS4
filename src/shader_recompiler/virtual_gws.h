@@ -217,7 +217,8 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
 
 inline bool GwsQuiescent(std::span<const Word> storage) {
     if (storage.size() < GwsWaitBase ||
-        storage.size() != GwsStorageWords(storage[0], storage[1]))
+        storage.size() != GwsStorageWords(storage[0], storage[1]) ||
+        !storage[2] || storage[2] > GwsMaxResources)
         return false;
     for (Word rid = 0; rid < GwsMaxResources; ++rid)
         if (storage[GwsResourceBase + rid * GwsResourceWords + 3])
