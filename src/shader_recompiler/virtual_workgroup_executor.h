@@ -2520,7 +2520,13 @@ private:
                 // For a zero displacement the source is also the destination.
                 // Keep its write ownership instead of overwriting it with a read.
                 const bool writes = store && (!source2 || !transfer || displacement == 0);
-                const Word access = atomic ? GdsAtomicAccess : writes ? GdsWriteAccess : GdsReadAccess;
+                // SRC2 arithmetic is atomic at A, but is an ordinary
+                // read at B. Track the addresses independently; a
+                // memory copy or A==B stays in the conservative write class.
+                const bool address_atomic = atomic ||
+                    (source2 && !transfer && displacement != 0 && fn != AtomicFunction::Swap);
+                const Word access = address_atomic ? GdsAtomicAccess :
+                                    writes ? GdsWriteAccess : GdsReadAccess;
                 const Word first = static_cast<Word>((base + address) / sizeof(Word));
                 const Word shift = static_cast<Word>((base + address) & 3u) * 8u;
                 const Word component_mask = narrow ? (1u << (bytes * 8)) - 1u : ~Word{0};
@@ -2541,7 +2547,7 @@ private:
                                                   : phase;
                         const Word waves_in_phase = previous & (GdsWrittenInPhase - 1);
                         const Word other_waves = waves_in_phase & ~wave_bit;
-                        const bool all_atomic = atomic &&
+                        const bool all_atomic = address_atomic &&
                                                 (!waves_in_phase || (previous & GdsAtomicOnlyInPhase));
                         if (other_waves && !all_atomic && (writes || (previous & GdsWrittenInPhase)))
                             return Status::ConflictingWrites;
