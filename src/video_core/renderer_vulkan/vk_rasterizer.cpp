@@ -4978,7 +4978,9 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                 return !V::IsGdsAccess(inst.op) || (inst.imm & V::GdsAtomic);
                             });
     const bool tracked_gds = compiled.writes_gds && !atomic_gds;
-    const bool dispatch_gds = tracked_gds && dimensions != std::array<u32, 3>{1, 1, 1};
+    // A GWS fence needs the dispatch ledger even for one workgroup.
+    const bool dispatch_gds = tracked_gds &&
+        (compiled.uses_gws || dimensions != std::array<u32, 3>{1, 1, 1});
     const bool synchronized_gds = tracked_gds && (dispatch_gds || invocations > V::Width);
     const auto gds_kind = atomic_gds          ? V::ResourceKind::GdsAtomicSnapshot
                           : dispatch_gds     ? V::ResourceKind::GdsDispatchSnapshot
@@ -5002,10 +5004,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     if (compiled.uses_gws) {
         // The experimental partition is private to this dispatch. The
         // shader must initialize each resource before its first use.
-        // Do not assume that a GWS barrier certifies an otherwise racy
-        // cross-workgroup GDS byte transfer.
-        if (tracked_gds)
-            return false;
+        // A partial barrier or semaphore never resets the GDS ledger;
+        // the VM checks every wave's actual drained barrier arrival.
         u32 groups = 1;
         for (u32 dimension : dimensions) {
             if (!dimension || dimension > V::GwsMaxGroups / groups)
