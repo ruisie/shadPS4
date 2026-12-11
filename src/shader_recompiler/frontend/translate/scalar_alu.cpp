@@ -50,6 +50,24 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_AND_B64(NegateMode::None, inst);
         case Opcode::S_OR_B32:
             return S_OR_B32(inst);
+        case Opcode::S_ORN2_B32:
+        case Opcode::S_NOR_B32:
+        case Opcode::S_XNOR_B32: {
+            const IR::U32 lhs{GetSrc(inst.src[0])};
+            const IR::U32 rhs{GetSrc(inst.src[1])};
+            const IR::U32 result = [&]() -> IR::U32 {
+                if (inst.opcode == Opcode::S_ORN2_B32) {
+                    return ir.BitwiseOr(lhs, ir.BitwiseNot(rhs));
+                }
+                if (inst.opcode == Opcode::S_NOR_B32) {
+                    return ir.BitwiseNot(ir.BitwiseOr(lhs, rhs));
+                }
+                return ir.BitwiseNot(ir.BitwiseXor(lhs, rhs));
+            }();
+            SetDst(inst.dst[0], result);
+            ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
+            return;
+        }
         case Opcode::S_OR_B64:
             return S_OR_B64(NegateMode::None, false, inst);
         case Opcode::S_XOR_B32:
@@ -155,6 +173,43 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             ir.SetScc(ir.INotEqual(ir.BitwiseOr(lo, hi), ir.Imm32(0)));
             return;
         }
+        case Opcode::S_QUADMASK_B32:
+        case Opcode::S_QUADMASK_B64: {
+            const auto& dst = inst.dst[0];
+            const bool wide = inst.opcode == Opcode::S_QUADMASK_B64;
+            // EXEC is represented by a per-invocation predicate in the native path.
+            // Do not write a compressed scalar bit pattern to that projection.
+            if (wide ? (dst.field != OperandField::ScalarGPR && dst.field != OperandField::VccLo)
+                     : (dst.field != OperandField::ScalarGPR && dst.field != OperandField::VccLo &&
+                        dst.field != OperandField::VccHi && dst.field != OperandField::M0)) {
+                info.requires_virtual_execution = true;
+                return LogMissingOpcode(inst);
+            }
+            const auto compress = [&](const IR::U32& mask) -> IR::U32 {
+                IR::U32 result = ir.Imm32(0);
+                for (u32 quad = 0; quad < 8; ++quad) {
+                    const auto nibble = ir.BitFieldExtract(mask, ir.Imm32(quad * 4),
+                                                          ir.Imm32(4));
+                    const IR::U32 bit{ir.Select(ir.INotEqual(nibble, ir.Imm32(0)),
+                                                ir.Imm32(1u << quad), ir.Imm32(0))};
+                    result = ir.BitwiseOr(result, bit);
+                }
+                return result;
+            };
+            IR::U32 result;
+            if (wide) {
+                const auto words = ir.UnpackUint2x32(GetSrc64(inst.src[0]));
+                const auto lo = compress(IR::U32{ir.CompositeExtract(words, 0)});
+                const auto hi = compress(IR::U32{ir.CompositeExtract(words, 1)});
+                result = ir.BitwiseOr(lo, ir.ShiftLeftLogical(hi, ir.Imm32(8)));
+                SetDst64(dst, ir.PackUint2x32(ir.CompositeConstruct(result, ir.Imm32(0))));
+            } else {
+                result = compress(IR::U32{GetSrc(inst.src[0])});
+                SetDst(dst, result);
+            }
+            ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
+            return;
+        }
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
         case Opcode::S_BREV_B64:
@@ -171,6 +226,24 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
         case Opcode::S_FF0_I32_B64:
         case Opcode::S_FF1_I32_B64:
             return S_FF_I32_B64(inst, inst.opcode == Opcode::S_FF0_I32_B64);
+        case Opcode::S_FLBIT_I32: {
+            const IR::U32 src{GetSrc(inst.src[0])};
+            const auto negative = ir.ILessThan(src, ir.Imm32(0), true);
+            const IR::U32 bits{ir.Select(negative, ir.BitwiseNot(src), src)};
+            const auto count = ir.ISub(ir.Imm32(31), ir.FindUMsb(bits));
+            const auto nonzero = ir.INotEqual(bits, ir.Imm32(0));
+            SetDst(inst.dst[0], IR::U32{ir.Select(nonzero, count, ir.Imm32(~0u))});
+            return;
+        }
+        case Opcode::S_FLBIT_I32_I64: {
+            const IR::U64 src{GetSrc64(inst.src[0])};
+            const auto negative = ir.ILessThan(src, ir.Imm64(u64{0}), true);
+            const IR::U64 bits{ir.Select(negative, ir.BitwiseNot(src), src)};
+            const auto count = ir.ISub(ir.Imm32(63), ir.FindUMsb(bits));
+            const auto nonzero = ir.INotEqual(bits, ir.Imm64(u64{0}));
+            SetDst(inst.dst[0], IR::U32{ir.Select(nonzero, count, ir.Imm32(~0u))});
+            return;
+        }
         case Opcode::S_FLBIT_I32_B32:
             return S_FLBIT_I32_B32(inst);
         case Opcode::S_FLBIT_I32_B64:
