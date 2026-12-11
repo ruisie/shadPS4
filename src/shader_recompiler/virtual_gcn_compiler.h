@@ -841,8 +841,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_MAX_SRC2_F32:
         case Opcode::DS_MIN_SRC2_F64:
         case Opcode::DS_MAX_SRC2_F64: {
-            if (!Vector(a) || (inst.control.ds.offset1 & 128u))
+            if (!Vector(a))
                 return bad();
+            const bool packed_address = (inst.control.ds.offset1 & 128u) != 0;
             bool wide = false;
             AtomicFunction fn;
             switch (inst.opcode) {
@@ -938,18 +939,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 break;
             default: return bad();
             }
-            const Word offset = (Word(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
+            // The immediate displacement is ignored when OFFSET1[7]
+            // selects the packed VGPR form. Canonicalize it in the VM ABI.
+            const Word offset = packed_address ? 0u :
+                (Word(inst.control.ds.offset1) << 8) | inst.control.ds.offset0;
             if (inst.control.ds.gds) {
                 result.uses_gds = true;
                 result.writes_gds = true;
                 // Keep GdsAtomic clear: unlike VGPR-source atomics, SRC2
                 // also reads a separate memory location, requiring tracking.
                 op = {wide ? Op::GdsAccess64 : Op::GdsAccess32, 0, a.code, 0,
-                      Mask{offset | GdsWrite} | (Mask{GdsSource2Control(fn)} << 32)};
+                      Mask{offset | GdsWrite} | (Mask{GdsSource2Control(fn, packed_address)} << 32)};
                 break;
             }
             op = {Op::LdsSource2,0,a.code,0,offset | (wide ? LdsSource2Wide : 0u) |
-                  (Word(fn) << LdsSource2FunctionShift)};
+                  (Word(fn) << LdsSource2FunctionShift) |
+                  (packed_address ? LdsSource2AddressOffset : 0u)};
             break;
         }
         case Opcode::DS_APPEND:
