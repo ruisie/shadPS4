@@ -2387,6 +2387,41 @@ TEST(VirtualGcn, DecodesPairedLdsExchangeWithAliasedDestination) {
             EXPECT_FALSE(CompileVirtualProgram(equal));
             auto gds = decoded;
             gds[0].control.ds.gds = true;
+            const auto gds_program = CompileVirtualProgram(gds);
+            ASSERT_TRUE(gds_program);
+            EXPECT_TRUE(gds_program.uses_gds && gds_program.writes_gds);
+            EXPECT_EQ(gds_program.code[0].op, wide ? Op::GdsAccess64 : Op::GdsAccess32);
+            EXPECT_EQ(gds_program.code[0].imm,
+                      Mask{0x100u | GdsWrite | GdsAtomic | GdsReturn} |
+                          (Mask{GdsPairControl(stride64, 4)} << 32));
+            WorkgroupState gds_group(64, 0);
+            auto& gw = gds_group.Waves()[0];
+            gw.exec = LaneBit(0) | LaneBit(40);
+            gw.m0 = offset + bytes;
+            gw.m0_defined = true;
+            std::vector<Word> backing((offset + bytes) / 4);
+            for (Word k = 0; k < width; ++k) {
+                backing[k] = 10 + k;
+                backing[offset / 4 + k] = 20 + k;
+            }
+            for (Word lane : {0u, 40u}) {
+                gw.SetVector(0, lane, 0);
+                for (Word k = 0; k < width; ++k) {
+                    gw.SetVector(2 + k, lane, 100 + lane + k);
+                    gw.SetVector(4 + k, lane, 200 + lane + k);
+                }
+            }
+            RawBufferView view{{}, backing, 0, ResourceKind::GdsAtomicSnapshot};
+            ASSERT_EQ(gds_group.Run(gds_program.code, 8, &view), Status::Halted);
+            for (Word k = 0; k < width; ++k) {
+                EXPECT_EQ(gw.vgpr[k][0], 10 + k);
+                EXPECT_EQ(gw.vgpr[width + k][0], 20 + k);
+                EXPECT_EQ(gw.vgpr[k][40], 100 + k);
+                EXPECT_EQ(gw.vgpr[width + k][40], 200 + k);
+                EXPECT_EQ(backing[k], 140 + k);
+                EXPECT_EQ(backing[offset / 4 + k], 240 + k);
+            }
+            gds[0].control.ds.offset1 = 0;
             EXPECT_FALSE(CompileVirtualProgram(gds));
 
             // A later lane's invalid address cannot commit an earlier exchange.
