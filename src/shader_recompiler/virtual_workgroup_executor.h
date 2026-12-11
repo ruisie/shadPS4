@@ -509,7 +509,7 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
 
 // Image records share the bounded invocation trace. They name the
 // validated low descriptor table entry and a view-relative texel offset.
-// Sampled reads conservatively cover the complete view.
+// Raw accesses use per-lane offsets. Sampled accesses use a staged tap list.
 inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word binding,
                                    std::span<const Word> offsets, Mask active,
                                    bool whole_view, bool writes) {
@@ -541,6 +541,56 @@ inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word bind
     data[0] = cursor;
     return Status::Advanced;
 }
+
+// A sampling instruction can access at most two mip levels and eight
+// volume taps per lane (a seamless cube corner expands to three faces).
+// Stage at most 24 distinct texels per lane, deduplicating component reads.
+// Nothing is written to the trace until the entire instruction succeeds.
+inline constexpr Word DrawSampleLaneTaps = 24;
+inline constexpr Word DrawSampleTaps = Width * DrawSampleLaneTaps;
+
+class DrawSampleTrace {
+public:
+    explicit DrawSampleTrace(bool enabled) : enabled{enabled} {}
+    void BeginLane() { first = count; }
+    void Tap(Word offset) {
+        if (!enabled || overflow)
+            return;
+        for (Word i = first; i < count; ++i)
+            if (offsets[i] == offset)
+                return;
+        if (count == offsets.size() || count - first == DrawSampleLaneTaps) {
+            overflow = true;
+            return;
+        }
+        offsets[count++] = offset;
+    }
+    Status Commit(std::span<RawBufferView> resources, Word binding) const {
+        if (!enabled)
+            return Status::Advanced;
+        const auto trace = FindDrawTrace(resources);
+        if (!trace || trace->empty() || overflow || binding >= resources.size())
+            return Status::InvalidProgram;
+        auto data = *trace;
+        Word cursor = data[0];
+        if (cursor > DrawTraceCapacity || count > DrawTraceCapacity - cursor)
+            return Status::InvalidProgram;
+        for (Word i = 0; i < count; ++i) {
+            const Word at = 1 + cursor++ * DrawTraceRecordWords;
+            data[at] = binding;
+            data[at + 1] = DrawTraceImageTag;
+            data[at + 2] = offsets[i];
+            data[at + 3] = DrawTraceRead;
+        }
+        data[0] = cursor;
+        return Status::Advanced;
+    }
+
+private:
+    bool enabled{}, overflow{};
+    Word first{}, count{};
+    std::array<Word, DrawSampleTaps> offsets{};
+};
 
 struct BufferAddress {
     static constexpr Word Indexed = 1u << 12;
@@ -2310,11 +2360,16 @@ private:
         const bool select_texel_filter = linear_mag != linear_min && !min_lod && max_lod != 0;
         const bool needs_implicit_lod =
             implicit_lod && (lod_query || (levels > 1 && mip_filter) || select_texel_filter);
+        const auto draw_trace = FindDrawTrace(resources);
+        if (!draw_trace)
+            return Status::InvalidProgram;
+        DrawSampleTrace sample_trace(sampled && !lod_query && !draw_trace->empty());
         std::array<Word, Width> trace_offsets{};
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
+            sample_trace.BeginLane();
             Word x = wave.vgpr[coordinate_reg][lane];
             if (query) {
                 if (x >= levels)
@@ -2483,8 +2538,10 @@ private:
                 }
                 if (seamless_cube) {
                     const auto fetch = [&](CubeTexture::TexelTap tap) {
-                        return data[mip_offsets[level] +
-                                    ((Mask{tap.layer} * h + tap.y) * w + tap.x) * 4 + component];
+                        const Word at = static_cast<Word>(mip_offsets[level] +
+                                    ((Mask{tap.layer} * h + tap.y) * w + tap.x) * 4);
+                        sample_trace.Tap(at);
+                        return data[at + component];
                     };
                     const auto average = [](Word a, Word b, Word c) -> std::optional<Word> {
                         if (!Float32::Finite(a) || !Float32::Finite(b) || !Float32::Finite(c))
@@ -2507,11 +2564,16 @@ private:
                     const auto fetch = [&](std::int32_t tx, std::int32_t ty) -> std::optional<Word> {
                         const Word sx = AddressTexel(tx, w, clamp_x);
                         const Word sy = AddressTexel(ty, h, clamp_y);
-                        const Word raw = sx == w || sy == h
-                            ? ((border_ones & (1u << component))
-                                   ? (integer_snapshot ? 1u : 0x3f800000u) : 0u)
-                            : data[mip_offsets[level] + ((Mask{layer} * h + sy) * w + sx) * 4 +
-                                   component];
+                        Word raw;
+                        if (sx == w || sy == h) {
+                            raw = (border_ones & (1u << component))
+                                ? (integer_snapshot ? 1u : 0x3f800000u) : 0u;
+                        } else {
+                            const Word at = static_cast<Word>(mip_offsets[level] +
+                                ((Mask{layer} * h + sy) * w + sx) * 4);
+                            sample_trace.Tap(at);
+                            raw = data[at + component];
+                        }
                         return comparison ? CompareDepth(reference, raw, compare_function)
                                           : std::optional<Word>{raw};
                     };
@@ -2563,8 +2625,8 @@ private:
             }
         }
         if (!query && !lod_query) {
-            const auto recorded = RecordDrawImageTrace(resources, binding_index, trace_offsets,
-                                                        active, sampled, false);
+            const auto recorded = sampled ? sample_trace.Commit(resources, binding_index) :
+                RecordDrawImageTrace(resources, binding_index, trace_offsets, active, false, false);
             if (recorded != Status::Advanced)
                 return recorded;
         }

@@ -2204,10 +2204,36 @@ bool texture_lerp(uint a,uint b,uint fraction,out uint result) {
     result=fp_fma(b,t,fp_eval(2u,a,r,12u),12u);
     return fp_finite(result);
 }
+// Private per-invocation staging. Keep the actual fetch order used by
+// the CPU reference, and publish records only after all taps succeed.
+const uint SAMPLE_LANE_TAPS = 24u;
+const uint SAMPLE_TAPS = 64u * SAMPLE_LANE_TAPS;
+bool sample_trace_enabled;
+bool sample_trace_overflow;
+uint sample_trace_start;
+uint sample_trace_count;
+uint sample_trace_first;
+uint sample_trace_offsets[SAMPLE_TAPS];
+
+void sample_trace_tap(uint absolute_offset) {
+    if (!sample_trace_enabled || sample_trace_overflow) return;
+    uint offset = absolute_offset - sample_trace_start;
+    for (uint i = sample_trace_first; i < sample_trace_count; ++i)
+        if (sample_trace_offsets[i] == offset) return;
+    if (sample_trace_count == SAMPLE_TAPS ||
+        sample_trace_count - sample_trace_first == SAMPLE_LANE_TAPS) {
+        sample_trace_overflow = true;
+        return;
+    }
+    sample_trace_offsets[sample_trace_count++] = offset;
+}
+
 uint fetch_texel(uint start,uint w,uint h,int x,int y,uint cx,uint cy,uint component,uint border) {
     uint sx=address_texel(x,w,cx),sy=address_texel(y,h,cy);
     if(sx==w||sy==h)return border;
-    return words[start+(sy*w+sx)*4u+component];
+    uint at = start + (sy*w+sx)*4u;
+    sample_trace_tap(at);
+    return words[at+component];
 }
 bool valid_depth_operand(uint bits) {
     return bits <= 0x3f800000u || bits == 0x80000000u;
@@ -2258,10 +2284,10 @@ bool sample_level(uint start,uint w,uint h,uint x,uint y,uint cx,uint cy,ivec2 o
                           reference,compare_fn,p00))return false;
     if(!linear){value=p00;return true;}
     if(!fetch_texture_tap(start,w,h,ix+1,iy,cx,cy,component,border,comparison,
-                          reference,compare_fn,p10)||
-       !fetch_texture_tap(start,w,h,ix,iy+1,cx,cy,component,border,comparison,
-                          reference,compare_fn,p01)||
-       !fetch_texture_tap(start,w,h,ix+1,iy+1,cx,cy,component,border,comparison,
+                          reference,compare_fn,p10))return false;
+    if(!fetch_texture_tap(start,w,h,ix,iy+1,cx,cy,component,border,comparison,
+                          reference,compare_fn,p01))return false;
+    if(!fetch_texture_tap(start,w,h,ix+1,iy+1,cx,cy,component,border,comparison,
                           reference,compare_fn,p11))return false;
     uint fx=uint(qx-128-ix*256),fy=uint(qy-128-iy*256);
     uint top,bottom;
@@ -2302,7 +2328,9 @@ uvec3 cube_across(uint layer,bool horizontal,bool high,uint at,uint size) {
                  cube_project(CUBE_T[next],CUBE_N[f],tangent,at,size));
 }
 uint cube_read(uint start,uint size,uvec3 tap,uint component) {
-    return words[start+((tap.x*size+tap.z)*size+tap.y)*4u+component];
+    uint at = start+((tap.x*size+tap.z)*size+tap.y)*4u;
+    sample_trace_tap(at);
+    return words[at+component];
 }
 bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uint value) {
     if(x< -1||y< -1||x>int(size)||y>int(size))return false;
@@ -2319,8 +2347,9 @@ bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uin
     for(uint i=0u;i<3u;++i)for(uint j=i+1u;j<3u;++j)if(taps[j].x<taps[i].x) {
         uvec3 t=taps[i];taps[i]=taps[j];taps[j]=t;
     }
-    uint a=cube_read(start,size,taps[0],component),b=cube_read(start,size,taps[1],component),
-         c=cube_read(start,size,taps[2],component);
+    uint a=cube_read(start,size,taps[0],component);
+    uint b=cube_read(start,size,taps[1],component);
+    uint c=cube_read(start,size,taps[2],component);
     if(!fp_finite(a)||!fp_finite(b)||!fp_finite(c))return false;
     if(a==b&&b==c){value=a;return true;}
     const uint third=0x3eaaaaabu;
@@ -2358,9 +2387,11 @@ bool sample_line(uint start,uint width,uint x,uint cx,int offset_q8,
     qx+=offset_q8;
     int ix=floor_q8(qx-(linear?128:0));
     uint x0=address_texel(ix,width,cx);
+    if (x0 != width) sample_trace_tap(start+x0*4u);
     uint p0=x0==width?border:words[start+x0*4u+component];
     if(!linear){value=p0;return true;}
     uint x1=address_texel(ix+1,width,cx);
+    if (x1 != width) sample_trace_tap(start+x1*4u);
     uint p1=x1==width?border:words[start+x1*4u+component];
     return texture_lerp(p0,p1,uint(qx-128-ix*256),value);
 }
@@ -3774,8 +3805,16 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
     bool needs_implicit_lod=implicit_lod&&(lod_query||(levels>1u&&mip_filter!=0u)||select_texel_filter);
     uint trace_offsets[64];
+    uint trace, cursor;
+    uint trace_status = draw_trace_begin(0u, trace, cursor);
+    if (trace_status != ADVANCED) return trace_status;
+    sample_trace_enabled = sampled && !lod_query && trace != 0xffffffffu;
+    sample_trace_overflow = false;
+    sample_trace_start = start;
+    sample_trace_count = 0u;
     uvec4 values[64];
     for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+        sample_trace_first = sample_trace_count;
         uint x=read_v(base,coordinate_reg,lane);
         if(query) {
             if(x>=levels)return MEMORY_FAULT;
@@ -3889,12 +3928,13 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         }
     }
     if (!query && !lod_query) {
-        uint trace, cursor;
-        uint entries = sampled ? 1u : uint(bitCount(exec_mask.x) + bitCount(exec_mask.y));
-        uint trace_status = draw_trace_begin(entries, trace, cursor);
+        uint entries = sampled ? sample_trace_count : uint(bitCount(exec_mask.x) + bitCount(exec_mask.y));
+        if (sample_trace_overflow) return INVALID;
+        trace_status = draw_trace_begin(entries, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
         if (sampled) {
-            draw_image_trace_record(trace, cursor, binding_header, 0xffffffffu, false);
+            for (uint i = 0u; i < sample_trace_count; ++i)
+                draw_image_trace_record(trace, cursor, binding_header, sample_trace_offsets[i], false);
         } else {
             for (uint lane = 0u; lane < 64u; ++lane)
                 if (lane_set(exec_mask, lane))
@@ -6922,7 +6962,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 160u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 161u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

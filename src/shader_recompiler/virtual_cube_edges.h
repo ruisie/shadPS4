@@ -93,7 +93,11 @@ std::optional<Word> SampleSeamless(Word layer, Word size, int qx, int qy, bool l
             return fetch(f.taps[0]);
         if (f.count != 3)
             return std::nullopt;
-        return average(fetch(f.taps[0]), fetch(f.taps[1]), fetch(f.taps[2]));
+        // Keep observable tap recording deterministic across C++ compilers.
+        const Word a = fetch(f.taps[0]);
+        const Word b = fetch(f.taps[1]);
+        const Word c = fetch(f.taps[2]);
+        return average(a, b, c);
     };
     const auto row = [&](int y) -> std::optional<Word> {
         auto a = tap(ix, y);
