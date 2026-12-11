@@ -4705,10 +4705,11 @@ static unsigned TestGdsSourceTwo(Device& device, Vulkan::VirtualWaveReference& v
         }
     }
     // Read ownership is tracked separately from destination ownership.
-    // Two waves reading the same invariant source are allowed; competing
-    // writes to the same destination require a separate synchronization phase.
+    // Arithmetic may share a destination with another atomic operation,
+    // but a memory copy to the same address still needs synchronization.
     for (bool dispatch : {false, true}) {
-        for (bool conflict : {false, true}) {
+        for (bool overlap : {false, true}) for (bool copy : {false, true}) {
+            const bool conflict = overlap && copy;
             constexpr Word count = 32;
             const auto kind = dispatch ? ResourceKind::GdsDispatchSnapshot :
                                          ResourceKind::GdsSynchronizedSnapshot;
@@ -4722,14 +4723,14 @@ static unsigned TestGdsSourceTwo(Device& device, Vulkan::VirtualWaveReference& v
             // Separate source offsets are encoded by separate guest PCs.
             // Both waves access word 8 as the source.
             group.Waves()[0].SetVector(0, 0, 0);
-            group.Waves()[1].SetVector(0, 0, conflict ? 0u : 4u);
+            group.Waves()[1].SetVector(0, 0, overlap ? 0u : 4u);
             group.Waves()[1].pc = 2;
             const auto make = [&](Word offset) {
                 return Instruction{Op::GdsAccess32, 0, 0, 0, Mask{offset | GdsWrite} |
-                    (Mask{GdsSource2Control(AtomicFunction::Add)} << 32)};
+                    (Mask{GdsSource2Control(copy ? AtomicFunction::Swap : AtomicFunction::Add)} << 32)};
             };
             const Instruction code[] = {make(8), {Op::Halt},
-                make(conflict ? 8u : 7u), {Op::Halt}};
+                make(overlap ? 8u : 7u), {Op::Halt}};
             std::vector<Word> data(count * GdsStorageMultiplier(kind), 0);
             data[0] = 10;
             data[1] = 20;
@@ -4747,7 +4748,9 @@ static unsigned TestGdsSourceTwo(Device& device, Vulkan::VirtualWaveReference& v
             auto cpu = Gpu::PackWorkgroup(65, group, expected);
             assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, data));
             assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
-            assert(data[0] == 13 && data[1] == (conflict ? 20u : 23u) && data[8] == 3);
+            assert(data[0] == (copy ? 3u : overlap ? 16u : 13u));
+            assert(data[1] == (overlap ? 20u : copy ? 3u : 23u));
+            assert(data[8] == 3);
             ++checks;
         }
     }
