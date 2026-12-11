@@ -1762,10 +1762,18 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                inst.opcode == Opcode::DS_WRITE_B128;
             const Word regs = inst.control.ds.size / sizeof(Word);
             const auto& tuple = store ? b : dst;
-            if (inst.control.ds.gds || !Vector(a) || !Vector(tuple) || regs < 3 || regs > 4 ||
+            if (!Vector(a) || !Vector(tuple) || regs < 3 || regs > 4 ||
                 tuple.code > VectorRegisters - regs)
                 return bad();
             const Word offset = Word(inst.control.ds.offset0) | (Word(inst.control.ds.offset1) << 8);
+            if (inst.control.ds.gds) {
+                result.uses_gds = true;
+                result.writes_gds |= store;
+                const Word flags = offset | (store ? GdsWrite : 0u);
+                op = {Op::GdsAccess32, store ? 0u : dst.code, a.code,
+                      store ? b.code : 0u, Mask{flags} | (Mask{GdsWideControl(regs)} << 32)};
+                break;
+            }
             const Word flags = offset | (Word{store} << 18) | ((regs - 2) << 22);
             op = {Op::LdsTransfer, store ? 0u : dst.code, a.code, store ? b.code : 0u, flags};
             break;
@@ -1883,8 +1891,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (inst.control.ds.gds) {
                 // Dual GDS addresses use the same byte interval in M0 as
                 // the single-address forms. Preserve each encoded offset.
-                // Narrow and equal-offset store semantics are not admitted.
-                if (!dual || !Vector(a) ||
+                if (!Vector(a))
+                    return bad();
+                if (!dual) {
+                    if ((store ? !Vector(b) : !Vector(dst)) || log_size > 1)
+                        return bad();
+                    const Word offset = Word(inst.control.ds.offset0) |
+                                        (Word(inst.control.ds.offset1) << 8);
+                    const Word flags = offset | (store ? GdsWrite : 0u);
+                    result.uses_gds = true;
+                    result.writes_gds |= store;
+                    op = {Op::GdsAccess32, store ? 0u : dst.code, a.code,
+                          store ? b.code : 0u, Mask{flags} |
+                          (Mask{GdsNarrowControl(log_size == 1, sign)} << 32)};
+                    break;
+                }
+                // Equal-offset degenerations need a guest return/ordering contract.
+                if (inst.control.ds.offset0 == inst.control.ds.offset1 ||
                     (store ? !has_second_data || !Vector(b) || !Vector(second) ||
                                  b.code > VectorRegisters - regs ||
                                  second.code > VectorRegisters - regs
