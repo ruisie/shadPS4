@@ -3177,3 +3177,33 @@ TEST(VirtualGcn, DecodesGlobalWaveSynchronizationWithoutGdsMemory) {
         }
     }
 }
+
+TEST(VirtualGcn, GwsDrainCertificateRequiresWaitcntOnEveryEntryPath) {
+    using namespace Shader::Gcn;
+    // A SOPP branch's displacement is relative to the following dword.
+    // In the bypass case S_BRANCH reaches the DS directly, rather than
+    // executing the adjacent LGKMCNT(0) first.
+    for (bool bypass : {false, true}) {
+        for (Word lgkm : {0u, 1u, 15u}) {
+            const u32 raw[] = {
+                bypass ? 0xbf820001u : 0xbf800000u,
+                0xbf8c007fu | (lgkm << 8),
+                0xd8000000u | (29u << 18) | (1u << 17) | 3u,
+                7u << 8,
+                0xbf810000u,
+            };
+            GcnCodeSlice slice(raw, raw + std::size(raw));
+            GcnDecodeContext decoder;
+            std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice),
+                               decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[1].opcode, Opcode::S_WAITCNT);
+            ASSERT_EQ(decoded[2].opcode, Opcode::DS_GWS_BARRIER);
+            const auto compiled = CompileVirtualProgram(decoded);
+            ASSERT_TRUE(compiled);
+            ASSERT_EQ(compiled.code[2].op, Op::Gws);
+            EXPECT_EQ(DecodeGwsFunction(compiled.code[2].imm), GwsFunction::Barrier);
+            EXPECT_EQ(compiled.code[2].imm & 63u, 3u);
+            EXPECT_EQ(IsGwsMemoryBarrier(compiled.code[2]), !bypass && !lgkm);
+        }
+    }
+}
