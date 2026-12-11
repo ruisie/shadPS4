@@ -86,6 +86,7 @@ const uint GDS_NARROW_16 = 1u << 13u;
 const uint GDS_NARROW_SIGNED = 1u << 14u;
 const uint GDS_SOURCE2 = 1u << 15u;
 const uint GDS_SOURCE2_FUNCTION_SHIFT = 16u;
+const uint GDS_SOURCE2_ADDRESS_OFFSET = 1u << 20u;
 const uint SCALAR_READABLE = 1u << 16u;
 const uint READ_ONLY_BUFFER = 1u << 17u;
 const uint BUFFER_PERMISSIONS = SCALAR_READABLE | READ_ONLY_BUFFER;
@@ -641,22 +642,32 @@ uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     return ADVANCED;
 }
 
+// Packed and immediate SRC2 forms share the same signed dword displacement.
+int source2_displacement(uint flags) {
+    return (int(flags & 0x3fffu) - int(flags & 0x4000u)) * 4;
+}
+uint source2_target(uint address, bool packed) {
+    return packed ? address & 0x1ffffu : address;
+}
 uint step_lds_source2(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     uint flags=imm.x,width=(flags&(1u<<15u))!=0u?2u:1u;
     uint fn=(flags>>16u)&15u;
-    if(imm.y!=0u || flags>>20u!=0u || dst!=0u || b!=0u || a>=256u ||
+    bool packed = (flags & (1u << 20u)) != 0u;
+    if(imm.y!=0u || flags>>21u!=0u || (packed && (flags & 0x7fffu) != 0u) ||
+       dst!=0u || b!=0u || a>=256u ||
        lane_private_lds || fn==1u) return INVALID;
     if(empty_mask(mask)) return ADVANCED;
     if(!defined_mask(base,a,mask)) return UNDEFINED_INPUT;
     uint limit;
     if(!lds_byte_limit(base,mask,limit))return UNDEFINED_INPUT;
-    int displacement=(int(flags&0x3fffu)-int(flags&0x4000u))*4;
     uint destinations[64],sources[64];
     uvec2 operands[64];
     uint bytes=width*4u;
     for(uint lane=0u;lane<64u;++lane) {
         if(!lane_set(mask,lane))continue;
-        uint target=read_v(base,a,lane);
+        uint address = read_v(base,a,lane);
+        uint target = source2_target(address, packed);
+        int displacement = source2_displacement(packed ? address >> 17u : flags);
         if(target>limit || bytes>limit-target || target%bytes!=0u) return MEMORY_FAULT;
         // Target is already bounded by the small LDS allocation; signed
         // addition cannot overflow even on a host without shaderInt64.
@@ -5705,6 +5716,7 @@ uint step_wave(uint w) {
         bool extended = (imm.y & GDS_WIDE_TRANSFER) != 0u;
         bool narrow = (imm.y & GDS_NARROW_TRANSFER) != 0u;
         bool source2 = (imm.y & GDS_SOURCE2) != 0u;
+        bool packed_source2 = source2 && (imm.y & GDS_SOURCE2_ADDRESS_OFFSET) != 0u;
         bool sign = narrow && (imm.y & GDS_NARROW_SIGNED) != 0u;
         uint width = extended ? ((imm.y & GDS_WIDE_128) != 0u ? 4u : 3u) : wide ? 2u : 1u;
         uint bytes = narrow ? ((imm.y & GDS_NARROW_16) != 0u ? 2u : 1u) : width * 4u;
@@ -5732,8 +5744,11 @@ uint step_wave(uint w) {
                 (store ? second > 256u - width : second != 0u))
                 return INVALID;
         } else if (source2) {
-            if ((imm.y & ~(GDS_SOURCE2 | (15u << GDS_SOURCE2_FUNCTION_SHIFT))) != 0u ||
-                (imm.x & ~0x7fffu) != GDS_STORE || b != 0u || dst != 0u || fn == 1u)
+            if ((imm.y & ~(GDS_SOURCE2 | GDS_SOURCE2_ADDRESS_OFFSET |
+                          (15u << GDS_SOURCE2_FUNCTION_SHIFT))) != 0u ||
+                (imm.x & ~0x7fffu) != GDS_STORE ||
+                (packed_source2 && (imm.x & 0x7fffu) != 0u) ||
+                b != 0u || dst != 0u || fn == 1u)
                 return INVALID;
         } else if (extended || narrow) {
             uint allowed = extended ? GDS_WIDE_TRANSFER | GDS_WIDE_128 :
@@ -5806,19 +5821,20 @@ uint step_wave(uint w) {
         uvec4 indices[64], values[64], next_access[64], next_owner[64], write_masks[64];
         uvec2 comparisons[64], loaded[64], stored[64];
         uvec4 exchange_old[64];
-        int displacement = (int(offset & 0x3fffu) - int(offset & 0x4000u)) * 4;
+
         uint scale = bytes * (stride64 ? 64u : 1u);
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint relative = counter ? 0u : read_v(base, a, lane);
             for (uint transfer = 0u; transfer < transfers; ++transfer) {
                 uint address;
+                int displacement = source2_displacement(packed_source2 ? relative >> 17u : offset);
                 if (source2) {
-                    // The unshifted destination must be inside M0 before
-                    // converting to signed arithmetic on a 32-bit host.
-                    if (relative > size || bytes > size - relative)
+                    // Bound the decoded destination before signed addition.
+                    uint target = source2_target(relative, packed_source2);
+                    if (target > size || bytes > size - target)
                         return MEMORY_FAULT;
-                    int shifted = int(relative) + (transfer != 0u ? displacement : 0);
+                    int shifted = int(target) + (transfer != 0u ? displacement : 0);
                     if (shifted < 0) return MEMORY_FAULT;
                     address = uint(shifted);
                 } else {
@@ -6511,7 +6527,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 150u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 151u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
