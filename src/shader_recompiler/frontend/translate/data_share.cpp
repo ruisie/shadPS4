@@ -20,6 +20,18 @@
 namespace Shader::Gcn {
 
 void Translator::EmitDataShare(const GcnInst& inst) {
+    switch (inst.opcode) {
+    case Opcode::DS_GWS_INIT:
+    case Opcode::DS_GWS_SEMA_V:
+    case Opcode::DS_GWS_SEMA_BR:
+    case Opcode::DS_GWS_SEMA_P:
+    case Opcode::DS_GWS_SEMA_RELEASE_ALL:
+    case Opcode::DS_GWS_BARRIER:
+        // Native GDS memory atomics do not provide a wave waiting queue.
+        return LogMissingOpcode(inst);
+    default:
+        break;
+    }
     if (inst.control.ds.gds) {
         switch (inst.opcode) {
         case Opcode::DS_READ_I8:
