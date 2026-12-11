@@ -1527,6 +1527,9 @@ struct VirtualGraphicsBackend {
              !G::AppendRawBuffers(state, resources.bindings, resources.storage))) {
             return std::nullopt;
         }
+        const auto gds_group = resources.AllocateGdsGroup();
+        if (!gds_group)
+            return std::nullopt;
         const G::Dispatch dispatch{G::AbiVersion,
                                    1,
                                    invocations,
@@ -1536,7 +1539,7 @@ struct VirtualGraphicsBackend {
                                    static_cast<u32>(resources.storage.size()),
                                    0,
                                    static_cast<u32>(resources.bindings.size()),
-                                   0,
+                                   *gds_group,
                                    resources.capture_context.has_value()};
         if (!Run(wave, dispatch, program, state))
             return std::nullopt;
@@ -2528,11 +2531,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                                      ring, {}, fp64, limits, fetch, pgm.Address<VAddr>());
             if (compiled.uses_gws)
                 return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
-            if (compiled.writes_gds && std::ranges::any_of(compiled.code, [](const auto& inst) {
-                    return V::IsGdsAccess(inst.op) && (inst.imm & V::GdsWrite) &&
-                           !(inst.imm & V::GdsAtomic);
-                }))
-                return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
             return compiled;
         };
         using namespace Shader::Gcn;
@@ -2736,18 +2734,31 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                    false, false, true)) {
         return false;
     }
-    const u32 gds_users = u32{vs.uses_gds} + u32{fs.uses_gds} + u32{gs.uses_gds} +
-                          u32{ls.uses_gds} + u32{hs.uses_gds};
-    if (gds_users > 1 && (vs.writes_gds || fs.writes_gds || gs.writes_gds ||
-                          ls.writes_gds || hs.writes_gds)) {
-        // Independent stage snapshots publish through DrawExactCoherence.
-        // Admit only order-independent, non-returning reductions until
-        // guest cross-stage ordering and synchronization are established.
+    const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
+    const auto gds_users = std::ranges::count_if(gds_stages, [](const auto* p) {
+        return p->uses_gds;
+    });
+    const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
+        return p->writes_gds;
+    });
+    bool gds_tracked_draw = false;
+    if (gds_writes) {
         R::DrawGdsReduction reduction;
-        for (const auto* stage : {&vs, &fs, &gs, &ls, &hs})
-            if (stage->uses_gds && !reduction.Observe(stage->code))
-                return false;
+        for (const auto* stage : gds_stages) {
+            if (!stage->uses_gds)
+                continue;
+            // Non-atomic operations and read/write mixtures must carry
+            // ownership across every independently replayed wave.
+            gds_tracked_draw |= std::ranges::any_of(stage->code, [](const auto& inst) {
+                return V::IsGdsAccess(inst.op) && !(inst.imm & V::GdsAtomic);
+            });
+            if (gds_users > 1 && !reduction.Observe(stage->code))
+                gds_tracked_draw = true;
+        }
     }
+    // Identical non-returning reductions can safely share any location.
+    // Otherwise the draw-wide ledger rejects cross-group writes/reads to
+    // the same word. No undocumented cross-stage ordering is assumed.
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
             if (i.op != V::Op::Export)
                 return false;
@@ -3003,8 +3014,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
 
         R::ReadOnlyBufferSet View(bool writes_resources = false) {
             auto& owner = shared ? *shared : *this;
+            const bool tracks_gds = std::ranges::any_of(owner.bindings, [](const auto& binding) {
+                return binding.kind == V::ResourceKind::GdsDrawSnapshot;
+            });
             return {owner.bindings, owner.storage,
-                    writes_resources ? std::span<u32>{owner.storage} : std::span<u32>{},
+                    (writes_resources || tracks_gds) ? std::span<u32>{owner.storage} : std::span<u32>{},
                     context, coherence, exact_coherence};
         }
     };
@@ -3410,14 +3424,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 gds_snapshot.resize(bytes / sizeof(u32));
                 std::memcpy(gds_snapshot.data(), read.ref.mapped, bytes);
             }
-            if (gds_snapshot.size() > max_bytes / sizeof(u32) - result.storage.size())
+            const auto kind = gds_tracked_draw ? V::ResourceKind::GdsDrawSnapshot :
+                              program.writes_gds ? V::ResourceKind::GdsAtomicSnapshot :
+                                                   V::ResourceKind::GdsSnapshot;
+            const auto multiplier = V::GdsStorageMultiplier(kind);
+            if (gds_snapshot.size() * multiplier > max_bytes / sizeof(u32) - result.storage.size())
                 return false;
             const u32 first = static_cast<u32>(result.storage.size());
             const u32 count = static_cast<u32>(gds_snapshot.size());
-            const auto kind = program.writes_gds ? V::ResourceKind::GdsAtomicSnapshot
-                                                : V::ResourceKind::GdsSnapshot;
-            result.bindings.push_back({{}, first, count, 0, kind, false, program.writes_gds});
+            result.bindings.push_back({{}, first, count, 0, kind, false,
+                                       program.writes_gds || gds_tracked_draw});
             result.storage.insert(result.storage.end(), gds_snapshot.begin(), gds_snapshot.end());
+            result.storage.resize(first + count * multiplier, 0);
         }
         for (const auto& memory : prologue->memory) {
             if (memory.words.size() > max_bytes / sizeof(u32) - result.storage.size() ||
@@ -3993,21 +4011,21 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         for (std::size_t i = 0; i < snapshot->bindings.size(); ++i) {
             const auto& binding = snapshot->bindings[i];
             const auto kind = binding.kind;
-            const bool gds = kind == V::ResourceKind::GdsSnapshot ||
-                             kind == V::ResourceKind::GdsAtomicSnapshot;
+            const bool gds = V::IsGdsSnapshot(kind);
             const bool image = kind == V::ResourceKind::ImageLow ||
                                kind == V::ResourceKind::ImageWriteLow;
             if (!gds && (!image ||
                 std::ranges::find(snapshot->exact_image_offsets, binding.first) ==
                     snapshot->exact_image_offsets.end()))
                 continue;
+            const auto storage_words = R::ReadOnlyBufferSet::StorageWords(binding);
             if (binding.first > snapshot->storage.size() ||
-                binding.count > snapshot->storage.size() - binding.first)
+                storage_words > snapshot->storage.size() - binding.first)
                 return false;
-            auto words = std::span{snapshot->storage}.subspan(binding.first, binding.count);
+            auto words = std::span{snapshot->storage}.subspan(binding.first, storage_words);
             if (gds) {
                 if (!exact_coherence.Register(R::DrawExactCoherence::Gds(), words,
-                        kind == V::ResourceKind::GdsAtomicSnapshot, 0))
+                        binding.draw_write, 0))
                     return false;
                 continue;
             }
@@ -4336,9 +4354,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     const u64 gds_offset = buffer_upload_bytes;
     if (gds) {
-        const auto found = std::ranges::find(gds_owner->bindings,
-                                             V::ResourceKind::GdsAtomicSnapshot,
-                                             &V::Gpu::RawBinding::kind);
+        const auto found = std::ranges::find_if(gds_owner->bindings, [](const auto& binding) {
+            return binding.draw_write && V::IsGdsSnapshot(binding.kind);
+        });
         if (found == gds_owner->bindings.end() ||
             u64{found->count} * sizeof(u32) != gds->SizeBytes() ||
             found->first > gds_owner->storage.size() ||
