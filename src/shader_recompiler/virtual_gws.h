@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include "shader_recompiler/virtual_wave_executor.h"
+
+namespace Shader::Virtual {
+
+// The virtual resource allocation is supplied by the dispatch adapter.
+// It is not inferred from the GDS byte allocation. This model deliberately
+// requires explicit initialization and excludes overlapping dispatches.
+enum class GwsFunction : Word {
+    Init, Signal, BulkSignal, Acquire, ReleaseAll, Barrier,
+};
+
+enum class GwsResourceMode : Word { Uninitialized, Neutral, Semaphore, Barrier };
+enum class GwsWaitMode : Word { None, Semaphore, Barrier };
+
+inline constexpr Word GwsMaxResources = 64;
+inline constexpr Word GwsMaxGroups = 16384;
+inline constexpr Word GwsMaxWaves = 16;
+inline constexpr Word GwsMaxCounter = 65535;
+inline constexpr Word GwsHeaderWords = 3;
+inline constexpr Word GwsResourceWords = 6;
+inline constexpr Word GwsWaitWords = 4;
+inline constexpr Word GwsResourceBase = GwsHeaderWords;
+inline constexpr Word GwsWaitBase = GwsResourceBase + GwsMaxResources * GwsResourceWords;
+
+constexpr bool GwsHasValue(GwsFunction fn) {
+    return fn == GwsFunction::Init || fn == GwsFunction::BulkSignal ||
+           fn == GwsFunction::Barrier;
+}
+
+constexpr Word GwsControl(GwsFunction fn, Word offset) {
+    return (Word(fn) << 6) | offset;
+}
+
+constexpr Word GwsStorageWords(Word groups, Word waves) {
+    if (!groups || groups > GwsMaxGroups || !waves || waves > GwsMaxWaves)
+        return 0;
+    return GwsWaitBase + groups * waves * GwsWaitWords;
+}
+
+inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, Word resources) {
+    const Word words = GwsStorageWords(groups, waves);
+    if (!words || !resources || resources > GwsMaxResources)
+        return {};
+    std::vector<Word> result(words);
+    result[0] = groups;
+    result[1] = waves;
+    result[2] = resources;
+    return result;
+}
+
+struct GwsStep {
+    Status status = Status::InvalidProgram;
+    bool retired{};
+};
+
+// Memory layout is shared by the scalar CPU oracle and the Vulkan VM:
+// resource = {mode, counter, epoch, outstanding, head, tail}
+// waiter = {kind, resource, epoch-or-ticket, guest instruction index}.
+// A blocked instruction is revisited without issuing it a second time.
+// The monotonic epoch avoids releasing the wrong barrier generation if a
+// fast wave reaches the next barrier before a slower wave resumes.
+inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
+                          Word wave_count, WaveState& state, const Instruction& inst) {
+    if (inst.op != Op::Gws || inst.dst || inst.b || inst.imm >= (6u << 6))
+        return {};
+    const auto fn = static_cast<GwsFunction>(inst.imm >> 6);
+    if (GwsHasValue(fn) ? inst.a >= VectorRegisters : inst.a != 0)
+        return {};
+    if (storage.size() < GwsWaitBase || storage[1] != wave_count ||
+        storage.size() != GwsStorageWords(storage[0], storage[1]) ||
+        !storage[2] || storage[2] > GwsMaxResources ||
+        group >= storage[0] || wave >= wave_count)
+        return {};
+    auto waiter = storage.subspan(GwsWaitBase + (group * wave_count + wave) * GwsWaitWords,
+                                  GwsWaitWords);
+    const auto wait_mode = static_cast<GwsWaitMode>(waiter[0]);
+    if (wait_mode > GwsWaitMode::Barrier ||
+        (wait_mode != GwsWaitMode::None && waiter[3] != state.pc))
+        return {};
+    if (!state.exec) {
+        if (wait_mode != GwsWaitMode::None)
+            return {};
+        return {Status::Advanced, true};
+    }
+    // Helper lanes and unknown allocation state are not certified.
+    if (!state.m0_defined || (state.exec & ~state.export_lanes))
+        return {Status::UndefinedInput, false};
+    const Word rid = ((state.m0 >> 16) + Word(inst.imm & 63u)) & 63u;
+    if (rid >= storage[2])
+        return {Status::MemoryFault, false};
+    auto resource = storage.subspan(GwsResourceBase + rid * GwsResourceWords, GwsResourceWords);
+    auto mode = static_cast<GwsResourceMode>(resource[0]);
+    Word& counter = resource[1];
+    Word& epoch = resource[2];
+    Word& outstanding = resource[3];
+    Word& head = resource[4];
+    Word& tail = resource[5];
+    const Word max_waiters = storage[0] * wave_count;
+    if (mode > GwsResourceMode::Barrier || counter > GwsMaxCounter ||
+        outstanding > max_waiters || head > tail ||
+        (mode == GwsResourceMode::Semaphore && tail - head != outstanding))
+        return {};
+    const auto retire = [] { return GwsStep{Status::Advanced, true}; };
+    const auto block = [] { return GwsStep{Status::Advanced, false}; };
+    if (wait_mode != GwsWaitMode::None) {
+        if (waiter[1] != rid || !outstanding)
+            return {};
+        if (wait_mode == GwsWaitMode::Barrier) {
+            if (fn != GwsFunction::Barrier || mode != GwsResourceMode::Barrier ||
+                waiter[2] > epoch)
+                return {};
+            if (waiter[2] == epoch)
+                return block();
+            --outstanding;
+        } else {
+            if (fn != GwsFunction::Acquire || mode != GwsResourceMode::Semaphore ||
+                waiter[2] < head || waiter[2] >= tail)
+                return {};
+            if (!counter || waiter[2] != head)
+                return block();
+            --counter;
+            ++head;
+            --outstanding;
+            if (!outstanding)
+                head = tail = 0;
+        }
+        std::ranges::fill(waiter, 0u);
+        return retire();
+    }
+    Word value = 0;
+    if (GwsHasValue(fn)) {
+        const auto lane = static_cast<Word>(std::countr_zero(state.exec));
+        if (!(state.vector_defined[inst.a] & LaneBit(lane)))
+            return {Status::UndefinedInput, false};
+        value = state.vgpr[inst.a][lane];
+        // Do not truncate a counter until the PS4 counter width is known.
+        if (value > GwsMaxCounter)
+            return {Status::UndefinedInput, false};
+    }
+    if (fn == GwsFunction::Init) {
+        if (outstanding)
+            return {Status::BarrierMismatch, false};
+        resource[0] = Word(GwsResourceMode::Neutral);
+        counter = value;
+        epoch = head = tail = 0;
+        return retire();
+    }
+    if (mode == GwsResourceMode::Uninitialized)
+        return {Status::UndefinedInput, false};
+    if (fn == GwsFunction::Barrier) {
+        if (mode != GwsResourceMode::Neutral && mode != GwsResourceMode::Barrier)
+            return {Status::BarrierMismatch, false};
+        if (counter == 0) {
+            if (epoch == std::numeric_limits<Word>::max())
+                return {};
+            resource[0] = Word(GwsResourceMode::Barrier);
+            ++epoch;
+            counter = value;
+            return retire();
+        }
+        if (outstanding >= max_waiters || state.pc > std::numeric_limits<Word>::max())
+            return {};
+        resource[0] = Word(GwsResourceMode::Barrier);
+        --counter;
+        ++outstanding;
+        waiter[0] = Word(GwsWaitMode::Barrier);
+        waiter[1] = rid;
+        waiter[2] = epoch;
+        waiter[3] = static_cast<Word>(state.pc);
+        return block();
+    }
+    if (mode != GwsResourceMode::Neutral && mode != GwsResourceMode::Semaphore)
+        return {Status::BarrierMismatch, false};
+    switch (fn) {
+    case GwsFunction::Signal:
+    case GwsFunction::BulkSignal: {
+        const Word amount = fn == GwsFunction::Signal ? 1u : value;
+        if (amount > GwsMaxCounter - counter)
+            return {Status::UndefinedInput, false};
+        counter += amount;
+        break;
+    }
+    case GwsFunction::ReleaseAll:
+        if (outstanding > GwsMaxCounter)
+            return {};
+        if (outstanding)
+            counter = outstanding;
+        break;
+    case GwsFunction::Acquire:
+        if (counter && !outstanding) {
+            --counter;
+            break;
+        }
+        if (outstanding >= max_waiters || tail == std::numeric_limits<Word>::max() ||
+            state.pc > std::numeric_limits<Word>::max())
+            return {};
+        resource[0] = Word(GwsResourceMode::Semaphore);
+        waiter[0] = Word(GwsWaitMode::Semaphore);
+        waiter[1] = rid;
+        waiter[2] = tail++;
+        waiter[3] = static_cast<Word>(state.pc);
+        ++outstanding;
+        return block();
+    default:
+        return {};
+    }
+    resource[0] = Word(GwsResourceMode::Semaphore);
+    return retire();
+}
+
+inline bool GwsQuiescent(std::span<const Word> storage) {
+    if (storage.size() < GwsWaitBase ||
+        storage.size() != GwsStorageWords(storage[0], storage[1]))
+        return false;
+    for (Word rid = 0; rid < GwsMaxResources; ++rid)
+        if (storage[GwsResourceBase + rid * GwsResourceWords + 3])
+            return false;
+    for (Word i = GwsWaitBase; i < storage.size(); i += GwsWaitWords)
+        if (storage[i])
+            return false;
+    return true;
+}
+
+} // namespace Shader::Virtual
