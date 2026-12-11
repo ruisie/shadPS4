@@ -5532,8 +5532,10 @@ uint step_wave(uint w) {
         bool counter = (imm.x & (1u << 23u)) != 0u;
         bool cmp = atom && atomic_two_operand(fn);
         if (pair) {
+            uint mode = imm.x & ~65535u;
+            uint exchange = GDS_STORE | GDS_ATOMIC | GDS_RETURN;
             if ((imm.y & ~GDS_PAIR_CONTROL_MASK) != 0u ||
-                (imm.x & ~(65535u | GDS_STORE)) != 0u ||
+                (mode != 0u && mode != GDS_STORE && mode != exchange) ||
                 (store ? second > 256u - width ||
                              (imm.x & 255u) == ((imm.x >> 8u) & 255u)
                        : second != 0u))
@@ -5602,6 +5604,7 @@ uint step_wave(uint w) {
         uint offset = imm.x & 65535u;
         uvec4 indices[64], values[64], next_access[64], next_owner[64];
         uvec2 comparisons[64], loaded[64], stored[64];
+        uvec4 exchange_old[64];
         uint access = atom ? GDS_ATOMIC_ACCESS : store ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
         uint scale = bytes * (stride64 ? 64u : 1u);
         for (uint lane = 0u; lane < 64u; ++lane) {
@@ -5666,7 +5669,32 @@ uint step_wave(uint w) {
         }
         // Reconstruct the logical lane order in registers. Validate all
         // arithmetic and all addresses before publishing any side effect.
-        if (atom) {
+        if (atom && pair) {
+            for (uint lane = 0u; lane < 64u; ++lane) {
+                if (!lane_set(exec_mask, lane)) continue;
+                for (uint slot = 0u; slot < words_per_lane; ++slot) {
+                    uint index = indices[lane][slot];
+                    uint old = words[index];
+                    bool found = false;
+                    for (uint other = lane; !found;) {
+                        if (lane_set(exec_mask, other)) {
+                            uint limit = other == lane ? slot : words_per_lane;
+                            while (limit != 0u) {
+                                --limit;
+                                if (indices[other][limit] == index) {
+                                    old = values[other][limit];
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (other == 0u) break;
+                        --other;
+                    }
+                    exchange_old[lane][slot] = old;
+                }
+            }
+        } else if (atom) {
             for (uint lane = 0u; lane < 64u; ++lane) {
                 if (!lane_set(exec_mask, lane)) continue;
                 uint index = indices[lane][0];
@@ -5704,7 +5732,22 @@ uint step_wave(uint w) {
                     words[index + count * 3u] = params.gds_group;
                 }
                 if (tracked) words[index + count] = next_access[lane][slot];
-                if (atom) {
+                if (atom && pair) {
+                    // Publish only the final exchange to each address.
+                    // Earlier values have already been captured in return registers.
+                    bool last = true;
+                    for (uint other = lane; other < 64u && last; ++other) {
+                        if (!lane_set(exec_mask, other)) continue;
+                        uint begin = other == lane ? slot + 1u : 0u;
+                        for (uint k = begin; k < words_per_lane; ++k)
+                            if (indices[other][k] == index) {
+                                last = false;
+                                break;
+                            }
+                    }
+                    if (last) words[index] = values[lane][slot];
+                    write_v(base, dst + slot, lane, exchange_old[lane][slot]);
+                } else if (atom) {
                     uint first_lane = exec_mask.x != 0u ? uint(findLSB(exec_mask.x)) :
                                       32u + uint(findLSB(exec_mask.y));
                     if (!counter || lane == first_lane)
