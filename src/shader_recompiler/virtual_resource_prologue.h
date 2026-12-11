@@ -488,7 +488,7 @@ std::optional<ResourcePrologue> DiscoverResourcePrologue(std::span<const Instruc
             }
         }
         if (inst.op != Op::ScalarMemoryRead && inst.op != Op::ScalarBufferRead) {
-            if (IsGdsAccess(inst.op) && (inst.imm & GdsWrite))
+            if (inst.op == Op::Gws || (IsGdsAccess(inst.op) && (inst.imm & GdsWrite)))
                 break;
             if (prepared) {
                 if (Step(wave, code) != Status::Advanced)
