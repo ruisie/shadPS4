@@ -2376,7 +2376,11 @@ private:
         if (pair) {
             const Word flags = static_cast<Word>(inst.imm);
             // Equal-offset stores need a separate guest ordering contract.
-            if ((extension & ~GdsPairControlMask) || (flags & ~(0xffffu | GdsWrite)) ||
+            constexpr Word exchange = GdsWrite | GdsAtomic | GdsReturn |
+                                      (Word(AtomicFunction::Swap) << GdsFunctionShift);
+            const Word mode = flags & ~0xffffu;
+            if ((extension & ~GdsPairControlMask) ||
+                (mode != 0 && mode != GdsWrite && mode != exchange) ||
                 (store ? second > VectorRegisters - width ||
                              (flags & 255u) == ((flags >> 8) & 255u)
                        : second != 0))
@@ -2459,6 +2463,7 @@ private:
         using LaneWords = std::array<Word, 4>;
         std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{};
         std::array<Mask, Width> comparisons{}, loaded{}, stored{};
+        std::array<LaneWords, Width> exchange_old{};
         const Word access = atomic ? GdsAtomicAccess : store ? GdsWriteAccess : GdsReadAccess;
         const Word scale = bytes * (stride64 ? 64u : 1u);
         for (Word lane = 0; lane < Width; ++lane) {
@@ -2523,7 +2528,37 @@ private:
         // Form all old/new atomic values before publishing registers,
         // ownership metadata or backing memory. A later lane observes the
         // last earlier operation at its address, not a fresh host load.
-        if (atomic) {
+        if (atomic && pair) {
+            // Exchange each address in guest logical lane order. Each
+            // returning dword sees the last preceding exchange to that
+            // dword, including a first/second address alias.
+            for (Word lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                for (Word slot = 0; slot < words_per_lane; ++slot) {
+                    const Word index = indices[lane][slot];
+                    Word old = snapshot[index];
+                    bool found = false;
+                    for (Word other = lane; !found;) {
+                        if (active & LaneBit(other)) {
+                            Word limit = other == lane ? slot : words_per_lane;
+                            while (limit != 0) {
+                                --limit;
+                                if (indices[other][limit] == index) {
+                                    old = values[other][limit];
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (other == 0)
+                            break;
+                        --other;
+                    }
+                    exchange_old[lane][slot] = old;
+                }
+            }
+        } else if (atomic) {
             for (Word lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
@@ -2559,7 +2594,10 @@ private:
                 }
                 if (!access_state.empty())
                     access_state[index] = next_access[lane][slot];
-                if (atomic) {
+                if (atomic && pair) {
+                    snapshot[index] = values[lane][slot];
+                    wave.SetVector(inst.dst + slot, lane, exchange_old[lane][slot]);
+                } else if (atomic) {
                     if (!counter || lane == static_cast<Word>(std::countr_zero(active)))
                         snapshot[index] = static_cast<Word>(stored[lane] >> (slot * 32));
                     if (rtn)
