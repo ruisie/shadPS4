@@ -4956,6 +4956,76 @@ static unsigned TestCertifiedGwsSemaphoreHandoffs(Device& device,
     return checks;
 }
 
+static unsigned TestPhysicalGwsPartitions(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word invocations = 64, groups = 1;
+    const Word gw = Gpu::GroupWords(invocations, 0);
+    unsigned checks = 0;
+    assert(MakeGwsStorage(groups, 1, GwsPartition{63, 2}).empty());
+    assert(MakeGwsStorage(groups, 1, GwsPartition{64, 1}).empty());
+    assert(MakeGwsStorage(groups, 1, GwsPartition{0, 0}).empty());
+    for (const auto partition : {GwsPartition{0, 64}, GwsPartition{13, 4},
+                                 GwsPartition{63, 1}}) {
+        for (Word selector : {0u, 1u, 3u, 4u, 63u}) {
+            for (Word base : {0u, 1u, 63u}) {
+                auto gws = MakeGwsStorage(groups, 1, partition);
+                const Instruction code[] = {
+                    {Op::Gws, 0, 2, 0, GwsControl(GwsFunction::Init, selector)},
+                    {Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Signal, selector, true)},
+                    {Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Acquire, selector)},
+                    {Op::Halt},
+                };
+                WorkgroupState cpu(invocations, 0);
+                auto& wave = cpu.Waves()[0];
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                wave.m0 = base << 16;
+                wave.SetVector(2, 32, 0);
+                const Word relative = (base + selector) & 63u;
+                const bool valid = relative < partition.count;
+                auto packed = Gpu::PackWorkgroup(invocations, cpu, Status::Advanced);
+                const Gpu::RawBinding binding{{}, 0, Word(gws.size()), 0,
+                                               ResourceKind::GwsSnapshot};
+                assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, gws));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                RawBufferView view{{}, gws, 0, ResourceKind::GwsSnapshot, false, 1};
+                const auto step = [&](Status expected) {
+                    const auto status = cpu.Run(code, 1, &view);
+                    assert(status == expected);
+                    device.Execute(vm, {Gpu::AbiVersion, groups, invocations, 0,
+                        Word(std::size(code)), 1, Word(gws.size()), 0, 1, 1});
+                    const auto expected_state = Gpu::PackWorkgroup(invocations, cpu, status);
+                    assert(std::equal(expected_state.begin(), expected_state.end(), state.mapped));
+                    assert(std::equal(gws.begin(), gws.end(),
+                                      state.mapped + gw + Gpu::RawBufferHeader));
+                    ++checks;
+                };
+                const auto initial = gws;
+                step(valid ? Status::BudgetExhausted : Status::MemoryFault);
+                if (!valid) {
+                    assert(gws == initial);
+                    continue;
+                }
+                const Word resource = GwsResourceBase +
+                                      (partition.base + relative) * GwsResourceWords;
+                assert(gws[resource] == Word(GwsResourceMode::Neutral));
+                step(Status::BudgetExhausted);
+                assert(gws[resource + 1] == 1 && gws[resource + 2] == 1);
+                step(Status::BudgetExhausted);
+                assert(gws[resource + 1] == 0 && gws[resource + 2] == 0);
+                for (Word rid = 0; rid < GwsMaxResources; ++rid) {
+                    const Word at = GwsResourceBase + rid * GwsResourceWords;
+                    if (at != resource)
+                        assert(std::ranges::all_of(std::span{gws}.subspan(at, GwsResourceWords),
+                                                   [](Word value) { return value == 0; }));
+                }
+                assert(GwsQuiescent(gws));
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsGdsDispatchFences(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Word groups = 3, count = 64;
     unsigned checks = 0;
@@ -7593,6 +7663,7 @@ int main(int argc, char** argv) {
     checks += TestPartialGwsGroupFences(device, vm);
     checks += TestScopedGwsHandoffs(device, vm);
     checks += TestCertifiedGwsSemaphoreHandoffs(device, vm);
+    checks += TestPhysicalGwsPartitions(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
