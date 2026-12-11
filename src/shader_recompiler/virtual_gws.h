@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <limits>
+#include <vector>
 #include "shader_recompiler/virtual_wave_executor.h"
 
 namespace Shader::Virtual {
