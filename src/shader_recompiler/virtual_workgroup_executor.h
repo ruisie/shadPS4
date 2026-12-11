@@ -1150,11 +1150,16 @@ public:
                 }
                 if (!binding || HasLanePrivateLds())
                     return Status::InvalidProgram;
+                const auto metadata = GwsGdsMetadata(*binding, buffers);
+                if (!metadata)
+                    return Status::InvalidProgram;
                 const auto step = ExecuteGws(binding->data, binding->gds_group - 1,
                                              static_cast<Word>(index), static_cast<Word>(waves.size()),
                                              wave, inst);
                 if (step.status != Status::Advanced)
                     return step.status;
+                if (step.drained_dispatch)
+                    std::ranges::fill(*metadata, 0u);
                 if (step.retired)
                     ++wave.pc;
                 // A pending wave yields its turn without marking S_BARRIER
@@ -2418,6 +2423,55 @@ private:
         return Status::Advanced;
     }
 
+    // Validate the complete resource pairing before a GWS instruction
+    // can mutate counters or clear ownership. Keep GDS payload untouched.
+    static std::optional<std::span<Word>> GwsGdsMetadata(
+        const RawBufferView& sync, std::span<const RawBufferView> buffers) {
+        if (sync.data.size() < GwsWaitBase ||
+            sync.data.size() != GwsStorageWords(sync.data[0], sync.data[1]) ||
+            !sync.gds_group || sync.gds_group > sync.data[0])
+            return std::nullopt;
+        const auto overlaps = [](std::span<const Word> a, std::span<const Word> b) {
+            if (a.empty() || b.empty())
+                return false;
+            const auto x = reinterpret_cast<std::uintptr_t>(a.data());
+            const auto y = reinterpret_cast<std::uintptr_t>(b.data());
+            return x <= y ? y - x < a.size_bytes() : x - y < b.size_bytes();
+        };
+        const RawBufferView* gds = nullptr;
+        std::span<Word> metadata;
+        for (const auto& buffer : buffers) {
+            if (&buffer == &sync)
+                continue;
+            if (overlaps(sync.data, buffer.data) || buffer.kind == ResourceKind::GwsSnapshot)
+                return std::nullopt;
+            if (!IsGdsSnapshot(buffer.kind))
+                continue;
+            const Word multiplier = GdsStorageMultiplier(buffer.kind);
+            const auto count = buffer.data.size() / multiplier;
+            if (gds || !count || count > MaxGdsWords || buffer.data.size() % multiplier ||
+                buffer.sgpr || buffer.scalar_readable || buffer.read_only || buffer.image_alias ||
+                buffer.descriptor != std::array<Word, 4>{})
+                return std::nullopt;
+            gds = &buffer;
+            // A full-dispatch fence applies only to the dispatch-private
+            // four-plane ledger, never to an independent graphics draw.
+            if (buffer.kind == ResourceKind::GdsDispatchSnapshot) {
+                if (buffer.gds_group != sync.gds_group)
+                    return std::nullopt;
+                metadata = buffer.data.subspan(count);
+            } else if (multiplier != 1 || buffer.kind == ResourceKind::GdsSnapshotWrite) {
+                return std::nullopt;
+            }
+        }
+        if (gds && !metadata.empty()) {
+            for (const auto& buffer : buffers)
+                if (&buffer != gds && overlaps(gds->data, buffer.data))
+                    return std::nullopt;
+        }
+        return metadata;
+    }
+
     Status StepGdsAccess(WaveState& wave, const Instruction& inst,
                          std::span<const RawBufferView> buffers, std::size_t wave_index) {
         const bool wide = inst.op == Op::GdsAccess64;
@@ -2541,6 +2595,15 @@ private:
                         start < first + buffer.data.size_bytes())
                         return Status::InvalidProgram;
                 }
+            }
+        }
+        if (kind == ResourceKind::GdsDispatchSnapshot) {
+            for (const auto& sync : buffers) {
+                if (sync.kind != ResourceKind::GwsSnapshot)
+                    continue;
+                if (sync.gds_group != owner || sync.data.size() < GwsWaitBase ||
+                    sync.data[1] != waves.size() || !GwsGdsMetadata(sync, buffers))
+                    return Status::InvalidProgram;
             }
         }
         const bool atomic_snapshot = kind == ResourceKind::GdsAtomicSnapshot;
