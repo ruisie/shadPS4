@@ -507,6 +507,23 @@ public:
         }
     }
 
+    // A registered raw image may skip reads only when no writable view
+    // of the same physical allocation overlaps its subresources.
+    bool HasWritableImageAlias(const Key& key, std::span<const Word> words) const {
+        const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
+            return m.key == key && m.words.data() == words.data() && m.words.size() == words.size();
+        });
+        // An absent mapping is not proof of immutability here. The adapter
+        // separately certifies isolated converted read-only snapshots.
+        if (!sealed || source == mappings.end() || key.kind != Kind::Image)
+            return true;
+        return std::ranges::any_of(mappings, [&](const auto& target) {
+            return target.writable && (target.key == key ||
+                (source->view && target.view && source->view->backing == target.view->backing &&
+                 source->view->range.Overlaps(target.view->range)));
+        });
+    }
+
     // Every independently replayed graphics workgroup owns a distinct
     // access epoch. Scratch and canonical snapshots share this allocator.
     std::optional<Word> AllocateGdsGroup() const {
@@ -999,6 +1016,14 @@ struct ReadOnlyBufferSet {
             if ((!binding.draw_write && binding.count < 2) ||
                 (writable(binding) && binding.count > output.size() - count))
                 return false;
+            if (binding.kind == Virtual::ResourceKind::DrawBufferTrace) {
+                const auto before = storage.subspan(binding.first, binding.count);
+                const auto after = actual.subspan(binding.first, binding.count);
+                if (before.size() != Virtual::DrawTraceWords ||
+                    !std::ranges::equal(before.last(Virtual::DrawTracePolicyWords),
+                                        after.last(Virtual::DrawTracePolicyWords)))
+                    return false;
+            }
             bool already_present = false;
             for (const auto& other : bindings) {
                 if (&binding == &other || other.first >= binding.first + StorageWords(binding) ||
@@ -1118,7 +1143,7 @@ struct ReadOnlyBufferSet {
                 if ((coherence || exact_coherence) && surface->kind == Virtual::ResourceKind::DrawBufferTrace) {
                     // Scratch traces are copied back below; canonical
                     // traces are consumed once and cleared for the next wave.
-                    std::ranges::fill(resource_updates.subspan(surface->first, surface->count), 0u);
+                    std::ranges::fill(resource_updates.subspan(surface->first, Virtual::DrawTracePayloadWords), 0u);
                 } else if (coherence && surface->kind == Virtual::ResourceKind::Buffer &&
                     surface->draw_write) {
                     coherence->Publish(BufferBase(*surface), words);

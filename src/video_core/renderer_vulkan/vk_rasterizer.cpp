@@ -4099,6 +4099,41 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     exact_coherence.Seal();
 
+    // Exclude immutable reads only after every draw/indirect-record
+    // mapping has been registered. The policy is immutable across waves,
+    // and is copied into synthetic geometry/tessellation scratch storage.
+    for (auto* snapshot : snapshots) {
+        if (snapshot->shared)
+            continue;
+        const auto trace = std::ranges::find_if(snapshot->bindings, [](const auto& b) {
+            return b.kind == V::ResourceKind::DrawBufferTrace;
+        });
+        if (trace == snapshot->bindings.end())
+            continue;
+        auto policy = std::span{snapshot->storage}.subspan(trace->first, trace->count);
+        for (u32 i = 0; i < snapshot->bindings.size(); ++i) {
+            const auto& binding = snapshot->bindings[i];
+            bool immutable = false;
+            if (binding.kind == V::ResourceKind::Buffer && !binding.draw_write) {
+                // Byte-shifted reads were isolated at capture; otherwise
+                // consult the complete physical writable interval union.
+                const auto address = R::ReadOnlyBufferSet::BufferBase(binding);
+                immutable = address % sizeof(u32) != 0 ||
+                    !buffer_coherence.HasWritableAlias(address, binding.count);
+            } else if (binding.kind == V::ResourceKind::ImageLow) {
+                const bool exact = std::ranges::find(snapshot->exact_image_offsets, binding.first) !=
+                                   snapshot->exact_image_offsets.end();
+                // Converted images are admitted only when isolated from
+                // all writable raw image aliases by guest_accesses.
+                immutable = !exact || !exact_coherence.HasWritableImageAlias(
+                    R::DrawExactCoherence::Image(binding, snapshot->bindings[i + 1]),
+                    std::span{snapshot->storage}.subspan(binding.first, binding.count));
+            }
+            if (immutable && !V::SetDrawTraceSkipRead(policy, i))
+                return false;
+        }
+    }
+
     // Resolve every cache entry before taking references, since the slot
     // storage may grow when an additional attachment is created.
     for (auto& plane : planes) {

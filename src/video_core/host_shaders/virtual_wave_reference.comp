@@ -102,7 +102,8 @@ const uint GDS_ATOMIC_BINDING = 15u << 8u;
 const uint GDS_DRAW_BINDING = 17u << 8u;
 const uint DRAW_TRACE_BINDING = 18u << 8u;
 const uint DRAW_TRACE_CAPACITY = 4096u;
-const uint DRAW_TRACE_WORDS = 1u + DRAW_TRACE_CAPACITY * 4u;
+const uint DRAW_TRACE_PAYLOAD_WORDS = 1u + DRAW_TRACE_CAPACITY * 4u;
+const uint DRAW_TRACE_WORDS = DRAW_TRACE_PAYLOAD_WORDS + 4u;
 const uint GDS_PHASE_SHIFT = 18u;
 const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
@@ -834,6 +835,21 @@ uint draw_trace_begin(uint entries, out uint trace, out uint cursor) {
     return ADVANCED;
 }
 
+uint draw_trace_for_access(uint entries, uint binding_header, bool writes,
+                           out uint trace, out uint cursor) {
+    uint status = draw_trace_begin(0u, trace, cursor);
+    if (status != ADVANCED || trace == 0xffffffffu) return status;
+    uint binding = (binding_header - buffer_base) / 7u;
+    if (binding >= buffer_count || binding >= 128u) return INVALID;
+    if (!writes && (words[trace + DRAW_TRACE_PAYLOAD_WORDS + binding / 32u] &
+                    (1u << (binding % 32u))) != 0u) {
+        trace = 0xffffffffu;
+        cursor = 0u;
+        return ADVANCED;
+    }
+    return entries > DRAW_TRACE_CAPACITY - cursor ? INVALID : ADVANCED;
+}
+
 bool draw_trace_address_valid(uint selected, uint offset, uint bytes) {
     uint low = words[selected] + offset;
     uint high = (words[selected + 1u] & 255u) + uint(low < words[selected]);
@@ -942,7 +958,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         }
     }
     uint trace, cursor;
-    uint trace_status = draw_trace_begin(uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)), trace, cursor);
+    uint trace_status = draw_trace_for_access(uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)),
+                                             selected, !read, trace, cursor);
     if (trace_status != ADVANCED) return trace_status;
     if (trace != 0xffffffffu) {
         uint access = read ? 1u : atom ? draw_trace_atomic_class(fn, width, rtn) : 2u;
@@ -1316,7 +1333,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         uint offset=reg_offset?byte_offset/4u:a;
         if(offset>count||width>count-offset)return MEMORY_FAULT;
         uint trace, cursor;
-        uint trace_status = draw_trace_begin(1u, trace, cursor);
+        uint trace_status = draw_trace_for_access(1u, selected, false, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
         if (trace != 0xffffffffu && !draw_trace_address_valid(selected, offset * 4u, width * 4u))
             return MEMORY_FAULT;
@@ -1409,7 +1426,8 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
         }
     }
     uint trace, cursor;
-    uint trace_status = draw_trace_begin(uint(bitCount(mask.x) + bitCount(mask.y)), trace, cursor);
+    uint trace_status = draw_trace_for_access(uint(bitCount(mask.x) + bitCount(mask.y)),
+                                             selected, store, trace, cursor);
     if (trace_status != ADVANCED) return trace_status;
     if (trace != 0xffffffffu) {
         for (uint lane = 0u; lane < 64u; ++lane)
@@ -3846,7 +3864,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool needs_implicit_lod=implicit_lod&&(lod_query||(levels>1u&&mip_filter!=0u)||select_texel_filter);
     uint trace_offsets[64];
     uint trace, cursor;
-    uint trace_status = draw_trace_begin(0u, trace, cursor);
+    uint trace_status = draw_trace_for_access(0u, binding_header, false, trace, cursor);
     if (trace_status != ADVANCED) return trace_status;
     sample_trace_enabled = sampled && !lod_query && trace != 0xffffffffu;
     sample_trace_overflow = false;
@@ -3979,7 +3997,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                 ++entries;
             }
         }
-        trace_status = draw_trace_begin(entries, trace, cursor);
+        trace_status = draw_trace_for_access(entries, binding_header, false, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
         if (sampled) {
             for (uint i = 0u; i < sample_trace_count;) {
@@ -7014,7 +7032,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 162u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 163u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

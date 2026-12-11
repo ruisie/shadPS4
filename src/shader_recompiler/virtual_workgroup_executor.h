@@ -434,7 +434,21 @@ struct RawBufferView {
 // The host uses its physical byte ranges to validate draw-wide ordering.
 inline constexpr Word DrawTraceCapacity = 4096;
 inline constexpr Word DrawTraceRecordWords = 4;
-inline constexpr Word DrawTraceWords = 1 + DrawTraceCapacity * DrawTraceRecordWords;
+inline constexpr Word DrawTracePayloadWords = 1 + DrawTraceCapacity * DrawTraceRecordWords;
+// Immutable adapter policy: one skip-read bit for each raw binding.
+// Zero preserves the original conservative tracking policy.
+inline constexpr Word DrawTracePolicyWords = 4;
+inline constexpr Word DrawTraceWords = DrawTracePayloadWords + DrawTracePolicyWords;
+constexpr bool DrawTraceSkipRead(std::span<const Word> trace, Word binding) {
+    return trace.size() == DrawTraceWords && binding < DrawTracePolicyWords * 32 &&
+           (trace[DrawTracePayloadWords + binding / 32] & (1u << (binding % 32))) != 0;
+}
+inline bool SetDrawTraceSkipRead(std::span<Word> trace, Word binding) {
+    if (trace.size() != DrawTraceWords || binding >= DrawTracePolicyWords * 32)
+        return false;
+    trace[DrawTracePayloadWords + binding / 32] |= 1u << (binding % 32);
+    return true;
+}
 inline constexpr Word DrawTraceRead = 1;
 inline constexpr Word DrawTraceExclusive = 2;
 inline constexpr Word DrawTraceMaxClass = 18;
@@ -478,11 +492,15 @@ template <typename Address>
 Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
                              const std::array<Word, 4>& descriptor,
                              std::span<const Address> offsets, Mask active,
-                             Word scale, Word bytes, Word access) {
+                             Word scale, Word bytes, Word access, Word binding_index) {
     const auto trace = FindDrawTrace(buffers);
     if (!trace)
         return Status::InvalidProgram;
     if (trace->empty())
+        return Status::Advanced;
+    if (binding_index >= buffers.size())
+        return Status::InvalidProgram;
+    if (access == DrawTraceRead && DrawTraceSkipRead(*trace, binding_index))
         return Status::Advanced;
     auto data = *trace;
     Word cursor = data[0];
@@ -524,6 +542,8 @@ inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word bind
         return Status::Advanced;
     if (binding >= resources.size() || (whole_view && writes))
         return Status::InvalidProgram;
+    if (!writes && DrawTraceSkipRead(*trace, binding))
+        return Status::Advanced;
     auto data = *trace;
     Word cursor = data[0];
     const Word entries = whole_view ? 1u : static_cast<Word>(std::popcount(active));
@@ -2383,7 +2403,8 @@ private:
         const auto draw_trace = FindDrawTrace(resources);
         if (!draw_trace)
             return Status::InvalidProgram;
-        DrawSampleTrace sample_trace(sampled && !lod_query && !draw_trace->empty());
+        DrawSampleTrace sample_trace(sampled && !lod_query && !draw_trace->empty() &&
+                                     !DrawTraceSkipRead(*draw_trace, binding_index));
         std::array<Word, Width> trace_offsets{};
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
@@ -3197,7 +3218,8 @@ private:
             if (offset > data.size() || width > data.size() - offset)
                 return Status::MemoryFault;
             const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
-                std::span<const Word>{&offset, 1}, LaneBit(0), 4, width * 4, DrawTraceRead);
+                std::span<const Word>{&offset, 1}, LaneBit(0), 4, width * 4, DrawTraceRead,
+                static_cast<Word>(found - buffers.begin()));
             if (recorded != Status::Advanced)
                 return recorded;
             for (Word k = 0; k < width; ++k)
@@ -3275,7 +3297,7 @@ private:
         }
         const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
             std::span<const Word>{addresses}, active, 1, bytes,
-            store ? DrawTraceExclusive : DrawTraceRead);
+            store ? DrawTraceExclusive : DrawTraceRead, static_cast<Word>(found - buffers.begin()));
         if (recorded != Status::Advanced)
             return recorded;
         for (Word lane = 0; lane < Width; ++lane) {
@@ -3387,7 +3409,8 @@ private:
         const Word access = read ? DrawTraceRead : atomic ? DrawTraceAtomicClass(fn, width, rtn)
                                                          : DrawTraceExclusive;
         const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
-            std::span<const std::size_t>{addresses}, active, 4, width * 4, access);
+            std::span<const std::size_t>{addresses}, active, 4, width * 4, access,
+            static_cast<Word>(found - buffers.begin()));
         if (recorded != Status::Advanced)
             return recorded;
         for (unsigned lane = 0; lane < Width; ++lane) {
