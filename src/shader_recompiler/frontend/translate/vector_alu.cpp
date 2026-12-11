@@ -20,6 +20,47 @@ static std::pair<u32, u32> SdwaField(SdwaSelector selection) {
     return {32, 0};
 }
 
+// These integer families are lane-local but do not share the generic
+// floating-point modifier semantics. Only admit explicitly modeled fields.
+static bool PlainIntegerOperand(const InstOperand& operand, bool allow_half = false,
+                                bool allow_clamp = false) {
+    return !operand.input_modifier.abs && !operand.input_modifier.neg &&
+           !operand.input_modifier.neg_hi && !operand.input_modifier.sext &&
+           !operand.dpp && !operand.sdwa && operand.sdwa_sel == SdwaSelector::Invalid &&
+           operand.sdwa_dst == SdwaDstUnused::Invalid && !operand.op_sel.op_sel_hi &&
+           (allow_half || !operand.op_sel.op_sel) &&
+           (allow_clamp || !operand.output_modifier.clamp) &&
+           operand.output_modifier.multiplier == 0.f;
+}
+
+static bool IntegerRegisterTuple(const InstOperand& operand, u32 words, bool vector_only = false) {
+    if (operand.field == OperandField::VectorGPR) {
+        return words <= 256u && operand.code <= 256u - words;
+    }
+    if (!vector_only && operand.field == OperandField::ScalarGPR) {
+        return words <= ScalarGPRMax + 1u && operand.code <= ScalarGPRMax + 1u - words;
+    }
+    return false;
+}
+
+static bool PlainIntegerWord(const InstOperand& operand) {
+    if (!PlainIntegerOperand(operand)) {
+        return false;
+    }
+    if (IntegerRegisterTuple(operand, 1)) {
+        return true;
+    }
+    switch (operand.field) {
+    case OperandField::ConstZero:
+    case OperandField::SignedConstIntPos:
+    case OperandField::SignedConstIntNeg:
+    case OperandField::LiteralConst:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool ValidSdwaRegister(const InstOperand& source) {
     return (source.field == OperandField::VectorGPR || source.field == OperandField::ScalarGPR) &&
            source.sdwa_sel < SdwaSelector::Invalid && !source.input_modifier.neg_hi;
@@ -717,16 +758,108 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_MED3_U32:
         return V_MED3_U32(false, inst);
     case Opcode::V_SAD_U8:
-    case Opcode::V_SAD_U16: {
-        const unsigned width = inst.opcode == Opcode::V_SAD_U8 ? 8 : 16;
-        const IR::U32 x{GetSrc(inst.src[0])}, y{GetSrc(inst.src[1])};
-        IR::U32 sum{GetSrc(inst.src[2])};
-        for (unsigned shift=0;shift<32;shift+=width) {
-            const IR::U32 a{ir.BitFieldExtract(x,ir.Imm32(shift),ir.Imm32(width))};
-            const IR::U32 b{ir.BitFieldExtract(y,ir.Imm32(shift),ir.Imm32(width))};
-            sum=ir.IAdd(sum,ir.ISub(ir.IMax(a,b,false),ir.IMin(a,b,false)));
+    case Opcode::V_SAD_U16:
+    case Opcode::V_SAD_HI_U8:
+    case Opcode::V_MSAD_U8:
+    case Opcode::V_LERP_U8: {
+        const auto& dst = inst.dst[0];
+        if (!PlainIntegerOperand(dst) || !IntegerRegisterTuple(dst, 1, true) ||
+            !PlainIntegerWord(inst.src[0]) || !PlainIntegerWord(inst.src[1]) ||
+            !PlainIntegerWord(inst.src[2])) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
         }
-        SetDst(inst.dst[0],sum);
+        const IR::U32 x{GetSrc(inst.src[0])}, y{GetSrc(inst.src[1])};
+        const IR::U32 accum{GetSrc(inst.src[2])};
+        const unsigned width = inst.opcode == Opcode::V_SAD_U16 ? 16 : 8;
+        IR::U32 result = ir.Imm32(0);
+        for (u32 shift = 0; shift < 32; shift += width) {
+            const IR::U32 a{ir.BitFieldExtract(x, ir.Imm32(shift), ir.Imm32(width))};
+            const IR::U32 b{ir.BitFieldExtract(y, ir.Imm32(shift), ir.Imm32(width))};
+            if (inst.opcode == Opcode::V_LERP_U8) {
+                const auto rounding = ir.BitFieldExtract(accum, ir.Imm32(shift), ir.Imm32(1));
+                const auto average = ir.ShiftRightLogical(ir.IAdd(ir.IAdd(a, b), rounding),
+                                                          ir.Imm32(1));
+                result = ir.BitwiseOr(result, ir.ShiftLeftLogical(average, ir.Imm32(shift)));
+            } else {
+                IR::U32 diff{ir.ISub(ir.IMax(a, b, false), ir.IMin(a, b, false))};
+                if (inst.opcode == Opcode::V_MSAD_U8) {
+                    diff = IR::U32{ir.Select(ir.IEqual(b, ir.Imm32(0)), ir.Imm32(0), diff)};
+                }
+                result = ir.IAdd(result, diff);
+            }
+        }
+        if (inst.opcode != Opcode::V_LERP_U8) {
+            if (inst.opcode == Opcode::V_SAD_HI_U8) {
+                result = ir.ShiftLeftLogical(result, ir.Imm32(16));
+            }
+            result = ir.IAdd(accum, result);
+        }
+        SetDst(dst, result);
+        return;
+    }
+    case Opcode::V_QSAD_PK_U16_U8:
+    case Opcode::V_MQSAD_PK_U16_U8:
+    case Opcode::V_MQSAD_U32_U8: {
+        const auto& dst = inst.dst[0];
+        const auto& reference = inst.src[0];
+        const auto& query = inst.src[1];
+        const auto& accumulator = inst.src[2];
+        const bool wide = inst.opcode == Opcode::V_MQSAD_U32_U8;
+        const bool masked = inst.opcode != Opcode::V_QSAD_PK_U16_U8;
+        const u32 words = wide ? 4 : 2;
+        if (inst.encoding != InstEncoding::VOP3 || !PlainIntegerOperand(dst) ||
+            !IntegerRegisterTuple(dst, words, true) || !PlainIntegerOperand(reference) ||
+            !IntegerRegisterTuple(reference, 2) || !PlainIntegerWord(query) ||
+            !PlainIntegerOperand(accumulator) || !IntegerRegisterTuple(accumulator, words)) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
+        }
+        // Snapshot all input registers before publishing any of the output
+        // tuple. The destination may overlap either multiword source.
+        auto word = reference;
+        const IR::U32 ref_lo{GetSrc(word)};
+        ++word.code;
+        const IR::U32 ref_hi{GetSrc(word)};
+        const IR::U32 q{GetSrc(query)};
+        std::array<IR::U32, 4> acc;
+        std::array<IR::U32, 4> out;
+        for (u32 i = 0; i < words; ++i) {
+            word = accumulator;
+            word.code += i;
+            acc[i] = GetSrc(word);
+            out[i] = ir.Imm32(0);
+        }
+        // Construct each overlapping byte window using two U32 words;
+        // this lowering does not require a native shaderInt64 operation.
+        for (u32 window = 0; window < 4; ++window) {
+            IR::U32 sum = ir.Imm32(0);
+            for (u32 byte = 0; byte < 4; ++byte) {
+                const u32 index = window + byte;
+                const auto x = ir.BitFieldExtract(index < 4 ? ref_lo : ref_hi,
+                                                 ir.Imm32((index & 3u) * 8), ir.Imm32(8));
+                const auto y = ir.BitFieldExtract(q, ir.Imm32(byte * 8), ir.Imm32(8));
+                IR::U32 diff{ir.ISub(ir.IMax(x, y, false), ir.IMin(x, y, false))};
+                if (masked) {
+                    diff = IR::U32{ir.Select(ir.IEqual(y, ir.Imm32(0)), ir.Imm32(0), diff)};
+                }
+                sum = ir.IAdd(sum, diff);
+            }
+            if (wide) {
+                out[window] = ir.IAdd(acc[window], sum);
+            } else {
+                const u32 index = window / 2;
+                const auto shift = ir.Imm32((window & 1u) * 16);
+                const auto old = ir.BitFieldExtract(acc[index], shift, ir.Imm32(16));
+                out[index] = ir.BitFieldInsert(out[index], ir.IAdd(old, sum), shift,
+                                               ir.Imm32(16));
+            }
+        }
+        for (u32 i = 0; i < words; ++i) {
+            auto target = dst;
+            target.code += i;
+            SetDst(target, out[i]);
+        }
         return;
     }
     case Opcode::V_SAD_U32:
@@ -772,6 +905,51 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_ASHRREV_I16(inst);
     case Opcode::V_LSHLREV_B16:
         return V_LSHLREV_B16(inst);
+    case Opcode::V_ADD_NC_U16:
+    case Opcode::V_ADD_NC_I16:
+    case Opcode::V_SUB_NC_I16:
+    case Opcode::V_MAD_I16: {
+        const auto& dst = inst.dst[0];
+        const bool is_signed = inst.opcode != Opcode::V_ADD_NC_U16;
+        const bool mad = inst.opcode == Opcode::V_MAD_I16;
+        if (!PlainIntegerOperand(dst, true, true) || !IntegerRegisterTuple(dst, 1, true)) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
+        }
+        std::array<IR::U32, 3> values;
+        for (u32 i = 0; i < (mad ? 3u : 2u); ++i) {
+            auto source = inst.src[i];
+            const bool high = source.op_sel.op_sel;
+            source.op_sel.op_sel = false;
+            if (!PlainIntegerWord(source)) {
+                info.requires_virtual_execution = true;
+                return LogMissingOpcode(inst);
+            }
+            IR::U32 raw{GetSrc(source)};
+            // Inline integer operands occupy the low half. Unlike register
+            // and literal operands, their upper half is not sign-extended.
+            if (source.field == OperandField::SignedConstIntPos ||
+                source.field == OperandField::SignedConstIntNeg) {
+                raw = ir.BitwiseAnd(raw, ir.Imm32(0xffff));
+            }
+            values[i] = ir.BitFieldExtract(raw, ir.Imm32(high ? 16 : 0), ir.Imm32(16),
+                                           is_signed);
+        }
+        IR::U32 result;
+        if (mad) {
+            result = ir.IAdd(ir.IMul(values[0], values[1]), values[2]);
+        } else if (inst.opcode == Opcode::V_SUB_NC_I16) {
+            result = ir.ISub(values[0], values[1]);
+        } else {
+            result = ir.IAdd(values[0], values[1]);
+        }
+        if (is_signed) {
+            SetDst16<true>(dst, result);
+        } else {
+            SetDst16<false>(dst, result);
+        }
+        return;
+    }
     case Opcode::V_ADD_LSHL_U32:
         return V_ADD_LSHL_U32(inst);
     case Opcode::V_LSHL_ADD_U32:
