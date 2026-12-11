@@ -4550,14 +4550,17 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
             const Word scale = width * (stride64 ? 64u : 1u);
             const Word count = 8u * scale + 16u;
             const Word start = 4u * width;
-            for (bool store : {false, true}) {
+            for (Word mode = 0; mode < 3; ++mode) {
+                const bool store = mode != 0;
+                const bool exchange = mode == 2;
                 // The two address operands use independent scaled offsets.
                 // Each lane accesses a non-overlapping register tuple,
                 // including lanes on opposite sides of a physical Wave32.
                 for (Word failure = 0; failure < 13; ++failure) {
                     if ((!store && (failure == 3 || failure == 5 || failure == 6 ||
                                      failure == 9 || failure == 10)) ||
-                        (store && (failure == 7 || failure == 8)))
+                        (store && !exchange && (failure == 7 || failure == 8)) ||
+                        (exchange && (failure == 3 || failure == 7)))
                         continue;
                     WorkgroupState group(64, 0);
                     auto& wave = group.Waves()[0];
@@ -4566,9 +4569,11 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
                     wave.m0_defined = true;
                     const Word lanes[] = {0, 31, 32, 63};
                     const Word offsets = 1u | (3u << 8u);
-                    auto kind = store ? ResourceKind::GdsSnapshotWrite : ResourceKind::GdsSnapshot;
-                    Instruction inst{op, store ? 0u : 8u, 0u, store ? 4u : 0u,
-                                     Mask{offsets | (store ? GdsWrite : 0u)} |
+                    auto kind = exchange ? ResourceKind::GdsAtomicSnapshot :
+                                store ? ResourceKind::GdsSnapshotWrite : ResourceKind::GdsSnapshot;
+                    Instruction inst{op, store && !exchange ? 0u : 8u, 0u, store ? 4u : 0u,
+                                     Mask{offsets | (store ? GdsWrite : 0u) |
+                                          (exchange ? GdsAtomic | GdsReturn : 0u)} |
                                          (Mask{GdsPairControl(stride64, store ? 6u : 0u)} << 32)};
                     std::vector<Word> data(count);
                     for (Word i = 0; i < count; ++i)
@@ -4587,7 +4592,7 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
                     // For lane pairs separated by two scales, the first
                     // address aliases the other lane's second address.
                     // Give those writes identical values in the legal case.
-                    if (store) {
+                    if (store && !exchange) {
                         for (Word i = 2; i < 4; ++i)
                             for (Word k = 0; k < width; ++k)
                                 wave.SetVector(4 + k, lanes[i], 3000 + (i - 2) * 10 + k);
@@ -4659,6 +4664,8 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
                                 const Word index = start + wave.vgpr[0][lane] / 4u +
                                     Word((inst.imm >> (8u * t)) & 255u) * scale;
                                 for (Word k = 0; k < width; ++k) {
+                                    if (exchange)
+                                        results[i][t * width + k] = expected_data[index + k];
                                     if (store)
                                         expected_data[index + k] = wave.vgpr[(t ? 6u : 4u) + k][lane];
                                     else
@@ -4682,7 +4689,7 @@ static unsigned TestPairedGdsTransactions(Device& device, Vulkan::VirtualWaveRef
                     assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, data));
                     assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
                     assert(data == expected_data);
-                    if (expected == Status::Halted && !store) {
+                    if (expected == Status::Halted && (!store || exchange)) {
                         for (Word i = 0; i < 4; ++i)
                             for (Word k = 0; k < width * 2; ++k)
                                 assert(wave.vgpr[8 + k][lanes[i]] == results[i][k]);
