@@ -983,6 +983,95 @@ static void CheckCrossStageBufferCoherence() {
     }
 }
 
+static void CheckDrawBufferOrderingTrace() {
+    using K = ResourceKind;
+    constexpr Word count = 8;
+    const auto make_trace = [](Mask address, Word bytes, Word access) {
+        std::vector<Word> trace(DrawTraceWords);
+        trace[0] = 1;
+        trace[1] = static_cast<Word>(address);
+        trace[2] = static_cast<Word>(address >> 32);
+        trace[3] = bytes;
+        trace[4] = access;
+        return trace;
+    };
+    constexpr Mask base = 0x100001000ull;
+    const Word add = DrawTraceAtomicClass(AtomicFunction::Add, 1, false);
+    const Word sub = DrawTraceAtomicClass(AtomicFunction::Sub, 1, false);
+    const Word wide = DrawTraceAtomicClass(AtomicFunction::Add, 2, false);
+    assert(add == sub && add != wide);
+    for (Word first_access : {DrawTraceRead, DrawTraceExclusive, add, wide}) {
+        std::array<Word, count> words{};
+        R::DrawBufferCoherence domain;
+        assert(domain.Register(base, words, true));
+        domain.Seal();
+        auto first = domain.PrepareTrace(make_trace(base + 4, 4, first_access));
+        assert(first);
+        domain.CommitTrace(*first);
+        for (Word next_access : {DrawTraceRead, DrawTraceExclusive, add, wide}) {
+            const auto overlap = domain.PrepareTrace(make_trace(base + 7, 1, next_access));
+            assert(bool(overlap) == (first_access == next_access &&
+                                      next_access != DrawTraceExclusive));
+            assert(domain.PrepareTrace(make_trace(base + 8, 4, next_access)));
+        }
+        // A non-writable region does not create an ordering obligation.
+        const auto outside = domain.PrepareTrace(make_trace(base + 4096, 4, DrawTraceExclusive));
+        assert(outside && outside->empty());
+        auto malformed = make_trace(base, 4, 1);
+        malformed[0] = DrawTraceCapacity + 1;
+        assert(!domain.PrepareTrace(malformed));
+        malformed = make_trace(BufferAddressLimit - 1, 4, 1);
+        assert(!domain.PrepareTrace(malformed));
+    }
+
+    std::vector<Word> a(count + DrawTraceWords), b(count + DrawTraceWords);
+    const Gpu::RawBinding write{{Word(base), Word(base >> 32), count * 4, 0},
+                                0, count, 0, K::Buffer, false, true};
+    const Gpu::RawBinding read{{Word(base + 4), Word(base >> 32), count * 4, 0},
+                               0, count, 4, K::Buffer, false, false, true};
+    const Gpu::RawBinding trace{{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true};
+    const std::array wa{write, trace}, rb{read, trace};
+    assert(Gpu::RawBindingsFit(wa, a.size()));
+    auto bad_trace = trace;
+    bad_trace.first = count - 1;
+    assert(!Gpu::RawBindingsFit(std::array{write, bad_trace}, a.size()));
+    R::DrawBufferCoherence domain;
+    assert(domain.Register(base, std::span{a}.first(count), true));
+    assert(domain.Register(base + 4, std::span{b}.first(count), false));
+    domain.Seal();
+    R::ReadOnlyBufferSet av{wa, a, a, {}, &domain}, bv{rb, b, b, {}, &domain};
+    assert(av.Valid() && bv.Valid() && !bv.ParallelReadOnly());
+    R::CpuDrawBackend backend;
+    const auto execute = [&](const auto& binding, const auto& resources, Op op,
+                             Word offset, Word value) {
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word i = 0; i < 4; ++i)
+            wave.SetScalar(binding.sgpr + i, binding.descriptor[i]);
+        wave.SetVector(20, 0, value);
+        const Instruction code[] = {
+            {op, 20, 0, binding.sgpr, BufferAddress::NoVector | offset}, {Op::Halt},
+        };
+        return bool(backend.Execute(group, code, 4, resources));
+    };
+    assert(execute(read, bv, Op::BufferRead32, 0, 0));
+    const auto before_a = a, before_b = b;
+    assert(!execute(write, av, Op::BufferWrite32, 4, 42));
+    assert(a == before_a && b == before_b);
+    assert(execute(write, av, Op::BufferWrite32, 8, 77));
+    assert(a[2] == 77 && b[1] == 77);
+    assert(a[count] == 0 && b[count] == 0);
+    assert(!execute(read, bv, Op::BufferRead32, 4, 0));
+
+    // The synthetic stream output cannot publish an unsafe guest prefix.
+    auto scratch = a;
+    const auto scratch_view = av.WithScratch(wa, scratch);
+    assert(execute(write, scratch_view, Op::BufferWrite32, 4, 99));
+    const auto saved_a = a, saved_b = b;
+    assert(!av.PublishScratch(scratch));
+    assert(a == saved_a && b == saved_b);
+}
+
 static void CheckExactResourceCoherence() {
     using K=ResourceKind;
     for(bool extended:{false,true}) {
@@ -1053,6 +1142,7 @@ int main() {
     CheckInstructionImageAliasOutput();
     CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();
+    CheckDrawBufferOrderingTrace();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
     CheckSharedBufferWritePermissions();
