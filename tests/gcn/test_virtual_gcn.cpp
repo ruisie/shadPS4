@@ -2961,3 +2961,67 @@ TEST(VirtualGcn, SignedSopkImmediatePreservesNegativeValueAndOverflow) {
         }
     }
 }
+
+TEST(VirtualGcn, DecodesPairedGdsTransfersWithIndependentOffsets) {
+    using namespace Shader::Gcn;
+    struct Case {
+        Word encoding;
+        Opcode opcode;
+        bool store;
+        bool wide;
+        bool stride64;
+    };
+    constexpr Case cases[] = {
+        {14, Opcode::DS_WRITE2_B32, true, false, false},
+        {15, Opcode::DS_WRITE2ST64_B32, true, false, true},
+        {55, Opcode::DS_READ2_B32, false, false, false},
+        {56, Opcode::DS_READ2ST64_B32, false, false, true},
+        {78, Opcode::DS_WRITE2_B64, true, true, false},
+        {79, Opcode::DS_WRITE2ST64_B64, true, true, true},
+        {119, Opcode::DS_READ2_B64, false, true, false},
+        {120, Opcode::DS_READ2ST64_B64, false, true, true},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.encoding);
+        const u32 raw[] = {
+            0xd8000000u | (test.encoding << 18) | (1u << 17) | (3u << 8) | 1u,
+            2u | (4u << 8) | (8u << 16) | (12u << 24),
+            0xbf810000u,
+        };
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(decoded[0].opcode, test.opcode);
+        ASSERT_TRUE(decoded[0].control.ds.gds);
+        const auto compiled = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(compiled);
+        ASSERT_EQ(compiled.code.size(), 2u);
+        EXPECT_TRUE(compiled.uses_gds);
+        EXPECT_EQ(compiled.writes_gds, test.store);
+        EXPECT_EQ(compiled.code[0].op, test.wide ? Op::GdsAccess64 : Op::GdsAccess32);
+        EXPECT_EQ(compiled.code[0].a, 2u);
+        EXPECT_EQ(compiled.code[0].b, test.store ? 4u : 0u);
+        EXPECT_EQ(compiled.code[0].dst, test.store ? 0u : 12u);
+        EXPECT_EQ(compiled.code[0].imm,
+                  Mask{0x301u | (test.store ? GdsWrite : 0u)} |
+                      (Mask{GdsPairControl(test.stride64, test.store ? 8u : 0u)} << 32));
+        // LDS remains a separate address space and instruction family.
+        auto lds = decoded;
+        lds[0].control.ds.gds = false;
+        const auto lds_program = CompileVirtualProgram(lds);
+        ASSERT_TRUE(lds_program);
+        EXPECT_FALSE(lds_program.uses_gds);
+        EXPECT_EQ(lds_program.code[0].op, Op::LdsTransfer);
+        // Equal-offset stores require an ordering contract. Duplicate reads
+        // remain well-defined and return two copies of the same element.
+        decoded[0].control.ds.offset1 = decoded[0].control.ds.offset0;
+        EXPECT_EQ(bool(CompileVirtualProgram(decoded)), !test.store);
+        decoded[0].control.ds.offset1 = 3;
+        if (test.store) {
+            decoded[0].src[2].code = VectorRegisters;
+        } else {
+            decoded[0].dst[0].code = VectorRegisters - 1;
+        }
+        EXPECT_FALSE(CompileVirtualProgram(decoded));
+    }
+}
