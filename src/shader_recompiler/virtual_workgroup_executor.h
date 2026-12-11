@@ -2529,6 +2529,19 @@ private:
                 owner = buffer.gds_group;
             }
             kind = buffer.kind;
+            if (kind == ResourceKind::GdsDrawSnapshot) {
+                // Even a direct reference invocation must keep the private
+                // ownership planes outside every shader-visible span.
+                const auto first = reinterpret_cast<std::uintptr_t>(buffer.data.data());
+                for (const auto& other : buffers) {
+                    if (&other == &buffer || other.data.empty())
+                        continue;
+                    const auto start = reinterpret_cast<std::uintptr_t>(other.data.data());
+                    if (first < start + other.data.size_bytes() &&
+                        start < first + buffer.data.size_bytes())
+                        return Status::InvalidProgram;
+                }
+            }
         }
         const bool atomic_snapshot = kind == ResourceKind::GdsAtomicSnapshot;
         if ((store && kind == ResourceKind::GdsSnapshot) ||
