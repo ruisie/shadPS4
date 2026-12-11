@@ -3119,3 +3119,48 @@ TEST(VirtualGcn, DecodesExtendedAndNarrowGdsTransfers) {
                   (Mask{test.control} << 32));
     }
 }
+
+TEST(VirtualGcn, DecodesGlobalWaveSynchronizationWithoutGdsMemory) {
+    using namespace Shader::Gcn;
+    struct Case { Word encoding; Opcode opcode; GwsFunction function; };
+    constexpr Case cases[] = {
+        {24, Opcode::DS_GWS_SEMA_RELEASE_ALL, GwsFunction::ReleaseAll},
+        {25, Opcode::DS_GWS_INIT, GwsFunction::Init},
+        {26, Opcode::DS_GWS_SEMA_V, GwsFunction::Signal},
+        {27, Opcode::DS_GWS_SEMA_BR, GwsFunction::BulkSignal},
+        {28, Opcode::DS_GWS_SEMA_P, GwsFunction::Acquire},
+        {29, Opcode::DS_GWS_BARRIER, GwsFunction::Barrier},
+    };
+    for (const auto& test : cases) {
+        for (Word offset : {0u, 1u, 31u, 63u}) {
+            SCOPED_TRACE(test.encoding);
+            const u32 raw[] = {
+                0xd8000000u | (test.encoding << 18) | (1u << 17) | offset,
+                7u << 8, 0xbf810000u,
+            };
+            GcnCodeSlice slice(raw, raw + std::size(raw));
+            GcnDecodeContext decoder;
+            std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+            ASSERT_EQ(decoded[0].opcode, test.opcode);
+            ASSERT_TRUE(decoded[0].control.ds.gds);
+            const auto program = CompileVirtualProgram(decoded);
+            ASSERT_TRUE(program);
+            EXPECT_TRUE(program.uses_gws);
+            EXPECT_FALSE(program.uses_gds || program.writes_gds);
+            ASSERT_EQ(program.code.size(), 2u);
+            EXPECT_EQ(program.code[0].op, Op::Gws);
+            EXPECT_EQ(program.code[0].a, GwsHasValue(test.function) ? 7u : 0u);
+            EXPECT_EQ(program.code[0].dst, 0u);
+            EXPECT_EQ(program.code[0].b, 0u);
+            EXPECT_EQ(program.code[0].imm, GwsControl(test.function, offset));
+            decoded[0].control.ds.gds = false;
+            EXPECT_FALSE(CompileVirtualProgram(decoded));
+            decoded[0].control.ds.gds = true;
+            decoded[0].control.ds.offset1 = 1;
+            EXPECT_FALSE(CompileVirtualProgram(decoded));
+            decoded[0].control.ds.offset1 = 0;
+            decoded[0].control.ds.offset0 = 64;
+            EXPECT_FALSE(CompileVirtualProgram(decoded));
+        }
+    }
+}
