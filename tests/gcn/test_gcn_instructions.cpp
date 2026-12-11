@@ -1611,3 +1611,165 @@ TEST_F(GcnTest, lds_reverse_subtract_dword_with_and_without_return) {
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(*result, (std::array{5u, 0xfffffffdu, 123u, 6u}));
 }
+
+TEST_F(GcnTest, scalar_negated_boolean_operations_update_scc) {
+    auto runner = gcn_test::Runner::instance().value();
+    constexpr OpcodeSOP2 opcodes[] = {
+        OpcodeSOP2::S_ORN2_B32, OpcodeSOP2::S_NOR_B32, OpcodeSOP2::S_XNOR_B32,
+    };
+    const std::array inputs{
+        std::array{0u, ~0u}, std::array{~0u, ~0u}, std::array{0u, 0u},
+        std::array{0xaaaaaaaau, 0x55555555u},
+        std::array{0x80000001u, 0x00000001u},
+    };
+    for (auto opcode : opcodes) {
+        SCOPED_TRACE(static_cast<u32>(opcode));
+        const auto alu = SOP2(opcode, SOperand7::S0, SOperand8::S0, SOperand8::S1).Get();
+        const auto result_spirv = TranslateToSpirv(std::array<u64, 2>{
+            alu, VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        });
+        const auto scc_spirv = TranslateToSpirv(std::array<u64, 3>{
+            alu,
+            SOP2(OpcodeSOP2::S_CSELECT_B32, SOperand7::S0, SOperand8::Const1,
+                 SOperand8::Const0).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        });
+        for (const auto& input : inputs) {
+            const auto [a, b] = input;
+            const u32 expected = opcode == OpcodeSOP2::S_ORN2_B32 ? a | ~b
+                                 : opcode == OpcodeSOP2::S_NOR_B32 ? ~(a | b)
+                                                                  : ~(a ^ b);
+            const auto args = std::array{a, b, 0u, 0u};
+            EXPECT_EQ(runner->run<u32>(result_spirv, args), expected);
+            EXPECT_EQ(runner->run<u32>(scc_spirv, args), u32{expected != 0});
+        }
+    }
+}
+
+TEST_F(GcnTest, scalar_signed_flbit_ignores_sign_extension) {
+    auto runner = gcn_test::Runner::instance().value();
+    struct Case {
+        u32 lo;
+        u32 hi;
+        u32 expected32;
+        u32 expected64;
+    };
+    const Case cases[] = {
+        {0, 0, ~0u, ~0u}, {~0u, ~0u, ~0u, ~0u}, {1, 0, 31, 63},
+        {0x80000000u, 0, 1, 32}, {0, 0x80000000u, ~0u, 1},
+        {0xfffffffeu, ~0u, 31, 63}, {0, 1, ~0u, 31},
+        {0x40000000u, 0, 1, 33}, {0, ~0u, ~0u, 32},
+    };
+    for (bool wide : {false, true}) {
+        const auto opcode = wide ? OpcodeSOP1::S_FLBIT_I32_I64 : OpcodeSOP1::S_FLBIT_I32;
+        const auto alu = SOP1(opcode, SOperand7::S0, SOperand8::S0).Get();
+        const auto spirv = TranslateToSpirv(std::array<u64, 2>{
+            alu, VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        });
+        for (const auto& test : cases) {
+            SCOPED_TRACE(wide);
+            SCOPED_TRACE(test.lo);
+            SCOPED_TRACE(test.hi);
+            EXPECT_EQ(runner->run<u32>(spirv, std::array{test.lo, test.hi, 0u, 0u}),
+                      wide ? test.expected64 : test.expected32);
+        }
+    }
+}
+
+TEST_F(GcnTest, scalar_quadmask_compresses_nonempty_quads) {
+    auto runner = gcn_test::Runner::instance().value();
+    for (bool wide : {false, true}) {
+        const auto opcode = wide ? OpcodeSOP1::S_QUADMASK_B64 : OpcodeSOP1::S_QUADMASK_B32;
+        const auto alu = SOP1(opcode, SOperand7::S0, SOperand8::S0).Get();
+        const auto spirv = TranslateToSpirv(std::array<u64, 2>{
+            alu, VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        });
+        const auto scc_spirv = TranslateToSpirv(std::array<u64, 3>{
+            alu,
+            SOP2(OpcodeSOP2::S_CSELECT_B32, SOperand7::S0, SOperand8::Const1,
+                 SOperand8::Const0).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        });
+        for (const u64 mask : {u64{0}, u64{1}, u64{1} << 31, u64{1} << 32,
+                               u64{1} << 63, ~u64{0}, u64{0x8000010000000100ull}}) {
+            const u32 quads = wide ? 16 : 8;
+            u32 expected = 0;
+            for (u32 quad = 0; quad < quads; ++quad) {
+                if ((mask >> (quad * 4)) & 15u) {
+                    expected |= 1u << quad;
+                }
+            }
+            const auto args = std::array{static_cast<u32>(mask), static_cast<u32>(mask >> 32),
+                                         0u, 0u};
+            EXPECT_EQ(runner->run<u32>(spirv, args), expected);
+            EXPECT_EQ(runner->run<u32>(scc_spirv, args), u32{expected != 0});
+        }
+        if (wide) {
+            const auto high = TranslateToSpirv(std::array<u64, 2>{
+                alu, VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S1).Get(),
+            });
+            EXPECT_EQ(runner->run<u32>(high, std::array{~0u, ~0u, 0u, 0u}), 0u);
+        }
+    }
+}
+
+TEST(NativeShaderAdmission, AllIntegerComparePredicatesHaveLowering) {
+    using namespace Shader;
+    // VOPC: eight predicates per integer family; CMPX also updates EXEC.
+    for (u32 base : {128u, 144u, 160u, 176u, 192u, 208u, 224u, 240u}) {
+        for (u32 predicate = 0; predicate < 8; ++predicate) {
+            SCOPED_TRACE(base + predicate);
+            Info info{};
+            info.hw_stage = HwStage::Compute;
+            info.sw_stage = SwStage::Compute;
+            RuntimeInfo runtime{};
+            runtime.Initialize(HwStage::Compute, SwStage::Compute);
+            runtime.props.num_allocated_vgprs = 16;
+            runtime.hw.cs.workgroup_size = {64, 1, 1};
+            Profile profile{};
+            profile.subgroup_size = 64;
+            profile.support_int64 = true;
+            Pools pools{};
+            auto* block = pools.block_pool.Create(pools.inst_pool);
+            Gcn::Translator translator(info, runtime, profile);
+            translator.EmitPrologue(block);
+            // SRC0=v2, VSRC1=v4; both are aligned pairs for 64-bit predicates.
+            const u32 raw[] = {0x7c000000u | ((base + predicate) << 17) | (4u << 9) | 258u};
+            Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+            Gcn::GcnDecodeContext decoder;
+            translator.TranslateInstruction(decoder.decodeInstruction(slice));
+            EXPECT_FALSE(info.translation_failed);
+        }
+    }
+}
+
+TEST(NativeShaderAdmission, F64RoundingRequiresHostFloat64) {
+    using namespace Shader;
+    for (const auto opcode : {OpcodeVOP1::V_CEIL_F64, OpcodeVOP1::V_RNDNE_F64}) {
+        for (bool supported : {false, true}) {
+            SCOPED_TRACE(static_cast<u32>(opcode));
+            SCOPED_TRACE(supported);
+            Info info{};
+            info.hw_stage = HwStage::Compute;
+            info.sw_stage = SwStage::Compute;
+            RuntimeInfo runtime{};
+            runtime.Initialize(HwStage::Compute, SwStage::Compute);
+            runtime.props.num_allocated_vgprs = 16;
+            runtime.hw.cs.workgroup_size = {1, 1, 1};
+            Profile profile{};
+            profile.support_float64 = supported;
+            Pools pools{};
+            auto* block = pools.block_pool.Create(pools.inst_pool);
+            Gcn::Translator translator(info, runtime, profile);
+            translator.EmitPrologue(block);
+            const u32 raw[] = {
+                static_cast<u32>(VOP1(opcode, VOperand8::V0, SOperand9::V2).Get()),
+            };
+            Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+            Gcn::GcnDecodeContext decoder;
+            translator.TranslateInstruction(decoder.decodeInstruction(slice));
+            EXPECT_EQ(info.translation_failed, !supported);
+            EXPECT_EQ(info.requires_virtual_execution, !supported);
+        }
+    }
+}
