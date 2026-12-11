@@ -4798,6 +4798,156 @@ static unsigned TestGlobalWaveSynchronization(Device& device, Vulkan::VirtualWav
     return checks;
 }
 
+static unsigned TestPackedSourceTwo(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr AtomicFunction functions[] = {
+        AtomicFunction::Swap, AtomicFunction::Add, AtomicFunction::Sub, AtomicFunction::RSub,
+        AtomicFunction::Inc, AtomicFunction::Dec, AtomicFunction::MinS, AtomicFunction::MaxS,
+        AtomicFunction::MinU, AtomicFunction::MaxU, AtomicFunction::And, AtomicFunction::Or,
+        AtomicFunction::Xor, AtomicFunction::MinF, AtomicFunction::MaxF,
+    };
+    const auto encode = [](Word address, int displacement) {
+        return address | ((Word(displacement) & 0x7fffu) << 17);
+    };
+    unsigned checks = 0;
+    for (bool gds : {false, true}) for (bool wide : {false, true}) {
+        const Word width = wide ? 2u : 1u;
+        constexpr Word count = 128, base = 4;
+        for (auto fn : functions) {
+            WorkgroupState group(64, gds ? 0 : count);
+            auto& wave = group.Waves()[0];
+            wave.exec = LaneBit(0) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+            wave.m0_defined = true;
+            wave.m0 = (base * 4u << 16u) | ((count - base) * 4u);
+            const Word lanes[] = {0, 31, 32, 63};
+            const Word targets[] = {4, 24, 48, 80};
+            const int displacements[] = {8, -12, 20, -4};
+            std::vector<Word> storage(count, 0xdecafbadu);
+            auto expected = storage;
+            const bool floating = fn == AtomicFunction::MinF || fn == AtomicFunction::MaxF;
+            for (Word k = 0; k < 4; ++k) {
+                const Word a = targets[k], b = Word(int(a) + displacements[k]);
+                wave.SetVector(0, lanes[k], encode(a * 4, displacements[k]));
+                const Mask x = floating ? (wide ? 0x4000000000000000ull : 0x40000000u) :
+                    (wide ? 0x8000000100000000ull + k : 0x80000000u + k);
+                const Mask y = floating ? (wide ? 0xbff0000000000000ull : 0xbf800000u) :
+                    (wide ? 0x100000000ull + k : 5u + k);
+                const Mask out = wide ? AtomicValue64(fn, x, y, 0) :
+                    AtomicValue(fn, Word(x), Word(y), 0);
+                for (Word j = 0; j < width; ++j) {
+                    const Word xword = Word(x >> (j * 32)), yword = Word(y >> (j * 32));
+                    storage[base + a + j] = xword;
+                    storage[base + b + j] = yword;
+                    expected[base + a + j] = Word(out >> (j * 32));
+                    expected[base + b + j] = yword;
+                    if (!gds) {
+                        assert(group.InitializeLds((a + j) * 4, xword));
+                        assert(group.InitializeLds((b + j) * 4, yword));
+                    }
+                }
+            }
+            const Instruction inst = gds ?
+                Instruction{wide ? Op::GdsAccess64 : Op::GdsAccess32, 0, 0, 0,
+                            Mask{GdsWrite} | (Mask{GdsSource2Control(fn, true)} << 32)} :
+                Instruction{Op::LdsSource2, 0, 0, 0, LdsSource2AddressOffset |
+                            (wide ? LdsSource2Wide : 0u) | (Word(fn) << LdsSource2FunctionShift)};
+            const Instruction code[] = {inst, {Op::Halt}};
+            if (!gds) {
+                constexpr Word budgets[] = {1, 1, 8};
+                checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+                for (Word k = 0; k < 4; ++k) {
+                    const Word a = targets[k], b = Word(int(a) + displacements[k]);
+                    for (Word j = 0; j < width; ++j) {
+                        assert(group.LdsValue(a + j) == expected[base + a + j]);
+                        assert(group.LdsValue(b + j) == expected[base + b + j]);
+                    }
+                }
+            } else {
+                const auto kind = ResourceKind::GdsSnapshotWrite;
+                RawBufferView view{{}, storage, 0, kind};
+                const Gpu::RawBinding binding{{}, 0, count, 0, kind};
+                auto packed = Gpu::PackWorkgroup(64, group, Status::Advanced);
+                assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, storage));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                for (Word budget : {1u, 1u, 8u}) {
+                    const auto status = group.Run(code, budget, &view);
+                    device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0, Word(std::size(code)),
+                                        budget, count, 0, 1});
+                    auto cpu = Gpu::PackWorkgroup(64, group, status);
+                    assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, storage));
+                    assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
+                    ++checks;
+                    if (status == Status::Halted) break;
+                    assert(status == Status::BudgetExhausted);
+                }
+                assert(storage == expected && wave.halted);
+            }
+        }
+        // Both signed endpoints, misalignment, cross-lane memory
+        // dependencies, and invalid ABI fields must reject transactionally.
+        for (Word mode = 0; mode < 9; ++mode) {
+            WorkgroupState group(64, gds ? 0 : count);
+            auto& wave = group.Waves()[0];
+            wave.exec = LaneBit(0) | LaneBit(63);
+            wave.m0_defined = true;
+            wave.m0 = count * 4;
+            wave.SetVector(0, 0, encode(0, 8));
+            wave.SetVector(0, 63, encode(64, -4));
+            std::vector<Word> storage(count, 5);
+            if (!gds)
+                for (Word i = 0; i < count; ++i) assert(group.InitializeLds(i * 4, 5));
+            Instruction inst = gds ?
+                Instruction{wide ? Op::GdsAccess64 : Op::GdsAccess32, 0, 0, 0,
+                            Mask{GdsWrite} | (Mask{GdsSource2Control(AtomicFunction::Add, true)} << 32)} :
+                Instruction{Op::LdsSource2, 0, 0, 0, LdsSource2AddressOffset |
+                            (wide ? LdsSource2Wide : 0u) |
+                            (Word(AtomicFunction::Add) << LdsSource2FunctionShift)};
+            Status expected = Status::Halted;
+            switch (mode) {
+            case 0: break;
+            case 1: wave.SetVector(0, 63, encode(64, -16384)); expected = Status::MemoryFault; break;
+            case 2: wave.SetVector(0, 63, encode(64, 16383)); expected = Status::MemoryFault; break;
+            case 3: wave.SetVector(0, 63, encode(0x1ffffu, 0)); expected = Status::MemoryFault; break;
+            case 4: wave.SetVector(0, 63, encode(65, 0)); expected = Status::MemoryFault; break;
+            case 5: wave.SetVector(0, 63, encode(32, 4)); expected = Status::ConflictingWrites; break;
+            case 6: wave.vector_defined[0] &= ~LaneBit(63); expected = Status::UndefinedInput; break;
+            case 7: inst.imm |= 1u; expected = Status::InvalidProgram; break;
+            case 8: wave.SetVector(0, 63, encode(64, 0)); break;
+            }
+            const Instruction code[] = {inst, {Op::Halt}};
+            if (!gds) {
+                constexpr Word budget[] = {8};
+                checks += Compare(device, vm, 64, code, group, budget, expected);
+                for (Word i = 0; i < count; ++i) {
+                    const Word value = expected == Status::Halted &&
+                        (i < width || (i >= 16 && i < 16 + width)) ? 10u : 5u;
+                    assert(group.LdsValue(i) == value);
+                }
+            } else {
+                const auto kind = ResourceKind::GdsSnapshotWrite;
+                RawBufferView view{{}, storage, 0, kind};
+                const Gpu::RawBinding binding{{}, 0, count, 0, kind};
+                auto packed = Gpu::PackWorkgroup(64, group, Status::Advanced);
+                assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, storage));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                assert(group.Run(code, 8, &view) == expected);
+                device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0, Word(std::size(code)), 8, count, 0, 1});
+                auto cpu = Gpu::PackWorkgroup(64, group, expected);
+                assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, storage));
+                assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
+                for (Word i = 0; i < count; ++i) {
+                    const Word value = expected == Status::Halted &&
+                        (i < width || (i >= 16 && i < 16 + width)) ? 10u : 5u;
+                    assert(storage[i] == value);
+                }
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGdsSourceTwo(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr AtomicFunction functions[] = {
         AtomicFunction::Swap, AtomicFunction::Add, AtomicFunction::Sub, AtomicFunction::RSub,
@@ -6690,6 +6840,7 @@ int main(int argc, char** argv) {
     checks += TestExtendedGdsTransfers(device, vm);
     checks += TestLdsSourceTwo(device, vm);
     checks += TestGdsSourceTwo(device, vm);
+    checks += TestPackedSourceTwo(device, vm);
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
