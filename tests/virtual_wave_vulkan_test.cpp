@@ -540,17 +540,22 @@ struct VulkanDrawBackend {
         assert(Gpu::AppendRawBuffers(initial, resources.bindings, resources.storage));
         Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
         assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        const auto gds_group = resources.AllocateGdsGroup();
+        if (!gds_group)
+            return std::nullopt;
         std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
         std::vector<RawBufferView> views;
         for (const auto& binding : resources.bindings)
             views.push_back({binding.descriptor,
-                std::span{storage}.subspan(binding.first,binding.count),binding.sgpr,binding.kind});
+                std::span{storage}.subspan(binding.first, resources.StorageWords(binding)),
+                binding.sgpr, binding.kind, binding.scalar_readable, *gds_group,
+                binding.read_only, binding.image_alias});
         const auto status=group.Run(code,budget,std::span{views});
         auto expected=Gpu::PackWorkgroup(n,group,status);
         device.Execute(vm, {Gpu::AbiVersion, 1, n, static_cast<Word>(group.LdsWords()),
                             static_cast<Word>(code.size()), budget,
                             static_cast<Word>(resources.storage.size()), 0,
-                            static_cast<Word>(resources.bindings.size())});
+                            static_cast<Word>(resources.bindings.size()), *gds_group});
         assert(std::equal(expected.begin(),expected.end(),state.mapped));
         const auto actual=std::span{state.mapped,initial.size()}.last(resources.storage.size());
         assert(std::equal(storage.begin(),storage.end(),actual.begin()));
@@ -4798,6 +4803,168 @@ static unsigned TestGlobalWaveSynchronization(Device& device, Vulkan::VirtualWav
     return checks;
 }
 
+static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    constexpr Word count = 32;
+    unsigned checks = 0;
+    const auto atomic = [](AtomicFunction fn, bool wide = false) {
+        return Instruction{wide ? Op::GdsAccess64 : Op::GdsAccess32, 0, 0, 1,
+                           GdsWrite | GdsAtomic | (Word(fn) << GdsFunctionShift)};
+    };
+    for (bool wide : {false, true}) {
+        for (auto fn : {AtomicFunction::Add, AtomicFunction::Sub, AtomicFunction::MinS,
+                        AtomicFunction::MinU, AtomicFunction::MaxS, AtomicFunction::MaxU,
+                        AtomicFunction::And, AtomicFunction::Or, AtomicFunction::Xor}) {
+            R::DrawGdsReduction reduction;
+            const Instruction stage[] = {atomic(fn, wide), {Op::Halt}};
+            assert(reduction.Observe(stage));
+            assert(reduction.Observe(stage));
+            assert(!reduction.Observe(atomic(fn, !wide)));
+            assert(!reduction.Observe(atomic(fn == AtomicFunction::Add ?
+                                              AtomicFunction::MinU : AtomicFunction::Add, wide)));
+            auto returning = stage[0];
+            returning.imm |= GdsReturn;
+            assert(!reduction.Observe(returning));
+            assert(!reduction.Observe(Instruction{Op::GdsAccess32, 2, 0, 0, 0}));
+            assert(!reduction.Observe(Instruction{Op::GdsAccess32, 0, 0, 1, GdsWrite}));
+            assert(reduction.Observe(stage)); // failed admission did not change signature
+            ++checks;
+        }
+    }
+    for (auto fn : {AtomicFunction::Swap, AtomicFunction::Inc, AtomicFunction::Dec,
+                    AtomicFunction::RSub, AtomicFunction::MinF, AtomicFunction::MaxF,
+                    AtomicFunction::CmpSwap}) {
+        R::DrawGdsReduction reduction;
+        assert(!reduction.Observe(atomic(fn)));
+        ++checks;
+    }
+    // Each stage owns independent storage and the exact domain keeps
+    // both data and metadata coherent. This also covers a geometry-like
+    // scratch surface which must use a new group ID without publishing
+    // directly into other stages before validation.
+    for (bool wide : {false, true}) {
+        const Word width = wide ? 2u : 1u;
+        const auto op = wide ? Op::GdsAccess64 : Op::GdsAccess32;
+        for (Word mode = 0; mode < 8; ++mode) {
+            const auto kind = ResourceKind::GdsDrawSnapshot;
+            const Gpu::RawBinding binding{{}, 0, count, 0, kind, false, true};
+            std::array<std::vector<Word>, 3> cpu_storage, gpu_storage;
+            R::DrawExactCoherence cpu_domain, gpu_domain;
+            for (Word stage = 0; stage < 3; ++stage) {
+                cpu_storage[stage].resize(count * 4, 0);
+                std::fill_n(cpu_storage[stage].begin(), count, 10);
+                gpu_storage[stage] = cpu_storage[stage];
+                assert(cpu_domain.Register(R::DrawExactCoherence::Gds(),
+                                           cpu_storage[stage], true, 0));
+                assert(gpu_domain.Register(R::DrawExactCoherence::Gds(),
+                                           gpu_storage[stage], true, 0));
+            }
+            cpu_domain.Seal();
+            gpu_domain.Seal();
+            const auto run = [&](Word stage, Word address, Instruction inst, Status expected,
+                                 bool scratch) {
+                const Instruction code[] = {inst, {Op::Halt}};
+                WorkgroupState cpu(64, 0), gpu(64, 0);
+                for (auto* group : {&cpu, &gpu}) {
+                    auto& wave = group->Waves()[0];
+                    wave.exec = LaneBit(32);
+                    wave.m0_defined = true;
+                    wave.m0 = count * 4;
+                    wave.SetVector(0, 32, address * 4);
+                    for (Word k = 0; k < width; ++k)
+                        wave.SetVector(1 + k, 32, 7);
+                }
+                R::ReadOnlyBufferSet cpu_resources{std::span{&binding, 1}, cpu_storage[stage],
+                    cpu_storage[stage], {}, nullptr, &cpu_domain};
+                R::ReadOnlyBufferSet gpu_resources{std::span{&binding, 1}, gpu_storage[stage],
+                    gpu_storage[stage], {}, nullptr, &gpu_domain};
+                assert(cpu_resources.Valid() && gpu_resources.Valid());
+                assert(!cpu_resources.ParallelReadOnly());
+                assert(R::ReplayShaderAdmissible(code, false, {}, true,
+                           R::LocalMemoryAccess::None, false, false, true));
+                assert(R::ReadOnlyBuffersAdmissible(code, cpu_resources));
+                auto cpu_scratch = cpu_storage[stage], gpu_scratch = gpu_storage[stage];
+                std::vector<Gpu::RawBinding> scratch_bindings{binding};
+                if (scratch) {
+                    // A non-GDS read-only suffix must survive publication.
+                    const Word first = Word(cpu_scratch.size());
+                    scratch_bindings.push_back({{0, 4u << 16, 1, 0}, first, 1, 4,
+                        ResourceKind::Buffer, false, false, true});
+                    cpu_scratch.push_back(0x12345678u);
+                    gpu_scratch.push_back(0x12345678u);
+                }
+                const auto cpu_view = scratch ?
+                    cpu_resources.WithScratch(scratch_bindings, cpu_scratch) : cpu_resources;
+                const auto gpu_view = scratch ?
+                    gpu_resources.WithScratch(scratch_bindings, gpu_scratch) : gpu_resources;
+                const auto id_cpu = cpu_view.AllocateGdsGroup();
+                const auto id_gpu = gpu_view.AllocateGdsGroup();
+                assert(id_cpu && id_gpu && *id_cpu == *id_gpu);
+                auto private_cpu = std::vector<Word>(cpu_view.storage.begin(), cpu_view.storage.end());
+                RawBufferView view{{}, std::span{private_cpu}.first(count * 4), 0, kind,
+                                   false, *id_cpu};
+                const auto original = cpu_storage;
+                const auto status = cpu.Run(code, 8, &view);
+                assert(status == expected);
+                auto packed = Gpu::PackWorkgroup(64, gpu, Status::Advanced);
+                assert(Gpu::AppendRawBuffers(packed, gpu_view.bindings, gpu_view.storage));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0, Word(std::size(code)), 8,
+                                    Word(gpu_view.storage.size()), 0,
+                                    Word(gpu_view.bindings.size()), *id_gpu});
+                const auto cpu_state = Gpu::PackWorkgroup(64, cpu, status);
+                assert(std::equal(cpu_state.begin(), cpu_state.end(), state.mapped));
+                const auto actual = std::span{state.mapped, packed.size()}.last(gpu_view.storage.size());
+                assert(std::ranges::equal(private_cpu, actual));
+                if (status == Status::Halted) {
+                    assert(cpu_view.AcceptOutput(private_cpu));
+                    assert(gpu_view.AcceptOutput(actual));
+                    if (scratch) {
+                        assert(cpu_resources.PublishScratch(cpu_scratch));
+                        assert(gpu_resources.PublishScratch(gpu_scratch));
+                        assert(cpu_scratch.back() == 0x12345678u &&
+                               gpu_scratch.back() == 0x12345678u);
+                    }
+                } else {
+                    assert(cpu_storage == original && gpu_storage == original);
+                }
+                assert(cpu_storage == gpu_storage);
+                assert(cpu_storage[0] == cpu_storage[1] && cpu_storage[1] == cpu_storage[2]);
+                ++checks;
+            };
+            const Instruction write{op, 0, 0, 1, GdsWrite};
+            const Instruction read{op, 4, 0, 0, 0};
+            const auto add = atomic(AtomicFunction::Add, wide);
+            // Stage zero establishes a read or write owner.
+            run(0, 0, mode == 2 || mode == 3 ? read : mode == 4 ? add : write,
+                Status::Halted, false);
+            const bool conflict = mode == 1 || mode == 3 || mode == 4 || mode == 6;
+            const Word address = conflict || mode == 2 ? 0u : 4u;
+            const auto second = mode == 1 || mode == 2 ? read :
+                mode == 4 || mode == 6 ? add : write;
+            run(1, address, second, conflict ? Status::ConflictingWrites : Status::Halted, true);
+            // A failed wave cannot poison the domain; unrelated writes remain
+            // legal in the reference model and all aliases see the update.
+            run(2, 16, add, Status::Halted, false);
+            for (Word k = 0; k < width; ++k) {
+                assert(cpu_storage[0][16 + k] == 17);
+                assert((cpu_storage[0][2 * count + 16 + k] & GdsOwnerMask) == 3);
+            }
+            assert(cpu_storage[0][0] == (mode == 2 || mode == 3 ? 10u :
+                                         mode == 4 ? 17u : 7u));
+        }
+    }
+    // The full four-plane allocation must be private, including when a
+    // raw buffer is placed after the logical data but inside the ledger.
+    const Gpu::RawBinding tracked{{}, 0, count, 0, ResourceKind::GdsDrawSnapshot, false, true};
+    Gpu::RawBinding overlapping{{}, count, 1, 4, ResourceKind::Buffer};
+    assert(!Gpu::RawBindingsFit(std::array{tracked, overlapping}, count * 4 + 1));
+    overlapping.first = count * 4;
+    assert(Gpu::RawBindingsFit(std::array{tracked, overlapping}, count * 4 + 1));
+    return checks;
+}
+
 static unsigned TestPackedSourceTwo(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr AtomicFunction functions[] = {
         AtomicFunction::Swap, AtomicFunction::Add, AtomicFunction::Sub, AtomicFunction::RSub,
@@ -6841,6 +7008,7 @@ int main(int argc, char** argv) {
     checks += TestLdsSourceTwo(device, vm);
     checks += TestGdsSourceTwo(device, vm);
     checks += TestPackedSourceTwo(device, vm);
+    checks += TestGraphicsGdsOwnership(device, vm);
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
