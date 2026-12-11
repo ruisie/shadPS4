@@ -4544,6 +4544,171 @@ static unsigned TestLdsSourceTwo(Device& device,Vulkan::VirtualWaveReference& vm
     return checks;
 }
 
+static unsigned TestGwsGdsDispatchFences(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word groups = 3, count = 64;
+    unsigned checks = 0;
+    // A producer owns each location in phase one. Every consumer belongs
+    // to a different workgroup. A second rendezvous then allows consumers
+    // to overwrite those locations. Exercise both resident and spilled
+    // replay without assuming a fixed physical subgroup width.
+    for (Word invocations : {1u, 64u, 65u, 128u}) {
+        const Word waves = Gpu::WaveCount(invocations);
+        const Word participants = groups * waves;
+        const Word gw = Gpu::GroupWords(invocations, 0);
+        for (bool wide : {false, true}) {
+            const Word width = wide ? 2u : 1u;
+            const auto op = wide ? Op::GdsAccess64 : Op::GdsAccess32;
+            for (Word mode = 0; mode < 4; ++mode) {
+                // mode 0: all waves have a drain certificate.
+                // mode 1: no drain certificate.
+                // mode 2: only a subset participates in each generation.
+                // mode 3: one participant bypasses the draining entry.
+                const Word capacity = mode == 0 ? (invocations == 65 ? 1u : 2u) : groups;
+                std::vector<Word> gds(count * 4, 0);
+                std::fill_n(gds.begin(), count, 0xfedcba98u);
+                auto gws = MakeGwsStorage(groups, waves, 1);
+                const Word initial = mode == 2 ? waves - 1 : participants - 1;
+                const Instruction code[] = {
+                    {Op::Gws, 0, 4, 0, GwsControl(GwsFunction::Init, 0)},
+                    {op, 0, 0, 1, GdsWrite},
+                    {Op::Gws, 0, 4, 0, GwsControl(GwsFunction::Barrier, 0, mode != 1)},
+                    {op, 5, 2, 0, 0},
+                    {Op::Gws, 0, 4, 0, GwsControl(GwsFunction::Barrier, 0, true)},
+                    {op, 0, 2, 3, GdsWrite},
+                    {Op::Halt},
+                    {op, 0, 0, 1, GdsWrite},
+                    {Op::Gws, 0, 4, 0, GwsControl(GwsFunction::Barrier, 0)},
+                    {Op::Branch, 0, 0, 0, 3},
+                };
+                std::array<WorkgroupState, groups> cpu{
+                    WorkgroupState(invocations, 0), WorkgroupState(invocations, 0),
+                    WorkgroupState(invocations, 0)};
+                std::array<Status, groups> statuses{};
+                std::array<std::vector<Word>, groups> initial_state;
+                for (Word group = 0; group < groups; ++group) {
+                    for (Word w = 0; w < waves; ++w) {
+                        auto& wave = cpu[group].Waves()[w];
+                        const Word index = group * waves + w;
+                        const Word other = (index + waves) % participants;
+                        wave.exec = LaneBit(0);
+                        wave.m0_defined = true;
+                        wave.m0 = count * 4;
+                        wave.pc = index ? 1u : 0u;
+                        if (mode == 3 && index == participants - 1)
+                            wave.pc = 7;
+                        // v1 and v2 must not overlap a 64-bit store operand.
+                        wave.SetVector(0, 0, index * width * 4);
+                        wave.SetVector(1, 0, 100u + index);
+                        wave.SetVector(2, 0, other * width * 4);
+                        wave.SetVector(3, 0, 200u + index);
+                        wave.SetVector(4, 0, initial);
+                        if (wide) {
+                            wave.SetVector(7, 0, 100u + index);
+                            wave.SetVector(8, 0, 1000u + index);
+                            wave.SetVector(9, 0, 200u + index);
+                            wave.SetVector(10, 0, 2000u + index);
+                        }
+                    }
+                    initial_state[group] = Gpu::PackWorkgroup(invocations, cpu[group], Status::Advanced);
+                }
+                auto executable = std::vector<Instruction>(std::begin(code), std::end(code));
+                if (wide) {
+                    executable[1].b = executable[7].b = 7;
+                    executable[5].b = 9;
+                }
+                const std::array<Gpu::RawBinding, 2> bindings{{
+                    {{}, 0, count, 0, ResourceKind::GdsDispatchSnapshot},
+                    {{}, Word(gds.size()), Word(gws.size()), 0, ResourceKind::GwsSnapshot},
+                }};
+                std::vector<Word> storage = gds;
+                storage.insert(storage.end(), gws.begin(), gws.end());
+                constexpr Word slices = 32;
+                const auto plan = PlanComputeBatches({groups, 1, 1}, gw, 2,
+                    storage.size() * sizeof(Word),
+                    (Mask{capacity} * gw + 2 * Gpu::RawBufferHeader + storage.size()) * sizeof(Word));
+                assert(plan && plan->capacity == capacity);
+                auto schedule = ComputeReplaySchedule::Create(*plan, slices, false,
+                    ComputeReplaySchedule::MaxCheckpointBytes, true);
+                assert(schedule && schedule->Interleaved());
+                std::vector<Word> packed(capacity * gw);
+                assert(Gpu::AppendRawBuffers(packed, bindings, storage));
+                Buffer program(device, Gpu::PackProgram(executable)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                bool failed = false;
+                for (Word round = 0; round < slices && !schedule->Done() && !failed; ++round) {
+                    for (Word first = 0; first < groups && !failed;) {
+                        const auto batch = schedule->GetBatch(first);
+                        if (!schedule->BatchLive(batch)) {
+                            first += batch.count;
+                            continue;
+                        }
+                        auto resident = std::span{state.mapped, std::size_t{batch.count} * gw};
+                        if (!round) {
+                            for (Word i = 0; i < batch.count; ++i)
+                                std::ranges::copy(initial_state[first + i], resident.begin() + i * gw);
+                        } else if (schedule->Spilled()) {
+                            assert(schedule->Restore(batch, resident));
+                        }
+                        for (Word i = 0; i < batch.count; ++i) {
+                            const Word absolute = first + i;
+                            if (!schedule->Live(absolute))
+                                continue;
+                            assert(schedule->Issue(absolute));
+                            const auto old_gds = gds;
+                            const auto old_gws = gws;
+                            std::array<RawBufferView, 2> views{{
+                                {{}, gds, 0, ResourceKind::GdsDispatchSnapshot, false, absolute + 1},
+                                {{}, gws, 0, ResourceKind::GwsSnapshot, false, absolute + 1},
+                            }};
+                            statuses[absolute] = cpu[absolute].Run(executable, 1, views);
+                            device.Execute(vm, {Gpu::AbiVersion, capacity, invocations, 0,
+                                Word(executable.size()), 1, Word(storage.size()), i, 2, absolute + 1});
+                            const auto expected = Gpu::PackWorkgroup(invocations, cpu[absolute],
+                                                                     statuses[absolute]);
+                            assert(std::equal(expected.begin(), expected.end(), resident.begin() + i * gw));
+                            const auto* data = state.mapped + plan->resource_offset / sizeof(Word);
+                            assert(std::equal(gds.begin(), gds.end(), data));
+                            assert(std::equal(gws.begin(), gws.end(), data + gds.size()));
+                            assert(schedule->Observe(absolute, resident[i * gw]));
+                            ++checks;
+                            if (schedule->Failed(absolute)) {
+                                assert(mode != 0 && statuses[absolute] == Status::ConflictingWrites);
+                                assert(gds == old_gds && gws == old_gws);
+                                failed = true;
+                                break;
+                            }
+                            assert(!schedule->Exhausted(absolute));
+                        }
+                        if (!failed && schedule->Spilled())
+                            assert(schedule->Save(batch, resident));
+                        first += batch.count;
+                    }
+                }
+                if (mode) {
+                    assert(failed);
+                    continue;
+                }
+                assert(schedule->Done() && !failed && GwsQuiescent(gws));
+                assert(gws[GwsResourceBase + 2] == 2u);
+                for (Word group = 0; group < groups; ++group) {
+                    for (Word w = 0; w < waves; ++w) {
+                        const Word index = group * waves + w;
+                        const Word other = (index + waves) % participants;
+                        const auto& wave = cpu[group].Waves()[w];
+                        assert(wave.vgpr[5][0] == 100u + other);
+                        assert(gds[other * width] == 200u + index);
+                        if (wide) {
+                            assert(wave.vgpr[6][0] == 1000u + other);
+                            assert(gds[other * width + 1] == 2000u + index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -7011,6 +7176,7 @@ int main(int argc, char** argv) {
     checks += TestGraphicsGdsOwnership(device, vm);
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
+    checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
