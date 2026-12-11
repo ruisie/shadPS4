@@ -4539,6 +4539,166 @@ static unsigned TestLdsSourceTwo(Device& device,Vulkan::VirtualWaveReference& vm
     return checks;
 }
 
+static unsigned TestGlobalWaveSynchronization(Device& device, Vulkan::VirtualWaveReference& vm) {
+    unsigned checks = 0;
+    const auto make = [](GwsFunction fn, Word reg = 0, Word offset = 3) {
+        return Instruction{Op::Gws, 0, reg, 0, GwsControl(fn, offset)};
+    };
+    // Three independent workgroups use one packed synchronization table.
+    // Run explicitly chosen one-instruction slices to prove a blocked
+    // wave cannot reissue its arrival or overtake an older semaphore waiter.
+    for (Word mode = 0; mode < 5; ++mode) {
+        constexpr Word groups = 3, invocations = 64, wave_count = 1;
+        std::array<WorkgroupState, groups> cpu{
+            WorkgroupState(invocations, 0), WorkgroupState(invocations, 0),
+            WorkgroupState(invocations, 0)};
+        std::array<Status, groups> statuses{};
+        auto shared = MakeGwsStorage(groups, wave_count, 64);
+        assert(!shared.empty());
+        const Word resource = GwsResourceBase + 5 * GwsResourceWords;
+        for (auto& group : cpu) {
+            auto& wave = group.Waves()[0];
+            wave.exec = LaneBit(31) | LaneBit(32);
+            wave.m0 = 2u << 16;
+            wave.m0_defined = true;
+            // Only the first active logical lane supplies the value.
+            wave.SetVector(1, 31, mode >= 3 ? 2u : 0u);
+            wave.SetVector(2, 31, 2u);
+            wave.SetVector(1, 32, 0xffffffffu);
+            wave.SetVector(2, 32, 0xffffffffu);
+        }
+        std::vector<Instruction> code;
+        if (mode < 3) {
+            const auto release = mode == 0 ? make(GwsFunction::Signal) :
+                mode == 1 ? make(GwsFunction::BulkSignal, 2) : make(GwsFunction::ReleaseAll);
+            code = {make(GwsFunction::Init, 1), release,
+                    mode == 0 ? release : Instruction{Op::Nop}, {Op::Halt},
+                    make(GwsFunction::Acquire), {Op::Halt}};
+            cpu[1].Waves()[0].pc = cpu[2].Waves()[0].pc = 4;
+        } else {
+            code = {make(GwsFunction::Init, 1), make(GwsFunction::Barrier, 2),
+                    make(GwsFunction::Barrier, 2), {Op::Halt}};
+            cpu[1].Waves()[0].pc = cpu[2].Waves()[0].pc = 1;
+        }
+        const Gpu::RawBinding binding{{}, 0, Word(shared.size()), 0, ResourceKind::GwsSnapshot};
+        const auto pack = [&] {
+            std::vector<Word> result;
+            for (Word group = 0; group < groups; ++group) {
+                auto state = Gpu::PackWorkgroup(invocations, cpu[group], statuses[group]);
+                assert(!state.empty());
+                result.insert(result.end(), state.begin(), state.end());
+            }
+            assert(Gpu::AppendRawBuffers(result, std::span{&binding, 1}, shared));
+            return result;
+        };
+        auto initial = pack();
+        Buffer program(device, Gpu::PackProgram(code)), state(device, initial);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        const auto step = [&](Word group, Word budget = 1) {
+            RawBufferView view{{}, shared, 0, ResourceKind::GwsSnapshot, false, group + 1};
+            statuses[group] = cpu[group].Run(code, budget, &view);
+            device.Execute(vm, {Gpu::AbiVersion, groups, invocations, 0, Word(code.size()),
+                                budget, Word(shared.size()), group, 1, group + 1});
+            auto expected = pack();
+            assert(std::equal(expected.begin(), expected.end(), state.mapped));
+            assert(statuses[group] == Status::Halted || statuses[group] == Status::BudgetExhausted);
+            ++checks;
+        };
+        const auto pc = [&](Word group) { return cpu[group].Waves()[0].pc; };
+        step(0);
+        assert(pc(0) == 1 && shared[resource] == Word(GwsResourceMode::Neutral));
+        if (mode < 3) {
+            step(1, 4); // repeated attempts enqueue exactly once
+            step(2, 4);
+            assert(pc(1) == 4 && pc(2) == 4 && shared[resource + 3] == 2);
+            step(0);
+            // Second waiter cannot consume a token reserved for first.
+            step(2, 3);
+            assert(pc(2) == 4 && shared[resource + 3] == 2);
+            step(1);
+            assert(pc(1) == 5 && shared[resource + 3] == 1);
+            if (mode == 0) {
+                step(2);
+                assert(pc(2) == 4);
+            }
+            step(0);
+            step(2);
+            assert(pc(2) == 5 && shared[resource + 1] == 0);
+        } else {
+            step(0, 4);
+            assert(pc(0) == 1 && shared[resource + 1] == 1 && shared[resource + 3] == 1);
+            step(1, 4);
+            assert(pc(1) == 1 && shared[resource + 1] == 0 && shared[resource + 3] == 2);
+            step(2);
+            assert(pc(2) == 2 && shared[resource + 2] == 1 && shared[resource + 1] == 2);
+            // Start the second generation before old waiters resume.
+            step(2, 4);
+            assert(pc(2) == 2 && shared[resource + 1] == 1 && shared[resource + 3] == 3);
+            step(mode == 3 ? 0u : 1u);
+            step(mode == 3 ? 1u : 0u);
+            assert(pc(0) == 2 && pc(1) == 2 && shared[resource + 3] == 1);
+            step(0, 3);
+            assert(pc(0) == 2 && shared[resource + 1] == 0);
+            step(1);
+            assert(pc(1) == 3 && shared[resource + 2] == 2);
+            step(2);
+            step(0);
+            assert(pc(0) == 3 && pc(2) == 3);
+        }
+        for (Word group = 0; group < groups; ++group) {
+            step(group);
+            assert(statuses[group] == Status::Halted);
+        }
+        assert(GwsQuiescent(shared));
+    }
+    // Invalid inputs are never converted into a signal or a completed
+    // wait. Explicitly test the allocation bounds and the first-lane
+    // definedness check, including an inactive instruction.
+    for (Word mode = 0; mode < 11; ++mode) {
+        WorkgroupState group(64, 0);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(32);
+        wave.m0_defined = true;
+        wave.m0 = 2u << 16;
+        wave.SetVector(1, 32, 7);
+        auto shared = MakeGwsStorage(1, 1, 8);
+        Instruction inst = make(GwsFunction::Init, 1);
+        Status expected = Status::Halted;
+        Word owner = 1;
+        switch (mode) {
+        case 0: break;
+        case 1: wave.exec = 0; wave.m0_defined = false; break;
+        case 2: wave.m0_defined = false; expected = Status::UndefinedInput; break;
+        case 3: wave.vector_defined[1] = 0; expected = Status::UndefinedInput; break;
+        case 4: wave.SetVector(1, 32, 65536); expected = Status::UndefinedInput; break;
+        case 5: inst = make(GwsFunction::Acquire); expected = Status::UndefinedInput; break;
+        case 6: inst = make(GwsFunction::Init, 1, 7); expected = Status::MemoryFault; break;
+        case 7: inst.imm |= Mask{1} << 32; expected = Status::InvalidProgram; break;
+        case 8: owner = 2; expected = Status::InvalidProgram; break;
+        case 9: wave.export_lanes &= ~LaneBit(32); expected = Status::UndefinedInput; break;
+        case 10: inst.b = 1; expected = Status::InvalidProgram; break;
+        }
+        const auto original = shared;
+        const Instruction code[] = {inst, {Op::Halt}};
+        RawBufferView view{{}, shared, 0, ResourceKind::GwsSnapshot, false, owner};
+        const Gpu::RawBinding binding{{}, 0, Word(shared.size()), 0, ResourceKind::GwsSnapshot};
+        auto packed = Gpu::PackWorkgroup(64, group, Status::Advanced);
+        assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, shared));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        assert(group.Run(code, 8, &view) == expected);
+        device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0, Word(std::size(code)), 8,
+                            Word(shared.size()), 0, 1, owner});
+        auto cpu = Gpu::PackWorkgroup(64, group, expected);
+        assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, shared));
+        assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
+        if (mode != 0) assert(shared == original);
+        else assert(shared[GwsResourceBase + 5 * GwsResourceWords + 1] == 7);
+        ++checks;
+    }
+    return checks;
+}
+
 static unsigned TestGdsSourceTwo(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr AtomicFunction functions[] = {
         AtomicFunction::Swap, AtomicFunction::Add, AtomicFunction::Sub, AtomicFunction::RSub,
@@ -6431,6 +6591,7 @@ int main(int argc, char** argv) {
     checks += TestExtendedGdsTransfers(device, vm);
     checks += TestLdsSourceTwo(device, vm);
     checks += TestGdsSourceTwo(device, vm);
+    checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
