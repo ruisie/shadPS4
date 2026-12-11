@@ -607,6 +607,9 @@ static void CheckOverlappingImagePublication() {
         domain.Seal();
         assert(!domain.Register(ck,c,false,4,disjoint));
         assert(!domain.CanPublish(ck,c,4));
+        assert(domain.HasWritableImageAlias(ak, a));
+        assert(domain.HasWritableImageAlias(bk, alias));
+        assert(domain.HasWritableImageAlias(ck, c)); // part overlaps layer 4
         R::ReadOnlyBufferSet av{ab,a,a,0,nullptr,&domain};
         R::ReadOnlyBufferSet bv{bb,b,b,1,nullptr,&domain};
         auto output=a;
@@ -724,6 +727,43 @@ static void CheckImageOrderingTrace() {
         record(std::span{invalid}.subspan(bl.words), 0, true);
         assert(!bv.AcceptOutput(invalid));
     }
+}
+
+static void CheckImmutableTracePolicy() {
+    using K = ResourceKind;
+    constexpr Word count = 16;
+    std::vector<Word> storage(count + DrawTraceWords);
+    auto policy = std::span{storage}.subspan(count);
+    assert(SetDrawTraceSkipRead(policy, 0));
+    assert(SetDrawTraceSkipRead(policy, 127));
+    assert(!SetDrawTraceSkipRead(policy, 128));
+    assert(DrawTraceSkipRead(policy, 0) && DrawTraceSkipRead(policy, 127));
+    assert(!DrawTraceSkipRead(policy, 1));
+    const std::array<Gpu::RawBinding, 2> bindings{{
+        {{0x1000, 0, count * 4, 0}, 0, count, 0, K::Buffer, false, false, true},
+        {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+    }};
+    R::DrawBufferCoherence domain;
+    assert(domain.Register(0x1000, std::span{storage}.first(count), false));
+    domain.Seal();
+    R::ReadOnlyBufferSet view{bindings, storage, storage, {}, &domain};
+    const auto initial = storage;
+    auto malformed = storage;
+    malformed[count + DrawTracePayloadWords] ^= 1;
+    assert(!view.AcceptOutput(malformed));
+    assert(storage == initial);
+    auto output = storage;
+    output[count] = 1;
+    output[count + 1] = 0x1000;
+    output[count + 3] = 4;
+    output[count + 4] = DrawTraceRead;
+    assert(view.AcceptOutput(output));
+    assert(storage == initial); // records cleared, policy preserved
+    auto scratch = storage;
+    const auto scratch_view = view.WithScratch(bindings, scratch);
+    assert(!scratch_view.AcceptOutput(malformed));
+    assert(view.PublishScratch(scratch));
+    assert(storage == initial);
 }
 
 static void CheckCompressedImageTrace() {
@@ -1269,6 +1309,7 @@ int main() {
     CheckOverlappingImagePublication();
     CheckImageOrderingTrace();
     CheckCompressedImageTrace();
+    CheckImmutableTracePolicy();
     CheckInstructionImageAliasOutput();
     CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();

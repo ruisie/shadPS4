@@ -734,3 +734,18 @@ The graphics admission remains experimental.
   invalid ranges, cross-wave conflicts and trace exhaustion.
 - No build, SPIR-V validation, differential execution or PS4 comparison
   has been performed for this batch.
+
+## Immutable read trace policy (wave ABI 163; verification pending)
+
+- The adapter seals a 128-bit skip-read policy only after registering all
+  draw and indirect-record snapshots. Physical writable-buffer intervals
+  and raw-image subresource aliases determine which reads must be traced.
+  Converted image snapshots may be skipped only under the existing
+  capture-isolation contract.
+- The policy is carried through CPU and Vulkan resource bindings, copied
+  into stage scratch snapshots, and verified unchanged before publication.
+  It never suppresses stores or atomics. Trace exhaustion still rejects
+  mutable accesses; proven immutable reads do not consume entries.
+- Added regression sources for scalar/vector reads, full trace capacity,
+  write non-suppression, sampled reads, immutable policy preservation and
+  scratch publication. Compilation and execution remain deferred.

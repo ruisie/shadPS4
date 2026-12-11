@@ -469,7 +469,8 @@ inline std::optional<std::span<Word>> FindDrawTrace(std::span<RawBufferView> buf
     for (auto& binding : buffers) {
         if (binding.kind != ResourceKind::DrawBufferTrace)
             continue;
-        if (trace || binding.data.size() != DrawTraceWords || binding.sgpr ||
+        if (trace || binding.data.size() != DrawTraceWords ||
+            binding.data[0] > DrawTraceCapacity || binding.sgpr ||
             binding.descriptor != std::array<Word, 4>{} || binding.read_only ||
             binding.scalar_readable || binding.image_alias)
             return std::nullopt;

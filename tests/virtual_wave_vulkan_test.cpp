@@ -2473,6 +2473,68 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
     return 1;
 }
 
+static unsigned TestImmutableDrawReadPolicy(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using K = ResourceKind;
+    constexpr Word n = 64, count = 16;
+    unsigned checks = 0;
+    const std::array<Gpu::RawBinding, 2> bindings{{
+        {{0x1000, 0, count * 4, 0}, 0, count, 0, K::Buffer, false, true},
+        {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+    }};
+    for (const bool skip : {false, true}) {
+        for (const auto op : {Op::BufferRead32, Op::BufferWrite32, Op::ScalarBufferRead}) {
+            for (const bool full : {false, true}) {
+                std::vector<Word> storage(count + DrawTraceWords);
+                storage[0] = 19;
+                auto policy = std::span{storage}.subspan(count);
+                if (skip) assert(SetDrawTraceSkipRead(policy, 0));
+                if (full) policy[0] = DrawTraceCapacity;
+                WorkgroupState group(n, 0);
+                auto& wave = group.Waves()[0];
+                wave.exec = LaneBit(32);
+                for (Word i = 0; i < 4; ++i) wave.SetScalar(i, bindings[0].descriptor[i]);
+                wave.SetVector(0, 32, 0);
+                wave.SetVector(1, 32, 77);
+                const bool scalar = op == Op::ScalarBufferRead;
+                const bool writes = op == Op::BufferWrite32;
+                const Instruction code[] = {
+                    {op, scalar ? 8u : 1u, 0, 0, scalar ? 1u : 0u}, {Op::Halt},
+                };
+                auto cpu = group;
+                auto actual = storage;
+                std::array<RawBufferView, 2> views{{
+                    {bindings[0].descriptor, std::span{actual}.first(count), 0, K::Buffer},
+                    {{}, std::span{actual}.subspan(count), 0, K::DrawBufferTrace},
+                }};
+                const bool recorded = writes || !skip;
+                const auto status = cpu.Run(code, 4, views);
+                assert(status == (full && recorded ? Status::InvalidProgram : Status::Halted));
+                assert(std::ranges::equal(std::span{actual}.last(DrawTracePolicyWords),
+                                          std::span{storage}.last(DrawTracePolicyWords)));
+                if (full && recorded) {
+                    assert(actual == storage);
+                } else {
+                    assert(actual[count] == (full ? DrawTraceCapacity : Word(recorded)));
+                    if (writes) assert(actual[0] == 77);
+                    else if (scalar) assert(cpu.Waves()[0].sgpr[8] == 19);
+                    else assert(cpu.Waves()[0].vgpr[1][32] == 19);
+                }
+                auto packed = Gpu::PackWorkgroup(n, group, Status::Advanced);
+                assert(Gpu::AppendRawBuffers(packed, bindings, storage));
+                Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                device.Execute(vm, {Gpu::AbiVersion, 1, n, 0, Word(std::size(code)), 4,
+                                    Word(storage.size()), 0, Word(bindings.size()), 0});
+                auto expected = Gpu::PackWorkgroup(n, cpu, status);
+                assert(Gpu::AppendRawBuffers(expected, bindings, actual));
+                assert(std::equal(expected.begin(), expected.end(), state.mapped));
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestSampledImageFootprints(Device& device, Vulkan::VirtualWaveReference& vm) {
     using Layout = ImageSnapshotLayout;
     using Kind = Layout::Kind;
@@ -2560,10 +2622,12 @@ static unsigned TestSampledImageFootprints(Device& device, Vulkan::VirtualWaveRe
                 end = offsets[i++];
             records.push_back({0, DrawTraceImageTag | ((end - start) / 4), start, DrawTraceRead});
         }
-        for (bool exhausted : {false, true}) {
+        for (Word scenario = 0; scenario < 3; ++scenario) {
+            const bool exhausted = scenario == 1, skip = scenario == 2;
             if (exhausted && records.empty()) continue;
             auto storage = initial;
-            if (exhausted) storage[count] = DrawTraceCapacity;
+            if (exhausted || skip) storage[count] = DrawTraceCapacity;
+            if (skip) assert(SetDrawTraceSkipRead(std::span{storage}.subspan(count), 0));
             auto cpu_data = storage;
             auto cpu = group;
             std::array<RawBufferView, 3> views{{
@@ -2575,6 +2639,8 @@ static unsigned TestSampledImageFootprints(Device& device, Vulkan::VirtualWaveRe
             assert(status == (exhausted ? Status::InvalidProgram : Status::Halted));
             if (exhausted) {
                 assert(cpu_data == storage && cpu.Waves()[0].pc == 0);
+            } else if (skip) {
+                assert(cpu_data == storage);
             } else {
                 assert(cpu_data[count] == records.size());
                 for (Word i = 0; i < records.size(); ++i)
@@ -7908,6 +7974,7 @@ int main(int argc, char** argv) {
     unsigned checks = TestIndependentImageViews(device, vm);
     checks += TestGraphicsImageOrderingTrace(device, vm);
     checks += TestSampledImageFootprints(device, vm);
+    checks += TestImmutableDrawReadPolicy(device, vm);
     checks += TestStorageImageDimensions(device, vm);
     checks += TestCoherentImageAliases(device, vm);
     checks += TestFormattedStorageImageWrites(device, vm);
