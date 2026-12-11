@@ -3207,3 +3207,50 @@ TEST(VirtualGcn, GwsDrainCertificateRequiresWaitcntOnEveryEntryPath) {
         }
     }
 }
+
+TEST(VirtualGcn, DrainCertificateFollowsControlFlowJoinsAndLoops) {
+    using namespace Shader::Gcn;
+    constexpr u32 wait = 0xbf8c007fu;
+    constexpr u32 partial_wait = 0xbf8c017fu;
+    constexpr u32 nop = 0xbf800000u;
+    constexpr u32 end = 0xbf810000u;
+    constexpr u32 gws = 0xd8000000u | (29u << 18) | (1u << 17);
+    constexpr u32 gds = 0xd8000000u | (13u << 18) | (1u << 17);
+    const auto check = [&](std::span<const u32> raw, std::size_t barrier, bool expected) {
+        GcnCodeSlice slice(raw.data(), raw.data() + raw.size());
+        GcnDecodeContext decoder;
+        std::vector<GcnInst> decoded;
+        while (!slice.atEnd())
+            decoded.push_back(decoder.decodeInstruction(slice));
+        const auto program = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(program) << static_cast<int>(program.status) << " at " << program.byte_pc;
+        ASSERT_LT(barrier, program.code.size());
+        ASSERT_EQ(program.code[barrier].op, Op::Gws);
+        EXPECT_EQ(IsGwsMemoryBarrier(program.code[barrier]), expected);
+    };
+    // Both legs drain before the join, even though the barrier is a
+    // branch target and has no immediately preceding waitcnt.
+    for (bool both : {false, true}) {
+        const u32 diamond[] = {
+            0xbf850002u, wait, 0xbf820001u, both ? wait : partial_wait,
+            nop, gws, 7u << 8, end,
+        };
+        check(diamond, 5, both);
+    }
+    const u32 loop[] = {
+        wait, nop, 0xbf85fffeu, gws, 7u << 8, end,
+    };
+    check(loop, 3, true);
+    // A loop back-edge after an unclassified LDS/GDS request must
+    // invalidate a fact that was initially true on the entry edge.
+    const u32 loop_with_gds[] = {
+        wait, nop, 0xbf850003u, gds, 4u << 8, 0xbf82fffbu,
+        gws, 7u << 8, end,
+    };
+    check(loop_with_gds, 5, false);
+    const u32 consecutive[] = {
+        wait, gws, 7u << 8, gws, 7u << 8, end,
+    };
+    check(consecutive, 1, true);
+    check(consecutive, 2, false);
+}
