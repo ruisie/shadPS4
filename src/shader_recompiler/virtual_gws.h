@@ -17,7 +17,7 @@ enum class GwsFunction : Word {
 };
 
 enum class GwsResourceMode : Word { Uninitialized, Neutral, Semaphore, Barrier };
-enum class GwsWaitMode : Word { None, Semaphore, Barrier };
+enum class GwsWaitMode : Word { None, Semaphore, Barrier, DrainedBarrier };
 
 inline constexpr Word GwsMaxResources = 64;
 inline constexpr Word GwsMaxGroups = 16384;
@@ -34,8 +34,22 @@ constexpr bool GwsHasValue(GwsFunction fn) {
            fn == GwsFunction::Barrier;
 }
 
-constexpr Word GwsControl(GwsFunction fn, Word offset) {
-    return (Word(fn) << 6) | offset;
+// Set only when lowering proves that every path to the barrier passes an
+// S_WAITCNT lgkmcnt(0). This is a VM certificate, not a guest encoding.
+inline constexpr Word GwsDrainsGds = 1u << 9;
+inline constexpr Word GwsControlMask = GwsDrainsGds | 0x1ffu;
+
+constexpr GwsFunction DecodeGwsFunction(Mask control) {
+    return static_cast<GwsFunction>((control >> 6) & 7u);
+}
+
+constexpr bool IsGwsMemoryBarrier(const Instruction& inst) {
+    return inst.op == Op::Gws && DecodeGwsFunction(inst.imm) == GwsFunction::Barrier &&
+           (inst.imm & GwsDrainsGds);
+}
+
+constexpr Word GwsControl(GwsFunction fn, Word offset, bool drains_gds = false) {
+    return (Word(fn) << 6) | offset | (drains_gds ? GwsDrainsGds : 0u);
 }
 
 constexpr Word GwsStorageWords(Word groups, Word waves) {
@@ -58,19 +72,41 @@ inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, Word resources)
 struct GwsStep {
     Status status = Status::InvalidProgram;
     bool retired{};
+    bool drained_dispatch{};
 };
 
 // Memory layout is shared by the scalar CPU oracle and the Vulkan VM:
 // resource = {mode, counter, epoch, outstanding, head, tail}
 // waiter = {kind, resource, epoch-or-ticket, guest instruction index}.
+// A drained barrier arrival carries its certificate in the waiter kind.
+// Merely finishing a GWS operation does not order GDS accesses of waves
+// that did not participate. We recognize a full-dispatch rendezvous only
+// by inspecting the actual arrival records, not by trusting a counter.
+inline bool GwsAllPeersDrained(std::span<const Word> storage, Word self,
+                               Word resource, Word epoch) {
+    const Word participants = storage[0] * storage[1];
+    for (Word i = 0; i < participants; ++i) {
+        if (i == self)
+            continue;
+        const auto waiter = storage.subspan(GwsWaitBase + i * GwsWaitWords, GwsWaitWords);
+        if (waiter[0] != Word(GwsWaitMode::DrainedBarrier) ||
+            waiter[1] != resource || waiter[2] != epoch)
+            return false;
+    }
+    return true;
+}
+
 // A blocked instruction is revisited without issuing it a second time.
 // The monotonic epoch avoids releasing the wrong barrier generation if a
 // fast wave reaches the next barrier before a slower wave resumes.
 inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
                           Word wave_count, WaveState& state, const Instruction& inst) {
-    if (inst.op != Op::Gws || inst.dst || inst.b || inst.imm >= (6u << 6))
+    if (inst.op != Op::Gws || inst.dst || inst.b || (inst.imm & ~Mask{GwsControlMask}))
         return {};
-    const auto fn = static_cast<GwsFunction>(inst.imm >> 6);
+    const auto fn = DecodeGwsFunction(inst.imm);
+    const bool drains_gds = (inst.imm & GwsDrainsGds) != 0;
+    if (fn > GwsFunction::Barrier || (drains_gds && fn != GwsFunction::Barrier))
+        return {};
     if (GwsHasValue(fn) ? inst.a >= VectorRegisters : inst.a != 0)
         return {};
     if (storage.size() < GwsWaitBase || storage[1] != wave_count ||
@@ -81,7 +117,7 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
     auto waiter = storage.subspan(GwsWaitBase + (group * wave_count + wave) * GwsWaitWords,
                                   GwsWaitWords);
     const auto wait_mode = static_cast<GwsWaitMode>(waiter[0]);
-    if (wait_mode > GwsWaitMode::Barrier ||
+    if (wait_mode > GwsWaitMode::DrainedBarrier ||
         (wait_mode != GwsWaitMode::None && waiter[3] != state.pc))
         return {};
     if (!state.exec) {
@@ -112,9 +148,9 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
     if (wait_mode != GwsWaitMode::None) {
         if (waiter[1] != rid || !outstanding)
             return {};
-        if (wait_mode == GwsWaitMode::Barrier) {
+        if (wait_mode == GwsWaitMode::Barrier || wait_mode == GwsWaitMode::DrainedBarrier) {
             if (fn != GwsFunction::Barrier || mode != GwsResourceMode::Barrier ||
-                waiter[2] > epoch)
+                drains_gds != (wait_mode == GwsWaitMode::DrainedBarrier) || waiter[2] > epoch)
                 return {};
             if (waiter[2] == epoch)
                 return block();
@@ -160,17 +196,23 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         if (counter == 0) {
             if (epoch == std::numeric_limits<Word>::max())
                 return {};
+            // All other waves must be stopped at this same resource and
+            // generation with a valid drain certificate. A short barrier,
+            // a semaphore, or a peer already executing a later phase
+            // cannot clear dispatch ownership.
+            const bool full_dispatch = drains_gds && outstanding == max_waiters - 1 &&
+                GwsAllPeersDrained(storage, group * wave_count + wave, rid, epoch);
             resource[0] = Word(GwsResourceMode::Barrier);
             ++epoch;
             counter = value;
-            return retire();
+            return {Status::Advanced, true, full_dispatch};
         }
         if (outstanding >= max_waiters || state.pc > std::numeric_limits<Word>::max())
             return {};
         resource[0] = Word(GwsResourceMode::Barrier);
         --counter;
         ++outstanding;
-        waiter[0] = Word(GwsWaitMode::Barrier);
+        waiter[0] = Word(drains_gds ? GwsWaitMode::DrainedBarrier : GwsWaitMode::Barrier);
         waiter[1] = rid;
         waiter[2] = epoch;
         waiter[3] = static_cast<Word>(state.pc);
