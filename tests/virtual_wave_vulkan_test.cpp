@@ -4849,6 +4849,113 @@ static unsigned TestScopedGwsHandoffs(Device& device, Vulkan::VirtualWaveReferen
     return checks;
 }
 
+static unsigned TestCertifiedGwsSemaphoreHandoffs(Device& device,
+                                                     Vulkan::VirtualWaveReference& vm) {
+    constexpr Word groups = 3, invocations = 64, count = 16;
+    const Word gw = Gpu::GroupWords(invocations, 0);
+    unsigned checks = 0;
+    // An acquire can be issued before or after the producer's release.
+    // A token with ambiguous origin or a post-release producer access
+    // must never authorize a cross-group GDS read.
+    for (bool queued : {false, true}) {
+        for (Word mode = 0; mode < 5; ++mode) {
+            std::vector<Word> gds(count * 4);
+            auto gws = MakeGwsStorage(groups, 1, 1);
+            gws[GwsResourceBase] = Word(GwsResourceMode::Neutral);
+            gws[GwsResourceBase + 1] = mode == 4 ? 1u : 0u;
+            const Instruction store{Op::GdsAccess32, 0, 0, 1, GdsWrite};
+            const Instruction read{Op::GdsAccess32, 3, 0, 0, 0};
+            const Instruction signal{Op::Gws, 0, 0, 0,
+                GwsControl(GwsFunction::Signal, 0, mode != 1)};
+            const Instruction acquire{Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Acquire, 0)};
+            const Instruction code[] = {
+                store, signal,
+                mode == 2 ? store : mode == 3 ? signal : Instruction{Op::Nop},
+                {Op::Halt}, acquire, read, {Op::Halt}, read, {Op::Halt},
+            };
+            std::array<WorkgroupState, groups> cpu{
+                WorkgroupState(invocations, 0), WorkgroupState(invocations, 0),
+                WorkgroupState(invocations, 0)};
+            std::array<Status, groups> statuses{};
+            statuses.fill(Status::Advanced);
+            std::vector<Word> packed;
+            for (Word group = 0; group < groups; ++group) {
+                auto& wave = cpu[group].Waves()[0];
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                wave.m0 = count * 4;
+                wave.pc = group == 0 ? 0u : group == 1 ? 4u : 7u;
+                wave.SetVector(0, 32, 0);
+                wave.SetVector(1, 32, 100u + group);
+                const auto initial = Gpu::PackWorkgroup(invocations, cpu[group], Status::Advanced);
+                packed.insert(packed.end(), initial.begin(), initial.end());
+            }
+            const std::array<Gpu::RawBinding, 2> bindings{{
+                {{}, 0, count, 0, ResourceKind::GdsDispatchSnapshot},
+                {{}, Word(gds.size()), Word(gws.size()), 0, ResourceKind::GwsSnapshot},
+            }};
+            auto storage = gds;
+            storage.insert(storage.end(), gws.begin(), gws.end());
+            assert(Gpu::AppendRawBuffers(packed, bindings, storage));
+            Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            const auto step = [&](Word group, Status expected = Status::BudgetExhausted) {
+                std::array<RawBufferView, 2> views{{
+                    {{}, gds, 0, ResourceKind::GdsDispatchSnapshot, false, group + 1},
+                    {{}, gws, 0, ResourceKind::GwsSnapshot, false, group + 1},
+                }};
+                statuses[group] = cpu[group].Run(code, 1, views);
+                assert(statuses[group] == expected);
+                device.Execute(vm, {Gpu::AbiVersion, groups, invocations, 0,
+                                    Word(std::size(code)), 1, Word(storage.size()), group, 2,
+                                    group + 1});
+                for (Word i = 0; i < groups; ++i) {
+                    const auto expected_state = Gpu::PackWorkgroup(invocations, cpu[i], statuses[i]);
+                    assert(std::equal(expected_state.begin(), expected_state.end(),
+                                      state.mapped + i * gw));
+                }
+                const auto* data = state.mapped + groups * gw + 2 * Gpu::RawBufferHeader;
+                assert(std::equal(gds.begin(), gds.end(), data));
+                assert(std::equal(gws.begin(), gws.end(), data + gds.size()));
+                ++checks;
+            };
+            // An initial token is not a producer release. In that case
+            // force the acquire to occur after the signal for both schedules.
+            const bool waits = queued && mode != 4;
+            step(0);
+            if (waits) {
+                step(1);
+                assert(cpu[1].Waves()[0].pc == 4);
+            }
+            step(0);
+            const bool unique = mode == 0 || mode == 2 || mode == 3;
+            assert(gws[GwsResourceBase + 2] == (unique ? 1u : 0u));
+            if (mode == 2 || mode == 3) {
+                step(0);
+                assert(gws[GwsResourceBase + 2] == 0);
+            }
+            step(1);
+            assert(cpu[1].Waves()[0].pc == 5 && GwsQuiescent(gws));
+            assert(gws[GwsResourceBase + 2] == 0);
+            if (mode == 0) {
+                assert(gws[3] == 2 && gds[count * 2] == 0);
+                assert(!GwsScopeAllows(gws, 2, 0));
+                step(1);
+                assert(cpu[1].Waves()[0].vgpr[3][32] == 100);
+                const auto before = gds;
+                step(2, Status::ConflictingWrites);
+                assert(gds == before);
+            } else {
+                assert(gws[3] == 0 && gds[count * 2] != 0);
+                const auto before = gds;
+                step(1, Status::ConflictingWrites);
+                assert(gds == before);
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsGdsDispatchFences(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Word groups = 3, count = 64;
     unsigned checks = 0;
@@ -7485,6 +7592,7 @@ int main(int argc, char** argv) {
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
     checks += TestScopedGwsHandoffs(device, vm);
+    checks += TestCertifiedGwsSemaphoreHandoffs(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
