@@ -174,6 +174,7 @@ enum class Op : std::uint8_t {
     LdsSource2,
     VectorQuadSad,
     VectorMaskAlu,
+    Gws,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
