@@ -328,6 +328,58 @@ constexpr Word TrackDispatchGds(Word previous, Word group, Word access,
     return 0;
 }
 
+// Draw snapshots reserve five high bits in the last-group plane for
+// a width-qualified reduction family. Dispatch snapshots are unchanged.
+inline constexpr Word GdsDrawGroupBits = 27;
+inline constexpr Word GdsDrawGroupMask = (1u << GdsDrawGroupBits) - 1;
+
+constexpr Word GdsReductionClass(const Instruction& inst) {
+    if (inst.op != Op::GdsAccess32 && inst.op != Op::GdsAccess64)
+        return 0;
+    constexpr Mask allowed = 0xffffu | GdsWrite | GdsAtomic | (15u << GdsFunctionShift);
+    if ((inst.imm & ~allowed) || (inst.imm & (GdsWrite | GdsAtomic)) !=
+            (GdsWrite | GdsAtomic) || inst.dst)
+        return 0;
+    const Word width = inst.op == Op::GdsAccess64 ? 2u : 1u;
+    if (inst.a >= VectorRegisters || inst.b > VectorRegisters - width)
+        return 0;
+    Word family = 0;
+    switch (static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u)) {
+    // Both are translations modulo the operand width.
+    case AtomicFunction::Add: case AtomicFunction::Sub: family = 1; break;
+    case AtomicFunction::MinS: family = 2; break;
+    case AtomicFunction::MinU: family = 3; break;
+    case AtomicFunction::MaxS: family = 4; break;
+    case AtomicFunction::MaxU: family = 5; break;
+    case AtomicFunction::And: family = 6; break;
+    case AtomicFunction::Or: family = 7; break;
+    case AtomicFunction::Xor: family = 8; break;
+    default: return 0;
+    }
+    return family + (width == 2 ? 8u : 0u);
+}
+
+struct GdsDrawAccess {
+    Word owner{};
+    Word last{};
+};
+
+constexpr GdsDrawAccess TrackDrawGds(Word previous, Word last, Word group,
+                                    Word access, Word reduction) {
+    const Word old_reduction = last >> GdsDrawGroupBits;
+    if (!previous || (previous & GdsOwnerMask) == group) {
+        // A mixed history within one group loses its reduction certificate.
+        const Word next = !previous ? reduction :
+                          old_reduction == reduction ? reduction : 0;
+        return {previous | group | access, group | (next << GdsDrawGroupBits)};
+    }
+    if ((previous & ~GdsOwnerMask) == access &&
+        (access == GdsReadAccess ||
+         (access == GdsAtomicAccess && reduction && old_reduction == reduction)))
+        return {access, group | (reduction << GdsDrawGroupBits)};
+    return {};
+}
+
 struct ScalarRead {
     Mask address{};
     Word width{};
@@ -2590,7 +2642,8 @@ private:
                 access_state = buffer.data.subspan(words, words);
             if (buffer.kind == ResourceKind::GdsDispatchSnapshot ||
                 buffer.kind == ResourceKind::GdsDrawSnapshot) {
-                if (!buffer.gds_group || buffer.gds_group > GdsOwnerMask)
+                if (!buffer.gds_group || buffer.gds_group > GdsOwnerMask ||
+                    (buffer.kind == ResourceKind::GdsDrawSnapshot && buffer.gds_group > GdsDrawGroupMask))
                     return Status::InvalidProgram;
                 owners = buffer.data.subspan(words * 2, words);
                 last_group = buffer.data.subspan(words * 3, words);
@@ -2644,10 +2697,12 @@ private:
             return Mask{snapshot[index]} | (wide ? Mask{snapshot[index + 1]} << 32 : 0);
         };
         using LaneWords = std::array<Word, 4>;
-        std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, write_masks{};
+        std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, next_last{}, write_masks{};
         std::array<Mask, Width> comparisons{}, loaded{}, stored{};
         std::array<LaneWords, Width> exchange_old{};
         const Word scale = bytes * (stride64 ? 64u : 1u);
+        const bool draw_gds = kind == ResourceKind::GdsDrawSnapshot;
+        const Word reduction = draw_gds ? GdsReductionClass(inst) : 0;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -2679,14 +2734,22 @@ private:
                     if (!owners.empty()) {
                         if (!gws_scope.empty() && !GwsScopeAllows(gws_scope, owner - 1, index))
                             return Status::ConflictingWrites;
-                        next_owner[lane][slot] = TrackDispatchGds(
-                            owners[index], owner, access, kind == ResourceKind::GdsDrawSnapshot);
+                        if (draw_gds) {
+                            const auto tracked = TrackDrawGds(owners[index], last_group[index],
+                                                              owner, access, reduction);
+                            next_owner[lane][slot] = tracked.owner;
+                            next_last[lane][slot] = tracked.last;
+                        } else {
+                            next_owner[lane][slot] = TrackDispatchGds(owners[index], owner, access);
+                            next_last[lane][slot] = owner;
+                        }
                         if (!next_owner[lane][slot])
                             return Status::ConflictingWrites;
                     }
                     if (!access_state.empty()) {
                         const Word state = access_state[index];
-                        const bool same_group = last_group.empty() || last_group[index] == owner;
+                        const bool same_group = last_group.empty() ||
+                            (last_group[index] & (draw_gds ? GdsDrawGroupMask : GdsOwnerMask)) == owner;
                         const Word previous = same_group && (state >> GdsPhaseShift) == generation
                                                   ? state
                                                   : phase;
@@ -2839,7 +2902,7 @@ private:
                 const Word index = indices[lane][slot];
                 if (!owners.empty()) {
                     owners[index] = next_owner[lane][slot];
-                    last_group[index] = owner;
+                    last_group[index] = next_last[lane][slot];
                 }
                 if (!access_state.empty())
                     access_state[index] = next_access[lane][slot];

@@ -5467,7 +5467,7 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
             assert(reduction.Observe(stage));
             assert(reduction.Observe(stage));
             assert(!reduction.Observe(atomic(fn, !wide)));
-            assert(!reduction.Observe(atomic(fn == AtomicFunction::Add ?
+            assert(!reduction.Observe(atomic(fn == AtomicFunction::Add || fn == AtomicFunction::Sub ?
                                               AtomicFunction::MinU : AtomicFunction::Add, wide)));
             auto returning = stage[0];
             returning.imm |= GdsReturn;
@@ -5586,8 +5586,8 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
             // Stage zero establishes a read or write owner.
             run(0, 0, mode == 2 || mode == 3 ? read : mode == 4 ? add : write,
                 Status::Halted, false);
-            const bool conflict = mode == 1 || mode == 3 || mode == 4 || mode == 6;
-            const Word address = conflict || mode == 2 ? 0u : 4u;
+            const bool conflict = mode == 1 || mode == 3 || mode == 6;
+            const Word address = conflict || mode == 2 || mode == 4 ? 0u : 4u;
             const auto second = mode == 1 || mode == 2 ? read :
                 mode == 4 || mode == 6 ? add : write;
             run(1, address, second, conflict ? Status::ConflictingWrites : Status::Halted, true);
@@ -5599,7 +5599,7 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
                 assert((cpu_storage[0][2 * count + 16 + k] & GdsOwnerMask) == 3);
             }
             assert(cpu_storage[0][0] == (mode == 2 || mode == 3 ? 10u :
-                                         mode == 4 ? 17u : 7u));
+                                         mode == 4 ? 24u : 7u));
         }
     }
     // The full four-plane allocation must be private, including when a

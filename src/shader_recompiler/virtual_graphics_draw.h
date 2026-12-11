@@ -347,7 +347,7 @@ public:
     // Every independently replayed graphics workgroup owns a distinct
     // access epoch. Scratch and canonical snapshots share this allocator.
     std::optional<Word> AllocateGdsGroup() const {
-        if (!sealed || next_gds_group > Virtual::GdsOwnerMask)
+        if (!sealed || next_gds_group > Virtual::GdsDrawGroupMask)
             return std::nullopt;
         return next_gds_group++;
     }
@@ -1069,33 +1069,10 @@ public:
         using namespace Virtual;
         if (!IsGdsAccess(inst.op))
             return inst.op != Op::Gws;
-        constexpr Mask allowed = 0xffffu | GdsWrite | GdsAtomic |
-                                 (15u << GdsFunctionShift);
-        if ((inst.imm & ~allowed) || (inst.imm & (GdsWrite | GdsAtomic)) !=
-                (GdsWrite | GdsAtomic) || inst.dst)
+        const Word next = GdsReductionClass(inst);
+        if (!next || (reduction && reduction != next))
             return false;
-        const auto fn = static_cast<AtomicFunction>((inst.imm >> GdsFunctionShift) & 15u);
-        switch (fn) {
-        case AtomicFunction::Add:
-        case AtomicFunction::Sub:
-        case AtomicFunction::MinS:
-        case AtomicFunction::MinU:
-        case AtomicFunction::MaxS:
-        case AtomicFunction::MaxU:
-        case AtomicFunction::And:
-        case AtomicFunction::Or:
-        case AtomicFunction::Xor:
-            break;
-        default:
-            return false;
-        }
-        const Word width = inst.op == Op::GdsAccess64 ? 2u : 1u;
-        if (inst.a >= VectorRegisters || inst.b > VectorRegisters - width)
-            return false;
-        if (function && (*function != fn || words != width))
-            return false;
-        function = fn;
-        words = width;
+        reduction = next;
         return true;
     }
 
@@ -1111,8 +1088,7 @@ public:
     }
 
 private:
-    std::optional<Virtual::AtomicFunction> function;
-    Word words{};
+    Word reduction{};
 };
 
 inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, bool fragment,

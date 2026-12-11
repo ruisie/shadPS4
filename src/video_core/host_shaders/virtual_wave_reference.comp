@@ -105,6 +105,8 @@ const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
 const uint GDS_ATOMIC_ONLY_IN_PHASE = 1u << 17u;
 const uint GDS_OWNER_MASK = (1u << 29u) - 1u;
+const uint GDS_DRAW_GROUP_BITS = 27u;
+const uint GDS_DRAW_GROUP_MASK = (1u << GDS_DRAW_GROUP_BITS) - 1u;
 const uint GDS_READ_ACCESS = 1u << 29u;
 const uint GDS_ATOMIC_ACCESS = 1u << 30u;
 const uint GDS_WRITE_ACCESS = 1u << 31u;
@@ -208,6 +210,33 @@ uint track_dispatch_gds(uint previous, uint owner, uint access, bool exclusive_w
         (previous & ~GDS_OWNER_MASK) == access)
         return access;
     return 0u;
+}
+
+uint gds_reduction_class(uint op, uint dst, uint a, uint b, uvec2 imm) {
+    const uint allowed = 65535u | GDS_STORE | GDS_ATOMIC | (15u << 20u);
+    if (imm.y != 0u || (imm.x & ~allowed) != 0u ||
+        (imm.x & (GDS_STORE | GDS_ATOMIC)) != (GDS_STORE | GDS_ATOMIC) || dst != 0u)
+        return 0u;
+    uint width = op == GDS_ACCESS64 ? 2u : 1u;
+    if (a >= 256u || b > 256u - width) return 0u;
+    uint fn = (imm.x >> 20u) & 15u;
+    uint family = 0u;
+    if (fn == 2u || fn == 3u) family = 1u;
+    else if (fn >= 4u && fn <= 10u) family = fn - 2u;
+    return family == 0u ? 0u : family + (width == 2u ? 8u : 0u);
+}
+
+uvec2 track_draw_gds(uint previous, uint last, uint group, uint access, uint reduction) {
+    uint old_reduction = last >> GDS_DRAW_GROUP_BITS;
+    if (previous == 0u || (previous & GDS_OWNER_MASK) == group) {
+        uint next = previous == 0u ? reduction : old_reduction == reduction ? reduction : 0u;
+        return uvec2(previous | group | access, group | (next << GDS_DRAW_GROUP_BITS));
+    }
+    if ((previous & ~GDS_OWNER_MASK) == access &&
+        (access == GDS_READ_ACCESS ||
+         (access == GDS_ATOMIC_ACCESS && reduction != 0u && old_reduction == reduction)))
+        return uvec2(access, group | (reduction << GDS_DRAW_GROUP_BITS));
+    return uvec2(0u);
 }
 
 uint wave_base(uint w) {
@@ -6034,7 +6063,8 @@ uint step_wave(uint w) {
              params.groups != 1u) ||
             (kind == GDS_SNAPSHOT_WRITE_BINDING && wave_count != 1u) ||
             (tracked && wave_count > 16u) ||
-            (dispatch_gds && (params.gds_group == 0u || params.gds_group > GDS_OWNER_MASK)))
+            (dispatch_gds && (params.gds_group == 0u || params.gds_group > GDS_OWNER_MASK)) ||
+            (draw_gds && params.gds_group > GDS_DRAW_GROUP_MASK))
             return INVALID;
         uint generation = words[group_base + 2u] & (GUEST_LDS_M0_BOUND - 1u);
         if (tracked && generation >= GDS_PHASE_LIMIT) return INVALID;
@@ -6043,11 +6073,12 @@ uint step_wave(uint w) {
         uint m0 = words[base + M0], start = m0 >> 16u, size = m0 & 65535u;
         if ((start & (alignment - 1u)) != 0u || start + size > count * 4u) return MEMORY_FAULT;
         uint offset = imm.x & 65535u;
-        uvec4 indices[64], values[64], next_access[64], next_owner[64], write_masks[64];
+        uvec4 indices[64], values[64], next_access[64], next_owner[64], next_last[64], write_masks[64];
         uvec2 comparisons[64], loaded[64], stored[64];
         uvec4 exchange_old[64];
 
         uint scale = bytes * (stride64 ? 64u : 1u);
+        uint reduction = draw_gds ? gds_reduction_class(op, dst, a, b, imm) : 0u;
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint relative = counter ? 0u : read_v(base, a, lane);
@@ -6086,14 +6117,22 @@ uint step_wave(uint w) {
                         if (has_gws_scope && !gws_scope_allows(gws_scope, params.gds_group - 1u,
                                                                index - (buffer_data + first)))
                             return CONFLICTING_WRITES;
-                        next_owner[lane][slot] = track_dispatch_gds(words[index + count * 2u],
-                                                                  params.gds_group, access, draw_gds);
+                        if (draw_gds) {
+                            uvec2 tracked = track_draw_gds(words[index + count * 2u],
+                                words[index + count * 3u], params.gds_group, access, reduction);
+                            next_owner[lane][slot] = tracked.x;
+                            next_last[lane][slot] = tracked.y;
+                        } else {
+                            next_owner[lane][slot] = track_dispatch_gds(words[index + count * 2u],
+                                                                      params.gds_group, access, false);
+                            next_last[lane][slot] = params.gds_group;
+                        }
                         if (next_owner[lane][slot] == 0u) return CONFLICTING_WRITES;
                     }
                     if (tracked) {
                         uint state = words[index + count];
                         bool same_group = !dispatch_gds ||
-                                          words[index + count * 3u] == params.gds_group;
+                                          (words[index + count * 3u] & (draw_gds ? GDS_DRAW_GROUP_MASK : GDS_OWNER_MASK)) == params.gds_group;
                         uint previous = same_group && (state >> GDS_PHASE_SHIFT) == generation
                                             ? state : phase;
                         uint waves_in_phase = previous & (GDS_WRITTEN_IN_PHASE - 1u);
@@ -6241,7 +6280,7 @@ uint step_wave(uint w) {
                 uint index = indices[lane][slot];
                 if (dispatch_gds) {
                     words[index + count * 2u] = next_owner[lane][slot];
-                    words[index + count * 3u] = params.gds_group;
+                    words[index + count * 3u] = next_last[lane][slot];
                 }
                 if (tracked) words[index + count] = next_access[lane][slot];
                 if (source2) {
@@ -6757,7 +6796,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 157u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 158u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

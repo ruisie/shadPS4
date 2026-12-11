@@ -2774,9 +2774,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     }
     const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
-    const auto gds_users = std::ranges::count_if(gds_stages, [](const auto* p) {
-        return p->uses_gds;
-    });
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->writes_gds;
     });
@@ -2791,13 +2788,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             gds_tracked_draw |= std::ranges::any_of(stage->code, [](const auto& inst) {
                 return V::IsGdsAccess(inst.op) && !(inst.imm & V::GdsAtomic);
             });
-            if (gds_users > 1 && !reduction.Observe(stage->code))
+            if (!reduction.Observe(stage->code))
                 gds_tracked_draw = true;
         }
     }
-    // Identical non-returning reductions can safely share any location.
-    // Otherwise the draw-wide ledger rejects cross-group writes/reads to
-    // the same word. No undocumented cross-stage ordering is assumed.
+    // Uniform non-returning reductions can safely share any location.
+    // Otherwise the draw-wide ledger proves commutation per address or
+    // rejects conflicting accesses, even within a single shader stage.
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
             if (i.op != V::Op::Export)
                 return false;
