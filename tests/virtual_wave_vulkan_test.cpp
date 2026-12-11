@@ -4820,7 +4820,7 @@ static unsigned TestPackedSourceTwo(Device& device, Vulkan::VirtualWaveReference
             wave.m0 = (base * 4u << 16u) | ((count - base) * 4u);
             const Word lanes[] = {0, 31, 32, 63};
             const Word targets[] = {4, 24, 48, 80};
-            const int displacements[] = {8, -12, 20, -4};
+            const int displacements[] = {8, -8, 20, -4};
             std::vector<Word> storage(count, 0xdecafbadu);
             auto expected = storage;
             const bool floating = fn == AtomicFunction::MinF || fn == AtomicFunction::MaxF;
