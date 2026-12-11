@@ -1781,11 +1781,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word width = wide ? 2u : 1u;
             const auto& second = inst.src[2];
             // Equal-offset exchange ordering is not established by the guest profile.
-            if (inst.control.ds.gds || inst.control.ds.offset0 == inst.control.ds.offset1 ||
+            if (inst.control.ds.offset0 == inst.control.ds.offset1 ||
                 !Vector(a) || !Vector(b) || !Vector(second) || !Vector(dst) ||
                 b.code > VectorRegisters - width || second.code > VectorRegisters - width ||
                 dst.code > VectorRegisters - 2 * width)
                 return bad();
+            if (inst.control.ds.gds) {
+                const Word flags = Word(inst.control.ds.offset0) |
+                                   (Word(inst.control.ds.offset1) << 8) |
+                                   GdsWrite | GdsAtomic | GdsReturn |
+                                   (Word(AtomicFunction::Swap) << GdsFunctionShift);
+                result.uses_gds = true;
+                result.writes_gds = true;
+                op = {wide ? Op::GdsAccess64 : Op::GdsAccess32,
+                      dst.code, a.code, b.code,
+                      Mask{flags} | (Mask{GdsPairControl(stride64, second.code)} << 32)};
+                break;
+            }
             const Word flags = Word(inst.control.ds.offset0) |
                                (Word(inst.control.ds.offset1) << 8) |
                                ((wide ? 3u : 2u) << 16) | (1u << 18) | (1u << 20) |
