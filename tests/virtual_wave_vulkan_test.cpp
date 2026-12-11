@@ -4740,6 +4740,115 @@ static unsigned TestPartialGwsGroupFences(Device& device, Vulkan::VirtualWaveRef
     return checks;
 }
 
+static unsigned TestScopedGwsHandoffs(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word groups = 3, invocations = 64, count = 16;
+    const Word gw = Gpu::GroupWords(invocations, 0);
+    unsigned checks = 0;
+    for (bool full_fence : {false, true}) {
+        std::vector<Word> gds(count * 4);
+        auto gws = MakeGwsStorage(groups, 1, 2);
+        for (Word rid = 0; rid < 2; ++rid) {
+            const Word at = GwsResourceBase + rid * GwsResourceWords;
+            gws[at] = Word(GwsResourceMode::Neutral);
+            gws[at + 1] = rid + 1;
+        }
+        const Instruction partial{Op::Gws, 0, 2, 0, GwsControl(GwsFunction::Barrier, 0, true)};
+        const Instruction full{Op::Gws, 0, 4, 0, GwsControl(GwsFunction::Barrier, 1, true)};
+        const Instruction store{Op::GdsAccess32, 0, 0, 1, GdsWrite};
+        const Instruction read{Op::GdsAccess32, 3, 0, 0, 0};
+        const Instruction code[] = {
+            store, partial, read, partial, {Op::Branch, 0, 0, 0, 10},
+            partial, read, partial, store, {Op::Branch, 0, 0, 0, 10},
+            full, read, {Op::Halt},
+        };
+        std::array<WorkgroupState, groups> cpu{
+            WorkgroupState(invocations, 0), WorkgroupState(invocations, 0),
+            WorkgroupState(invocations, 0)};
+        std::array<Status, groups> statuses{};
+        statuses.fill(Status::Advanced);
+        std::vector<Word> packed;
+        for (Word group = 0; group < groups; ++group) {
+            auto& wave = cpu[group].Waves()[0];
+            wave.exec = LaneBit(32);
+            wave.m0_defined = true;
+            wave.m0 = count * 4;
+            wave.pc = group == 0 ? 0u : group == 1 ? 5u : full_fence ? 10u : 11u;
+            wave.SetVector(0, 32, 0);
+            wave.SetVector(1, 32, 100u + group);
+            wave.SetVector(2, 32, 1);
+            wave.SetVector(4, 32, 2);
+            const auto initial = Gpu::PackWorkgroup(invocations, cpu[group], Status::Advanced);
+            packed.insert(packed.end(), initial.begin(), initial.end());
+        }
+        const std::array<Gpu::RawBinding, 2> bindings{{
+            {{}, 0, count, 0, ResourceKind::GdsDispatchSnapshot},
+            {{}, Word(gds.size()), Word(gws.size()), 0, ResourceKind::GwsSnapshot},
+        }};
+        auto storage = gds;
+        storage.insert(storage.end(), gws.begin(), gws.end());
+        assert(Gpu::AppendRawBuffers(packed, bindings, storage));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        const auto step = [&](Word group, Status expected = Status::BudgetExhausted) {
+            std::array<RawBufferView, 2> views{{
+                {{}, gds, 0, ResourceKind::GdsDispatchSnapshot, false, group + 1},
+                {{}, gws, 0, ResourceKind::GwsSnapshot, false, group + 1},
+            }};
+            statuses[group] = cpu[group].Run(code, 1, views);
+            assert(statuses[group] == expected);
+            device.Execute(vm, {Gpu::AbiVersion, groups, invocations, 0,
+                                Word(std::size(code)), 1, Word(storage.size()), group, 2, group + 1});
+            for (Word i = 0; i < groups; ++i) {
+                const auto expected_state = Gpu::PackWorkgroup(invocations, cpu[i], statuses[i]);
+                assert(std::equal(expected_state.begin(), expected_state.end(),
+                                  state.mapped + i * gw));
+            }
+            const auto* data = state.mapped + groups * gw + 2 * Gpu::RawBufferHeader;
+            assert(std::equal(gds.begin(), gds.end(), data));
+            assert(std::equal(gws.begin(), gws.end(), data + gds.size()));
+            ++checks;
+        };
+        step(0); // producer
+        step(0); // first arrival
+        step(1); // release, establish cohort {0, 1}
+        assert(gws[3] == 2 && gds[count * 2] == 0);
+        assert(GwsScopeAllows(gws, 0, 0) && GwsScopeAllows(gws, 1, 0));
+        assert(!GwsScopeAllows(gws, 2, 0) && GwsScopeAllows(gws, 2, 1));
+        step(0); // retire without another release
+        step(1); // peer reads producer
+        step(0); // shared reads now have no unique owner
+        assert(cpu[1].Waves()[0].vgpr[3][32] == 100);
+        assert(gds[count * 2] == GdsReadAccess);
+        step(1); // second partial arrival
+        step(0); // release the protected shared read history
+        assert(gds[count * 2] == 0 && !GwsScopeAllows(gws, 2, 0));
+        step(1);
+        step(1); // new writer
+        assert(gds[0] == 101);
+        step(1);
+        step(0);
+        if (!full_fence) {
+            const auto before = gds;
+            const auto sync_before = gws;
+            step(2, Status::ConflictingWrites);
+            assert(gds == before && gws == sync_before);
+            continue;
+        }
+        step(2);
+        step(0);
+        step(1); // full fence resets the cohort and all three metadata planes
+        assert(gws[3] == 0 && GwsScopeAllows(gws, 2, 0));
+        assert(std::ranges::all_of(std::span{gds}.subspan(count),
+                                   [](Word value) { return value == 0; }));
+        step(2);
+        step(0);
+        assert(GwsQuiescent(gws));
+        step(2);
+        assert(cpu[2].Waves()[0].vgpr[3][32] == 101);
+    }
+    return checks;
+}
+
 static unsigned TestGwsGdsDispatchFences(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Word groups = 3, count = 64;
     unsigned checks = 0;
@@ -7375,6 +7484,7 @@ int main(int argc, char** argv) {
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
+    checks += TestScopedGwsHandoffs(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
