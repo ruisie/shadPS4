@@ -807,7 +807,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (GwsHasValue(fn) && !Vector(b))
                 return bad();
             result.uses_gws = true;
-            const bool drains_gds = fn == GwsFunction::Barrier && index &&
+            const bool drains_gds = GwsCanDrain(fn) && index &&
                 source[index - 1].opcode == Opcode::S_WAITCNT &&
                 (source[index - 1].control.sopp.simm & 0xf00u) == 0;
             op = {Op::Gws, 0, GwsHasValue(fn) ? b.code : 0u, 0,
@@ -4381,7 +4381,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool drained = incoming[index] == Drain::Drained;
             if (inst.op == Op::Barrier)
                 inst.imm = drained ? BarrierDrainsGds : 0;
-            else if (inst.op == Op::Gws && DecodeGwsFunction(inst.imm) == GwsFunction::Barrier) {
+            else if (inst.op == Op::Gws && GwsCanDrain(DecodeGwsFunction(inst.imm))) {
                 inst.imm &= ~Mask{GwsDrainsGds};
                 if (drained)
                     inst.imm |= GwsDrainsGds;

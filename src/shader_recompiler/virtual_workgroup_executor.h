@@ -1169,6 +1169,9 @@ public:
                     GwsReleaseScopedGds(binding->data, *metadata, self,
                                         step.resource, step.epoch, GdsOwnerMask);
                 }
+                if (step.semaphore_producer)
+                    GwsReleaseSemaphoreGds(binding->data, *metadata, step.semaphore_producer,
+                                           binding->gds_group, GdsOwnerMask);
                 if (step.retired)
                     ++wave.pc;
                 // A pending wave yields its turn without marking S_BARRIER
@@ -2609,7 +2612,7 @@ private:
                 }
             }
         }
-        std::span<const Word> gws_scope;
+        std::span<Word> gws_scope;
         if (kind == ResourceKind::GdsDispatchSnapshot) {
             for (const auto& sync : buffers) {
                 if (sync.kind != ResourceKind::GwsSnapshot)
@@ -2861,6 +2864,8 @@ private:
                 }
             }
         }
+        if (!gws_scope.empty())
+            GwsInvalidateSemaphoreProducer(gws_scope, owner);
         ++wave.pc;
         return Status::Advanced;
     }

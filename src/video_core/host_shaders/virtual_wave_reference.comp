@@ -4586,6 +4586,39 @@ void gws_release_scoped_gds(uint backing, uint metadata, uint metadata_words,
     }
 }
 
+void gws_release_semaphore_gds(uint backing, uint metadata, uint metadata_words,
+                                uint producer, uint consumer) {
+    uint groups = words[backing], waves = words[backing + 1u];
+    if (metadata_words == 0u || waves != 1u || producer == 0u || consumer == 0u ||
+        producer > groups || consumer > groups || producer == consumer) return;
+    uint members = gws_members_base(backing);
+    if (words[backing + 3u] != 0u) {
+        if (words[backing + 3u] != 2u || words[members + producer - 1u] != 1u ||
+            words[members + consumer - 1u] != 1u) return;
+    } else {
+        words[backing + 3u] = 2u;
+        words[members + producer - 1u] = 1u;
+        words[members + consumer - 1u] = 1u;
+    }
+    uint bits = members + groups;
+    uint count = metadata_words / 3u;
+    for (uint i = 0u; i < count; ++i) {
+        if ((words[metadata + count + i] & GDS_OWNER_MASK) != producer) continue;
+        words[bits + i / 32u] |= 1u << (i % 32u);
+        words[metadata + i] = 0u;
+        words[metadata + count + i] = 0u;
+        words[metadata + count * 2u + i] = 0u;
+    }
+}
+
+void gws_invalidate_semaphore_producer(uint backing, uint producer) {
+    for (uint rid = 0u; rid < words[backing + 2u]; ++rid) {
+        uint at = backing + GWS_RESOURCE_BASE + rid * GWS_RESOURCE_WORDS;
+        if (words[at] == 2u && words[at + 2u] == producer)
+            words[at + 2u] = 0u;
+    }
+}
+
 // Serialized dispatches own the complete synchronization table. Pending
 // GWS operations leave PC unchanged, so they can resume after any number
 // of workgroup slices or a host checkpoint/restore.
@@ -4597,7 +4630,7 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         return INVALID;
     uint fn = (imm.x >> 6u) & 7u;
     bool drains_gds = (imm.x & GWS_DRAINS_GDS) != 0u;
-    if (fn > 5u || (drains_gds && fn != 5u)) return INVALID;
+    if (fn > 5u || (drains_gds && fn != 5u && fn != 1u)) return INVALID;
     bool has_value = fn == 0u || fn == 2u || fn == 5u;
     if (has_value ? a >= 256u : a != 0u) return INVALID;
     uint backing, count, metadata, metadata_words;
@@ -4627,7 +4660,8 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     uint head = words[resource + 4u], tail = words[resource + 5u];
     uint max_waiters = groups * waves;
     if (mode > 3u || counter > GWS_MAX_COUNTER || outstanding > max_waiters ||
-        head > tail || (mode == 2u && tail - head != outstanding))
+        head > tail || (mode == 2u && (tail - head != outstanding ||
+        (epoch != 0u && (counter != 1u || epoch > groups || waves != 1u)))))
         return INVALID;
     if (wait_mode != 0u) {
         if (words[waiter + 1u] != rid || outstanding == 0u) return INVALID;
@@ -4640,6 +4674,9 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         } else {
             if (fn != 3u || mode != 2u || stamp < head || stamp >= tail) return INVALID;
             if (counter == 0u || stamp != head) return ADVANCED;
+            if (counter == 1u && epoch != 0u)
+                gws_release_semaphore_gds(backing, metadata, metadata_words, epoch, params.gds_group);
+            epoch = 0u;
             --counter;
             ++head;
             --outstanding;
@@ -4647,6 +4684,7 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         }
         for (uint k = 0u; k < GWS_WAIT_WORDS; ++k) words[waiter + k] = 0u;
         words[resource + 1u] = counter;
+        words[resource + 2u] = epoch;
         words[resource + 3u] = outstanding;
         words[resource + 4u] = head;
         words[resource + 5u] = tail;
@@ -4711,12 +4749,17 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     if (fn == 1u || fn == 2u) {
         uint amount = fn == 1u ? 1u : value;
         if (amount > GWS_MAX_COUNTER - counter) return UNDEFINED_INPUT;
+        epoch = drains_gds && counter == 0u && amount == 1u && waves == 1u ? params.gds_group : 0u;
         counter += amount;
     } else if (fn == 4u) {
         if (outstanding > GWS_MAX_COUNTER) return INVALID;
         if (outstanding != 0u) counter = outstanding;
+        epoch = 0u;
     } else if (fn == 3u) {
         if (counter != 0u && outstanding == 0u) {
+            if (counter == 1u && epoch != 0u)
+                gws_release_semaphore_gds(backing, metadata, metadata_words, epoch, params.gds_group);
+            epoch = 0u;
             --counter;
         } else {
             if (outstanding >= max_waiters || tail == 0xffffffffu) return INVALID;
@@ -4734,6 +4777,7 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     }
     words[resource] = 2u;
     words[resource + 1u] = counter;
+    words[resource + 2u] = epoch;
     retired = true;
     return ADVANCED;
 }
@@ -6228,6 +6272,8 @@ uint step_wave(uint w) {
                 }
             }
         }
+        if (has_gws_scope)
+            gws_invalidate_semaphore_producer(gws_scope, params.gds_group);
         break;
     }
     case SCALAR_BUFFER_READ:
@@ -6708,7 +6754,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 155u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 156u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

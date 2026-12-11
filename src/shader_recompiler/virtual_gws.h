@@ -39,8 +39,11 @@ constexpr bool GwsHasValue(GwsFunction fn) {
            fn == GwsFunction::Barrier;
 }
 
-// Set only when lowering proves that every path to the barrier passes an
-// S_WAITCNT lgkmcnt(0). This is a VM certificate, not a guest encoding.
+// Set only when lowering proves that every path to the synchronization
+// instruction has drained LGKM. This is a VM certificate, not a guest encoding.
+constexpr bool GwsCanDrain(GwsFunction fn) {
+    return fn == GwsFunction::Barrier || fn == GwsFunction::Signal;
+}
 inline constexpr Word GwsDrainsGds = 1u << 9;
 inline constexpr Word GwsControlMask = GwsDrainsGds | 0x1ffu;
 
@@ -88,10 +91,11 @@ struct GwsStep {
     bool drained_barrier{};
     Word resource{};
     Word epoch{};
+    Word semaphore_producer{}; // one-based group; zero means no certified token
 };
 
 // Memory layout is shared by the scalar CPU oracle and the Vulkan VM:
-// resource = {mode, counter, epoch, outstanding, head, tail}
+// resource = {mode, counter, barrier epoch or semaphore producer, outstanding, head, tail}
 // waiter = {kind, resource, epoch-or-ticket, guest instruction index}.
 // A drained barrier arrival carries its certificate in the waiter kind.
 // Merely finishing a GWS operation does not order GDS accesses of waves
@@ -212,6 +216,45 @@ inline void GwsReleaseScopedGds(std::span<Word> storage, std::span<Word> metadat
     }
 }
 
+// Only one-wave workgroups and a uniquely sourced token are admitted.
+// Restrict the affected words to the producer/consumer pair, and clear
+// exclusively producer-owned history only. A one-way semaphore must not
+// erase the consumer's own prior accesses or an unrelated cohort's history.
+inline void GwsReleaseSemaphoreGds(std::span<Word> storage, std::span<Word> metadata,
+                                   Word producer, Word consumer, Word owner_mask) {
+    const Word groups = storage[0], waves = storage[1];
+    if (metadata.empty() || waves != 1 || !producer || !consumer ||
+        producer > groups || consumer > groups || producer == consumer)
+        return;
+    auto members = storage.subspan(GwsMembersBase(groups, waves), groups);
+    if (storage[3]) {
+        if (storage[3] != 2 || members[producer - 1] != 1 || members[consumer - 1] != 1)
+            return;
+    } else {
+        storage[3] = 2;
+        members[producer - 1] = members[consumer - 1] = 1;
+    }
+    auto bits = storage.subspan(GwsScopeBitsBase(groups, waves), GwsScopeBitWords);
+    const auto count = metadata.size() / 3;
+    for (Word i = 0; i < count; ++i) {
+        if ((metadata[count + i] & owner_mask) != producer)
+            continue;
+        bits[i / 32] |= 1u << (i % 32);
+        metadata[i] = metadata[count + i] = metadata[count * 2 + i] = 0;
+    }
+}
+
+// A producer that touches GDS again before the token is consumed may
+// have published data after the release. Do not attribute such accesses
+// to the earlier signal. Invalidate only after a successful instruction.
+inline void GwsInvalidateSemaphoreProducer(std::span<Word> storage, Word producer) {
+    for (Word rid = 0; rid < storage[2]; ++rid) {
+        const Word at = GwsResourceBase + rid * GwsResourceWords;
+        if (storage[at] == Word(GwsResourceMode::Semaphore) && storage[at + 2] == producer)
+            storage[at + 2] = 0;
+    }
+}
+
 // A blocked instruction is revisited without issuing it a second time.
 // The monotonic epoch avoids releasing the wrong barrier generation if a
 // fast wave reaches the next barrier before a slower wave resumes.
@@ -221,7 +264,7 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         return {};
     const auto fn = DecodeGwsFunction(inst.imm);
     const bool drains_gds = (inst.imm & GwsDrainsGds) != 0;
-    if (fn > GwsFunction::Barrier || (drains_gds && fn != GwsFunction::Barrier))
+    if (fn > GwsFunction::Barrier || (drains_gds && !GwsCanDrain(fn)))
         return {};
     if (GwsHasValue(fn) ? inst.a >= VectorRegisters : inst.a != 0)
         return {};
@@ -257,9 +300,21 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
     const Word max_waiters = storage[0] * wave_count;
     if (mode > GwsResourceMode::Barrier || counter > GwsMaxCounter ||
         outstanding > max_waiters || head > tail ||
-        (mode == GwsResourceMode::Semaphore && tail - head != outstanding))
+        (mode == GwsResourceMode::Semaphore &&
+         (tail - head != outstanding || (epoch && (counter != 1 || epoch > storage[0] || wave_count != 1)))))
         return {};
-    const auto retire = [] { return GwsStep{Status::Advanced, true}; };
+    Word producer = 0;
+    const auto consume_token = [&] {
+        if (counter == 1)
+            producer = epoch;
+        epoch = 0;
+        --counter;
+    };
+    const auto retire = [&] {
+        GwsStep step{Status::Advanced, true};
+        step.semaphore_producer = producer;
+        return step;
+    };
     const auto block = [] { return GwsStep{Status::Advanced, false}; };
     if (wait_mode != GwsWaitMode::None) {
         if (waiter[1] != rid || !outstanding)
@@ -277,7 +332,7 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
                 return {};
             if (!counter || waiter[2] != head)
                 return block();
-            --counter;
+            consume_token();
             ++head;
             --outstanding;
             if (!outstanding)
@@ -342,6 +397,7 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         const Word amount = fn == GwsFunction::Signal ? 1u : value;
         if (amount > GwsMaxCounter - counter)
             return {Status::UndefinedInput, false};
+        epoch = drains_gds && !counter && amount == 1 && wave_count == 1 ? group + 1 : 0;
         counter += amount;
         break;
     }
@@ -350,10 +406,11 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
             return {};
         if (outstanding)
             counter = outstanding;
+        epoch = 0;
         break;
     case GwsFunction::Acquire:
         if (counter && !outstanding) {
-            --counter;
+            consume_token();
             break;
         }
         if (outstanding >= max_waiters || tail == std::numeric_limits<Word>::max() ||
