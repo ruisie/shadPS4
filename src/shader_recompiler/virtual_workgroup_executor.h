@@ -241,9 +241,21 @@ inline constexpr Word GdsFunctionShift = 19;
 // address-derived displacement form is deliberately not encoded.
 inline constexpr Word LdsSource2Wide = 1u << 15;
 inline constexpr Word LdsSource2FunctionShift = 16;
+inline constexpr Word LdsSource2AddressOffset = 1u << 20;
 constexpr std::int32_t LdsSource2Displacement(Word flags) {
     return static_cast<std::int32_t>(flags & 0x3fffu) -
            static_cast<std::int32_t>(flags & 0x4000u);
+}
+// In the packed-address SRC2 encoding, ADDR[16:0] is the byte
+// destination and ADDR[31:17] is a signed dword source displacement.
+struct Source2Addresses {
+    std::int64_t destination;
+    std::int64_t source;
+};
+constexpr Source2Addresses DecodeSource2Addresses(Word address, Word flags, bool packed) {
+    const auto destination = std::int64_t{packed ? address & 0x1ffffu : address};
+    const auto displacement = std::int64_t{LdsSource2Displacement(packed ? address >> 17 : flags)};
+    return {destination, destination + displacement * 4};
 }
 inline constexpr Word GdsWaveCounter = 1u << 23;
 inline constexpr Word GdsCompareShift = 24;
@@ -266,8 +278,10 @@ inline constexpr Word GdsNarrowSigned = 1u << 14;
 // not an atomic-only snapshot: its source must participate in race checks.
 inline constexpr Word GdsSource2 = 1u << 15;
 inline constexpr Word GdsSource2FunctionShift = 16;
-constexpr Word GdsSource2Control(AtomicFunction fn) {
-    return GdsSource2 | (Word(fn) << GdsSource2FunctionShift);
+inline constexpr Word GdsSource2AddressOffset = 1u << 20;
+constexpr Word GdsSource2Control(AtomicFunction fn, bool packed = false) {
+    return GdsSource2 | (Word(fn) << GdsSource2FunctionShift) |
+           (packed ? GdsSource2AddressOffset : 0u);
 }
 constexpr Word GdsWideControl(Word regs) {
     return GdsWideTransfer | (regs == 4 ? GdsWide128 : 0u);
@@ -2406,6 +2420,7 @@ private:
         const bool extended = (extension & GdsWideTransfer) != 0;
         const bool narrow = (extension & GdsNarrowTransfer) != 0;
         const bool source2 = (extension & GdsSource2) != 0;
+        const bool packed_source2 = source2 && (extension & GdsSource2AddressOffset);
         const bool sign = narrow && (extension & GdsNarrowSigned);
         const Word width = extended ? ((extension & GdsWide128) ? 4u : 3u) : wide ? 2u : 1u;
         const Word bytes = narrow ? ((extension & GdsNarrow16) ? 2u : 1u) :
@@ -2439,8 +2454,10 @@ private:
                 return Status::InvalidProgram;
         } else if (source2) {
             const Word flags = static_cast<Word>(inst.imm);
-            if ((extension & ~(GdsSource2 | (15u << GdsSource2FunctionShift))) ||
-                (flags & ~0x7fffu) != GdsWrite || inst.b || inst.dst ||
+            if ((extension & ~(GdsSource2 | GdsSource2AddressOffset |
+                               (15u << GdsSource2FunctionShift))) ||
+                (flags & ~0x7fffu) != GdsWrite || (packed_source2 && (flags & 0x7fffu)) ||
+                inst.b || inst.dst ||
                 fn == AtomicFunction::CmpSwap)
                 return Status::InvalidProgram;
         } else if (extended || narrow) {
@@ -2531,26 +2548,26 @@ private:
         std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, write_masks{};
         std::array<Mask, Width> comparisons{}, loaded{}, stored{};
         std::array<LaneWords, Width> exchange_old{};
-        const auto displacement = std::int64_t{LdsSource2Displacement(offset)} * 4;
         const Word scale = bytes * (stride64 ? 64u : 1u);
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Mask relative = counter ? 0 : Mask{wave.vgpr[inst.a][lane]};
+            const Word relative = counter ? 0 : wave.vgpr[inst.a][lane];
+            const auto source_addresses = DecodeSource2Addresses(relative, offset, packed_source2);
+            const bool same_source = source_addresses.destination == source_addresses.source;
             for (Word transfer = 0; transfer < transfers; ++transfer) {
-                const auto delta = source2 ? (transfer ? displacement : 0)
-                    : std::int64_t{pair ? ((offset >> (transfer * 8)) & 255u) * scale : offset};
-                const auto address = static_cast<std::int64_t>(relative) + delta;
+                const auto address = source2 ? (transfer ? source_addresses.source : source_addresses.destination)
+                    : std::int64_t{relative} + (pair ? ((offset >> (transfer * 8)) & 255u) * scale : offset);
                 if (address < 0 || (address & (alignment - 1)) || address + bytes > size)
                     return Status::MemoryFault;
                 // For a zero displacement the source is also the destination.
                 // Keep its write ownership instead of overwriting it with a read.
-                const bool writes = store && (!source2 || !transfer || displacement == 0);
+                const bool writes = store && (!source2 || !transfer || same_source);
                 // SRC2 arithmetic is atomic at A, but is an ordinary
                 // read at B. Track the addresses independently; a
                 // memory copy or A==B stays in the conservative write class.
                 const bool address_atomic = atomic ||
-                    (source2 && !transfer && displacement != 0 && fn != AtomicFunction::Swap);
+                    (source2 && !transfer && !same_source && fn != AtomicFunction::Swap);
                 const Word access = address_atomic ? GdsAtomicAccess :
                                     writes ? GdsWriteAccess : GdsReadAccess;
                 const Word first = static_cast<Word>((base + address) / sizeof(Word));
@@ -3256,7 +3273,9 @@ private:
         const Word flags = static_cast<Word>(inst.imm);
         const Word width = flags & LdsSource2Wide ? 2u : 1u;
         const auto fn = static_cast<AtomicFunction>((flags >> LdsSource2FunctionShift) & 15u);
-        if (inst.imm >> 20 || inst.dst || inst.b || inst.a >= VectorRegisters ||
+        const bool packed = (flags & LdsSource2AddressOffset) != 0;
+        if (inst.imm >> 21 || (packed && (flags & 0x7fffu)) ||
+            inst.dst || inst.b || inst.a >= VectorRegisters ||
             HasLanePrivateLds() || fn == AtomicFunction::CmpSwap)
             return Status::InvalidProgram;
         const Mask active = wave.exec;
@@ -3269,7 +3288,6 @@ private:
         const auto limit = LdsByteLimit(wave);
         if (!limit)
             return Status::UndefinedInput;
-        const auto displacement = std::int64_t{LdsSource2Displacement(flags)} * 4;
         std::array<Word, Width> destination{}, source{};
         std::array<Mask, Width> operand{};
         const auto read = [&](Word address) {
@@ -3278,8 +3296,7 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const std::int64_t a = wave.vgpr[inst.a][lane];
-            const std::int64_t b = a + displacement;
+            const auto [a, b] = DecodeSource2Addresses(wave.vgpr[inst.a][lane], flags, packed);
             if (a % (width * 4u) || b < 0 || b % (width * 4u) ||
                 a + width * 4u > *limit || b + width * 4u > *limit)
                 return Status::MemoryFault;
