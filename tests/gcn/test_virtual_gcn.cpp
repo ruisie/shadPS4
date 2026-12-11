@@ -3254,3 +3254,30 @@ TEST(VirtualGcn, DrainCertificateFollowsControlFlowJoinsAndLoops) {
     check(consecutive, 1, true);
     check(consecutive, 2, false);
 }
+
+TEST(VirtualGcn, SemaphoreSignalDrainCertificateRequiresEveryPredecessor) {
+    using namespace Shader::Gcn;
+    constexpr u32 wait = 0xbf8c007fu;
+    constexpr u32 partial_wait = 0xbf8c017fu;
+    constexpr u32 signal = 0xd8000000u | (26u << 18) | (1u << 17) | 2u;
+    constexpr u32 acquire = 0xd8000000u | (28u << 18) | (1u << 17) | 2u;
+    constexpr u32 end = 0xbf810000u;
+    for (bool both : {false, true}) {
+        const u32 raw[] = {
+            0xbf850002u, wait, 0xbf820001u, both ? wait : partial_wait,
+            signal, 0u, wait, acquire, 0u, end,
+        };
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::vector<GcnInst> decoded;
+        while (!slice.atEnd())
+            decoded.push_back(decoder.decodeInstruction(slice));
+        const auto result = CompileVirtualProgram(decoded);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result.code.size(), 8u);
+        ASSERT_EQ(result.code[4].op, Op::Gws);
+        EXPECT_EQ(result.code[4].imm, GwsControl(GwsFunction::Signal, 2, both));
+        EXPECT_EQ(result.code[6].imm, GwsControl(GwsFunction::Acquire, 2));
+        EXPECT_FALSE(IsGwsMemoryBarrier(result.code[4]));
+    }
+}
