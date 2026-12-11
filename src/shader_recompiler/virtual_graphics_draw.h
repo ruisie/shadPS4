@@ -432,7 +432,7 @@ public:
             const auto key = Image(low, high);
             const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
                 return m.key == key && m.words.data() == storage.data() + low.first &&
-                       m.words.size() == low.count;
+                       m.words.size() == low.count && (!writes || m.writable);
             });
             // The adapter registers all raw image aliases. Converted
             // read-only samples are isolated from writers at capture.

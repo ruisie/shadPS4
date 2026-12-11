@@ -643,6 +643,89 @@ static void CheckOverlappingImagePublication() {
     }
 }
 
+static void CheckImageOrderingTrace() {
+    using K = ResourceKind;
+    using View = R::DrawResourceAccesses::ImageView;
+    using Layout = ImageSnapshotLayout;
+    const View full{1, 3, 4, {0, 3, 0, 3}, true};
+    const View part{1, 3, 4, {1, 2, 1, 3}, true};
+    const View separate{1, 3, 4, {0, 3, 3, 1}, true};
+    const auto make = [](const View& view) {
+        const auto& r = view.range;
+        const auto layout = Layout::Create(4u >> r.base_mip, 4u >> r.base_mip,
+                                          r.layer_count, Layout::Kind::Array2D, r.mip_count);
+        assert(layout);
+        std::vector<Word> pixels(layout->words + DrawTraceWords);
+        const auto header = layout->Header();
+        std::ranges::copy(header, pixels.begin());
+        return std::pair{*layout, std::move(pixels)};
+    };
+    const auto make_bindings = [](Word id, Word count, bool write) {
+        return std::array<Gpu::RawBinding, 3>{{
+            {{id, 2, 3, 4}, 0, count, 0, write ? K::ImageWriteLow : K::ImageLow},
+            {{5, 6, 7, 8}, 0, count, 4, write ? K::ImageWriteHigh : K::ImageHigh},
+            {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+        }};
+    };
+    const auto record = [](std::span<Word> trace, Word offset, bool writes) {
+        trace[0] = 1;
+        trace[1] = 0;
+        trace[2] = DrawTraceImageTag;
+        trace[3] = offset;
+        trace[4] = writes ? DrawTraceExclusive : DrawTraceRead;
+    };
+    for (bool initial_write : {false, true}) {
+        auto [al, a] = make(full);
+        auto [bl, b] = make(part);
+        auto [cl, c] = make(separate);
+        const auto ab = make_bindings(1, al.words, true);
+        const auto bb = make_bindings(2, bl.words, true);
+        const auto cb = make_bindings(3, cl.words, false);
+        R::DrawExactCoherence domain;
+        assert(domain.Register(R::DrawExactCoherence::Image(ab[0], ab[1]),
+                               std::span{a}.first(al.words), true, 4, full));
+        assert(domain.Register(R::DrawExactCoherence::Image(bb[0], bb[1]),
+                               std::span{b}.first(bl.words), true, 4, part));
+        assert(domain.Register(R::DrawExactCoherence::Image(cb[0], cb[1]),
+                               std::span{c}.first(cl.words), false, 4, separate));
+        domain.Seal();
+        R::ReadOnlyBufferSet av{ab, a, a, {}, nullptr, &domain};
+        R::ReadOnlyBufferSet bv{bb, b, b, {}, nullptr, &domain};
+        R::ReadOnlyBufferSet cv{cb, c, c, {}, nullptr, &domain};
+        const Word aa = *al.Texel(1, 0, 0, 1);
+        const Word ba = *bl.Texel(0, 0, 0, 0);
+        auto output = a;
+        if (initial_write) output[aa] = 123;
+        record(std::span{output}.subspan(al.words), aa, initial_write);
+        assert(av.AcceptOutput(output));
+        assert(a[al.words] == 0 && b[ba] == (initial_write ? 123u : 0u));
+        const auto before_a = a, before_b = b;
+        auto peer = b;
+        peer[ba] = 456;
+        record(std::span{peer}.subspan(bl.words), ba, true);
+        assert(!bv.AcceptOutput(peer));
+        assert(a == before_a && b == before_b);
+        peer = b;
+        record(std::span{peer}.subspan(bl.words), DrawTraceWholeImage, false);
+        assert(bv.AcceptOutput(peer) == !initial_write);
+        auto nonoverlap = c;
+        record(std::span{nonoverlap}.subspan(cl.words), DrawTraceWholeImage, false);
+        assert(cv.AcceptOutput(nonoverlap));
+        if (initial_write) {
+            // A distinct texel in the same physical mip/layer is writable.
+            const Word next = *bl.Texel(0, 1, 0, 0);
+            peer = b;
+            peer[next] = 999;
+            record(std::span{peer}.subspan(bl.words), next, true);
+            assert(bv.AcceptOutput(peer));
+            assert(a[*al.Texel(1, 1, 0, 1)] == 999);
+        }
+        auto invalid = b;
+        record(std::span{invalid}.subspan(bl.words), 0, true);
+        assert(!bv.AcceptOutput(invalid));
+    }
+}
+
 static void CheckConvertedCrossStageImages() {
     using K=ResourceKind;
     using View=R::DrawResourceAccesses::ImageView;
@@ -1139,6 +1222,7 @@ int main() {
     CheckCrossStageAccessDomains();
     CheckCrossStageImageSubresources();
     CheckOverlappingImagePublication();
+    CheckImageOrderingTrace();
     CheckInstructionImageAliasOutput();
     CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();

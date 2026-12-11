@@ -2473,6 +2473,85 @@ static unsigned TestImageWrites(Device& device, Vulkan::VirtualWaveReference& vm
     return 1;
 }
 
+static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    constexpr Word count = 18, invocations = 64;
+    const Word gw = Gpu::GroupWords(invocations, 0);
+    unsigned checks = 0;
+    for (Word mode = 0; mode < 4; ++mode) {
+        const std::array<Gpu::RawBinding, 3> bindings{{
+            {{1, 2, 3, 4}, 0, count, 0, ResourceKind::ImageWriteLow},
+            {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageWriteHigh},
+            {{}, count, DrawTraceWords, 0, ResourceKind::DrawBufferTrace, false, true},
+        }};
+        std::array<std::vector<Word>, 2> cpu_storage, gpu_storage;
+        R::DrawExactCoherence cpu_domain, gpu_domain;
+        const auto key = R::DrawExactCoherence::Image(bindings[0], bindings[1]);
+        for (Word stage = 0; stage < 2; ++stage) {
+            cpu_storage[stage].resize(count + DrawTraceWords);
+            cpu_storage[stage][0] = cpu_storage[stage][1] = 2;
+            gpu_storage[stage] = cpu_storage[stage];
+            assert(cpu_domain.Register(key, std::span{cpu_storage[stage]}.first(count), true, 2));
+            assert(gpu_domain.Register(key, std::span{gpu_storage[stage]}.first(count), true, 2));
+        }
+        cpu_domain.Seal();
+        gpu_domain.Seal();
+        const auto run = [&](Word stage, bool writes, Word x, bool admitted) {
+            WorkgroupState cpu(invocations, 0), gpu(invocations, 0);
+            for (auto* group : {&cpu, &gpu}) {
+                auto& wave = group->Waves()[0];
+                wave.exec = LaneBit(32);
+                for (Word k = 0; k < 8; ++k) wave.SetScalar(k, k + 1);
+                wave.SetVector(0, 32, x);
+                wave.SetVector(1, 32, 0);
+                wave.SetVector(2, 32, 42 + stage);
+            }
+            const Instruction code[] = {
+                {writes ? Op::ImageStore2D : Op::ImageLoad2D, 2, 0, 0, 1},
+                {Op::Halt},
+            };
+            R::ReadOnlyBufferSet cv{bindings, cpu_storage[stage], cpu_storage[stage],
+                                    {}, nullptr, &cpu_domain};
+            R::ReadOnlyBufferSet gv{bindings, gpu_storage[stage], gpu_storage[stage],
+                                    {}, nullptr, &gpu_domain};
+            auto actual_cpu = cpu_storage[stage];
+            std::vector<RawBufferView> views;
+            for (const auto& binding : bindings)
+                views.push_back({binding.descriptor,
+                    std::span{actual_cpu}.subspan(binding.first, binding.count),
+                    binding.sgpr, binding.kind});
+            const auto status = cpu.Run(code, 4, views);
+            assert(status == Status::Halted);
+            assert(actual_cpu[count] == 1 && actual_cpu[count + 1] == 0 &&
+                   actual_cpu[count + 2] == DrawTraceImageTag &&
+                   actual_cpu[count + 3] == 2 + x * 4 &&
+                   actual_cpu[count + 4] == (writes ? DrawTraceExclusive : DrawTraceRead));
+            auto packed = Gpu::PackWorkgroup(invocations, gpu, Status::Advanced);
+            assert(Gpu::AppendRawBuffers(packed, bindings, gv.storage));
+            Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            device.Execute(vm, {Gpu::AbiVersion, 1, invocations, 0, Word(std::size(code)),
+                                4, Word(gv.storage.size()), 0, Word(bindings.size()), 0});
+            const auto expected = Gpu::PackWorkgroup(invocations, cpu, status);
+            assert(std::equal(expected.begin(), expected.end(), state.mapped));
+            const auto actual_gpu = std::span{state.mapped + gw + 3 * Gpu::RawBufferHeader,
+                                               actual_cpu.size()};
+            assert(std::ranges::equal(actual_cpu, actual_gpu));
+            const auto before_cpu = cpu_storage, before_gpu = gpu_storage;
+            assert(cv.AcceptOutput(actual_cpu) == admitted);
+            assert(gv.AcceptOutput(actual_gpu) == admitted);
+            assert(cpu_storage == gpu_storage);
+            if (!admitted)
+                assert(cpu_storage == before_cpu && gpu_storage == before_gpu);
+            assert(cpu_storage[stage][count] == 0);
+            ++checks;
+        };
+        run(0, mode != 1 && mode != 2, 0, true);
+        run(1, mode != 2 && mode != 3, mode == 0 ? 1u : 0u, mode == 0 || mode == 2);
+    }
+    return checks;
+}
+
 static unsigned TestIndependentImageViews(Device& device, Vulkan::VirtualWaveReference& vm) {
     using K = ResourceKind;
     using Layout = ImageSnapshotLayout;
@@ -7701,6 +7780,7 @@ int main(int argc, char** argv) {
     TestEqaaMerger(device, gpu_merger);
     TestIntegerMerger(device, gpu_merger);
     TestImageWrites(device, vm);
+    checks += TestGraphicsImageOrderingTrace(device, vm);
     TestFormattedBufferStores(device, vm);
     TestBoundedImageAtomics(device, vm);
     unsigned checks = TestIndependentImageViews(device, vm);
