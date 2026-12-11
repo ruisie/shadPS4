@@ -3,6 +3,7 @@
 #pragma once
 
 #include <unordered_map>
+#include <map>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -231,6 +232,8 @@ public:
         AccessHistory local;
         for (Word i = 0; i < trace[0]; ++i) {
             const Word at = 1 + i * DrawTraceRecordWords;
+            if (trace[at + 1] == DrawTraceImageTag)
+                continue;
             const Address address = trace[at] | (Address{trace[at + 1]} << 32);
             const Word bytes = trace[at + 2], access = trace[at + 3];
             if (!bytes || bytes > 64 || !access || access > DrawTraceMaxClass ||
@@ -387,7 +390,118 @@ public:
         return true;
     }
 
-    void Seal() { sealed = true; }
+    void Seal() {
+        image_history.resize(mappings.size());
+        sealed = true;
+    }
+
+    // Map each trace record onto all overlapping writable physical
+    // views. Canonical word offsets describe whole texels even when the
+    // formats partition the same physical bits differently.
+    struct ImageAccess {
+        std::size_t mapping{};
+        Word first{}, end{};
+        bool writes{};
+    };
+    using ImageAccesses = std::vector<ImageAccess>;
+
+    std::optional<ImageAccesses> PrepareImageTrace(
+        std::span<const Word> trace, std::span<const Gpu::RawBinding> bindings,
+        std::span<const Word> storage) const {
+        using namespace Virtual;
+        if (!sealed || trace.size() != DrawTraceWords || trace[0] > DrawTraceCapacity)
+            return std::nullopt;
+        ImageAccesses local;
+        for (Word record = 0; record < trace[0]; ++record) {
+            const Word at = 1 + record * DrawTraceRecordWords;
+            if (trace[at + 1] != DrawTraceImageTag)
+                continue;
+            const Word index = trace[at], offset = trace[at + 2], access = trace[at + 3];
+            if (index >= bindings.size() || bindings.size() - index < 2 ||
+                (access != DrawTraceRead && access != DrawTraceExclusive))
+                return std::nullopt;
+            const auto& low = bindings[index];
+            const auto& high = bindings[index + 1];
+            const bool writes = access == DrawTraceExclusive;
+            const bool whole = offset == DrawTraceWholeImage;
+            if ((low.kind != ResourceKind::ImageLow && low.kind != ResourceKind::ImageWriteLow) ||
+                (writes && (whole || low.kind != ResourceKind::ImageWriteLow)) ||
+                low.first > storage.size() || low.count > storage.size() - low.first ||
+                low.first != high.first || low.count != high.count)
+                return std::nullopt;
+            const auto key = Image(low, high);
+            const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
+                return m.key == key && m.words.data() == storage.data() + low.first &&
+                       m.words.size() == low.count;
+            });
+            // The adapter registers all raw image aliases. Converted
+            // read-only samples are isolated from writers at capture.
+            if (source == mappings.end()) {
+                if (low.kind == ResourceKind::ImageWriteLow)
+                    return std::nullopt;
+                continue;
+            }
+            if (writes && !source->writable)
+                return std::nullopt;
+            const Word first = whole ? source->header : offset;
+            const Word end = whole ? low.count : offset + 4;
+            if (first < source->header || first > low.count || end < first ||
+                end > low.count || (first - source->header) % 4)
+                return std::nullopt;
+            for (std::size_t i = 0; i < mappings.size(); ++i) {
+                const auto& target = mappings[i];
+                if (!target.writable || target.key.kind != Kind::Image)
+                    continue;
+                if (source->key == target.key) {
+                    local.push_back({i, first, end, writes});
+                } else if (source->view && target.view &&
+                           source->view->backing == target.view->backing) {
+                    if (!source->flat->VisitOverlap(*target.flat, [&](auto a, auto b) {
+                            const Word begin = std::max(first, a.first);
+                            const Word limit = std::min(end, a.first + a.count);
+                            if (begin < limit)
+                                local.push_back({i, b.first + begin - a.first,
+                                                 b.first + limit - a.first, writes});
+                            return true;
+                        }))
+                        return std::nullopt;
+                }
+            }
+        }
+        // Check the entire invocation before publishing any resource.
+        for (const auto& access : local) {
+            const auto& intervals = image_history[access.mapping];
+            auto it = intervals.lower_bound(access.first);
+            if (it != intervals.begin())
+                --it;
+            for (; it != intervals.end() && it->first < access.end; ++it)
+                if (it->second.end > access.first && (access.writes || it->second.writes))
+                    return std::nullopt;
+        }
+        return local;
+    }
+
+    void CommitImageTrace(const ImageAccesses& local) const {
+        for (auto access : local) {
+            auto& intervals = image_history[access.mapping];
+            auto it = intervals.lower_bound(access.first);
+            if (it != intervals.begin())
+                --it;
+            while (it != intervals.end() && it->first <= access.end) {
+                const bool overlap = it->first < access.end && it->second.end > access.first;
+                const bool adjacent = it->first == access.end || it->second.end == access.first;
+                if (!overlap && !(adjacent && it->second.writes == access.writes)) {
+                    ++it;
+                    continue;
+                }
+                access.first = std::min(access.first, it->first);
+                access.end = std::max(access.end, it->second.end);
+                access.writes |= it->second.writes;
+                it = intervals.erase(it);
+            }
+            intervals.emplace(access.first, ImageInterval{access.end, access.writes});
+        }
+    }
 
     // Every independently replayed graphics workgroup owns a distinct
     // access epoch. Scratch and canonical snapshots share this allocator.
@@ -469,7 +583,9 @@ private:
         std::optional<ImageView> view;
         std::optional<FlatSnapshot> flat;
     };
+    struct ImageInterval { Word end; bool writes; };
     std::vector<Mapping> mappings;
+    mutable std::vector<std::map<Word, ImageInterval>> image_history;
     bool sealed{};
     mutable Word next_gds_group{1};
 };
@@ -927,16 +1043,36 @@ struct ReadOnlyBufferSet {
         if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
             return false;
         std::optional<DrawBufferCoherence::AccessHistory> trace_history;
-        if (coherence) {
+        std::optional<DrawExactCoherence::ImageAccesses> image_trace_history;
+        if (coherence || exact_coherence) {
             for (const auto* surface : surfaces) {
-                if (surface->kind == Virtual::ResourceKind::DrawBufferTrace) {
-                    if (storage[surface->first] != 0)
+                if (surface->kind != Virtual::ResourceKind::DrawBufferTrace)
+                    continue;
+                if (storage[surface->first] != 0)
+                    return false;
+                const auto trace = actual.subspan(surface->first, surface->count);
+                if (trace[0] > Virtual::DrawTraceCapacity)
+                    return false;
+                for (Word i = 0; i < trace[0]; ++i) {
+                    const bool image_record = trace[2 + i * Virtual::DrawTraceRecordWords] ==
+                                              Virtual::DrawTraceImageTag;
+                    if (image_record ? !exact_coherence : !coherence)
                         return false;
-                    trace_history = coherence->PrepareTrace(
-                        actual.subspan(surface->first, surface->count));
+                }
+                if (coherence) {
+                    trace_history = coherence->PrepareTrace(trace);
                     if (!trace_history)
                         return false;
                 }
+                if (exact_coherence) {
+                    image_trace_history = exact_coherence->PrepareImageTrace(trace, bindings, storage);
+                    if (!image_trace_history)
+                        return false;
+                }
+            }
+        }
+        if (coherence) {
+            for (const auto* surface : surfaces) {
                 if (surface->kind == Virtual::ResourceKind::Buffer && surface->draw_write &&
                     !coherence->CanPublish(BufferBase(*surface),
                                            storage.subspan(surface->first, surface->count)))
@@ -969,11 +1105,13 @@ struct ReadOnlyBufferSet {
         }
         if (trace_history)
             coherence->CommitTrace(*trace_history);
+        if (image_trace_history)
+            exact_coherence->CommitImageTrace(*image_trace_history);
         for (const auto* surface : surfaces) {
             if (draw_write(*surface)) {
                 const Word prefix = header(*surface);
                 const auto words = actual.subspan(surface->first + prefix, StorageWords(*surface) - prefix);
-                if (coherence && surface->kind == Virtual::ResourceKind::DrawBufferTrace) {
+                if ((coherence || exact_coherence) && surface->kind == Virtual::ResourceKind::DrawBufferTrace) {
                     // Scratch traces are copied back below; canonical
                     // traces are consumed once and cleared for the next wave.
                     std::ranges::fill(resource_updates.subspan(surface->first, surface->count), 0u);

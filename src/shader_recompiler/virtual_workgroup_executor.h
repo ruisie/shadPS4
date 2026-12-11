@@ -438,17 +438,15 @@ inline constexpr Word DrawTraceWords = 1 + DrawTraceCapacity * DrawTraceRecordWo
 inline constexpr Word DrawTraceRead = 1;
 inline constexpr Word DrawTraceExclusive = 2;
 inline constexpr Word DrawTraceMaxClass = 18;
+inline constexpr Word DrawTraceImageTag = 0x80000000u;
+inline constexpr Word DrawTraceWholeImage = ~Word{0};
 
 constexpr Word DrawTraceAtomicClass(AtomicFunction fn, Word width, bool returning) {
     const Word reduction = returning ? 0u : IntegerReductionClass(fn, width);
     return reduction ? reduction + DrawTraceExclusive : DrawTraceExclusive;
 }
 
-template <typename Address>
-Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
-                             const std::array<Word, 4>& descriptor,
-                             std::span<const Address> offsets, Mask active,
-                             Word scale, Word bytes, Word access) {
+inline std::optional<std::span<Word>> FindDrawTrace(std::span<RawBufferView> buffers) {
     RawBufferView* trace = nullptr;
     for (auto& binding : buffers) {
         if (binding.kind != ResourceKind::DrawBufferTrace)
@@ -456,20 +454,33 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
         if (trace || binding.data.size() != DrawTraceWords || binding.sgpr ||
             binding.descriptor != std::array<Word, 4>{} || binding.read_only ||
             binding.scalar_readable || binding.image_alias)
-            return Status::InvalidProgram;
+            return std::nullopt;
         trace = &binding;
     }
     if (!trace)
-        return Status::Advanced;
+        return std::span<Word>{};
     const auto x = reinterpret_cast<std::uintptr_t>(trace->data.data());
     for (const auto& other : buffers) {
         if (&other == trace || other.data.empty())
             continue;
         const auto y = reinterpret_cast<std::uintptr_t>(other.data.data());
         if (x <= y ? y - x < trace->data.size_bytes() : x - y < other.data.size_bytes())
-            return Status::InvalidProgram;
+            return std::nullopt;
     }
-    auto data = trace->data;
+    return trace->data;
+}
+
+template <typename Address>
+Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
+                             const std::array<Word, 4>& descriptor,
+                             std::span<const Address> offsets, Mask active,
+                             Word scale, Word bytes, Word access) {
+    const auto trace = FindDrawTrace(buffers);
+    if (!trace)
+        return Status::InvalidProgram;
+    if (trace->empty())
+        return Status::Advanced;
+    auto data = *trace;
     Word cursor = data[0];
     if (cursor > DrawTraceCapacity || std::popcount(active) > DrawTraceCapacity - cursor ||
         !bytes || bytes > 64 || !access || access > DrawTraceMaxClass)
@@ -492,6 +503,41 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
         data[at + 2] = bytes;
         data[at + 3] = access;
     }
+    data[0] = cursor;
+    return Status::Advanced;
+}
+
+// Image records share the bounded invocation trace. They name the
+// validated low descriptor table entry and a view-relative texel offset.
+// Sampled reads conservatively cover the complete view.
+inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word binding,
+                                   std::span<const Word> offsets, Mask active,
+                                   bool whole_view, bool writes) {
+    const auto trace = FindDrawTrace(resources);
+    if (!trace)
+        return Status::InvalidProgram;
+    if (trace->empty())
+        return Status::Advanced;
+    if (binding >= resources.size() || (whole_view && writes))
+        return Status::InvalidProgram;
+    auto data = *trace;
+    Word cursor = data[0];
+    const Word entries = whole_view ? 1u : static_cast<Word>(std::popcount(active));
+    if (cursor > DrawTraceCapacity || entries > DrawTraceCapacity - cursor)
+        return Status::InvalidProgram;
+    const auto record = [&](Word offset) {
+        const Word at = 1 + cursor++ * DrawTraceRecordWords;
+        data[at] = binding;
+        data[at + 1] = DrawTraceImageTag;
+        data[at + 2] = offset;
+        data[at + 3] = writes ? DrawTraceExclusive : DrawTraceRead;
+    };
+    if (whole_view)
+        record(DrawTraceWholeImage);
+    else
+        for (Word lane = 0; lane < offsets.size(); ++lane)
+            if (active & LaneBit(lane))
+                record(offsets[lane]);
     data[0] = cursor;
     return Status::Advanced;
 }
@@ -1824,7 +1870,7 @@ private:
 
     static std::span<Word> FindImageStorage(std::span<RawBufferView> resources,
                                             const WaveState& wave, Word sgpr, bool writable,
-                                            bool* image_alias = nullptr) {
+                                            bool* image_alias = nullptr, Word* binding_index = nullptr) {
         std::span<Word> data;
         bool coherent = false;
         for (std::size_t i = 0; i + 1 < resources.size(); ++i) {
@@ -1846,6 +1892,8 @@ private:
                 return {};
             data = lo.data;
             coherent = lo.image_alias;
+            if (binding_index)
+                *binding_index = static_cast<Word>(i);
         }
         if (image_alias)
             *image_alias = coherent;
@@ -1954,7 +2002,8 @@ private:
                 return Status::UndefinedInput;
         }
         bool image_alias = false;
-        auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias);
+        Word binding_index = 0;
+        auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias, &binding_index);
         const auto format = StorageImageFormat::Decode(wave.sgpr[inst.b + 1]);
         const auto packed_transfer = packed ?
             PackedImageTransfer::Describe(wave.sgpr[inst.b + 1], wave.sgpr[inst.b + 3]) :
@@ -2072,6 +2121,9 @@ private:
                 publications.push_back(std::move(pub));
             }
         }
+        const auto recorded = RecordDrawImageTrace(resources, binding_index, offsets, active, false, true);
+        if (recorded != Status::Advanced)
+            return recorded;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -2168,7 +2220,8 @@ private:
             if (!wave.scalar_defined[inst.b + k])
                 return Status::UndefinedInput;
         }
-        const auto data = FindImageStorage(resources, wave, inst.b, false);
+        Word binding_index = 0;
+        const auto data = FindImageStorage(resources, wave, inst.b, false, nullptr, &binding_index);
         const auto layout = ImageSnapshotLayout::Decode(data);
         if (!layout)
             return Status::MemoryFault;
@@ -2257,6 +2310,7 @@ private:
         const bool select_texel_filter = linear_mag != linear_min && !min_lod && max_lod != 0;
         const bool needs_implicit_lod =
             implicit_lod && (lod_query || (levels > 1 && mip_filter) || select_texel_filter);
+        std::array<Word, Width> trace_offsets{};
         std::array<std::array<Word, 4>, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
@@ -2286,6 +2340,7 @@ private:
                 if (x >= width || y >= height || z >= depth_at(mip))
                     return Status::MemoryFault;
                 const auto at = start + ((Mask{z} * height + y) * width + x) * 4;
+                trace_offsets[lane] = static_cast<Word>(at);
                 if (packed) {
                     const auto result = packed_transfer->Load(data.subspan(at, 4), packed_signed);
                     if (!result)
@@ -2506,6 +2561,12 @@ private:
                     return Status::UndefinedInput;
                 values[lane][component] = *result;
             }
+        }
+        if (!query && !lod_query) {
+            const auto recorded = RecordDrawImageTrace(resources, binding_index, trace_offsets,
+                                                        active, sampled, false);
+            if (recorded != Status::Advanced)
+                return recorded;
         }
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
