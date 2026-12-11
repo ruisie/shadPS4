@@ -681,3 +681,33 @@ The graphics admission remains experimental.
   remain separate.
 - No build, SPIR-V validation, differential execution or game testing
   has been performed for these changes.
+
+## December 11 graphics memory-order admission (wave ABI 160; verification pending)
+
+- ABI 158 classifies non-returning integer GDS atomics by reduction family
+  and operand width. Modular add/sub share one family. The draw ownership
+  ledger permits same-address cross-group reductions only with matching
+  certificates; ordinary stores, returning atomics, mixed widths and
+  incompatible operations keep conservative ownership. A single shader
+  stage no longer bypasses this admission.
+- ABI 159 adds an invocation-private physical buffer access trace, including
+  scalar-buffer reads, ordinary and formatted vector transfers, subword
+  accesses and atomics. The renderer validates all accesses to writable
+  physical dwords before publication. Disjoint accesses, read/read and
+  matching non-returning integer reductions are admitted. Scratch stages
+  carry the trace to canonical publication without granting extra access.
+- ABI 160 adds image records to the same trace. Raw accesses identify an
+  actual view-relative texel; sampled reads conservatively identify the
+  whole view. Resource-info and LOD queries do not read image contents.
+  Exact snapshots and overlapping physical mip/layer/format aliases share
+  hazard history. Image atomic operations remain exclusive. Converted
+  sampled resources still rely on isolation at capture.
+- Each invocation has a bounded 4096-record trace. Exhaustion fails closed.
+  Buffer history tracks complete dwords and image history complete texels,
+  not individual bytes/components. It does not establish ordering among
+  multiple logical waves within a single workgroup, guest invocation
+  topology, arbitrary cross-group synchronization, or hardware scheduling.
+- The graphics replay remains experimental and order-sensitive overlaps
+  are rejected, rather than executed under invented PS4 ordering.
+  No build, shader compiler/SPIR-V validation, CPU/Vulkan differential
+  execution, game test or hardware comparison has been run for this batch.

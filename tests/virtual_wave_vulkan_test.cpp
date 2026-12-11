@@ -7780,10 +7780,10 @@ int main(int argc, char** argv) {
     TestEqaaMerger(device, gpu_merger);
     TestIntegerMerger(device, gpu_merger);
     TestImageWrites(device, vm);
-    checks += TestGraphicsImageOrderingTrace(device, vm);
     TestFormattedBufferStores(device, vm);
     TestBoundedImageAtomics(device, vm);
     unsigned checks = TestIndependentImageViews(device, vm);
+    checks += TestGraphicsImageOrderingTrace(device, vm);
     checks += TestStorageImageDimensions(device, vm);
     checks += TestCoherentImageAliases(device, vm);
     checks += TestFormattedStorageImageWrites(device, vm);

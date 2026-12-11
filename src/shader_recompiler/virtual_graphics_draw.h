@@ -1259,7 +1259,8 @@ inline LocalMemoryAccess FragmentLocalMemory(const FragmentStage& stage) {
 // Several graphics stages may share GDS only when their visible effects
 // are invariant under interleaving. Different integer reductions generally
 // do not commute (e.g. MIN followed by ADD), so all participating stages
-// must use the same reduction and width. No result may feed shader control
+// must use the same width-qualified reduction family. Add and Sub share
+// the modular translation family. No result may feed shader control
 // flow or addressing, and no ordinary GDS read may observe intermediate data.
 class DrawGdsReduction {
 public:
