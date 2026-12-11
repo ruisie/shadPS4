@@ -3047,10 +3047,10 @@ TEST(VirtualGcn, DecodesPairedGdsTransfersWithIndependentOffsets) {
         ASSERT_TRUE(lds_program);
         EXPECT_FALSE(lds_program.uses_gds);
         EXPECT_EQ(lds_program.code[0].op, Op::LdsTransfer);
-        // Equal-offset stores require an ordering contract. Duplicate reads
-        // remain well-defined and return two copies of the same element.
+        // Equal offsets degenerate to a single hardware access. The
+        // second destination's guest semantics are not yet certified.
         decoded[0].control.ds.offset1 = decoded[0].control.ds.offset0;
-        EXPECT_EQ(bool(CompileVirtualProgram(decoded)), !test.store);
+        EXPECT_FALSE(CompileVirtualProgram(decoded));
         decoded[0].control.ds.offset1 = 3;
         if (test.store) {
             decoded[0].src[2].code = VectorRegisters;
@@ -3058,5 +3058,54 @@ TEST(VirtualGcn, DecodesPairedGdsTransfersWithIndependentOffsets) {
             decoded[0].dst[0].code = VectorRegisters - 1;
         }
         EXPECT_FALSE(CompileVirtualProgram(decoded));
+    }
+}
+
+TEST(VirtualGcn, DecodesExtendedAndNarrowGdsTransfers) {
+    using namespace Shader::Gcn;
+    struct Case { Word encoding; Opcode opcode; bool store; Word control; };
+    const Case cases[] = {
+        {29, Opcode::DS_WRITE_B8, true, GdsNarrowControl(false, false)},
+        {30, Opcode::DS_WRITE_B16, true, GdsNarrowControl(true, false)},
+        {57, Opcode::DS_READ_I8, false, GdsNarrowControl(false, true)},
+        {58, Opcode::DS_READ_U8, false, GdsNarrowControl(false, false)},
+        {59, Opcode::DS_READ_I16, false, GdsNarrowControl(true, true)},
+        {60, Opcode::DS_READ_U16, false, GdsNarrowControl(true, false)},
+        {222, Opcode::DS_WRITE_B96, true, GdsWideControl(3)},
+        {223, Opcode::DS_WRITE_B128, true, GdsWideControl(4)},
+        {254, Opcode::DS_READ_B96, false, GdsWideControl(3)},
+        {255, Opcode::DS_READ_B128, false, GdsWideControl(4)},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.encoding);
+        GcnInst ds{};
+        ds.opcode = test.opcode;
+        ds.encoding = InstEncoding::DS;
+        ds.length = 8;
+        ds.control.ds.gds = true;
+        ds.control.ds.offset0 = 16;
+        ds.control.ds.size = test.control & GdsWideTransfer ?
+            (test.control & GdsWide128 ? 16 : 12) :
+            (test.control & GdsNarrow16 ? 2 : 1);
+        ds.src[0].field = OperandField::VectorGPR;
+        ds.src[0].code = 2;
+        ds.src[1].field = OperandField::VectorGPR;
+        ds.src[1].code = 4;
+        ds.dst[0].field = OperandField::VectorGPR;
+        ds.dst[0].code = 12;
+        GcnInst end{};
+        end.opcode = Opcode::S_ENDPGM;
+        end.length = 4;
+        const auto program = CompileVirtualProgram(std::array{ds, end});
+        ASSERT_TRUE(program);
+        ASSERT_EQ(program.code.size(), 2u);
+        EXPECT_TRUE(program.uses_gds);
+        EXPECT_EQ(program.writes_gds, test.store);
+        EXPECT_EQ(program.code[0].op, Op::GdsAccess32);
+        EXPECT_EQ(program.code[0].a, 2u);
+        EXPECT_EQ(program.code[0].b, test.store ? 4u : 0u);
+        EXPECT_EQ(program.code[0].dst, test.store ? 0u : 12u);
+        EXPECT_EQ(program.code[0].imm, Mask{16u | (test.store ? GdsWrite : 0u)} |
+                  (Mask{test.control} << 32));
     }
 }
