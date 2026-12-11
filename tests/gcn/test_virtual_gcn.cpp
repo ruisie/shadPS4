@@ -1823,9 +1823,19 @@ TEST(VirtualGcn, LowersRelativeLdsSourceTwoInstructions) {
                        (Word(test.fn)<<LdsSource2FunctionShift));
             EXPECT_FALSE(compiled.uses_gds);
             source[0].control.ds.gds=true;
+            const auto gds = CompileVirtualProgram(source);
+            ASSERT_TRUE(gds);
+            EXPECT_TRUE(gds.uses_gds && gds.writes_gds);
+            ASSERT_EQ(gds.code.size(),2u);
+            EXPECT_EQ(gds.code[0].op,test.wide?Op::GdsAccess64:Op::GdsAccess32);
+            EXPECT_EQ(gds.code[0].a,compiled.code[0].a);
+            EXPECT_EQ(gds.code[0].dst,0u);
+            EXPECT_EQ(gds.code[0].b,0u);
+            EXPECT_EQ(gds.code[0].imm, Mask{offset|GdsWrite} |
+                      (Mask{GdsSource2Control(test.fn)}<<32));
+            source[0].control.ds.offset1|=128u;
             EXPECT_FALSE(CompileVirtualProgram(source));
             source[0].control.ds.gds=false;
-            source[0].control.ds.offset1|=128u;
             EXPECT_FALSE(CompileVirtualProgram(source));
         }
     }
