@@ -678,7 +678,7 @@ void Translator::S_CMPK(ConditionOp cond, bool is_signed, const GcnInst& inst) {
 }
 
 void Translator::S_ADDK_I32(const GcnInst& inst) {
-    const s32 simm16 = inst.control.sopk.simm;
+    const s32 simm16 = static_cast<s16>(inst.control.sopk.simm);
     const IR::U32 src0{GetSrc(inst.dst[0])};
     const IR::U32 src1{ir.Imm32(simm16)};
     const IR::U32 result{ir.IAdd(src0, src1)};
@@ -692,7 +692,7 @@ void Translator::S_ADDK_I32(const GcnInst& inst) {
 }
 
 void Translator::S_MULK_I32(const GcnInst& inst) {
-    const s32 simm16 = inst.control.sopk.simm;
+    const s32 simm16 = static_cast<s16>(inst.control.sopk.simm);
     SetDst(inst.dst[0], ir.IMul(GetSrc(inst.dst[0]), ir.Imm32(simm16)));
 }
 
