@@ -1773,3 +1773,148 @@ TEST(NativeShaderAdmission, F64RoundingRequiresHostFloat64) {
         }
     }
 }
+
+TEST_F(GcnTest, packed_byte_alu_matches_independent_byte_calculation) {
+    auto runner = gcn_test::Runner::instance().value();
+    constexpr OpcodeVOP3 opcodes[] = {
+        OpcodeVOP3::V_SAD_U8, OpcodeVOP3::V_SAD_U16, OpcodeVOP3::V_SAD_HI_U8,
+        OpcodeVOP3::V_MSAD_U8, OpcodeVOP3::V_LERP_U8,
+    };
+    const std::array inputs{
+        std::array{0x12345678u, 0x90ab00cdu, 0x01000101u, 0u},
+        std::array{0xffffffffu, 0u, 0xffffffffu, 0u},
+        std::array{0u, 0xffffffffu, 0xfffffff0u, 0u},
+        std::array{0x00ff007fu, 0x01010180u, 0x01000100u, 0u},
+    };
+    for (auto opcode : opcodes) {
+        SCOPED_TRACE(static_cast<u32>(opcode));
+        const auto inst = VOP3A(opcode, VOperand8::V0, SOperand9::V0,
+                                SOperand9::V1, SOperand9::V2).Get();
+        const auto spirv = TranslateToSpirv(inst);
+        for (const auto& input : inputs) {
+            const u32 width = opcode == OpcodeVOP3::V_SAD_U16 ? 16 : 8;
+            const u32 field_mask = (1u << width) - 1;
+            const bool lerp = opcode == OpcodeVOP3::V_LERP_U8;
+            u32 expected = 0;
+            for (u32 shift = 0; shift < 32; shift += width) {
+                const u32 a = (input[0] >> shift) & field_mask;
+                const u32 b = (input[1] >> shift) & field_mask;
+                if (lerp) {
+                    expected |= ((a + b + ((input[2] >> shift) & 1u)) / 2) << shift;
+                } else if (opcode != OpcodeVOP3::V_MSAD_U8 || b != 0) {
+                    expected += a >= b ? a - b : b - a;
+                }
+            }
+            if (!lerp) {
+                expected = input[2] + (opcode == OpcodeVOP3::V_SAD_HI_U8 ?
+                                           expected << 16 : expected);
+            }
+            EXPECT_EQ(runner->run<u32>(spirv, input), expected);
+        }
+    }
+}
+
+TEST_F(GcnTest, quad_sad_stages_overlapping_outputs_and_wraps_each_field) {
+    auto runner = gcn_test::Runner::instance().value();
+    constexpr OpcodeVOP3 opcodes[] = {
+        OpcodeVOP3::V_QSAD_PK_U16_U8, OpcodeVOP3::V_MQSAD_PK_U16_U8,
+        OpcodeVOP3::V_MQSAD_U32_U8,
+    };
+    const std::array inputs{
+        std::array{0x04030201u, 0x08070605u, 0x00100600u, 0xfffffffeu},
+        std::array{0xffffffffu, 0xffffffffu, 0u, 0xffff0001u},
+        std::array{0u, 0u, 0xffffffffu, 0xfffefdfcu},
+    };
+    for (const auto opcode : opcodes) {
+        const bool wide = opcode == OpcodeVOP3::V_MQSAD_U32_U8;
+        const bool masked = opcode != OpcodeVOP3::V_QSAD_PK_U16_U8;
+        const u32 words = wide ? 4 : 2;
+        for (u32 word = 0; word < words; ++word) {
+            const auto alu = VOP3A(opcode, VOperand8::V0, SOperand9::V0, SOperand9::V2,
+                                   SOperand9::V4).Get();
+            const auto spirv = TranslateToSpirv(std::array<u64, 6>{
+                VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V4, SOperand9::V3).Get(),
+                VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V5, SOperand9::V3).Get(),
+                VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V6, SOperand9::V3).Get(),
+                VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V7, SOperand9::V3).Get(),
+                alu,
+                VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0,
+                     static_cast<SOperand9>(256u + word)).Get(),
+            });
+            for (const auto& input : inputs) {
+                std::array<u32, 4> expected{};
+                for (u32 window = 0; window < 4; ++window) {
+                    u32 difference = 0;
+                    for (u32 byte = 0; byte < 4; ++byte) {
+                        const u32 ref_index = window + byte;
+                        const u32 a = (input[ref_index / 4] >> ((ref_index % 4) * 8)) & 255u;
+                        const u32 b = (input[2] >> (byte * 8)) & 255u;
+                        if (!masked || b) {
+                            difference += a >= b ? a - b : b - a;
+                        }
+                    }
+                    if (wide) {
+                        expected[window] = input[3] + difference;
+                    } else {
+                        const u32 shift = 16 * (window % 2);
+                        const u32 prior = (input[3] >> shift) & 65535u;
+                        expected[window / 2] |= ((prior + difference) & 65535u) << shift;
+                    }
+                }
+                SCOPED_TRACE(static_cast<u32>(opcode));
+                SCOPED_TRACE(word);
+                EXPECT_EQ(runner->run<u32>(spirv, input), expected[word]);
+            }
+        }
+    }
+}
+
+TEST_F(GcnTest, scalar_negative_sopk_add_and_multiply) {
+    auto runner = gcn_test::Runner::instance().value();
+    for (const auto opcode : {OpcodeSOPK::S_ADDK_I32, OpcodeSOPK::S_MULK_I32}) {
+        const auto spirv = TranslateToSpirv(std::array<u64, 2>{
+            SOPK(opcode, SOperand7::S0, 0xffffu).Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        });
+        for (u32 input : {0u, 1u, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+            const u32 expected = opcode == OpcodeSOPK::S_ADDK_I32 ? input - 1u : 0u - input;
+            EXPECT_EQ(runner->run<u32>(spirv, std::array{input, 0u, 0u, 0u}), expected);
+        }
+    }
+    const auto overflow = TranslateToSpirv(std::array<u64, 3>{
+        SOPK(OpcodeSOPK::S_ADDK_I32, SOperand7::S0, 0xffffu).Get(),
+        SOP2(OpcodeSOP2::S_CSELECT_B32, SOperand7::S0, SOperand8::Const1,
+             SOperand8::Const0).Get(),
+        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+    });
+    EXPECT_EQ(runner->run<u32>(overflow, std::array{0x80000000u, 0u, 0u, 0u}), 1u);
+    EXPECT_EQ(runner->run<u32>(overflow, std::array{0x7fffffffu, 0u, 0u, 0u}), 0u);
+}
+
+TEST(NativeShaderAdmission, UnknownHardwareRegisterDoesNotAbortTranslation) {
+    using namespace Shader;
+    for (const u32 selector : {4u | (13u << 6) | (1u << 11), 1u, 4u | (15u << 6)}) {
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime.props.num_allocated_vgprs = 16;
+        runtime.hw.cs.workgroup_size = {1, 1, 1};
+        Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.EmitPrologue(block);
+        const u32 raw[] = {
+            static_cast<u32>(SOPK(OpcodeSOPK::S_GETREG_B32, SOperand7::S0,
+                                   static_cast<u16>(selector)).Get()),
+        };
+        Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+        Gcn::GcnDecodeContext decoder;
+        translator.TranslateInstruction(decoder.decodeInstruction(slice));
+        const bool valid = selector == (4u | (13u << 6) | (1u << 11));
+        EXPECT_EQ(info.translation_failed, !valid);
+        EXPECT_EQ(info.requires_virtual_execution, !valid);
+    }
+}
