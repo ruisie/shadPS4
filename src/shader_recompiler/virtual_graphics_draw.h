@@ -344,6 +344,14 @@ public:
 
     void Seal() { sealed = true; }
 
+    // Every independently replayed graphics workgroup owns a distinct
+    // access epoch. Scratch and canonical snapshots share this allocator.
+    std::optional<Word> AllocateGdsGroup() const {
+        if (!sealed || next_gds_group > Virtual::GdsOwnerMask)
+            return std::nullopt;
+        return next_gds_group++;
+    }
+
     bool CanPublish(const Key& key, std::span<const Word> local, Word header) const {
         return sealed && std::ranges::any_of(mappings, [&](const auto& m) {
             return m.key == key && m.writable && m.header == header &&
@@ -418,6 +426,7 @@ private:
     };
     std::vector<Mapping> mappings;
     bool sealed{};
+    mutable Word next_gds_group{1};
 };
 
 enum class Topology { TriangleList, TriangleStrip, TriangleFan, PointList, LineList, LineStrip };
@@ -628,6 +637,26 @@ struct ReadOnlyBufferSet {
     std::optional<Word> capture_context;
     const DrawBufferCoherence* coherence{};
     const DrawExactCoherence* exact_coherence{};
+    // Synthetic stage-local scratch must allocate the same unique
+    // draw group IDs, but cannot publish directly to the exact domain.
+    const DrawExactCoherence* gds_group_domain{};
+
+    static Word StorageWords(const Gpu::RawBinding& b) {
+        return b.count * Virtual::GdsStorageMultiplier(b.kind);
+    }
+
+    bool HasTrackedGds() const {
+        return std::ranges::any_of(bindings, [](const auto& b) {
+            return b.kind == Virtual::ResourceKind::GdsDrawSnapshot;
+        });
+    }
+
+    std::optional<Word> AllocateGdsGroup() const {
+        if (!HasTrackedGds())
+            return 0u;
+        const auto* domain = gds_group_domain ? gds_group_domain : exact_coherence;
+        return domain ? domain->AllocateGdsGroup() : std::nullopt;
+    }
 
     static std::uint64_t BufferBase(const Gpu::RawBinding& binding) {
         return Virtual::Mask{binding.descriptor[0]} |
@@ -741,7 +770,8 @@ struct ReadOnlyBufferSet {
         if (bindings.empty())
             return storage.empty() && resource_updates.empty();
         if (storage.empty() || storage.size() > Gpu::MaxGraphicsSnapshotWords ||
-            !Gpu::RawBindingsFit(bindings, storage.size()))
+            !Gpu::RawBindingsFit(bindings, storage.size()) ||
+            (HasTrackedGds() && !gds_group_domain && !exact_coherence))
             return false;
         if (!resource_updates.empty() &&
             (resource_updates.data() != storage.data() || resource_updates.size() != storage.size()))
@@ -806,8 +836,8 @@ struct ReadOnlyBufferSet {
                 return false;
             bool already_present = false;
             for (const auto& other : bindings) {
-                if (&binding == &other || other.first >= binding.first + binding.count ||
-                    binding.first >= other.first + other.count)
+                if (&binding == &other || other.first >= binding.first + StorageWords(binding) ||
+                    binding.first >= other.first + StorageWords(other))
                     continue;
                 // A read-only alias of a writable buffer sees the same bytes,
                 // but may not widen the mutable interval or authorize stores.
@@ -823,7 +853,8 @@ struct ReadOnlyBufferSet {
             }
             if (draw_write(binding)) {
                 auto existing = std::ranges::find_if(surfaces, [&](const auto* surface) {
-                    return surface->first == binding.first && surface->count == binding.count;
+                    return surface->first == binding.first &&
+                           StorageWords(*surface) == StorageWords(binding);
                 });
                 already_present = existing != surfaces.end();
                 // A read-only SGPR alias can precede the actual writer.
@@ -846,7 +877,7 @@ struct ReadOnlyBufferSet {
                 !std::equal(actual.begin() + cursor, actual.begin() + first_mutable,
                             storage.begin() + cursor))
                 return false;
-            cursor = std::max(cursor, std::size_t{surface->first} + surface->count);
+            cursor = std::max(cursor, std::size_t{surface->first} + StorageWords(*surface));
         }
         if (!std::equal(actual.begin() + cursor, actual.end(), storage.begin() + cursor))
             return false;
@@ -864,7 +895,8 @@ struct ReadOnlyBufferSet {
                 const auto* low = ImageLow(b);
                 return DrawExactCoherence::Image(*low, *(low + 1));
             }
-            if (b.kind == Virtual::ResourceKind::GdsAtomicSnapshot)
+            if (b.kind == Virtual::ResourceKind::GdsAtomicSnapshot ||
+                b.kind == Virtual::ResourceKind::GdsDrawSnapshot)
                 return DrawExactCoherence::Gds();
             return std::nullopt;
         };
@@ -874,9 +906,9 @@ struct ReadOnlyBufferSet {
                 if (key) {
                     const Word prefix = header(*surface);
                     if (!exact_coherence->CanPublish(*key,
-                            storage.subspan(surface->first, surface->count), prefix) ||
+                            storage.subspan(surface->first, StorageWords(*surface)), prefix) ||
                         !exact_coherence->CanPublishPayload(*key,
-                            actual.subspan(surface->first + prefix, surface->count - prefix), prefix))
+                            actual.subspan(surface->first + prefix, StorageWords(*surface) - prefix), prefix))
                         return false;
                 }
             }
@@ -884,7 +916,7 @@ struct ReadOnlyBufferSet {
         for (const auto* surface : surfaces) {
             if (draw_write(*surface)) {
                 const Word prefix = header(*surface);
-                const auto words = actual.subspan(surface->first + prefix, surface->count - prefix);
+                const auto words = actual.subspan(surface->first + prefix, StorageWords(*surface) - prefix);
                 if (coherence && surface->kind == Virtual::ResourceKind::Buffer &&
                     surface->draw_write) {
                     coherence->Publish(BufferBase(*surface), words);
@@ -919,7 +951,8 @@ struct ReadOnlyBufferSet {
         // Scratch is not registered in the domain; its guest prefix is
         // published only after synthetic outputs have been validated.
         return {scratch_bindings, scratch,
-                resource_updates.empty() ? std::span<Word>{} : scratch, capture_context};
+                resource_updates.empty() ? std::span<Word>{} : scratch, capture_context,
+                nullptr, nullptr, gds_group_domain ? gds_group_domain : exact_coherence};
     }
 
     bool PublishScratch(std::span<const Word> scratch) const {
@@ -1115,8 +1148,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
             return false;
         case Op::GdsAccess32:
         case Op::GdsAccess64:
-            if (!allow_reads || ((inst.imm & Virtual::GdsWrite) &&
-                                 (!allow_resource_writes || !(inst.imm & Virtual::GdsAtomic))))
+            if (!allow_reads || ((inst.imm & Virtual::GdsWrite) && !allow_resource_writes))
                 return false;
             break;
         case Op::BufferRead32:
@@ -1231,11 +1263,19 @@ inline bool ReadOnlyBuffersAdmissible(std::span<const Virtual::Instruction> code
             if (!writable && (inst.op != Op::ImageLoad2D || !readable))
                 return false;
         }
-        if (Virtual::IsGdsAccess(inst.op) &&
-            !resources.Contains(0, (inst.imm & Virtual::GdsWrite)
-                                       ? Virtual::ResourceKind::GdsAtomicSnapshot
-                                       : Virtual::ResourceKind::GdsSnapshot))
-            return false;
+        if (Virtual::IsGdsAccess(inst.op)) {
+            using Kind = Virtual::ResourceKind;
+            if (resources.Contains(0, Kind::GdsDrawSnapshot)) {
+                if (!resources.MayWrite())
+                    return false;
+            } else if (inst.imm & Virtual::GdsWrite) {
+                if (!(inst.imm & Virtual::GdsAtomic) ||
+                    !resources.Contains(0, Kind::GdsAtomicSnapshot) || !resources.MayWrite())
+                    return false;
+            } else if (!resources.Contains(0, Kind::GdsSnapshot)) {
+                return false;
+            }
+        }
         const bool buffer_write =
             inst.op == Op::BufferWrite32 || inst.op == Op::BufferAtomic32 ||
             inst.op == Op::BufferAtomic64 ||
@@ -1395,11 +1435,14 @@ struct CpuDrawBackend {
                                              std::span<Word> factors = {}) {
         if (!resources.Valid())
             return std::nullopt;
+        const auto gds_group = resources.AllocateGdsGroup();
+        if (!gds_group)
+            return std::nullopt;
         std::vector<Word> storage(resources.storage.begin(), resources.storage.end());
         std::vector<Virtual::RawBufferView> views;
         for (const auto& b : resources.bindings)
-            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, b.count), b.sgpr,
-                             b.kind, b.scalar_readable, 0, b.read_only, b.image_alias});
+            views.push_back({b.descriptor, std::span{storage}.subspan(b.first, resources.StorageWords(b)),
+                             b.sgpr, b.kind, b.scalar_readable, *gds_group, b.read_only, b.image_alias});
         const auto status = state.Run(code, budget, std::span{views});
         if (status != Virtual::Status::Halted || !resources.AcceptOutput(storage, factors))
             return std::nullopt;
