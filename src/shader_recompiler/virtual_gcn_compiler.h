@@ -4329,6 +4329,65 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         result.code.push_back(op);
     }
+    // Prove the drain on every reachable predecessor, rather than relying
+    // on the lexical instruction preceding a barrier. A join preserves the
+    // certificate only when all incoming paths have drained LGKM. Unknown
+    // effects kill the fact; loops converge by monotonically losing facts.
+    // Indirect control flow and expanded fetch bodies retain the existing
+    // conservative handling below.
+    const bool analyze_drain = !indirect_pc && !fetch_call &&
+                               result.code.size() == source.size();
+    if (analyze_drain) {
+        enum class Drain : unsigned char { Unreachable, Drained, Unknown };
+        std::vector<Drain> incoming(source.size(), Drain::Unreachable);
+        std::vector<std::size_t> worklist;
+        const auto propagate = [&](std::size_t target, Drain fact) {
+            if (target >= incoming.size())
+                return;
+            auto& old = incoming[target];
+            const auto joined = old == Drain::Unreachable ? fact :
+                                old == fact ? old : Drain::Unknown;
+            if (joined != old) {
+                old = joined;
+                worklist.push_back(target);
+            }
+        };
+        propagate(0, Drain::Unknown);
+        while (!worklist.empty()) {
+            const auto index = worklist.back();
+            worklist.pop_back();
+            const auto& decoded = source[index];
+            const auto& inst = result.code[index];
+            auto fact = incoming[index];
+            if (decoded.opcode == Opcode::S_WAITCNT &&
+                (decoded.control.sopp.simm & 0xf00u) == 0) {
+                fact = Drain::Drained;
+            } else if (decoded.opcode != Opcode::S_WAITCNT &&
+                       decoded.opcode != Opcode::S_NOP &&
+                       decoded.opcode != Opcode::V_NOP &&
+                       inst.op != Op::SImm && inst.op != Op::ScalarAlu &&
+                       inst.op != Op::ScalarPcImmediate && !HasBranchTarget(inst.op)) {
+                // Includes both barrier forms, LDS/GDS and scalar memory.
+                // Do not carry a certificate through an unclassified op.
+                fact = Drain::Unknown;
+            }
+            if (HasBranchTarget(inst.op))
+                propagate(static_cast<std::size_t>(inst.imm), fact);
+            if (inst.op != Op::Branch && inst.op != Op::Halt)
+                propagate(index + 1, fact);
+        }
+        for (std::size_t index = 0; index < result.code.size(); ++index) {
+            auto& inst = result.code[index];
+            const bool drained = incoming[index] == Drain::Drained;
+            if (inst.op == Op::Barrier)
+                inst.imm = drained ? BarrierDrainsGds : 0;
+            else if (inst.op == Op::Gws && DecodeGwsFunction(inst.imm) == GwsFunction::Barrier) {
+                inst.imm &= ~Mask{GwsDrainsGds};
+                if (drained)
+                    inst.imm |= GwsDrainsGds;
+            }
+        }
+    }
     if (fetch_call) {
         const auto& body = fetch->body;
         const auto call = *fetch_call;
@@ -4367,9 +4426,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         else if (target.op == Op::Gws)
             target.imm &= ~Mask{GwsDrainsGds};
     };
-    for (const auto& inst : result.code) {
-        if (HasBranchTarget(inst.op))
-            clear_drain_certificate(result.code[inst.imm]);
+    if (!analyze_drain) {
+        for (const auto& inst : result.code) {
+            if (HasBranchTarget(inst.op))
+                clear_drain_certificate(result.code[inst.imm]);
+        }
     }
     if (indirect_pc) {
         // A computed branch may reach any decoded instruction, including
