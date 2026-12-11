@@ -1002,7 +1002,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::S_ADDK_I32: {
             if (!Scalar(dst))
                 return bad();
-            const auto immediate = static_cast<Word>(inst.control.sopk.simm);
+            const auto immediate = static_cast<Word>(
+                static_cast<std::int32_t>(static_cast<std::int16_t>(inst.control.sopk.simm)));
             if (inst.opcode == Opcode::S_MOVK_I32) {
                 op = {Op::SImm, dst.code, 0, 0, immediate};
             } else if (inst.opcode == Opcode::S_CMOVK_I32) {
@@ -1492,7 +1493,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto offset = static_cast<Word>(inst.opcode) - static_cast<Word>(first);
             constexpr std::array<Word, 6> predicates{2, 5, 4, 6, 1, 3};
             const auto immediate = signed_compare
-                                       ? static_cast<Word>(inst.control.sopk.simm)
+                                       ? static_cast<Word>(static_cast<std::int32_t>(
+                                             static_cast<std::int16_t>(inst.control.sopk.simm)))
                                        : static_cast<std::uint16_t>(inst.control.sopk.simm);
             op = {Op::ScalarCompare, 0, lhs->value, immediate,
                   CompareControl(predicates[offset], signed_compare, false, lhs->kind,
