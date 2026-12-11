@@ -823,6 +823,66 @@ static void CheckImageAtomicReductionTrace() {
     }
 }
 
+static void CheckPreciseImageIntervalHistory() {
+    using K = ResourceKind;
+    constexpr Word count = 2 + 16 * 4;
+    constexpr Word texels = 16;
+    const std::array<Gpu::RawBinding, 2> bindings{{
+        {{1, 2, 3, 4}, 0, count, 0, K::ImageWriteLow},
+        {{5, 6, 7, 8}, 0, count, 4, K::ImageWriteHigh},
+    }};
+    for (bool reverse : {false, true}) {
+        std::vector<Word> pixels(count);
+        pixels[0] = pixels[1] = 4;
+        R::DrawExactCoherence domain;
+        assert(domain.Register(R::DrawExactCoherence::Image(bindings[0], bindings[1]),
+                               pixels, true, 2));
+        domain.Seal();
+        std::vector<Word> trace(DrawTraceWords);
+        const auto record = [&](Word index, Word texel, Word length, Word access) {
+            const Word at = 1 + index * DrawTraceRecordWords;
+            trace[at] = 0;
+            trace[at + 1] = DrawTraceImageTag | (length - 1);
+            trace[at + 2] = 2 + texel * 4;
+            trace[at + 3] = access;
+        };
+        // Sample an entire middle range, then write two disjoint texels
+        // inside it during the same invocation. Reversing record order
+        // must produce identical access classes.
+        trace[0] = 3;
+        record(reverse ? 2u : 0u, 2, 12, DrawTraceRead);
+        record(1, 5, 1, DrawTraceExclusive);
+        record(reverse ? 0u : 2u, 10, 1, DrawTraceExclusive);
+        const auto first = domain.PrepareImageTrace(trace, bindings, pixels);
+        assert(first);
+        domain.CommitImageTrace(*first);
+        for (Word i = 0; i < texels; ++i) {
+            trace[0] = 1;
+            record(0, i, 1, DrawTraceRead);
+            const bool read_ok = i != 5 && i != 10;
+            assert(bool(domain.PrepareImageTrace(trace, bindings, pixels)) == read_ok);
+            record(0, i, 1, DrawTraceExclusive);
+            assert(bool(domain.PrepareImageTrace(trace, bindings, pixels)) == (i < 2 || i >= 14));
+        }
+        // Extend both ends with compatible reads and check that gaps
+        // are filled without erasing the two exclusive interior texels.
+        for (const Word offset : {0u, 12u}) {
+            trace[0] = 1;
+            record(0, offset, 4, DrawTraceRead);
+            const auto next = domain.PrepareImageTrace(trace, bindings, pixels);
+            assert(next);
+            domain.CommitImageTrace(*next);
+        }
+        for (Word i = 0; i < texels; ++i) {
+            trace[0] = 1;
+            record(0, i, 1, DrawTraceRead);
+            assert(bool(domain.PrepareImageTrace(trace, bindings, pixels)) == (i != 5 && i != 10));
+            record(0, i, 1, DrawTraceExclusive);
+            assert(!domain.PrepareImageTrace(trace, bindings, pixels));
+        }
+    }
+}
+
 static void CheckCompressedImageTrace() {
     using K = ResourceKind;
     constexpr Word count = 2 + 16 * 4;
@@ -1447,6 +1507,7 @@ int main() {
     CheckOverlappingImagePublication();
     CheckImageOrderingTrace();
     CheckCompressedImageTrace();
+    CheckPreciseImageIntervalHistory();
     CheckImageAtomicReductionTrace();
     CheckImmutableTracePolicy();
     CheckInstructionImageAliasOutput();

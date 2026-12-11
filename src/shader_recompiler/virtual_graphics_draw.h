@@ -564,25 +564,55 @@ public:
     }
 
     void CommitImageTrace(const ImageAccesses& local) const {
-        for (auto access : local) {
+        // Split at both endpoints before merging. A write to one texel
+        // inside a sampled interval cannot poison the unrelated read
+        // history on either side. Keep each interval half-open.
+        for (const auto& access : local) {
             auto& intervals = image_history[access.mapping];
-            auto it = intervals.lower_bound(access.first);
+            const auto split = [&](Word point) {
+                auto upper = intervals.upper_bound(point);
+                if (upper == intervals.begin())
+                    return;
+                auto prior = std::prev(upper);
+                if (prior->first == point || point >= prior->second.end)
+                    return;
+                const auto tail = prior->second;
+                prior->second.end = point;
+                intervals.emplace(point, tail);
+            };
+            split(access.first);
+            split(access.end);
+            Word cursor = access.first;
+            auto it = intervals.lower_bound(cursor);
+            while (cursor < access.end) {
+                if (it == intervals.end() || it->first > cursor) {
+                    const Word end = it == intervals.end() ? access.end :
+                                     std::min(access.end, it->first);
+                    intervals.emplace_hint(it, cursor, ImageInterval{end, access.access});
+                    cursor = end;
+                } else {
+                    if (it->second.access != access.access)
+                        it->second.access = Virtual::DrawTraceExclusive;
+                    cursor = it->second.end;
+                    ++it;
+                }
+            }
+            // Only coalesce equal classes, including both boundaries.
+            it = intervals.lower_bound(access.first);
             if (it != intervals.begin())
                 --it;
-            while (it != intervals.end() && it->first <= access.end) {
-                const bool overlap = it->first < access.end && it->second.end > access.first;
-                const bool adjacent = it->first == access.end || it->second.end == access.first;
-                if (!overlap && !(adjacent && it->second.access == access.access)) {
-                    ++it;
-                    continue;
+            while (it != intervals.end()) {
+                auto next = std::next(it);
+                if (next == intervals.end() || next->first > access.end)
+                    break;
+                if (it->second.end == next->first &&
+                    it->second.access == next->second.access) {
+                    it->second.end = next->second.end;
+                    intervals.erase(next);
+                } else {
+                    it = next;
                 }
-                access.first = std::min(access.first, it->first);
-                access.end = std::max(access.end, it->second.end);
-                if (access.access != it->second.access)
-                    access.access = Virtual::DrawTraceExclusive;
-                it = intervals.erase(it);
             }
-            intervals.emplace(access.first, ImageInterval{access.end, access.access});
         }
     }
 
