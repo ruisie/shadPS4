@@ -2739,8 +2739,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 gds_users = u32{vs.uses_gds} + u32{fs.uses_gds} + u32{gs.uses_gds} +
                           u32{ls.uses_gds} + u32{hs.uses_gds};
     if (gds_users > 1 && (vs.writes_gds || fs.writes_gds || gs.writes_gds ||
-                          ls.writes_gds || hs.writes_gds))
-        return false;
+                          ls.writes_gds || hs.writes_gds)) {
+        // Independent stage snapshots publish through DrawExactCoherence.
+        // Admit only order-independent, non-returning reductions until
+        // guest cross-stage ordering and synchronization are established.
+        R::DrawGdsReduction reduction;
+        for (const auto* stage : {&vs, &fs, &gs, &ls, &hs})
+            if (stage->uses_gds && !reduction.Observe(stage->code))
+                return false;
+    }
     if (std::ranges::any_of(fs.code, [&](const auto& i) {
             if (i.op != V::Op::Export)
                 return false;
