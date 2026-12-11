@@ -5740,13 +5740,99 @@ static unsigned TestGlobalWaveSynchronization(Device& device, Vulkan::VirtualWav
     return checks;
 }
 
+static unsigned TestDrawAtomicLaneArbitration(Device& device, Vulkan::VirtualWaveReference& vm) {
+    using K = ResourceKind;
+    constexpr Word n = 64, count = 16;
+    constexpr Mask active = LaneBit(31) | LaneBit(32);
+    unsigned checks = 0;
+    for (Word resource = 0; resource < 3; ++resource) {
+        for (bool alias : {false, true}) {
+            for (bool returning : {false, true}) {
+                for (auto fn : {AtomicFunction::Add, AtomicFunction::Swap}) {
+                    const bool image = resource == 1, gds = resource == 2;
+                    const Word words = image ? 18u : gds ? count * 4 : count;
+                    std::vector<Word> initial(words + (gds ? 0u : DrawTraceWords));
+                    std::vector<Gpu::RawBinding> bindings;
+                    if (image) {
+                        initial[0] = initial[1] = 2;
+                        bindings.push_back({{1, (4u << 20) | (4u << 26), 3, 4},
+                                            0, words, 0, K::ImageWriteLow});
+                        bindings.push_back({{5, 6, 7, 8}, 0, words, 4, K::ImageWriteHigh});
+                    } else if (gds) {
+                        bindings.push_back({{}, 0, count, 0, K::GdsDrawSnapshot, false, true});
+                    } else {
+                        bindings.push_back({{0x1000, 0, count * 4, 0}, 0, count, 0,
+                                            K::Buffer, false, true});
+                    }
+                    if (!gds)
+                        bindings.push_back({{}, words, DrawTraceWords, 0, K::DrawBufferTrace,
+                                            false, true});
+                    const Word code_fn = EncodeBufferImageAtomic(fn);
+                    const Instruction inst = image ?
+                        Instruction{Op::ImageAtomic2D, 2, 0, 0, code_fn | (returning ? 16u : 0u)} :
+                        gds ? Instruction{Op::GdsAccess32, returning ? 3u : 0u, 0, 2,
+                            GdsWrite | GdsAtomic | (Word(fn) << GdsFunctionShift) |
+                            (returning ? GdsReturn : 0u)} :
+                        Instruction{Op::BufferAtomic32, 2, 0, 0,
+                            (code_fn << 13) | (returning ? 1u << 17 : 0u)};
+                    const Instruction code[] = {inst, {Op::Halt}};
+                    WorkgroupState group(n, 0);
+                    auto& wave = group.Waves()[0];
+                    wave.exec = active;
+                    wave.m0_defined = true;
+                    wave.m0 = count * 4;
+                    if (!gds) {
+                        for (Word k = 0; k < (image ? 8u : 4u); ++k)
+                            wave.SetScalar(k, bindings[k / 4].descriptor[k % 4]);
+                    }
+                    for (Word lane : {31u, 32u}) {
+                        wave.SetVector(0, lane, alias || lane == 31 ? 0u : image ? 1u : 4u);
+                        wave.SetVector(1, lane, 0);
+                        wave.SetVector(2, lane, lane == 31 ? 7u : 11u);
+                    }
+                    auto cpu = group;
+                    auto data = initial;
+                    std::vector<RawBufferView> views;
+                    for (const auto& b : bindings)
+                        views.push_back({b.descriptor, std::span{data}.subspan(
+                            b.first, gds ? words : b.count), b.sgpr, b.kind, false, gds ? 1u : 0u});
+                    const auto expected_status = alias && (returning || fn == AtomicFunction::Swap)
+                        ? Status::ConflictingWrites : Status::Halted;
+                    assert(cpu.Run(code, 4, views) == expected_status);
+                    if (expected_status == Status::ConflictingWrites) {
+                        assert(data == initial && cpu.Waves()[0].pc == 0);
+                        assert(cpu.Waves()[0].vgpr[2][31] == 7);
+                        assert(cpu.Waves()[0].vgpr[2][32] == 11);
+                    } else {
+                        const Word first = image ? 2u : 0u, second = image ? 6u : 1u;
+                        assert(data[first] == (alias ? 18u : 7u));
+                        if (!alias) assert(data[second] == 11u);
+                    }
+                    auto packed = Gpu::PackWorkgroup(n, group, Status::Advanced);
+                    assert(Gpu::AppendRawBuffers(packed, bindings, initial));
+                    Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+                    assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                    device.Execute(vm, {Gpu::AbiVersion, 1, n, 0, Word(std::size(code)),
+                                        4, Word(initial.size()), 0, Word(bindings.size()),
+                                        gds ? 1u : 0u});
+                    auto expected = Gpu::PackWorkgroup(n, cpu, expected_status);
+                    assert(Gpu::AppendRawBuffers(expected, bindings, data));
+                    assert(std::equal(expected.begin(), expected.end(), state.mapped));
+                    ++checks;
+                }
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGraphicsBufferOrderingTrace(Device& device, Vulkan::VirtualWaveReference& vm) {
     namespace R = Shader::Replay;
     constexpr Word count = 16, invocations = 64;
     constexpr Mask base = 0x100001000ull;
     const Word gw = Gpu::GroupWords(invocations, 0);
     unsigned checks = 0;
-    for (Word mode = 0; mode < 7; ++mode) {
+    for (Word mode = 0; mode < 10; ++mode) {
         std::array<std::vector<Word>, 2> cpu_storage, gpu_storage;
         R::DrawBufferCoherence cpu_domain, gpu_domain;
         for (Word stage = 0; stage < 2; ++stage) {
@@ -5812,7 +5898,16 @@ static unsigned TestGraphicsBufferOrderingTrace(Device& device, Vulkan::VirtualW
         const Mask add = Mask{EncodeBufferImageAtomic(AtomicFunction::Add)} << 13;
         const Mask sub = Mask{EncodeBufferImageAtomic(AtomicFunction::Sub)} << 13;
         const Mask min = Mask{EncodeBufferImageAtomic(AtomicFunction::MinU)} << 13;
-        const bool atomic = mode >= 3;
+        const bool atomic = mode >= 3 && mode < 7;
+        constexpr Mask byte_store = BufferTransferSubword | BufferTransferStore;
+        constexpr Mask byte_read = BufferTransferSubword;
+        if (mode >= 7) {
+            run(0, Op::BufferTransfer, 4, byte_store, true);
+            run(1, Op::BufferTransfer, mode == 7 ? 1u : 0u,
+                mode == 9 ? byte_read : byte_store, mode == 7);
+            assert(cpu_storage[0][1] == (mode == 7 ? 0x707u : 7u));
+            continue;
+        }
         run(0, atomic ? Op::BufferAtomic32 : mode == 1 ? Op::BufferRead32 : Op::BufferWrite32,
             4, atomic ? add : 0, true);
         switch (mode) {
@@ -8040,6 +8135,7 @@ int main(int argc, char** argv) {
     checks += TestPackedSourceTwo(device, vm);
     checks += TestGraphicsGdsOwnership(device, vm);
     checks += TestGraphicsBufferOrderingTrace(device, vm);
+    checks += TestDrawAtomicLaneArbitration(device, vm);
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
