@@ -4544,6 +4544,111 @@ static unsigned TestLdsSourceTwo(Device& device,Vulkan::VirtualWaveReference& vm
     return checks;
 }
 
+static unsigned TestGwsFenceRetirement(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word groups = 3, count = 16, invocations = 64;
+    constexpr Word gw = Gpu::GroupWords(invocations, 0);
+    unsigned checks = 0;
+    for (bool certified : {false, true}) {
+        std::vector<Word> gds(count * 4, 0);
+        auto gws = MakeGwsStorage(groups, 1, 1);
+        const Instruction code[] = {
+            {Op::Gws, 0, 2, 0, GwsControl(GwsFunction::Init, 0)},
+            {Op::GdsAccess32, 0, 0, 1, GdsWrite},
+            {Op::Gws, 0, 2, 0, GwsControl(GwsFunction::Barrier, 0, certified)},
+            {Op::GdsAccess32, 0, 0, 1, GdsWrite},
+            {Op::Halt},
+        };
+        std::array<WorkgroupState, groups> cpu{
+            WorkgroupState(invocations, 0), WorkgroupState(invocations, 0),
+            WorkgroupState(invocations, 0)};
+        std::array<Status, groups> statuses{};
+        std::vector<Word> packed;
+        for (Word i = 0; i < groups; ++i) {
+            auto& wave = cpu[i].Waves()[0];
+            wave.exec = LaneBit(32);
+            wave.m0_defined = true;
+            wave.m0 = count * 4;
+            wave.pc = i ? 2 : 0;
+            wave.SetVector(0, 32, 0);
+            wave.SetVector(1, 32, 42 + i);
+            wave.SetVector(2, 32, groups - 1);
+            const auto state = Gpu::PackWorkgroup(invocations, cpu[i], Status::Advanced);
+            packed.insert(packed.end(), state.begin(), state.end());
+        }
+        const std::array<Gpu::RawBinding, 2> bindings{{
+            {{}, 0, count, 0, ResourceKind::GdsDispatchSnapshot},
+            {{}, Word(gds.size()), Word(gws.size()), 0, ResourceKind::GwsSnapshot},
+        }};
+        auto storage = gds;
+        storage.insert(storage.end(), gws.begin(), gws.end());
+        assert(Gpu::AppendRawBuffers(packed, bindings, storage));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        const auto step = [&](Word group, Status expected = Status::BudgetExhausted) {
+            std::array<RawBufferView, 2> views{{
+                {{}, gds, 0, ResourceKind::GdsDispatchSnapshot, false, group + 1},
+                {{}, gws, 0, ResourceKind::GwsSnapshot, false, group + 1},
+            }};
+            statuses[group] = cpu[group].Run(code, 1, views);
+            assert(statuses[group] == expected);
+            device.Execute(vm, {Gpu::AbiVersion, groups, invocations, 0,
+                                Word(std::size(code)), 1, Word(storage.size()), group, 2, group + 1});
+            for (Word i = 0; i < groups; ++i) {
+                const auto expected_state = Gpu::PackWorkgroup(invocations, cpu[i], statuses[i]);
+                assert(std::equal(expected_state.begin(), expected_state.end(),
+                                  state.mapped + i * gw));
+            }
+            const auto* data = state.mapped + groups * gw + 2 * Gpu::RawBufferHeader;
+            assert(std::equal(gds.begin(), gds.end(), data));
+            assert(std::equal(gws.begin(), gws.end(), data + gds.size()));
+            ++checks;
+        };
+        step(0); // initialize
+        step(0); // producer store
+        const auto producer = gds;
+        assert(producer[0] == 42 && producer[count * 2] != 0);
+        step(0);
+        step(1);
+        step(0); // retry a pending barrier without releasing it
+        assert(gds == producer);
+        step(2);
+        assert(gds[0] == 42);
+        if (!certified) {
+            assert(gds == producer);
+            step(2, Status::ConflictingWrites);
+            assert(gds == producer);
+            continue;
+        }
+        assert(std::ranges::all_of(std::span{gds}.subspan(count),
+                                   [](Word value) { return value == 0; }));
+        step(2); // last arrival may execute in the next phase
+        const auto consumer = gds;
+        assert(consumer[0] == 44 && consumer[count * 2] != 0);
+        step(0); // retire the earlier arrival; must not reset again
+        step(1);
+        assert(gds == consumer && GwsQuiescent(gws));
+        step(0, Status::ConflictingWrites);
+        assert(gds == consumer);
+    }
+
+    // Host-side ABI validation rejects metadata overlaps even if the
+    // logical GDS payload and the GWS table do not intersect.
+    const auto sync = MakeGwsStorage(1, 1, 1);
+    const Word total = count * 4 + Word(sync.size()) + 1;
+    const Gpu::RawBinding gds{{}, 0, count, 0, ResourceKind::GdsDispatchSnapshot};
+    Gpu::RawBinding gws{{}, count * 4, Word(sync.size()), 0, ResourceKind::GwsSnapshot};
+    assert(Gpu::RawBindingsFit(std::array{gds, gws}, total));
+    assert(Gpu::RawBindingsFit(std::array{gws, gds}, total));
+    Gpu::RawBinding overlap{{}, count * 3, 1, 4, ResourceKind::Buffer};
+    assert(!Gpu::RawBindingsFit(std::array{gds, gws, overlap}, total));
+    assert(!Gpu::RawBindingsFit(std::array{overlap, gws, gds}, total));
+    overlap.first = total - 1;
+    assert(Gpu::RawBindingsFit(std::array{gds, gws, overlap}, total));
+    gws.first = count;
+    assert(!Gpu::RawBindingsFit(std::array{gds, gws}, total));
+    return checks;
+}
+
 static unsigned TestGwsGdsDispatchFences(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Word groups = 3, count = 64;
     unsigned checks = 0;
@@ -7177,6 +7282,7 @@ int main(int argc, char** argv) {
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
+    checks += TestGwsFenceRetirement(device, vm);
     checks += TestGdsSourceTwoSynchronization(device, vm);
     const Instruction bad[] = {{Op::VImm, 0, 0, 0, 4}, {Op::LdsRead32, 1, 0}};
     WorkgroupState fault(65, 4);
