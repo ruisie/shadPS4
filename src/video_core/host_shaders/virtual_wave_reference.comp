@@ -213,13 +213,13 @@ uint track_dispatch_gds(uint previous, uint owner, uint access, bool exclusive_w
 }
 
 uint gds_reduction_class(uint op, uint dst, uint a, uint b, uvec2 imm) {
-    const uint allowed = 65535u | GDS_STORE | GDS_ATOMIC | (15u << 20u);
+    const uint allowed = 65535u | GDS_STORE | GDS_ATOMIC | (15u << 19u);
     if (imm.y != 0u || (imm.x & ~allowed) != 0u ||
         (imm.x & (GDS_STORE | GDS_ATOMIC)) != (GDS_STORE | GDS_ATOMIC) || dst != 0u)
         return 0u;
     uint width = op == GDS_ACCESS64 ? 2u : 1u;
     if (a >= 256u || b > 256u - width) return 0u;
-    uint fn = (imm.x >> 20u) & 15u;
+    uint fn = (imm.x >> 19u) & 15u;
     uint family = 0u;
     if (fn == 2u || fn == 3u) family = 1u;
     else if (fn >= 4u && fn <= 10u) family = fn - 2u;
