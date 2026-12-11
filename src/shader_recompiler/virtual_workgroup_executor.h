@@ -2439,9 +2439,8 @@ private:
     // can mutate counters or clear ownership. Keep GDS payload untouched.
     static std::optional<std::span<Word>> GwsGdsMetadata(
         const RawBufferView& sync, std::span<const RawBufferView> buffers) {
-        if (sync.data.size() < GwsWaitBase ||
+        if (!GwsStorageHeaderValid(sync.data) ||
             sync.data.size() != GwsStorageWords(sync.data[0], sync.data[1]) ||
-            !sync.data[2] || sync.data[2] > GwsMaxResources ||
             sync.sgpr || sync.scalar_readable || sync.read_only || sync.image_alias ||
             sync.descriptor != std::array<Word, 4>{} ||
             !sync.gds_group || sync.gds_group > sync.data[0])

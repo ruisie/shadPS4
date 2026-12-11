@@ -68,7 +68,7 @@ const uint VECTOR_MASK_ALU = 92u;
 const uint GWS = 93u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
-const uint GWS_RESOURCE_BASE = 4u;
+const uint GWS_RESOURCE_BASE = 5u;
 const uint GWS_SCOPE_BIT_WORDS = 512u;
 const uint GWS_RESOURCE_WORDS = 6u;
 const uint GWS_WAIT_BASE = GWS_RESOURCE_BASE + 64u * GWS_RESOURCE_WORDS;
@@ -4491,10 +4491,11 @@ bool gws_dispatch_backing(out uint backing, out uint count,
     }
     backing = buffer_data + sync_first;
     uint groups = words[backing], waves = words[backing + 1u];
-    uint resources = words[backing + 2u];
+    uint resources = words[backing + 2u], resource_base = words[backing + 4u];
     return groups != 0u && groups <= 16384u && waves != 0u && waves <= 16u &&
         waves == wave_count && params.gds_group != 0u && params.gds_group <= groups &&
-        resources != 0u && resources <= 64u && words[backing + 3u] <= groups &&
+        resource_base < 64u && resources != 0u && resources <= 64u - resource_base &&
+        words[backing + 3u] <= groups &&
         count == GWS_WAIT_BASE + groups * waves * GWS_WAIT_WORDS + groups + GWS_SCOPE_BIT_WORDS;
 }
 
@@ -4612,7 +4613,8 @@ void gws_release_semaphore_gds(uint backing, uint metadata, uint metadata_words,
 }
 
 void gws_invalidate_semaphore_producer(uint backing, uint producer) {
-    for (uint rid = 0u; rid < words[backing + 2u]; ++rid) {
+    uint base = words[backing + 4u];
+    for (uint rid = base; rid < base + words[backing + 2u]; ++rid) {
         uint at = backing + GWS_RESOURCE_BASE + rid * GWS_RESOURCE_WORDS;
         if (words[at] == 2u && words[at + 2u] == producer)
             words[at + 2u] = 0u;
@@ -4652,8 +4654,9 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     if (words[base + M0_DEFINED] == 0u ||
         !empty_mask(mask & ~get_mask(base + EXPORT_LANES)))
         return UNDEFINED_INPUT;
-    uint rid = ((words[base + M0] >> 16u) + (imm.x & 63u)) & 63u;
-    if (rid >= resources) return MEMORY_FAULT;
+    uint relative = ((words[base + M0] >> 16u) + (imm.x & 63u)) & 63u;
+    if (relative >= resources) return MEMORY_FAULT;
+    uint rid = words[backing + 4u] + relative;
     uint resource = backing + GWS_RESOURCE_BASE + rid * GWS_RESOURCE_WORDS;
     uint mode = words[resource], counter = words[resource + 1u];
     uint epoch = words[resource + 2u], outstanding = words[resource + 3u];
@@ -6754,7 +6757,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 156u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 157u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

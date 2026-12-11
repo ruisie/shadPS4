@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <charconv>
 #include <cstdlib>
 #include <functional>
 #include <iterator>
@@ -428,6 +429,44 @@ bool AllowExperimentalGwsReplay() {
 #endif
     }();
     return enabled;
+}
+
+// An explicit experiment can use a captured physical base/count
+// without assuming a particular Liverpool VMID or privileged register
+// mapping. The default remains the original dispatch-private partition.
+std::optional<Shader::Virtual::GwsPartition> ExperimentalGwsPartition() {
+    using Partition = Shader::Virtual::GwsPartition;
+    static const auto partition = []() -> std::optional<Partition> {
+        const auto parse = [](std::string_view text) -> std::optional<Partition> {
+            const auto separator = text.find(':');
+            if (separator == std::string_view::npos || separator == 0 ||
+                separator + 1 == text.size())
+                return std::nullopt;
+            Partition result;
+            const auto* middle = text.data() + separator;
+            const auto* end = text.data() + text.size();
+            const auto base = std::from_chars(text.data(), middle, result.base);
+            const auto count = std::from_chars(middle + 1, end, result.count);
+            if (base.ec != std::errc{} || base.ptr != middle ||
+                count.ec != std::errc{} || count.ptr != end || !result.Valid())
+                return std::nullopt;
+            return result;
+        };
+#ifdef _WIN32
+        char* value = nullptr;
+        size_t length = 0;
+        const auto error = _dupenv_s(&value, &length,
+                                    "SHADPS4_EXPERIMENTAL_VIRTUAL_GWS_PARTITION");
+        const auto result = error ? std::optional<Partition>{} :
+                            value ? parse(value) : std::optional<Partition>{Partition{}};
+        std::free(value);
+        return result;
+#else
+        const char* value = std::getenv("SHADPS4_EXPERIMENTAL_VIRTUAL_GWS_PARTITION");
+        return value ? parse(value) : std::optional<Partition>{Partition{}};
+#endif
+    }();
+    return partition;
 }
 
 struct GraphicsStaging {
@@ -5012,7 +5051,10 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                 return false;
             groups *= dimension;
         }
-        gws_initial = V::MakeGwsStorage(groups, G::WaveCount(invocations), V::GwsMaxResources);
+        const auto partition = ExperimentalGwsPartition();
+        if (!partition)
+            return false;
+        gws_initial = V::MakeGwsStorage(groups, G::WaveCount(invocations), *partition);
         const u64 gws_bytes = u64{gws_initial.size()} * sizeof(u32);
         if (gws_initial.empty() || bytes > max_buffer_bytes || gws_bytes > max_buffer_bytes - bytes)
             return false;

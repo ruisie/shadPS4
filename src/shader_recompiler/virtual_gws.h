@@ -24,15 +24,42 @@ inline constexpr Word GwsMaxGroups = 16384;
 inline constexpr Word GwsMaxWaves = 16;
 inline constexpr Word GwsMaxCounter = 65535;
 // One conservative, immutable partial-dispatch cohort per full fence epoch.
-// The fourth header word is its member count. Membership is followed by
-// a bitset of GDS words restricted to that cohort until a full rendezvous.
-inline constexpr Word GwsHeaderWords = 4;
+// Header: group count, wave count, resource count, cohort member count,
+// physical GWS base. Wait records are followed by membership and the
+// bitset of GDS words restricted to the cohort until a full rendezvous.
+inline constexpr Word GwsHeaderWords = 5;
 inline constexpr Word GwsScopedGdsWords = 16384;
 inline constexpr Word GwsScopeBitWords = GwsScopedGdsWords / 32;
 inline constexpr Word GwsResourceWords = 6;
 inline constexpr Word GwsWaitWords = 4;
 inline constexpr Word GwsResourceBase = GwsHeaderWords;
 inline constexpr Word GwsWaitBase = GwsResourceBase + GwsMaxResources * GwsResourceWords;
+
+// Resource partition supplied by the dispatch adapter, not derived from
+// GDS allocation or the shader's M0. A physical partition cannot wrap.
+struct GwsPartition {
+    Word base{};
+    Word count = GwsMaxResources;
+
+    constexpr bool Valid() const {
+        return base < GwsMaxResources && count && count <= GwsMaxResources - base;
+    }
+    constexpr bool Contains(Word resource) const {
+        return Valid() && resource >= base && resource - base < count;
+    }
+};
+
+// This is the VM's candidate address contract: the six-bit relative
+// selector wraps before allocation checking. PS4 allocation and
+// addressing still require hardware verification.
+constexpr Word GwsRelativeResource(Word m0, Word offset) {
+    return ((m0 >> 16) + offset) & (GwsMaxResources - 1);
+}
+
+inline bool GwsStorageHeaderValid(std::span<const Word> storage) {
+    return storage.size() >= GwsWaitBase &&
+           GwsPartition{storage[4], storage[2]}.Valid() && storage[3] <= storage[0];
+}
 
 constexpr bool GwsHasValue(GwsFunction fn) {
     return fn == GwsFunction::Init || fn == GwsFunction::BulkSignal ||
@@ -73,15 +100,20 @@ constexpr Word GwsStorageWords(Word groups, Word waves) {
     return GwsScopeBitsBase(groups, waves) + GwsScopeBitWords;
 }
 
-inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, Word resources) {
+inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, GwsPartition partition) {
     const Word words = GwsStorageWords(groups, waves);
-    if (!words || !resources || resources > GwsMaxResources)
+    if (!words || !partition.Valid())
         return {};
     std::vector<Word> result(words);
     result[0] = groups;
     result[1] = waves;
-    result[2] = resources;
+    result[2] = partition.count;
+    result[4] = partition.base;
     return result;
+}
+
+inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, Word resources) {
+    return MakeGwsStorage(groups, waves, GwsPartition{0, resources});
 }
 
 struct GwsStep {
@@ -248,7 +280,7 @@ inline void GwsReleaseSemaphoreGds(std::span<Word> storage, std::span<Word> meta
 // have published data after the release. Do not attribute such accesses
 // to the earlier signal. Invalidate only after a successful instruction.
 inline void GwsInvalidateSemaphoreProducer(std::span<Word> storage, Word producer) {
-    for (Word rid = 0; rid < storage[2]; ++rid) {
+    for (Word rid = storage[4]; rid < storage[4] + storage[2]; ++rid) {
         const Word at = GwsResourceBase + rid * GwsResourceWords;
         if (storage[at] == Word(GwsResourceMode::Semaphore) && storage[at + 2] == producer)
             storage[at + 2] = 0;
@@ -268,9 +300,8 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         return {};
     if (GwsHasValue(fn) ? inst.a >= VectorRegisters : inst.a != 0)
         return {};
-    if (storage.size() < GwsWaitBase || storage[1] != wave_count ||
+    if (!GwsStorageHeaderValid(storage) || storage[1] != wave_count ||
         storage.size() != GwsStorageWords(storage[0], storage[1]) ||
-        !storage[2] || storage[2] > GwsMaxResources || storage[3] > storage[0] ||
         group >= storage[0] || wave >= wave_count)
         return {};
     auto waiter = storage.subspan(GwsWaitBase + (group * wave_count + wave) * GwsWaitWords,
@@ -287,9 +318,10 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
     // Helper lanes and unknown allocation state are not certified.
     if (!state.m0_defined || (state.exec & ~state.export_lanes))
         return {Status::UndefinedInput, false};
-    const Word rid = ((state.m0 >> 16) + Word(inst.imm & 63u)) & 63u;
-    if (rid >= storage[2])
+    const Word relative = GwsRelativeResource(state.m0, Word(inst.imm & 63u));
+    if (relative >= storage[2])
         return {Status::MemoryFault, false};
+    const Word rid = storage[4] + relative;
     auto resource = storage.subspan(GwsResourceBase + rid * GwsResourceWords, GwsResourceWords);
     auto mode = static_cast<GwsResourceMode>(resource[0]);
     Word& counter = resource[1];
@@ -431,9 +463,8 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
 }
 
 inline bool GwsQuiescent(std::span<const Word> storage) {
-    if (storage.size() < GwsWaitBase ||
-        storage.size() != GwsStorageWords(storage[0], storage[1]) ||
-        !storage[2] || storage[2] > GwsMaxResources)
+    if (!GwsStorageHeaderValid(storage) ||
+        storage.size() != GwsStorageWords(storage[0], storage[1]))
         return false;
     for (Word rid = 0; rid < GwsMaxResources; ++rid)
         if (storage[GwsResourceBase + rid * GwsResourceWords + 3])
