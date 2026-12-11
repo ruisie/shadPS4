@@ -495,7 +495,8 @@ inline bool AppendRawBuffer(std::vector<Word>& state, const RawBufferView& buffe
     if (buffer.data.size() > std::numeric_limits<Word>::max() || buffer.data.size() % multiplier)
         return false;
     const RawBinding binding{buffer.descriptor, 0, static_cast<Word>(buffer.data.size() / multiplier),
-                             buffer.sgpr, buffer.kind, buffer.scalar_readable, false,
+                             buffer.sgpr, buffer.kind, buffer.scalar_readable,
+                             buffer.kind == ResourceKind::GdsDrawSnapshot,
                              buffer.read_only, buffer.image_alias};
     return AppendRawBuffers(state, std::span{&binding, 1}, buffer.data);
 }
