@@ -39,6 +39,7 @@ struct CompileResult {
     bool uses_gds{};
     bool writes_gds{};
     std::optional<Word> fetch_base_vertex_sgpr;
+    bool uses_gws{};
 
     explicit operator bool() const {
         return status == CompileStatus::Success;
@@ -781,6 +782,35 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             continue;
         }
         switch (inst.opcode) {
+        case Opcode::DS_GWS_INIT:
+        case Opcode::DS_GWS_SEMA_V:
+        case Opcode::DS_GWS_SEMA_BR:
+        case Opcode::DS_GWS_SEMA_P:
+        case Opcode::DS_GWS_SEMA_RELEASE_ALL:
+        case Opcode::DS_GWS_BARRIER: {
+            // The resource ID is not an ordinary GDS byte address.
+            // Require the reserved offsets to be clear and keep all
+            // allocation decisions in the dispatch adapter.
+            if (fragment || !inst.control.ds.gds || inst.control.ds.offset1 ||
+                inst.control.ds.offset0 > 63)
+                return bad();
+            GwsFunction fn;
+            switch (inst.opcode) {
+            case Opcode::DS_GWS_INIT: fn = GwsFunction::Init; break;
+            case Opcode::DS_GWS_SEMA_V: fn = GwsFunction::Signal; break;
+            case Opcode::DS_GWS_SEMA_BR: fn = GwsFunction::BulkSignal; break;
+            case Opcode::DS_GWS_SEMA_P: fn = GwsFunction::Acquire; break;
+            case Opcode::DS_GWS_SEMA_RELEASE_ALL: fn = GwsFunction::ReleaseAll; break;
+            case Opcode::DS_GWS_BARRIER: fn = GwsFunction::Barrier; break;
+            default: return bad();
+            }
+            if (GwsHasValue(fn) && !Vector(b))
+                return bad();
+            result.uses_gws = true;
+            op = {Op::Gws, 0, GwsHasValue(fn) ? b.code : 0u, 0,
+                  GwsControl(fn, static_cast<Word>(inst.control.ds.offset0))};
+            break;
+        }
         case Opcode::DS_ADD_SRC2_U32:
         case Opcode::DS_SUB_SRC2_U32:
         case Opcode::DS_RSUB_SRC2_U32:
@@ -4295,7 +4325,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         const auto& body = fetch->body;
         const auto call = *fetch_call;
         if (!body || body.code.empty() || body.code.back().op != Op::Halt || body.writes_buffer ||
-            body.image_mask || body.uses_gds || body.geometry_read_sgpr || body.geometry_write_sgpr ||
+            body.image_mask || body.uses_gds || body.uses_gws ||
+            body.geometry_read_sgpr || body.geometry_write_sgpr ||
             body.tess_factor_sgpr || body.offchip_sgpr ||
             std::ranges::any_of(std::span{body.code}.first(body.code.size() - 1),
                                 [](const auto& inst) {
