@@ -5650,7 +5650,10 @@ uint step_wave(uint w) {
                 if ((address & (alignment - 1u)) != 0u || address > size || bytes > size - address)
                     return MEMORY_FAULT;
                 bool writes = store && (!source2 || transfer == 0u || displacement == 0);
-                uint access = atom ? GDS_ATOMIC_ACCESS : writes ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
+                bool address_atomic = atom ||
+                    (source2 && transfer == 0u && displacement != 0 && fn != 0u);
+                uint access = address_atomic ? GDS_ATOMIC_ACCESS :
+                              writes ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
                 uint first_word = buffer_data + first + (start + address) / 4u;
                 uint shift = ((start + address) & 3u) * 8u;
                 uint component_mask = 0xffffffffu;
@@ -5672,7 +5675,7 @@ uint step_wave(uint w) {
                                             ? state : phase;
                         uint waves_in_phase = previous & (GDS_WRITTEN_IN_PHASE - 1u);
                         uint other_waves = waves_in_phase & ~wave_bit;
-                        bool all_atomic = atom && (waves_in_phase == 0u ||
+                        bool all_atomic = address_atomic && (waves_in_phase == 0u ||
                                                    (previous & GDS_ATOMIC_ONLY_IN_PHASE) != 0u);
                         if (other_waves != 0u && !all_atomic &&
                             (writes || (previous & GDS_WRITTEN_IN_PHASE) != 0u))
