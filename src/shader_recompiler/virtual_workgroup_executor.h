@@ -254,6 +254,18 @@ inline constexpr Word GdsPairControlMask = GdsPair | GdsPairStride64 | (255u << 
 constexpr Word GdsPairControl(bool stride64, Word second = 0) {
     return GdsPair | (stride64 ? GdsPairStride64 : 0u) | (second << GdsPairSecondShift);
 }
+// Extended non-atomic GDS transfer forms share the M0/ownership checks.
+inline constexpr Word GdsWideTransfer = 1u << 10;
+inline constexpr Word GdsWide128 = 1u << 11;
+inline constexpr Word GdsNarrowTransfer = 1u << 12;
+inline constexpr Word GdsNarrow16 = 1u << 13;
+inline constexpr Word GdsNarrowSigned = 1u << 14;
+constexpr Word GdsWideControl(Word regs) {
+    return GdsWideTransfer | (regs == 4 ? GdsWide128 : 0u);
+}
+constexpr Word GdsNarrowControl(bool halfword, bool sign) {
+    return GdsNarrowTransfer | (halfword ? GdsNarrow16 : 0u) | (sign ? GdsNarrowSigned : 0u);
+}
 inline constexpr Word GdsWaveBits = 16;
 inline constexpr Word GdsWrittenInPhase = 1u << GdsWaveBits;
 inline constexpr Word GdsAtomicOnlyInPhase = GdsWrittenInPhase << 1;
@@ -2357,33 +2369,44 @@ private:
     Status StepGdsAccess(WaveState& wave, const Instruction& inst,
                          std::span<const RawBufferView> buffers, std::size_t wave_index) {
         const bool wide = inst.op == Op::GdsAccess64;
-        const Word width = wide ? 2u : 1u;
-        const Word bytes = width * sizeof(Word);
+        const Word extension = static_cast<Word>(inst.imm >> 32);
+        const bool extended = (extension & GdsWideTransfer) != 0;
+        const bool narrow = (extension & GdsNarrowTransfer) != 0;
+        const bool sign = narrow && (extension & GdsNarrowSigned);
+        const Word width = extended ? ((extension & GdsWide128) ? 4u : 3u) : wide ? 2u : 1u;
+        const Word bytes = narrow ? ((extension & GdsNarrow16) ? 2u : 1u) :
+                                    width * sizeof(Word);
+        const Word alignment = extended ? 16u : bytes;
         const bool store = (inst.imm & GdsWrite) != 0;
         const bool atomic = (inst.imm & GdsAtomic) != 0;
         const bool rtn = (inst.imm & GdsReturn) != 0;
         const Word encoded = (inst.imm >> GdsFunctionShift) & 15u;
-        const Word extension = static_cast<Word>(inst.imm >> 32);
         const bool pair = (extension & GdsPair) != 0;
         const bool stride64 = (extension & GdsPairStride64) != 0;
         const Word second = (extension >> GdsPairSecondShift) & 255u;
         const Word transfers = pair ? 2u : 1u;
         const Word words_per_lane = transfers * width;
-        const auto fn = DecodeDataShareAtomic(encoded, pair ? 0u : extension);
+        const auto fn = DecodeDataShareAtomic(encoded, pair || extended || narrow ? 0u : extension);
         const Word compare = (inst.imm >> GdsCompareShift) & 255u;
         const bool counter = (inst.imm & GdsWaveCounter) != 0;
         const bool cmp = atomic && AtomicTwoOperand(fn);
         if (pair) {
             const Word flags = static_cast<Word>(inst.imm);
-            // Equal-offset stores need a separate guest ordering contract.
+            // The single-address degeneration of a paired instruction
+            // needs a separate guest return/ordering contract.
             constexpr Word exchange = GdsWrite | GdsAtomic | GdsReturn |
                                       (Word(AtomicFunction::Swap) << GdsFunctionShift);
             const Word mode = flags & ~0xffffu;
             if ((extension & ~GdsPairControlMask) ||
                 (mode != 0 && mode != GdsWrite && mode != exchange) ||
-                (store ? second > VectorRegisters - width ||
-                             (flags & 255u) == ((flags >> 8) & 255u)
-                       : second != 0))
+                (flags & 255u) == ((flags >> 8) & 255u) ||
+                (store ? second > VectorRegisters - width : second != 0))
+                return Status::InvalidProgram;
+        } else if (extended || narrow) {
+            const Word allowed = extended ? GdsWideTransfer | GdsWide128 :
+                                            GdsNarrowTransfer | GdsNarrow16 | GdsNarrowSigned;
+            if (wide || (extension & ~allowed) || (store && sign) ||
+                (static_cast<Word>(inst.imm) & ~(0xffffu | GdsWrite)))
                 return Status::InvalidProgram;
         } else if (!ValidDataShareAtomic(encoded, extension) || (!atomic && extension) ||
                    (fn == AtomicFunction::Wrap && (wide || !rtn))) {
@@ -2393,7 +2416,7 @@ private:
             (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - words_per_lane) ||
             (counter && (wide || !store || !atomic || !rtn || inst.a || inst.b ||
                          (fn != AtomicFunction::Add && fn != AtomicFunction::Sub))) ||
-            (!pair && (atomic ? !store ||
+            (!pair && !extended && !narrow && (atomic ? !store ||
                                     (cmp ? compare > VectorRegisters - width : compare != 0)
                               : inst.imm >= GdsAtomic)))
             return Status::InvalidProgram;
@@ -2403,8 +2426,11 @@ private:
             return Status::Advanced;
         }
         const auto defined = [&](Word reg) {
-            return (wave.vector_defined[reg] & active) == active &&
-                   (!wide || (wave.vector_defined[reg + 1] & active) == active);
+            for (Word k = 0; k < width; ++k) {
+                if ((wave.vector_defined[reg + k] & active) != active)
+                    return false;
+            }
+            return true;
         };
         if (counter && active != wave.exec)
             return Status::UndefinedInput; // helper-lane counter allocation is not certified
@@ -2452,7 +2478,7 @@ private:
         const Word base = wave.m0 >> 16;
         const Word size = wave.m0 & 0xffffu;
         const Word offset = inst.imm & 0xffffu;
-        if ((base & (bytes - 1)) || base + size > snapshot.size_bytes())
+        if ((base & (alignment - 1)) || base + size > snapshot.size_bytes())
             return Status::MemoryFault;
         const auto read = [&](Word reg, Word lane) {
             return Mask{wave.vgpr[reg][lane]} | (wide ? Mask{wave.vgpr[reg + 1][lane]} << 32 : 0);
@@ -2461,7 +2487,7 @@ private:
             return Mask{snapshot[index]} | (wide ? Mask{snapshot[index + 1]} << 32 : 0);
         };
         using LaneWords = std::array<Word, 4>;
-        std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{};
+        std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, write_masks{};
         std::array<Mask, Width> comparisons{}, loaded{}, stored{};
         std::array<LaneWords, Width> exchange_old{};
         const Word access = atomic ? GdsAtomicAccess : store ? GdsWriteAccess : GdsReadAccess;
@@ -2473,9 +2499,11 @@ private:
             for (Word transfer = 0; transfer < transfers; ++transfer) {
                 const Word delta = pair ? ((offset >> (transfer * 8)) & 255u) * scale : offset;
                 const Mask address = relative + delta;
-                if ((address & (bytes - 1)) || address + bytes > size)
+                if ((address & (alignment - 1)) || address + bytes > size)
                     return Status::MemoryFault;
                 const Word first = static_cast<Word>((base + address) / sizeof(Word));
+                const Word shift = static_cast<Word>((base + address) & 3u) * 8u;
+                const Word component_mask = narrow ? (1u << (bytes * 8)) - 1u : ~Word{0};
                 for (Word k = 0; k < width; ++k) {
                     const Word slot = transfer * width + k;
                     const Word index = first + k;
@@ -2502,8 +2530,23 @@ private:
                                                  (all_atomic ? GdsAtomicOnlyInPhase : 0);
                     }
                     const Word source = transfer ? second : inst.b;
-                    values[lane][slot] = store && !counter ? wave.vgpr[source + k][lane]
-                                                           : snapshot[index];
+                    if (narrow) {
+                        if (store) {
+                            values[lane][slot] = (wave.vgpr[source][lane] & component_mask) << shift;
+                            write_masks[lane][slot] = component_mask << shift;
+                        } else {
+                            Word value = (snapshot[index] >> shift) & component_mask;
+                            if (sign) {
+                                const Word sign_bit = 1u << (bytes * 8 - 1);
+                                value = (value ^ sign_bit) - sign_bit;
+                            }
+                            values[lane][slot] = value;
+                        }
+                    } else {
+                        values[lane][slot] = store && !counter ? wave.vgpr[source + k][lane]
+                                                               : snapshot[index];
+                        write_masks[lane][slot] = ~Word{0};
+                    }
                 }
             }
             if (cmp)
@@ -2518,7 +2561,8 @@ private:
                         const Word prior_count = other == lane ? slot : words_per_lane;
                         for (Word prior = 0; prior < prior_count; ++prior) {
                             if (indices[other][prior] == indices[lane][slot] &&
-                                values[other][prior] != values[lane][slot])
+                                ((values[other][prior] ^ values[lane][slot]) &
+                                 write_masks[other][prior] & write_masks[lane][slot]))
                                 return Status::ConflictingWrites;
                         }
                     }
@@ -2604,7 +2648,8 @@ private:
                         wave.SetVector(inst.dst + slot, lane,
                                        static_cast<Word>(loaded[lane] >> (slot * 32)));
                 } else if (store) {
-                    snapshot[index] = values[lane][slot];
+                    const Word mask = write_masks[lane][slot];
+                    snapshot[index] = (snapshot[index] & ~mask) | values[lane][slot];
                 } else {
                     wave.SetVector(inst.dst + slot, lane, values[lane][slot]);
                 }
