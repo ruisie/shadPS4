@@ -530,20 +530,34 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
     return Status::Advanced;
 }
 
+// Only identity-selected R32 integer texels have a certified, complete
+// physical atomic field. Other image representations remain exclusive.
+constexpr bool DrawImageAtomicField(Word word1, Word word3) {
+    const Word data = (word1 >> 20) & 63u;
+    const Word number = (word1 >> 26) & 15u;
+    return data == 4u && (number == 4u || number == 5u) && (word3 & 7u) == 4u;
+}
+
+constexpr Word DrawImageAtomicAccess(AtomicFunction fn, bool returning, Word word1, Word word3) {
+    return DrawImageAtomicField(word1, word3) ? DrawTraceAtomicClass(fn, 1, returning)
+                                             : DrawTraceExclusive;
+}
+
 // Image records share the bounded invocation trace. They name the
 // validated low descriptor table entry and a view-relative texel offset.
 // Raw accesses use per-lane offsets. Sampled accesses use a staged tap list.
 inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word binding,
                                    std::span<const Word> offsets, Mask active,
-                                   bool whole_view, bool writes) {
+                                   bool whole_view, Word access) {
     const auto trace = FindDrawTrace(resources);
     if (!trace)
         return Status::InvalidProgram;
     if (trace->empty())
         return Status::Advanced;
-    if (binding >= resources.size() || (whole_view && writes))
+    if (binding >= resources.size() || !access || access > DrawTraceExclusive + 8 ||
+        (whole_view && access != DrawTraceRead))
         return Status::InvalidProgram;
-    if (!writes && DrawTraceSkipRead(*trace, binding))
+    if (access == DrawTraceRead && DrawTraceSkipRead(*trace, binding))
         return Status::Advanced;
     auto data = *trace;
     Word cursor = data[0];
@@ -555,7 +569,7 @@ inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word bind
         data[at] = binding;
         data[at + 1] = DrawTraceImageTag;
         data[at + 2] = offset;
-        data[at + 3] = writes ? DrawTraceExclusive : DrawTraceRead;
+        data[at + 3] = access;
     };
     if (whole_view)
         record(DrawTraceWholeImage);
@@ -2212,7 +2226,9 @@ private:
                 publications.push_back(std::move(pub));
             }
         }
-        const auto recorded = RecordDrawImageTrace(resources, binding_index, offsets, active, false, true);
+        const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, wave.sgpr[inst.b + 1],
+                                                          wave.sgpr[inst.b + 3]) : DrawTraceExclusive;
+        const auto recorded = RecordDrawImageTrace(resources, binding_index, offsets, active, false, access);
         if (recorded != Status::Advanced)
             return recorded;
         for (Word lane = 0; lane < Width; ++lane) {
@@ -2668,7 +2684,7 @@ private:
         }
         if (!query && !lod_query) {
             const auto recorded = sampled ? sample_trace.Commit(resources, binding_index) :
-                RecordDrawImageTrace(resources, binding_index, trace_offsets, active, false, false);
+                RecordDrawImageTrace(resources, binding_index, trace_offsets, active, false, DrawTraceRead);
             if (recorded != Status::Advanced)
                 return recorded;
         }

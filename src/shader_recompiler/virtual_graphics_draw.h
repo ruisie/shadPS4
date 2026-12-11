@@ -401,7 +401,7 @@ public:
     struct ImageAccess {
         std::size_t mapping{};
         Word first{}, end{};
-        bool writes{};
+        Word access{};
     };
     using ImageAccesses = std::vector<ImageAccess>;
 
@@ -418,11 +418,11 @@ public:
                 continue;
             const Word index = trace[at], offset = trace[at + 2], access = trace[at + 3];
             if (index >= bindings.size() || bindings.size() - index < 2 ||
-                (access != DrawTraceRead && access != DrawTraceExclusive))
+                !access || access > DrawTraceExclusive + 8)
                 return std::nullopt;
             const auto& low = bindings[index];
             const auto& high = bindings[index + 1];
-            const bool writes = access == DrawTraceExclusive;
+            const bool writes = access != DrawTraceRead;
             const bool whole = offset == DrawTraceWholeImage;
             const Word texels = 1 + (trace[at + 1] & DrawTraceImageRunMask);
             if ((whole || writes) && texels != 1)
@@ -433,6 +433,9 @@ public:
                 low.first != high.first || low.count != high.count)
                 return std::nullopt;
             const auto key = Image(low, high);
+            if (access > DrawTraceExclusive &&
+                !DrawImageAtomicField(key.descriptor[1], key.descriptor[3]))
+                return std::nullopt;
             const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
                 return m.key == key && m.words.data() == storage.data() + low.first &&
                        m.words.size() == low.count && (!writes || m.writable);
@@ -457,15 +460,23 @@ public:
                 if (!target.writable || target.key.kind != Kind::Image)
                     continue;
                 if (source->key == target.key) {
-                    local.push_back({i, first, end, writes});
+                    local.push_back({i, first, end, access});
                 } else if (source->view && target.view &&
                            source->view->backing == target.view->backing) {
                     if (!source->flat->VisitOverlap(*target.flat, [&](auto a, auto b) {
                             const Word begin = std::max(first, a.first);
                             const Word limit = std::min(end, a.first + a.count);
-                            if (begin < limit)
+                            if (begin < limit) {
+                                // A reinterpretation through a narrow/packed
+                                // representation cannot inherit a reduction
+                                // certificate for its different physical fields.
+                                const Word mapped_access = access > DrawTraceExclusive &&
+                                    !DrawImageAtomicField(target.key.descriptor[1],
+                                                          target.key.descriptor[3])
+                                    ? DrawTraceExclusive : access;
                                 local.push_back({i, b.first + begin - a.first,
-                                                 b.first + limit - a.first, writes});
+                                                 b.first + limit - a.first, mapped_access});
+                            }
                             return true;
                         }))
                         return std::nullopt;
@@ -479,7 +490,8 @@ public:
             if (it != intervals.begin())
                 --it;
             for (; it != intervals.end() && it->first < access.end; ++it)
-                if (it->second.end > access.first && (access.writes || it->second.writes))
+                if (it->second.end > access.first &&
+                    (access.access == Virtual::DrawTraceExclusive || it->second.access != access.access))
                     return std::nullopt;
         }
         return local;
@@ -494,16 +506,17 @@ public:
             while (it != intervals.end() && it->first <= access.end) {
                 const bool overlap = it->first < access.end && it->second.end > access.first;
                 const bool adjacent = it->first == access.end || it->second.end == access.first;
-                if (!overlap && !(adjacent && it->second.writes == access.writes)) {
+                if (!overlap && !(adjacent && it->second.access == access.access)) {
                     ++it;
                     continue;
                 }
                 access.first = std::min(access.first, it->first);
                 access.end = std::max(access.end, it->second.end);
-                access.writes |= it->second.writes;
+                if (access.access != it->second.access)
+                    access.access = Virtual::DrawTraceExclusive;
                 it = intervals.erase(it);
             }
-            intervals.emplace(access.first, ImageInterval{access.end, access.writes});
+            intervals.emplace(access.first, ImageInterval{access.end, access.access});
         }
     }
 
@@ -604,7 +617,7 @@ private:
         std::optional<ImageView> view;
         std::optional<FlatSnapshot> flat;
     };
-    struct ImageInterval { Word end; bool writes; };
+    struct ImageInterval { Word end; Word access; };
     std::vector<Mapping> mappings;
     mutable std::vector<std::map<Word, ImageInterval>> image_history;
     bool sealed{};

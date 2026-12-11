@@ -870,19 +870,19 @@ void draw_trace_record(uint trace, inout uint cursor, uint selected,
 }
 
 void draw_image_trace_run(uint trace, inout uint cursor, uint binding_header,
-                          uint offset, uint texels, bool writes) {
+                          uint offset, uint texels, uint access) {
     if (trace == 0xffffffffu) return;
     uint at = trace + 1u + cursor++ * 4u;
     words[at] = (binding_header - buffer_base) / 7u;
     words[at + 1u] = 0x80000000u | (texels - 1u);
     words[at + 2u] = offset;
-    words[at + 3u] = writes ? 2u : 1u;
+    words[at + 3u] = access;
     words[trace] = cursor;
 }
 
 void draw_image_trace_record(uint trace, inout uint cursor, uint binding_header,
-                             uint offset, bool writes) {
-    draw_image_trace_run(trace, cursor, binding_header, offset, 1u, writes);
+                             uint offset, uint access) {
+    draw_image_trace_run(trace, cursor, binding_header, offset, 1u, access);
 }
 
 uint draw_trace_atomic_class(uint fn, uint width, bool returning) {
@@ -4003,12 +4003,12 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             for (uint i = 0u; i < sample_trace_count;) {
                 uint first;
                 uint texels = sample_trace_next_run(i, first);
-                draw_image_trace_run(trace, cursor, binding_header, first, texels, false);
+                draw_image_trace_run(trace, cursor, binding_header, first, texels, 1u);
             }
         } else {
             for (uint lane = 0u; lane < 64u; ++lane)
                 if (lane_set(exec_mask, lane))
-                    draw_image_trace_record(trace, cursor, binding_header, trace_offsets[lane], false);
+                    draw_image_trace_record(trace, cursor, binding_header, trace_offsets[lane], 1u);
         }
     }
     for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
@@ -6154,9 +6154,14 @@ uint step_wave(uint w) {
         uint trace_status = draw_trace_begin(uint(bitCount(effect_mask.x) + bitCount(effect_mask.y)),
                                             trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
+        uint word1 = words[base + SGPR + b + 1u], word3 = words[base + SGPR + b + 3u];
+        uint number = (word1 >> 26u) & 15u;
+        bool raw_r32 = ((word1 >> 20u) & 63u) == 4u &&
+                       (number == 4u || number == 5u) && (word3 & 7u) == 4u;
+        uint access = atom && raw_r32 ? draw_trace_atomic_class(fn, 1u, rtn) : 2u;
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(effect_mask, lane))
-                draw_image_trace_record(trace, cursor, binding_header, offsets[lane] - start, true);
+                draw_image_trace_record(trace, cursor, binding_header, offsets[lane] - start, access);
         for (uint lane=0u;lane<64u;++lane) if (lane_set(effect_mask,lane)) {
             for (uint c=0u;c<4u;++c) words[offsets[lane]+c]=after[lane][c];
             if (rtn) write_v(base,dst,lane,atomic_old[lane]);
@@ -7032,7 +7037,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 163u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 164u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
