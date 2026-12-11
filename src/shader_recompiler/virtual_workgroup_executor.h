@@ -260,6 +260,13 @@ inline constexpr Word GdsWide128 = 1u << 11;
 inline constexpr Word GdsNarrowTransfer = 1u << 12;
 inline constexpr Word GdsNarrow16 = 1u << 13;
 inline constexpr Word GdsNarrowSigned = 1u << 14;
+// A memory-source atomic is tracked as a mixed read/write transaction,
+// not an atomic-only snapshot: its source must participate in race checks.
+inline constexpr Word GdsSource2 = 1u << 15;
+inline constexpr Word GdsSource2FunctionShift = 16;
+constexpr Word GdsSource2Control(AtomicFunction fn) {
+    return GdsSource2 | (Word(fn) << GdsSource2FunctionShift);
+}
 constexpr Word GdsWideControl(Word regs) {
     return GdsWideTransfer | (regs == 4 ? GdsWide128 : 0u);
 }
@@ -2372,6 +2379,7 @@ private:
         const Word extension = static_cast<Word>(inst.imm >> 32);
         const bool extended = (extension & GdsWideTransfer) != 0;
         const bool narrow = (extension & GdsNarrowTransfer) != 0;
+        const bool source2 = (extension & GdsSource2) != 0;
         const bool sign = narrow && (extension & GdsNarrowSigned);
         const Word width = extended ? ((extension & GdsWide128) ? 4u : 3u) : wide ? 2u : 1u;
         const Word bytes = narrow ? ((extension & GdsNarrow16) ? 2u : 1u) :
@@ -2384,9 +2392,10 @@ private:
         const bool pair = (extension & GdsPair) != 0;
         const bool stride64 = (extension & GdsPairStride64) != 0;
         const Word second = (extension >> GdsPairSecondShift) & 255u;
-        const Word transfers = pair ? 2u : 1u;
+        const Word transfers = pair || source2 ? 2u : 1u;
         const Word words_per_lane = transfers * width;
-        const auto fn = DecodeDataShareAtomic(encoded, pair || extended || narrow ? 0u : extension);
+        const auto fn = source2 ? static_cast<AtomicFunction>((extension >> GdsSource2FunctionShift) & 15u)
+                                : DecodeDataShareAtomic(encoded, pair || extended || narrow ? 0u : extension);
         const Word compare = (inst.imm >> GdsCompareShift) & 255u;
         const bool counter = (inst.imm & GdsWaveCounter) != 0;
         const bool cmp = atomic && AtomicTwoOperand(fn);
@@ -2402,6 +2411,12 @@ private:
                 (flags & 255u) == ((flags >> 8) & 255u) ||
                 (store ? second > VectorRegisters - width : second != 0))
                 return Status::InvalidProgram;
+        } else if (source2) {
+            const Word flags = static_cast<Word>(inst.imm);
+            if ((extension & ~(GdsSource2 | (15u << GdsSource2FunctionShift))) ||
+                (flags & ~0x7fffu) != GdsWrite || inst.b || inst.dst ||
+                fn == AtomicFunction::CmpSwap)
+                return Status::InvalidProgram;
         } else if (extended || narrow) {
             const Word allowed = extended ? GdsWideTransfer | GdsWide128 :
                                             GdsNarrowTransfer | GdsNarrow16 | GdsNarrowSigned;
@@ -2416,7 +2431,7 @@ private:
             (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - words_per_lane) ||
             (counter && (wide || !store || !atomic || !rtn || inst.a || inst.b ||
                          (fn != AtomicFunction::Add && fn != AtomicFunction::Sub))) ||
-            (!pair && !extended && !narrow && (atomic ? !store ||
+            (!pair && !extended && !narrow && !source2 && (atomic ? !store ||
                                     (cmp ? compare > VectorRegisters - width : compare != 0)
                               : inst.imm >= GdsAtomic)))
             return Status::InvalidProgram;
@@ -2435,7 +2450,7 @@ private:
         if (counter && active != wave.exec)
             return Status::UndefinedInput; // helper-lane counter allocation is not certified
         if (!wave.m0_defined || (!counter && (wave.vector_defined[inst.a] & active) != active) ||
-            (store && !counter && !defined(inst.b)) ||
+            (store && !counter && !source2 && !defined(inst.b)) ||
             (pair && store && !defined(second)) || (cmp && !defined(compare)))
             return Status::UndefinedInput;
 
@@ -2490,17 +2505,22 @@ private:
         std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, write_masks{};
         std::array<Mask, Width> comparisons{}, loaded{}, stored{};
         std::array<LaneWords, Width> exchange_old{};
-        const Word access = atomic ? GdsAtomicAccess : store ? GdsWriteAccess : GdsReadAccess;
+        const auto displacement = std::int64_t{LdsSource2Displacement(offset)} * 4;
         const Word scale = bytes * (stride64 ? 64u : 1u);
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
             const Mask relative = counter ? 0 : Mask{wave.vgpr[inst.a][lane]};
             for (Word transfer = 0; transfer < transfers; ++transfer) {
-                const Word delta = pair ? ((offset >> (transfer * 8)) & 255u) * scale : offset;
-                const Mask address = relative + delta;
-                if ((address & (alignment - 1)) || address + bytes > size)
+                const auto delta = source2 ? (transfer ? displacement : 0)
+                    : std::int64_t{pair ? ((offset >> (transfer * 8)) & 255u) * scale : offset};
+                const auto address = static_cast<std::int64_t>(relative) + delta;
+                if (address < 0 || (address & (alignment - 1)) || address + bytes > size)
                     return Status::MemoryFault;
+                // For a zero displacement the source is also the destination.
+                // Keep its write ownership instead of overwriting it with a read.
+                const bool writes = store && (!source2 || !transfer || displacement == 0);
+                const Word access = atomic ? GdsAtomicAccess : writes ? GdsWriteAccess : GdsReadAccess;
                 const Word first = static_cast<Word>((base + address) / sizeof(Word));
                 const Word shift = static_cast<Word>((base + address) & 3u) * 8u;
                 const Word component_mask = narrow ? (1u << (bytes * 8)) - 1u : ~Word{0};
@@ -2523,10 +2543,10 @@ private:
                         const Word other_waves = waves_in_phase & ~wave_bit;
                         const bool all_atomic = atomic &&
                                                 (!waves_in_phase || (previous & GdsAtomicOnlyInPhase));
-                        if (other_waves && !all_atomic && (store || (previous & GdsWrittenInPhase)))
+                        if (other_waves && !all_atomic && (writes || (previous & GdsWrittenInPhase)))
                             return Status::ConflictingWrites;
                         next_access[lane][slot] = (previous & ~GdsAtomicOnlyInPhase) | wave_bit |
-                                                 (store ? GdsWrittenInPhase : 0) |
+                                                 (writes ? GdsWrittenInPhase : 0) |
                                                  (all_atomic ? GdsAtomicOnlyInPhase : 0);
                     }
                     const Word source = transfer ? second : inst.b;
@@ -2543,15 +2563,15 @@ private:
                             values[lane][slot] = value;
                         }
                     } else {
-                        values[lane][slot] = store && !counter ? wave.vgpr[source + k][lane]
-                                                               : snapshot[index];
+                        values[lane][slot] = store && !counter && !source2 ?
+                            wave.vgpr[source + k][lane] : snapshot[index];
                         write_masks[lane][slot] = ~Word{0};
                     }
                 }
             }
             if (cmp)
                 comparisons[lane] = read(compare, lane);
-            if (store && !atomic) {
+            if (store && !atomic && !source2) {
                 // Compare every dword, including a first transfer aliasing
                 // another lane's second transfer. Nothing has been published.
                 for (Word other = 0; other <= lane; ++other) {
@@ -2572,7 +2592,41 @@ private:
         // Form all old/new atomic values before publishing registers,
         // ownership metadata or backing memory. A later lane observes the
         // last earlier operation at its address, not a fresh host load.
-        if (atomic && pair) {
+        if (source2) {
+            // The second operand is read from GDS itself. Snapshot every
+            // source before publication and reject inter-lane read/write
+            // aliasing whose guest arbitration order is not established.
+            for (Word lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                const Mask operand = Mask{values[lane][width]} |
+                    (wide ? Mask{values[lane][width + 1]} << 32 : 0);
+                for (Word other = 0; other < Width; ++other) {
+                    if (other == lane || !(active & LaneBit(other)))
+                        continue;
+                    if (indices[lane][0] == indices[other][width])
+                        return Status::ConflictingWrites;
+                    if (fn == AtomicFunction::Swap && indices[lane][0] == indices[other][0]) {
+                        const Mask other_operand = Mask{values[other][width]} |
+                            (wide ? Mask{values[other][width + 1]} << 32 : 0);
+                        if (operand != other_operand)
+                            return Status::ConflictingWrites;
+                    }
+                }
+                Mask old = read_memory(indices[lane][0]);
+                for (Word other = lane; other != 0;) {
+                    --other;
+                    if ((active & LaneBit(other)) && indices[other][0] == indices[lane][0]) {
+                        old = stored[other];
+                        break;
+                    }
+                }
+                if (!AtomicInputsAdmissible(fn, old, operand, 0, wide))
+                    return Status::UndefinedInput;
+                stored[lane] = wide ? AtomicValue64(fn, old, operand, 0)
+                                    : AtomicValue(fn, Word(old), Word(operand), 0);
+            }
+        } else if (atomic && pair) {
             // Exchange each address in guest logical lane order. Each
             // returning dword sees the last preceding exchange to that
             // dword, including a first/second address alias.
@@ -2638,7 +2692,10 @@ private:
                 }
                 if (!access_state.empty())
                     access_state[index] = next_access[lane][slot];
-                if (atomic && pair) {
+                if (source2) {
+                    if (slot < width)
+                        snapshot[index] = static_cast<Word>(stored[lane] >> (slot * 32));
+                } else if (atomic && pair) {
                     snapshot[index] = values[lane][slot];
                     wave.SetVector(inst.dst + slot, lane, exchange_old[lane][slot]);
                 } else if (atomic) {
