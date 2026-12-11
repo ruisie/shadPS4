@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 151;
+constexpr Word AbiVersion = 152;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -297,6 +297,7 @@ static_assert(static_cast<Word>(ResourceKind::GdsSynchronizedSnapshot) == 13);
 static_assert(static_cast<Word>(ResourceKind::GdsDispatchSnapshot) == 14);
 static_assert(static_cast<Word>(ResourceKind::GdsAtomicSnapshot) == 15);
 static_assert(static_cast<Word>(ResourceKind::GwsSnapshot) == 16);
+static_assert(static_cast<Word>(ResourceKind::GdsDrawSnapshot) == 17);
 
 inline bool ParallelReadOnlyBinding(const RawBinding& binding) {
     if (binding.draw_write)
@@ -338,10 +339,10 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
     bool seen_gds = false, seen_gws = false;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
-        if (b.kind > ResourceKind::GwsSnapshot ||
+        if (b.kind > ResourceKind::GdsDrawSnapshot ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             (b.draw_write && b.kind != ResourceKind::Buffer &&
-             b.kind != ResourceKind::GdsAtomicSnapshot) ||
+             b.kind != ResourceKind::GdsAtomicSnapshot && b.kind != ResourceKind::GdsDrawSnapshot) ||
             ((b.scalar_readable || b.read_only) && b.draw_write) ||
             (b.read_only && b.kind != ResourceKind::Buffer) ||
             (b.image_alias && !IsImageSnapshot(b.kind)) ||
@@ -370,6 +371,18 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 b.count > (storage_words - b.first) / GdsStorageMultiplier(b.kind) ||
                 b.descriptor != std::array<Word, 4>{})
                 return false;
+            if (b.kind == ResourceKind::GdsDrawSnapshot) {
+                if (!b.draw_write)
+                    return false;
+                for (const auto& other : bindings) {
+                    if (&other == &b)
+                        continue;
+                    const Mask end = Mask{other.first} +
+                                     Mask{other.count} * GdsStorageMultiplier(other.kind);
+                    if (Mask{b.first} < end && Mask{other.first} < Mask{b.first} + Mask{b.count} * 4)
+                        return false;
+                }
+            }
             seen_gds = true;
             continue;
         }
