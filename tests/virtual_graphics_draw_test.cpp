@@ -1208,6 +1208,60 @@ static void CheckCrossStageBufferCoherence() {
     }
 }
 
+static void CheckTraceWriteCoverage() {
+    using K = ResourceKind;
+    constexpr Word count = 18;
+    constexpr Mask address = 0x4000;
+    for (bool image : {false, true}) {
+        std::vector<Word> storage(count + DrawTraceWords), peer(count);
+        std::vector<Gpu::RawBinding> bindings;
+        R::DrawBufferCoherence buffers;
+        R::DrawExactCoherence images;
+        if (image) {
+            storage[0] = storage[1] = peer[0] = peer[1] = 2;
+            bindings.push_back({{1, 2, 3, 4}, 0, count, 0, K::ImageWriteLow});
+            bindings.push_back({{5, 6, 7, 8}, 0, count, 4, K::ImageWriteHigh});
+            const auto key = R::DrawExactCoherence::Image(bindings[0], bindings[1]);
+            assert(images.Register(key, std::span{storage}.first(count), true, 2));
+            assert(images.Register(key, peer, true, 2));
+        } else {
+            bindings.push_back({{Word(address), 0, count * 4, 0}, 0, count, 0,
+                                K::Buffer, false, true});
+            assert(buffers.Register(address, std::span{storage}.first(count), true));
+            assert(buffers.Register(address, peer, true));
+        }
+        bindings.push_back({{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true});
+        buffers.Seal();
+        images.Seal();
+        R::ReadOnlyBufferSet view{bindings, storage, storage, {},
+                                  image ? nullptr : &buffers, image ? &images : nullptr};
+        const auto original = storage, original_peer = peer;
+        const auto record = [&](std::vector<Word>& actual, Word access) {
+            actual[count] = 1;
+            actual[count + 1] = image ? 0u : Word(address);
+            actual[count + 2] = image ? DrawTraceImageTag : 0u;
+            actual[count + 3] = image ? 2u : 1u;
+            actual[count + 4] = access;
+        };
+        const Word first = image ? 2u : 0u;
+        auto output = storage;
+        output[first] = 7;
+        assert(!view.AcceptOutput(output)); // omitted trace
+        record(output, DrawTraceRead);
+        assert(!view.AcceptOutput(output)); // read cannot authorize write
+        record(output, DrawTraceExclusive);
+        output[image ? 6u : first] ^= image ? 1u : 0x100u;
+        assert(!view.AcceptOutput(output)); // adjacent texel/byte is not covered
+        assert(storage == original && peer == original_peer);
+        output = storage;
+        output[first] = 7;
+        record(output, DrawTraceExclusive);
+        assert(view.AcceptOutput(output));
+        assert(storage[first] == 7 && peer[first] == 7);
+        assert(storage[count] == 0);
+    }
+}
+
 static void CheckDrawBufferOrderingTrace() {
     using K = ResourceKind;
     constexpr Word count = 8;
@@ -1399,6 +1453,7 @@ int main() {
     CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();
     CheckDrawBufferOrderingTrace();
+    CheckTraceWriteCoverage();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
     CheckSharedBufferWritePermissions();

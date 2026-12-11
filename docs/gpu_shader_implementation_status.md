@@ -764,3 +764,23 @@ The graphics admission remains experimental.
   checks for signed/unsigned raw aliases and packed-format rejection.
   This is an admission extension, not an implementation of guest
   inter-wave scheduling. Build and hardware validation remain deferred.
+
+## Graphics arbitration and byte footprints (wave ABI 165; verification pending)
+
+- Trace-enabled graphics buffer and image atomics, and tracked draw GDS
+  atomics, reject overlapping lanes without a commutative reduction
+  certificate. This avoids claiming guest lane arbitration from the
+  interpreter's deterministic lane-number order. Standalone compute
+  and legacy reference snapshots retain their existing behavior.
+- Buffer history uses four independent byte access classes per dword.
+  Disjoint subword stores and reads may share a snapshot word across
+  replay groups; atomic reduction certificates must cover a complete,
+  naturally aligned 32- or 64-bit operand.
+- Before canonical publication, compare changed bytes and image texels
+  against the recorded write footprint, including projected aliases.
+  A missing or read-only record cannot authorize a write. Reject the
+  invocation before committing either its hazard history or peer data.
+- Added regression sources for lane 31/32 collisions, independent byte
+  writes, atomic width and alignment, and unrecorded output changes.
+  Build and differential execution have not been performed. Guest
+  ordering of noncommutative accesses remains unverified.

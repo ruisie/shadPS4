@@ -312,6 +312,27 @@ public:
         }
     }
 
+    // Verify the claimed write footprint against the actual private
+    // snapshot delta before any history or peer snapshot is updated.
+    bool CoversChanges(Address address, std::span<const Word> before,
+                       std::span<const Word> after, const AccessHistory& local) const {
+        if (before.size() != after.size() || !CanPublish(address, before))
+            return false;
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            const Word changed = before[i] ^ after[i];
+            if (!changed)
+                continue;
+            const auto found = local.find(address + i * sizeof(Word));
+            if (found == local.end())
+                return false;
+            for (Word byte = 0; byte < 4; ++byte)
+                if ((changed & (255u << (byte * 8))) &&
+                    ByteAccess(found->second, byte) <= Virtual::DrawTraceRead)
+                    return false;
+        }
+        return true;
+    }
+
     struct WritebackSlice {
         Address address{};
         std::span<const Word> words;
@@ -563,6 +584,36 @@ public:
             }
             intervals.emplace(access.first, ImageInterval{access.end, access.access});
         }
+    }
+
+    // Image histories use canonical texel intervals. Validate every
+    // unrecorded gap against the captured input. Alias projection has
+    // already mapped writes onto every affected writable snapshot.
+    bool CoversImageChanges(const Key& key, std::span<const Word> before,
+                            std::span<const Word> after, const ImageAccesses& local) const {
+        if (key.kind != Kind::Image || before.size() != after.size())
+            return false;
+        const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
+            return m.key == key && m.writable && m.words.data() == before.data() &&
+                   m.words.size() == before.size();
+        });
+        if (source == mappings.end())
+            return false;
+        const auto index = static_cast<std::size_t>(source - mappings.begin());
+        std::vector<std::pair<Word, Word>> writes;
+        for (const auto& record : local)
+            if (record.mapping == index && record.access > Virtual::DrawTraceRead)
+                writes.emplace_back(record.first, record.end);
+        std::ranges::sort(writes);
+        std::size_t cursor = 0;
+        for (const auto& [first, end] : writes) {
+            if (first > cursor &&
+                !std::ranges::equal(before.subspan(cursor, first - cursor),
+                                    after.subspan(cursor, first - cursor)))
+                return false;
+            cursor = std::max(cursor, std::size_t{end});
+        }
+        return std::ranges::equal(before.subspan(cursor), after.subspan(cursor));
     }
 
     // A registered raw image may skip reads only when no writable view
@@ -1160,9 +1211,12 @@ struct ReadOnlyBufferSet {
         }
         if (coherence) {
             for (const auto* surface : surfaces) {
-                if (surface->kind == Virtual::ResourceKind::Buffer && surface->draw_write &&
-                    !coherence->CanPublish(BufferBase(*surface),
-                                           storage.subspan(surface->first, surface->count)))
+                if (surface->kind != Virtual::ResourceKind::Buffer || !surface->draw_write)
+                    continue;
+                const auto before = storage.subspan(surface->first, surface->count);
+                if (!coherence->CanPublish(BufferBase(*surface), before) ||
+                    (trace_history && !coherence->CoversChanges(BufferBase(*surface), before,
+                         actual.subspan(surface->first, surface->count), *trace_history)))
                     return false;
             }
         }
@@ -1182,8 +1236,11 @@ struct ReadOnlyBufferSet {
                 const auto key = exact_key(*surface);
                 if (key) {
                     const Word prefix = header(*surface);
-                    if (!exact_coherence->CanPublish(*key,
-                            storage.subspan(surface->first, StorageWords(*surface)), prefix) ||
+                    const auto before = storage.subspan(surface->first, StorageWords(*surface));
+                    if (!exact_coherence->CanPublish(*key, before, prefix) ||
+                        (image_trace_history && key->kind == DrawExactCoherence::Kind::Image &&
+                         !exact_coherence->CoversImageChanges(*key, before,
+                             actual.subspan(surface->first, StorageWords(*surface)), *image_trace_history)) ||
                         !exact_coherence->CanPublishPayload(*key,
                             actual.subspan(surface->first + prefix, StorageWords(*surface) - prefix), prefix))
                         return false;
