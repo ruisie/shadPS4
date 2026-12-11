@@ -237,8 +237,8 @@ inline constexpr Word GdsAtomic = 1u << 17;
 inline constexpr Word GdsReturn = 1u << 18;
 inline constexpr Word GdsFunctionShift = 19;
 // Relative LDS source-two encodings carry a signed 15-bit dword
-// displacement, one width bit and an AtomicFunction. The alternate
-// address-derived displacement form is deliberately not encoded.
+// displacement, one width bit, an AtomicFunction, and an optional
+// per-lane packed-address selector.
 inline constexpr Word LdsSource2Wide = 1u << 15;
 inline constexpr Word LdsSource2FunctionShift = 16;
 inline constexpr Word LdsSource2AddressOffset = 1u << 20;
