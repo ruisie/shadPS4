@@ -807,8 +807,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (GwsHasValue(fn) && !Vector(b))
                 return bad();
             result.uses_gws = true;
+            const bool drains_gds = fn == GwsFunction::Barrier && index &&
+                source[index - 1].opcode == Opcode::S_WAITCNT &&
+                (source[index - 1].control.sopp.simm & 0xf00u) == 0;
             op = {Op::Gws, 0, GwsHasValue(fn) ? b.code : 0u, 0,
-                  GwsControl(fn, static_cast<Word>(inst.control.ds.offset0))};
+                  GwsControl(fn, static_cast<Word>(inst.control.ds.offset0), drains_gds)};
             break;
         }
         case Opcode::DS_ADD_SRC2_U32:
@@ -4358,16 +4361,21 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.raw_buffer_sgpr = body.raw_buffer_sgpr;
         result.fetch_base_vertex_sgpr = fetch->base_vertex_sgpr;
     }
+    const auto clear_drain_certificate = [](Instruction& target) {
+        if (target.op == Op::Barrier)
+            target.imm = 0;
+        else if (target.op == Op::Gws)
+            target.imm &= ~Mask{GwsDrainsGds};
+    };
     for (const auto& inst : result.code) {
-        if (HasBranchTarget(inst.op) && result.code[inst.imm].op == Op::Barrier)
-            result.code[inst.imm].imm = 0;
+        if (HasBranchTarget(inst.op))
+            clear_drain_certificate(result.code[inst.imm]);
     }
     if (indirect_pc) {
         // A computed branch may reach any decoded instruction, including
-        // an S_BARRIER that would otherwise inherit a preceding waitcnt.
+        // either barrier form that would otherwise inherit a waitcnt.
         for (auto& inst : result.code)
-            if (inst.op == Op::Barrier)
-                inst.imm = 0;
+            clear_drain_certificate(inst);
         for (Word index = 0; index < pcs.size(); ++index)
             result.code.push_back({Op::GuestPcEntry,index,0,0,*guest_base + pcs[index]});
     }
