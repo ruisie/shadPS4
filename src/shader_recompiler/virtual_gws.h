@@ -73,6 +73,9 @@ struct GwsStep {
     Status status = Status::InvalidProgram;
     bool retired{};
     bool drained_dispatch{};
+    bool drained_barrier{};
+    Word resource{};
+    Word epoch{};
 };
 
 // Memory layout is shared by the scalar CPU oracle and the Vulkan VM:
@@ -94,6 +97,46 @@ inline bool GwsAllPeersDrained(std::span<const Word> storage, Word self,
             return false;
     }
     return true;
+}
+
+// A partial rendezvous can order accesses within a workgroup only when
+// every logical wave of that group is stopped at this generation. The
+// last arrival has no waiter record yet, so count it explicitly.
+inline bool GwsGroupDrained(std::span<const Word> storage, Word group, Word self,
+                            Word resource, Word epoch) {
+    if (group >= storage[0])
+        return false;
+    const Word waves = storage[1];
+    for (Word w = 0; w < waves; ++w) {
+        const Word participant = group * waves + w;
+        if (participant == self)
+            continue;
+        const auto waiter = storage.subspan(GwsWaitBase + participant * GwsWaitWords,
+                                            GwsWaitWords);
+        if (waiter[0] != Word(GwsWaitMode::DrainedBarrier) ||
+            waiter[1] != resource || waiter[2] != epoch)
+            return false;
+    }
+    return true;
+}
+
+// The three ledger planes are intra-group phase, dispatch ownership,
+// and last group. A partial barrier must never discard the latter two:
+// nonparticipants can still race with any of the participating groups.
+// Run only at generation release, before any waiting wave can resume.
+inline void GwsClearDrainedGroupPhases(std::span<const Word> storage,
+                                      std::span<Word> metadata, Word self,
+                                      Word resource, Word epoch) {
+    if (storage[1] <= 1 || metadata.empty())
+        return;
+    const auto count = metadata.size() / 3;
+    const auto last_groups = metadata.subspan(count * 2, count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const Word owner = last_groups[i];
+        if (metadata[i] && owner &&
+            GwsGroupDrained(storage, owner - 1, self, resource, epoch))
+            metadata[i] = 0;
+    }
 }
 
 // A blocked instruction is revisited without issuing it a second time.
@@ -203,9 +246,9 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
             const bool full_dispatch = drains_gds && outstanding == max_waiters - 1 &&
                 GwsAllPeersDrained(storage, group * wave_count + wave, rid, epoch);
             resource[0] = Word(GwsResourceMode::Barrier);
-            ++epoch;
+            const Word released_epoch = epoch++;
             counter = value;
-            return {Status::Advanced, true, full_dispatch};
+            return {Status::Advanced, true, full_dispatch, drains_gds, rid, released_epoch};
         }
         if (outstanding >= max_waiters || state.pc > std::numeric_limits<Word>::max())
             return {};

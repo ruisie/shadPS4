@@ -4508,6 +4508,31 @@ bool gws_all_peers_drained(uint backing, uint participants, uint self, uint rid,
     return true;
 }
 
+bool gws_group_drained(uint backing, uint group, uint self, uint rid, uint epoch) {
+    uint groups = words[backing], waves = words[backing + 1u];
+    if (group >= groups) return false;
+    for (uint w = 0u; w < waves; ++w) {
+        uint participant = group * waves + w;
+        if (participant == self) continue;
+        uint at = backing + GWS_WAIT_BASE + participant * GWS_WAIT_WORDS;
+        if (words[at] != 3u || words[at + 1u] != rid || words[at + 2u] != epoch)
+            return false;
+    }
+    return true;
+}
+
+void gws_clear_drained_group_phases(uint backing, uint metadata, uint metadata_words,
+                                    uint self, uint rid, uint epoch) {
+    if (words[backing + 1u] <= 1u || metadata_words == 0u) return;
+    uint count = metadata_words / 3u;
+    for (uint i = 0u; i < count; ++i) {
+        uint owner = words[metadata + count * 2u + i];
+        if (words[metadata + i] != 0u && owner != 0u &&
+            gws_group_drained(backing, owner - 1u, self, rid, epoch))
+            words[metadata + i] = 0u;
+    }
+}
+
 // Serialized dispatches own the complete synchronization table. Pending
 // GWS operations leave PC unchanged, so they can resume after any number
 // of workgroup slices or a host checkpoint/restore.
@@ -4602,9 +4627,14 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
             bool full_dispatch = drains_gds && outstanding == max_waiters - 1u &&
                 gws_all_peers_drained(backing, max_waiters,
                     (params.gds_group - 1u) * waves + w, rid, epoch);
-            // Clear only the race-tracking planes; never discard GDS data.
-            if (full_dispatch)
+            // A full rendezvous releases dispatch ownership. A partial
+            // one orders only fully participating workgroups internally.
+            if (full_dispatch) {
                 for (uint i = 0u; i < metadata_words; ++i) words[metadata + i] = 0u;
+            } else if (drains_gds) {
+                gws_clear_drained_group_phases(backing, metadata, metadata_words,
+                    (params.gds_group - 1u) * waves + w, rid, epoch);
+            }
             words[resource] = 3u;
             words[resource + 2u] = epoch + 1u;
             words[resource + 1u] = value;
@@ -6615,7 +6645,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 153u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 154u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

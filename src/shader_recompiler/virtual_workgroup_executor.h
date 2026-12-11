@@ -1158,8 +1158,14 @@ public:
                                              wave, inst);
                 if (step.status != Status::Advanced)
                     return step.status;
-                if (step.drained_dispatch)
+                if (step.drained_dispatch) {
                     std::ranges::fill(*metadata, 0u);
+                } else if (step.drained_barrier) {
+                    const Word self = (binding->gds_group - 1) *
+                                      static_cast<Word>(waves.size()) + static_cast<Word>(index);
+                    GwsClearDrainedGroupPhases(binding->data, *metadata, self,
+                                              step.resource, step.epoch);
+                }
                 if (step.retired)
                     ++wave.pc;
                 // A pending wave yields its turn without marking S_BARRIER
