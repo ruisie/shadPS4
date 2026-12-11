@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 154;
+constexpr Word AbiVersion = 155;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -351,7 +351,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             return false;
         if (b.kind == ResourceKind::GwsSnapshot) {
             if (seen_gws || b.sgpr || b.descriptor != std::array<Word, 4>{} ||
-                b.count < GwsWaitBase + GwsWaitWords ||
+                b.count < GwsStorageWords(1, 1) ||
                 b.count > GwsStorageWords(GwsMaxGroups, GwsMaxWaves))
                 return false;
             // Synchronization bookkeeping is never a shader-visible

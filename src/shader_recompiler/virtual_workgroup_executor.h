@@ -1160,11 +1160,14 @@ public:
                     return step.status;
                 if (step.drained_dispatch) {
                     std::ranges::fill(*metadata, 0u);
+                    GwsResetScope(binding->data);
                 } else if (step.drained_barrier) {
                     const Word self = (binding->gds_group - 1) *
                                       static_cast<Word>(waves.size()) + static_cast<Word>(index);
                     GwsClearDrainedGroupPhases(binding->data, *metadata, self,
                                               step.resource, step.epoch);
+                    GwsReleaseScopedGds(binding->data, *metadata, self,
+                                        step.resource, step.epoch, GdsOwnerMask);
                 }
                 if (step.retired)
                     ++wave.pc;
@@ -2606,13 +2609,16 @@ private:
                 }
             }
         }
+        std::span<const Word> gws_scope;
         if (kind == ResourceKind::GdsDispatchSnapshot) {
             for (const auto& sync : buffers) {
                 if (sync.kind != ResourceKind::GwsSnapshot)
                     continue;
                 if (sync.gds_group != owner || sync.data.size() < GwsWaitBase ||
-                    sync.data[1] != waves.size() || !GwsGdsMetadata(sync, buffers))
+                    sync.data[1] != waves.size() || !GwsGdsMetadata(sync, buffers) ||
+                    sync.data[3] > sync.data[0])
                     return Status::InvalidProgram;
+                gws_scope = sync.data;
             }
         }
         const bool atomic_snapshot = kind == ResourceKind::GdsAtomicSnapshot;
@@ -2669,6 +2675,8 @@ private:
                     const Word index = first + k;
                     indices[lane][slot] = index;
                     if (!owners.empty()) {
+                        if (!gws_scope.empty() && !GwsScopeAllows(gws_scope, owner - 1, index))
+                            return Status::ConflictingWrites;
                         next_owner[lane][slot] = TrackDispatchGds(
                             owners[index], owner, access, kind == ResourceKind::GdsDrawSnapshot);
                         if (!next_owner[lane][slot])

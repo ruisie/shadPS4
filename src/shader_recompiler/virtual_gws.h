@@ -23,7 +23,12 @@ inline constexpr Word GwsMaxResources = 64;
 inline constexpr Word GwsMaxGroups = 16384;
 inline constexpr Word GwsMaxWaves = 16;
 inline constexpr Word GwsMaxCounter = 65535;
-inline constexpr Word GwsHeaderWords = 3;
+// One conservative, immutable partial-dispatch cohort per full fence epoch.
+// The fourth header word is its member count. Membership is followed by
+// a bitset of GDS words restricted to that cohort until a full rendezvous.
+inline constexpr Word GwsHeaderWords = 4;
+inline constexpr Word GwsScopedGdsWords = 16384;
+inline constexpr Word GwsScopeBitWords = GwsScopedGdsWords / 32;
 inline constexpr Word GwsResourceWords = 6;
 inline constexpr Word GwsWaitWords = 4;
 inline constexpr Word GwsResourceBase = GwsHeaderWords;
@@ -52,10 +57,17 @@ constexpr Word GwsControl(GwsFunction fn, Word offset, bool drains_gds = false) 
     return (Word(fn) << 6) | offset | (drains_gds ? GwsDrainsGds : 0u);
 }
 
+constexpr Word GwsMembersBase(Word groups, Word waves) {
+    return GwsWaitBase + groups * waves * GwsWaitWords;
+}
+constexpr Word GwsScopeBitsBase(Word groups, Word waves) {
+    return GwsMembersBase(groups, waves) + groups;
+}
+
 constexpr Word GwsStorageWords(Word groups, Word waves) {
     if (!groups || groups > GwsMaxGroups || !waves || waves > GwsMaxWaves)
         return 0;
-    return GwsWaitBase + groups * waves * GwsWaitWords;
+    return GwsScopeBitsBase(groups, waves) + GwsScopeBitWords;
 }
 
 inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, Word resources) {
@@ -139,6 +151,67 @@ inline void GwsClearDrainedGroupPhases(std::span<const Word> storage,
     }
 }
 
+// The cohort is deliberately fixed until a full dispatch fence. This
+// avoids forgetting an old access by a group that did not participate in
+// a later barrier. A protected word may be handed off inside the cohort,
+// but no outsider can access it, even when its current owner is zero.
+inline bool GwsScopeAllows(std::span<const Word> storage, Word group, Word index) {
+    if (group >= storage[0] || index >= GwsScopedGdsWords)
+        return false;
+    const Word base = GwsScopeBitsBase(storage[0], storage[1]);
+    const bool protected_word = (storage[base + index / 32] & (1u << (index % 32))) != 0;
+    return !protected_word ||
+           (storage[3] >= 2 && storage[GwsMembersBase(storage[0], storage[1]) + group] == 1);
+}
+
+inline void GwsResetScope(std::span<Word> storage) {
+    storage[3] = 0;
+    std::ranges::fill(storage.subspan(GwsMembersBase(storage[0], storage[1])), 0u);
+}
+
+// Release exclusive GDS ownership only if the complete cohort has
+// arrived with drain certificates. Nonmembers' words and pre-existing
+// shared (ownerless) words are not admitted to the cohort. Once a word
+// is protected, a later cohort barrier may also release shared reads or
+// atomics, because outsiders have been excluded for its whole lifetime.
+inline void GwsReleaseScopedGds(std::span<Word> storage, std::span<Word> metadata,
+                                Word self, Word resource, Word epoch, Word owner_mask) {
+    if (metadata.empty())
+        return;
+    const Word groups = storage[0], waves = storage[1];
+    auto members = storage.subspan(GwsMembersBase(groups, waves), groups);
+    auto bits = storage.subspan(GwsScopeBitsBase(groups, waves), GwsScopeBitWords);
+    if (!storage[3]) {
+        Word count = 0;
+        for (Word group = 0; group < groups; ++group)
+            count += GwsGroupDrained(storage, group, self, resource, epoch);
+        if (count < 2)
+            return;
+        for (Word group = 0; group < groups; ++group)
+            members[group] = GwsGroupDrained(storage, group, self, resource, epoch);
+        storage[3] = count;
+    } else {
+        for (Word group = 0; group < groups; ++group) {
+            if (members[group] && !GwsGroupDrained(storage, group, self, resource, epoch))
+                return;
+        }
+    }
+    const auto count = metadata.size() / 3;
+    auto phase = metadata.first(count);
+    auto owners = metadata.subspan(count, count);
+    auto last = metadata.subspan(count * 2, count);
+    for (Word i = 0; i < count; ++i) {
+        const Word bit = 1u << (i % 32);
+        const bool protected_word = (bits[i / 32] & bit) != 0;
+        const Word owner = owners[i] & owner_mask;
+        const bool exclusive_member = owner && owner <= groups && members[owner - 1];
+        if (!protected_word && !exclusive_member)
+            continue;
+        bits[i / 32] |= bit;
+        phase[i] = owners[i] = last[i] = 0;
+    }
+}
+
 // A blocked instruction is revisited without issuing it a second time.
 // The monotonic epoch avoids releasing the wrong barrier generation if a
 // fast wave reaches the next barrier before a slower wave resumes.
@@ -154,7 +227,7 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         return {};
     if (storage.size() < GwsWaitBase || storage[1] != wave_count ||
         storage.size() != GwsStorageWords(storage[0], storage[1]) ||
-        !storage[2] || storage[2] > GwsMaxResources ||
+        !storage[2] || storage[2] > GwsMaxResources || storage[3] > storage[0] ||
         group >= storage[0] || wave >= wave_count)
         return {};
     auto waiter = storage.subspan(GwsWaitBase + (group * wave_count + wave) * GwsWaitWords,
@@ -308,7 +381,7 @@ inline bool GwsQuiescent(std::span<const Word> storage) {
     for (Word rid = 0; rid < GwsMaxResources; ++rid)
         if (storage[GwsResourceBase + rid * GwsResourceWords + 3])
             return false;
-    for (Word i = GwsWaitBase; i < storage.size(); i += GwsWaitWords)
+    for (Word i = GwsWaitBase; i < GwsMembersBase(storage[0], storage[1]); i += GwsWaitWords)
         if (storage[i])
             return false;
     return true;

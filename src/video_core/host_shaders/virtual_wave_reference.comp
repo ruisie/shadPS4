@@ -68,7 +68,8 @@ const uint VECTOR_MASK_ALU = 92u;
 const uint GWS = 93u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
-const uint GWS_RESOURCE_BASE = 3u;
+const uint GWS_RESOURCE_BASE = 4u;
+const uint GWS_SCOPE_BIT_WORDS = 512u;
 const uint GWS_RESOURCE_WORDS = 6u;
 const uint GWS_WAIT_BASE = GWS_RESOURCE_BASE + 64u * GWS_RESOURCE_WORDS;
 const uint GWS_WAIT_WORDS = 4u;
@@ -4493,8 +4494,8 @@ bool gws_dispatch_backing(out uint backing, out uint count,
     uint resources = words[backing + 2u];
     return groups != 0u && groups <= 16384u && waves != 0u && waves <= 16u &&
         waves == wave_count && params.gds_group != 0u && params.gds_group <= groups &&
-        resources != 0u && resources <= 64u &&
-        count == GWS_WAIT_BASE + groups * waves * GWS_WAIT_WORDS;
+        resources != 0u && resources <= 64u && words[backing + 3u] <= groups &&
+        count == GWS_WAIT_BASE + groups * waves * GWS_WAIT_WORDS + groups + GWS_SCOPE_BIT_WORDS;
 }
 
 bool gws_all_peers_drained(uint backing, uint participants, uint self, uint rid, uint epoch) {
@@ -4530,6 +4531,58 @@ void gws_clear_drained_group_phases(uint backing, uint metadata, uint metadata_w
         if (words[metadata + i] != 0u && owner != 0u &&
             gws_group_drained(backing, owner - 1u, self, rid, epoch))
             words[metadata + i] = 0u;
+    }
+}
+
+uint gws_members_base(uint backing) {
+    return backing + GWS_WAIT_BASE + words[backing] * words[backing + 1u] * GWS_WAIT_WORDS;
+}
+
+bool gws_scope_allows(uint backing, uint group, uint index) {
+    uint groups = words[backing];
+    if (group >= groups || index >= GWS_SCOPE_BIT_WORDS * 32u) return false;
+    uint members = gws_members_base(backing);
+    uint bits = members + groups;
+    bool protected_word = (words[bits + index / 32u] & (1u << (index % 32u))) != 0u;
+    return !protected_word || (words[backing + 3u] >= 2u && words[members + group] == 1u);
+}
+
+void gws_reset_scope(uint backing) {
+    uint members = gws_members_base(backing);
+    words[backing + 3u] = 0u;
+    for (uint i = 0u; i < words[backing] + GWS_SCOPE_BIT_WORDS; ++i)
+        words[members + i] = 0u;
+}
+
+void gws_release_scoped_gds(uint backing, uint metadata, uint metadata_words,
+                            uint self, uint rid, uint epoch) {
+    if (metadata_words == 0u) return;
+    uint groups = words[backing], members = gws_members_base(backing);
+    uint bits = members + groups;
+    if (words[backing + 3u] == 0u) {
+        uint count = 0u;
+        for (uint group = 0u; group < groups; ++group)
+            if (gws_group_drained(backing, group, self, rid, epoch)) ++count;
+        if (count < 2u) return;
+        for (uint group = 0u; group < groups; ++group)
+            words[members + group] = gws_group_drained(backing, group, self, rid, epoch) ? 1u : 0u;
+        words[backing + 3u] = count;
+    } else {
+        for (uint group = 0u; group < groups; ++group)
+            if (words[members + group] != 0u &&
+                !gws_group_drained(backing, group, self, rid, epoch)) return;
+    }
+    uint count = metadata_words / 3u;
+    for (uint i = 0u; i < count; ++i) {
+        uint bit = 1u << (i % 32u);
+        bool protected_word = (words[bits + i / 32u] & bit) != 0u;
+        uint owner = words[metadata + count + i] & GDS_OWNER_MASK;
+        bool exclusive_member = owner != 0u && owner <= groups && words[members + owner - 1u] != 0u;
+        if (!protected_word && !exclusive_member) continue;
+        words[bits + i / 32u] |= bit;
+        words[metadata + i] = 0u;
+        words[metadata + count + i] = 0u;
+        words[metadata + count * 2u + i] = 0u;
     }
 }
 
@@ -4631,8 +4684,11 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
             // one orders only fully participating workgroups internally.
             if (full_dispatch) {
                 for (uint i = 0u; i < metadata_words; ++i) words[metadata + i] = 0u;
+                gws_reset_scope(backing);
             } else if (drains_gds) {
                 gws_clear_drained_group_phases(backing, metadata, metadata_words,
+                    (params.gds_group - 1u) * waves + w, rid, epoch);
+                gws_release_scoped_gds(backing, metadata, metadata_words,
                     (params.gds_group - 1u) * waves + w, rid, epoch);
             }
             words[resource] = 3u;
@@ -5911,12 +5967,16 @@ uint step_wave(uint w) {
             }
         }
         bool dispatch_gds = kind == GDS_DISPATCH_BINDING || draw_gds;
+        uint gws_scope = 0u;
+        bool has_gws_scope = false;
         if (kind == GDS_DISPATCH_BINDING) {
             for (uint r = 0u; r < buffer_count; ++r) {
                 if (words[buffer_base + r * 7u + 6u] != GWS_BINDING) continue;
                 uint sync, sync_count, metadata, metadata_words;
                 if (!gws_dispatch_backing(sync, sync_count, metadata, metadata_words))
                     return INVALID;
+                gws_scope = sync;
+                has_gws_scope = true;
             }
         }
         bool atomic_snapshot = kind == GDS_ATOMIC_BINDING;
@@ -5976,6 +6036,9 @@ uint step_wave(uint w) {
                     uint index = first_word + k;
                     indices[lane][slot] = index;
                     if (dispatch_gds) {
+                        if (has_gws_scope && !gws_scope_allows(gws_scope, params.gds_group - 1u,
+                                                               index - (buffer_data + first)))
+                            return CONFLICTING_WRITES;
                         next_owner[lane][slot] = track_dispatch_gds(words[index + count * 2u],
                                                                   params.gds_group, access, draw_gds);
                         if (next_owner[lane][slot] == 0u) return CONFLICTING_WRITES;
@@ -6645,7 +6708,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 154u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 155u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
