@@ -97,6 +97,7 @@ const uint GDS_SNAPSHOT_WRITE_BINDING = 12u << 8u;
 const uint GDS_SYNC_BINDING = 13u << 8u;
 const uint GDS_DISPATCH_BINDING = 14u << 8u;
 const uint GDS_ATOMIC_BINDING = 15u << 8u;
+const uint GDS_DRAW_BINDING = 17u << 8u;
 const uint GDS_PHASE_SHIFT = 18u;
 const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
@@ -198,10 +199,11 @@ void write_scalar_word(uint base, uint dst, uint value, uvec2 mask, uvec2 valid)
 bool s_defined(uint base, uint reg) {
     return words[base + SGPR_DEFINED + reg] != 0u;
 }
-uint track_dispatch_gds(uint previous, uint owner, uint access) {
+uint track_dispatch_gds(uint previous, uint owner, uint access, bool exclusive_writes) {
     if (previous == 0u || (previous & GDS_OWNER_MASK) == owner)
         return previous | owner | access;
-    if (access != GDS_WRITE_ACCESS && (previous & ~GDS_OWNER_MASK) == access)
+    if (access != GDS_WRITE_ACCESS && (!exclusive_writes || access == GDS_READ_ACCESS) &&
+        (previous & ~GDS_OWNER_MASK) == access)
         return access;
     return 0u;
 }
@@ -213,7 +215,8 @@ uint wave_base(uint w) {
 bool has_synchronized_gds() {
     for (uint r = 0u; r < buffer_count; ++r) {
         uint kind = words[buffer_base + r * 7u + 6u];
-        if (kind == GDS_SYNC_BINDING || kind == GDS_DISPATCH_BINDING) return true;
+        if (kind == GDS_SYNC_BINDING || kind == GDS_DISPATCH_BINDING ||
+            kind == GDS_DRAW_BINDING) return true;
     }
     return false;
 }
@@ -4457,7 +4460,7 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         uint tag = words[at + 6u];
         if (tag == GWS_BINDING) continue;
         uint other_first = words[at + 4u], other_count = words[at + 5u];
-        uint multiplier = tag == GDS_DISPATCH_BINDING ? 4u :
+        uint multiplier = tag == GDS_DISPATCH_BINDING || tag == GDS_DRAW_BINDING ? 4u :
                           tag == GDS_SYNC_BINDING ? 2u : 1u;
         if (other_first > params.buffer_words ||
             other_count > (params.buffer_words - other_first) / multiplier)
@@ -5788,19 +5791,20 @@ uint step_wave(uint w) {
             uint tag = words[at + 6u];
             if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_SNAPSHOT_WRITE_BINDING &&
                 tag != GDS_SYNC_BINDING && tag != GDS_DISPATCH_BINDING &&
-                tag != GDS_ATOMIC_BINDING) continue;
+                tag != GDS_ATOMIC_BINDING && tag != GDS_DRAW_BINDING) continue;
             if (count != 0u || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
                 return INVALID;
             first = words[at + 4u];
             count = words[at + 5u];
-            uint multiplier = tag == GDS_DISPATCH_BINDING ? 4u :
+            uint multiplier = tag == GDS_DISPATCH_BINDING || tag == GDS_DRAW_BINDING ? 4u :
                               tag == GDS_SYNC_BINDING ? 2u : 1u;
             if (first > params.buffer_words || count == 0u || count > 16384u ||
                 count > (params.buffer_words - first) / multiplier)
                 return INVALID;
             kind = tag;
         }
-        bool dispatch_gds = kind == GDS_DISPATCH_BINDING;
+        bool draw_gds = kind == GDS_DRAW_BINDING;
+        bool dispatch_gds = kind == GDS_DISPATCH_BINDING || draw_gds;
         bool atomic_snapshot = kind == GDS_ATOMIC_BINDING;
         bool tracked = kind == GDS_SYNC_BINDING || dispatch_gds;
         if ((store && kind == GDS_SNAPSHOT_BINDING) ||
@@ -5859,7 +5863,7 @@ uint step_wave(uint w) {
                     indices[lane][slot] = index;
                     if (dispatch_gds) {
                         next_owner[lane][slot] = track_dispatch_gds(words[index + count * 2u],
-                                                                  params.gds_group, access);
+                                                                  params.gds_group, access, draw_gds);
                         if (next_owner[lane][slot] == 0u) return CONFLICTING_WRITES;
                     }
                     if (tracked) {
@@ -6527,7 +6531,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 151u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 152u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
