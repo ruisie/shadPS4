@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 152;
+constexpr Word AbiVersion = 153;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -337,6 +337,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
     if (bindings.size() > MaxRawBuffers)
         return false;
     bool seen_gds = false, seen_gws = false;
+    const RawBinding* sync_gds = nullptr;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
         if (b.kind > ResourceKind::GdsDrawSnapshot ||
@@ -384,6 +385,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 }
             }
             seen_gds = true;
+            sync_gds = &b;
             continue;
         }
         if (b.kind == ResourceKind::ScalarMemory) {
@@ -413,6 +415,23 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
                 return true;
             }))
             return false;
+    }
+    if (seen_gws && sync_gds) {
+        const auto kind = sync_gds->kind;
+        if (kind != ResourceKind::GdsSnapshot && kind != ResourceKind::GdsAtomicSnapshot &&
+            kind != ResourceKind::GdsDispatchSnapshot)
+            return false;
+        if (kind == ResourceKind::GdsDispatchSnapshot) {
+            const Mask end = Mask{sync_gds->first} + Mask{sync_gds->count} * 4;
+            for (const auto& other : bindings) {
+                if (&other == sync_gds)
+                    continue;
+                const Mask other_end = Mask{other.first} +
+                    Mask{other.count} * GdsStorageMultiplier(other.kind);
+                if (Mask{sync_gds->first} < other_end && Mask{other.first} < end)
+                    return false;
+            }
+        }
     }
     // Pairs occupy consecutive table entries. Matching only a low and a
     // high half with the same backing would synthesize unobserved descriptors
