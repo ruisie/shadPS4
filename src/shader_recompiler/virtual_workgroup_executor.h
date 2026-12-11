@@ -530,6 +530,25 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
     return Status::Advanced;
 }
 
+// The interpreter's lane-number arbitration is not a guest hardware
+// ordering guarantee. When a draw records memory effects, colliding
+// atomic lanes need a reduction proof or an explicit architectural
+// ordering contract. Keep non-draw reference behavior unchanged.
+template <typename Address>
+bool DrawAtomicLanesAdmissible(std::span<const Address> addresses, Mask active,
+                               Word access) {
+    if (access > DrawTraceExclusive)
+        return true;
+    for (Word lane = 0; lane < addresses.size(); ++lane) {
+        if (!(active & LaneBit(lane)))
+            continue;
+        for (Word prior = 0; prior < lane; ++prior)
+            if ((active & LaneBit(prior)) && addresses[prior] == addresses[lane])
+                return false;
+    }
+    return true;
+}
+
 // Only identity-selected R32 integer texels have a certified, complete
 // physical atomic field. Other image representations remain exclusive.
 constexpr bool DrawImageAtomicField(Word word1, Word word3) {
@@ -2164,6 +2183,16 @@ private:
                         return Status::ConflictingWrites;
             }
         }
+        const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, wave.sgpr[inst.b + 1],
+                                                          wave.sgpr[inst.b + 3]) : DrawTraceExclusive;
+        if (atomic) {
+            const auto trace = FindDrawTrace(resources);
+            if (!trace)
+                return Status::InvalidProgram;
+            if (!trace->empty() &&
+                !DrawAtomicLanesAdmissible(std::span<const Word>{offsets}, active, access))
+                return Status::ConflictingWrites;
+        }
         // Stage all results, including each atomic's observed old value.
         // An earlier logical lane may have changed the same physical texel.
         // Never derive a later atomic result from the unmodified snapshot.
@@ -2226,8 +2255,6 @@ private:
                 publications.push_back(std::move(pub));
             }
         }
-        const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, wave.sgpr[inst.b + 1],
-                                                          wave.sgpr[inst.b + 3]) : DrawTraceExclusive;
         const auto recorded = RecordDrawImageTrace(resources, binding_index, offsets, active, false, access);
         if (recorded != Status::Advanced)
             return recorded;
@@ -3056,6 +3083,23 @@ private:
                 }
             }
         }
+        // A uniform reduction is order independent across lanes. Paired
+        // exchanges and returning operations have no such proof. SRC2
+        // also reads another address, so its destinations are exclusive.
+        if (draw_gds && (atomic || source2) && !reduction) {
+            for (Word lane = 0; lane < Width; ++lane) {
+                if (!(active & LaneBit(lane)))
+                    continue;
+                for (Word prior = 0; prior < lane; ++prior) {
+                    if (!(active & LaneBit(prior)))
+                        continue;
+                    for (Word slot = 0; slot < words_per_lane; ++slot)
+                        for (Word other = 0; other < words_per_lane; ++other)
+                            if (indices[lane][slot] == indices[prior][other])
+                                return Status::ConflictingWrites;
+                }
+            }
+        }
         // Form all old/new atomic values before publishing registers,
         // ownership metadata or backing memory. A later lane observes the
         // last earlier operation at its address, not a fresh host load.
@@ -3425,6 +3469,14 @@ private:
         }
         const Word access = read ? DrawTraceRead : atomic ? DrawTraceAtomicClass(fn, width, rtn)
                                                          : DrawTraceExclusive;
+        if (atomic) {
+            const auto trace = FindDrawTrace(buffers);
+            if (!trace)
+                return Status::InvalidProgram;
+            if (!trace->empty() &&
+                !DrawAtomicLanesAdmissible(std::span<const std::size_t>{addresses}, active, access))
+                return Status::ConflictingWrites;
+        }
         const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
             std::span<const std::size_t>{addresses}, active, 4, width * 4, access,
             static_cast<Word>(found - buffers.begin()));
