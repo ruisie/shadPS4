@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 149;
+constexpr Word AbiVersion = 150;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -101,6 +101,7 @@ static_assert(static_cast<Word>(Op::GuestPcEntry) == 89);
 static_assert(static_cast<Word>(Op::LdsSource2) == 90);
 static_assert(static_cast<Word>(Op::VectorQuadSad) == 91);
 static_assert(static_cast<Word>(Op::VectorMaskAlu) == 92);
+static_assert(static_cast<Word>(Op::Gws) == 93);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
@@ -295,6 +296,7 @@ static_assert(static_cast<Word>(ResourceKind::GdsSnapshotWrite) == 12);
 static_assert(static_cast<Word>(ResourceKind::GdsSynchronizedSnapshot) == 13);
 static_assert(static_cast<Word>(ResourceKind::GdsDispatchSnapshot) == 14);
 static_assert(static_cast<Word>(ResourceKind::GdsAtomicSnapshot) == 15);
+static_assert(static_cast<Word>(ResourceKind::GwsSnapshot) == 16);
 
 inline bool ParallelReadOnlyBinding(const RawBinding& binding) {
     if (binding.draw_write)
@@ -333,10 +335,10 @@ inline Word ReadOnlyBatchCapacity(Word group_words, Word binding_count, Word sto
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
         return false;
-    bool seen_gds = false;
+    bool seen_gds = false, seen_gws = false;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
-        if (b.kind > ResourceKind::GdsAtomicSnapshot ||
+        if (b.kind > ResourceKind::GwsSnapshot ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             (b.draw_write && b.kind != ResourceKind::Buffer &&
              b.kind != ResourceKind::GdsAtomicSnapshot) ||
@@ -345,6 +347,14 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             (b.image_alias && !IsImageSnapshot(b.kind)) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
+        if (b.kind == ResourceKind::GwsSnapshot) {
+            if (seen_gws || b.sgpr || b.descriptor != std::array<Word, 4>{} ||
+                b.count < GwsWaitBase + GwsWaitWords ||
+                b.count > GwsStorageWords(GwsMaxGroups, GwsMaxWaves))
+                return false;
+            seen_gws = true;
+            continue;
+        }
         if (IsGdsSnapshot(b.kind)) {
             if (seen_gds || b.sgpr || b.count > MaxGdsWords ||
                 b.count > (storage_words - b.first) / GdsStorageMultiplier(b.kind) ||
