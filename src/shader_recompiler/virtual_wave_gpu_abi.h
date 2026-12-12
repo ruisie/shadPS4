@@ -325,6 +325,7 @@ static_assert(static_cast<Word>(ResourceKind::GdsAtomicSnapshot) == 15);
 static_assert(static_cast<Word>(ResourceKind::GwsSnapshot) == 16);
 static_assert(static_cast<Word>(ResourceKind::GdsDrawSnapshot) == 17);
 static_assert(static_cast<Word>(ResourceKind::DrawBufferTrace) == 18);
+static_assert(static_cast<Word>(ResourceKind::SamplerBorderTable) == 19);
 
 inline bool ParallelReadOnlyBinding(const RawBinding& binding) {
     if (binding.draw_write)
@@ -338,6 +339,7 @@ inline bool ParallelReadOnlyBinding(const RawBinding& binding) {
     case ResourceKind::GdsSnapshot:
     case ResourceKind::GeometryInput:
     case ResourceKind::PatchMemoryRead:
+    case ResourceKind::SamplerBorderTable:
         return true;
     default:
         return false;
@@ -363,11 +365,11 @@ inline Word ReadOnlyBatchCapacity(Word group_words, Word binding_count, Word sto
 inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t storage_words) {
     if (bindings.size() > MaxRawBuffers)
         return false;
-    bool seen_gds = false, seen_gws = false, seen_trace = false;
+    bool seen_gds = false, seen_gws = false, seen_trace = false, seen_border_table = false;
     const RawBinding* sync_gds = nullptr;
     for (std::size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
-        if (b.kind > ResourceKind::DrawBufferTrace ||
+        if (b.kind > ResourceKind::SamplerBorderTable ||
             (b.scalar_readable && b.kind != ResourceKind::Buffer) ||
             (b.draw_write && b.kind != ResourceKind::Buffer &&
              b.kind != ResourceKind::GdsAtomicSnapshot && b.kind != ResourceKind::GdsDrawSnapshot &&
@@ -377,6 +379,13 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             (b.image_alias && !IsImageSnapshot(b.kind)) ||
             b.first > storage_words || !b.count || b.count > storage_words - b.first)
             return false;
+        if (b.kind == ResourceKind::SamplerBorderTable) {
+            if (seen_border_table || b.sgpr || b.count % 4 || b.count > MaxSamplerBorderWords ||
+                b.descriptor != std::array<Word, 4>{})
+                return false;
+            seen_border_table = true;
+            continue;
+        }
         if (b.kind == ResourceKind::DrawBufferTrace) {
             if (seen_trace || !b.draw_write || b.sgpr || b.count != DrawTraceWords ||
                 b.descriptor != std::array<Word, 4>{})
@@ -443,6 +452,7 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             return false;
         if (std::ranges::any_of(bindings.first(i), [&](const RawBinding& previous) {
                 if (previous.sgpr != b.sgpr || previous.kind == ResourceKind::ScalarMemory ||
+                    previous.kind == ResourceKind::SamplerBorderTable ||
                     IsGdsSnapshot(previous.kind) || previous.kind == ResourceKind::GwsSnapshot ||
                     previous.kind == ResourceKind::DrawBufferTrace)
                     return false;

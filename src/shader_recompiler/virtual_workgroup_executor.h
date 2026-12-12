@@ -239,8 +239,10 @@ enum class ResourceKind : Word {
     GwsSnapshot,
     GdsDrawSnapshot,
     DrawBufferTrace,
+    SamplerBorderTable,
 };
 
+inline constexpr Word MaxSamplerBorderWords = 4096 * 4;
 inline constexpr Mask BufferAddressLimit = Mask{1} << 40;
 inline constexpr Word MaxGdsWords = 65536 / sizeof(Word);
 inline constexpr Word GdsWrite = 1u << 16;
@@ -2025,7 +2027,7 @@ private:
         const auto n = static_cast<std::int32_t>(width);
         if (clamp == 2)
             return static_cast<Word>(std::clamp(x, 0, n - 1));
-        if (clamp == 6)
+        if (clamp >= 4)
             return static_cast<Word>(x) < width ? static_cast<Word>(x) : width;
         const auto period = clamp == 1 ? n * 2 : n;
         auto m = x % period;
@@ -2523,7 +2525,7 @@ private:
         if (sampled && !level_zero && !select_lod && levels != 1)
             return Status::MemoryFault;
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
-        Word border_ones = 0;
+        std::array<Word, 4> border_color{};
         Word compare_function = 0;
         auto reduction = TextureReduction::Blend;
         std::int32_t lod_bias = 0;
@@ -2534,6 +2536,7 @@ private:
                     return Status::UndefinedInput;
             const Word s0 = wave.sgpr[sampler], s1 = wave.sgpr[sampler + 1];
             const Word s2 = wave.sgpr[sampler + 2];
+            const Word z_filter = (s2 >> 24) & 3u;
             clamp_x = s0 & 7u;
             clamp_y = (s0 >> 3) & 7u;
             clamp_z = (s0 >> 6) & 7u;
@@ -2543,19 +2546,21 @@ private:
             const bool descriptor_border =
                 (integer_snapshot || (number != 4u && number != 5u)) &&
                 FlatImageSnapshot::PreservesFixedBorder(format_word, selection_word);
+            const bool border_addressing =
+                clamp_x >= 4 || (!one_d && clamp_y >= 4) || (volume && clamp_z >= 4);
             const bool fixed_border = ((data[0] & ImageSnapshotFixedBorder) || descriptor_border) &&
-                                      !cube && !unnormalized && border != 3;
-            const auto valid_clamp_xy = [fixed_border](Word mode) {
-                return mode <= 2 || (fixed_border && mode == 6);
+                                      !cube && !unnormalized && (!volume || z_filter);
+            const auto valid_clamp = [fixed_border](Word mode) {
+                return mode <= 3 || fixed_border;
             };
             const Word mag = (s2 >> 20) & 3u, min = (s2 >> 22) & 3u;
             min_lod = s1 & 4095u;
             max_lod = (s1 >> 12) & 4095u;
             mip_filter = (s2 >> 26) & 3u;
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
-            if (!valid_clamp_xy(clamp_x) || (!one_d && !valid_clamp_xy(clamp_y)) ||
+            if (!valid_clamp(clamp_x) || (!one_d && !valid_clamp(clamp_y)) ||
                 (one_d && array && unnormalized) || (volume && clamp_z > 2) ||
-                (volume && ((s2 >> 24) & 3u)) || (s0 & 0x0ff80e00u) ||
+                (volume && z_filter) || (s0 & 0x0ff80e00u) ||
                 reduction > TextureReduction::Max ||
                 (reduction != TextureReduction::Blend &&
                  (gather || comparison || cube || integer_snapshot || unnormalized || volume)) ||
@@ -2563,9 +2568,31 @@ private:
                 min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
                 (unnormalized && mag != min) || mip_filter > 2 ||
                 (integer_snapshot && (mag || min || mip_filter == 2)) ||
-                (gather && !level_zero && levels > 1 && mip_filter == 2))
+                (gather && !level_zero && levels > 1 && mip_filter == 2) ||
+                ((border != 3) &&
+                 ((clamp_x >= 4 && clamp_x != 6) || (!one_d && clamp_y >= 4 && clamp_y != 6))))
                 return Status::InvalidProgram;
-            border_ones = border == 2 ? 15 : border == 1 ? 8 : 0;
+            if (border == 3 && border_addressing) {
+                const Word format = (format_word >> 20u) & 63u;
+                if (comparison || integer_snapshot || (selection_word & 4095u) != 0xfacu ||
+                    (format != 10u && format != 12u && format != 14u))
+                    return Status::InvalidProgram;
+                const auto table = std::ranges::find(resources, ResourceKind::SamplerBorderTable,
+                                                     &RawBufferView::kind);
+                const Word first = (wave.sgpr[sampler + 3] & 4095u) * 4;
+                if (table == resources.end() || first + 4 > table->data.size() ||
+                    table->data.size() > MaxSamplerBorderWords || table->data.size() % 4)
+                    return Status::MemoryFault;
+                std::ranges::copy(table->data.subspan(first, 4), border_color.begin());
+                if (!std::ranges::all_of(border_color, Float32::Finite))
+                    return Status::UndefinedInput;
+            } else {
+                const Word one = integer_snapshot ? 1u : 0x3f800000u;
+                if (border == 2)
+                    border_color.fill(one);
+                else if (border == 1)
+                    border_color[3] = one;
+            }
             linear_mag = mag == 1;
             linear_min = min == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
@@ -2718,7 +2745,7 @@ private:
             const auto sample_level = [&](Word level, Word output) -> std::optional<Word> {
                 if (comparison && !gather && output == 3)
                     return 0x3f800000u;
-                const Word component = comparison ? 0u :
+                    const Word component = comparison ? 0u :
                     gather ? static_cast<Word>(std::countr_zero(dmask)) : output;
                 const Word w = std::max(1u, base_width >> level);
                 const Word h = std::max(1u, base_height >> level);
@@ -2774,14 +2801,16 @@ private:
                     return CubeTexture::SampleSeamless(layer0, w, *qx, *qy, linear, fetch,
                                                        TextureLerp, average);
                 }
+                const Word border = border_color[component];
                 const auto sample_layer = [&](Word layer) -> std::optional<Word> {
+                    if (layer == depth)
+                        return border;
                     const auto fetch = [&](std::int32_t tx, std::int32_t ty) -> std::optional<Word> {
                         const Word sx = AddressTexel(tx, w, clamp_x);
                         const Word sy = AddressTexel(ty, h, clamp_y);
                         Word raw;
                         if (sx == w || sy == h) {
-                            raw = (border_ones & (1u << component))
-                                ? (integer_snapshot ? 1u : 0x3f800000u) : 0u;
+                            raw = border;
                         } else {
                             const Word at = static_cast<Word>(mip_offsets[level] +
                                 ((Mask{layer} * h + sy) * w + sx) * 4);

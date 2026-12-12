@@ -113,6 +113,7 @@ const uint GDS_DISPATCH_BINDING = 14u << 8u;
 const uint GDS_ATOMIC_BINDING = 15u << 8u;
 const uint GDS_DRAW_BINDING = 17u << 8u;
 const uint DRAW_TRACE_BINDING = 18u << 8u;
+const uint SAMPLER_BORDER_TABLE_BINDING = 19u << 8u;
 const uint DRAW_TRACE_CAPACITY = 4096u;
 const uint DRAW_TRACE_PAYLOAD_WORDS = 1u + DRAW_TRACE_CAPACITY * 4u;
 const uint DRAW_TRACE_WORDS = DRAW_TRACE_PAYLOAD_WORDS + 4u;
@@ -2321,7 +2322,7 @@ int floor_q8(int q) { return q>=0?q/256:-((-q+255)/256); }
 uint address_texel(int x,uint width,uint mode) {
     int n=int(width);
     if(mode==2u)return uint(clamp(x,0,n-1));
-    if(mode==6u)return min(uint(x),width);
+    if(mode>=4u)return min(uint(x),width);
     int period=mode==1u?n*2:n;
     int m=x%period;
     if(m<0)m+=period;
@@ -4086,36 +4087,68 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     uint levels = image_layout.levels;
     if (sampled && !level_zero && !select_lod && levels != 1u) return MEMORY_FAULT;
     uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
-    uint border_ones=0u,compare_fn=0u,reduction=0u;
+    uvec4 border_color=uvec4(0u);
+    uint compare_fn=0u,reduction=0u;
     int lod_bias=0;
     bool linear_mag=false,linear_min=false,seamless_cube=false;
     if(sampled) {
         for(uint k=0u;k<4u;++k)if(!s_defined(base,sampler_sgpr+k))return UNDEFINED_INPUT;
         uint s0=words[base+SGPR+sampler_sgpr],s1=words[base+SGPR+sampler_sgpr+1u];
         uint s2=words[base+SGPR+sampler_sgpr+2u];
-        uint border=words[base+SGPR+sampler_sgpr+3u]>>30u;
+        uint s3=words[base+SGPR+sampler_sgpr+3u];
+        uint border=s3>>30u;
         cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
         compare_fn=(s0>>12u)&7u;
         reduction=(s0>>29u)&3u;
+        uint z_filter=(s2>>24u)&3u;
         bool descriptor_border = (integer_snapshot || (image_number != 4u && image_number != 5u)) &&
             descriptor_preserves_fixed_border(format_word, selection_word);
+        bool border_addressing = cx >= 4u || (!one_d && cy >= 4u) || (volume && cz >= 4u);
         bool fixed_border=((words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u||descriptor_border)&&
-                          !cube&&!unnormalized&&border!=3u;
+                          !cube&&!unnormalized&&(!volume||z_filter!=0u);
         uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
         min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
         lod_bias=int((s2&0x3fffu)^0x2000u)-0x2000;
-        if((cx>2u&&!(fixed_border&&cx==6u))||(!one_d&&cy>2u&&!(fixed_border&&cy==6u))||
+        if((cx>3u&&!(fixed_border&&cx==6u))||(!one_d&&cy>3u&&!(fixed_border&&cy==6u))||
            (one_d&&array&&unnormalized)||
-           (volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x0ff80e00u)!=0u||
+           (volume&&(cz>3u||z_filter!=0u))||(s0&0x0ff80e00u)!=0u||
            reduction>2u||(reduction!=0u&&(gather||comparison||cube||integer_snapshot||
                                          unnormalized||volume))||
            ((s0>>15u)&1u)!=uint(unnormalized)||
            (!select_lod&&(min_lod!=0u||lod_bias!=0))||min_lod>max_lod||
            (s2&0x300fc000u)!=0u||mag>1u||min_filter>1u||(unnormalized&&mag!=min_filter)||
            mip_filter>2u||(integer_snapshot&&(mag!=0u||min_filter!=0u||mip_filter==2u))||
-           (gather&&!level_zero&&levels>1u&&mip_filter==2u))
+           (gather&&!level_zero&&levels>1u&&mip_filter==2u)||
+           ((border!=3u)&&((cx>=4u&&cx!=6u)||(!one_d&&cy>=4u&&cy!=6u))))
             return INVALID;
-        border_ones=border==2u?15u:(border==1u?8u:0u);
+        if (border == 3u && border_addressing) {
+            uint format = (format_word >> 20u) & 63u;
+            if (comparison || integer_snapshot || (selection_word & 4095u) != 0xfacu ||
+                (format != 10u && format != 12u && format != 14u))
+                return INVALID;
+            uint entry = (s3 & 4095u) * 4u;
+            bool captured = false;
+            for (uint r = 0u; r < buffer_count; ++r) {
+                uint header = buffer_base + r * 7u;
+                if (words[header + 6u] != SAMPLER_BORDER_TABLE_BINDING)
+                    continue;
+                uint first = words[header + 4u], count = words[header + 5u];
+                if (captured || entry + 4u > count || first > params.buffer_words ||
+                    count > params.buffer_words - first || count > 16384u || (count & 3u) != 0u)
+                    return MEMORY_FAULT;
+                uint at = buffer_data + first + entry;
+                border_color = uvec4(words[at], words[at + 1u], words[at + 2u], words[at + 3u]);
+                if (any(greaterThanEqual(border_color & uvec4(0x7fffffffu),
+                                         uvec4(0x7f800000u))))
+                    return UNDEFINED_INPUT;
+                captured = true;
+            }
+            if (!captured) return MEMORY_FAULT;
+        } else {
+            uint one = integer_snapshot ? 1u : 0x3f800000u;
+            if (border == 2u) border_color = uvec4(one);
+            else if (border == 1u) border_color.w = one;
+        }
         linear_mag=mag==1u;
         linear_min=min_filter==1u;
         seamless_cube=cube&&(s0&(1u<<28u))==0u;
@@ -4230,7 +4263,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             uint component=comparison?0u:gather?uint(findLSB(dmask)):out_index;
             uint gather_tap=gather?out_index:4u;
             uint first_value,second_value,result;
-            uint border=(border_ones&(1u<<component))!=0u?(integer_snapshot?1u:0x3f800000u):0u;
+            uint border=border_color[component];
             if(!sample_volume(start+image_layout.offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
                               volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,offset_q8,
                               unnormalized,linear,seamless_cube,component,border,gather_tap,
@@ -7628,7 +7661,8 @@ void main() {
             bool immutable = kind == 0u ? (tag & BUFFER_PERMISSIONS) != 0u :
                 ((tag & BUFFER_PERMISSIONS) == 0u &&
                  (kind == 256u || kind == 512u || kind == 1024u ||
-                  kind == 2304u || kind == SCALAR_MEMORY_BINDING || kind == GDS_SNAPSHOT_BINDING));
+                  kind == 2304u || kind == SCALAR_MEMORY_BINDING || kind == GDS_SNAPSHOT_BINDING ||
+                  kind == SAMPLER_BORDER_TABLE_BINDING));
             if (!immutable || ((tag & FLAT_IMAGE_ALIAS) != 0u && kind != 256u && kind != 512u)) {
                 if (gl_LocalInvocationID.x == 0u) words[group_base] = INVALID;
                 return;

@@ -710,3 +710,14 @@ this proof. Mixed-width transactions with ordinary LDS, communication
 through a byte written by a different invocation, GDS and Graphics require
 separate implementations or existing fallback contracts. No virtual ABI
 change is required.
+
+### Virtual sampler custom border tables
+
+Custom floating-point sampler borders are captured from `TA_BC_BASE` into a
+read-only `SamplerBorderTable` resource when a virtual program samples an
+image. The table is bounded to 4096 four-word entries, aligned to four words,
+and is excluded from writable and image aliases before replay. The CPU and
+Vulkan reference executors validate the table index and finite RGBA words,
+then use the selected component for all out-of-range taps, including layer
+edges. The resource is immutable in parallel read-only dispatches and uses
+the same raw-buffer header ABI as the other virtual resources.

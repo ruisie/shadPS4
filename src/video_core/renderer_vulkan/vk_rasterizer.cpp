@@ -1800,6 +1800,20 @@ bool Rasterizer::ReadVirtualShaderMemory(VAddr address, std::span<u32> words) {
     return true;
 }
 
+static bool UsesSampling(std::span<const Shader::Virtual::Instruction> code) {
+    return std::ranges::any_of(code, [](const auto& inst) {
+        return inst.op == Shader::Virtual::Op::ImageLoad2D && (inst.imm & 16u);
+    });
+}
+
+u64 Rasterizer::SamplerBorderTableBytes() {
+    const VAddr address = liverpool->regs.ta_bc_base.Address();
+    return address ? Common::AlignDown(
+                         MappedSize(address, Shader::Virtual::MaxSamplerBorderWords * sizeof(u32)),
+                         4 * sizeof(u32))
+                   : 0;
+}
+
 struct VirtualFetchCode {
     std::vector<Shader::Gcn::GcnInst> instructions;
     std::optional<u32> base_vertex_sgpr;
@@ -3415,6 +3429,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // Read-only aliases within a stage are harmless. Reject image/metadata
     // aliases and attachment feedback instead of reading a stale linear copy.
     Snapshot vertex_buffers, fragment_buffers, local_buffers, hull_buffers, geometry_buffers;
+    const VAddr border_address = liverpool->regs.ta_bc_base.Address();
+    std::optional<std::vector<u32>> sampler_border_table;
     const u64 max_snapshot_bytes = std::min<u64>(
         u64{V::Gpu::MaxGraphicsSnapshotWords} * sizeof(u32), limits.maxStorageBufferRange / 2);
     std::vector<u32> gds_snapshot;
@@ -3586,6 +3602,29 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             result.bindings.push_back(memory.Binding(static_cast<u32>(result.storage.size())));
             result.storage.insert(result.storage.end(), memory.words.begin(), memory.words.end());
+        }
+        if (border_address && UsesSampling(program.code)) {
+            if (!sampler_border_table) {
+                const auto bytes = SamplerBorderTableBytes();
+                sampler_border_table.emplace(bytes / sizeof(u32));
+                if (bytes && !ReadVirtualShaderMemory(border_address, *sampler_border_table))
+                    sampler_border_table->clear();
+            }
+            if (!sampler_border_table->empty()) {
+                const auto bytes = std::span{*sampler_border_table}.size_bytes();
+                if (sampler_border_table->size() > max_bytes / sizeof(u32) - result.storage.size() ||
+                    overlaps_storage_buffer(border_address, bytes) ||
+                    std::ranges::any_of(planes, [&](const auto& plane) {
+                        return plane_overlaps(border_address, bytes, plane);
+                    }) ||
+                    !register_access(border_address, bytes, false))
+                    return false;
+                result.bindings.push_back({{}, static_cast<u32>(result.storage.size()),
+                                           static_cast<u32>(sampler_border_table->size()), 0,
+                                           V::ResourceKind::SamplerBorderTable});
+                result.storage.insert(result.storage.end(), sampler_border_table->begin(),
+                                      sampler_border_table->end());
+            }
         }
         struct BufferView {
             std::array<u32, 4> descriptor;
@@ -5214,6 +5253,32 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                              0, 0});
         bytes += gws_bytes;
     }
+    std::vector<u32> sampler_border_table;
+    const u64 border_offset = bytes;
+    if (UsesSampling(compiled.code)) {
+        const VAddr address = liverpool->regs.ta_bc_base.Address();
+        const u64 size = SamplerBorderTableBytes();
+        if (size && bytes <= max_buffer_bytes && size <= max_buffer_bytes - bytes &&
+            resources.size() < G::MaxRawBuffers &&
+            std::ranges::none_of(merged, [&](const auto& range) {
+                return range.written && overlap(address, size, range.address,
+                                                range.end - range.address);
+            }) &&
+            std::ranges::none_of(images, [&](const auto& image) {
+                return overlap(address, size, image.desc.info.guest_address,
+                               image.desc.info.guest_size);
+            })) {
+            sampler_border_table.resize(size / sizeof(u32));
+            if (ReadVirtualShaderMemory(address, sampler_border_table)) {
+                resources.push_back({{{}, static_cast<u32>(border_offset / sizeof(u32)),
+                                      static_cast<u32>(sampler_border_table.size()), 0,
+                                      V::ResourceKind::SamplerBorderTable}, 0, 0});
+                bytes += size;
+            } else {
+                sampler_border_table.clear();
+            }
+        }
+    }
     if (bytes > max_buffer_bytes)
         return false;
     const u32 lds_words = cs.SharedMemSize() / 4;
@@ -5318,6 +5383,10 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     if (compiled.uses_gws)
         std::memcpy(state.mapped + resource_offset + gws_offset, gws_initial.data(),
                     gws_initial.size() * sizeof(u32));
+    if (!sampler_border_table.empty()) {
+        std::memcpy(state.mapped + resource_offset + border_offset,
+                    sampler_border_table.data(), std::span{sampler_border_table}.size_bytes());
+    }
     if (synchronized_gds) {
         auto* access_state = state.mapped + resource_offset + gds_offset + gds->SizeBytes();
         std::memset(access_state, 0, gds->SizeBytes() * (V::GdsStorageMultiplier(gds_kind) - 1));
