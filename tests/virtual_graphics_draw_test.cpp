@@ -859,6 +859,84 @@ static void CheckImageAtomicReductionTrace() {
     }
 }
 
+static void CheckIdenticalImageStores() {
+    using K = ResourceKind;
+    using View = R::DrawResourceAccesses::ImageView;
+    constexpr Word count = 2 + 4 * 4;
+    constexpr Word r32 = (4u << 20) | (4u << 26);
+    constexpr Word rgba8 = (10u << 20) | (4u << 26);
+    const auto bind = [](Word format) {
+        return std::array<Gpu::RawBinding, 3>{{
+            {{0x100, format, 1u | (1u << 14), (9u << 28) | 0xfacu},
+             0, count, 0, K::ImageWriteLow},
+            {{0, 0, 0, 0}, 0, count, 4, K::ImageWriteHigh},
+            {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+        }};
+    };
+    const auto ab = bind(r32), bb = bind(rgba8);
+    const auto ak = R::DrawExactCoherence::Image(ab[0], ab[1]);
+    const auto bk = R::DrawExactCoherence::Image(bb[0], bb[1]);
+    const View view{1, 1, 1, {0, 1, 0, 1}, true};
+    for (bool reverse : {false, true}) {
+        std::vector<Word> a(count + DrawTraceWords), b(count + DrawTraceWords);
+        a[0] = a[1] = b[0] = b[1] = 2;
+        for (Word at = 2; at < count; at += 4)
+            a[at + 3] = 1;
+        R::DrawExactCoherence domain;
+        const auto register_a = [&] {
+            return domain.Register(ak, std::span{a}.first(count), true, 2, view);
+        };
+        const auto register_b = [&] {
+            return domain.Register(bk, std::span{b}.first(count), true, 2, view);
+        };
+        if (reverse) { assert(register_b()); assert(register_a()); }
+        else { assert(register_a()); assert(register_b()); }
+        domain.Seal();
+        R::ReadOnlyBufferSet av{ab, a, a, {}, nullptr, &domain};
+        R::ReadOnlyBufferSet bv{bb, b, b, {}, nullptr, &domain};
+        R::CpuDrawBackend backend;
+        const auto store = [&](const auto& bindings, const auto& set, Word x, Word value) {
+            WorkgroupState group(1, 0);
+            auto& wave = group.Waves()[0];
+            for (Word k = 0; k < 4; ++k) {
+                wave.SetScalar(k, bindings[0].descriptor[k]);
+                wave.SetScalar(k + 4, bindings[1].descriptor[k]);
+            }
+            wave.SetVector(0, 0, x);
+            wave.SetVector(1, 0, 0);
+            wave.SetVector(8, 0, value);
+            const Instruction code[] = {
+                {Op::ImageStore2D, 8, 0, 0, ImagePacked | 1u}, {Op::Halt},
+            };
+            return bool(backend.Execute(group, code, 8, set));
+        };
+        assert(store(ab, av, 0, 0x01020304u));
+        assert(a[2] == 0x01020304u);
+        assert(b[2] == 4 && b[3] == 3 && b[4] == 2 && b[5] == 1);
+        assert(store(bb, bv, 0, 0x01020304u));
+        const auto saved_a = a, saved_b = b;
+        assert(!store(bb, bv, 0, 0x01020305u));
+        assert(a == saved_a && b == saved_b);
+        assert(store(bb, bv, 1, 0x05060708u));
+        assert(a[6] == 0x05060708u && b[6] == 8);
+        assert(store(ab, av, 1, 0x05060708u));
+
+        // Even an unchanged exclusive operation or read is still
+        // order dependent; only the pure full-store class may overlap.
+        for (Word access : {DrawTraceRead, DrawTraceExclusive}) {
+            auto output = a;
+            output[count] = 1;
+            output[count + 1] = 0;
+            output[count + 2] = DrawTraceImageTag;
+            output[count + 3] = 2;
+            output[count + 4] = access;
+            const auto before_a = a, before_b = b;
+            assert(!av.AcceptOutput(output));
+            assert(a == before_a && b == before_b);
+        }
+    }
+}
+
 static void CheckPreciseImageIntervalHistory() {
     using K = ResourceKind;
     constexpr Word count = 2 + 16 * 4;
@@ -1629,6 +1707,7 @@ int main() {
     CheckCompressedImageTrace();
     CheckPreciseImageIntervalHistory();
     CheckImageAtomicReductionTrace();
+    CheckIdenticalImageStores();
     CheckImmutableTracePolicy();
     CheckInstructionImageAliasOutput();
     CheckConvertedCrossStageImages();
