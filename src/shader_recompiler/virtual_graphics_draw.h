@@ -3568,12 +3568,18 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
                                     const Fragment::MergerState& merger,
                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                     DrawLimits limits = {}) {
+    CertifiedDrawTransaction transaction;
+    if (fs.synchronized && (!transaction.Register(fs)))
+        return {DrawStatus::InvalidInput};
     Word quad_count = 0;
     std::vector<Fragment::OrderedSampleEvent> events;
-    const auto result =
+    const auto collected =
         CollectTriangleFragments(outputs, primitives, fs, raster, merger, framebuffer.size(),
                                  backend, events, quad_count, limits);
-    return CommitTriangleFragments(merger, framebuffer, backend, events, result);
+    const auto result = CommitTriangleFragments(merger, framebuffer, backend, events, collected);
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
+    return result;
 }
 
 // Replay an explicitly supplied EQAA mapping capture. Rasterization and
@@ -3598,6 +3604,10 @@ DrawResult ExecuteEqaaTriangleFragments(
     // shader invocation rates and coverage masks enter this adapter.
     if (fs.resources.MayWrite())
         return {DrawStatus::UnsupportedStage};
+
+    CertifiedDrawTransaction transaction;
+    if (fs.synchronized && (!transaction.Register(fs)))
+        return {DrawStatus::InvalidInput};
     Word quads = 0;
     std::vector<Fragment::OrderedSampleEvent> events;
     auto result = CollectTriangleFragments(outputs, primitives, fs, raster, merger,
@@ -3613,6 +3623,8 @@ DrawResult ExecuteEqaaTriangleFragments(
                     DrawStatus::CapacityExceeded : DrawStatus::MergeFailed};
     result.sample_events = merged.events;
     result.passed = merged.passed;
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
     return result;
 }
 
@@ -3776,12 +3788,18 @@ DrawResult ExecuteEqaaTriangleDraw(
     Backend& backend, DrawLimits limits = {}) {
     if (vs.resources.MayWrite() || fs.resources.MayWrite())
         return {DrawStatus::UnsupportedStage};
+
+    CertifiedDrawTransaction transaction;
+    if ((vs.synchronized || fs.synchronized) && (!transaction.Register(vs) || !transaction.Register(fs)))
+        return {DrawStatus::InvalidInput};
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
     auto result = ExecuteEqaaTriangleFragments(evaluated.outputs, plan.primitives,
         fs, raster, merger, framebuffer, epochs, backend, limits);
     result.vertex_waves = evaluated.waves;
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
     return result;
 }
 
@@ -3791,12 +3809,18 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
                                const Fragment::MergerState& merger,
                                std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                DrawLimits limits = {}) {
+
+    CertifiedDrawTransaction transaction;
+    if ((vs.synchronized || fs.synchronized) && (!transaction.Register(vs) || !transaction.Register(fs)))
+        return {DrawStatus::InvalidInput};
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
     auto result = ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster, merger,
                                            framebuffer, backend, limits);
     result.vertex_waves = evaluated.waves;
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
     return result;
 }
 
@@ -4075,11 +4099,18 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
                                        const Fragment::MergerState& merger,
                                        std::span<Fragment::SampleState> framebuffer,
                                        Backend& backend, bool strict, DrawLimits limits = {}) {
+
+    CertifiedDrawTransaction transaction;
+    if (!strict && (gs.synchronized || fs.synchronized) && (!transaction.Register(gs) || !transaction.Register(fs)))
+        return {DrawStatus::InvalidInput};
     const auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
     if (geometry.status != DrawStatus::Success)
         return {geometry.status};
-    return ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster, merger,
-                                    framebuffer, backend, limits);
+    const auto result = ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster, merger,
+                                                 framebuffer, backend, limits);
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
+    return result;
 }
 
 template <typename Backend>
@@ -4089,12 +4120,18 @@ DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexS
                                      const Fragment::MergerState& merger,
                                      std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                      DrawLimits limits = {}) {
+
+    CertifiedDrawTransaction transaction;
+    if ((vs.synchronized || gs.synchronized || fs.synchronized) && (!transaction.Register(vs) || !transaction.Register(gs) || !transaction.Register(fs)))
+        return {DrawStatus::InvalidInput};
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
     auto result = ExecuteGeometryTriangleDraw(evaluated.outputs, plan.primitives, gs, fs, raster,
                                               merger, framebuffer, backend, false, limits);
     result.vertex_waves = evaluated.waves;
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
     return result;
 }
 
@@ -4104,8 +4141,13 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                     const Fragment::MergerState& merger,
                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                     DrawLimits limits = {}, const GeometryStage* gs = nullptr) {
-    if (fs.synchronized && draws.size() != 1)
+    const bool certified = fs.synchronized || (gs && gs->synchronized) ||
+        std::ranges::any_of(draws, [](const auto& draw) { return draw.vertex.synchronized; });
+    if (certified && draws.size() != 1)
         return {DrawStatus::UnsupportedStage};
+    CertifiedDrawTransaction transaction;
+    if (certified && (!transaction.Register(draws.front().vertex) || !transaction.Register(fs) || (gs && !transaction.Register(*gs))))
+        return {DrawStatus::InvalidInput};
     Word quad_count = 0;
     DrawResult result;
     std::vector<Fragment::OrderedSampleEvent> events;
@@ -4139,7 +4181,10 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
         limits.vertices -= plan.vertices.size();
         limits.primitives -= plan.primitives.size();
     }
-    return CommitTriangleFragments(merger, framebuffer, backend, events, result);
+    result = CommitTriangleFragments(merger, framebuffer, backend, events, result);
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
+    return result;
 }
 
 // Execute a prepared tessellation invocation plan with explicit guest TES
@@ -4259,6 +4304,10 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::UnverifiedTopology};
     if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
+
+    CertifiedDrawTransaction transaction;
+    if ((tes.synchronized || fs.synchronized || (geometry && geometry->synchronized)) && (!transaction.Register(tes) || !transaction.Register(fs) || (geometry && !transaction.Register(*geometry))))
+        return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read, false,
                                 false, tes.resources.MayWrite() ||
                                     (tes.synchronized && !tes.synchronized->gds.empty()),
@@ -4320,6 +4369,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
             ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster,
                                      merger, framebuffer, backend, limits);
         result.vertex_waves = evaluated.waves;
+        if (result.status == DrawStatus::Success)
+            transaction.Commit();
         return result;
     }
 
@@ -4389,6 +4440,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                       : ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
                                                  framebuffer, backend, limits);
     result.vertex_waves = static_cast<Word>(plan.waves.size());
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
     return result;
 }
 
@@ -5055,6 +5108,16 @@ DrawResult ExecutePatchTriangleDraw(
                           (synchronized->local && patches_per_residency != 1))))
         return {DrawStatus::InvalidInput};
     const auto* tes_contract = synchronized ? synchronized->tes : nullptr;
+    CertifiedDrawTransaction transaction;
+    if (synchronized || fragment.synchronized || (geometry && geometry->synchronized)) {
+        if (!transaction.Register(tes_resources, tes_contract) || !transaction.Register(fragment) ||
+            (geometry && !transaction.Register(*geometry)))
+            return {DrawStatus::InvalidInput};
+        for (const auto& patch : patches)
+            if (!transaction.Register(patch.local.resources, synchronized ? synchronized->local : nullptr) ||
+                !transaction.Register(patch.hull.resources, synchronized ? synchronized->hull : nullptr))
+                return {DrawStatus::InvalidInput};
+    }
     if (!ReplayShaderAdmissible(tes_code, false, {}, true, LocalMemoryAccess::Read, false,
                                 false, tes_resources.MayWrite() ||
                                     (tes_contract && !tes_contract->gds.empty()), tes_contract != nullptr) ||
@@ -5164,8 +5227,12 @@ DrawResult ExecutePatchTriangleDraw(
         if (!mesh.primitives.empty())
             views.push_back(mesh.View());
     }
-    if (views.empty())
+    if (views.empty()) {
+        if (tes_contract || fragment.synchronized || (geometry && geometry->synchronized))
+            return {DrawStatus::InvalidInput};
+        transaction.Commit();
         return {};
+    }
     const auto replay = Tessellation::BuildReplay(
         views, {}, {limits.vertices, limits.vertices, limits.primitives, limits.events}, false);
     if (!replay)
@@ -5185,8 +5252,11 @@ DrawResult ExecutePatchTriangleDraw(
         contexts.push_back(context);
     }
     const TessellationStage stage{tes_code, parameters, contexts, tes_resources, tes_contract};
-    return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
-                                          backend, false, limits, geometry);
+    const auto result = ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
+                                                      backend, false, limits, geometry);
+    if (result.status == DrawStatus::Success)
+        transaction.Commit();
+    return result;
 }
 
 } // namespace Shader::Replay
