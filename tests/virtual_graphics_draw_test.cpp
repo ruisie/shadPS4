@@ -10,6 +10,84 @@ namespace R = Shader::Replay;
 namespace F = Shader::Fragment;
 using namespace Shader::Virtual;
 
+static void CheckDrawWaveSchedule() {
+    using Schedule = R::DrawWaveSchedule;
+    assert(!Schedule::Create(0, 5));
+    assert(!Schedule::Create(1, 0));
+    assert(!Schedule::Create(1, 5, 0));
+    assert(!Schedule::Create(Schedule::MaxGroups + 1, 5));
+    auto schedule = Schedule::Create(3, 5, 2);
+    assert(schedule);
+    std::vector<Word> issued;
+    std::array<Word, 3> spent{};
+    const auto result = schedule->Run([&](Schedule::Slice slice) {
+        issued.push_back(slice.group);
+        spent[slice.group] += slice.budget;
+        if (slice.group == 0 || spent[slice.group] == 5 ||
+            (slice.group == 1 && spent[slice.group] == 4))
+            return Status::Halted;
+        return Status::BudgetExhausted;
+    });
+    assert(result == Status::Halted && schedule->Done());
+    assert((issued == std::vector<Word>{0, 1, 2, 1, 2, 2}));
+    assert((spent == std::array<Word, 3>{2, 4, 5}));
+    assert(!schedule->Next());
+
+    auto exhausted = Schedule::Create(2, 3, 2);
+    assert(exhausted);
+    assert(exhausted->Run([](auto) { return Status::BudgetExhausted; }) ==
+           Status::BudgetExhausted);
+    assert(!exhausted->Done() && !exhausted->Next());
+    auto fault = Schedule::Create(2, 3, 2);
+    assert(fault);
+    assert(fault->Run([](auto) { return Status::ResourceUnavailable; }) ==
+           Status::ResourceUnavailable);
+    auto malformed = Schedule::Create(1, 3, 2);
+    assert(malformed);
+    auto pending = malformed->Next();
+    assert(pending && !malformed->Next());
+    assert(!malformed->Observe({1, pending->budget}, Status::Halted));
+    assert(!malformed->Observe({0, pending->budget + 1}, Status::Halted));
+    assert(malformed->Observe(*pending, Status::Halted) && malformed->Done());
+}
+
+static void CheckDrawWaveSlicePublication() {
+    using K = ResourceKind;
+    constexpr Word count = 4;
+    std::vector<Word> storage(count + DrawTraceWords);
+    const std::array<Gpu::RawBinding, 2> bindings{{
+        {{0x1000, 0, count * 4, 0}, 0, count, 0, K::Buffer, false, true},
+        {{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true},
+    }};
+    R::DrawBufferCoherence domain;
+    assert(domain.Register(0x1000, std::span{storage}.first(count), true));
+    domain.Seal();
+    R::ReadOnlyBufferSet resources{bindings, storage, storage, {}, &domain};
+    std::vector<Instruction> code{{Op::BufferWrite32, 1, 0, 0, BufferAddress::NoVector}};
+    // One store occurs before the first checkpoint; another follows it.
+    for (Word i = 0; i < R::DrawWaveSchedule::DefaultSlice; ++i)
+        code.push_back({Op::VImm, 2, 0, 0, i});
+    code.push_back({Op::BufferWrite32, 1, 0, 0, BufferAddress::NoVector | 4u});
+    code.push_back({Op::Halt});
+    const auto make = [&] {
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word i = 0; i < 4; ++i)
+            wave.SetScalar(i, bindings[0].descriptor[i]);
+        wave.SetVector(1, 0, 17);
+        return group;
+    };
+    R::CpuDrawBackend backend;
+    auto fail = make();
+    const auto original = storage;
+    assert(!backend.Execute(fail, code, R::DrawWaveSchedule::DefaultSlice, resources));
+    assert(storage == original);
+    auto pass = make();
+    auto output = backend.Execute(pass, code, static_cast<Word>(code.size()), resources);
+    assert(output && (*output)[0] == Word(Status::Halted));
+    assert(storage[0] == 17 && storage[1] == 17 && storage[count] == 0);
+}
+
 static void CheckIndirectDrawArguments() {
     const Word non_indexed[] = {3, 2, 37, 11};
     const auto direct_vertex_args = R::DecodeIndirectDraw(non_indexed, false);
@@ -1734,6 +1812,8 @@ int main() {
     CheckMutableScratchResources();
     CheckVertexStorageEffects();
     CheckStencilExportsAndDepthBounds();
+    CheckDrawWaveSchedule();
+    CheckDrawWaveSlicePublication();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     namespace Tex = Shader::Virtual::Texture;
