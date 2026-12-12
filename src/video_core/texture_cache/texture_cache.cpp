@@ -289,7 +289,17 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     SmallVector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
-        // TODO: Download image data back to host.
+        Image& image = slot_images[id];
+        // Unmapping guest memory invalidates the image cache entry, but the guest backing
+        // remains available until the caller removes the mapping.  Preserve a GPU-only image
+        // before releasing its Vulkan allocation so a later remap observes the final pixels.
+        // Images that cannot be copied through the normal tiled readback path (MSAA, stencil,
+        // or incompatible formats) are not marked as downloadable by the cache and are left to
+        // the existing buffer/metadata invalidation path.
+        if (image.HasGpuValidData() && image.CanBeDownloaded()) {
+            DownloadImageMemory(id, DownloadMemoryFlags::Sync |
+                                     DownloadMemoryFlags::DiscardBufferCache);
+        }
         FreeImage(id);
     }
 }
