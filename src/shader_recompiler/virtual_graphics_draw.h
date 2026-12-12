@@ -260,7 +260,7 @@ public:
         return true;
     }
 
-    // A nonzero group identifies a resumable, single-wave participant.
+    // A nonzero group identifies a resumable logical wave.
     // Group zero preserves the original independent-invocation contract.
     std::optional<AccessHistory> PrepareTrace(std::span<const Word> trace,
                                                Word group = 0) const {
@@ -1977,11 +1977,6 @@ public:
         batch.shared_bindings.assign(immutable.bindings.begin(), immutable.bindings.end());
         const Word waves = static_cast<Word>(participants.front().Waves().size());
         const Word count = static_cast<Word>(participants.size());
-        // The existing VM traces do not distinguish distinct waves of
-        // one workgroup. Admit only one logical Wave64 per participant
-        // until that finer ownership contract is represented in the ABI.
-        if (order == SharedMemoryOrder::ProveIndependent && waves != 1)
-            return std::nullopt;
         auto sync = MakeGwsStorage(count, waves, partition);
         if (sync.empty())
             return std::nullopt;
@@ -2066,6 +2061,9 @@ public:
             return std::nullopt;
         const auto status = schedule->Run([&](auto slice) {
             auto& group = groups[slice.group];
+            const auto owner = Proving() ? SliceOwner(group, slice.group) : std::optional<Word>{0};
+            if (!owner)
+                return Status::InvalidProgram;
             auto packed = group.words;
             const std::size_t group_words = packed.size();
             const auto slice_bindings = SliceBindings(group);
@@ -2106,7 +2104,7 @@ public:
                          .AcceptOutput(scratch, group.output))
                     return Status::InvalidProgram;
                 if (Proving() && !ValidateIndependentSlice(buffer_domain, image_domain,
-                        slice_bindings, shared, data.last(DrawTraceWords), slice.group + 1))
+                        slice_bindings, shared, data.last(DrawTraceWords), *owner))
                     return Status::ConflictingWrites;
                 std::ranges::copy(std::span{packed}.first(group_words), group.words.begin());
                 std::ranges::copy(shared, storage.begin());
@@ -2273,6 +2271,34 @@ private:
         std::vector<Word> scratch, output;
     };
     bool Proving() const { return shared_order == SharedMemoryOrder::ProveIndependent; }
+
+    // The VM executes exactly one runnable logical wave per proof slice.
+    // Derive its identity from the pre-slice scheduler checkpoint. The
+    // cursor and S_BARRIER wait flags are part of the existing word ABI.
+    // Do not equate a logical wave with a Vulkan subgroup.
+    static std::optional<Word> SliceOwner(const Group& group, Word index) {
+        using namespace Virtual;
+        const Word count = Gpu::WaveCount(group.invocations);
+        if (!count || count > GwsMaxWaves || index >= GwsMaxGroups ||
+            group.words.size() < Gpu::HeaderWords + count * Gpu::WaveWords ||
+            group.words[1] >= count)
+            return std::nullopt;
+        const Word cursor = group.words[1];
+        for (Word i = 0; i < count; ++i) {
+            const Word wave = (cursor + i) % count;
+            const auto base = Gpu::HeaderWords + wave * Gpu::WaveWords;
+            const Word halted = group.words[base + Gpu::Halted];
+            const Word waiting = group.words[base + Gpu::Waiting];
+            if (halted > 1 || waiting > 1 || (halted && waiting))
+                return std::nullopt;
+            if (!halted && !waiting)
+                return index * GwsMaxWaves + wave + 1;
+        }
+        // A valid VM checkpoint resolves a fully arrived S_BARRIER
+        // before yielding. If no runnable wave remains, do not guess
+        // which instruction a malformed checkpoint will execute.
+        return std::nullopt;
+    }
 
     std::size_t SliceStorageWords(const Group& group) const {
         return storage.size() + group.scratch.size() + (Proving() ? Virtual::DrawTraceWords : 0u);
