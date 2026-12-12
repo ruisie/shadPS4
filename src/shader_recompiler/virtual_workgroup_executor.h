@@ -451,7 +451,7 @@ inline bool SetDrawTraceSkipRead(std::span<Word> trace, Word binding) {
 }
 inline constexpr Word DrawTraceRead = 1;
 inline constexpr Word DrawTraceExclusive = 2;
-// Pure buffer stores do not observe the overwritten value. The host
+// Pure stores do not observe the overwritten value. The host
 // may admit overlapping invocations only if their final bytes agree.
 inline constexpr Word DrawTraceStore = 19;
 inline constexpr Word DrawTraceMaxClass = DrawTraceStore;
@@ -576,7 +576,8 @@ inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word bind
         return Status::InvalidProgram;
     if (trace->empty())
         return Status::Advanced;
-    if (binding >= resources.size() || !access || access > DrawTraceExclusive + 8 ||
+    if (binding >= resources.size() || !access ||
+        (access > DrawTraceExclusive + 8 && access != DrawTraceStore) ||
         (whole_view && access != DrawTraceRead))
         return Status::InvalidProgram;
     if (access == DrawTraceRead && DrawTraceSkipRead(*trace, binding))
@@ -2187,7 +2188,7 @@ private:
             }
         }
         const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, wave.sgpr[inst.b + 1],
-                                                          wave.sgpr[inst.b + 3]) : DrawTraceExclusive;
+                                                          wave.sgpr[inst.b + 3]) : DrawTraceStore;
         if (atomic) {
             const auto trace = FindDrawTrace(resources);
             if (!trace)
