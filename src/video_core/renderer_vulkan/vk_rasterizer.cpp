@@ -269,7 +269,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
         if (requires_virtual_execution && !point_sprites)
-            TryVirtualGraphics(is_indexed, index_offset);
+            TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
         return;
     }
 
@@ -328,21 +328,21 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
         .is_indirect = true,
     };
-    const auto try_virtual = [&] {
+    const auto try_virtual = [&](bool force_virtual) {
         if (!max_count || !arg_address ||
             offset > std::numeric_limits<VAddr>::max() - arg_address)
             return false;
         const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
                                            max_count, vertex_sgpr_offset, instance_sgpr_offset};
-        return TryVirtualGraphics(is_indexed, 0, &indirect);
+        return TryVirtualGraphics(is_indexed, 0, &indirect, force_virtual);
     };
     const bool point_sprites = UsesPointSprites(liverpool->regs);
-    if (point_sprites && try_virtual())
+    if (point_sprites && try_virtual(false))
         return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
         if (requires_virtual_execution && !point_sprites)
-            try_virtual();
+            try_virtual(true);
         return;
     }
 
@@ -441,23 +441,6 @@ bool VirtualGraphicsEnabled(u32 subgroup_size) {
     if (mode == VirtualGraphicsMode::Enabled)
         return true;
     return subgroup_size != 0 && subgroup_size != Shader::Virtual::Width;
-}
-
-bool RequiresVirtualTopology(AmdGpu::PrimitiveType type) {
-    switch (type) {
-    case AmdGpu::PrimitiveType::LineLoop:
-    case AmdGpu::PrimitiveType::RectList:
-    case AmdGpu::PrimitiveType::QuadList:
-    case AmdGpu::PrimitiveType::QuadStrip:
-    case AmdGpu::PrimitiveType::Polygon:
-    case AmdGpu::PrimitiveType::AdjLineList:
-    case AmdGpu::PrimitiveType::AdjLineStrip:
-    case AmdGpu::PrimitiveType::AdjTriangleList:
-    case AmdGpu::PrimitiveType::AdjTriangleStrip:
-        return true;
-    default:
-        return false;
-    }
 }
 
 // Until Liverpool's physical resource allocation and persistence are
@@ -2163,9 +2146,8 @@ struct Rasterizer::VirtualGraphicsResources {
 };
 
 bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
-                                    const VirtualIndirectDraw* indirect) {
-    const bool topology_requires_virtual = RequiresVirtualTopology(liverpool->regs.primitive_type);
-    if ((!VirtualGraphicsEnabled(instance.SubgroupSize()) && !topology_requires_virtual) ||
+                                    const VirtualIndirectDraw* indirect, bool force_virtual) {
+    if ((!force_virtual && !VirtualGraphicsEnabled(instance.SubgroupSize())) ||
         EmulatorSettings.IsPatchShaders() ||
         EmulatorSettings.IsShaderCollect())
         return false;

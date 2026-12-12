@@ -142,7 +142,8 @@ private:
     };
     struct VirtualGraphicsResources;
     bool TryVirtualGraphics(bool is_indexed, u32 index_offset,
-                            const VirtualIndirectDraw* indirect = nullptr);
+                            const VirtualIndirectDraw* indirect = nullptr,
+                            bool force_virtual = false);
     bool ExecuteVirtualGraphics(bool is_indexed, u32 index_offset, const VirtualIndirectDraw* indirect,
                                 VirtualGraphicsResources& resources);
 
