@@ -5756,7 +5756,9 @@ static unsigned TestDrawAtomicLaneArbitration(Device& device, Vulkan::VirtualWav
     for (Word resource = 0; resource < 3; ++resource) {
         for (bool alias : {false, true}) {
             for (bool returning : {false, true}) {
-                for (auto fn : {AtomicFunction::Add, AtomicFunction::Swap}) {
+                for (auto fn : {AtomicFunction::Add, AtomicFunction::Swap}) for (bool equal : {false, true}) {
+                    if (equal && (!alias || returning || fn != AtomicFunction::Swap))
+                        continue;
                     const bool image = resource == 1, gds = resource == 2;
                     const Word words = image ? 18u : gds ? count * 4 : count;
                     std::vector<Word> initial(words + (gds ? 0u : DrawTraceWords));
@@ -5796,7 +5798,7 @@ static unsigned TestDrawAtomicLaneArbitration(Device& device, Vulkan::VirtualWav
                     for (Word lane : {31u, 32u}) {
                         wave.SetVector(0, lane, alias || lane == 31 ? 0u : image ? 1u : 4u);
                         wave.SetVector(1, lane, 0);
-                        wave.SetVector(2, lane, lane == 31 ? 7u : 11u);
+                        wave.SetVector(2, lane, lane == 31 || equal ? 7u : 11u);
                     }
                     auto cpu = group;
                     auto data = initial;
@@ -5804,7 +5806,7 @@ static unsigned TestDrawAtomicLaneArbitration(Device& device, Vulkan::VirtualWav
                     for (const auto& b : bindings)
                         views.push_back({b.descriptor, std::span{data}.subspan(
                             b.first, gds ? words : b.count), b.sgpr, b.kind, false, gds ? 1u : 0u});
-                    const auto expected_status = alias && (returning || fn == AtomicFunction::Swap)
+                    const auto expected_status = alias && (returning || (fn == AtomicFunction::Swap && !equal))
                         ? Status::ConflictingWrites : Status::Halted;
                     assert(cpu.Run(code, 4, views) == expected_status);
                     if (expected_status == Status::ConflictingWrites) {
@@ -5813,7 +5815,7 @@ static unsigned TestDrawAtomicLaneArbitration(Device& device, Vulkan::VirtualWav
                         assert(cpu.Waves()[0].vgpr[2][32] == 11);
                     } else {
                         const Word first = image ? 2u : 0u, second = image ? 6u : 1u;
-                        assert(data[first] == (alias ? 18u : 7u));
+                        assert(data[first] == (alias && !equal ? 18u : 7u));
                         if (!alias) assert(data[second] == 11u);
                     }
                     auto packed = Gpu::PackWorkgroup(n, group, Status::Advanced);
