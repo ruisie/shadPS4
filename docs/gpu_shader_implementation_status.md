@@ -1,6 +1,6 @@
 # GPU shader implementation status
 
-Updated 2026-12-06 on `refactor/gpu-shader-architecture`.
+Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
