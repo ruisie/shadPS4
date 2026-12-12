@@ -1512,7 +1512,8 @@ inline bool AppendOffchip(std::vector<Gpu::RawBinding>& bindings, std::vector<Wo
                                                      : std::span<Word>{}}.Valid();
 }
 
-struct SynchronizedVertexContract;
+struct SynchronizedStageContract;
+using SynchronizedVertexContract = SynchronizedStageContract;
 struct VertexStage {
     std::span<const Virtual::Instruction> code;
     std::span<const Word> user_data;
@@ -2731,13 +2732,69 @@ private:
 // Explicit, complete vertex participant set. The caller owns the
 // draw-private backing and supplies the allocation/visibility contract.
 // No topology is inferred from host subgroup count or raster order.
-struct SynchronizedVertexContract {
+struct SynchronizedStageContract {
     Virtual::GwsPartition partition;
     std::span<const Word> wave_lanes;
     std::span<Word> gds;
     std::span<const DrawSynchronizedBatch::MemoryFence> fences{};
     Word quantum = 256;
+
+    bool Valid(ReadOnlyBufferSet resources) const {
+        return partition.Valid() && quantum && !wave_lanes.empty() &&
+               wave_lanes.size() <= Virtual::GwsMaxGroups &&
+               gds.size() <= Virtual::MaxGdsWords &&
+               (gds.empty() || resources.storage.empty() || !DrawHostOverlap(gds, resources.storage)) &&
+               resources.Valid() && !resources.capture_context && !resources.coherence &&
+               !resources.exact_coherence && !resources.gds_group_domain;
+    }
+
+    bool Matches(std::span<const WorkgroupState> groups) const {
+        if (groups.size() != wave_lanes.size())
+            return false;
+        for (std::size_t i = 0; i < groups.size(); ++i)
+            if (!wave_lanes[i] || groups[i].InvocationCount() != wave_lanes[i] ||
+                groups[i].HasLanePrivateLds())
+                return false;
+        return true;
+    }
+
+    DrawSynchronizedBatch::SharedMemoryOrder Order(ReadOnlyBufferSet resources) const {
+        using Order = DrawSynchronizedBatch::SharedMemoryOrder;
+        return resources.ParallelReadOnly() && fences.empty() ? Order::ReadOnly : Order::ProveIndependent;
+    }
+
+    bool Publish(ReadOnlyBufferSet resources, const DrawSynchronizedBatch::Output& output) const {
+        if (output.gds.size() != gds.size() || output.shared_resources.size() != resources.storage.size() ||
+            !resources.AcceptOutput(output.shared_resources))
+            return false;
+        std::ranges::copy(output.gds, gds.begin());
+        return true;
+    }
 };
+
+template <typename Backend>
+std::optional<DrawSynchronizedBatch::Output> ExecuteCertifiedStage(
+    const SynchronizedStageContract& contract, std::span<const WorkgroupState> groups,
+    std::span<const Virtual::Instruction> code, Word budget, ReadOnlyBufferSet resources,
+    Backend& backend, std::span<const ReadOnlyBufferSet> scratch = {}) {
+    if (!contract.Valid(resources) || !contract.Matches(groups) ||
+        (!scratch.empty() && scratch.size() != groups.size()))
+        return std::nullopt;
+    if constexpr (requires {
+                      backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
+                          contract.gds, resources, contract.quantum, scratch,
+                          contract.Order(resources), contract.fences);
+                  }) {
+        auto result = backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
+            contract.gds, resources, contract.quantum, scratch, contract.Order(resources), contract.fences);
+        if (!result || result->groups.size() != groups.size() ||
+            result->stage_outputs.size() != groups.size() || result->gds.size() != contract.gds.size() ||
+            result->shared_resources.size() != resources.storage.size())
+            return std::nullopt;
+        return result;
+    }
+    return std::nullopt;
+}
 
 struct DrawPrivateStageGroup {
     const WorkgroupState* state{};
@@ -3315,15 +3372,9 @@ template <typename Backend>
 VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                                                  const VertexStage& vs,
                                                  Backend& backend, DrawLimits limits) {
-    using Batch = DrawSynchronizedBatch;
     const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
     const auto& contract = *vs.synchronized;
-    if (!contract.partition.Valid() || !contract.quantum ||
-        contract.wave_lanes.empty() || contract.wave_lanes.size() > Virtual::GwsMaxGroups ||
-        contract.gds.size() > Virtual::MaxGdsWords ||
-        DrawHostOverlap(contract.gds, vs.resources.storage) ||
-        vs.resources.capture_context || vs.resources.coherence || vs.resources.exact_coherence ||
-        vs.resources.gds_group_domain)
+    if (!contract.Valid(vs.resources))
         return fail(DrawStatus::InvalidInput);
     if (!ReplayShaderAdmissible(vs.code, false, {}, true, LocalMemoryAccess::None, false,
                                 false, vs.resources.MayWrite() || !contract.gds.empty(), true) ||
@@ -3358,45 +3409,31 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
     }
     if (!remaining.empty())
         return fail(DrawStatus::InvalidInput);
-    const auto order = vs.resources.ParallelReadOnly() && contract.fences.empty() ?
-        Batch::SharedMemoryOrder::ReadOnly : Batch::SharedMemoryOrder::ProveIndependent;
-    if constexpr (requires {
-                      backend.ExecuteSynchronizedBatch(std::span<const WorkgroupState>{groups},
-                          vs.code, limits.instructions, contract.partition, contract.gds,
-                          vs.resources, contract.quantum, std::span<const ReadOnlyBufferSet>{},
-                          order, contract.fences);
-                  }) {
-        const auto result = backend.ExecuteSynchronizedBatch(groups, vs.code, limits.instructions,
-            contract.partition, contract.gds, vs.resources, contract.quantum, {}, order,
-            contract.fences);
-        if (!result || result->groups.size() != inputs.size() ||
-            result->gds.size() != contract.gds.size() ||
-            result->shared_resources.size() != vs.resources.storage.size())
-            return fail(DrawStatus::ShaderFailed);
-        std::vector<VertexOutput> outputs;
-        outputs.reserve(plan.vertices.size());
-        for (std::size_t g = 0; g < inputs.size(); ++g) {
-            const Word lanes = static_cast<Word>(inputs[g].size());
-            for (Word lane = 0; lane < lanes; ++lane) {
-                const auto pos = ReadTarget(result->groups[g], lanes, lane, 12);
-                if (!pos || pos->written != 15)
+    const auto result = ExecuteCertifiedStage(contract, groups, vs.code, limits.instructions,
+                                              vs.resources, backend);
+    if (!result)
+        return fail(DrawStatus::ShaderFailed);
+    std::vector<VertexOutput> outputs;
+    outputs.reserve(plan.vertices.size());
+    for (std::size_t g = 0; g < inputs.size(); ++g) {
+        const Word lanes = static_cast<Word>(inputs[g].size());
+        for (Word lane = 0; lane < lanes; ++lane) {
+            const auto pos = ReadTarget(result->groups[g], lanes, lane, 12);
+            if (!pos || pos->written != 15)
+                return fail(DrawStatus::ShaderFailed);
+            VertexOutput out{inputs[g][lane].identity, pos->values, {}};
+            for (Word target : vs.parameters) {
+                const auto p = ReadTarget(result->groups[g], lanes, lane, target);
+                if (!p)
                     return fail(DrawStatus::ShaderFailed);
-                VertexOutput out{inputs[g][lane].identity, pos->values, {}};
-                for (Word target : vs.parameters) {
-                    const auto p = ReadTarget(result->groups[g], lanes, lane, target);
-                    if (!p)
-                        return fail(DrawStatus::ShaderFailed);
-                    out.parameters.push_back(*p);
-                }
-                outputs.push_back(std::move(out));
+                out.parameters.push_back(*p);
             }
+            outputs.push_back(std::move(out));
         }
-        if (!vs.resources.AcceptOutput(result->shared_resources))
-            return fail(DrawStatus::ShaderFailed);
-        std::ranges::copy(result->gds, contract.gds.begin());
-        return {DrawStatus::Success, std::move(outputs), static_cast<Word>(groups.size())};
     }
-    return fail(DrawStatus::UnsupportedStage);
+    if (!contract.Publish(vs.resources, *result))
+        return fail(DrawStatus::ShaderFailed);
+    return {DrawStatus::Success, std::move(outputs), static_cast<Word>(groups.size())};
 }
 
 template <typename Backend>
