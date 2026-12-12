@@ -2739,6 +2739,9 @@ struct SynchronizedStageContract {
     std::span<Word> gds;
     std::span<const DrawSynchronizedBatch::MemoryFence> fences{};
     Word quantum = 256;
+    // Optional renderer-owned allocation domain. An omitted allocator
+    // retains the isolated, dispatch-private experimental allocation.
+    Virtual::GwsPartitionAllocator* allocator{};
 
     bool Valid(ReadOnlyBufferSet resources) const {
         return partition.Valid() && quantum && !wave_lanes.empty() &&
@@ -2967,6 +2970,14 @@ std::optional<DrawSynchronizedBatch::Output> ExecuteCertifiedStage(
     if (!contract.Valid(resources) || !contract.Matches(groups) ||
         (!scratch.empty() && scratch.size() != groups.size()))
         return std::nullopt;
+    Virtual::GwsPartitionAllocator isolated;
+    auto& allocation = contract.allocator ? *contract.allocator : isolated;
+    auto lease = allocation.Reserve(contract.partition);
+    if (!lease)
+        return std::nullopt;
+    // Keep the range reserved through all checkpoint slices, including
+    // resource faults and budget failures. Lease destruction releases
+    // it on every exit without leaking a failed stage's allocation.
     if constexpr (requires {
                       backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
                           contract.gds, resources, contract.quantum, scratch,
