@@ -1807,6 +1807,105 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
     return group;
 }
 
+// A host-side scheduler for resumable graphics invocations. A slice
+// always retains the exact wave PC, LDS, register and private resource
+// state. It does not imply any guest ordering or visibility guarantee.
+// Those remain the responsibility of the resource domain and the caller
+// that establishes a complete synchronization participant set.
+class DrawWaveSchedule {
+public:
+    static constexpr Word DefaultSlice = 4096;
+    static constexpr Word MaxGroups = 65536;
+
+    struct Slice {
+        Word group{};
+        Word budget{};
+    };
+
+    static std::optional<DrawWaveSchedule> Create(Word groups, Word budget,
+                                                  Word quantum = DefaultSlice) {
+        if (!groups || groups > MaxGroups || !budget || !quantum)
+            return std::nullopt;
+        DrawWaveSchedule schedule;
+        schedule.quantum = quantum;
+        schedule.remaining = groups;
+        schedule.groups.resize(groups, Group{budget, Virtual::Status::Advanced});
+        return schedule;
+    }
+
+    bool Done() const { return remaining == 0 && !failed; }
+    Virtual::Status Result() const {
+        if (failed)
+            return failure;
+        return Done() ? Virtual::Status::Halted : Virtual::Status::Advanced;
+    }
+
+    // One slice outstanding at a time. The callback may dispatch Vulkan,
+    // or run a CPU group; either way no other invocation is issued until
+    // its result and shared snapshot have been observed.
+    std::optional<Slice> Next() {
+        if (failed || Done() || pending)
+            return std::nullopt;
+        for (Word i = 0; i < groups.size(); ++i) {
+            const Word index = cursor;
+            cursor = (cursor + 1) % static_cast<Word>(groups.size());
+            auto& group = groups[index];
+            if (group.status == Virtual::Status::Halted)
+                continue;
+            if (!group.budget) {
+                Fail(Virtual::Status::BudgetExhausted);
+                return std::nullopt;
+            }
+            pending = Slice{index, std::min(quantum, group.budget)};
+            return pending;
+        }
+        Fail(Virtual::Status::InvalidProgram);
+        return std::nullopt;
+    }
+
+    bool Observe(Slice slice, Virtual::Status status) {
+        if (failed || !pending || pending->group != slice.group ||
+            pending->budget != slice.budget)
+            return false;
+        pending.reset();
+        auto& group = groups[slice.group];
+        group.budget -= slice.budget;
+        group.status = status;
+        if (status == Virtual::Status::Halted) {
+            --remaining;
+        } else if (status != Virtual::Status::BudgetExhausted || !group.budget) {
+            Fail(status == Virtual::Status::Advanced ? Virtual::Status::InvalidProgram : status);
+        }
+        return true;
+    }
+
+    template <typename ExecuteSlice>
+    Virtual::Status Run(ExecuteSlice&& execute) {
+        while (const auto slice = Next()) {
+            if (!Observe(*slice, execute(*slice))) {
+                Fail(Virtual::Status::InvalidProgram);
+                break;
+            }
+        }
+        return pending ? Virtual::Status::InvalidProgram : Result();
+    }
+
+private:
+    struct Group {
+        Word budget{};
+        Virtual::Status status{};
+    };
+    void Fail(Virtual::Status status) {
+        failed = true;
+        failure = status;
+    }
+    std::vector<Group> groups;
+    std::optional<Slice> pending;
+    Word quantum{}, cursor{}, remaining{};
+    bool failed{};
+    Virtual::Status failure = Virtual::Status::InvalidProgram;
+};
+
 struct CpuDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& state,
                                              std::span<const Virtual::Instruction> code,
@@ -1822,7 +1921,12 @@ struct CpuDrawBackend {
         for (const auto& b : resources.bindings)
             views.push_back({b.descriptor, std::span{storage}.subspan(b.first, resources.StorageWords(b)),
                              b.sgpr, b.kind, b.scalar_readable, *gds_group, b.read_only, b.image_alias});
-        const auto status = state.Run(code, budget, std::span{views});
+        auto schedule = DrawWaveSchedule::Create(1, budget);
+        if (!schedule)
+            return std::nullopt;
+        const auto status = schedule->Run([&](auto slice) {
+            return state.Run(code, slice.budget, std::span{views});
+        });
         if (status != Virtual::Status::Halted || !resources.AcceptOutput(storage, factors))
             return std::nullopt;
         const Word n = state.InvocationCount();
