@@ -2187,8 +2187,13 @@ private:
                         return Status::ConflictingWrites;
             }
         }
-        const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, wave.sgpr[inst.b + 1],
-                                                          wave.sgpr[inst.b + 3]) : DrawTraceStore;
+        const Word word1 = wave.sgpr[inst.b + 1], word3 = wave.sgpr[inst.b + 3];
+        // Only a complete physical store earns the equal-value certificate.
+        // Partial channel writes retain the conservative exclusive class.
+        const bool full_store = packed || (FlatImageSnapshot::IdentityPhysicalSelection(word1, word3) &&
+            count == FlatImageSnapshot::CoherentComponents(word1));
+        const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, word1, word3)
+                                   : full_store ? DrawTraceStore : DrawTraceExclusive;
         if (atomic) {
             const auto trace = FindDrawTrace(resources);
             if (!trace)
