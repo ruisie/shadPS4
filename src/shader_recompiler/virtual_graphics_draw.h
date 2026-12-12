@@ -1921,10 +1921,15 @@ public:
 
     static std::optional<DrawSynchronizedBatch> Create(
         std::span<const WorkgroupState> participants, Virtual::GwsPartition partition,
-        std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes) {
+        std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes,
+        ReadOnlyBufferSet immutable = {}) {
         using namespace Virtual;
         if (participants.empty() || participants.size() > GwsMaxGroups ||
-            gds.size() > MaxGdsWords || !partition.Valid())
+            gds.size() > MaxGdsWords || !partition.Valid() || !immutable.ParallelReadOnly() ||
+            immutable.capture_context || immutable.coherence || immutable.exact_coherence ||
+            std::ranges::any_of(immutable.bindings, [](const auto& binding) {
+                return IsGdsSnapshot(binding.kind) || binding.kind == ResourceKind::GwsSnapshot;
+            }))
             return std::nullopt;
         DrawSynchronizedBatch batch;
         const Word waves = static_cast<Word>(participants.front().Waves().size());
@@ -1935,7 +1940,8 @@ public:
         // The backing is stored only once, not duplicated into each
         // checkpoint. Its synchronization metadata is never returned
         // to the guest or included in the GDS writeback.
-        const auto bytes = (std::uint64_t{sync.size()} + gds.size() * 4ull) * sizeof(Word);
+        const auto bytes = (std::uint64_t{sync.size()} + gds.size() * 4ull +
+                            immutable.storage.size()) * sizeof(Word);
         if (bytes > checkpoint_limit)
             return std::nullopt;
         checkpoint_limit -= bytes;
@@ -1946,6 +1952,13 @@ public:
             batch.bindings.push_back({{}, 0, batch.gds_words, 0,
                                       ResourceKind::GdsDispatchSnapshot});
         }
+        batch.immutable_first = static_cast<Word>(batch.storage.size());
+        batch.immutable_words = static_cast<Word>(immutable.storage.size());
+        for (auto binding : immutable.bindings) {
+            binding.first += batch.immutable_first;
+            batch.bindings.push_back(binding);
+        }
+        batch.storage.insert(batch.storage.end(), immutable.storage.begin(), immutable.storage.end());
         batch.sync_first = static_cast<Word>(batch.storage.size());
         batch.bindings.push_back({{}, batch.sync_first, static_cast<Word>(sync.size()), 0,
                                   ResourceKind::GwsSnapshot});
@@ -1995,10 +2008,14 @@ public:
                 packed[0] > static_cast<Word>(Status::ResourceUnavailable) ||
                 !std::ranges::equal(headers, std::span{packed}.subspan(group_words, headers.size())))
                 return Status::InvalidProgram;
+            const auto shared = std::span{packed}.last(storage.size());
+            if (!std::ranges::equal(shared.subspan(immutable_first, immutable_words),
+                    std::span{storage}.subspan(immutable_first, immutable_words)))
+                return Status::InvalidProgram;
             const auto result = static_cast<Status>(packed[0]);
             if (result == Status::Halted || result == Status::BudgetExhausted) {
                 std::ranges::copy(std::span{packed}.first(group_words), group.words.begin());
-                std::ranges::copy(std::span{packed}.last(storage.size()), storage.begin());
+                std::ranges::copy(shared, storage.begin());
             }
             return result;
         });
@@ -2013,6 +2030,43 @@ public:
         return output;
     }
 
+    // Reference execution uses the same checkpoint protocol and private
+    // resource layout. Validate that the supplied CPU participants match
+    // the captured initial state before any slice is issued.
+    std::optional<Output> ExecuteReference(
+        std::span<const WorkgroupState> participants, std::span<const Virtual::Instruction> code,
+        Word budget, Word quantum) {
+        using namespace Virtual;
+        if (started || participants.size() != groups.size())
+            return std::nullopt;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (Gpu::PackWorkgroup(groups[i].invocations, participants[i], Status::Advanced) !=
+                groups[i].words)
+                return std::nullopt;
+        }
+        std::vector<WorkgroupState> states(participants.begin(), participants.end());
+        return Execute(code, budget, quantum, [&](const Gpu::Dispatch& dispatch,
+                                                 std::span<const Word>, std::span<Word> packed) {
+            const Word index = dispatch.gds_group - 1;
+            auto& state = states[index];
+            const auto group_words = groups[index].words.size();
+            auto shared = packed.last(storage.size());
+            std::vector<RawBufferView> views;
+            for (const auto& binding : bindings) {
+                views.push_back({binding.descriptor,
+                    shared.subspan(binding.first, ReadOnlyBufferSet::StorageWords(binding)),
+                    binding.sgpr, binding.kind, binding.scalar_readable, dispatch.gds_group,
+                    binding.read_only, binding.image_alias});
+            }
+            const auto status = state.Run(code, dispatch.budget, views);
+            const auto result = Gpu::PackWorkgroup(dispatch.invocations, state, status);
+            if (result.size() != group_words)
+                return false;
+            std::ranges::copy(result, packed.begin());
+            return true;
+        });
+    }
+
 private:
     struct Group {
         Word invocations{}, lds_words{};
@@ -2021,7 +2075,7 @@ private:
     std::vector<Group> groups;
     std::vector<Gpu::RawBinding> bindings;
     std::vector<Word> storage;
-    Word sync_first{}, gds_words{};
+    Word sync_first{}, gds_words{}, immutable_first{}, immutable_words{};
     bool started{};
 };
 
