@@ -581,7 +581,7 @@ V_LSHRREV_B16,VOP3,775,VectorALU,,src/shader_recompiler/frontend/translate/vecto
 V_ASHRREV_I16,VOP3,776,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_ADD_NC_I16,VOP3,781,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_SUB_NC_I16,VOP3,782,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_SUB_CO_U32,VOP3,784,VectorALU,,,,
+V_SUB_CO_U32,VOP3,784,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_LSHLREV_B16,VOP3,788,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MAD_F16,VOP3,833,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 V_LSHL_ADD_U32,VOP3,838,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,

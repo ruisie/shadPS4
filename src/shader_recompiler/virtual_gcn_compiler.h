@@ -3274,6 +3274,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_ADD_I32:
         case Opcode::V_SUB_I32:
         case Opcode::V_SUBREV_I32:
+        case Opcode::V_SUB_CO_U32:
         case Opcode::V_ADDC_U32:
         case Opcode::V_SUBB_U32:
         case Opcode::V_SUBBREV_U32:
@@ -3325,6 +3326,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 function = AluFunction::SubU;
                 break;
             case Opcode::V_SUBREV_I32:
+                function = AluFunction::SubU;
+                break;
+            case Opcode::V_SUB_CO_U32:
                 function = AluFunction::SubU;
                 break;
             case Opcode::V_ADDC_U32:
