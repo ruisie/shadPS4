@@ -6391,6 +6391,14 @@ void Rasterizer::ResetBindings(bool is_compute) {
         if (image.binding.is_target || image.binding.is_storage) {
             image.InvalidateSubrects();
         }
+        // A native render target write changes the guest FMASK metadata.  Do
+        // this after the draw has been recorded, rather than when the target
+        // is merely bound, so copied/cleared FMASK bytes remain readable until
+        // a real GPU writer supersedes them.
+        if (image.binding.is_target && image.info.meta_info.fmask_addr) {
+            texture_cache.InvalidateFmaskBytes(image.info.meta_info.fmask_addr,
+                                               image.info.meta_info.fmask_bytes);
+        }
         image.binding = {};
     }
     for (const auto [buffer, offset, size, src_access] : bound_buffers) {

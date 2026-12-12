@@ -871,7 +871,6 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     }
     image.info.meta_info.fmask_bytes = desc.info.meta_info.fmask_bytes;
     if (fmask_addr) {
-        InvalidateFmaskBytes(fmask_addr, desc.info.meta_info.fmask_bytes);
         RegisterMeta(fmask_addr, MetaDataInfo{
                                      .type = MetaType::FMask,
                                      .owner_id = image_id,
