@@ -13,6 +13,7 @@ Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
 
 | Change | Commit | Evidence |
 | --- | --- | --- |
+| Fix virtual-wave FP64 trig GLSL admission and reserved identifiers | `3fff7b9a` | The serial and `COOPERATIVE_WAVE` reference shaders compile with glslang for Vulkan 1.3 and both generated SPIR-V modules pass `spirv-val`. All CMake host-shader variants, including 8/16/32/64/96/128-bit micro- and macro-tiled shaders, also compile and validate. |
 | Lower stack use in the debug virtual-wave test | [433ccb0](https://github.com/ruisie/shadPS4/commit/433ccb03e17a3fa49b1ef705a48bdc47876811a3) | Clang 19 debug repro fails before the change with a 1 MiB stack and passes afterward with 89,568 checks. GCC debug also passes. |
 | Apply the CI formatter output to nine shader and renderer files | [5ada836](https://github.com/ruisie/shadPS4/commit/5ada8361ad218137093391bff315852f3fa3cdd1) | Verified whitespace-only changes. The subsequent [format job](https://github.com/ruisie/shadPS4/actions/runs/47470468285/job/145517648324) passed. |
 | Use a size accepted by sccache in the macOS build job | [44ad102](https://github.com/ruisie/shadPS4/commit/44ad1025f2913759cb79983d66255579022cc17a) | The [macOS job](https://github.com/ruisie/shadPS4/actions/runs/47470468285/job/145517695286) passed the previously failing cache step. |
