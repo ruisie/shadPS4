@@ -3826,7 +3826,99 @@ struct TessellationStage {
     std::span<const Word> parameters;
     std::span<const TesContext> wave_contexts;
     ReadOnlyBufferSet resources{};
+    const SynchronizedStageContract* synchronized{};
 };
+
+// TES groups preserve their individual patch LDS and offchip views.
+// Shared VMEM/GDS are carried once, rather than copied into each patch's
+// private scratch. The contract describes the complete TES residency.
+template <typename Backend>
+VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& plan,
+                                              const TessellationStage& tes,
+                                              Backend& backend, DrawLimits limits) {
+    const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
+    const auto& contract = *tes.synchronized;
+    if (!contract.Valid(tes.resources) || contract.wave_lanes.size() != plan.waves.size())
+        return fail(DrawStatus::InvalidInput);
+    struct PrivatePatch {
+        std::vector<Gpu::RawBinding> bindings;
+        std::vector<Word> words;
+    };
+    std::vector<PrivatePatch> patches(plan.waves.size());
+    std::vector<ReadOnlyBufferSet> scratch;
+    std::vector<WorkgroupState> groups;
+    scratch.reserve(plan.waves.size());
+    groups.reserve(plan.waves.size());
+    std::uint64_t retained = 0;
+    for (Word w = 0; w < plan.waves.size(); ++w) {
+        const auto& context = tes.wave_contexts[w];
+        if (contract.wave_lanes[w] != plan.waves[w].count)
+            return fail(DrawStatus::InvalidInput);
+        // Check aggregate storage before allocating a private copy.
+        retained += std::uint64_t{context.lds.size()} * 2 * sizeof(Word);
+        if (context.offchip)
+            retained += std::uint64_t{context.offchip->words.size()} * sizeof(Word);
+        retained += std::uint64_t{Gpu::GroupWords(plan.waves[w].count, 0)} * sizeof(Word);
+        if (retained > DrawSynchronizedBatch::MaxCheckpointBytes)
+            return fail(DrawStatus::CapacityExceeded);
+        auto state = PrepareTesWave(plan, w, context, false);
+        if (!state)
+            return fail(DrawStatus::InvalidInput);
+        groups.push_back(std::move(*state));
+        auto& patch = patches[w];
+        if (context.offchip &&
+            !AppendOffchip(patch.bindings, patch.words, context.offchip->binding,
+                           context.offchip->words, false, false))
+            return fail(DrawStatus::InvalidInput);
+        scratch.push_back({patch.bindings, patch.words});
+        // Validate the actual descriptor table for every patch, including
+        // synthetic private surfaces. No private VMEM aliases are inferred.
+        if (context.offchip) {
+            auto combined = std::vector<Gpu::RawBinding>(tes.resources.bindings.begin(),
+                                                         tes.resources.bindings.end());
+            auto words = std::vector<Word>(tes.resources.storage.begin(), tes.resources.storage.end());
+            const auto offset = static_cast<Word>(words.size());
+            for (auto binding : patch.bindings) {
+                binding.first += offset;
+                combined.push_back(binding);
+            }
+            words.insert(words.end(), patch.words.begin(), patch.words.end());
+            const auto resources = tes.resources.WithScratch(combined, words);
+            if (!ReadOnlyBuffersAdmissible(tes.code, resources, false, !contract.gds.empty()))
+                return fail(DrawStatus::UnsupportedStage);
+        } else if (!ReadOnlyBuffersAdmissible(tes.code, tes.resources, false, !contract.gds.empty())) {
+            return fail(DrawStatus::UnsupportedStage);
+        }
+    }
+    const auto result = ExecuteCertifiedStage(contract, groups, tes.code, limits.instructions,
+                                               tes.resources, backend, scratch);
+    if (!result)
+        return fail(DrawStatus::ShaderFailed);
+    std::vector<VertexOutput> outputs;
+    outputs.reserve(plan.invocations.size());
+    for (Word w = 0; w < groups.size(); ++w) {
+        const auto& wave = plan.waves[w];
+        const auto lds = static_cast<Word>(groups[w].LdsWords());
+        if (!result->stage_outputs[w].empty())
+            return fail(DrawStatus::ShaderFailed);
+        for (Word lane = 0; lane < wave.count; ++lane) {
+            const auto pos = ReadTarget(result->groups[w], wave.count, lane, 12, lds);
+            if (!pos || pos->written != 15)
+                return fail(DrawStatus::ShaderFailed);
+            VertexOutput output{wave.patch, pos->values, {}};
+            for (Word target : tes.parameters) {
+                const auto parameter = ReadTarget(result->groups[w], wave.count, lane, target, lds);
+                if (!parameter)
+                    return fail(DrawStatus::ShaderFailed);
+                output.parameters.push_back(*parameter);
+            }
+            outputs.push_back(std::move(output));
+        }
+    }
+    if (!contract.Publish(tes.resources, *result))
+        return fail(DrawStatus::ShaderFailed);
+    return {DrawStatus::Success, std::move(outputs), static_cast<Word>(groups.size())};
+}
 
 template <typename Backend>
 DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
@@ -3843,8 +3935,11 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read, false,
-                                false, tes.resources.MayWrite()) ||
-        !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true) ||
+                                false, tes.resources.MayWrite() ||
+                                    (tes.synchronized && !tes.synchronized->gds.empty()),
+                                tes.synchronized != nullptr) ||
+        !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true,
+                                   tes.synchronized && !tes.synchronized->gds.empty()) ||
         !ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
                                 false, fs.resources.capture_context ||
                                            !fs.resources.resource_updates.empty()) ||
@@ -3886,6 +3981,19 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
             if (slot >= plan.invocations.size() || plan.invocations[slot].patch != primitive.patch)
                 return {DrawStatus::InvalidInput};
         }
+    }
+
+    if (tes.synchronized) {
+        auto evaluated = EvaluateSynchronizedTesStage(plan, tes, backend, limits);
+        if (evaluated.status != DrawStatus::Success)
+            return {evaluated.status};
+        auto result = geometry ?
+            ExecuteGeometryTriangleDraw(evaluated.outputs, plan.primitives, *geometry, fs, raster,
+                                        merger, framebuffer, backend, false, limits) :
+            ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster,
+                                     merger, framebuffer, backend, limits);
+        result.vertex_waves = evaluated.waves;
+        return result;
     }
 
     const auto same_offchip = [](const auto& a, const auto& b) {
