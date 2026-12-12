@@ -264,6 +264,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     const auto& regs = liverpool->regs;
     const bool point_sprites = UsesPointSprites(regs);
+    if (regs.vs_output_control.use_vtx_viewport_idx &&
+        TryVirtualGraphics(is_indexed, index_offset, nullptr, true)) {
+        return;
+    }
     if (point_sprites && TryVirtualGraphics(is_indexed, index_offset))
         return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline();
@@ -337,6 +341,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return TryVirtualGraphics(is_indexed, 0, &indirect, force_virtual);
     };
     const bool point_sprites = UsesPointSprites(liverpool->regs);
+    if (liverpool->regs.vs_output_control.use_vtx_viewport_idx && try_virtual(true)) {
+        return;
+    }
     if (point_sprites && try_virtual(false))
         return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline(params);
@@ -2255,6 +2262,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
+    const bool viewport_indexed = out.use_vtx_viewport_idx && !tessellated && !geometry;
+    const bool unsupported_misc =
+        out.vs_out_misc_enable &&
+        (!out.use_vtx_viewport_idx || out.use_vtx_point_size || out.use_vtx_edge_flag ||
+         out.use_vtx_render_target_idx || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag);
     const bool indirect_base_registers =
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
     const bool indirect_batch = indirect && !tessellated && (!geometry || indirect_base_registers);
@@ -2274,10 +2286,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
         pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
-        out.clip_distance_enable || out.cull_distance_enable || out.vs_out_misc_enable ||
+        out.clip_distance_enable || out.cull_distance_enable || unsupported_misc ||
         out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable || out.use_vtx_point_size ||
-        out.use_vtx_edge_flag || out.use_vtx_render_target_idx || out.use_vtx_viewport_idx ||
-        out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag || vp.xy_transformed || vp.z_transformed ||
+        out.use_vtx_edge_flag || out.use_vtx_render_target_idx ||
+        out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
+        (out.use_vtx_viewport_idx && (tessellated || geometry)) || vp.xy_transformed ||
+        vp.z_transformed ||
         vp.w_transformed || regs.viewports[0].xscale == 0) {
         return false;
     }
@@ -3470,7 +3484,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                    : std::span<const u32>{parameters},
                           vertex_program.settings.vgpr_comp_cnt,
                           regs.vgt_instance_step_rate_0,
-                          regs.vgt_instance_step_rate_1};
+                          regs.vgt_instance_step_rate_1,
+                          {},
+                          nullptr,
+                          viewport_indexed};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
@@ -4625,18 +4642,23 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                          vk::ImageUsageFlagBits::eDepthStencilAttachment)))
             return false;
     }
-    const auto& v = regs.viewports[0];
     // VTX_WINDOW_OFFSET_ENABLE applies the signed window offset after the
     // viewport transform.  The replay operates in pixel/subpixel space, so
     // carry the same offset into its viewport instead of rejecting the draw.
     const double window_x = pc.enable_window_offset ? regs.window_offset.window_x_offset : 0.0;
     const double window_y = pc.enable_window_offset ? regs.window_offset.window_y_offset : 0.0;
-    const R::Viewport viewport{
-        vp.xscale_enable ? v.xscale : 1.f,   vp.yscale_enable ? v.yscale : 1.f,
-        vp.zscale_enable ? v.zscale : 1.f,
-        (vp.xoffset_enable ? v.xoffset : 0.f) + window_x,
-        (vp.yoffset_enable ? v.yoffset : 0.f) + window_y,
-        vp.zoffset_enable ? v.zoffset : 0.f};
+    std::array<R::Viewport, AmdGpu::NUM_VIEWPORTS> replay_viewports{};
+    for (std::size_t i = 0; i < replay_viewports.size(); ++i) {
+        const auto& v = regs.viewports[i];
+        replay_viewports[i] = R::Viewport{
+            vp.xscale_enable ? v.xscale : 1.f,
+            vp.yscale_enable ? v.yscale : 1.f,
+            vp.zscale_enable ? v.zscale : 1.f,
+            (vp.xoffset_enable ? v.xoffset : 0.f) + window_x,
+            (vp.yoffset_enable ? v.yoffset : 0.f) + window_y,
+            vp.zoffset_enable ? v.zoffset : 0.f};
+    }
+    const auto& viewport = replay_viewports[0];
     const R::ClipOptions clip{
         cc.clip_space == AmdGpu::ClipSpace::MinusWToW ? R::ClipDepth::NegativeOneToOne
                                                       : R::ClipDepth::ZeroToOne,
@@ -4662,7 +4684,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         origin_x,
         origin_y,
         attachmentless,
-        rectangle_draw};
+        rectangle_draw,
+        replay_viewports,
+        viewport_indexed};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

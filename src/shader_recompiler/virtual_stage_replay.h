@@ -87,6 +87,8 @@ struct VertexOutput {
     Tessellation::PatchIdentity patch;
     std::array<Word, 4> position{};
     std::vector<RawTarget> parameters;
+    Word viewport_index{};
+    bool has_viewport_index{};
 };
 
 inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word invocations,
@@ -110,6 +112,14 @@ inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word inv
         }
     }
     return result;
+}
+
+inline std::optional<Word> ReadViewportIndex(std::span<const Word> state, Word invocations,
+                                             Word invocation, Word lds_words = 0) {
+    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+    if (!misc || !(misc->written & 8u))
+        return std::nullopt;
+    return misc->values[3];
 }
 
 // Collect the output slots in the original admission order. The primitive

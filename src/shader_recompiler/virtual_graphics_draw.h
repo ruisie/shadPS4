@@ -1662,6 +1662,7 @@ struct VertexStage {
     Word step_rate0{}, step_rate1{};
     ReadOnlyBufferSet resources{};
     const SynchronizedVertexContract* synchronized{};
+    bool read_viewport_index{};
 };
 enum class FragmentBuiltin {
     Zero,
@@ -1767,6 +1768,8 @@ struct DrawRasterState {
     Word origin_x{}, origin_y{};
     bool attachmentless{};
     bool screen_rectangles{};
+    std::span<const Viewport> viewports{};
+    bool viewport_indexed{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -3604,12 +3607,30 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         }
         for (Word c = primitive.corners; c < 3; ++c)
             original[c] = original[0];
+        Viewport viewport = raster.viewport;
+        if (raster.viewport_indexed) {
+            if (primitive.corners == 0)
+                return {DrawStatus::InvalidInput};
+            const auto index = original[0].viewport_index;
+            if (!original[0].has_viewport_index || index >= raster.viewports.size() ||
+                std::ranges::any_of(std::span{original}.first(primitive.corners),
+                                    [index](const auto& vertex) {
+                                        return !vertex.has_viewport_index ||
+                                               vertex.viewport_index != index;
+                                    })) {
+                // Viewport selection is a primitive property on the host.  A mixed
+                // index triangle cannot be represented without changing the replay
+                // topology, so reject it instead of silently using viewport zero.
+                return {DrawStatus::UnsupportedStage};
+            }
+            viewport = raster.viewports[index];
+        }
         const auto clipped = raster.screen_rectangles
-            ? SetupScreenRectangle(original, primitive.provoking_slot, raster.viewport, raster.clip)
+            ? SetupScreenRectangle(original, primitive.provoking_slot, viewport, raster.clip)
             : primitive.corners == 3
-                  ? ClipPrimitive(original, primitive.provoking_slot, raster.viewport, raster.clip)
+                  ? ClipPrimitive(original, primitive.provoking_slot, viewport, raster.clip)
                   : SetupPointOrLine(original, primitive.corners, primitive.provoking_slot,
-                                     raster.viewport, raster.clip, raster.line_last_pixel);
+                                     viewport, raster.clip, raster.line_last_pixel);
         if (clipped.status == Fragment::RasterStatus::Empty)
             continue;
         if (clipped.status != Fragment::RasterStatus::Success)
@@ -3909,6 +3930,13 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
             if (!pos || pos->written != 15)
                 return fail(DrawStatus::ShaderFailed);
             VertexOutput out{inputs[g][lane].identity, pos->values, {}};
+            if (vs.read_viewport_index) {
+                const auto viewport = ReadViewportIndex(result->groups[g], lanes, lane);
+                if (!viewport)
+                    return fail(DrawStatus::ShaderFailed);
+                out.viewport_index = *viewport;
+                out.has_viewport_index = true;
+            }
             for (Word target : vs.parameters) {
                 const auto p = ReadTarget(result->groups[g], lanes, lane, target);
                 if (!p)
@@ -3984,6 +4012,13 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                 if (!pos || pos->written != 15)
                     return fail(DrawStatus::ShaderFailed);
                 VertexOutput out{inputs[i][lane].identity, pos->values, {}};
+                if (vs.read_viewport_index) {
+                    const auto viewport = ReadViewportIndex((*packed)[i], count, lane);
+                    if (!viewport)
+                        return fail(DrawStatus::ShaderFailed);
+                    out.viewport_index = *viewport;
+                    out.has_viewport_index = true;
+                }
                 for (Word target : vs.parameters) {
                     const auto p = ReadTarget((*packed)[i], count, lane, target);
                     if (!p)
