@@ -5489,6 +5489,56 @@ static unsigned TestGwsGdsDispatchFences(Device& device, Vulkan::VirtualWaveRefe
     return checks;
 }
 
+static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    constexpr Word count = 3, invocations = 64;
+    const Instruction code[] = {
+        {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Init, 0)},
+        {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Barrier, 0, true)},
+        {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Barrier, 0, true)},
+        {Op::Halt},
+    };
+    unsigned checks = 0;
+    for (Word quantum : {1u, 2u, 5u}) {
+        std::vector<WorkgroupState> groups;
+        for (Word i = 0; i < count; ++i) {
+            groups.emplace_back(invocations, 0);
+            auto& wave = groups.back().Waves()[0];
+            wave.exec = LaneBit(32);
+            wave.m0_defined = true;
+            wave.m0 = 0;
+            wave.SetVector(1, 32, count - 1);
+            wave.pc = i ? 1 : 0;
+        }
+        const std::array<Word, 4> gds{10, 20, 30, 40};
+        assert(!R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds, 0));
+        auto batch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds);
+        assert(batch);
+        const auto run = [&](const Gpu::Dispatch& dispatch, std::span<const Word> program_words,
+                             std::span<Word> packed) {
+            Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+            Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            device.Execute(vm, dispatch);
+            std::copy_n(state.mapped, packed.size(), packed.begin());
+            ++checks;
+            return true;
+        };
+        // The scheduler retains a stable participant ID across yields,
+        // even when the first group consumes a different number of slices.
+        auto output = batch->Execute(code, 32, quantum, run);
+        assert(output && output->groups.size() == count);
+        assert(std::ranges::equal(output->gds, gds));
+        for (const auto& packed : output->groups)
+            assert(packed[0] == Word(Status::Halted));
+        assert(!batch->Execute(code, 32, quantum, run)); // single-use transaction
+        // A budget failure never returns the private shared GDS backing.
+        auto exhausted = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds);
+        assert(exhausted && !exhausted->Execute(code, 1, quantum, run));
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -8244,6 +8294,7 @@ int main(int argc, char** argv) {
     checks += TestDrawAtomicLaneArbitration(device, vm);
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
+    checks += TestGraphicsSynchronizedBatch(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
