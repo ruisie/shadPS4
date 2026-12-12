@@ -4145,7 +4145,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
            (gather&&!level_zero&&levels>1u&&mip_filter==2u)||
            ((border!=3u)&&((cx>=4u&&cx!=6u)||(!one_d&&cy>=4u&&cy!=6u))))
             return INVALID;
-        if (border == 3u && border_addressing) {
+        if (border == 3u && border_addressing && !lod_query) {
             uint format = (format_word >> 20u) & 63u;
             if (comparison || integer_snapshot || (selection_word & 4095u) != 0xfacu ||
                 (format != 10u && format != 12u && format != 14u))

@@ -2605,7 +2605,7 @@ private:
                 ((border != 3) &&
                  ((clamp_x >= 4 && clamp_x != 6) || (!one_d && clamp_y >= 4 && clamp_y != 6))))
                 return Status::InvalidProgram;
-            if (border == 3 && border_addressing) {
+            if (border == 3 && border_addressing && !lod_query) {
                 const Word format = (format_word >> 20u) & 63u;
                 if (comparison || integer_snapshot || (selection_word & 4095u) != 0xfacu ||
                     (format != 10u && format != 12u && format != 14u))
