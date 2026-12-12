@@ -569,6 +569,41 @@ struct VulkanDrawBackend {
         assert(std::equal(factors.begin(),factors.end(),expected_factors.begin()));
         return expected;
     }
+    std::optional<Shader::Replay::DrawSynchronizedBatch::Output> ExecuteSynchronizedBatch(
+        std::span<const WorkgroupState> groups, std::span<const Instruction> code,
+        Word budget, GwsPartition partition, std::span<const Word> gds,
+        Shader::Replay::ReadOnlyBufferSet resources, Word quantum,
+        std::span<const Shader::Replay::ReadOnlyBufferSet> scratch,
+        Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder order,
+        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences) {
+        using Batch = Shader::Replay::DrawSynchronizedBatch;
+        auto cpu = Batch::Create(groups, partition, gds, Batch::MaxCheckpointBytes,
+                                 resources, scratch, order);
+        auto gpu = Batch::Create(groups, partition, gds, Batch::MaxCheckpointBytes,
+                                 resources, scratch, order);
+        assert(bool(cpu) == bool(gpu));
+        if (!gpu)
+            return std::nullopt;
+        const auto expected = cpu->ExecuteReference(groups, code, budget, quantum, fences);
+        auto actual = gpu->Execute(code, budget, quantum, [&](const auto& dispatch,
+                                    auto program_words, auto packed) {
+            Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+            Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            device.Execute(vm, dispatch);
+            std::copy_n(state.mapped, packed.size(), packed.begin());
+            ++checks;
+            return true;
+        }, fences);
+        assert(bool(expected) == bool(actual));
+        if (actual) {
+            assert(expected->groups == actual->groups);
+            assert(expected->gds == actual->gds);
+            assert(expected->shared_resources == actual->shared_resources);
+            assert(expected->stage_outputs == actual->stage_outputs);
+        }
+        return actual;
+    }
     bool ExecutePrivateStageBatch(
         std::span<const Shader::Replay::DrawPrivateStageGroup> groups,
         std::span<const Instruction> code, Word budget) {
@@ -1107,6 +1142,31 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for (Word i = 0; i < integrated_fb.size(); ++i)
         assert(integrated_fb[i].colors == framebuffer[i].colors &&
                integrated_fb[i].depth == framebuffer[i].depth);
+    // Exercise the certified TES stage through the actual draw entry
+    // point, not merely through the stand-alone scheduler.
+    std::vector<Word> tes_lanes;
+    for (const auto& wave : plan.waves)
+        tes_lanes.push_back(wave.count);
+    R::SynchronizedStageContract tes_contract{{0, 1}, tes_lanes, {}, {}, 3};
+    auto certified_tes = stage;
+    certified_tes.synchronized = &tes_contract;
+    auto certified_fb = initial_fb;
+    const auto certified_result = R::ExecuteTessellatedTriangleDraw(
+        plan, certified_tes, fragment, draw_raster, merger, certified_fb, backend, false);
+    assert(certified_result.status == R::DrawStatus::Success &&
+           certified_result.vertex_waves == plan.waves.size());
+    for (Word i = 0; i < certified_fb.size(); ++i)
+        assert(certified_fb[i].colors == integrated_fb[i].colors &&
+               certified_fb[i].depth == integrated_fb[i].depth);
+    auto invalid_tes_contract = tes_contract;
+    invalid_tes_contract.wave_lanes = {};
+    certified_tes.synchronized = &invalid_tes_contract;
+    certified_fb = initial_fb;
+    assert(R::ExecuteTessellatedTriangleDraw(plan, certified_tes, fragment, draw_raster,
+        merger, certified_fb, backend, false).status == R::DrawStatus::InvalidInput);
+    for (Word i = 0; i < certified_fb.size(); ++i)
+        assert(certified_fb[i].colors == initial_fb[i].colors &&
+               certified_fb[i].depth == initial_fb[i].depth);
     const Instruction mrtz_fs[] = {
         {Op::VImm, 0, 0, 0, std::bit_cast<Word>(0.25f)},
         {Op::VImm, 1, 0, 0, 1},
@@ -1176,6 +1236,30 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(geometry_fb[i].colors==framebuffer[i].colors&&geometry_fb[i].depth==framebuffer[i].depth);
     assert(R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,true).status==
            R::DrawStatus::UnverifiedTopology);
+    const Word gs_lanes[] = {2};
+    R::SynchronizedStageContract gs_contract{{0, 1}, gs_lanes, {}, {}, 2};
+    auto certified_gs = geometry;
+    certified_gs.synchronized = &gs_contract;
+    const auto certified_expansion =
+        R::ExecuteGeometryStage(*vertices, plan.primitives, certified_gs, backend, false);
+    assert(certified_expansion.status == R::DrawStatus::Success &&
+           certified_expansion.vertices.size() == expanded.vertices.size() &&
+           certified_expansion.primitives.size() == expanded.primitives.size());
+    for (Word i = 0; i < expanded.vertices.size(); ++i)
+        assert(certified_expansion.vertices[i].position == expanded.vertices[i].position);
+    geometry_fb = initial_fb;
+    assert(R::ExecuteGeometryTriangleDraw(*vertices, plan.primitives, certified_gs,
+        fragment, draw_raster, merger, geometry_fb, backend, false).status ==
+        R::DrawStatus::Success);
+    for (Word i = 0; i < geometry_fb.size(); ++i)
+        assert(geometry_fb[i].colors == framebuffer[i].colors &&
+               geometry_fb[i].depth == framebuffer[i].depth);
+    const Word wrong_gs_lanes[] = {1, 1};
+    auto invalid_gs_contract = gs_contract;
+    invalid_gs_contract.wave_lanes = wrong_gs_lanes;
+    certified_gs.synchronized = &invalid_gs_contract;
+    assert(R::ExecuteGeometryStage(*vertices, plan.primitives, certified_gs, backend, false).status ==
+           R::DrawStatus::InvalidInput);
     // Two patch residencies share one LS/HS wave and one LDS/factor
     // surface. The second patch's addresses are not normalized back to zero.
     const Instruction group_ls[]={{Op::LdsWrite32,0,0,1,0},{Op::Barrier},{Op::Halt}};
@@ -1268,11 +1352,28 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
             assert(single.lds[k].value == batched.lds[k].value &&
                    single.lds[k].defined_bytes == batched.lds[k].defined_bytes);
     }
+    const Word patch_lanes[] = {1, 1};
+    R::SynchronizedStageContract ls_contract{{0, 1}, patch_lanes, {}, {}, 2};
+    R::SynchronizedStageContract hs_contract{{1, 1}, patch_lanes, {}, {}, 3};
+    const R::SynchronizedPatchStages patch_contract{&ls_contract, &hs_contract};
+    const auto certified_patches = R::EvaluateCertifiedPatches(independent, patch_contract, backend, 64);
+    assert(certified_patches && certified_patches->size() == independent_results->size());
+    for (Word i = 0; i < independent.size(); ++i) {
+        const auto& actual = (*certified_patches)[i];
+        const auto& expected = (*independent_results)[i];
+        assert(actual.offchip_words == expected.offchip_words &&
+               actual.factor_words == expected.factor_words);
+        assert(actual.lds.size() == expected.lds.size());
+        for (Word k = 0; k < actual.lds.size(); ++k)
+            assert(actual.lds[k].value == expected.lds[k].value &&
+                   actual.lds[k].defined_bytes == expected.lds[k].defined_bytes);
+    }
     auto broken = independent;
     const R::PatchRegister missing_value[] = {
         {0,0,5,true},{0,1,6,true},{0,2,7,true},{0,3,8,true}};
     broken[1].local.inputs = missing_value;
     assert(!R::EvaluateIndependentPatches(broken, backend, 64));
+    assert(!R::EvaluateCertifiedPatches(broken, patch_contract, backend, 64));
     auto off_tes=std::vector<Instruction>(std::begin(tes),std::end(tes));
     off_tes[0]={Op::VImm,4,0,0,off_addr};
     off_tes.insert(off_tes.begin()+1,{Op::PatchMemoryTransfer,4,4,0,immediate_base});
@@ -1282,6 +1383,20 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         R::DrawStatus::Success);
     for(Word i=0;i<off_fb.size();++i)
         assert(off_fb[i].colors==framebuffer[i].colors&&off_fb[i].depth==framebuffer[i].depth);
+    // LS -> HS -> TES -> GS through the integrated draw adapter.
+    const Word single_patch_lanes[] = {1};
+    auto single_ls = ls_contract, single_hs = hs_contract;
+    single_ls.wave_lanes = single_hs.wave_lanes = single_patch_lanes;
+    const R::SynchronizedPatchStages full_contract{&single_ls, &single_hs, &tes_contract};
+    auto full_geometry = geometry;
+    full_geometry.synchronized = &gs_contract;
+    off_fb = initial_fb;
+    assert(R::ExecutePatchTriangleDraw(std::span{&off_patch, 1}, off_tes, parameters, {},
+        fragment, draw_raster, merger, off_fb, backend, false, {}, &full_geometry, 1,
+        &full_contract).status == R::DrawStatus::Success);
+    for (Word i = 0; i < off_fb.size(); ++i)
+        assert(off_fb[i].colors == framebuffer[i].colors &&
+               off_fb[i].depth == framebuffer[i].depth);
     off_tes[0].imm=off_addr-4;
     off_fb=initial_fb;
     assert(R::ExecutePatchTriangleDraw(std::span{&off_patch,1},off_tes,parameters,{},
