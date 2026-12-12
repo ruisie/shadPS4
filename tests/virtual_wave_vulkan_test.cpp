@@ -2667,7 +2667,7 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
     constexpr Word count = 18, invocations = 64;
     const Word gw = Gpu::GroupWords(invocations, 0);
     unsigned checks = 0;
-    for (Word mode = 0; mode < 9; ++mode) {
+    for (Word mode = 0; mode < 13; ++mode) {
         const std::array<Gpu::RawBinding, 3> bindings{{
             {{1, (4u << 20) | (4u << 26), 3, 4}, 0, count, 0, ResourceKind::ImageWriteLow},
             {{5, 6, 7, 8}, 0, count, 4, ResourceKind::ImageWriteHigh},
@@ -2685,7 +2685,7 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
         }
         cpu_domain.Seal();
         gpu_domain.Seal();
-        const auto run = [&](Word stage, Op op, Word flags, Word x, bool admitted) {
+        const auto run = [&](Word stage, Op op, Word flags, Word x, bool admitted, Word value = 0) {
             const bool writes = op != Op::ImageLoad2D;
             WorkgroupState cpu(invocations, 0), gpu(invocations, 0);
             for (auto* group : {&cpu, &gpu}) {
@@ -2695,7 +2695,7 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
                     wave.SetScalar(k, bindings[k / 4].descriptor[k % 4]);
                 wave.SetVector(0, 32, x);
                 wave.SetVector(1, 32, 0);
-                wave.SetVector(2, 32, 42 + stage);
+                wave.SetVector(2, 32, value ? value : 42 + stage);
             }
             const Instruction code[] = {
                 {op, 2, 0, 0, flags},
@@ -2719,7 +2719,7 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
                    actual_cpu[count + 4] == (op == Op::ImageAtomic2D ?
                        DrawImageAtomicAccess(DecodeBufferImageAtomic(flags & 15u), flags & 16u,
                            bindings[0].descriptor[1], bindings[0].descriptor[3]) :
-                       writes ? DrawTraceExclusive : DrawTraceRead));
+                       writes ? DrawTraceStore : DrawTraceRead));
             auto packed = Gpu::PackWorkgroup(invocations, gpu, Status::Advanced);
             assert(Gpu::AppendRawBuffers(packed, bindings, gv.storage));
             Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
@@ -2740,7 +2740,15 @@ static unsigned TestGraphicsImageOrderingTrace(Device& device, Vulkan::VirtualWa
             assert(cpu_storage[stage][count] == 0);
             ++checks;
         };
-        if (mode < 4) {
+        if (mode >= 9) {
+            const Word swap = EncodeBufferImageAtomic(AtomicFunction::Swap);
+            run(0, Op::ImageStore2D, 1, 0, true, 42);
+            const bool exchange = mode >= 11;
+            const bool equal = mode == 9 || mode == 11;
+            run(1, exchange ? Op::ImageAtomic2D : Op::ImageStore2D,
+                exchange ? swap : 1u, 0, equal, equal ? 42u : 43u);
+            assert(cpu_storage[0][2] == 42);
+        } else if (mode < 4) {
             run(0, mode != 1 && mode != 2 ? Op::ImageStore2D : Op::ImageLoad2D,
                 1, 0, true);
             run(1, mode != 2 && mode != 3 ? Op::ImageStore2D : Op::ImageLoad2D,
@@ -5832,7 +5840,7 @@ static unsigned TestGraphicsBufferOrderingTrace(Device& device, Vulkan::VirtualW
     constexpr Mask base = 0x100001000ull;
     const Word gw = Gpu::GroupWords(invocations, 0);
     unsigned checks = 0;
-    for (Word mode = 0; mode < 10; ++mode) {
+    for (Word mode = 0; mode < 14; ++mode) {
         std::array<std::vector<Word>, 2> cpu_storage, gpu_storage;
         R::DrawBufferCoherence cpu_domain, gpu_domain;
         for (Word stage = 0; stage < 2; ++stage) {
@@ -5844,7 +5852,7 @@ static unsigned TestGraphicsBufferOrderingTrace(Device& device, Vulkan::VirtualW
         }
         cpu_domain.Seal();
         gpu_domain.Seal();
-        const auto run = [&](Word stage, Op op, Word offset, Mask flags, bool admitted) {
+        const auto run = [&](Word stage, Op op, Word offset, Mask flags, bool admitted, Word value = 7) {
             const Mask address = base + stage * 4;
             const std::array<Word, 4> descriptor{Word(address), Word(address >> 32), count * 4, 0};
             const std::array<Gpu::RawBinding, 2> bindings{{
@@ -5860,7 +5868,7 @@ static unsigned TestGraphicsBufferOrderingTrace(Device& device, Vulkan::VirtualW
                 wave.exec = LaneBit(32);
                 for (Word k = 0; k < 4; ++k) wave.SetScalar(k, descriptor[k]);
                 wave.SetVector(0, 32, offset);
-                wave.SetVector(1, 32, 7);
+                wave.SetVector(1, 32, value);
                 wave.SetVector(2, 32, 0);
             }
             const Instruction code[] = {{op, 1, 0, 0, flags}, {Op::Halt}};
@@ -5901,10 +5909,20 @@ static unsigned TestGraphicsBufferOrderingTrace(Device& device, Vulkan::VirtualW
         const bool atomic = mode >= 3 && mode < 7;
         constexpr Mask byte_store = BufferTransferSubword | BufferTransferStore;
         constexpr Mask byte_read = BufferTransferSubword;
+        if (mode >= 10) {
+            const Mask swap = Mask{EncodeBufferImageAtomic(AtomicFunction::Swap)} << 13;
+            run(0, Op::BufferWrite32, 4, 0, true);
+            const bool exchange = mode >= 12;
+            const bool equal = mode == 10 || mode == 12;
+            run(1, exchange ? Op::BufferAtomic32 : Op::BufferWrite32, 0,
+                exchange ? swap : 0, equal, equal ? 7u : 8u);
+            assert(cpu_storage[0][1] == 7);
+            continue;
+        }
         if (mode >= 7) {
             run(0, Op::BufferTransfer, 4, byte_store, true);
             run(1, Op::BufferTransfer, mode == 7 ? 1u : 0u,
-                mode == 9 ? byte_read : byte_store, mode == 7);
+                mode == 9 ? byte_read : byte_store, mode != 9);
             assert(cpu_storage[0][1] == (mode == 7 ? 0x707u : 7u));
             continue;
         }
@@ -5967,7 +5985,7 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
     for (bool wide : {false, true}) {
         const Word width = wide ? 2u : 1u;
         const auto op = wide ? Op::GdsAccess64 : Op::GdsAccess32;
-        for (Word mode = 0; mode < 8; ++mode) {
+        for (Word mode = 0; mode < 13; ++mode) {
             const auto kind = ResourceKind::GdsDrawSnapshot;
             const Gpu::RawBinding binding{{}, 0, count, 0, kind, false, true};
             std::array<std::vector<Word>, 3> cpu_storage, gpu_storage;
@@ -5984,7 +6002,7 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
             cpu_domain.Seal();
             gpu_domain.Seal();
             const auto run = [&](Word stage, Word address, Instruction inst, Status expected,
-                                 bool scratch) {
+                                 bool scratch, Word value = 7) {
                 const Instruction code[] = {inst, {Op::Halt}};
                 WorkgroupState cpu(64, 0), gpu(64, 0);
                 for (auto* group : {&cpu, &gpu}) {
@@ -5994,7 +6012,7 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
                     wave.m0 = count * 4;
                     wave.SetVector(0, 32, address * 4);
                     for (Word k = 0; k < width; ++k)
-                        wave.SetVector(1 + k, 32, 7);
+                        wave.SetVector(1 + k, 32, value);
                 }
                 R::ReadOnlyBufferSet cpu_resources{std::span{&binding, 1}, cpu_storage[stage],
                     cpu_storage[stage], {}, nullptr, &cpu_domain};
@@ -6061,11 +6079,17 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
             // Stage zero establishes a read or write owner.
             run(0, 0, mode == 2 || mode == 3 ? read : mode == 4 ? add : write,
                 Status::Halted, false);
-            const bool conflict = mode == 1 || mode == 3 || mode == 6;
-            const Word address = conflict || mode == 2 || mode == 4 ? 0u : 4u;
-            const auto second = mode == 1 || mode == 2 ? read :
-                mode == 4 || mode == 6 ? add : write;
-            run(1, address, second, conflict ? Status::ConflictingWrites : Status::Halted, true);
+            const bool conflict = mode == 1 || mode == 3 || mode == 6 ||
+                                  mode == 9 || mode == 11 || mode == 12;
+            const Word address = conflict || mode == 2 || mode == 4 || mode >= 8 ? 0u : 4u;
+            auto second = mode == 1 || mode == 2 ? read :
+                mode == 4 || mode == 6 ? add : mode >= 10 ? atomic(AtomicFunction::Swap, wide) : write;
+            if (mode == 12) {
+                second.dst = 4;
+                second.imm |= GdsReturn;
+            }
+            run(1, address, second, conflict ? Status::ConflictingWrites : Status::Halted, true,
+                mode == 9 || mode == 11 ? 8u : 7u);
             // A failed wave cannot poison the domain; unrelated writes remain
             // legal in the reference model and all aliases see the update.
             run(2, 16, add, Status::Halted, false);
@@ -6075,6 +6099,14 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
             }
             assert(cpu_storage[0][0] == (mode == 2 || mode == 3 ? 10u :
                                          mode == 4 ? 24u : 7u));
+            if (mode == 8 || mode == 10) {
+                // Shared history stays shared: even another overwrite
+                // must preserve the physical value, and reads remain unsafe.
+                run(2, 0, write, Status::Halted, false);
+                run(2, 0, write, Status::ConflictingWrites, false, 9);
+                run(2, 0, read, Status::ConflictingWrites, false);
+                assert(cpu_storage[0][0] == 7);
+            }
         }
     }
     // The full four-plane allocation must be private, including when a
