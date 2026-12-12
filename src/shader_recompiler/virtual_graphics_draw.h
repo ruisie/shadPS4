@@ -4800,8 +4800,8 @@ std::optional<std::vector<PatchEvaluation>> EvaluateIndependentPatches(
 
 // LS and HS use separate certified participant sets. The stage boundary
 // transfers completed LDS/offchip snapshots; it is not an implicit GWS
-// semaphore handoff. GWS allocations are fresh per stage. For now shared
-// VMEM must be read-only; GDS is staged privately across both phases.
+// semaphore handoff. GWS allocations are fresh per stage. Canonical
+// VMEM and GDS remain journaled until both phases and factors validate.
 struct SynchronizedPatchStages {
     const SynchronizedStageContract* local{};
     const SynchronizedStageContract* hull{};
@@ -4817,32 +4817,21 @@ std::optional<std::vector<PatchEvaluation>> EvaluateCertifiedPatches(
         contract.hull->wave_lanes.size() != patches.size())
         return std::nullopt;
     const auto& first = patches.front();
-    if (!contract.local->Valid(first.local.resources) ||
-        !contract.hull->Valid(first.hull.resources) ||
-        !first.local.resources.ParallelReadOnly() || !first.hull.resources.ParallelReadOnly())
+    CertifiedDrawTransaction transaction;
+    if (!transaction.Register(first.local.resources, contract.local) ||
+        !transaction.Register(first.hull.resources, contract.hull))
         return std::nullopt;
-    const auto& ls_gds = contract.local->gds;
-    const auto& hs_gds = contract.hull->gds;
-    const bool same_gds = ls_gds.data() == hs_gds.data() && ls_gds.size() == hs_gds.size();
-    if ((!same_gds && !ls_gds.empty() && !hs_gds.empty() && DrawHostOverlap(ls_gds, hs_gds)) ||
-        (!ls_gds.empty() && !first.hull.resources.storage.empty() &&
-         DrawHostOverlap(ls_gds, first.hull.resources.storage)) ||
-        (!hs_gds.empty() && !first.local.resources.storage.empty() &&
-         DrawHostOverlap(hs_gds, first.local.resources.storage)))
-        return std::nullopt;
-    std::vector<Word> ls_data(ls_gds.begin(), ls_gds.end());
-    std::vector<Word> hs_data(hs_gds.begin(), hs_gds.end());
-    auto ls_contract = *contract.local;
-    auto hs_contract = *contract.hull;
-    ls_contract.gds = ls_data;
-    hs_contract.gds = same_gds ? std::span<Word>{ls_data} : std::span<Word>{hs_data};
+    const auto& ls_contract = *contract.local;
+    const auto& hs_contract = *contract.hull;
     const auto same_stage = [](const PatchStage& a, const PatchStage& b) {
         return a.code.data() == b.code.data() && a.code.size() == b.code.size() &&
-               a.resources.ParallelReadOnly() &&
+               a.resources.Valid() &&
                a.resources.bindings.data() == b.resources.bindings.data() &&
                a.resources.bindings.size() == b.resources.bindings.size() &&
                a.resources.storage.data() == b.resources.storage.data() &&
                a.resources.storage.size() == b.resources.storage.size() &&
+               a.resources.resource_updates.data() == b.resources.resource_updates.data() &&
+               a.resources.resource_updates.size() == b.resources.resource_updates.size() &&
                !a.resources.capture_context && !a.resources.coherence &&
                !a.resources.exact_coherence && !a.resources.gds_group_domain;
     };
@@ -4914,7 +4903,20 @@ std::optional<std::vector<PatchEvaluation>> EvaluateCertifiedPatches(
             output = std::move(result->stage_outputs[i]);
             (hull ? job.hs : job.ls) = std::move(result->groups[i]);
         }
-        return stage_contract.Publish(stage.resources, *result);
+        if (!stage_contract.Publish(stage.resources, *result))
+            return false;
+        // The private factor/offchip surface remains independent of
+        // shared VMEM. Refresh each original prefix after publication so
+        // PrepareHull/Finish cannot republish a stale pre-stage snapshot.
+        for (auto& job : jobs) {
+            auto& storage = hull ? job.hull_storage : job.local_storage;
+            if (!storage.empty()) {
+                if (storage.size() < stage.resources.storage.size())
+                    return false;
+                std::ranges::copy(stage.resources.storage, storage.begin());
+            }
+        }
+        return true;
     };
     if (!execute(false, ls_contract, first.local))
         return std::nullopt;
@@ -4931,9 +4933,7 @@ std::optional<std::vector<PatchEvaluation>> EvaluateCertifiedPatches(
             return std::nullopt;
         results.push_back(std::move(result));
     }
-    std::ranges::copy(ls_data, ls_gds.begin());
-    if (!same_gds)
-        std::ranges::copy(hs_data, hs_gds.begin());
+    transaction.Commit();
     return results;
 }
 
