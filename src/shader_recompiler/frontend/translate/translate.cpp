@@ -1004,6 +1004,12 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
     case OperandField::ScalarGPR:
         return ir.SetScalarReg(IR::ScalarReg(operand.code), result);
     case OperandField::VectorGPR:
+        if (operand.sdwa_sel < SdwaSelector::Dword) {
+            const IR::U32 bits = result.Type() == IR::Type::F32
+                                     ? ir.BitCast<IR::U32>(IR::F32{result})
+                                     : IR::U32{result};
+            return WriteSdwaDestination(operand, bits);
+        }
         return ir.SetVectorReg(IR::VectorReg(operand.code), result);
     case OperandField::VccLo:
         return ir.SetVccLo(result);

@@ -3374,8 +3374,25 @@ bool fp64_conversion_admissible(uint f, uvec2 x) {
     return f < 3u || fp64_finite(x) || (f == 5u && fp64_infinity(x));
 }
 bool modifier_int_to_float(uint f){return f==31u||f==32u;}
-bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||modifier_int_to_float(f);}
-bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f);}
+const uint MODIFIER_HALF_TO_F32 = 33u, MODIFIER_F32_TO_HALF = 34u;
+bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
+bool valid_sdwa_float_selection(uint f,uint src,uint dst){
+    if(f==MODIFIER_HALF_TO_F32)return (src==4u||src==5u)&&dst==6u;
+    if(f==MODIFIER_F32_TO_HALF)return src==6u&&(dst==4u||dst==5u);
+    return src==6u&&(f!=28u||dst==6u);
+}
+bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||modifier_int_to_float(f)||modifier_half_conversion(f);}
+bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f)||modifier_half_conversion(f);}
+uint modifier_float_function(uint f){
+    if(f==31u)return 7u;
+    if(f==32u)return 8u;
+    if(f==33u)return F16_TO_F32;
+    if(f==34u)return F32_TO_F16;
+    if(f==13u)return 0u;
+    if(f==14u||f==15u)return 1u;
+    if(f==16u)return 2u;
+    return 0u;
+}
 bool valid_dpp(uint c){
     return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
            (c>=0x121u&&c<=0x12fu)||c==0x130u||c==0x134u||c==0x138u||
@@ -3437,6 +3454,8 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane){
     case 27u:return (x&0xffffffu)*(y&0xffffffu);
     case 31u:return fp_eval(7u,x,0u,mode);
     case 32u:return fp_eval(8u,x,0u,mode);
+    case 33u:return fp_eval(F16_TO_F32,x,0u,mode);
+    case 34u:return fp_eval(F32_TO_F16,x,0u,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -5742,11 +5761,12 @@ uint step_wave(uint w) {
         bool conversion=modifier_int_to_float(f);
         bool bad_float_selection=conversion
             ? s0==6u||ds!=6u||m0!=0u||imm.y!=0u||(f==32u&&sx)
-            : s0!=6u||s1!=6u||ds!=6u||sx||sy;
-        if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>32u||dst>=256u||
+            : !valid_sdwa_float_selection(f,s0,ds)||s1!=6u||sx||sy||
+                  (modifier_half_conversion(f)&&imm.y!=0u);
+        if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>MODIFIER_F32_TO_HALF||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
-           (floating ? bad_float_selection :
+            (floating ? bad_float_selection :
                        mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u) ||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
@@ -5756,7 +5776,9 @@ uint step_wave(uint w) {
         uint values[64];
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
-            uint x = modifier_input(sdwa_read(read_operand(base, ka, a, lane, exec_mask), s0, sx), m0);
+            uint selected = sdwa_read(read_operand(base, ka, a, lane, exec_mask), s0, sx);
+            uint x = f == MODIFIER_HALF_TO_F32 ? modifier_input(selected << 16u, m0) >> 16u
+                                              : modifier_input(selected, m0);
             uint y = unary ? 0u :
                 modifier_input(sdwa_read(read_operand(base, kb, b, lane, exec_mask), s1, sy), m1);
             if (accumulate) {
@@ -5765,7 +5787,8 @@ uint step_wave(uint w) {
                 values[lane]=fp_ternary(1u,x,y,old_value,mode);
                 continue;
             }
-            if (floating && (!fp_finite(x) || !fp_finite(y))) return UNDEFINED_INPUT;
+            if (floating && !fp_valid_operands(modifier_float_function(f), x, y, mode))
+                return UNDEFINED_INPUT;
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
             values[lane] = sdwa_write(old_value, modifier_eval(f, x, y, mode, lane), ds, unused);
         }

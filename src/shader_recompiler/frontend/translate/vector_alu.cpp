@@ -75,6 +75,10 @@ static bool ValidSdwaFloat(const InstOperand& source) {
            !source.input_modifier.sext;
 }
 
+static bool IsSdwaWord(SdwaSelector selector) {
+    return selector == SdwaSelector::Word0 || selector == SdwaSelector::Word1;
+}
+
 static bool ValidSdwaCompareDest(const InstOperand& dst) {
     return dst.field == OperandField::VccLo ||
            (dst.field == OperandField::ScalarGPR && (dst.code & 1u) == 0 &&
@@ -216,20 +220,22 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
         return false;
     }
 
+    WriteSdwaDestination(dst, result);
+    return true;
+}
+
+void Translator::WriteSdwaDestination(const InstOperand& dst, IR::U32 result) {
     const IR::VectorReg reg{dst.code};
     const auto [width, offset] = SdwaField(dst.sdwa_sel);
-    if (width < 32) {
-        if (dst.sdwa_dst == SdwaDstUnused::Preserve) {
-            const IR::U32 old_value = ir.GetVectorReg<IR::U32>(reg);
-            result = IR::U32{ir.BitFieldInsert(old_value, result, ir.Imm32(offset), ir.Imm32(width))};
-        } else {
-            result = IR::U32{ir.BitFieldExtract(result, ir.Imm32(0u), ir.Imm32(width),
-                                               dst.sdwa_dst == SdwaDstUnused::Sext)};
-            result = IR::U32{ir.ShiftLeftLogical(result, ir.Imm32(offset))};
-        }
+    if (dst.sdwa_dst == SdwaDstUnused::Preserve) {
+        const IR::U32 old_value = ir.GetVectorReg<IR::U32>(reg);
+        result = IR::U32{ir.BitFieldInsert(old_value, result, ir.Imm32(offset), ir.Imm32(width))};
+    } else {
+        result = IR::U32{ir.BitFieldExtract(result, ir.Imm32(0u), ir.Imm32(width),
+                                           dst.sdwa_dst == SdwaDstUnused::Sext)};
+        result = IR::U32{ir.ShiftLeftLogical(result, ir.Imm32(offset))};
     }
     ir.SetVectorReg(reg, result);
-    return true;
 }
 
 bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
@@ -254,6 +260,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
             return EmitFloatCompare(inst, *cmp);
         const auto& dst = inst.dst[0];
         const bool unary = inst.encoding == InstEncoding::VOP1;
+        if (unary && ValidSdwaRegister(src) && !src.input_modifier.sext &&
+            dst.field == OperandField::VectorGPR && dst.sdwa_dst != SdwaDstUnused::Invalid &&
+            !dst.output_modifier.clamp && dst.output_modifier.multiplier == 0.f) {
+            if (inst.opcode == Opcode::V_CVT_F16_F32 && src.sdwa_sel == SdwaSelector::Dword &&
+                IsSdwaWord(dst.sdwa_sel))
+                return V_CVT_F16_F32(inst);
+            if (inst.opcode == Opcode::V_CVT_F32_F16 && IsSdwaWord(src.sdwa_sel) &&
+                dst.sdwa_sel == SdwaSelector::Dword)
+                return V_CVT_F32_F16(inst);
+        }
         const bool signed_conversion = inst.opcode == Opcode::V_CVT_F32_I32;
         if (unary && (signed_conversion || inst.opcode == Opcode::V_CVT_F32_U32) &&
             ValidSdwaInteger(src) && src.sdwa_sel < SdwaSelector::Dword &&
@@ -1491,7 +1507,7 @@ void Translator::V_CVT_F16_F32(const GcnInst& inst) {
 void Translator::V_CVT_F32_F16(const GcnInst& inst) {
     auto source = inst.src[0];
     source.input_modifier = {};
-    const IR::U32 bits = GetSrc(source);
+    const IR::U32 bits = source.sdwa ? ReadSdwaInteger(source) : IR::U32{GetSrc(source)};
     IR::U32 result;
     if (bits.IsImmediate()) {
         result = ir.Imm32(Virtual::Float16::ToQuietFloatBits(bits.U32()));

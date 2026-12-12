@@ -502,6 +502,8 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_MAC_F32:return F::MultiplyAccumulate;
     case Opcode::V_CVT_F32_I32:return F::SignedToF32;
     case Opcode::V_CVT_F32_U32:return F::UnsignedToF32;
+    case Opcode::V_CVT_F32_F16:return F::HalfToF32;
+    case Opcode::V_CVT_F16_F32:return F::F32ToHalf;
     case Opcode::V_BFREV_B32:return F::ReverseBits;
     case Opcode::V_LSHLREV_B32:return F::ShlRev;
     case Opcode::V_LSHRREV_B32:return F::ShrRev;
@@ -694,6 +696,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool unary=ModifierUnary(*fn);
             const bool floating = ModifierFloat(*fn) || *fn == ModifierFunction::MultiplyAccumulate;
             const bool conversion = ModifierIntToFloat(*fn);
+            const bool half_conversion = ModifierHalfConversion(*fn);
             auto x=a,y=b,z=dst;
             const Word s0=static_cast<Word>(x.sdwa_sel),
                 s1=unary?6u:static_cast<Word>(y.sdwa_sel),
@@ -703,12 +706,16 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (conversion && (s0 == 6 || ds != 6 ||
                                (*fn == ModifierFunction::UnsignedToF32 && sx)))
                 return bad();
+            if (half_conversion && (x.field != F::ScalarGPR && x.field != F::VectorGPR))
+                return bad();
             if (floating && (!fp32_mode || *fp32_mode > 15 ||
-                             (!conversion && (s0 != 6 || s1 != 6 || ds != 6 || sx || sy))))
+                             (!conversion && (!ValidSdwaFloatSelection(*fn, s0, ds) ||
+                                              s1 != 6 || sx || sy))))
                 return bad();
             const Word mod0 = floating && !conversion ? TakeFloatSignModifier(x) : 0;
             const Word mod1 = floating && !conversion ? TakeFloatSignModifier(y) : 0;
-            const auto output = floating && !conversion ? TakeFloatOutputModifier(z)
+            const auto output = floating && !conversion && !half_conversion
+                                    ? TakeFloatOutputModifier(z)
                                                         : std::optional<Word>{0};
             if (!output)
                 return bad();

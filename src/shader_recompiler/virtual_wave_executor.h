@@ -990,23 +990,49 @@ enum class ModifierFunction : Word {
     MultiplyAccumulate,
     LaneMaskCountLow, LaneMaskCountHigh,
     SignedToF32, UnsignedToF32,
+    HalfToF32, F32ToHalf,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
 constexpr bool ModifierIntToFloat(ModifierFunction f) {
     return f == ModifierFunction::SignedToF32 || f == ModifierFunction::UnsignedToF32;
 }
+constexpr bool ModifierHalfConversion(ModifierFunction f) {
+    return f == ModifierFunction::HalfToF32 || f == ModifierFunction::F32ToHalf;
+}
+constexpr bool ValidSdwaFloatSelection(ModifierFunction f, Word src, Word dst) {
+    if (f == ModifierFunction::HalfToF32)
+        return (src == 4 || src == 5) && dst == 6;
+    if (f == ModifierFunction::F32ToHalf)
+        return src == 6 && (dst == 4 || dst == 5);
+    return src == 6 && (f != ModifierFunction::MultiplyAccumulate || dst == 6);
+}
 constexpr bool ModifierUnary(ModifierFunction f) {
     return f == ModifierFunction::Move || f == ModifierFunction::Not ||
            f == ModifierFunction::ReverseBits ||
            (f >= ModifierFunction::FindLow && f <= ModifierFunction::FindHighS) ||
-           ModifierIntToFloat(f);
+           ModifierIntToFloat(f) || ModifierHalfConversion(f);
 }
 constexpr bool ModifierFloat(ModifierFunction f) {
     return (f >= ModifierFunction::AddF32 && f <= ModifierFunction::MulF32) ||
-           ModifierIntToFloat(f);
+           ModifierIntToFloat(f) || ModifierHalfConversion(f);
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::UnsignedToF32;
+    return f <= ModifierFunction::F32ToHalf;
+}
+constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
+    using F = ModifierFunction;
+    using Fn = Float32::Function;
+    switch (f) {
+    case F::AddF32: return Fn::Add;
+    case F::SubF32:
+    case F::SubRevF32: return Fn::Sub;
+    case F::MulF32: return Fn::Mul;
+    case F::SignedToF32: return Fn::I32ToF32;
+    case F::UnsignedToF32: return Fn::U32ToF32;
+    case F::HalfToF32: return Fn::F16ToF32;
+    case F::F32ToHalf: return Fn::F32ToF16;
+    default: return Fn::Add;
+    }
 }
 
 constexpr Word UnpackPrecisionMode(Word mode, bool wide) {
@@ -1115,6 +1141,10 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
         return Float32::Evaluate(Float32::Function::I32ToF32, x, 0, mode);
     case F::UnsignedToF32:
         return Float32::Evaluate(Float32::Function::U32ToF32, x, 0, mode);
+    case F::HalfToF32:
+        return Float32::Evaluate(Float32::Function::F16ToF32, x, 0, mode);
+    case F::F32ToHalf:
+        return Float32::Evaluate(Float32::Function::F32ToF16, x, 0, mode);
     case F::ReverseBits:return ReverseBits32(x);
     case F::ShlRev:return y<<(x&31u);
     case F::ShrRev:return y>>(x&31u);
@@ -2398,7 +2428,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool bad_float_selection = conversion
             ? s0 == 6 || ds != 6 || mod0 || output ||
               (fn == ModifierFunction::UnsignedToF32 && sx)
-            : s0 != 6 || s1 != 6 || ds != 6 || sx || sy;
+            : !ValidSdwaFloatSelection(fn, s0, ds) || s1 != 6 || sx || sy ||
+              (ModifierHalfConversion(fn) && output);
         if((i.imm & (Mask{1} << 31)) || output > 7 || !ValidModifier(fn)||!vr(i.dst)||
            s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
            (floating ? bad_float_selection : mode || mod0 || mod1 || output) ||
@@ -2411,7 +2442,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word x = ModifierInput(SdwaRead(ReadOperand(s, ka, i.a, lane), s0, sx), mod0);
+            const Word selected = SdwaRead(ReadOperand(s, ka, i.a, lane), s0, sx);
+            const Word x = fn == ModifierFunction::HalfToF32
+                               ? ModifierInput(selected << 16, mod0) >> 16
+                               : ModifierInput(selected, mod0);
             const Word y = unary ? 0 :
                 ModifierInput(SdwaRead(ReadOperand(s, kb, i.b, lane), s1, sy), mod1);
             if (accumulate) {
@@ -2422,7 +2456,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                                                         x, y, old, mode);
                 continue;
             }
-            if (floating && (!Float32::Finite(x) || !Float32::Finite(y)))
+            if (floating && !Float32::ValidOperands(ModifierFloatFunction(fn), x, y, mode))
                 return Status::UndefinedInput;
             const Word old = preserve ? s.vgpr[i.dst][lane] : 0;
             values[lane] = SdwaWrite(old, EvalModifier(fn, x, y, mode, lane), ds, unused);
