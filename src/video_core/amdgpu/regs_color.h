@@ -229,6 +229,15 @@ struct ColorBuffer {
         return VAddr(fmask_base_address) << 8;
     }
 
+    u64 FmaskSizeBytes() const {
+        const u32 coverage = 1u << attrib.num_samples_log2;
+        const u32 fragments = NumSamples();
+        if (coverage < 2 || coverage > 16 || fragments > coverage)
+            return 0;
+        const FmaskFormat format{coverage, fragments};
+        return (u64{fmask_slice.tile_max} + 1) * 64 * format.TexelBytes() * NumSlices();
+    }
+
     u32 NumSamples() const {
         return 1 << attrib.num_fragments_log2;
     }

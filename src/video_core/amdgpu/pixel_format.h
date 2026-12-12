@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
+#include <optional>
 #include <string_view>
 #include <fmt/format.h>
 #include "common/assert.h"
@@ -339,6 +342,33 @@ constexpr bool IsBlockCoded(DataFormat format) {
 constexpr bool IsFmask(DataFormat format) {
     return format >= DataFormat::FormatFmask8_S2_F1 && format <= DataFormat::FormatFmask64_S16_F8;
 }
+
+// FMASK stores a fragment-to-coverage mapping rather than color data.  Keep
+// the mapping in one constexpr description so texture metadata, replay and
+// validation agree on the physical entry width.
+struct FmaskFormat {
+    u32 coverage;
+    u32 fragments;
+
+    constexpr u32 EntryBits() const {
+        const u32 bits = std::bit_width(fragments) - 1 + (coverage > fragments);
+        return bits == 3 ? 4 : bits;
+    }
+
+    constexpr u32 TexelBytes() const {
+        return (coverage * EntryBits() + 7) / 8;
+    }
+
+    static constexpr std::optional<FmaskFormat> FromDataFormat(DataFormat format) {
+        if (!IsFmask(format))
+            return std::nullopt;
+        constexpr std::array<FmaskFormat, 13> formats{{
+            {2, 1}, {4, 1}, {8, 1}, {2, 2}, {4, 2}, {4, 4}, {16, 1},
+            {8, 2}, {16, 2}, {8, 4}, {8, 8}, {16, 4}, {16, 8},
+        }};
+        return formats[u32(format) - u32(DataFormat::FormatFmask8_S2_F1)];
+    }
+};
 
 std::string_view NameOf(DataFormat fmt);
 std::string_view NameOf(NumberFormat fmt);
