@@ -1653,6 +1653,7 @@ struct DrawRasterState {
     bool line_last_pixel{};
     Word origin_x{}, origin_y{};
     bool attachmentless{};
+    bool screen_rectangles{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -3478,6 +3479,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         if (!primitive.corners || primitive.corners > 3 ||
             primitive.provoking_slot >= primitive.corners)
             return {DrawStatus::InvalidInput};
+        if (raster.screen_rectangles && primitive.corners != 3)
+            return {DrawStatus::UnsupportedStage};
         if (primitive.corners != 3 && (!raster.unit_point_line || samples != 1))
             return {DrawStatus::UnsupportedStage};
         for (Word c = 0; c < primitive.corners; ++c) {
@@ -3488,10 +3491,12 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         }
         for (Word c = primitive.corners; c < 3; ++c)
             original[c] = original[0];
-        const auto clipped = primitive.corners == 3
-            ? ClipPrimitive(original, primitive.provoking_slot, raster.viewport, raster.clip)
-            : SetupPointOrLine(original, primitive.corners, primitive.provoking_slot,
-                               raster.viewport, raster.clip, raster.line_last_pixel);
+        const auto clipped = raster.screen_rectangles
+            ? SetupScreenRectangle(original, primitive.provoking_slot, raster.viewport, raster.clip)
+            : primitive.corners == 3
+                  ? ClipPrimitive(original, primitive.provoking_slot, raster.viewport, raster.clip)
+                  : SetupPointOrLine(original, primitive.corners, primitive.provoking_slot,
+                                     raster.viewport, raster.clip, raster.line_last_pixel);
         if (clipped.status == Fragment::RasterStatus::Empty)
             continue;
         if (clipped.status != Fragment::RasterStatus::Success)

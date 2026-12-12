@@ -174,6 +174,77 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
     return result;
 }
 
+// RectList emits three clip-space vertices for a screen-aligned rectangle.
+// The guest primitive is still represented by a triangle for interpolation,
+// but coverage is taken from the integer bounding box below.  This keeps the
+// rectangle path independent of host polygon edge rules and therefore works
+// identically on subgroup-32 and subgroup-64 devices.
+inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& original,
+                                       Word provoking, const Viewport& viewport,
+                                       ClipOptions options = {}) {
+    using Status = Fragment::RasterStatus;
+    if (provoking >= 3)
+        return {Status::InvalidInput, {}};
+    std::array<ClipVertex, 3> basis{};
+    std::array<Fragment::Vertex, 3> projected{};
+    std::array<double, 3> original_w{1.0, 1.0, 1.0};
+    const double near = options.depth == ClipDepth::NegativeOneToOne ? -1.0 : 0.0;
+    for (Word i = 0; i < 3; ++i) {
+        if (original[i].patch != original[0].patch)
+            return {Status::InvalidInput, {}};
+        auto& v = basis[i];
+        for (Word c = 0; c < 4; ++c)
+            v.position[c] = std::bit_cast<float>(original[i].position[c]);
+        if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
+            !std::isfinite(v.position[2]) || v.position[3] != 1.0 ||
+            !(v.position[2] >= near && v.position[2] <= 1.0))
+            return {Status::UnverifiedTopology, {}};
+        const double x = (v.position[0] * viewport.scale_x + viewport.offset_x) *
+                         Fragment::Subpixel;
+        const double y = (v.position[1] * viewport.scale_y + viewport.offset_y) *
+                         Fragment::Subpixel;
+        const double z = v.position[2] * viewport.scale_z + viewport.offset_z;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+            std::abs(x) > Fragment::CoordLimit || std::abs(y) > Fragment::CoordLimit ||
+            !(z >= 0.0 && z <= 1.0))
+            return {Status::UnverifiedTopology, {}};
+        projected[i] = {{std::llround(x), std::llround(y)}, 1.0, z};
+        v.basis[i] = 1.0;
+    }
+    std::optional<Word> right_angle;
+    for (Word i = 0; i < 3; ++i) {
+        const auto& a = projected[i].position;
+        const auto& b = projected[(i + 1) % 3].position;
+        const auto& c = projected[(i + 2) % 3].position;
+        if ((a.x == b.x && a.y == c.y) || (a.y == b.y && a.x == c.x))
+            right_angle = i;
+    }
+    if (!right_angle)
+        return {Status::UnverifiedTopology, {}};
+    auto raster = Fragment::SetupTriangle(projected, provoking);
+    if (!raster)
+        return {Status::Empty, {}};
+    const bool front = raster->positive_winding == options.front_positive;
+    if ((front && options.cull == CullMode::Front) ||
+        (!front && options.cull == CullMode::Back) || options.cull == CullMode::Both)
+        return {Status::Empty, {}};
+    const double z = projected[0].depth + projected[1].depth + projected[2].depth -
+                     2.0 * projected[*right_angle].depth;
+    const double clip_z = basis[0].position[2] + basis[1].position[2] + basis[2].position[2] -
+                          2.0 * basis[*right_angle].position[2];
+    if (!(z >= 0.0 && z <= 1.0) || !(clip_z >= near && clip_z <= 1.0))
+        return {Status::UnverifiedTopology, {}};
+    Fragment::SampleRectangle rectangle{projected[0].position, projected[0].position};
+    for (const auto& v : projected) {
+        rectangle.min.x = std::min(rectangle.min.x, v.position.x);
+        rectangle.min.y = std::min(rectangle.min.y, v.position.y);
+        rectangle.max.x = std::max(rectangle.max.x, v.position.x);
+        rectangle.max.y = std::max(rectangle.max.y, v.position.y);
+    }
+    raster->positive_winding = options.front_positive;
+    return {Status::Success, {{*raster, basis, original_w, provoking, 0, rectangle, false}}};
+}
+
 // Restricted reference profile: fully inside clip volume, single-pixel
 // centered points or axis-aligned unit-width lines. A line's final pixel
 // is selected explicitly. The interpolation triangle is a mathematical

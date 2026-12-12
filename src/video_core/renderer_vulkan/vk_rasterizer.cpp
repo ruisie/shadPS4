@@ -2619,11 +2619,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
+    const bool rectangle_draw = regs.primitive_type == AmdGpu::PrimitiveType::RectList;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
     const auto point_sprite = point_draw ? R::PointSpriteControl::Decode(interp_control)
                                          : std::nullopt;
     if ((point_draw || line_draw) && (tessellated || geometry || multisampled))
+        return false;
+    if (rectangle_draw && (tessellated || geometry))
         return false;
     if (point_draw && (regs.reg_array[0xA280] != 0x00080008u ||
                        ((interp_control & 2u) && !point_sprite)))
@@ -2653,6 +2656,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         break;
     case AmdGpu::PrimitiveType::TriangleFan:
         draw.topology = R::Topology::TriangleFan;
+        break;
+    case AmdGpu::PrimitiveType::RectList:
+        // RectList has three clip-space corners per primitive.  Keep the
+        // triangle topology for vertex assembly and switch coverage to the
+        // integer rectangle adapter below.
+        draw.topology = R::Topology::TriangleList;
         break;
     default:
         return false;
@@ -4412,7 +4421,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         bool(line_control & 0x400u),
         origin_x,
         origin_y,
-        attachmentless};
+        attachmentless,
+        rectangle_draw};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
