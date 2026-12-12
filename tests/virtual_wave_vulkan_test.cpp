@@ -1403,6 +1403,62 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
             assert(actual.lds[k].value == expected.lds[k].value &&
                    actual.lds[k].defined_bytes == expected.lds[k].defined_bytes);
     }
+    // LS mutates one canonical counter across both patch residencies.
+    // HS must observe the completed value, not its old scratch prefix.
+    const std::array<Word, 4> shared_descriptor{0x2000, 0, 16, 0};
+    std::array<Word, 4> shared_vmem{10, 20, 30, 40};
+    const auto shared_initial = shared_vmem;
+    const Gpu::RawBinding shared_writer{shared_descriptor, 0, 4, 12, ResourceKind::Buffer, false, true};
+    const Gpu::RawBinding shared_reader{shared_descriptor, 0, 4, 12, ResourceKind::Buffer, false, false, true};
+    const R::ReadOnlyBufferSet ls_shared{std::span{&shared_writer, 1}, shared_vmem, shared_vmem};
+    const R::ReadOnlyBufferSet hs_shared{std::span{&shared_reader, 1}, shared_vmem};
+    auto ls_vmem = independent_ls;
+    ls_vmem.insert(ls_vmem.end() - 1, {
+        {Op::VImm, 7, 0, 0, 1},
+        {Op::BufferAtomic32, 7, 0, 12,
+         BufferAddress::NoVector | (EncodeBufferImageAtomic(AtomicFunction::Add) << 13)}
+    });
+    std::vector<Instruction> hs_vmem(std::begin(off_hs), std::end(off_hs));
+    hs_vmem.insert(hs_vmem.end() - 1, {
+        {Op::BufferRead32, 7, 0, 12, BufferAddress::NoVector},
+        {Op::VImm, 0, 0, 0, off_addr},
+        {Op::PatchMemoryTransfer, 7, 0, 8, immediate_base | 16384u}
+    });
+    std::array<std::vector<R::PatchRegister>, 2> ls_regs{
+        std::vector<R::PatchRegister>(std::begin(local_a), std::end(local_a)),
+        std::vector<R::PatchRegister>(std::begin(local_b), std::end(local_b))};
+    std::vector<R::PatchRegister> hs_regs(std::begin(off_hs_inputs), std::end(off_hs_inputs));
+    for (Word reg = 0; reg < 4; ++reg) {
+        for (auto& inputs : ls_regs)
+            inputs.push_back({0, reg + 12, shared_descriptor[reg], true});
+        hs_regs.push_back({0, reg + 12, shared_descriptor[reg], true});
+    }
+    auto mutable_patches = independent;
+    for (Word i = 0; i < mutable_patches.size(); ++i) {
+        mutable_patches[i].local = {ls_vmem, 1, ls_regs[i], ls_shared};
+        mutable_patches[i].hull = {hs_vmem, 1, hs_regs, hs_shared};
+    }
+    const auto mutable_results = R::EvaluateCertifiedPatches(mutable_patches, patch_contract, backend, 64);
+    assert(mutable_results && shared_vmem[0] == 12);
+    for (const auto& output : *mutable_results)
+        assert(output.offchip_words[2 + 2 * off_index] == 12);
+    shared_vmem = shared_initial;
+    // A runtime failure in HS occurs after the LS counter update.
+    // Both the counter and the caller's other words must roll back.
+    auto broken_hs = hs_vmem;
+    broken_hs.insert(broken_hs.end() - 1, {Op::VMove, 7, 250, 0});
+    for (auto& work : mutable_patches)
+        work.hull.code = broken_hs;
+    assert(!R::EvaluateCertifiedPatches(mutable_patches, patch_contract, backend, 64));
+    assert(shared_vmem == shared_initial);
+    // Distinct physical snapshots cannot hide a cross-stage alias.
+    auto stale_vmem = shared_vmem;
+    for (auto& work : mutable_patches) {
+        work.hull.code = hs_vmem;
+        work.hull.resources = {std::span{&shared_reader, 1}, stale_vmem};
+    }
+    assert(!R::EvaluateCertifiedPatches(mutable_patches, patch_contract, backend, 64));
+    assert(shared_vmem == shared_initial && stale_vmem == shared_initial);
     auto broken = independent;
     const R::PatchRegister missing_value[] = {
         {0,0,5,true},{0,1,6,true},{0,2,7,true},{0,3,8,true}};
