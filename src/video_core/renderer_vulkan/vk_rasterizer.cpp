@@ -1619,9 +1619,10 @@ struct VirtualGraphicsBackend {
         u32 quantum = 256,
         std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {},
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
-            Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly) {
+            Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
+        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {}) {
         return ExecuteSynchronizedPrograms(groups, std::span{&code, 1}, budget, partition,
-                                           gds, immutable, quantum, stage_scratch, memory_order);
+                                           gds, immutable, quantum, stage_scratch, memory_order, fences);
     }
 
     std::optional<Shader::Replay::DrawSynchronizedBatch::Output> ExecuteSynchronizedPrograms(
@@ -1631,7 +1632,8 @@ struct VirtualGraphicsBackend {
         Shader::Replay::ReadOnlyBufferSet immutable = {}, u32 quantum = 256,
         std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {},
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
-            Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly) {
+            Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
+        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {}) {
         auto batch = Shader::Replay::DrawSynchronizedBatch::Create(
             groups, partition, gds, max_bytes, immutable, stage_scratch, memory_order);
         if (!batch)
@@ -1642,7 +1644,7 @@ struct VirtualGraphicsBackend {
                 return false;
             --wave_budget;
             return Run(wave, dispatch, program, state);
-        });
+        }, fences);
     }
 
     std::optional<std::vector<std::vector<u32>>> ExecuteReadOnlyBatch(
