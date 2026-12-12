@@ -252,6 +252,18 @@ public:
         return std::nullopt;
     }
 
+    /// Returns whether a raw FMASK byte range is available for replay.
+    /// FMASK is metadata, so ordinary shader memory reads must not expose it
+    /// unless the cache has observed a complete raw backing range.
+    bool CanReadFmaskBytes(VAddr address, u64 size) const;
+
+    /// Invalidates the raw FMASK prefix after a decompression or metadata
+    /// update.  A zero size still records the metadata address.
+    void InvalidateFmaskBytes(VAddr address, u64 size);
+
+    /// Extends the prefix known to contain guest-visible FMASK bytes.
+    void RecordFmaskFill(VAddr address, u32 size);
+
     /// Returns true if a slice of the specified metadata surface has been cleared.
     bool IsMetaCleared(VAddr address, u32 slice) const {
         const auto& it = surface_metas.find(address);
@@ -430,6 +442,11 @@ private:
     const bool readback_linear_images;
     std::mutex download_images_mutex;
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+    struct FmaskStorage {
+        u64 size{};
+        u64 raw_prefix{};
+    };
+    absl::flat_hash_map<VAddr, FmaskStorage> fmask_storage;
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)
 

@@ -253,6 +253,14 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+    for (auto it = fmask_storage.begin(); it != fmask_storage.end();) {
+        if (it->first >= cpu_addr &&
+            it->first + std::max<u64>(1, it->second.size) <= cpu_addr + size) {
+            fmask_storage.erase(it++);
+        } else {
+            ++it;
+        }
+    }
     SmallVector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
@@ -758,6 +766,52 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
     }
 }
 
+bool TextureCache::CanReadFmaskBytes(VAddr address, u64 size) const {
+    if (!address || !size || address > std::numeric_limits<VAddr>::max() - size)
+        return false;
+    const auto type = IsMeta(address);
+    if (type && *type != MetaType::FMask)
+        return false;
+    if (type) {
+        const auto storage = fmask_storage.find(address);
+        if (storage == fmask_storage.end() || size > storage->second.raw_prefix)
+            return false;
+    }
+    const VAddr end = address + size;
+    for (const auto& [base, storage] : fmask_storage) {
+        const VAddr storage_end = base + std::max<u64>(1, storage.size);
+        const VAddr overlap_begin = std::max(address, base);
+        const VAddr overlap_end = std::min(end, storage_end);
+        if (overlap_begin < overlap_end && overlap_end > base + storage.raw_prefix)
+            return false;
+    }
+    return true;
+}
+
+void TextureCache::InvalidateFmaskBytes(VAddr address, u64 size) {
+    if (!address)
+        return;
+    auto& invalid = fmask_storage[address];
+    invalid.size = std::max(invalid.size, size);
+    const VAddr end = address + std::max<u64>(1, invalid.size);
+    for (auto& [base, storage] : fmask_storage) {
+        if (address < base + std::max<u64>(1, storage.size) && base < end)
+            storage.raw_prefix = 0;
+    }
+}
+
+void TextureCache::RecordFmaskFill(VAddr address, u32 size) {
+    if (!address || !size)
+        return;
+    const VAddr end = address + size;
+    for (auto& [base, storage] : fmask_storage) {
+        if (end > base && address <= base + storage.raw_prefix) {
+            storage.raw_prefix =
+                std::max(storage.raw_prefix, std::min(end - base, storage.size));
+        }
+    }
+}
+
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
@@ -788,7 +842,9 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
         UnregisterMeta(image.info.meta_info.fmask_addr, image.image_uid);
         image.info.meta_info.fmask_addr = fmask_addr;
     }
+    image.info.meta_info.fmask_bytes = desc.info.meta_info.fmask_bytes;
     if (fmask_addr) {
+        InvalidateFmaskBytes(fmask_addr, desc.info.meta_info.fmask_bytes);
         RegisterMeta(fmask_addr, MetaDataInfo{
                                      .type = MetaType::FMask,
                                      .owner_id = image_id,

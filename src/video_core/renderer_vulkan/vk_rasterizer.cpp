@@ -115,6 +115,8 @@ bool Rasterizer::FilterDraw() {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
         ScopedMarkerInsert("FmaskDecompress");
+        const auto& color = regs.color_buffers[0];
+        texture_cache.InvalidateFmaskBytes(color.FmaskAddress(), color.FmaskSizeBytes());
         EliminateFastClear();
         return false;
     }
@@ -504,6 +506,123 @@ struct GraphicsStaging {
     ~GraphicsStaging() {
         if (ref.buffer)
             pool.FreeDeferred(ref);
+    }
+};
+
+// FMASK is a tiled metadata surface, not a color image.  Virtual image
+// instructions still need a deterministic scalar representation, so decode
+// each guest coverage entry into four packed sample-map words.  The same
+// representation is consumed by the fragment EQAA helpers on Wave64 and
+// Wave32 hosts.
+struct VirtualFmaskImage {
+    using Layout = Shader::Virtual::ImageSnapshotLayout;
+
+    Layout layout;
+    VideoCore::ImageInfo tiling;
+    Shader::Fragment::EqaaMapEncoding encoding;
+    AmdGpu::CompMapping selection;
+    u32 base_layer{};
+
+    static std::optional<VirtualFmaskImage> Describe(const AmdGpu::Image& sharp) {
+        if (!sharp.Valid() || !sharp.Address() || sharp.base_level || sharp.last_level ||
+            sharp.min_lod || sharp.pow2pad || sharp.interlaced || sharp.compression_en ||
+            sharp.color_transform || sharp.alt_tile_mode ||
+            sharp.GetNumberFmt() != AmdGpu::NumberFormat::Uint ||
+            sharp.GetTileMode() != AmdGpu::TileMode::Thin2DThin)
+            return std::nullopt;
+        const bool array = sharp.GetType() == AmdGpu::ImageType::Color2DArray;
+        if (!array && sharp.GetType() != AmdGpu::ImageType::Color2D)
+            return std::nullopt;
+        const u32 layers = sharp.NumLayers();
+        if (sharp.base_array > sharp.last_array || sharp.last_array >= layers ||
+            (!array && (layers != 1 || sharp.base_array || sharp.last_array)))
+            return std::nullopt;
+        const auto format = AmdGpu::FmaskFormat::FromDataFormat(sharp.GetDataFmt());
+        if (!format || format->coverage < 8)
+            return std::nullopt;
+        const Shader::Fragment::EqaaMapEncoding encoding{format->coverage, format->fragments,
+                                                         format->EntryBits()};
+        const auto layout = Layout::Create(sharp.width + 1, sharp.height + 1,
+                                           sharp.last_array - sharp.base_array + 1,
+                                           array ? Layout::Kind::Array2D : Layout::Kind::Image2D,
+                                           1);
+        if (!layout || sharp.Pitch() < layout->width)
+            return std::nullopt;
+        VideoCore::ImageInfo info{};
+        info.tile_mode = sharp.GetTileMode();
+        info.array_mode = AmdGpu::ArrayMode::Array2DTiledThin1;
+        const u32 bpp = encoding.Bytes() * 8;
+        const auto macro = AmdGpu::CalculateMacrotileMode(info.tile_mode, bpp, 1);
+        const u32 alignment = VideoCore::hw_pipe_interleave * AmdGpu::GetNumBanks(macro) *
+                              AmdGpu::GetPipeCount(AmdGpu::GetPipeConfig(info.tile_mode));
+        if (!alignment || sharp.Address() % alignment)
+            return std::nullopt;
+        const auto [pitch, height, slice_bytes] = VideoCore::ImageSizeMacroTiled(
+            sharp.Pitch(), layout->height, bpp, 1, info.tile_mode, false);
+        constexpr u64 limit = 32 * 1024 * 1024;
+        const u64 bytes = u64{slice_bytes} * layers;
+        if (pitch != sharp.Pitch() || !bytes || bytes > limit)
+            return std::nullopt;
+        info.props.is_tiled = true;
+        info.type = sharp.GetType();
+        info.resources = {1, static_cast<u16>(layers)};
+        info.size = {layout->width, layout->height, 1};
+        info.num_bits = bpp;
+        info.num_samples = 1;
+        info.pitch = pitch;
+        info.guest_address = sharp.Address();
+        info.guest_size = static_cast<u32>(bytes);
+        info.mips_layout[0] = {info.guest_size, pitch, height, 0};
+        return VirtualFmaskImage{*layout, info, encoding, sharp.DstSelect(),
+                                 static_cast<u32>(sharp.base_array)};
+    }
+
+    bool Accepts(const Shader::Virtual::Instruction& inst) const {
+        namespace V = Shader::Virtual;
+        if (inst.op == V::Op::ImageStore2D || inst.op == V::Op::ImageAtomic2D)
+            return false;
+        if (inst.op != V::Op::ImageLoad2D)
+            return true;
+        if (inst.imm & V::ImagePacked)
+            return false;
+        if ((inst.imm & ~V::Mask{15u | V::ImageArrayView}) ||
+            bool(inst.imm & V::ImageArrayView) != layout.IsArray())
+            return false;
+        for (u32 c = 0; c < 4; ++c)
+            if ((inst.imm & (1u << c)) && selection.Get(c) != AmdGpu::CompSwizzle::Red)
+                return false;
+        return true;
+    }
+
+    bool Pack(std::span<const u8> raw, std::span<u32> out) const {
+        namespace F = Shader::Fragment;
+        if (out.size() != layout.words || raw.size() != tiling.guest_size)
+            return false;
+        const auto& mip = tiling.mips_layout[0];
+        const u32 entry_bytes = encoding.Bytes();
+        for (u32 layer = 0; layer < layout.slices; ++layer) {
+            for (u32 y = 0; y < layout.height; ++y) {
+                for (u32 x = 0; x < layout.width; ++x) {
+                    const auto address =
+                        ((u64{base_layer + layer} * mip.height + y) * mip.pitch + x) * entry_bytes;
+                    u64 packed{};
+                    for (u32 byte = 0; byte < entry_bytes; ++byte)
+                        packed |= u64{raw[address + byte]} << (byte * 8);
+                    const auto map = F::DecodeEqaaMap(packed, encoding.coverage, encoding.slots,
+                                                      encoding.bits);
+                    if (!map)
+                        return false;
+                    u32 lanes{};
+                    for (u32 sample = 0; sample < 8; ++sample)
+                        lanes |= (*map)[sample] << (sample * 4);
+                    const auto base = *layout.Texel(0, x, y, layer);
+                    std::ranges::fill(out.subspan(base, 4), lanes);
+                }
+            }
+        }
+        const auto header = layout.Header();
+        std::ranges::copy(std::span{header}.first(layout.HeaderWords()), out.begin());
+        return true;
     }
 };
 
@@ -1795,11 +1914,14 @@ struct VirtualGraphicsBackend {
 };
 } // namespace
 
-bool Rasterizer::ReadVirtualShaderMemory(VAddr address, std::span<u32> words) {
+bool Rasterizer::ReadVirtualShaderMemory(VAddr address, std::span<u32> words,
+                                         const VideoCore::ImageInfo* tiled) {
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto size = words.size_bytes();
-    if (!address || address % sizeof(u32) || size > std::numeric_limits<u32>::max() ||
-        !IsMapped(address, size) || texture_cache.IsMeta(address))
+    if (!address || !size || address % sizeof(u32) || size > std::numeric_limits<u32>::max() ||
+        !IsMapped(address, size) ||
+        (tiled ? !texture_cache.CanReadFmaskBytes(address, size)
+               : texture_cache.IsMeta(address).has_value()))
         return false;
     bool image_alias = false;
     texture_cache.ForEachImageInRegion(address, size, [&](auto, auto&) {
@@ -1812,8 +1934,25 @@ bool Rasterizer::ReadVirtualShaderMemory(VAddr address, std::span<u32> words) {
     GraphicsStaging staging{pool, pool.Request(size, VideoCore::MemoryType::HostCached, 4, true)};
     if (!staging.ref.mapped)
         return false;
-    const auto [source, source_offset] = buffer_cache.ObtainBuffer(
+    auto [source, source_offset] = buffer_cache.ObtainBuffer(
         address, static_cast<u32>(size), VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+    if (tiled) {
+        const auto limits = instance.GetPhysicalDevice().getProperties().limits;
+        if (tiled->guest_address != address || tiled->guest_size != size ||
+            !tiled->num_bits || size > limits.maxStorageBufferRange ||
+            size / (tiled->num_bits / 8) / 64 > limits.maxComputeWorkGroupCount[0] ||
+            source_offset % instance.StorageMinAlignment())
+            return false;
+        if (runtime.IsBufferAccessed(source, source_offset, size))
+            runtime.FlushBarriers();
+        const auto [linear, offset] =
+            texture_cache.GetTileManager().DetileImage(source, source_offset, *tiled);
+        runtime.AccessBuffer(source, source_offset, size,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+        source = linear;
+        source_offset = offset;
+    }
     const vk::BufferCopy copy{.srcOffset = source_offset, .dstOffset = staging.ref.offset,
                               .size = size};
     runtime.CopyBuffer(source, staging.ref.buffer, std::span{&copy, 1});
@@ -3962,6 +4101,43 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 bind_image(binding, entry->image.first, entry->image.layout.words, binding.written);
                 continue;
             }
+            const auto sharp = std::bit_cast<AmdGpu::Image>(binding.descriptor);
+            if (AmdGpu::IsFmask(sharp.GetDataFmt())) {
+                const auto fmask = VirtualFmaskImage::Describe(sharp);
+                if (binding.written || !fmask ||
+                    std::ranges::any_of(program.code, [&](const auto& inst) {
+                        return inst.b == binding.sgpr && !fmask->Accepts(inst);
+                    }))
+                    return false;
+                const auto key = std::pair{binding.descriptor, false};
+                if (const auto found = captured_images.find(key);
+                    found != captured_images.end()) {
+                    bind_image(binding, found->second.first, found->second.second);
+                    continue;
+                }
+                const auto& info = fmask->tiling;
+                const u32 count = fmask->layout.words;
+                if (result.storage.size() > max_bytes / sizeof(u32) ||
+                    count > max_bytes / sizeof(u32) - result.storage.size() ||
+                    overlaps_storage_buffer(info.guest_address, info.guest_size) ||
+                    std::ranges::any_of(planes, [&](const auto& plane) {
+                        return plane_overlaps(info.guest_address, info.guest_size, plane);
+                    }) ||
+                    !register_access(info.guest_address, info.guest_size, false))
+                    return false;
+                std::vector<u32> raw(info.guest_size / sizeof(u32));
+                if (!ReadVirtualShaderMemory(info.guest_address, raw, &info))
+                    return false;
+                const u32 first = static_cast<u32>(result.storage.size());
+                result.storage.resize(first + count);
+                const std::span<const u8> texels{reinterpret_cast<const u8*>(raw.data()),
+                                                 info.guest_size};
+                if (!fmask->Pack(texels, std::span{result.storage}.subspan(first, count)))
+                    return false;
+                captured_images.emplace(key, std::pair{first, count});
+                bind_image(binding, first, count);
+                continue;
+            }
             const bool depth = std::ranges::any_of(program.code, [&](const auto& inst) {
                 return inst.op == V::Op::ImageLoad2D && inst.b == binding.sgpr &&
                        (inst.imm & V::ImageDepthCompare);
@@ -5097,9 +5273,14 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         u64 copy_bytes;
         u64 logical_bytes;
     };
+    struct FmaskSnapshot {
+        VirtualFmaskImage image;
+        u32 first;
+    };
     std::vector<Resource> resources;
     std::vector<Range> ranges;
     std::vector<ShiftedBuffer> shifted_buffers;
+    std::map<std::array<u32, 8>, FmaskSnapshot> fmask_images;
     const u64 max_buffer_bytes = std::min<u64>(64 * 1024 * 1024, limits.maxStorageBufferRange / 2);
     for (const auto& [sgpr, descriptor, written] : capture.buffers) {
         const auto sharp = std::bit_cast<AmdGpu::Buffer>(descriptor);
@@ -5204,6 +5385,45 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const bool atomic = std::ranges::any_of(capture.images, [&](const auto& alias) {
             return alias.descriptor == words && alias.atomic;
         });
+        const auto sharp = std::bit_cast<AmdGpu::Image>(words);
+        if (AmdGpu::IsFmask(sharp.GetDataFmt())) {
+            auto fmask = VirtualFmaskImage::Describe(sharp);
+            if (image_written || !fmask ||
+                std::ranges::any_of(compiled.code, [&](const auto& inst) {
+                    return inst.b == sgpr && !fmask->Accepts(inst);
+                }))
+                return false;
+            const u32 count = fmask->layout.words;
+            if (const auto found = fmask_images.find(words); found != fmask_images.end()) {
+                const u32 first = found->second.first;
+                std::array<u32, 4> low{}, high{};
+                std::copy_n(words.begin(), 4, low.begin());
+                std::copy_n(words.begin() + 4, 4, high.begin());
+                resources.push_back({{low, first, count, sgpr, V::ResourceKind::ImageLow}, 0, 0});
+                resources.push_back(
+                    {{high, first, count, sgpr + 4, V::ResourceKind::ImageHigh}, 0, 0});
+                continue;
+            }
+            const auto& info = fmask->tiling;
+            const u64 image_bytes = u64{count} * sizeof(u32);
+            if (image_bytes > max_buffer_bytes - bytes ||
+                std::ranges::any_of(merged, [&](const auto& range) {
+                    return range.written &&
+                           overlap(info.guest_address, info.guest_size, range.address,
+                                   range.end - range.address);
+                }))
+                return false;
+            const u32 first = static_cast<u32>(bytes / sizeof(u32));
+            fmask_images.emplace(words, FmaskSnapshot{std::move(*fmask), first});
+            std::array<u32, 4> low{}, high{};
+            std::copy_n(words.begin(), 4, low.begin());
+            std::copy_n(words.begin() + 4, 4, high.begin());
+            resources.push_back({{low, first, count, sgpr, V::ResourceKind::ImageLow}, 0, 0});
+            resources.push_back(
+                {{high, first, count, sgpr + 4, V::ResourceKind::ImageHigh}, 0, 0});
+            bytes += image_bytes;
+            continue;
+        }
         // Read-only floating/normalized textures use canonical RGBA32F
         // snapshots, including BC formats, arrays, cube maps and volumes.
         // Integer loads and all writable images retain the raw storage ABI.
@@ -5509,6 +5729,22 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!entry.id)
             return false;
         texture_cache.UpdateImage(entry.id);
+    }
+    for (const auto& [_, snapshot] : fmask_images) {
+        const auto& info = snapshot.image.tiling;
+        if (std::ranges::any_of(images, [&](const VirtualStorageImage& image) {
+                return overlap(info.guest_address, info.guest_size, image.desc.info.guest_address,
+                               image.desc.info.guest_size);
+            }))
+            return false;
+        std::vector<u32> raw(info.guest_size / sizeof(u32));
+        if (!ReadVirtualShaderMemory(info.guest_address, raw, &info))
+            return false;
+        const std::span<const u8> texels{reinterpret_cast<const u8*>(raw.data()),
+                                         info.guest_size};
+        auto* dest = reinterpret_cast<u32*>(state.mapped + resource_offset) + snapshot.first;
+        if (!snapshot.image.Pack(texels, {dest, snapshot.image.layout.words}))
+            return false;
     }
     // Aliased view admission assumes one physical Vulkan backing. Check
     // that the cache agrees before downloading any of the private snapshots.
@@ -6174,6 +6410,8 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
         for (const auto& desc : info.buffers) {
             const VAddr address = desc.GetSharp(info).base_address;
             if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
+                if (texture_cache.IsMeta(address) == VideoCore::TextureCache::MetaType::FMask)
+                    texture_cache.InvalidateFmaskBytes(address, 0);
                 // Assume all slices were updates
                 LOG_TRACE(Render_Vulkan, "Metadata update skipped");
                 return true;
@@ -6817,6 +7055,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
+            texture_cache.RecordFmaskFill(address, num_bytes);
             return;
         }
     }
@@ -6828,6 +7067,8 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                                          VideoCore::ObtainBufferFlags::IsWritten);
     }();
     runtime.FillBuffer(buffer, offset, num_bytes, value);
+    if (!is_gds)
+        texture_cache.RecordFmaskFill(address, num_bytes);
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {

@@ -77,6 +77,7 @@ struct ImageInfo {
         VAddr fmask_addr;
         VAddr htile_addr;
         s32 htile_clear_mask = -1;
+        u64 fmask_bytes{};
     } meta_info{};
 
     ImageProperties props;

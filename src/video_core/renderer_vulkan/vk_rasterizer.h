@@ -125,7 +125,8 @@ private:
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
     bool FilterDraw();
-    bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words);
+    bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words,
+                                 const VideoCore::ImageInfo* tiled = nullptr);
     u64 SamplerBorderTableBytes();
     bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false);
     bool ExecuteVirtualCompute(std::array<u32, 3> dimensions,
