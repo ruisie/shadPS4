@@ -669,7 +669,7 @@ DS_READ_I16,DS,59,DataShare,,src/shader_recompiler/frontend/translate/data_share
 DS_READ_U16,DS,60,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_CONSUME,DS,61,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_APPEND,DS,62,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-DS_ORDERED_COUNT,DS,63,DataShare,,,,
+DS_ORDERED_COUNT,DS,63,DataShare,,,yes,
 DS_ADD_U64,DS,64,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
 DS_SUB_U64,DS,65,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
 DS_RSUB_U64,DS,66,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
