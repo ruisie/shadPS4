@@ -33,6 +33,7 @@ Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
 | Apply signed sampler LOD bias before clamping the admitted explicit and implicit LOD paths | [55f8466](https://github.com/ruisie/shadPS4/commit/55f8466e429ce002b78cacac2e6cf3ab4207410f) | Serial and cooperative lavapipe runs each passed 677 CPU/Vulkan full-state comparisons. The integrated tessellation-to-fragment replay verifies positive and negative half-level bias. ABI version 37. |
 | Preserve virtual compute fallback after native pipeline rejection | `66330541` | A failed native compute module now retries the admitted Virtual Wave64 path, including ordinary buffer/image programs on subgroup-32 hosts. The normal native path remains unchanged. |
 | Invalidate FMASK only after native target writes | `6a3ebdef` | FMASK ranges remain readable after fills and GPU copies while a target is merely bound; `ResetBindings` invalidates the range after the native draw is recorded. Renderer and texture-cache syntax checks passed. |
+| Replay multisample point and line primitives | `bb1b7a3d` | Existing point/line rasterization now evaluates every configured sample position and sample mask; the renderer no longer rejects these primitives solely because MSAA is enabled. Syntax and Wave/Workgroup/ABI checks passed. |
 
 The zero-bit tests cover scalar execution with empty EXEC, SCC updates for counts, preservation for scans and reversal, an all-ones input, bit 63, and a destination aliased to a source register pair.
 
