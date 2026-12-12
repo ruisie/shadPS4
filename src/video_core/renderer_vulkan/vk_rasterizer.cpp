@@ -508,14 +508,20 @@ struct VirtualFmaskImage {
     u32 base_layer{};
 
     static std::optional<VirtualFmaskImage> Describe(const AmdGpu::Image& sharp) {
-        if (!sharp.Valid() || !sharp.Address() || sharp.base_level || sharp.last_level ||
-            sharp.min_lod || sharp.pow2pad || sharp.interlaced || sharp.compression_en ||
+        if (!sharp.Valid() || !sharp.Address() || sharp.base_level || sharp.min_lod ||
+            sharp.pow2pad || sharp.interlaced || sharp.compression_en ||
             sharp.color_transform || sharp.alt_tile_mode ||
             sharp.GetNumberFmt() != AmdGpu::NumberFormat::Uint ||
             sharp.GetTileMode() != AmdGpu::TileMode::Thin2DThin)
             return std::nullopt;
-        const bool array = sharp.GetType() == AmdGpu::ImageType::Color2DArray;
-        if (!array && sharp.GetType() != AmdGpu::ImageType::Color2D)
+        const auto type = sharp.GetType();
+        const bool msaa = type == AmdGpu::ImageType::Color2DMsaa ||
+                          type == AmdGpu::ImageType::Color2DMsaaArray;
+        const bool array = type == AmdGpu::ImageType::Color2DArray ||
+                           type == AmdGpu::ImageType::Color2DMsaaArray;
+        if ((!array && type != AmdGpu::ImageType::Color2D &&
+             type != AmdGpu::ImageType::Color2DMsaa) ||
+            (!msaa && sharp.last_level) || (msaa && sharp.last_level > 4))
             return std::nullopt;
         const u32 layers = sharp.NumLayers();
         if (sharp.base_array > sharp.last_array || sharp.last_array >= layers ||
@@ -525,7 +531,8 @@ struct VirtualFmaskImage {
         // All PS4 FMASK encodings use a power-of-two coverage count from 2
         // through 16.  The packed snapshot reserves two dwords, so lower
         // coverage formats simply leave the unused nibbles at zero.
-        if (!format || format->coverage < 2)
+        if (!format || format->coverage < 2 ||
+            (msaa && sharp.last_level != std::countr_zero(format->coverage)))
             return std::nullopt;
         const Shader::Fragment::EqaaMapEncoding encoding{format->coverage, format->fragments,
                                                          format->EntryBits()};
