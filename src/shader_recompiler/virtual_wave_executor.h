@@ -52,6 +52,7 @@ struct WaveState {
     bool memtime_defined{};
     bool vskip{};
     bool killed{};
+    Word csp{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};
@@ -190,6 +191,8 @@ enum class Op : std::uint8_t {
     SetHalt,
     SetVskip,
     SetKill,
+    Fork,
+    Join,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -321,7 +324,9 @@ inline constexpr Word BufferTransferStore = 1u << 15;
 inline constexpr Word BufferTransferSubword = 1u << 16;
 inline constexpr Word BufferTransferSigned = 1u << 17;
 
-constexpr bool HasDynamicBranch(Op op) { return op == Op::ScalarIndirectPc; }
+constexpr bool HasDynamicBranch(Op op) {
+    return op == Op::ScalarIndirectPc || op == Op::Join;
+}
 
 constexpr bool HasBranchTarget(Op op) {
     switch (op) {
@@ -332,6 +337,7 @@ constexpr bool HasBranchTarget(Op op) {
     case Op::BranchSccZero:
     case Op::BranchVccZero:
     case Op::BranchVccNonzero:
+    case Op::Fork:
         return true;
     default:
         return false;
@@ -1306,6 +1312,60 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::InvalidProgram;
         s.killed = i.imm != 0;
         return next();
+    case Op::Fork: {
+        if (i.dst || (i.a & 1u) || i.a >= ScalarRegisters - 1 || i.imm >= code.size() ||
+            s.csp >= ScalarRegisters / 4)
+            return Status::InvalidProgram;
+        if (!s.scalar_defined[i.a] || !s.scalar_defined[i.a + 1])
+            return Status::UndefinedInput;
+        const Mask pass = (Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)) & active;
+        const Mask fail = ~pass & active;
+        const unsigned stack = s.csp * 4;
+        if (pass == active)
+            return target();
+        if (fail == active)
+            return next();
+        if (std::popcount(fail) < std::popcount(pass)) {
+            s.exec = fail;
+            s.sgpr[stack] = static_cast<Word>(i.imm);
+            s.sgpr[stack + 1] = static_cast<Word>(pass);
+            s.sgpr[stack + 2] = static_cast<Word>(pass >> 32);
+            s.sgpr[stack + 3] = 0;
+            s.scalar_defined[stack] = s.scalar_defined[stack + 1] =
+                s.scalar_defined[stack + 2] = s.scalar_defined[stack + 3] = true;
+            ++s.csp;
+            return next();
+        }
+        s.exec = pass;
+        s.sgpr[stack] = static_cast<Word>(s.pc + 1);
+        s.sgpr[stack + 1] = static_cast<Word>(fail);
+        s.sgpr[stack + 2] = static_cast<Word>(fail >> 32);
+        s.sgpr[stack + 3] = 0;
+        s.scalar_defined[stack] = s.scalar_defined[stack + 1] =
+            s.scalar_defined[stack + 2] = s.scalar_defined[stack + 3] = true;
+        ++s.csp;
+        return target();
+    }
+    case Op::Join:
+        if (i.dst || i.b || i.imm || i.a >= ScalarRegisters)
+            return Status::InvalidProgram;
+        if (!s.scalar_defined[i.a])
+            return Status::UndefinedInput;
+        if (s.sgpr[i.a] == s.csp)
+            return next();
+        if (s.csp == 0 || s.sgpr[i.a] > s.csp)
+            return Status::InvalidProgram;
+        {
+            const unsigned stack = (s.csp - 1) * 4;
+            if (!s.scalar_defined[stack] || !s.scalar_defined[stack + 1] ||
+                !s.scalar_defined[stack + 2] || !s.scalar_defined[stack + 3] ||
+                s.sgpr[stack] >= code.size())
+                return Status::UndefinedInput;
+            s.pc = s.sgpr[stack];
+            s.exec = Mask{s.sgpr[stack + 1]} | (Mask{s.sgpr[stack + 2]} << 32);
+            --s.csp;
+            return Status::Advanced;
+        }
     case Op::DeviceMemoryBarrier:
         if (i.dst || i.a || i.b || i.imm)
             return Status::InvalidProgram;

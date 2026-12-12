@@ -72,6 +72,7 @@ const uint FLOAT64_TRIG_PREOP = 96u;
 const uint SET_HALT = 97u;
 const uint SET_VSKIP = 98u;
 const uint SET_KILL = 99u;
+const uint FORK = 100u, JOIN = 101u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -148,8 +149,9 @@ const uint INTERP_M0 = 34061u, INTERP_CONTEXT_DEFINED = 34062u;
 const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
 const uint EXPORT_LANES = 34575u, EXPORT_VALID = 34577u;
 const uint MEMTIME = 34579u, MEMTIME_DEFINED = 34581u, VSKIP = 34582u, KILLED = 34583u;
+const uint CSP = 34584u;
 const uint EXPORT_DONE_BIT = 1u, EXPORT_VALID_MASK_BIT = 2u;
-const uint WAVE_WORDS = 34584u;
+const uint WAVE_WORDS = 34585u;
 const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
@@ -5255,6 +5257,61 @@ uint step_wave(uint w) {
             return INVALID;
         words[base + KILLED] = imm.x;
         break;
+    case FORK: {
+        if (dst != 0u || (a & 1u) != 0u || a >= 127u || imm.x >= params.instructions ||
+            imm.y != 0u || words[base + CSP] >= 32u)
+            return INVALID;
+        if (!s_defined(base, a) || !s_defined(base, a + 1u)) return UNDEFINED_INPUT;
+        uvec2 pass = get_mask(base + SGPR + a) & exec_mask;
+        uvec2 fail = (~pass) & exec_mask;
+        if (all(equal(pass, exec_mask))) {
+            words[base + PC] = imm.x;
+            return ADVANCED;
+        }
+        if (all(equal(fail, exec_mask))) {
+            words[base + PC] = pc + 1u;
+            return ADVANCED;
+        }
+        uint stack = words[base + CSP] * 4u;
+        if (bitCount(fail.x) + bitCount(fail.y) < bitCount(pass.x) + bitCount(pass.y)) {
+            put_mask(base + EXEC, fail);
+            write_s(base, stack, imm.x);
+            write_s(base, stack + 1u, pass.x);
+            write_s(base, stack + 2u, pass.y);
+            write_s(base, stack + 3u, 0u);
+            words[base + CSP]++;
+            words[base + PC] = pc + 1u;
+        } else {
+            put_mask(base + EXEC, pass);
+            write_s(base, stack, pc + 1u);
+            write_s(base, stack + 1u, fail.x);
+            write_s(base, stack + 2u, fail.y);
+            write_s(base, stack + 3u, 0u);
+            words[base + CSP]++;
+            words[base + PC] = imm.x;
+        }
+        return ADVANCED;
+    }
+    case JOIN:
+        if (dst != 0u || b != 0u || any(notEqual(imm, uvec2(0u))) || a >= 128u)
+            return INVALID;
+        if (!s_defined(base, a)) return UNDEFINED_INPUT;
+        if (words[base + SGPR + a] == words[base + CSP]) {
+            words[base + PC] = pc + 1u;
+            return ADVANCED;
+        }
+        if (words[base + CSP] == 0u || words[base + SGPR + a] > words[base + CSP])
+            return INVALID;
+        uint stack = (words[base + CSP] - 1u) * 4u;
+        if (!s_defined(base, stack) || !s_defined(base, stack + 1u) ||
+            !s_defined(base, stack + 2u) || !s_defined(base, stack + 3u) ||
+            words[base + SGPR + stack] >= params.instructions)
+            return UNDEFINED_INPUT;
+        put_mask(base + EXEC, uvec2(words[base + SGPR + stack + 1u],
+                                    words[base + SGPR + stack + 2u]));
+        words[base + PC] = words[base + SGPR + stack];
+        words[base + CSP]--;
+        return ADVANCED;
     case DEVICE_MEMORY_BARRIER:
         if (dst != 0u || a != 0u || b != 0u || any(notEqual(imm,uvec2(0u))))
             return INVALID;
@@ -7267,7 +7324,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 177u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 179u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

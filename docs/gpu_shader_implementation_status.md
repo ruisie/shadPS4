@@ -816,10 +816,10 @@ The graphics admission remains experimental.
   CPU graphics test passes locally; full Vulkan/SPIR-V, GTX 1660 Ti, PS4, and
   game-regression validation remain pending.
 
-The implementation is present through `444090b9` plus the subsequent Virtual Wave
-ABI 177 `S_SENDMSGHALT` Geometry replay change (`S_SETKILL`, `S_SETVSKIP`, `S_SETHALT`,
-`V_MBCNT`, legacy FP32 exp/log, scalar profiling no-ops, `V_TRIG_PREOP_F64`, and
-`DS_CONDXCHG32_RTN_B64` remain included).
+The implementation is present through `61a70be9` plus the subsequent Virtual Wave
+ABI 179 `S_CBRANCH_I_FORK`/`S_CBRANCH_JOIN` branch-stack change (`S_SENDMSGHALT`,
+`S_SETKILL`, `S_SETVSKIP`, `S_SETHALT`, `V_MBCNT`, legacy FP32 exp/log, scalar
+profiling no-ops, `V_TRIG_PREOP_F64`, and `DS_CONDXCHG32_RTN_B64` remain included).
 This section records the code and admission boundaries; it does not claim
 physical Wave64 scheduling, GWS register semantics, or guest topology
 equivalence.

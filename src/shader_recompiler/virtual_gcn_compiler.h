@@ -1006,6 +1006,24 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::SetVskip, 0, a.code, b.code, 0};
             break;
+        case Opcode::S_CBRANCH_I_FORK: {
+            if (!Pair(a))
+                return bad();
+            const std::int64_t target = std::int64_t{pcs[index]} + 4 +
+                                        std::int64_t{inst.control.sopk.simm} * 4;
+            if (target < 0 || target > std::numeric_limits<Word>::max())
+                return {CompileStatus::InvalidBranch, pcs[index], {}};
+            const auto found = std::ranges::lower_bound(pcs, static_cast<Word>(target));
+            if (found == pcs.end() || *found != target)
+                return {CompileStatus::InvalidBranch, pcs[index], {}};
+            op = {Op::Fork, 0, a.code, 0, static_cast<Mask>(found - pcs.begin())};
+            break;
+        }
+        case Opcode::S_CBRANCH_JOIN:
+            if (!Scalar(a))
+                return bad();
+            op = {Op::Join, 0, a.code, 0, 0};
+            break;
         case Opcode::S_SETKILL:
             if (!allow_interpolation || inst.encoding != Gcn::InstEncoding::SOPP ||
                 (inst.control.sopp.simm & ~1u))
