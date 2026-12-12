@@ -268,7 +268,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
-        if (requires_virtual_execution && !point_sprites)
+        if (requires_virtual_execution)
             TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
         return;
     }
@@ -341,7 +341,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
-        if (requires_virtual_execution && !point_sprites)
+        if (requires_virtual_execution)
             try_virtual(true);
         return;
     }
