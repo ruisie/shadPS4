@@ -3038,13 +3038,13 @@ private:
                     const Word slot = transfer * width + k;
                     const Word index = first + k;
                     indices[lane][slot] = index;
+                    const Word source = transfer ? second : inst.b;
+                    const bool equal_store = pure_store &&
+                        wave.vgpr[source + k][lane] == snapshot[index];
                     if (!owners.empty()) {
                         if (!gws_scope.empty() && !GwsScopeAllows(gws_scope, owner - 1, index))
                             return Status::ConflictingWrites;
                         if (draw_gds) {
-                            const Word source = transfer ? second : inst.b;
-                            const bool equal_store = pure_store &&
-                                wave.vgpr[source + k][lane] == snapshot[index];
                             const auto tracked = TrackDrawGds(owners[index], last_group[index],
                                                               owner, access, reduction, equal_store);
                             next_owner[lane][slot] = tracked.owner;
@@ -3067,13 +3067,24 @@ private:
                         const Word other_waves = waves_in_phase & ~wave_bit;
                         const bool all_atomic = address_atomic &&
                                                 (!waves_in_phase || (previous & GdsAtomicOnlyInPhase));
-                        if (other_waves && !all_atomic && (writes || (previous & GdsWrittenInPhase)))
+                        // Atomic serialization alone does not establish
+                        // a guest order between graphics waves. Admit only
+                        // a common arithmetic reduction, or an equal full
+                        // overwrite which cannot expose an intermediate value.
+                        const Word old_class = draw_gds ?
+                            last_group[index] >> GdsDrawGroupBits : 0;
+                        const bool compatible_atomic = all_atomic &&
+                            (!draw_gds || (reduction && !pure_store && old_class == reduction));
+                        const bool compatible_store = draw_gds && pure_store && equal_store &&
+                            old_class == GdsDrawStoreClass &&
+                            (owners[index] & ~GdsOwnerMask) == GdsWriteAccess;
+                        if (other_waves && !compatible_atomic && !compatible_store &&
+                            (writes || (previous & GdsWrittenInPhase)))
                             return Status::ConflictingWrites;
                         next_access[lane][slot] = (previous & ~GdsAtomicOnlyInPhase) | wave_bit |
                                                  (writes ? GdsWrittenInPhase : 0) |
                                                  (all_atomic ? GdsAtomicOnlyInPhase : 0);
                     }
-                    const Word source = transfer ? second : inst.b;
                     if (narrow) {
                         if (store) {
                             values[lane][slot] = (wave.vgpr[source][lane] & component_mask) << shift;
