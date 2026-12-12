@@ -1021,11 +1021,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::Fork, 0, *mask, 0, static_cast<Mask>(found - pcs.begin())};
             break;
         }
-        case Opcode::S_CBRANCH_G_FORK:
-            if (!Pair(a) || !Pair(b) || source.size() > std::numeric_limits<Word>::max())
+        case Opcode::S_CBRANCH_G_FORK: {
+            const auto mask = MaskSource(a);
+            if (!mask || !Pair(b) || source.size() > std::numeric_limits<Word>::max())
                 return bad();
-            op = {Op::ForkGlobal, 0, a.code, b.code, static_cast<Mask>(source.size())};
+            op = {Op::ForkGlobal, 0, *mask, b.code, static_cast<Mask>(source.size())};
             break;
+        }
         case Opcode::S_CBRANCH_JOIN:
             if (Scalar(a)) {
                 op = {Op::Join, 0, a.code, 0, 0};
