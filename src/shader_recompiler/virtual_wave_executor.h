@@ -53,6 +53,7 @@ struct WaveState {
     bool vskip{};
     bool killed{};
     Word csp{};
+    std::uint16_t float_mode_override{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};
@@ -194,6 +195,8 @@ enum class Op : std::uint8_t {
     Fork,
     Join,
     ForkGlobal,
+    ScalarReadFloatMode,
+    ScalarWriteFloatMode,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -997,6 +1000,65 @@ constexpr bool ModifierFloat(ModifierFunction f) {
 constexpr bool ValidModifier(ModifierFunction f) {
     return f <= ModifierFunction::LaneMaskCountHigh;
 }
+
+constexpr Word UnpackPrecisionMode(Word mode, bool wide) {
+    mode >>= wide ? 2u : 0u;
+    return (mode & 3u) | ((mode >> 2u) & 12u);
+}
+
+inline Mask ApplyInstructionFloatMode(Op op, Mask imm, Word override_bits) {
+    const auto patch = [&](Mask value, Word shift, bool wide) -> Mask {
+        const Word mask = UnpackPrecisionMode(override_bits >> 8u, wide);
+        const Word bits = UnpackPrecisionMode(override_bits, wide);
+        return (value & ~(Mask{mask} << shift)) | (Mask{bits & mask} << shift);
+    };
+    switch (op) {
+    case Op::FloatAlu:
+        return patch(imm, 12u, false);
+    case Op::FloatCompare:
+        return patch(imm, 12u, (imm & Float16CompareFlag) != 0);
+    case Op::FloatFma:
+    case Op::Float32Divide:
+        return patch(imm, 38u, false);
+    case Op::Interpolate:
+        return patch(imm, 9u, false);
+    case Op::Float16Alu:
+        return patch(imm, 4u, true);
+    case Op::PackedFloat16Alu:
+        return patch(imm, 3u, true);
+    case Op::Half16Alu:
+        return Half16Floating(DecodeHalf16Function(static_cast<Word>(imm)))
+                   ? patch(imm, 3u, true)
+                   : imm;
+    case Op::MixedFloatAlu:
+        return patch(patch(imm, 2u, false), 6u, true);
+    case Op::Float64Compare:
+        return patch(imm, 7u, true);
+    case Op::Float64Alu:
+        return patch(imm, 5u, true);
+    case Op::Float64Convert:
+        return patch(patch(imm, 5u, false), 9u, true);
+    case Op::Float64Fma:
+    case Op::Float64Divide:
+        return patch(imm, 35u, true);
+    case Op::SdwaAlu: {
+        const auto fn = static_cast<ModifierFunction>((imm & 31u) | ((imm >> 25u) & 32u));
+        return (ModifierFloat(fn) || fn == ModifierFunction::MultiplyAccumulate)
+                   ? patch(imm, 22u, false)
+                   : imm;
+    }
+    case Op::DppAlu: {
+        const auto fn = static_cast<ModifierFunction>(((imm >> 18u) & 31u) |
+                                                       ((imm >> 26u) & 32u));
+        return (ModifierFloat(fn) || fn == ModifierFunction::MultiplyAccumulate)
+                   ? patch(imm, 23u, false)
+                   : imm;
+    }
+    default:
+        return imm;
+    }
+}
+
 constexpr bool ValidDppControl(Word ctrl) {
     return ctrl<256||(ctrl>=0x101&&ctrl<=0x10f)||(ctrl>=0x111&&ctrl<=0x11f)||
            (ctrl>=0x121&&ctrl<=0x12f)||ctrl==0x130||ctrl==0x134||ctrl==0x138||
@@ -1249,7 +1311,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return Status::Halted;
     if (!s.valid || (s.exec & ~s.valid) || s.pc >= code.size())
         return Status::InvalidProgram;
-    const auto i = code[s.pc];
+    auto i = code[s.pc];
     if (s.vskip && IsVectorInstruction(i))
         return ++s.pc, Status::Advanced;
     const auto sr = [](unsigned r) { return r < ScalarRegisters; };
@@ -1261,6 +1323,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         ++s.pc;
         return Status::Advanced;
     };
+    if (s.float_mode_override && i.op != Op::ScalarReadFloatMode &&
+        i.op != Op::ScalarWriteFloatMode)
+        i.imm = ApplyInstructionFloatMode(i.op, i.imm, s.float_mode_override);
     const auto target = [&] {
         s.pc = static_cast<std::size_t>(i.imm);
         return Status::Advanced;
@@ -1286,6 +1351,33 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::InvalidProgram;
         s.SetScalar(i.dst, static_cast<Word>(i.imm));
         return next();
+    case Op::ScalarReadFloatMode: {
+        if (i.dst >= OrdinaryScalarRegisters || i.a >= 32u || i.b == 0u || i.b > 32u - i.a)
+            return Status::InvalidProgram;
+        const Word mask = 0xffffffffu >> (32u - i.b);
+        if (i.imm > mask || i.a >= 8u || i.b > 8u - i.a)
+            return Status::InvalidProgram;
+        const Word field_mask = mask << i.a;
+        const Word override_mask = static_cast<Word>(s.float_mode_override) >> 8u;
+        const Word initial = static_cast<Word>(i.imm) << i.a;
+        const Word mode = (initial & ~override_mask) |
+                          (static_cast<Word>(s.float_mode_override) & override_mask);
+        s.SetScalar(i.dst, (mode >> i.a) & mask);
+        return next();
+    }
+    case Op::ScalarWriteFloatMode: {
+        const bool from_sgpr = i.imm == 1;
+        if (i.dst >= 8u || i.b == 0u || i.b > 8u - i.dst || i.imm > 1u ||
+            (from_sgpr && i.a >= OrdinaryScalarRegisters))
+            return Status::InvalidProgram;
+        if (from_sgpr && !s.scalar_defined[i.a])
+            return Status::UndefinedInput;
+        const Word mask = (0xffffffffu >> (32u - i.b)) << i.dst;
+        const Word data = (from_sgpr ? s.sgpr[i.a] : i.a) << i.dst;
+        s.float_mode_override = static_cast<std::uint16_t>(
+            (s.float_mode_override & ~mask) | (data & mask) | (mask << 8u));
+        return next();
+    }
     case Op::ScalarPcImmediate:
         if ((i.dst & 1u) || i.dst >= OrdinaryScalarRegisters - 1 ||
             i.a || i.b || (i.imm & 3u))

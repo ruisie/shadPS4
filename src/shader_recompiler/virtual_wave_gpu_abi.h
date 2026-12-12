@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 180;
+constexpr Word AbiVersion = 181;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -50,9 +50,10 @@ constexpr Word MemtimeDefined = Memtime + 2;
 constexpr Word Vskip = MemtimeDefined + 1;
 constexpr Word Killed = Vskip + 1;
 constexpr Word Csp = Killed + 1;
-constexpr Word WaveWords = Csp + 1;
+constexpr Word FloatModeOverride = Csp + 1;
+constexpr Word WaveWords = FloatModeOverride + 1;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34585);
+static_assert(WaveWords == 34586);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -117,6 +118,8 @@ static_assert(static_cast<Word>(Op::SetKill) == 99);
 static_assert(static_cast<Word>(Op::Fork) == 100);
 static_assert(static_cast<Word>(Op::Join) == 101);
 static_assert(static_cast<Word>(Op::ForkGlobal) == 102);
+static_assert(static_cast<Word>(Op::ScalarReadFloatMode) == 103);
+static_assert(static_cast<Word>(Op::ScalarWriteFloatMode) == 104);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
@@ -205,6 +208,7 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
         dest[Vskip] = source.vskip;
         dest[Killed] = source.killed;
         dest[Csp] = source.csp;
+        dest[FloatModeOverride] = source.float_mode_override;
         dest[InterpM0] = source.interp_m0;
         dest[InterpContextDefined] = source.interp_context_defined;
         for (Word c = 0; c < InterpComponents; ++c) {

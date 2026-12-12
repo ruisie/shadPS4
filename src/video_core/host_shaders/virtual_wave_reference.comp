@@ -73,6 +73,7 @@ const uint SET_HALT = 97u;
 const uint SET_VSKIP = 98u;
 const uint SET_KILL = 99u;
 const uint FORK = 100u, JOIN = 101u, FORK_GLOBAL = 102u;
+const uint SCALAR_READ_FLOAT_MODE = 103u, SCALAR_WRITE_FLOAT_MODE = 104u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -149,9 +150,9 @@ const uint INTERP_M0 = 34061u, INTERP_CONTEXT_DEFINED = 34062u;
 const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
 const uint EXPORT_LANES = 34575u, EXPORT_VALID = 34577u;
 const uint MEMTIME = 34579u, MEMTIME_DEFINED = 34581u, VSKIP = 34582u, KILLED = 34583u;
-const uint CSP = 34584u;
+const uint CSP = 34584u, FLOAT_MODE_OVERRIDE = 34585u;
 const uint EXPORT_DONE_BIT = 1u, EXPORT_VALID_MASK_BIT = 2u;
-const uint WAVE_WORDS = 34585u;
+const uint WAVE_WORDS = 34586u;
 const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
@@ -5166,6 +5167,62 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     return ADVANCED;
 }
 
+uint unpack_precision_mode(uint mode, bool wide) {
+    mode >>= wide ? 2u : 0u;
+    return (mode & 3u) | ((mode >> 2u) & 12u);
+}
+uint apply_float_mode(uint op, uint value, uint override_bits) {
+    uint mask;
+    uint bits;
+    uint shift;
+    bool wide;
+    if (op == MIXED_FLOAT_ALU || op == FLOAT64_CONVERT) {
+        uint first_shift = op == MIXED_FLOAT_ALU ? 2u : 5u;
+        uint second_shift = op == MIXED_FLOAT_ALU ? 6u : 9u;
+        bool first_wide = op != MIXED_FLOAT_ALU;
+        mask = unpack_precision_mode(override_bits >> 8u, first_wide);
+        bits = unpack_precision_mode(override_bits, first_wide);
+        value = (value & ~(mask << first_shift)) | ((bits & mask) << first_shift);
+        mask = unpack_precision_mode(override_bits >> 8u, !first_wide);
+        bits = unpack_precision_mode(override_bits, !first_wide);
+        return (value & ~(mask << second_shift)) | ((bits & mask) << second_shift);
+    }
+    switch (op) {
+    case FLOAT_ALU: shift = 12u; wide = false; break;
+    case FLOAT_COMPARE: shift = 12u; wide = (value & FLOAT16_COMPARE) != 0u; break;
+    case FLOAT_FMA: case FLOAT32_DIVIDE: shift = 38u; wide = false; break;
+    case INTERPOLATE: shift = 9u; wide = false; break;
+    case FLOAT16_ALU: shift = 4u; wide = true; break;
+    case PACKED_FLOAT16_ALU: shift = 3u; wide = true; break;
+    case HALF16_ALU: {
+        uint fn = (value & 7u) | (((value >> 24u) & 3u) << 3u);
+        if (!half16_floating(fn)) return value;
+        shift = 3u; wide = true;
+        break;
+    }
+    case FLOAT64_COMPARE: shift = 7u; wide = true; break;
+    case FLOAT64_ALU: shift = 5u; wide = true; break;
+    case FLOAT64_FMA: case FLOAT64_DIVIDE: shift = 35u; wide = true; break;
+    case SDWA_ALU: {
+        uint fn = (value & 31u) | ((value >> 25u) & 32u);
+        if (!modifier_float(fn) && fn != 28u) return value;
+        shift = 22u; wide = false;
+        break;
+    }
+    case DPP_ALU: {
+        uint fn = ((value >> 18u) & 31u) | ((value >> 26u) & 32u);
+        if (!modifier_float(fn) && fn != 28u) return value;
+        shift = 23u; wide = false;
+        break;
+    }
+    default:
+        return value;
+    }
+    mask = unpack_precision_mode(override_bits >> 8u, wide);
+    bits = unpack_precision_mode(override_bits, wide);
+    return (value & ~(mask << shift)) | ((bits & mask) << shift);
+}
+
 uint step_wave(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -5179,6 +5236,9 @@ uint step_wave(uint w) {
         words[base + PC] = pc + 1u;
         return ADVANCED;
     }
+    if (words[base + FLOAT_MODE_OVERRIDE] != 0u && op != SCALAR_READ_FLOAT_MODE &&
+        op != SCALAR_WRITE_FLOAT_MODE)
+        imm.x = apply_float_mode(op, imm.x, words[base + FLOAT_MODE_OVERRIDE]);
     if (op == GWS) {
         bool retired;
         uint status = step_gws(w, base, exec_mask, dst, a, b, imm, retired);
@@ -5232,6 +5292,30 @@ uint step_wave(uint w) {
         if (dst >= 128u) return INVALID;
         write_s(base, dst, imm.x);
         break;
+    case SCALAR_READ_FLOAT_MODE: {
+        if (dst >= 104u || a >= 32u || b == 0u || b > 32u - a || imm.y != 0u)
+            return INVALID;
+        uint mask = 0xffffffffu >> (32u - b);
+        if (imm.x > mask || a >= 8u || b > 8u - a)
+            return INVALID;
+        uint override_mask = words[base + FLOAT_MODE_OVERRIDE] >> 8u;
+        uint mode = ((imm.x << a) & ~override_mask) |
+                    (words[base + FLOAT_MODE_OVERRIDE] & override_mask);
+        write_s(base, dst, (mode >> a) & mask);
+        break;
+    }
+    case SCALAR_WRITE_FLOAT_MODE: {
+        bool from_sgpr = imm.x == 1u;
+        if (dst >= 8u || b == 0u || b > 8u - dst || imm.x > 1u || imm.y != 0u ||
+            (from_sgpr && a >= 104u))
+            return INVALID;
+        if (from_sgpr && !s_defined(base, a)) return UNDEFINED_INPUT;
+        uint mask = (0xffffffffu >> (32u - b)) << dst;
+        uint data = (from_sgpr ? words[base + SGPR + a] : a) << dst;
+        words[base + FLOAT_MODE_OVERRIDE] =
+            (words[base + FLOAT_MODE_OVERRIDE] & ~mask) | (data & mask) | (mask << 8u);
+        break;
+    }
     case SCALAR_PC_IMMEDIATE:
         if ((dst&1u)!=0u || dst>=103u || a!=0u || b!=0u || (imm.x&3u)!=0u)
             return INVALID;
@@ -7368,7 +7452,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 180u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 181u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

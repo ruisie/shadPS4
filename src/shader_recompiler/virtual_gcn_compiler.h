@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 #include "shader_recompiler/frontend/instruction.h"
+#include "shader_recompiler/gcn_wave_registers.h"
 #include "shader_recompiler/virtual_workgroup_executor.h"
 
 namespace Shader::Virtual {
@@ -1075,14 +1076,29 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         }
         case Opcode::S_GETREG_B32: {
             const Word selector = static_cast<std::uint16_t>(inst.control.sopk.simm);
-            const Word register_id = selector & 63u;
-            const Word offset = (selector >> 6) & 31u;
-            const Word width = (selector >> 11) + 1u;
-            // The existing native path exposes one virtual shader engine.
-            // Do not invent other HW_ID fields or privileged registers.
-            if (!Scalar(dst) || register_id != 4 || offset < 13 || offset + width > 15)
+            const auto field = Gcn::DecodeHardwareRegisterField(selector);
+            if (!Scalar(dst))
                 return bad();
-            op = {Op::SImm,dst.code,0,0,0};
+            if (const auto mode = Gcn::ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
+                op = {Op::ScalarReadFloatMode, dst.code, field.offset, field.width, *mode};
+            } else if (field.reg == Gcn::HardwareIdRegister && field.Within(13, 15)) {
+                op = {Op::SImm, dst.code, 0, 0, 0};
+            } else {
+                return bad();
+            }
+            break;
+        }
+        case Opcode::S_SETREG_B32:
+        case Opcode::S_SETREG_IMM32_B32: {
+            const Word selector = static_cast<std::uint16_t>(inst.control.sopk.simm);
+            const auto field = Gcn::DecodeHardwareRegisterField(selector);
+            const bool from_sgpr = inst.opcode == Opcode::S_SETREG_B32;
+            if (!Gcn::IsFloatModeField(field) ||
+                (from_sgpr ? !Scalar(dst) :
+                             (a.field != F::LiteralConst || !Plain(a))))
+                return bad();
+            op = {Op::ScalarWriteFloatMode, field.offset, from_sgpr ? dst.code : a.code,
+                  field.width, Mask{from_sgpr}};
             break;
         }
         case Opcode::S_GETPC_B64:
