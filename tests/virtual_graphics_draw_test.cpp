@@ -815,7 +815,16 @@ static void CheckImageAtomicReductionTrace() {
         const auto first = domain.PrepareImageTrace(trace(add), ab, a);
         assert(first);
         domain.CommitImageTrace(*first);
+        // A packed alias of the same physical R32 texel must not
+        // invalidate a reduction performed through the original view.
+        const auto repeated = domain.PrepareImageTrace(trace(add), ab, a);
+        assert(repeated);
+        domain.CommitImageTrace(*repeated);
+        // Only the certified source view may issue a reduction. Reads
+        // and noncommuting writes still conflict through every alias.
         assert(bool(domain.PrepareImageTrace(trace(add), bb, b)) == raw_peer);
+        assert(!domain.PrepareImageTrace(trace(DrawTraceRead), ab, a));
+        assert(!domain.PrepareImageTrace(trace(DrawTraceExclusive), ab, a));
         assert(!domain.PrepareImageTrace(trace(DrawTraceExclusive), bb, b));
         assert(!domain.PrepareImageTrace(trace(DrawTraceRead), bb, b));
         const Word min = DrawImageAtomicAccess(AtomicFunction::MinU, false, r32u, 4);
