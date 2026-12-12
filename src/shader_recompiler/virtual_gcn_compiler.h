@@ -1006,6 +1006,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::SetVskip, 0, a.code, b.code, 0};
             break;
+        case Opcode::S_SETKILL:
+            if (!allow_interpolation || inst.encoding != Gcn::InstEncoding::SOPP ||
+                (inst.control.sopp.simm & ~1u))
+                return bad();
+            op = {Op::SetKill, 0, 0, 0,
+                  static_cast<Word>(inst.control.sopp.simm & 1u)};
+            break;
         case Opcode::S_SENDMSG: {
             if (!geometry_stream || *geometry_stream > ScalarRegisters - 4 || *geometry_stream % 4)
                 return bad();

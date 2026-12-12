@@ -386,6 +386,10 @@ inline std::optional<Fragment::ShaderResult> ReadFragmentColor(std::span<const W
     if (layout.valid_mask_required && !has_valid_mask)
         return std::nullopt;
     const Word slot = lane % Virtual::Width;
+    if (wave[Gpu::Killed] != 0) {
+        result.killed = true;
+        return result;
+    }
     if (has_valid_mask && !(wave[Gpu::ExportValid + slot / 32] & (1u << (slot % 32)))) {
         result.killed = true;
         return result;

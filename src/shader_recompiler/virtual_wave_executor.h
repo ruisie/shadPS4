@@ -51,6 +51,7 @@ struct WaveState {
     Mask memtime{};
     bool memtime_defined{};
     bool vskip{};
+    bool killed{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};
@@ -188,6 +189,7 @@ enum class Op : std::uint8_t {
     Float64TrigPreop,
     SetHalt,
     SetVskip,
+    SetKill,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -1298,6 +1300,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (!s.scalar_defined[i.a] || !s.scalar_defined[i.b])
             return Status::UndefinedInput;
         s.vskip = (s.sgpr[i.a] & (Word{1} << (s.sgpr[i.b] & 31u))) != 0;
+        return next();
+    case Op::SetKill:
+        if (i.dst || i.a || i.b || i.imm > 1u)
+            return Status::InvalidProgram;
+        s.killed = i.imm != 0;
         return next();
     case Op::DeviceMemoryBarrier:
         if (i.dst || i.a || i.b || i.imm)

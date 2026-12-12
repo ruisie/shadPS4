@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 175;
+constexpr Word AbiVersion = 176;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -48,9 +48,10 @@ constexpr Word ExportValid = ExportLanes + 2;
 constexpr Word Memtime = ExportValid + 2;
 constexpr Word MemtimeDefined = Memtime + 2;
 constexpr Word Vskip = MemtimeDefined + 1;
-constexpr Word WaveWords = Vskip + 1;
+constexpr Word Killed = Vskip + 1;
+constexpr Word WaveWords = Killed + 1;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34583);
+static_assert(WaveWords == 34584);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -111,6 +112,7 @@ static_assert(static_cast<Word>(Op::DeviceMemoryBarrier) == 95);
 static_assert(static_cast<Word>(Op::Float64TrigPreop) == 96);
 static_assert(static_cast<Word>(Op::SetHalt) == 97);
 static_assert(static_cast<Word>(Op::SetVskip) == 98);
+static_assert(static_cast<Word>(Op::SetKill) == 99);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
@@ -196,6 +198,7 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
         PutMask(dest, Memtime, source.memtime);
         dest[MemtimeDefined] = source.memtime_defined;
         dest[Vskip] = source.vskip;
+        dest[Killed] = source.killed;
         dest[InterpM0] = source.interp_m0;
         dest[InterpContextDefined] = source.interp_context_defined;
         for (Word c = 0; c < InterpComponents; ++c) {
