@@ -4178,8 +4178,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 (gather && (image.unrm || std::popcount(Word(image.dmask)) != 1)) ||
                 (comparison && (image.unrm || (gather && image.dmask != 1))) ||
                 (sample_bias && (!allow_interpolation || image.unrm)) || !image.dmask ||
-                dst.code > VectorRegisters - (gather ? 4u : std::popcount(Word(image.dmask))) ||
-                image.r128 || image.tfe || image.lwe || image.glc || image.slc)
+                dst.code > VectorRegisters - (gather ? 4u : std::popcount(Word(image.dmask))) -
+                               Word(image.tfe) ||
+                image.r128 || (image.tfe && sampled) || image.lwe || image.glc || image.slc)
                 return bad();
             const Word sampler = sampled ? inst.src[3].code * 4 : 0;
             if (sampled && (!Scalar(inst.src[3]) || sampler > ScalarRegisters - 4))
@@ -4204,7 +4205,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (sample_bias ? ImageShaderLodBias : 0u) | (offset ? ImageTexelOffset : 0u) |
                       (gather ? ImageGather : 0u) |
                       (comparison ? ImageDepthCompare : 0u) |
-                      (lod_clamp ? ImageShaderLodClamp : 0u) | (Mask{sampler} << 8)};
+                      (lod_clamp ? ImageShaderLodClamp : 0u) | (image.tfe ? ImageTfe : 0u) |
+                      (Mask{sampler} << 8)};
             break;
         }
         case Opcode::BUFFER_LOAD_DWORD:

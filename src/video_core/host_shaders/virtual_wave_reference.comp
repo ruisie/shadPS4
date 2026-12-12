@@ -144,6 +144,7 @@ const uint IMAGE_QUERY_LOD = 1u << 25u;
 const uint IMAGE_PACKED = 1u << 26u;
 const uint IMAGE_PACKED_SIGNED = 1u << 27u;
 const uint IMAGE_COARSE_GRADIENTS = 1u << 28u;
+const uint IMAGE_TFE = 1u << 29u;
 const uint GEOMETRY_EMIT_HALT = 1u << 8u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
@@ -3905,10 +3906,12 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool packed=(imm.x&IMAGE_PACKED)!=0u,packed_signed=(imm.x&IMAGE_PACKED_SIGNED)!=0u;
     uint output_mask=gather?15u:dmask;
     bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
-    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_COARSE_GRADIENTS*2u||(explicit_mip&&sampled)||
+    bool tfe=(imm.x&IMAGE_TFE)!=0u;
+    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_TFE*2u||(explicit_mip&&sampled)||
+       (tfe&&(sampled||packed||query))||
        (packed&&(sampled||query))||(packed_signed&&!packed)||
        (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)|(packed?IMAGE_PACKED:0u)|
-                            (packed_signed?IMAGE_PACKED_SIGNED:0u)))||
+                            (packed_signed?IMAGE_PACKED_SIGNED:0u)|(tfe?IMAGE_TFE:0u)))||
        (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
        (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
        (coarse_gradients&&(!explicit_gradients||gather))||
@@ -3921,7 +3924,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
        uint(explicit_lod)+uint(implicit_lod)+uint(explicit_gradients)>1u||
        (sampled&&(sampler_sgpr>124u||(sampler_sgpr&3u)!=0u))||
        a>=256u||b>120u||(b&3u)!=0u||
-       dst>256u-uint(bitCount(output_mask)))return INVALID;
+       dst>256u-uint(bitCount(output_mask))-uint(tfe))return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
     uint first, count;

@@ -2375,14 +2375,17 @@ private:
         const bool lod_query = (inst.imm & ImageQueryLod) != 0;
         const bool packed = (inst.imm & ImagePacked) != 0;
         const bool packed_signed = (inst.imm & ImagePackedSigned) != 0;
+        const bool tfe = (inst.imm & ImageTfe) != 0;
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= Mask{ImageCoarseGradients} * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= Mask{ImageTfe} * 2u || (explicit_mip && sampled) ||
+            (tfe && (sampled || packed || query)) ||
             (packed && (sampled || query)) || (packed_signed && !packed) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
                                       (array_view ? 262144u : 0u) | (packed ? ImagePacked : 0u) |
-                                      (packed_signed ? ImagePackedSigned : 0u))) ||
+                                      (packed_signed ? ImagePackedSigned : 0u) |
+                                      (tfe ? ImageTfe : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
@@ -2396,7 +2399,7 @@ private:
             Word(explicit_lod) + Word(implicit_lod) + Word(explicit_gradients) > 1 ||
             (sampled && (sampler > ScalarRegisters - 4 || sampler % 4)) ||
             inst.a >= VectorRegisters || inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            inst.dst > VectorRegisters - std::popcount(output_mask))
+            inst.dst > VectorRegisters - std::popcount(output_mask) - Word(tfe))
             return Status::InvalidProgram;
         const Mask active = wave.exec;
         if (!active) {
