@@ -2421,7 +2421,7 @@ private:
         const bool level_zero = (inst.imm & 128u) != 0;
         const bool explicit_lod = (inst.imm & 32768u) != 0;
         const bool implicit_lod = (inst.imm & 65536u) != 0;
-        const bool query = (inst.imm & 131072u) != 0;
+        const bool query = (inst.imm & ImageQueryDimensions) != 0;
         const bool array_view = (inst.imm & 262144u) != 0;
         const bool explicit_gradients = (inst.imm & ImageExplicitGradients) != 0;
         const bool coarse_gradients = (inst.imm & ImageCoarseGradients) != 0;
@@ -2440,7 +2440,8 @@ private:
         if (!dmask || inst.imm >= Mask{ImageTfe} * 2u || (explicit_mip && sampled) ||
             (tfe && (sampled || packed || query)) ||
             (packed && (sampled || query)) || (packed_signed && !packed) ||
-            (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) | (query ? 131072u : 0u) |
+            (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) |
+                                      (query ? ImageQueryDimensions : 0u) |
                                       (array_view ? 262144u : 0u) | (packed ? ImagePacked : 0u) |
                                       (packed_signed ? ImagePackedSigned : 0u) |
                                       (tfe ? ImageTfe : 0u))) ||
@@ -2500,7 +2501,28 @@ private:
             return Status::MemoryFault;
         const Word format_word = wave.sgpr[inst.b + 1];
         const Word selection_word = wave.sgpr[inst.b + 3];
+        const Word data_format = (format_word >> 20u) & 63u;
+        const bool fmask = data_format >= 44u && data_format <= 56u;
         const Word number = (format_word >> 26u) & 15u;
+        // Resource patching exposes FMASK queries as constants.  Keep the
+        // same contract in the virtual path: raw reads use the packed map,
+        // dimensions use the snapshot header, and the LOD query is the
+        // required zero pair.  Sampling or packed/filtered accesses would
+        // reinterpret metadata as color and are rejected before any lane is
+        // changed.
+        if (fmask && lod_query) {
+            if (!sampled || !implicit_lod || explicit_mip || explicit_lod ||
+                explicit_gradients || sample_bias || lod_clamp || gather || comparison ||
+                has_offset || query || packed || tfe || (dmask & ~3u))
+                return Status::InvalidProgram;
+            WriteZeroVectorResult(wave, inst.dst, std::popcount(dmask), active);
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if (fmask && (sampled || packed || tfe || gather || comparison || has_offset ||
+                      explicit_mip || explicit_lod || explicit_gradients || sample_bias ||
+                      lod_clamp))
+            return Status::InvalidProgram;
         const auto packed_transfer = packed ?
             PackedImageTransfer::Describe(format_word, selection_word) :
             std::nullopt;

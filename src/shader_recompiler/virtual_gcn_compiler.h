@@ -4016,7 +4016,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             result.image_mask |= 1u << (sharp / 4);
             op = {Op::ImageLoad2D, dst.code, a.code, sharp,
-                  131072u | Word(image.dmask) | (image.da ? 262144u : 0u)};
+                  ImageQueryDimensions | Word(image.dmask) |
+                      (image.da ? ImageArrayView : 0u)};
             break;
         }
         case Opcode::IMAGE_LOAD_PCK:

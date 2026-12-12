@@ -563,14 +563,21 @@ struct VirtualFmaskImage {
 
     bool Accepts(const Shader::Virtual::Instruction& inst) const {
         namespace V = Shader::Virtual;
-        if (inst.op == V::Op::ImageStore2D || inst.op == V::Op::ImageAtomic2D)
-            return false;
         if (inst.op != V::Op::ImageLoad2D)
-            return true;
-        if (inst.imm & V::ImagePacked)
             return false;
-        if ((inst.imm & ~V::Mask{15u | V::ImageArrayView}) ||
-            bool(inst.imm & V::ImageArrayView) != layout.IsArray())
+        const V::Mask dmask = inst.imm & 15u;
+        const bool array = (inst.imm & V::ImageArrayView) != 0;
+        const bool dimensions = (inst.imm & V::ImageQueryDimensions) != 0;
+        const bool lod = (inst.imm & V::ImageQueryLod) != 0;
+        const bool sampled = (inst.imm & 16u) != 0;
+        const V::Mask raw_flags = 15u | V::ImageArrayView;
+        const V::Mask dimension_flags = raw_flags | V::ImageQueryDimensions;
+        const V::Mask lod_flags = raw_flags | 16u | 65536u | V::ImageQueryLod;
+        if (!dmask || array != layout.IsArray() || (dimensions && lod) ||
+            (dimensions ? ((inst.imm & ~dimension_flags) != 0)
+                        : lod ? ((inst.imm & ~lod_flags) != 0) || !sampled ||
+                                     !(inst.imm & 65536u) || (dmask & ~3u)
+                              : ((inst.imm & ~raw_flags) != 0) || sampled))
             return false;
         for (u32 c = 0; c < 4; ++c)
             if ((inst.imm & (1u << c)) && selection.Get(c) != AmdGpu::CompSwizzle::Red)

@@ -1244,6 +1244,7 @@ inline Mask ReadWideOperand(const WaveState& s,Word token,bool vector,Word lane)
 
 inline constexpr Word ImageExplicitGradients = 1u << 19;
 inline constexpr Word ImageMipOperand = 1u << 6;
+inline constexpr Word ImageQueryDimensions = 1u << 17;
 inline constexpr Word ImageArrayView = 1u << 18;
 inline constexpr Word ImageShaderLodBias = 1u << 20;
 inline constexpr Word ImageTexelOffset = 1u << 21;
