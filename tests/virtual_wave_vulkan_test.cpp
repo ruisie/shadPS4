@@ -5851,6 +5851,75 @@ static unsigned TestSynchronizedIndependentVmem(Device& device, Vulkan::VirtualW
     return checks;
 }
 
+static unsigned TestSynchronizedLogicalWaveOwnership(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    using Batch = R::DrawSynchronizedBatch;
+    constexpr Word invocations = 128, count = 4;
+    unsigned checks = 0;
+    for (Word mode = 0; mode < 4; ++mode) {
+        std::vector<Word> memory(count);
+        const Gpu::RawBinding binding{{0x1000, 0, count * 4, 0}, 0, count, 0,
+                                      ResourceKind::Buffer, false, true};
+        const R::ReadOnlyBufferSet shared{std::span{&binding, 1}, memory, memory};
+        const Word add = EncodeBufferImageAtomic(AtomicFunction::Add);
+        const Instruction store{Op::BufferWrite32, 2, 0, 0, 0};
+        const Instruction reduction{Op::BufferAtomic32, 2, 0, 0, add << 13};
+        const Instruction code[] = {
+            mode == 2 ? reduction : store,
+            {Op::Barrier},
+            mode == 2 ? reduction : mode == 0 || mode == 3 ?
+                Instruction{Op::BufferRead32, 4, 0, 0, 0} : store,
+            {Op::Halt},
+        };
+        std::vector<WorkgroupState> groups;
+        for (Word i = 0; i < 2; ++i) {
+            groups.emplace_back(invocations, 0);
+            for (Word w = 0; w < 2; ++w) {
+                auto& wave = groups.back().Waves()[w];
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                for (Word k = 0; k < 4; ++k)
+                    wave.SetScalar(k, binding.descriptor[k]);
+                // Mode 1 conflicts only between waves of one workgroup;
+                // mode 3 shares equal stores, but then reads the shared word.
+                const Word index = mode == 0 ? i * 2 + w : mode == 1 ? i : 0;
+                wave.SetVector(0, 32, index * 4);
+                wave.SetVector(2, 32, mode == 3 ? 7 : 7 + i * 2 + w);
+            }
+        }
+        const auto make = [&] {
+            return Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes,
+                                 shared, {}, Batch::SharedMemoryOrder::ProveIndependent);
+        };
+        auto cpu = make(), gpu = make();
+        assert(cpu && gpu);
+        const auto expected = cpu->ExecuteReference(groups, code, 64, 8);
+        const auto actual = gpu->Execute(code, 64, 8, [&](const auto& dispatch, auto program_words,
+                                                          auto packed) {
+            Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+            Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            device.Execute(vm, dispatch);
+            std::copy_n(state.mapped, packed.size(), packed.begin());
+            ++checks;
+            return true;
+        });
+        const bool admitted = mode == 0 || mode == 2;
+        assert(bool(expected) == admitted && bool(actual) == admitted);
+        if (admitted) {
+            assert(expected->groups == actual->groups &&
+                   expected->shared_resources == actual->shared_resources);
+            if (mode == 2)
+                assert(actual->shared_resources[0] == 68);
+            else
+                for (Word k = 0; k < count; ++k)
+                    assert(actual->shared_resources[k] == 7 + k);
+        }
+        assert(std::ranges::all_of(memory, [](Word v) { return v == 0; }));
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -8609,6 +8678,7 @@ int main(int argc, char** argv) {
     checks += TestGraphicsSynchronizedBatch(device, vm);
     checks += TestSynchronizedSharedVmem(device, vm);
     checks += TestSynchronizedIndependentVmem(device, vm);
+    checks += TestSynchronizedLogicalWaveOwnership(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
