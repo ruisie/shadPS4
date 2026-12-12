@@ -5761,6 +5761,96 @@ static unsigned TestSynchronizedSharedVmem(Device& device, Vulkan::VirtualWaveRe
     return checks;
 }
 
+static unsigned TestSynchronizedIndependentVmem(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    using Batch = R::DrawSynchronizedBatch;
+    constexpr Word invocations = 64;
+    unsigned checks = 0;
+    for (bool image : {false, true}) {
+        for (Word mode = 0; mode < 8; ++mode) {
+            std::vector<Word> memory(image ? 18u : 4u);
+            if (image)
+                memory[0] = memory[1] = 2;
+            std::vector<Gpu::RawBinding> bindings;
+            if (image) {
+                bindings.push_back({{1, (4u << 20) | (4u << 26), 3, 4},
+                                    0, 18, 0, ResourceKind::ImageWriteLow});
+                bindings.push_back({{5, 6, 7, 8}, 0, 18, 4, ResourceKind::ImageWriteHigh});
+            } else {
+                bindings.push_back({{0x1000, 0, 16, 0}, 0, 4, 0,
+                                    ResourceKind::Buffer, false, true});
+            }
+            const R::ReadOnlyBufferSet shared{bindings, memory, memory};
+            const auto atomic = [&](bool returning) {
+                const Word fn = EncodeBufferImageAtomic(AtomicFunction::Add);
+                return image ? Instruction{Op::ImageAtomic2D, 2, 0, 0, fn | (returning ? 16u : 0u)} :
+                    Instruction{Op::BufferAtomic32, 2, 0, 0, (fn << 13) | (returning ? 1u << 17 : 0u)};
+            };
+            const Instruction store = image ? Instruction{Op::ImageStore2D, 2, 0, 0, 1} :
+                                               Instruction{Op::BufferWrite32, 2, 0, 0, 0};
+            const Instruction load = image ? Instruction{Op::ImageLoad2D, 4, 0, 0, 1} :
+                                              Instruction{Op::BufferRead32, 4, 0, 0, 0};
+            const bool disjoint = mode == 2 || mode == 6;
+            const bool reduction = mode == 4 || mode == 5;
+            std::vector<Instruction> code{reduction ? atomic(mode == 5) : store};
+            if (mode == 6 || mode == 7)
+                code.push_back({Op::VImm, 2, 0, 0, 9});
+            code.push_back(reduction ? atomic(mode == 5) :
+                           mode == 2 || mode == 3 ? load : store);
+            code.push_back({Op::Halt});
+            std::vector<WorkgroupState> groups;
+            for (Word i = 0; i < 2; ++i) {
+                groups.emplace_back(invocations, 0);
+                auto& wave = groups.back().Waves()[0];
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                for (Word k = 0; k < (image ? 8u : 4u); ++k)
+                    wave.SetScalar(k, bindings[k / 4].descriptor[k % 4]);
+                wave.SetVector(0, 32, disjoint && i ? (image ? 1u : 4u) : 0u);
+                wave.SetVector(1, 32, 0);
+                wave.SetVector(2, 32, 7 + ((mode == 1 || reduction) ? i : 0u));
+            }
+            const auto original = memory;
+            const auto create = [&] {
+                return Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes,
+                                     shared, {}, Batch::SharedMemoryOrder::ProveIndependent);
+            };
+            auto cpu = create(), gpu = create();
+            assert(cpu && gpu);
+            const auto expected = cpu->ExecuteReference(groups, code, 32, 5);
+            const auto actual = gpu->Execute(code, 32, 5, [&](const auto& dispatch, auto program_words,
+                                                              auto packed) {
+                // Proof mode must inspect each instruction independently
+                // of the caller's preferred checkpoint quantum.
+                assert(dispatch.budget == 1);
+                Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+                Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                device.Execute(vm, dispatch);
+                std::copy_n(state.mapped, packed.size(), packed.begin());
+                ++checks;
+                return true;
+            });
+            const bool admitted = mode == 0 || mode == 2 || mode == 4 || mode == 6;
+            assert(bool(expected) == admitted && bool(actual) == admitted);
+            assert(memory == original);
+            if (admitted) {
+                assert(expected->groups == actual->groups &&
+                       expected->shared_resources == actual->shared_resources);
+                const Word first = image ? 2u : 0u;
+                const Word second = image ? 6u : 1u;
+                assert(actual->shared_resources[first] == (mode == 4 ? 30u : mode == 6 ? 9u : 7u));
+                if (disjoint)
+                    assert(actual->shared_resources[second] == (mode == 6 ? 9u : 7u));
+                if (mode == 2)
+                    for (const auto& checkpoint : actual->groups)
+                        assert(checkpoint[Gpu::HeaderWords + Gpu::Vgpr + 4 * Width + 32] == 7);
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -8518,6 +8608,7 @@ int main(int argc, char** argv) {
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGraphicsSynchronizedBatch(device, vm);
     checks += TestSynchronizedSharedVmem(device, vm);
+    checks += TestSynchronizedIndependentVmem(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
