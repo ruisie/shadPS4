@@ -1695,8 +1695,9 @@ private:
             } else if (inst.imm > std::numeric_limits<Word>::max()) {
                 return Status::InvalidProgram;
             }
-            if (capacity != 3 || component >= components ||
-                data.size() != 2 + Mask{lanes} * 3 * components)
+            if (!capacity || capacity > 6u ||
+                capacity == 5 || component >= components ||
+                data.size() != 2 + Mask{lanes} * capacity * components)
                 return Status::MemoryFault;
             if ((wave.vector_defined[inst.a] & active) != active)
                 return Status::UndefinedInput;
@@ -1704,14 +1705,14 @@ private:
                 if (!(active & LaneBit(lane)))
                     continue;
                 const Word address = wave.vgpr[inst.a][lane];
-                if (address % 4 || address / 4 >= 3)
+                if (address % 4 || address / 4 >= capacity)
                     return Status::MemoryFault;
             }
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (active & LaneBit(lane)) {
                     const Word vertex = wave.vgpr[inst.a][lane] / 4;
                     wave.SetVector(inst.dst, lane,
-                                   data[2 + (lane * 3 + vertex) * components + component]);
+                                   data[2 + (lane * capacity + vertex) * components + component]);
                 }
             }
         } else {

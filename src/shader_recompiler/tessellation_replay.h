@@ -86,11 +86,28 @@ struct DomainWave {
 };
 
 struct ReplayPrimitive {
+    static constexpr Word MaxCorners = 6;
     PatchIdentity patch;
     Word ordinal{};
     Word corners{};
     std::array<Word, 3> output_slots{InvalidSlot, InvalidSlot, InvalidSlot};
+    // For adjacency inputs output_slots contains the primary vertices and
+    // adjacency_slots contains the alternating edge vertices.  Keeping the
+    // two arrays separate preserves the existing three-corner ABI for all
+    // ordinary raster primitives.
+    std::array<Word, 3> adjacency_slots{InvalidSlot, InvalidSlot, InvalidSlot};
     Word provoking_slot{};
+
+    Word Slot(Word corner) const {
+        return corner < 3 ? output_slots[corner] : adjacency_slots[corner - 3];
+    }
+
+    void SetSlot(Word corner, Word slot) {
+        if (corner < 3)
+            output_slots[corner] = slot;
+        else
+            adjacency_slots[corner - 3] = slot;
+    }
 };
 
 struct ReuseEvent {

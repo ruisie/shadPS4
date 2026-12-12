@@ -6481,15 +6481,16 @@ uint step_wave(uint w) {
                 if(scalar%256u!=0u)return MEMORY_FAULT;
                 component=scalar/256u;
             }
-            if(capacity!=3u||component>=components||size!=2u+lanes*3u*components)return MEMORY_FAULT;
+            if(capacity==0u||capacity>6u||capacity==5u||component>=components||
+               size!=2u+lanes*capacity*components)return MEMORY_FAULT;
             if(!defined_mask(base,a,exec_mask))return UNDEFINED_INPUT;
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
                 uint address=read_v(base,a,lane);
-                if((address&3u)!=0u||address/4u>=3u)return MEMORY_FAULT;
+                if((address&3u)!=0u||address/4u>=capacity)return MEMORY_FAULT;
             }
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
                 uint vertex=read_v(base,a,lane)/4u;
-                write_v(base,dst,lane,words[start+2u+(lane*3u+vertex)*components+component]);
+                write_v(base,dst,lane,words[start+2u+(lane*capacity+vertex)*components+component]);
             }
         } else {
             bool vertex=(mode&2u)!=0u,cut=(mode&1u)!=0u;

@@ -2619,6 +2619,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
+    const bool adjacency_draw = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineList ||
+                                regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
+                                regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleList ||
+                                regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleStrip;
     const bool rectangle_draw = regs.primitive_type == AmdGpu::PrimitiveType::RectList;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
@@ -2627,6 +2631,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if ((point_draw || line_draw) && (tessellated || geometry || multisampled))
         return false;
     if (rectangle_draw && (tessellated || geometry))
+        return false;
+    if (adjacency_draw && (!geometry || tessellated))
         return false;
     if (point_draw && (regs.reg_array[0xA280] != 0x00080008u ||
                        ((interp_control & 2u) && !point_sprite)))
@@ -2662,6 +2668,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         // triangle topology for vertex assembly and switch coverage to the
         // integer rectangle adapter below.
         draw.topology = R::Topology::TriangleList;
+        break;
+    case AmdGpu::PrimitiveType::AdjLineList:
+        draw.topology = R::Topology::AdjacentLineList;
+        break;
+    case AmdGpu::PrimitiveType::AdjLineStrip:
+        draw.topology = R::Topology::AdjacentLineStrip;
+        break;
+    case AmdGpu::PrimitiveType::AdjTriangleList:
+        draw.topology = R::Topology::AdjacentTriangleList;
+        break;
+    case AmdGpu::PrimitiveType::AdjTriangleStrip:
+        draw.topology = R::Topology::AdjacentTriangleStrip;
         break;
     default:
         return false;
@@ -4085,9 +4103,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!snapshot(capture.Context(HwStage::Geometry), gs, user, geometry_buffers,
                       max_snapshot_bytes))
             return false;
+        const u32 input_corners = adjacency_draw ? R::PrimitiveCorners(draw.topology) : 3u;
         geometry_stage = {gs.code,
                           user,
                           gs_input_mask,
+                          input_corners,
                           gs_output_mask,
                           gs_input_slot,
                           gs_output_slot,

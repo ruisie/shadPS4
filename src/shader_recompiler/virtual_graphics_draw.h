@@ -898,7 +898,34 @@ private:
     mutable Word next_gds_group{1};
 };
 
-enum class Topology { TriangleList, TriangleStrip, TriangleFan, PointList, LineList, LineStrip };
+enum class Topology {
+    TriangleList,
+    TriangleStrip,
+    TriangleFan,
+    PointList,
+    LineList,
+    LineStrip,
+    AdjacentLineList,
+    AdjacentLineStrip,
+    AdjacentTriangleList,
+    AdjacentTriangleStrip,
+};
+
+constexpr Word PrimitiveCorners(Topology topology) {
+    switch (topology) {
+    case Topology::PointList: return 1;
+    case Topology::LineList:
+    case Topology::LineStrip: return 2;
+    case Topology::TriangleList:
+    case Topology::TriangleStrip:
+    case Topology::TriangleFan: return 3;
+    case Topology::AdjacentLineList:
+    case Topology::AdjacentLineStrip: return 4;
+    case Topology::AdjacentTriangleList:
+    case Topology::AdjacentTriangleStrip: return 6;
+    }
+    return 0;
+}
 struct DrawLimits {
     Word vertices = 65536;
     Word primitives = 65536;
@@ -972,7 +999,7 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     if (count > std::numeric_limits<Word>::max() || !input.instance_count ||
         std::uint64_t{input.base_instance} + input.instance_count - 1 >
             std::numeric_limits<Word>::max() ||
-        static_cast<unsigned>(input.topology) > static_cast<unsigned>(Topology::LineStrip) || (input.indices.empty() && input.restart))
+        !PrimitiveCorners(input.topology) || (input.indices.empty() && input.restart))
         return {DrawStatus::InvalidInput, {}, {}};
     TriangleDrawPlan result;
     // Reject huge input streams before walking them, even if all vertices
@@ -980,14 +1007,13 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     if (count && std::uint64_t{count} * input.instance_count >
                      std::uint64_t{limits.primitives} * 3 + limits.vertices)
         return {DrawStatus::CapacityExceeded, {}, {}};
-    const Word corners = input.topology == Topology::PointList ? 1u :
-                         (input.topology == Topology::LineList ||
-                          input.topology == Topology::LineStrip) ? 2u : 3u;
+    const Word corners = PrimitiveCorners(input.topology);
+    const bool adjacent = corners > 3;
     for (Word instance = 0; instance < input.instance_count; ++instance) {
         const Word iid = input.base_instance + instance;
         Tessellation::PatchIdentity identity{input.draw, 0, iid, 0, 0, 0};
         std::unordered_map<Word, Word> slots;
-        std::array<Word, 3> pending{};
+        std::array<Word, Tessellation::ReplayPrimitive::MaxCorners> pending{};
         Word length = 0;
         Word parity = 0;
         for (Word index = 0; index < count; ++index) {
@@ -1013,19 +1039,45 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                 continue;
             if (result.primitives.size() >= limits.primitives)
                 return {DrawStatus::CapacityExceeded, {}, {}};
-            auto ordered = pending;
-            Word provoking = input.last_provoking ? corners - 1 : 0;
-            for (Word unused = corners; unused < 3; ++unused)
-                ordered[unused] = Tessellation::InvalidSlot;
-            if (input.topology == Topology::TriangleStrip && (parity & 1)) {
-                std::swap(ordered[0], ordered[1]);
-                if (!input.last_provoking)
+            std::array<Word, 3> ordered{Tessellation::InvalidSlot,
+                                        Tessellation::InvalidSlot,
+                                        Tessellation::InvalidSlot};
+            std::array<Word, 3> adjacency_slots{Tessellation::InvalidSlot,
+                                                 Tessellation::InvalidSlot,
+                                                 Tessellation::InvalidSlot};
+            Word provoking = input.last_provoking ? std::min<Word>(corners - 1, 2) : 0;
+            if (!adjacent) {
+                for (Word corner = 0; corner < corners; ++corner)
+                    ordered[corner] = pending[corner];
+                if (input.topology == Topology::TriangleStrip && (parity & 1)) {
+                    std::swap(ordered[0], ordered[1]);
+                    if (!input.last_provoking)
+                        provoking = 1;
+                }
+            } else if (input.topology == Topology::AdjacentLineList ||
+                       input.topology == Topology::AdjacentLineStrip) {
+                ordered = {pending[1], pending[2], Tessellation::InvalidSlot};
+                adjacency_slots = {pending[0], pending[3], Tessellation::InvalidSlot};
+                if (input.last_provoking)
                     provoking = 1;
+            } else {
+                ordered = {pending[0], pending[2], pending[4]};
+                adjacency_slots = {pending[1], pending[3], pending[5]};
+                if (parity & 1) {
+                    std::swap(ordered[0], ordered[2]);
+                    if (!input.last_provoking)
+                        provoking = 2;
+                }
             }
-            result.primitives.push_back(
-                {identity, static_cast<Word>(result.primitives.size()), corners, ordered, provoking});
+            result.primitives.push_back({identity,
+                                         static_cast<Word>(result.primitives.size()),
+                                         corners,
+                                         ordered,
+                                         adjacency_slots,
+                                         provoking});
             if (input.topology == Topology::TriangleList || input.topology == Topology::PointList ||
-                input.topology == Topology::LineList) {
+                input.topology == Topology::LineList || input.topology == Topology::AdjacentLineList ||
+                input.topology == Topology::AdjacentTriangleList) {
                 length = 0;
             } else if (input.topology == Topology::LineStrip) {
                 pending[0] = pending[1];
@@ -1034,6 +1086,13 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                 pending[0] = pending[1];
                 pending[1] = pending[2];
                 length = 2;
+                ++parity;
+            } else if (input.topology == Topology::AdjacentLineStrip ||
+                       input.topology == Topology::AdjacentTriangleStrip) {
+                const Word keep = input.topology == Topology::AdjacentLineStrip ? 2u : 4u;
+                for (Word corner = 0; corner < keep; ++corner)
+                    pending[corner] = pending[corner + 2];
+                length = keep;
                 ++parity;
             } else {
                 pending[1] = pending[2];
@@ -1049,7 +1108,7 @@ inline void AppendTriangleDrawPlan(TriangleDrawPlan& batch, const TriangleDrawPl
     batch.vertices.insert(batch.vertices.end(), draw.vertices.begin(), draw.vertices.end());
     for (auto primitive : draw.primitives) {
         for (Word i = 0; i < primitive.corners; ++i) {
-            primitive.output_slots[i] += first_vertex;
+            primitive.SetSlot(i, primitive.Slot(i) + first_vertex);
         }
         batch.primitives.push_back(primitive);
     }
@@ -3940,6 +3999,7 @@ struct GeometryStage {
     std::span<const Virtual::Instruction> code;
     std::span<const Word> user_data;
     Word input_targets{};
+    Word input_corners = 3;
     Word output_targets{};
     Word input_slot{};
     Word output_slot{};
@@ -3962,7 +4022,9 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     const auto fail = [](DrawStatus status) { return GeometryResult{status, {}, {}}; };
     if (strict)
         return fail(DrawStatus::UnverifiedTopology);
-    if (!gs.max_vertices || gs.max_vertices > 256 || gs.input_slot == gs.output_slot ||
+    if (!gs.max_vertices || gs.max_vertices > 256 || !gs.input_corners ||
+        gs.input_corners == 5 || gs.input_corners > Tessellation::ReplayPrimitive::MaxCorners ||
+        gs.input_slot == gs.output_slot ||
         gs.input_slot > Virtual::ScalarRegisters - 4 || gs.input_slot % 4 ||
         gs.output_slot > Virtual::ScalarRegisters - 4 || gs.output_slot % 4 ||
         gs.user_data.size() > Virtual::ScalarRegisters || !gs.resources.Valid() ||
@@ -4004,7 +4066,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             while (lanes > 1 && std::uint64_t{lanes} * gs.max_vertices * stride > 500000)
                 --lanes;
             const auto required =
-                4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
+                4 + std::uint64_t{lanes} * (gs.input_corners * inputs + 1 + gs.max_vertices * stride);
             const auto words = required + gs.resources.storage.size();
             if (words > Gpu::MaxGraphicsSnapshotWords)
                 return fail(DrawStatus::CapacityExceeded);
@@ -4030,7 +4092,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                 bindings.assign(gs.resources.bindings.begin(), gs.resources.bindings.end());
             }
             const Word input_start = static_cast<Word>(storage.size());
-            storage.push_back(3);
+            storage.push_back(gs.input_corners);
             storage.push_back(gs.input_targets);
             WorkgroupState group(lanes, 0);
             auto& wave = group.Waves()[0];
@@ -4038,13 +4100,15 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                 wave.SetScalar(s, gs.user_data[s]);
             for (Word lane = 0; lane < lanes; ++lane) {
                 const auto& primitive = primitives[first + lane];
-                if (primitive.corners != 3)
+                if (primitive.corners != gs.input_corners)
                     return fail(DrawStatus::UnsupportedStage);
-                wave.SetVector(0, lane, 0);
-                wave.SetVector(1, lane, 4);
                 wave.SetVector(2, lane, primitive.ordinal);
-                wave.SetVector(3, lane, 8);
-                for (Word slot : primitive.output_slots) {
+                for (Word corner = 0; corner < gs.input_corners; ++corner) {
+                    const Word address_reg = corner < 2 ? corner : corner + 1;
+                    wave.SetVector(address_reg, lane, 4 * corner);
+                }
+                for (Word corner = 0; corner < gs.input_corners; ++corner) {
+                    const Word slot = primitive.Slot(corner);
                     if (slot >= vertices.size() || vertices[slot].patch != primitive.patch)
                         return fail(DrawStatus::InvalidInput);
                     const auto& vertex = vertices[slot];
@@ -4062,7 +4126,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             }
             bindings.push_back({{},
                                 input_start,
-                                2 + lanes * 3 * inputs,
+                                2 + lanes * gs.input_corners * inputs,
                                 gs.input_slot,
                                 Virtual::ResourceKind::GeometryInput});
             const Word output_start = static_cast<Word>(storage.size());
@@ -4182,7 +4246,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 provoking = 1;
                         }
                         result.primitives.push_back(
-                            {identity, static_cast<Word>(result.primitives.size()), 3, tri, provoking});
+                            {identity, static_cast<Word>(result.primitives.size()), 3, tri, {}, provoking});
                     }
                     if (cut)
                         length = 0;
