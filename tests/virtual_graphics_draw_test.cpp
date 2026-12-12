@@ -398,6 +398,41 @@ static void CheckVertexStorageEffects() {
     assert((guest == std::array<Word,4>{139,20,30,40}));
 }
 
+static void CheckGwsPartitionLeases() {
+    GwsPartitionAllocator pool({8, 8});
+    assert(pool.Valid() && pool.Remaining() == 8);
+    assert(!pool.Reserve({7, 1}) && !pool.Reserve({15, 2}));
+    assert(!pool.Allocate(0) && !pool.Allocate(9));
+    auto a = pool.Reserve({10, 2});
+    auto b = pool.Allocate(2);
+    assert(a && b && a->Partition().base == 10 && b->Partition().base == 8);
+    assert(pool.Remaining() == 4 && !pool.Reserve({9, 2}));
+    auto c = pool.Reserve({13, 1});
+    assert(c && pool.Remaining() == 3 && !pool.Allocate(3));
+    auto moved = std::move(*a);
+    assert(moved && !static_cast<bool>(*a));
+    a.reset(); // moved-from lease cannot release the live range
+    assert(!pool.Reserve({10, 2}));
+    moved.Reset();
+    auto reused = pool.Reserve({10, 2});
+    assert(reused && pool.Remaining() == 3);
+    c.reset();
+    auto tail = pool.Allocate(4);
+    assert(tail && tail->Partition().base == 12 && pool.Remaining() == 0);
+    b.reset();
+    reused.reset();
+    tail.reset();
+    assert(pool.Remaining() == 8);
+
+    GwsPartitionAllocator full;
+    auto entire = full.Allocate(GwsMaxResources);
+    assert(entire && full.Remaining() == 0 && !full.Allocate(1));
+    entire.reset();
+    assert(full.Remaining() == GwsMaxResources);
+    GwsPartitionAllocator invalid({63, 2});
+    assert(!invalid.Valid() && !invalid.Allocate(1));
+}
+
 static void CheckCertifiedDrawTransaction() {
     using Kind = ResourceKind;
     const std::array<Word, 4> descriptor{0x1000, 0, 16, 0};
@@ -500,6 +535,21 @@ static void CheckCertifiedVertexSynchronization() {
     for (const auto& out : result.outputs)
         assert(out.position[0] == 71);
     guest = initial;
+    GwsPartitionAllocator pool({0, 2});
+    auto allocated = contract;
+    allocated.allocator = &pool;
+    stage.synchronized = &allocated;
+    {
+        auto busy = pool.Reserve({0, 1});
+        assert(busy);
+        const auto rejected = R::EvaluateVertexStage(plan, stage, backend);
+        assert(rejected.status == R::DrawStatus::ShaderFailed && guest == initial);
+    }
+    assert(pool.Remaining() == 2);
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::Success);
+    assert(pool.Remaining() == 2 && guest[0] == 71);
+    guest = initial;
+    stage.synchronized = &contract;
     // The vertex stage succeeds and publishes privately, but the late
     // fragment validation fails. The complete draw must undo its VMEM.
     const Instruction fs_code[] = {{Op::Halt}};
@@ -1945,6 +1995,7 @@ int main() {
     CheckDrawWaveSlicePublication();
     CheckCertifiedVertexSynchronization();
     CheckCertifiedDrawTransaction();
+    CheckGwsPartitionLeases();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     namespace Tex = Shader::Virtual::Texture;
