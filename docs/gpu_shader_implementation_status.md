@@ -13,6 +13,7 @@ Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
 
 | Change | Commit | Evidence |
 | --- | --- | --- |
+| Implement virtual GCN logical status reads | `983c3396` | `S_GETREG_B32` now reads SCC, EXECZ, VCCZ and VALID through the same explicit hardware-register field decoder in CPU and Vulkan Wave64 execution. Undefined SCC/VCC state is rejected instead of synthesized. CPU Wave, ABI, Workgroup and both reference SPIR-V variants pass. |
 | Implement virtual GCN floating-point MODE writes | `a63edbe2` | ABI 181 carries a per-wave MODE override. `S_SETREG_B32`, `S_SETREG_IMM32_B32`, and matching `S_GETREG_B32` fields now update/read FP32, FP16, and FP64 precision controls in the CPU and Vulkan Wave64 interpreters, including SDWA/DPP paths. CPU lane, ABI, Workgroup, glslang and SPIR-V validation passed. |
 | Fix virtual-wave FP64 trig GLSL admission and reserved identifiers | `3fff7b9a` | The serial and `COOPERATIVE_WAVE` reference shaders compile with glslang for Vulkan 1.3 and both generated SPIR-V modules pass `spirv-val`. All CMake host-shader variants, including 8/16/32/64/96/128-bit micro- and macro-tiled shaders, also compile and validate. |
 | Lower stack use in the debug virtual-wave test | [433ccb0](https://github.com/ruisie/shadPS4/commit/433ccb03e17a3fa49b1ef705a48bdc47876811a3) | Clang 19 debug repro fails before the change with a 1 MiB stack and passes afterward with 89,568 checks. GCC debug also passes. |
