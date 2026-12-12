@@ -1176,6 +1176,12 @@ struct ReadOnlyBufferSet {
             const auto& b = bindings[i];
             if (!b.image_alias || (b.kind != Kind::ImageLow && b.kind != Kind::ImageWriteLow))
                 continue;
+            if (i + 1 >= bindings.size() ||
+                bindings[i + 1].kind !=
+                    (b.kind == Kind::ImageLow ? Kind::ImageHigh : Kind::ImageWriteHigh) ||
+                bindings[i + 1].first != b.first || bindings[i + 1].count != b.count ||
+                bindings[i + 1].sgpr != b.sgpr + 4)
+                return false;
             const auto key = DrawExactCoherence::Image(b, bindings[i + 1]);
             const auto before = storage.subspan(b.first, b.count);
             const auto after = actual.subspan(b.first, b.count);
@@ -1245,20 +1251,40 @@ struct ReadOnlyBufferSet {
             (resource_updates.data() != storage.data() || resource_updates.size() != storage.size()))
             return false;
         using Kind = Virtual::ResourceKind;
-        for (const auto& b : bindings) {
+        for (std::size_t index = 0; index < bindings.size(); ++index) {
+            const auto& b = bindings[index];
             if ((b.draw_write || b.image_alias || b.kind == Kind::ImageWriteLow ||
                  b.kind == Kind::ImageWriteHigh) &&
                 (resource_updates.data() != storage.data() ||
                  resource_updates.size() != storage.size()))
                 return false;
+            const bool low = b.kind == Kind::ImageLow || b.kind == Kind::ImageWriteLow;
+            const bool high = b.kind == Kind::ImageHigh || b.kind == Kind::ImageWriteHigh;
+            if (low) {
+                if (index + 1 >= bindings.size() ||
+                    bindings[index + 1].kind !=
+                        (b.kind == Kind::ImageLow ? Kind::ImageHigh : Kind::ImageWriteHigh) ||
+                    bindings[index + 1].first != b.first ||
+                    bindings[index + 1].count != b.count ||
+                    bindings[index + 1].sgpr != b.sgpr + 4)
+                    return false;
+            } else if (high) {
+                if (index == 0 ||
+                    bindings[index - 1].kind !=
+                        (b.kind == Kind::ImageHigh ? Kind::ImageLow : Kind::ImageWriteLow) ||
+                    bindings[index - 1].first != b.first ||
+                    bindings[index - 1].count != b.count ||
+                    bindings[index - 1].sgpr + 4 != b.sgpr)
+                    return false;
+            }
             if (b.kind != Kind::ImageWriteLow && b.kind != Kind::ImageWriteHigh)
                 continue;
             const Word header = (storage[b.first] & Virtual::ImageSnapshotLayout::Extended) ? 4 : 2;
             if (b.count < header || (b.kind == Kind::ImageWriteHigh && b.sgpr < 4))
                 return false;
-            const bool low = b.kind == Kind::ImageWriteLow;
-            const Word other_sgpr = low ? b.sgpr + 4 : b.sgpr - 4;
-            const auto other_kind = low ? Kind::ImageWriteHigh : Kind::ImageWriteLow;
+            const bool write_low = b.kind == Kind::ImageWriteLow;
+            const Word other_sgpr = write_low ? b.sgpr + 4 : b.sgpr - 4;
+            const auto other_kind = write_low ? Kind::ImageWriteHigh : Kind::ImageWriteLow;
             if (std::ranges::none_of(bindings, [&](const auto& peer) {
                     return peer.kind == other_kind && peer.sgpr == other_sgpr &&
                            b.first == peer.first && b.count == peer.count;
@@ -1299,7 +1325,7 @@ struct ReadOnlyBufferSet {
         for (const auto& binding : bindings) {
             if (!writable(binding) && !draw_write(binding))
                 continue;
-            if ((!binding.draw_write && binding.count < 2) ||
+            if ((!binding.draw_write && binding.count < 2) || count > output.size() ||
                 (writable(binding) && binding.count > output.size() - count))
                 return false;
             if (binding.kind == Virtual::ResourceKind::DrawBufferTrace) {
