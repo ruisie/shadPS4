@@ -587,6 +587,29 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             return CompileResult{CompileStatus::UnsupportedOperand, pcs[index], {}};
         };
         Instruction op{};
+        if (a.dpp && inst.encoding == Gcn::InstEncoding::VOPC) {
+            const auto integer = Gcn::DecodeIntegerCompare32(inst.opcode);
+            const auto floating = Gcn::DecodeFloatCompare(inst.opcode);
+            if ((!integer && (!floating || floating->wide || !fp32_mode || *fp32_mode > 15)) ||
+                !Gcn::ValidDppCompareOperands(inst, floating.has_value()) ||
+                !ValidDppControl(a.dpp->raw_control))
+                return bad();
+            auto x = a, y = b;
+            x.dpp.reset();
+            y.dpp.reset();
+            const Word modifiers = (TakeFloatSignModifier(y) << 2) | TakeFloatSignModifier(x);
+            const Word selectors = DppCompareFlag | a.dpp->raw_control |
+                                   (modifiers << DppCompareModifiersShift);
+            const auto control = integer
+                ? CompareControl(integer->predicate, integer->is_signed, integer->update_exec,
+                                 OperandKind::Vector, OperandKind::Vector)
+                : CompareControl(floating->predicate, false, floating->update_exec,
+                                 OperandKind::Vector, OperandKind::Vector) |
+                      (Mask{*fp32_mode} << 12);
+            result.code.push_back({integer ? Op::VectorCompare : Op::FloatCompare, 0, a.code,
+                                   b.code, control | (Mask{selectors} << 32)});
+            continue;
+        }
         if (const auto cmp = Gcn::DecodeIntegerCompare16(inst.opcode); cmp) {
             const auto& mask_dst = inst.dst[1];
             auto x=a,y=b;

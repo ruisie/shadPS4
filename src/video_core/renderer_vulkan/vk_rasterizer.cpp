@@ -4836,7 +4836,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
              inst.op == V::Op::Float64Divide)) {
             return true;
         }
-        return inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
+        return V::IsDppCompare(inst) || inst.op == V::Op::ReadLane || inst.op == V::Op::ReadFirstLane ||
                inst.op == V::Op::WriteLane || inst.op == V::Op::Swizzle ||
                inst.op == V::Op::DppAlu || inst.op == V::Op::SdwaAlu ||
                inst.op == V::Op::LdsAtomicAdd32 || inst.op == V::Op::LdsRead32 ||

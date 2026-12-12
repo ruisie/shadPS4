@@ -2578,6 +2578,11 @@ uint sdwa_read(uint value, uint sel, bool sext);
 uint fp16_flush(uint value, bool keep_denormals);
 uint modifier_input(uint x, uint m);
 const uint FLOAT16_COMPARE = 1u << 16u;
+const uint DPP_COMPARE = 1u << 9u;
+const uint DPP_COMPARE_CONTROL_MASK = 511u;
+const uint DPP_COMPARE_MODIFIERS_SHIFT = 10u;
+bool valid_dpp(uint control);
+uint dpp_source(uint control, uint lane);
 
 uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uint b, uvec2 imm) {
     bool fp_compare=op==FLOAT_COMPARE;
@@ -2587,12 +2592,18 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool compare = fp_compare || op == S_COMPARE || op == V_COMPARE;
     uint f = imm.x & 255u, ka = (imm.x >> 8u) & 3u, kb = (imm.x >> 10u) & 3u;
     bool quad_mask = op == S_ALU && (f == ALU_WHOLE_QUAD_MASK || f == ALU_QUAD_MASK);
-    bool sdwa_compare = imm.y != 0u && op != FLOAT_ALU;
-    bool invalid_selectors = fp_compare ? fp16_compare || (imm.y & ~15u) != 256u
-                            : op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
+    bool dpp_compare = (op == V_COMPARE || fp_compare) && (imm.y & DPP_COMPARE) != 0u;
+    bool sdwa_compare = imm.y != 0u && op != FLOAT_ALU && !dpp_compare;
+    uint dpp_control = imm.y & DPP_COMPARE_CONTROL_MASK;
+    uint compare_modifiers = dpp_compare ? imm.y >> DPP_COMPARE_MODIFIERS_SHIFT : imm.y;
+    bool invalid_selectors = fp_compare ? fp16_compare ||
+                            (!dpp_compare && (imm.y & ~15u) != 256u)
+                            : dpp_compare ? false : op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
                                   ((imm.y >> 3u) & 7u) > 6u;
     if ((imm.x & ~(fp16_compare ? FLOAT16_COMPARE : 0u)) >= (floating ? 65536u : 4096u) ||
         (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
+        (dpp_compare && (fp16_compare || dst != 0u || !valid_dpp(dpp_control) ||
+                         ka != 2u || kb != 2u || compare_modifiers > (fp_compare ? 15u : 0u))) ||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
         (floating ? f > (fp_compare ? 31u : FP_PACK_SNORM16)
@@ -2611,7 +2622,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     }
     bool needs_flag = !floating && !compare && (f == 4u || f == 5u || f == 22u);
     if ((!vector || !empty_mask(mask)) &&
-        (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
+        ((!dpp_compare && !defined_operand(base,ka,a,mask)) || !defined_operand(base,kb,b,mask) ||
          (needs_flag && (vector ? words[base + VCC_DEFINED] != 3u :
                                   words[base + SCC_DEFINED] == 0u)))) return UNDEFINED_INPUT;
     if (!vector) {
@@ -2635,13 +2646,19 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         for(uint lane=0u;lane<64u;++lane) {
             if(!lane_set(mask,lane))continue;
             uint x = read_operand(base, ka, a, lane, mask);
+            if (dpp_compare) {
+                uint source = dpp_source(dpp_control, lane);
+                if (source >= 64u || !lane_set(mask, source)) x = 0u;
+                else if (!lane_set(get_mask(base + VGPR_DEFINED + a * 2u), source)) return UNDEFINED_INPUT;
+                else x = read_v(base, a, source);
+            }
             uint y = read_operand(base, kb, b, lane, mask);
             if (fp16_compare) {
                 x = fp16_to_fp32(fp16_flush(x & 65535u, (mode & 4u) != 0u));
                 y = fp16_to_fp32(fp16_flush(y & 65535u, (mode & 4u) != 0u));
             } else {
-                x = fp_flush(modifier_input(x, imm.y & 3u), mode);
-                y = fp_flush(modifier_input(y, (imm.y >> 2u) & 3u), mode);
+                x = fp_flush(modifier_input(x, compare_modifiers & 3u), mode);
+                y = fp_flush(modifier_input(y, (compare_modifiers >> 2u) & 3u), mode);
             }
             uint relation;
             if((x&0x7fffffffu)>0x7f800000u||(y&0x7fffffffu)>0x7f800000u)relation=8u;
@@ -2688,6 +2705,12 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         uint lhs = read_operand(base,ka,a,lane,mask), rhs = read_operand(base,kb,b,lane,mask);
         bool bit = false;
         if (compare) {
+            if (dpp_compare) {
+                uint source = dpp_source(dpp_control, lane);
+                if (source >= 64u || !lane_set(mask, source)) lhs = 0u;
+                else if (!lane_set(get_mask(base + VGPR_DEFINED + a * 2u), source)) return UNDEFINED_INPUT;
+                else lhs = read_v(base, a, source);
+            }
             if (sdwa_compare) {
                 lhs = sdwa_read(lhs, imm.y & 7u, (imm.y & 64u) != 0u);
                 rhs = sdwa_read(rhs, (imm.y >> 3u) & 7u, (imm.y & 128u) != 0u);

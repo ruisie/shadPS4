@@ -30,6 +30,9 @@ constexpr unsigned InterpComponents = 32 * 4;
 constexpr Word ExportDoneBit = 1;
 constexpr Word ExportValidMaskBit = 2;
 constexpr Word SdwaCompareFlag = 1u << 8;
+constexpr Word DppCompareFlag = 1u << 9;
+constexpr Word DppCompareControlMask = 511u;
+constexpr Word DppCompareModifiersShift = 10u;
 constexpr Word Float16CompareFlag = 1u << 16;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
@@ -1260,6 +1263,11 @@ struct Instruction {
     Mask imm{};
 };
 
+constexpr bool IsDppCompare(const Instruction& inst) {
+    return (inst.op == Op::FloatCompare || inst.op == Op::VectorCompare) &&
+           ((inst.imm >> 32) & DppCompareFlag);
+}
+
 constexpr bool IsVectorInstruction(const Instruction& inst) {
     switch (inst.op) {
     case Op::VImm:
@@ -2225,15 +2233,23 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const auto ka = static_cast<OperandKind>((i.imm >> 8) & 3);
         const auto kb = static_cast<OperandKind>((i.imm >> 10) & 3);
         const Word selectors = static_cast<Word>(i.imm >> 32);
-        const bool sdwa_compare = selectors != 0 && i.op != Op::FloatAlu;
+        const bool dpp_compare = (i.op == Op::VectorCompare || fp_compare) &&
+                                 (selectors & DppCompareFlag);
+        const bool sdwa_compare = selectors != 0 && i.op != Op::FloatAlu && !dpp_compare;
+        const Word dpp_control = selectors & DppCompareControlMask;
+        const Word compare_modifiers = dpp_compare ? selectors >> DppCompareModifiersShift
+                                                   : selectors;
         const bool invalid_selectors =
-            fp_compare ? fp16_compare || (selectors & ~15u) != SdwaCompareFlag
-                       : i.op != Op::VectorCompare || (selectors >> 8) != 1u ||
+            fp_compare ? fp16_compare || (!dpp_compare && (selectors & ~15u) != SdwaCompareFlag)
+                       : dpp_compare ? false : i.op != Op::VectorCompare || (selectors >> 8) != 1u ||
                              (selectors & 7u) > 6 || ((selectors >> 3) & 7u) > 6;
         if ((static_cast<Word>(i.imm) & ~(fp16_compare ? Float16CompareFlag : 0u)) >=
                 (floating ? 65536u : 4096u) ||
             (i.op == Op::FloatAlu &&
              !Float32::ValidModifiers(static_cast<Float32::Function>(i.imm & 255u), selectors)) ||
+            (dpp_compare && (fp16_compare || i.dst != 0 || !ValidDppControl(dpp_control) ||
+                             ka != OperandKind::Vector || kb != OperandKind::Vector ||
+                             compare_modifiers > (fp_compare ? 15u : 0u))) ||
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
@@ -2284,6 +2300,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             }
             return 0;
         };
+        const auto compare_lhs = [&](Word lane) -> std::optional<Word> {
+            if (!dpp_compare)
+                return read(ka, i.a, lane);
+            const Word source = DppSource(dpp_control, lane);
+            if (source >= Width || !(active & LaneBit(source)))
+                return 0u;
+            if (!vd(i.a, LaneBit(source)))
+                return std::nullopt;
+            return s.vgpr[i.a][source];
+        };
         if (i.op == Op::ScalarAlu && function == AluFunction::ConditionalMove) {
             if (kb != OperandKind::Immediate || i.b)
                 return Status::InvalidProgram;
@@ -2300,7 +2326,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                                 (function == AluFunction::AddC || function == AluFunction::SubB ||
                                  function == AluFunction::Select);
         if ((!vector || active) &&
-            (!defined(ka, i.a, active) || !defined(kb, i.b, active) ||
+            ((!dpp_compare && !defined(ka, i.a, active)) || !defined(kb, i.b, active) ||
              (needs_flag && (vector ? s.vcc_defined != 3 : !s.scc_defined)))) {
             return Status::UndefinedInput;
         }
@@ -2329,8 +2355,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             for (Word lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                const Word a = input(read(ka, i.a, lane), selectors & 3u);
-                const Word b = input(read(kb, i.b, lane), (selectors >> 2) & 3u);
+                const auto lhs = compare_lhs(lane);
+                if (!lhs)
+                    return Status::UndefinedInput;
+                const Word a = input(*lhs, compare_modifiers & 3u);
+                const Word b = input(read(kb, i.b, lane), (compare_modifiers >> 2) & 3u);
                 const auto nan = [](Word x) { return (x & 0x7fffffffu) > 0x7f800000u; };
                 Word relation;
                 if (nan(a) || nan(b))
@@ -2385,9 +2414,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         for (unsigned lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const auto a = read(ka, i.a, lane), b = read(kb, i.b, lane);
+            const auto a = read(ka, i.a, lane);
+            const auto b = read(kb, i.b, lane);
             if (compare) {
-                const Word lhs = sdwa_compare ? SdwaRead(a, selectors & 7u, selectors & 64u) : a;
+                const auto a = compare_lhs(lane);
+                if (!a)
+                    return Status::UndefinedInput;
+                const Word lhs = sdwa_compare ? SdwaRead(*a, selectors & 7u, selectors & 64u) : *a;
                 const Word rhs =
                     sdwa_compare ? SdwaRead(b, (selectors >> 3) & 7u, selectors & 128u) : b;
                 if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, lhs, rhs))

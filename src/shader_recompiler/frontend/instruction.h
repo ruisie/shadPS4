@@ -409,4 +409,17 @@ struct GcnInst {
     bool IsCmpx() const;
 };
 
+inline bool ValidDppCompareOperands(const GcnInst& inst, bool floating) {
+    const auto& dpp = inst.src[0].dpp;
+    if (inst.encoding != InstEncoding::VOPC || inst.dst[1].field != OperandField::VccLo ||
+        !dpp || !dpp->bc || dpp->row_mask != 15 || dpp->bank_mask != 15 || dpp->fetch_inactive)
+        return false;
+    const auto valid_source = [floating](const InstOperand& operand) {
+        const auto& mod = operand.input_modifier;
+        return operand.field == OperandField::VectorGPR && operand.code <= 255 &&
+               !mod.sext && !mod.neg_hi && (floating || (!mod.abs && !mod.neg));
+    };
+    return valid_source(inst.src[0]) && valid_source(inst.src[1]);
+}
+
 } // namespace Shader::Gcn
