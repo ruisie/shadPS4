@@ -462,6 +462,12 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = liverpool->regs;
+    // Vulkan has no line-loop topology.  Route it through the virtual
+    // primitive assembler, which emits the closing segment explicitly.
+    if (regs.primitive_type == AmdGpu::PrimitiveType::LineLoop) {
+        requires_virtual_execution = true;
+        return false;
+    }
     auto& key = graphics_key;
 
     const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
