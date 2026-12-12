@@ -1099,12 +1099,18 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                         provoking = 2;
                 }
             }
-            result.primitives.push_back({identity,
-                                         static_cast<Word>(result.primitives.size()),
-                                         corners,
-                                         ordered,
-                                         adjacency_slots,
-                                         provoking});
+            // Quads have already been split into two ordinary triangles
+            // above.  Do not append the original four-corner primitive as
+            // well: the fragment replay contract consumes only triangles
+            // after vertex evaluation and would reject the duplicate.
+            if (!quad) {
+                result.primitives.push_back({identity,
+                                             static_cast<Word>(result.primitives.size()),
+                                             corners,
+                                             ordered,
+                                             adjacency_slots,
+                                             provoking});
+            }
             if (input.topology == Topology::TriangleList || input.topology == Topology::PointList ||
                 input.topology == Topology::LineList || input.topology == Topology::AdjacentLineList ||
                 input.topology == Topology::AdjacentTriangleList ||
