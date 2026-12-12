@@ -2273,7 +2273,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         regs.mode_control.line_stripple_enable || cc.clip_disable || cc.user_clip_plane_enable ||
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
-        pc.NeedsBias() || pc.enable_window_offset || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
+        pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
         out.clip_distance_enable || out.cull_distance_enable || out.vs_out_misc_enable ||
         out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable || out.use_vtx_point_size ||
         out.use_vtx_edge_flag || out.use_vtx_render_target_idx || out.use_vtx_viewport_idx ||
@@ -4626,10 +4626,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
     }
     const auto& v = regs.viewports[0];
+    // VTX_WINDOW_OFFSET_ENABLE applies the signed window offset after the
+    // viewport transform.  The replay operates in pixel/subpixel space, so
+    // carry the same offset into its viewport instead of rejecting the draw.
+    const double window_x = pc.enable_window_offset ? regs.window_offset.window_x_offset : 0.0;
+    const double window_y = pc.enable_window_offset ? regs.window_offset.window_y_offset : 0.0;
     const R::Viewport viewport{
         vp.xscale_enable ? v.xscale : 1.f,   vp.yscale_enable ? v.yscale : 1.f,
-        vp.zscale_enable ? v.zscale : 1.f,   vp.xoffset_enable ? v.xoffset : 0.f,
-        vp.yoffset_enable ? v.yoffset : 0.f, vp.zoffset_enable ? v.zoffset : 0.f};
+        vp.zscale_enable ? v.zscale : 1.f,
+        (vp.xoffset_enable ? v.xoffset : 0.f) + window_x,
+        (vp.yoffset_enable ? v.yoffset : 0.f) + window_y,
+        vp.zoffset_enable ? v.zoffset : 0.f};
     const R::ClipOptions clip{
         cc.clip_space == AmdGpu::ClipSpace::MinusWToW ? R::ClipDepth::NegativeOneToOne
                                                       : R::ClipDepth::ZeroToOne,
@@ -7234,11 +7241,9 @@ void Rasterizer::UpdateViewportScissorState() const {
     boost::container::static_vector<vk::Viewport, AmdGpu::NUM_VIEWPORTS> viewports;
     boost::container::static_vector<vk::Rect2D, AmdGpu::NUM_VIEWPORTS> scissors;
 
-    if (regs.polygon_control.enable_window_offset &&
-        (regs.window_offset.window_x_offset != 0 || regs.window_offset.window_y_offset != 0)) {
-        LOG_ERROR(Render_Vulkan,
-                  "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.");
-    }
+    const bool window_offset_enable = regs.polygon_control.enable_window_offset;
+    const float window_x_offset = window_offset_enable ? regs.window_offset.window_x_offset : 0.f;
+    const float window_y_offset = window_offset_enable ? regs.window_offset.window_y_offset : 0.f;
 
     const auto& vp_ctl = regs.viewport_control;
     for (u32 i = 0; i < AmdGpu::NUM_VIEWPORTS; i++) {
@@ -7285,8 +7290,8 @@ void Rasterizer::UpdateViewportScissorState() const {
             const auto yoffset = vp_ctl.yoffset_enable ? vp.yoffset : 0.f;
             const auto yscale = vp_ctl.yscale_enable ? vp.yscale : 1.f;
 
-            viewport.x = xoffset - xscale;
-            viewport.y = yoffset - yscale;
+            viewport.x = xoffset - xscale + window_x_offset;
+            viewport.y = yoffset - yscale + window_y_offset;
             viewport.width = xscale * 2.0f;
             viewport.height = yscale * 2.0f;
         }
