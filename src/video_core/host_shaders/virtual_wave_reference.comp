@@ -72,7 +72,7 @@ const uint FLOAT64_TRIG_PREOP = 96u;
 const uint SET_HALT = 97u;
 const uint SET_VSKIP = 98u;
 const uint SET_KILL = 99u;
-const uint FORK = 100u, JOIN = 101u;
+const uint FORK = 100u, JOIN = 101u, FORK_GLOBAL = 102u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -5257,15 +5257,54 @@ uint step_wave(uint w) {
             return INVALID;
         words[base + KILLED] = imm.x;
         break;
-    case FORK: {
-        if (dst != 0u || (a & 1u) != 0u || a >= 127u || imm.x >= params.instructions ||
-            imm.y != 0u || words[base + CSP] >= 32u)
+    case FORK:
+    case FORK_GLOBAL: {
+        bool global = op == FORK_GLOBAL;
+        if (dst != 0u || (a & 1u) != 0u || a >= 127u || imm.y != 0u ||
+            words[base + CSP] >= 32u ||
+            (!global && (b != 0u || imm.x >= params.instructions)) ||
+            (global && ((b & 1u) != 0u || b >= 127u || imm.x == 0u ||
+                        imm.x > params.instructions || pc >= imm.x ||
+                        params.instructions - imm.x != imm.x)))
             return INVALID;
-        if (!s_defined(base, a) || !s_defined(base, a + 1u)) return UNDEFINED_INPUT;
+        if (!s_defined(base, a) || !s_defined(base, a + 1u) ||
+            (global && (!s_defined(base, b) || !s_defined(base, b + 1u))))
+            return UNDEFINED_INPUT;
+        uint branch_target = imm.x;
+        if (global) {
+            uvec2 address = get_mask(base + SGPR + b);
+            if ((address.x & 3u) != 0u) return MEMORY_FAULT;
+            uint lo = imm.x, hi = params.instructions;
+            while (lo < hi) {
+                uint mid = lo + (hi - lo) / 2u;
+                uint entry = mid * 6u;
+                uvec2 candidate = uvec2(code[entry + 4u], code[entry + 5u]);
+                if (code[entry] != GUEST_PC_ENTRY || code[entry + 1u] != mid - imm.x ||
+                    code[entry + 2u] != 0u || code[entry + 3u] != 0u ||
+                    (candidate.x & 3u) != 0u)
+                    return INVALID;
+                if (candidate.y < address.y ||
+                    (candidate.y == address.y && candidate.x < address.x))
+                    lo = mid + 1u;
+                else
+                    hi = mid;
+            }
+            if (lo == params.instructions)
+                return MEMORY_FAULT;
+            uint entry = lo * 6u;
+            uvec2 candidate = uvec2(code[entry + 4u], code[entry + 5u]);
+            if (code[entry] != GUEST_PC_ENTRY || code[entry + 1u] != lo - imm.x ||
+                code[entry + 2u] != 0u || code[entry + 3u] != 0u ||
+                code[entry + 1u] >= imm.x || code[entry + 1u] >= params.instructions ||
+                code[code[entry + 1u] * 6u] == GUEST_PC_ENTRY)
+                return INVALID;
+            if (any(notEqual(candidate, address))) return MEMORY_FAULT;
+            branch_target = code[entry + 1u];
+        }
         uvec2 pass = get_mask(base + SGPR + a) & exec_mask;
         uvec2 fail = (~pass) & exec_mask;
         if (all(equal(pass, exec_mask))) {
-            words[base + PC] = imm.x;
+            words[base + PC] = branch_target;
             return ADVANCED;
         }
         if (all(equal(fail, exec_mask))) {
@@ -5275,7 +5314,7 @@ uint step_wave(uint w) {
         uint stack = words[base + CSP] * 4u;
         if (bitCount(fail.x) + bitCount(fail.y) < bitCount(pass.x) + bitCount(pass.y)) {
             put_mask(base + EXEC, fail);
-            write_s(base, stack, imm.x);
+            write_s(base, stack, branch_target);
             write_s(base, stack + 1u, pass.x);
             write_s(base, stack + 2u, pass.y);
             write_s(base, stack + 3u, 0u);
@@ -5288,7 +5327,7 @@ uint step_wave(uint w) {
             write_s(base, stack + 2u, fail.y);
             write_s(base, stack + 3u, 0u);
             words[base + CSP]++;
-            words[base + PC] = imm.x;
+            words[base + PC] = branch_target;
         }
         return ADVANCED;
     }
@@ -7324,7 +7363,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 179u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 180u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

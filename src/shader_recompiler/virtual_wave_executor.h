@@ -193,6 +193,7 @@ enum class Op : std::uint8_t {
     SetKill,
     Fork,
     Join,
+    ForkGlobal,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -325,7 +326,7 @@ inline constexpr Word BufferTransferSubword = 1u << 16;
 inline constexpr Word BufferTransferSigned = 1u << 17;
 
 constexpr bool HasDynamicBranch(Op op) {
-    return op == Op::ScalarIndirectPc || op == Op::Join;
+    return op == Op::ScalarIndirectPc || op == Op::Join || op == Op::ForkGlobal;
 }
 
 constexpr bool HasBranchTarget(Op op) {
@@ -1312,22 +1313,53 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::InvalidProgram;
         s.killed = i.imm != 0;
         return next();
-    case Op::Fork: {
-        if (i.dst || (i.a & 1u) || i.a >= ScalarRegisters - 1 || i.imm >= code.size() ||
+    case Op::Fork:
+    case Op::ForkGlobal: {
+        const bool global = i.op == Op::ForkGlobal;
+        if (i.dst || (i.a & 1u) || i.a >= ScalarRegisters - 1 ||
+            (global ? ((i.b & 1u) || i.b >= ScalarRegisters - 1 || i.imm == 0 ||
+                       i.imm > code.size() || s.pc >= i.imm || Mask{i.imm} * 2 != code.size())
+                    : i.imm >= code.size()) ||
             s.csp >= ScalarRegisters / 4)
             return Status::InvalidProgram;
-        if (!s.scalar_defined[i.a] || !s.scalar_defined[i.a + 1])
+        if (!s.scalar_defined[i.a] || !s.scalar_defined[i.a + 1] ||
+            (global && (!s.scalar_defined[i.b] || !s.scalar_defined[i.b + 1])))
             return Status::UndefinedInput;
+        Word branch_target = static_cast<Word>(i.imm);
+        if (global) {
+            const Mask address = Mask{s.sgpr[i.b]} | (Mask{s.sgpr[i.b + 1]} << 32);
+            if (address & 3u)
+                return Status::MemoryFault;
+            std::size_t lo = i.imm, hi = code.size();
+            while (lo < hi) {
+                const auto mid = lo + (hi - lo) / 2;
+                const auto& entry = code[mid];
+                if (entry.op != Op::GuestPcEntry || entry.a || entry.b ||
+                    entry.dst != mid - i.imm || (entry.imm & 3u))
+                    return Status::InvalidProgram;
+                if (entry.imm < address)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == code.size() || code[lo].imm != address)
+                return Status::MemoryFault;
+            const auto& entry = code[lo];
+            if (entry.op != Op::GuestPcEntry || entry.dst != lo - i.imm || entry.dst >= i.imm ||
+                code[entry.dst].op == Op::GuestPcEntry)
+                return Status::InvalidProgram;
+            branch_target = entry.dst;
+        }
         const Mask pass = (Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)) & active;
         const Mask fail = ~pass & active;
         const unsigned stack = s.csp * 4;
         if (pass == active)
-            return target();
+            return s.pc = branch_target, Status::Advanced;
         if (fail == active)
             return next();
         if (std::popcount(fail) < std::popcount(pass)) {
             s.exec = fail;
-            s.sgpr[stack] = static_cast<Word>(i.imm);
+            s.sgpr[stack] = branch_target;
             s.sgpr[stack + 1] = static_cast<Word>(pass);
             s.sgpr[stack + 2] = static_cast<Word>(pass >> 32);
             s.sgpr[stack + 3] = 0;
@@ -1344,7 +1376,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.scalar_defined[stack] = s.scalar_defined[stack + 1] =
             s.scalar_defined[stack + 2] = s.scalar_defined[stack + 3] = true;
         ++s.csp;
-        return target();
+        s.pc = branch_target;
+        return Status::Advanced;
     }
     case Op::Join:
         if (i.dst || i.b || i.imm || i.a >= ScalarRegisters)

@@ -565,7 +565,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         return {CompileStatus::InvalidProgram, 0, {}};
     const bool indirect_pc = std::ranges::any_of(source, [&](const auto& inst) {
         return inst.opcode == Opcode::S_SETPC_B64 ||
-               (inst.opcode == Opcode::S_SWAPPC_B64 && !fetch);
+               (inst.opcode == Opcode::S_SWAPPC_B64 && !fetch) ||
+               inst.opcode == Opcode::S_CBRANCH_G_FORK;
     });
     if (indirect_pc && (!guest_base || fetch || source.size() > 4096))
         return {CompileStatus::UnsupportedOperand, 0, {}};
@@ -1019,6 +1020,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::Fork, 0, a.code, 0, static_cast<Mask>(found - pcs.begin())};
             break;
         }
+        case Opcode::S_CBRANCH_G_FORK:
+            if (!Pair(a) || !Pair(b) || source.size() > std::numeric_limits<Word>::max())
+                return bad();
+            op = {Op::ForkGlobal, 0, a.code, b.code, static_cast<Mask>(source.size())};
+            break;
         case Opcode::S_CBRANCH_JOIN:
             if (!Scalar(a))
                 return bad();
