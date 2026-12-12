@@ -1021,6 +1021,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::ScalarMemtime, dst.code, 0, 0, 0};
             break;
+        case Opcode::S_DCACHE_INV:
+            if (inst.encoding != Gcn::InstEncoding::SMRD)
+                return bad();
+            op.op = Op::DeviceMemoryBarrier;
+            break;
         case Opcode::S_SETPC_B64:
             if (!indirect_pc || !Pair(a))
                 return bad();
@@ -3539,6 +3544,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (store ? BufferTransferStore : 0u) | (is_signed ? BufferTransferSigned : 0u)};
             break;
         }
+        case Opcode::BUFFER_WBINVL1_SC:
+        case Opcode::BUFFER_WBINVL1:
+            if (inst.encoding != Gcn::InstEncoding::MUBUF)
+                return bad();
+            op.op = Op::DeviceMemoryBarrier;
+            break;
         case Opcode::BUFFER_LOAD_DWORDX2:
         case Opcode::BUFFER_LOAD_DWORDX3:
         case Opcode::BUFFER_LOAD_DWORDX4:

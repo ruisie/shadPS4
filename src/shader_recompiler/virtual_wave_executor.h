@@ -165,6 +165,7 @@ enum class Op : std::uint8_t {
     FloatClass,
     BufferAtomic64,
     ScalarMemoryRead,
+    DeviceMemoryBarrier,
     Float16Alu,
     GdsAccess32,
     GdsAccess64,
@@ -1198,6 +1199,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::UndefinedInput;
         s.SetScalar(i.dst, static_cast<Word>(s.memtime));
         s.SetScalar(i.dst + 1, static_cast<Word>(s.memtime >> 32));
+        return next();
+    case Op::DeviceMemoryBarrier:
+        if (i.dst || i.a || i.b || i.imm)
+            return Status::InvalidProgram;
         return next();
     case Op::ScalarIndirectPc: {
         const bool link = i.dst != NoPcLink;
