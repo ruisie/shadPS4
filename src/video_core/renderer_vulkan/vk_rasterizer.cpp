@@ -522,7 +522,10 @@ struct VirtualFmaskImage {
             (!array && (layers != 1 || sharp.base_array || sharp.last_array)))
             return std::nullopt;
         const auto format = AmdGpu::FmaskFormat::FromDataFormat(sharp.GetDataFmt());
-        if (!format || format->coverage < 8)
+        // All PS4 FMASK encodings use a power-of-two coverage count from 2
+        // through 16.  The packed snapshot reserves two dwords, so lower
+        // coverage formats simply leave the unused nibbles at zero.
+        if (!format || format->coverage < 2)
             return std::nullopt;
         const Shader::Fragment::EqaaMapEncoding encoding{format->coverage, format->fragments,
                                                          format->EntryBits()};
