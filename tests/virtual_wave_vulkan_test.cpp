@@ -5984,6 +5984,161 @@ static unsigned TestSynchronizedDistinctPrograms(Device& device, Vulkan::Virtual
     return checks;
 }
 
+static unsigned TestCertifiedGraphicsVmemFences(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    using Batch = R::DrawSynchronizedBatch;
+    using Fence = Batch::MemoryFence;
+    using Kind = Batch::FenceKind;
+    unsigned checks = 0;
+    const auto run = [&](const auto& dispatch, auto program_words, auto packed) {
+        Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+        Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        device.Execute(vm, dispatch);
+        std::copy_n(state.mapped, packed.size(), packed.begin());
+        ++checks;
+        return true;
+    };
+    for (bool image : {false, true}) {
+        for (Word mode = 0; mode < 7; ++mode) {
+            std::vector<Word> memory(image ? 18u : 4u);
+            if (image)
+                memory[0] = memory[1] = 2;
+            std::vector<Gpu::RawBinding> bindings;
+            if (image) {
+                bindings.push_back({{1, (4u << 20) | (4u << 26), 3, 4},
+                                    0, 18, 0, ResourceKind::ImageWriteLow});
+                bindings.push_back({{5, 6, 7, 8}, 0, 18, 4, ResourceKind::ImageWriteHigh});
+            } else {
+                bindings.push_back({{0x1000, 0, 16, 0}, 0, 4, 0,
+                                    ResourceKind::Buffer, false, true});
+            }
+            const R::ReadOnlyBufferSet shared{bindings, memory, memory};
+            const Instruction store = image ? Instruction{Op::ImageStore2D, 2, 0, 0, 1} :
+                                               Instruction{Op::BufferWrite32, 2, 0, 0, 0};
+            const Instruction load = image ? Instruction{Op::ImageLoad2D, 4, 0, 0, 1} :
+                                              Instruction{Op::BufferRead32, 4, 0, 0, 0};
+            const Word add = EncodeBufferImageAtomic(AtomicFunction::Add);
+            const Instruction returning = image ? Instruction{Op::ImageAtomic2D, 2, 0, 0, add | 16u} :
+                                                  Instruction{Op::BufferAtomic32, 2, 0, 0, (add << 13) | (1u << 17)};
+            std::vector<WorkgroupState> groups;
+            for (Word i = 0; i < 2; ++i) {
+                groups.emplace_back(64, 0);
+                auto& wave = groups.back().Waves()[0];
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                wave.m0 = 0;
+                for (Word k = 0; k < (image ? 8u : 4u); ++k)
+                    wave.SetScalar(k, bindings[k / 4].descriptor[k % 4]);
+                wave.SetVector(0, 32, 0);
+                wave.SetVector(1, 32, 0);
+                wave.SetVector(2, 32, i ? 5 : 71);
+                wave.SetVector(3, 32, mode < 3 ? 1 : 0);
+            }
+            std::vector<Instruction> producer{
+                {Op::Gws, 0, 3, 0, GwsControl(GwsFunction::Init, 0)}, store};
+            std::vector<Instruction> consumer;
+            std::vector<Fence> fences;
+            if (mode < 3) {
+                const Instruction rendezvous{Op::Gws, 0, 3, 0,
+                    GwsControl(GwsFunction::Barrier, 0, true)};
+                producer.push_back(rendezvous);
+                consumer.push_back(rendezvous);
+                consumer.push_back(load);
+                if (mode != 1)
+                    fences.push_back({0, 2, Kind::Dispatch});
+                if (mode == 0)
+                    fences.push_back({1, 0, Kind::Dispatch});
+            } else {
+                producer.push_back({Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Signal, 0, true)});
+                if (mode == 5) {
+                    // A release must not transfer accesses issued later.
+                    producer.push_back({Op::VImm, 2, 0, 0, 99});
+                    producer.push_back(store);
+                    consumer.resize(6, Instruction{Op::VImm, 6, 0, 0, 0});
+                }
+                const Word acquire_pc = static_cast<Word>(consumer.size());
+                consumer.push_back({Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Acquire, 0)});
+                consumer.push_back(mode == 6 ? returning : load);
+                if (mode != 4)
+                    fences.push_back({0, 2, Kind::Release});
+                fences.push_back({1, acquire_pc, Kind::Acquire});
+            }
+            producer.push_back({Op::Halt});
+            consumer.push_back({Op::Halt});
+            const std::array<std::span<const Instruction>, 2> codes{producer, consumer};
+            const auto make = [&] {
+                return Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes,
+                                     shared, {}, Batch::SharedMemoryOrder::ProveIndependent);
+            };
+            auto cpu = make(), gpu = make();
+            assert(cpu && gpu);
+            const auto expected = cpu->ExecuteReferencePrograms(groups, codes, 64, 4, fences);
+            const auto actual = gpu->ExecutePrograms(codes, 64, 4, run, fences);
+            const bool admitted = mode == 0 || mode == 3 || mode == 6;
+            assert(bool(expected) == admitted && bool(actual) == admitted);
+            if (admitted) {
+                assert(expected->groups == actual->groups &&
+                       expected->shared_resources == actual->shared_resources);
+                const Word result_reg = mode == 6 ? 2 : 4;
+                assert(actual->groups[1][Gpu::HeaderWords + Gpu::Vgpr +
+                                         result_reg * Width + 32] == 71);
+                assert(actual->shared_resources[image ? 2u : 0u] == (mode == 6 ? 76u : 71u));
+            }
+            assert(memory[image ? 2u : 0u] == 0);
+            auto invalid = make();
+            const Fence wrong{0, 1, Kind::Dispatch};
+            assert(invalid && !invalid->ExecutePrograms(codes, 64, 4, run, std::span{&wrong, 1}));
+        }
+    }
+    // Two workgroups, two logical waves each. A certified S_BARRIER
+    // orders only its own workgroup, not the identical peer residency.
+    for (bool overlapping : {false, true}) {
+        std::array<Word, 4> memory{};
+        const Gpu::RawBinding binding{{0x1000, 0, 16, 0}, 0, 4, 0,
+                                      ResourceKind::Buffer, false, true};
+        const R::ReadOnlyBufferSet shared{std::span{&binding, 1}, memory, memory};
+        const Instruction code[] = {
+            {Op::BufferWrite32, 2, 0, 0, 0}, {Op::Barrier},
+            {Op::BufferRead32, 4, 1, 0, 0}, {Op::Halt},
+        };
+        std::vector<WorkgroupState> groups;
+        for (Word g = 0; g < 2; ++g) {
+            groups.emplace_back(128, 0);
+            for (Word w = 0; w < 2; ++w) {
+                auto& wave = groups.back().Waves()[w];
+                wave.exec = LaneBit(32);
+                for (Word k = 0; k < 4; ++k)
+                    wave.SetScalar(k, binding.descriptor[k]);
+                const Word start = overlapping ? 0 : g * 2;
+                wave.SetVector(0, 32, (start + w) * 4);
+                wave.SetVector(1, 32, (start + 1 - w) * 4);
+                wave.SetVector(2, 32, 10 + start + w);
+            }
+        }
+        const Fence fences[] = {{0, 1, Kind::Workgroup}, {1, 1, Kind::Workgroup}};
+        const auto make = [&] {
+            return Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes,
+                                 shared, {}, Batch::SharedMemoryOrder::ProveIndependent);
+        };
+        auto cpu = make(), gpu = make(), unordered = make();
+        assert(cpu && gpu && unordered);
+        const auto expected = cpu->ExecuteReference(groups, code, 32, 8, fences);
+        const auto actual = gpu->Execute(code, 32, 8, run, fences);
+        assert(bool(expected) == !overlapping && bool(actual) == !overlapping);
+        assert(!unordered->ExecuteReference(groups, code, 32, 8));
+        if (actual) {
+            assert(expected->groups == actual->groups);
+            for (Word g = 0; g < 2; ++g)
+                for (Word w = 0; w < 2; ++w)
+                    assert(actual->groups[g][Gpu::HeaderWords + w * Gpu::WaveWords +
+                                             Gpu::Vgpr + 4 * Width + 32] == 10 + g * 2 + 1 - w);
+        }
+        assert(std::ranges::all_of(memory, [](Word v) { return v == 0; }));
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -8744,6 +8899,7 @@ int main(int argc, char** argv) {
     checks += TestSynchronizedIndependentVmem(device, vm);
     checks += TestSynchronizedLogicalWaveOwnership(device, vm);
     checks += TestSynchronizedDistinctPrograms(device, vm);
+    checks += TestCertifiedGraphicsVmemFences(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
