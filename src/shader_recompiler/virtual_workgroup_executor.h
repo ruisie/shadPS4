@@ -444,6 +444,13 @@ struct RawBufferView {
     bool image_alias{};
 };
 
+// A zero image descriptor is a legal unbound image operand. It carries no
+// backing storage and is handled by the compact zero-result path below rather
+// than being treated as a missing captured resource.
+constexpr bool IsNullImageDescriptor(std::span<const Word, 8> descriptor) {
+    return std::ranges::all_of(descriptor, [](Word word) { return word == 0; });
+}
+
 // A trace is private to one replay invocation, not shader-visible memory.
 // The host uses its physical byte ranges to validate draw-wide ordering.
 inline constexpr Word DrawTraceCapacity = 4096;
@@ -2328,6 +2335,13 @@ private:
         return Status::Advanced;
     }
 
+    static void WriteZeroVectorResult(WaveState& wave, Word dst, Word width, Mask active) {
+        for (Word k = 0; k < width; ++k)
+            for (Word lane = 0; lane < Width; ++lane)
+                if (active & LaneBit(lane))
+                    wave.SetVector(dst + k, lane, 0);
+    }
+
     // Comparison happens for every texel before filtering (PCF). Admit only
     // normalized finite depth/reference operands; exceptional values and
     // out-of-range reference clamping are guest-hardware evidence gates.
@@ -2409,6 +2423,14 @@ private:
         for (Word k = 0; k < 8; ++k) {
             if (!wave.scalar_defined[inst.b + k])
                 return Status::UndefinedInput;
+        }
+        if (IsNullImageDescriptor(std::span{wave.sgpr}.subspan(inst.b).first<8>())) {
+            if (sampled || packed || query ||
+                inst.a > VectorRegisters - (1u + Word(array_view) + Word(explicit_mip)))
+                return Status::InvalidProgram;
+            WriteZeroVectorResult(wave, inst.dst, std::popcount(dmask), active);
+            ++wave.pc;
+            return Status::Advanced;
         }
         Word binding_index = 0;
         const auto data = FindImageStorage(resources, wave, inst.b, false, nullptr, &binding_index);

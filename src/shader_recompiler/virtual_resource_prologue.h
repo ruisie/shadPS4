@@ -218,6 +218,8 @@ struct ResourcePrologue {
     bool CaptureImage(const ImageBinding& binding, bool allow_variants) {
         if (!ValidSlot(binding.sgpr, 8))
             return false;
+        if (IsNullImageDescriptor(binding.descriptor))
+            return !binding.written && !binding.atomic;
         for (auto& image : images) {
             if (image.sgpr != binding.sgpr)
                 continue;
@@ -294,7 +296,7 @@ bool CaptureResourceFault(ResourcePrologue& capture, std::span<const Instruction
     }
     if (inst.op == Op::ImageLoad2D || inst.op == Op::ImageStore2D || inst.op == Op::ImageAtomic2D) {
         const auto descriptor = ResourcePrologue::ReadRegisters<8>(sgpr, defined, inst.b);
-        if (!descriptor || inst.b % 4)
+        if (!descriptor || inst.b % 4 || IsNullImageDescriptor(*descriptor))
             return false;
         const auto existing = std::ranges::find_if(capture.images, [&](const auto& binding) {
             return binding.sgpr == inst.b && binding.descriptor == *descriptor;

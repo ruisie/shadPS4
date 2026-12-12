@@ -3947,6 +3947,12 @@ bool descriptor_preserves_fixed_border(uint word1, uint word3) {
     return true;
 }
 
+void write_zero_vector_result(uint base, uint dst, uint width, uvec2 mask) {
+    for (uint k = 0u; k < width; ++k)
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(mask, lane)) write_v(base, dst + k, lane, 0u);
+}
+
 uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
     uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
     bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
@@ -3984,7 +3990,17 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
        a>=256u||b>120u||(b&3u)!=0u||
        dst>256u-uint(bitCount(output_mask))-uint(tfe))return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
-    for(uint k=0u;k<8u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
+    uint descriptor_bits = 0u;
+    for (uint k = 0u; k < 8u; ++k) {
+        if (!s_defined(base, b + k)) return UNDEFINED_INPUT;
+        descriptor_bits |= words[base + SGPR + b + k];
+    }
+    if (descriptor_bits == 0u) {
+        if (sampled || packed || query || a > 256u - (1u + uint(array_view) + uint(explicit_mip)))
+            return INVALID;
+        write_zero_vector_result(base, dst, uint(bitCount(dmask)), exec_mask);
+        return ADVANCED;
+    }
     uint first, count;
     uint binding_header;
     if (!find_image_storage(base, b, false, first, count, binding_header)) return missing_resource();

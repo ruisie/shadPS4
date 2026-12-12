@@ -264,6 +264,17 @@ filter-weight and mip rules apply. Custom colors, half-border and mirror-once mo
 compressed images, and cube and volume border sampling require separate support.
 [Mesa GCN sampler mapping](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/tags/gitlab/mesa-22.3.6/src/gallium/drivers/radeonsi/si_state.c)
 
+#### Null image descriptors
+
+An all-zero eight-dword image descriptor denotes an unbound image for the
+non-sampled, non-packed, non-query load profile. The virtual CPU and Vulkan
+reference paths validate the descriptor SGPRs, return zero for each selected
+component, and advance without allocating a backing snapshot. Stores, atomics,
+sampling, packed transfers, and queries remain invalid; resource discovery does
+not capture a null image as writable storage. Coordinate SGPR validation is
+retained so the compact result has the same operand-definedness contract as a
+bound load.
+
 #### Gather and comparison sampling
 
 The adapter supports `IMAGE_GATHER4_LZ` and `IMAGE_GATHER4_LZ_O` for normalized 2D and
