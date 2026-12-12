@@ -451,7 +451,10 @@ inline bool SetDrawTraceSkipRead(std::span<Word> trace, Word binding) {
 }
 inline constexpr Word DrawTraceRead = 1;
 inline constexpr Word DrawTraceExclusive = 2;
-inline constexpr Word DrawTraceMaxClass = 18;
+// Pure buffer stores do not observe the overwritten value. The host
+// may admit overlapping invocations only if their final bytes agree.
+inline constexpr Word DrawTraceStore = 19;
+inline constexpr Word DrawTraceMaxClass = DrawTraceStore;
 inline constexpr Word DrawTraceImageTag = 0x80000000u;
 inline constexpr Word DrawTraceImageRunMask = 0xffffu;
 constexpr bool IsDrawTraceImage(Word tag) {
@@ -3358,7 +3361,7 @@ private:
         }
         const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
             std::span<const Word>{addresses}, active, 1, bytes,
-            store ? DrawTraceExclusive : DrawTraceRead, static_cast<Word>(found - buffers.begin()));
+            store ? DrawTraceStore : DrawTraceRead, static_cast<Word>(found - buffers.begin()));
         if (recorded != Status::Advanced)
             return recorded;
         for (Word lane = 0; lane < Width; ++lane) {
@@ -3468,7 +3471,7 @@ private:
             }
         }
         const Word access = read ? DrawTraceRead : atomic ? DrawTraceAtomicClass(fn, width, rtn)
-                                                         : DrawTraceExclusive;
+                                                         : DrawTraceStore;
         if (atomic) {
             const auto trace = FindDrawTrace(buffers);
             if (!trace)
