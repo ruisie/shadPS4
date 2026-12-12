@@ -398,6 +398,63 @@ static void CheckVertexStorageEffects() {
     assert((guest == std::array<Word,4>{139,20,30,40}));
 }
 
+static void CheckCertifiedDrawTransaction() {
+    using Kind = ResourceKind;
+    const std::array<Word, 4> descriptor{0x1000, 0, 16, 0};
+    const Gpu::RawBinding writer{descriptor, 0, 4, 0, Kind::Buffer, false, true};
+    const Gpu::RawBinding reader{descriptor, 0, 4, 4, Kind::Buffer, false, false, true};
+    std::array<Word, 4> words{10, 20, 30, 40}, other = words;
+    std::array<Word, 2> gds{8, 9};
+    const auto initial = words;
+    const auto initial_gds = gds;
+    const Word lanes[] = {64};
+    const R::SynchronizedStageContract contract{{0, 1}, lanes, gds};
+    const R::ReadOnlyBufferSet writable{std::span{&writer, 1}, words, words};
+    const R::ReadOnlyBufferSet readonly{std::span{&reader, 1}, words};
+    const R::ReadOnlyBufferSet stale{std::span{&reader, 1}, other};
+    {
+        R::CertifiedDrawTransaction transaction;
+        assert(transaction.Register(writable, &contract));
+        assert(transaction.Register(readonly, nullptr));
+        assert(!transaction.Register(stale, nullptr));
+        words[0] = 101;
+        gds[1] = 102;
+        // A nested successful stage is still covered by the outer draw.
+        {
+            R::CertifiedDrawTransaction stage;
+            assert(stage.Register(writable, &contract));
+            words[1] = 201;
+            gds[0] = 202;
+            stage.Commit();
+        }
+        assert(words[1] == 201 && gds[0] == 202);
+    }
+    assert(words == initial && gds == initial_gds);
+    {
+        R::CertifiedDrawTransaction transaction;
+        assert(transaction.Register(readonly, nullptr));
+        assert(transaction.Register(writable, &contract));
+        assert(transaction.Register(writable, &contract));
+        words[2] = 301;
+        gds[0] = 302;
+        transaction.Commit();
+    }
+    assert(words[2] == 301 && gds[0] == 302);
+    {
+        R::CertifiedDrawTransaction transaction;
+        auto aliased = contract;
+        aliased.gds = std::span{words}.first(2);
+        assert(!transaction.Register(writable, &aliased));
+    }
+    {
+        R::CertifiedDrawTransaction transaction;
+        assert(transaction.Register(writable, &contract));
+        auto overlapping = contract;
+        overlapping.gds = std::span{gds}.subspan(1);
+        assert(!transaction.Register({}, &overlapping));
+    }
+}
+
 static void CheckCertifiedVertexSynchronization() {
     using Batch = R::DrawSynchronizedBatch;
     const std::array<Word, 4> descriptor{0x1000, 0, 16, 0};
@@ -443,6 +500,16 @@ static void CheckCertifiedVertexSynchronization() {
     for (const auto& out : result.outputs)
         assert(out.position[0] == 71);
     guest = initial;
+    // The vertex stage succeeds and publishes privately, but the late
+    // fragment validation fails. The complete draw must undo its VMEM.
+    const Instruction fs_code[] = {{Op::Halt}};
+    const R::FragmentStage fs{fs_code};
+    const R::DrawRasterState invalid_raster{};
+    const Shader::Fragment::MergerState merger{};
+    std::span<Shader::Fragment::SampleState> framebuffer;
+    const auto rejected = R::ExecuteTriangleDraw(plan, stage, fs, invalid_raster, merger,
+                                                  framebuffer, backend);
+    assert(rejected.status != R::DrawStatus::Success && guest == initial);
     auto invalid = contract;
     invalid.wave_lanes = std::span{lanes}.first(1);
     stage.synchronized = &invalid;
@@ -1877,6 +1944,7 @@ int main() {
     CheckDrawWaveSchedule();
     CheckDrawWaveSlicePublication();
     CheckCertifiedVertexSynchronization();
+    CheckCertifiedDrawTransaction();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     namespace Tex = Shader::Virtual::Texture;
