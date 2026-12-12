@@ -970,7 +970,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(exec_mask, lane))
                 for (uint prior = 0u; prior < lane; ++prior)
-                    if (lane_set(exec_mask, prior) && addresses[lane] == addresses[prior])
+                    if (lane_set(exec_mask, prior) && addresses[lane] == addresses[prior] &&
+                        (atomic_class != 19u || any(notEqual(values[lane], values[prior]))))
                         return CONFLICTING_WRITES;
     }
     trace_status = draw_trace_for_access(uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)),
@@ -6157,7 +6158,8 @@ uint step_wave(uint w) {
             for (uint lane = 0u; lane < 64u; ++lane)
                 if (lane_set(effect_mask, lane))
                     for (uint prior = 0u; prior < lane; ++prior)
-                        if (lane_set(effect_mask, prior) && offsets[lane] == offsets[prior])
+                        if (lane_set(effect_mask, prior) && offsets[lane] == offsets[prior] &&
+                            (access != 19u || values[lane].x != values[prior].x))
                             return CONFLICTING_WRITES;
         }
         // Resolve lane-ordered atomics into private results before any
@@ -6478,7 +6480,8 @@ uint step_wave(uint w) {
                     if (!lane_set(exec_mask, prior)) continue;
                     for (uint slot = 0u; slot < words_per_lane; ++slot)
                         for (uint other = 0u; other < words_per_lane; ++other)
-                            if (indices[lane][slot] == indices[prior][other])
+                            if (indices[lane][slot] == indices[prior][other] &&
+                                (!pure_store || values[lane][slot] != values[prior][other]))
                                 return CONFLICTING_WRITES;
                 }
             }
@@ -7093,7 +7096,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 170u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 171u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
