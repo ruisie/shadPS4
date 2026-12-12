@@ -2970,8 +2970,8 @@ uvec2 fp64_modify_output(uvec2 value, uint modifier, uint mode) {
     }
     return value;
 }
-uvec2 fp64_trig_preop(uvec2 input_value, uint selector, uint mode, uint output) {
-    const uint chunks[56] = uint[56](
+uvec2 fp64_trig_preop(uvec2 input_value, uint selector, uint mode, uint output_value) {
+    const uint chunks[51] = uint[51](
         0xA2F983u,0x6E4E44u,0x1529FCu,0x2757D1u,0xF534DDu,0xC0DB62u,0x95993Cu,
         0x439041u,0xFE5163u,0xABDEBBu,0xC561B7u,0x246E3Au,0x424DD2u,0xE00649u,
         0x2EEA09u,0xD1921Cu,0xFE1DEBu,0x1CB129u,0xA73EE8u,0x8235F5u,0x2EBB44u,
@@ -3000,7 +3000,7 @@ uvec2 fp64_trig_preop(uvec2 input_value, uint selector, uint mode, uint output) 
         uvec2 fraction=shift_left_pair(significand,52u-leading);
         result=uvec2(fraction.x,(uint(result_exp+1023)<<20u)|(fraction.y&0xfffffu));
     }
-    return fp64_modify_output(result,output,mode);
+    return fp64_modify_output(result,output_value,mode);
 }
 bool fp64_valid_modifiers(uint f, uint modifiers) {
     bool binary = f <= 1u || f == 8u || f == 9u;
@@ -5693,14 +5693,14 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT64_TRIG_PREOP: {
-        uint mode=imm.x&15u,output=(imm.x>>4u)&7u,modifier=(imm.x>>8u)&3u;
+        uint mode=imm.x&15u,output_value=(imm.x>>4u)&7u,modifier=(imm.x>>8u)&3u;
         if(imm.y!=0u||imm.x>=1024u||dst>=255u||b>=256u||!wide_valid(a,true))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!wide_defined(base,a,true,exec_mask)||!defined_mask(base,b,exec_mask))
             return UNDEFINED_INPUT;
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
-            uvec2 input=fp64_modify_input(wide_read(base,a,true,lane),modifier);
-            uvec2 value=fp64_trig_preop(input,read_v(base,b,lane),mode,output);
+            uvec2 input_value=fp64_modify_input(wide_read(base,a,true,lane),modifier);
+            uvec2 value=fp64_trig_preop(input_value,read_v(base,b,lane),mode,output_value);
             write_v(base,dst,lane,value.x);write_v(base,dst+1u,lane,value.y);
         }
         break;
