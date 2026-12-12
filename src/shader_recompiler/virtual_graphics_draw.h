@@ -3560,6 +3560,7 @@ struct GeometryStage {
     Word max_vertices{};
     ReadOnlyBufferSet resources{};
     bool last_provoking = true;
+    const SynchronizedStageContract* synchronized{};
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -3581,8 +3582,12 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
         gs.user_data.size() > Virtual::ScalarRegisters || !gs.resources.Valid() ||
         gs.code.size() > limits.instructions || primitives.size() > limits.primitives ||
         !ReplayShaderAdmissible(gs.code, false, {}, true, LocalMemoryAccess::None, false, true,
-                                gs.resources.MayWrite()))
+                                gs.resources.MayWrite() ||
+                                    (gs.synchronized && !gs.synchronized->gds.empty()),
+                                gs.synchronized != nullptr))
         return fail(DrawStatus::UnsupportedStage);
+    if (gs.synchronized && !gs.synchronized->Valid(gs.resources))
+        return fail(DrawStatus::InvalidInput);
     GeometryResult result;
     const Word inputs = 4 * (1 + std::popcount(gs.input_targets));
     const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets));
@@ -3597,7 +3602,10 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
         requires(std::span<const DrawPrivateStageGroup> groups) {
             backend.ExecutePrivateStageBatch(groups, gs.code, limits.instructions);
         };
-    const Word batch_limit = supports_private_batch && gs.resources.ParallelReadOnly() ? 16u : 1u;
+    const Word batch_limit = gs.synchronized ? static_cast<Word>(gs.synchronized->wave_lanes.size()) :
+        supports_private_batch && gs.resources.ParallelReadOnly() ? 16u : 1u;
+    if (gs.synchronized && primitives.empty())
+        return fail(DrawStatus::InvalidInput);
     for (std::size_t first = 0; first < primitives.size();) {
         std::vector<GeometryWorkgroup> jobs;
         std::uint64_t snapshot_words = 0;
@@ -3614,12 +3622,27 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             const auto words = required + gs.resources.storage.size();
             if (words > Gpu::MaxGraphicsSnapshotWords)
                 return fail(DrawStatus::CapacityExceeded);
-            if (!jobs.empty() && words > Gpu::MaxGraphicsSnapshotWords - snapshot_words)
-                break;
-            snapshot_words += words;
-            std::vector<Word> storage(gs.resources.storage.begin(), gs.resources.storage.end());
-            std::vector<Gpu::RawBinding> bindings(gs.resources.bindings.begin(),
-                                                  gs.resources.bindings.end());
+            if (gs.synchronized) {
+                if (gs.synchronized->wave_lanes[jobs.size()] != lanes)
+                    return fail(DrawStatus::InvalidInput);
+                const auto retained = required + Gpu::GroupWords(lanes, 0) +
+                                      std::uint64_t{2 + lanes + lanes * gs.max_vertices * stride};
+                if (retained > DrawSynchronizedBatch::MaxCheckpointBytes / sizeof(Word) - snapshot_words)
+                    return fail(DrawStatus::CapacityExceeded);
+                snapshot_words += retained;
+            } else {
+                if (!jobs.empty() && words > Gpu::MaxGraphicsSnapshotWords - snapshot_words)
+                    break;
+                snapshot_words += words;
+            }
+            // Synchronized execution stores the shared resource table
+            // once, so the per-wave GS ring contains synthetic data only.
+            std::vector<Word> storage;
+            std::vector<Gpu::RawBinding> bindings;
+            if (!gs.synchronized) {
+                storage.assign(gs.resources.storage.begin(), gs.resources.storage.end());
+                bindings.assign(gs.resources.bindings.begin(), gs.resources.bindings.end());
+            }
             const Word input_start = static_cast<Word>(storage.size());
             storage.push_back(3);
             storage.push_back(gs.input_targets);
@@ -3666,14 +3689,52 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 output_words,
                                 gs.output_slot,
                                 Virtual::ResourceKind::GeometryStream});
-            const auto resources = gs.resources.WithScratch(bindings, storage);
-            if (!ReadOnlyBuffersAdmissible(gs.code, resources))
+            if (gs.synchronized) {
+                auto combined = std::vector<Gpu::RawBinding>(gs.resources.bindings.begin(),
+                                                             gs.resources.bindings.end());
+                auto combined_words = std::vector<Word>(gs.resources.storage.begin(),
+                                                         gs.resources.storage.end());
+                const Word prefix = static_cast<Word>(combined_words.size());
+                for (auto binding : bindings) {
+                    binding.first += prefix;
+                    combined.push_back(binding);
+                }
+                combined_words.insert(combined_words.end(), storage.begin(), storage.end());
+                if (!ReadOnlyBuffersAdmissible(gs.code,
+                        gs.resources.WithScratch(combined, combined_words), false,
+                        !gs.synchronized->gds.empty()))
+                    return fail(DrawStatus::UnsupportedStage);
+            } else if (!ReadOnlyBuffersAdmissible(gs.code, gs.resources.WithScratch(bindings, storage))) {
                 return fail(DrawStatus::UnsupportedStage);
+            }
             jobs.push_back({first, std::move(group), std::move(bindings), std::move(storage),
                             std::vector<Word>(output_words)});
             first += lanes;
         }
-        if constexpr (supports_private_batch) {
+        std::optional<DrawSynchronizedBatch::Output> synchronized;
+        if (gs.synchronized) {
+            // Never split a certified synchronization participant set.
+            if (first != primitives.size() || jobs.size() != batch_limit)
+                return fail(DrawStatus::InvalidInput);
+            std::vector<WorkgroupState> groups;
+            std::vector<ReadOnlyBufferSet> scratch;
+            groups.reserve(jobs.size());
+            scratch.reserve(jobs.size());
+            for (auto& job : jobs) {
+                groups.push_back(std::move(job.state));
+                scratch.push_back({job.bindings, job.storage});
+            }
+            synchronized = ExecuteCertifiedStage(*gs.synchronized, groups, gs.code,
+                                                  limits.instructions, gs.resources, backend, scratch);
+            if (!synchronized)
+                return fail(DrawStatus::ShaderFailed);
+            for (std::size_t i = 0; i < jobs.size(); ++i) {
+                if (synchronized->stage_outputs[i].size() != jobs[i].stream.size())
+                    return fail(DrawStatus::ShaderFailed);
+                jobs[i].stream = std::move(synchronized->stage_outputs[i]);
+                jobs[i].state = std::move(groups[i]);
+            }
+        } else if constexpr (supports_private_batch) {
             if (jobs.size() > 1) {
                 std::vector<DrawPrivateStageGroup> groups;
                 groups.reserve(jobs.size());
@@ -3686,12 +3747,14 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             }
         }
         for (auto& job : jobs) {
-            if (jobs.size() == 1 &&
-                !backend.Execute(job.state, gs.code, limits.instructions,
-                                 gs.resources.WithScratch(job.bindings, job.storage), job.stream))
-                return fail(DrawStatus::ShaderFailed);
-            if (!gs.resources.PublishScratch(job.storage))
-                return fail(DrawStatus::ShaderFailed);
+            if (!gs.synchronized) {
+                if (jobs.size() == 1 &&
+                    !backend.Execute(job.state, gs.code, limits.instructions,
+                                     gs.resources.WithScratch(job.bindings, job.storage), job.stream))
+                    return fail(DrawStatus::ShaderFailed);
+                if (!gs.resources.PublishScratch(job.storage))
+                    return fail(DrawStatus::ShaderFailed);
+            }
             const Word lanes = job.state.InvocationCount();
             const auto& stream = job.stream;
             for (Word lane = 0; lane < lanes; ++lane) {
@@ -3740,6 +3803,9 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                 }
             }
         }
+        // Validate every emitted vertex and primitive before publication.
+        if (synchronized && !gs.synchronized->Publish(gs.resources, *synchronized))
+            return fail(DrawStatus::ShaderFailed);
     }
     return result;
 }
