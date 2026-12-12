@@ -13,6 +13,7 @@ Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
 
 | Change | Commit | Evidence |
 | --- | --- | --- |
+| Implement virtual GCN floating-point MODE writes | `a63edbe2` | ABI 181 carries a per-wave MODE override. `S_SETREG_B32`, `S_SETREG_IMM32_B32`, and matching `S_GETREG_B32` fields now update/read FP32, FP16, and FP64 precision controls in the CPU and Vulkan Wave64 interpreters, including SDWA/DPP paths. CPU lane, ABI, Workgroup, glslang and SPIR-V validation passed. |
 | Fix virtual-wave FP64 trig GLSL admission and reserved identifiers | `3fff7b9a` | The serial and `COOPERATIVE_WAVE` reference shaders compile with glslang for Vulkan 1.3 and both generated SPIR-V modules pass `spirv-val`. All CMake host-shader variants, including 8/16/32/64/96/128-bit micro- and macro-tiled shaders, also compile and validate. |
 | Lower stack use in the debug virtual-wave test | [433ccb0](https://github.com/ruisie/shadPS4/commit/433ccb03e17a3fa49b1ef705a48bdc47876811a3) | Clang 19 debug repro fails before the change with a 1 MiB stack and passes afterward with 89,568 checks. GCC debug also passes. |
 | Apply the CI formatter output to nine shader and renderer files | [5ada836](https://github.com/ruisie/shadPS4/commit/5ada8361ad218137093391bff315852f3fa3cdd1) | Verified whitespace-only changes. The subsequent [format job](https://github.com/ruisie/shadPS4/actions/runs/47470468285/job/145517648324) passed. |
@@ -87,7 +88,7 @@ SDWA, DPP, operand selection and other FP16 arithmetic remain open.
 | Admit `S_MOVK_I32`, `S_ADDK_I32` and all twelve `S_CMPK` variants | `657c5efa` | Decoded GCN cases verify execution with empty EXEC, signed overflow into SCC, and all immediate predicates. Native Vulkan tests verify zero extension for unsigned comparisons and sign extension for signed comparisons. |
 | Decode and execute `DS_NOP` in both paths | `44ea267a` | Native Vulkan without allocated LDS and virtual execution with an undefined address VGPR passed. |
 
-The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 723 explicit
+The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 725 explicit
 virtual compiler cases still require individual operand and execution review. The remaining
 renderer coverage and host/guest verification requirements are listed above.
 
@@ -818,7 +819,8 @@ The graphics admission remains experimental.
   game-regression validation remain pending.
 
 The implementation is present through `61a70be9` plus the subsequent Virtual Wave
-ABI 180 `S_CBRANCH_I_FORK`/`S_CBRANCH_G_FORK`/`S_CBRANCH_JOIN` branch-stack change (`S_SENDMSGHALT`,
+ABI 181 `S_CBRANCH_I_FORK`/`S_CBRANCH_G_FORK`/`S_CBRANCH_JOIN` branch-stack and runtime
+floating-point MODE changes (`S_SENDMSGHALT`,
 `S_SETKILL`, `S_SETVSKIP`, `S_SETHALT`, `V_MBCNT`, legacy FP32 exp/log, scalar
 profiling no-ops, `V_TRIG_PREOP_F64`, and `DS_CONDXCHG32_RTN_B64` remain included).
 This section records the code and admission boundaries; it does not claim
