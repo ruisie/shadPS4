@@ -1620,12 +1620,24 @@ struct VirtualGraphicsBackend {
         std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {},
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
             Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly) {
+        return ExecuteSynchronizedPrograms(groups, std::span{&code, 1}, budget, partition,
+                                           gds, immutable, quantum, stage_scratch, memory_order);
+    }
+
+    std::optional<Shader::Replay::DrawSynchronizedBatch::Output> ExecuteSynchronizedPrograms(
+        std::span<const Shader::Virtual::WorkgroupState> groups,
+        std::span<const std::span<const Shader::Virtual::Instruction>> programs, u32 budget,
+        Shader::Virtual::GwsPartition partition, std::span<const u32> gds,
+        Shader::Replay::ReadOnlyBufferSet immutable = {}, u32 quantum = 256,
+        std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {},
+        Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
+            Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly) {
         auto batch = Shader::Replay::DrawSynchronizedBatch::Create(
             groups, partition, gds, max_bytes, immutable, stage_scratch, memory_order);
         if (!batch)
             return std::nullopt;
-        return batch->Execute(code, budget, quantum, [&](const auto& dispatch, auto program,
-                                                         auto state) {
+        return batch->ExecutePrograms(programs, budget, quantum,
+                                      [&](const auto& dispatch, auto program, auto state) {
             if (!wave_budget)
                 return false;
             --wave_budget;
