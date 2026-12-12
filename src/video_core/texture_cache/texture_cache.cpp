@@ -762,6 +762,8 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
 void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
     const auto it = surface_metas.find(address);
     if (it != surface_metas.end() && it->second.owner_uid == owner_uid) {
+        if (it->second.type == MetaType::FMask)
+            fmask_storage.erase(address);
         surface_metas.erase(address);
     }
 }
