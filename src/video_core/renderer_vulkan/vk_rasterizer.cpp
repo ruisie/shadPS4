@@ -5190,7 +5190,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const bool prefer_virtual =
         needs_virtual_execution &&
         (!native_wave64 || (needs_buffer_atomic64 && !native_buffer_atomic64));
-    if ((!compiled.uses_gws && prefer_virtual == native_rejected) ||
+    // A failed native module is the fallback trigger on subgroup-32 hosts;
+    // it must not turn the already-proven virtual requirement into a second
+    // rejection.  GWS remains admitted through its explicit synchronization
+    // path even when the ordinary wave preference is false.
+    if ((!compiled.uses_gws && !prefer_virtual) ||
         std::ranges::any_of(compiled.code,
                             [](const auto& inst) { return inst.op == V::Op::Export; })) {
         return false;
