@@ -2037,8 +2037,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         sample_masks = *masks;
     }
     if (multisampled &&
-        (!instance.IsMultisampleStorageImageSupported() ||
-         (db.depth_write_enable && !instance.IsSampleRateShadingSupported()) ||
+        ((db.depth_write_enable && !instance.IsSampleRateShadingSupported()) ||
          (regs.depth_eqaa.ps_iter_samples && !sample_rate) ||
          regs.depth_eqaa.max_anchor_samples != sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
@@ -2386,12 +2385,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto color_layout = F::ColorAttachmentLayout::Describe(target.format, channels);
         if (!color_layout || AmdGpu::NumComponents(AmdGpu::DataFormat(cb.info.format)) != channels)
             return false;
+        target.write_mask = mapping.ApplyMask(mask & export_masks[t]) & color_layout->PresentMask();
+        if (!target.write_mask) {
+            target.format = F::ColorFormat::None;
+            continue;
+        }
         const u32 texel_bytes = color_layout->bytes_per_pixel;
         // Use a dword per narrow multisample texel to avoid sharing SSBO
         // words across invocations. Single-sample copies stay tightly packed.
         const u32 bytes_per_pixel = multisampled ? std::max(4u, texel_bytes) : texel_bytes;
         auto sample_view_format = desc.info.pixel_format;
         if (multisampled) {
+            if (!instance.IsMultisampleStorageImageSupported())
+                return false;
             if ((texel_bytes < 4 || texel_bytes == 8) &&
                 !instance.IsStorageImageExtendedFormatsSupported())
                 return false;
@@ -2408,11 +2414,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!instance.IsFormatSupported(sample_view_format,
                                             vk::FormatFeatureFlagBits2::eStorageImage))
                 return false;
-        }
-        target.write_mask = mapping.ApplyMask(mask & export_masks[t]) & color_layout->PresentMask();
-        if (!target.write_mask) {
-            target.format = F::ColorFormat::None;
-            continue;
         }
         const auto& blend = regs.blend_control[t];
         const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
