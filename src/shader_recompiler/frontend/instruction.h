@@ -419,7 +419,7 @@ inline bool ValidDppCompareOperands(const GcnInst& inst, bool floating) {
         return operand.field == OperandField::VectorGPR && operand.code <= 255 &&
                !mod.sext && !mod.neg_hi && (floating || (!mod.abs && !mod.neg));
     };
-    return valid_source(inst.src[0]) && valid_source(inst.src[1]);
+    return valid_source(inst.src[0]) && valid_source(inst.src[1]) && !inst.src[1].dpp;
 }
 
 } // namespace Shader::Gcn
