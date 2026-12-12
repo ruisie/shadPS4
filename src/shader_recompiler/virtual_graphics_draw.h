@@ -2147,6 +2147,23 @@ private:
     bool started{};
 };
 
+struct DrawPrivateStageGroup {
+    const WorkgroupState* state{};
+    ReadOnlyBufferSet resources{};
+    std::span<Word> output{};
+    std::vector<Word>* checkpoint{};
+
+    bool Valid() const {
+        return state && state->IsValid() && resources.Valid() && resources.resource_updates.empty() &&
+               std::ranges::all_of(resources.bindings, [](const auto& binding) {
+                   using Kind = Virtual::ResourceKind;
+                   return Gpu::ParallelReadOnlyBinding(binding) ||
+                          binding.kind == Kind::GeometryStream || binding.kind == Kind::TessFactors ||
+                          binding.kind == Kind::PatchMemory;
+               });
+    }
+};
+
 struct CpuDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& state,
                                              std::span<const Virtual::Instruction> code,
@@ -2189,12 +2206,86 @@ struct CpuDrawBackend {
         return results;
     }
 
+    bool ExecutePrivateStageBatch(
+        std::span<const DrawPrivateStageGroup> groups,
+        std::span<const Virtual::Instruction> code, Word budget) {
+        using namespace Virtual;
+        auto schedule = DrawWaveSchedule::Create(static_cast<Word>(groups.size()), budget);
+        if (!schedule)
+            return false;
+        struct PrivateResources {
+            WorkgroupState state;
+            std::vector<Word> storage;
+            std::vector<RawBufferView> views;
+        };
+        std::vector<PrivateResources> snapshots;
+        snapshots.reserve(groups.size());
+        for (const auto& group : groups) {
+            if (!group.Valid())
+                return false;
+            auto& snapshot = snapshots.emplace_back(PrivateResources{*group.state, {}, {}});
+            snapshot.storage.assign(group.resources.storage.begin(), group.resources.storage.end());
+            for (const auto& b : group.resources.bindings) {
+                auto data = std::span{snapshot.storage}.subspan(
+                    b.first, ReadOnlyBufferSet::StorageWords(b));
+                snapshot.views.push_back({b.descriptor, data, b.sgpr, b.kind, b.scalar_readable,
+                                          0, b.read_only, b.image_alias});
+            }
+        }
+        if (schedule->Run([&](auto slice) {
+                auto& snapshot = snapshots[slice.group];
+                return snapshot.state.Run(code, slice.budget, snapshot.views);
+            }) != Status::Halted)
+            return false;
+        std::vector<std::vector<Word>> outputs;
+        outputs.reserve(groups.size());
+        std::vector<std::vector<Word>> checkpoints(groups.size());
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            outputs.emplace_back(groups[i].output.size());
+            if (!groups[i].resources.AcceptOutput(snapshots[i].storage, outputs.back()))
+                return false;
+            if (groups[i].checkpoint) {
+                const auto& state = snapshots[i].state;
+                checkpoints[i] = Gpu::PackWorkgroup(state.InvocationCount(), state, Status::Halted);
+                if (checkpoints[i].empty())
+                    return false;
+            }
+        }
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            std::ranges::copy(outputs[i], groups[i].output.begin());
+            if (groups[i].checkpoint)
+                *groups[i].checkpoint = std::move(checkpoints[i]);
+        }
+        return true;
+    }
+
     Fragment::BatchResult Merge(const Fragment::MergerState& merger,
                                 std::span<Fragment::SampleState> framebuffer,
                                 std::span<const Fragment::OrderedSampleEvent> events) {
         return Fragment::MergeLateBatch(merger, framebuffer, events);
     }
 };
+
+template <typename Backend>
+std::optional<std::vector<std::vector<Word>>> ExecuteStageGroups(
+    Backend& backend, std::span<WorkgroupState> groups,
+    std::span<const Virtual::Instruction> code, Word budget, ReadOnlyBufferSet resources) {
+    if (groups.empty())
+        return std::nullopt;
+    if constexpr (requires { backend.ExecuteReadOnlyBatch(groups, code, budget, resources); }) {
+        if (groups.size() > 1 && resources.ParallelReadOnly())
+            return backend.ExecuteReadOnlyBatch(groups, code, budget, resources);
+    }
+    std::vector<std::vector<Word>> results;
+    results.reserve(groups.size());
+    for (auto& group : groups) {
+        auto packed = backend.Execute(group, code, budget, resources);
+        if (!packed)
+            return std::nullopt;
+        results.push_back(std::move(*packed));
+    }
+    return results;
+}
 
 template <typename Backend>
 DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
@@ -2353,35 +2444,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             return {DrawStatus::ShaderFailed};
                         states.push_back(std::move(*state));
                     }
-                    std::optional<std::vector<std::vector<Word>>> batch;
-                    if constexpr (requires {
-                                      backend.ExecuteReadOnlyBatch(
-                                          std::span<Virtual::WorkgroupState>{states}, fs.code,
-                                          limits.instructions, fs.resources);
-                                  }) {
-                        if (states.size() > 1)
-                            batch = backend.ExecuteReadOnlyBatch(states, fs.code,
-                                                                 limits.instructions, fs.resources);
-                    }
-                    if (!batch && states.size() == 1) {
-                        auto single = backend.Execute(states.front(), fs.code, limits.instructions,
-                                                      fs.resources);
-                        if (single)
-                            batch.emplace().push_back(std::move(*single));
-                    } else if constexpr (!requires {
-                                             backend.ExecuteReadOnlyBatch(
-                                                 std::span<Virtual::WorkgroupState>{states}, fs.code,
-                                                 limits.instructions, fs.resources);
-                                         }) {
-                        batch.emplace();
-                        for (auto& state : states) {
-                            auto single = backend.Execute(state, fs.code, limits.instructions,
-                                                          fs.resources);
-                            if (!single)
-                                return {DrawStatus::ShaderFailed};
-                            batch->push_back(std::move(*single));
-                        }
-                    }
+                    auto batch = ExecuteStageGroups(backend, states, fs.code, limits.instructions,
+                                                    fs.resources);
                     if (!batch || batch->size() != states.size())
                         return {DrawStatus::ShaderFailed};
                     for (std::size_t j = 0; j < states.size(); ++j) {
@@ -2592,28 +2656,7 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
             consumed += next.size();
         } while (batchable && consumed < remaining.size() && groups.size() < max_batch_waves);
 
-        std::optional<std::vector<std::vector<Word>>> packed;
-        if constexpr (requires {
-                          backend.ExecuteReadOnlyBatch(std::span<WorkgroupState>{groups}, vs.code,
-                                                       limits.instructions, vs.resources);
-                      }) {
-            if (batchable && groups.size() > 1)
-                packed = backend.ExecuteReadOnlyBatch(groups, vs.code, limits.instructions, vs.resources);
-            else {
-                auto result = backend.Execute(groups.front(), vs.code, limits.instructions, vs.resources);
-                if (result)
-                    packed = std::vector<std::vector<Word>>{std::move(*result)};
-            }
-        } else {
-            std::vector<std::vector<Word>> results;
-            for (auto& group : groups) {
-                auto result = backend.Execute(group, vs.code, limits.instructions, vs.resources);
-                if (!result)
-                    return fail(DrawStatus::ShaderFailed);
-                results.push_back(std::move(*result));
-            }
-            packed = std::move(results);
-        }
+        auto packed = ExecuteStageGroups(backend, groups, vs.code, limits.instructions, vs.resources);
         if (!packed || packed->size() != inputs.size())
             return fail(DrawStatus::ShaderFailed);
         for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -2711,120 +2754,160 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     GeometryResult result;
     const Word inputs = 4 * (1 + std::popcount(gs.input_targets));
     const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets));
+    struct GeometryWorkgroup {
+        std::size_t first;
+        WorkgroupState state;
+        std::vector<Gpu::RawBinding> bindings;
+        std::vector<Word> storage;
+        std::vector<Word> stream;
+    };
+    constexpr bool supports_private_batch =
+        requires(std::span<const DrawPrivateStageGroup> groups) {
+            backend.ExecutePrivateStageBatch(groups, gs.code, limits.instructions);
+        };
+    const Word batch_limit = supports_private_batch && gs.resources.ParallelReadOnly() ? 16u : 1u;
     for (std::size_t first = 0; first < primitives.size();) {
-        Word lanes = 1;
-        while (lanes < Virtual::Width && first + lanes < primitives.size() &&
-               primitives[first + lanes].patch == primitives[first].patch)
-            ++lanes;
-        // A batch cannot exceed the private-resource memory budget.
-        while (lanes > 1 && std::uint64_t{lanes} * gs.max_vertices * stride > 500000)
-            --lanes;
-        std::vector<Word> storage(gs.resources.storage.begin(), gs.resources.storage.end());
-        std::vector<Gpu::RawBinding> bindings(gs.resources.bindings.begin(),
-                                              gs.resources.bindings.end());
-        const auto required =
-            4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
-        if (required + storage.size() > Gpu::MaxGraphicsSnapshotWords)
-            return fail(DrawStatus::CapacityExceeded);
-        const Word input_start = static_cast<Word>(storage.size());
-        storage.push_back(3);
-        storage.push_back(gs.input_targets);
-        WorkgroupState group(lanes, 0);
-        auto& wave = group.Waves()[0];
-        for (Word s = 0; s < gs.user_data.size(); ++s)
-            wave.SetScalar(s, gs.user_data[s]);
-        for (Word lane = 0; lane < lanes; ++lane) {
-            const auto& primitive = primitives[first + lane];
-            if (primitive.corners != 3)
-                return fail(DrawStatus::UnsupportedStage);
-            wave.SetVector(0, lane, 0);
-            wave.SetVector(1, lane, 4);
-            wave.SetVector(2, lane, primitive.ordinal);
-            wave.SetVector(3, lane, 8);
-            for (Word slot : primitive.output_slots) {
-                if (slot >= vertices.size() || vertices[slot].patch != primitive.patch)
-                    return fail(DrawStatus::InvalidInput);
-                const auto& vertex = vertices[slot];
-                storage.insert(storage.end(), vertex.position.begin(), vertex.position.end());
-                for (Word t = 0; t < 32; ++t) {
-                    if (!(gs.input_targets & (1u << t)))
-                        continue;
-                    const auto p = std::ranges::find_if(
-                        vertex.parameters, [=](const auto& x) { return x.target == t + 32; });
-                    if (p == vertex.parameters.end() || p->written != 15)
-                        return fail(DrawStatus::InvalidInput);
-                    storage.insert(storage.end(), p->values.begin(), p->values.end());
-                }
-            }
-        }
-        bindings.push_back({{},
-                            input_start,
-                            2 + lanes * 3 * inputs,
-                            gs.input_slot,
-                            Virtual::ResourceKind::GeometryInput});
-        const Word output_start = static_cast<Word>(storage.size());
-        const Word output_words = 2 + lanes + lanes * gs.max_vertices * stride;
-        storage.resize(output_start + output_words);
-        storage[output_start] = gs.max_vertices;
-        storage[output_start + 1] = gs.output_targets;
-        bindings.push_back({{},
-                            output_start,
-                            output_words,
-                            gs.output_slot,
-                            Virtual::ResourceKind::GeometryStream});
-        const auto resources = gs.resources.WithScratch(bindings, storage);
-        if (!ReadOnlyBuffersAdmissible(gs.code, resources))
-            return fail(DrawStatus::UnsupportedStage);
-        std::vector<Word> stream(output_words);
-        if (!backend.Execute(group, gs.code, limits.instructions, resources, stream) ||
-            !gs.resources.PublishScratch(storage))
-            return fail(DrawStatus::ShaderFailed);
-        for (Word lane = 0; lane < lanes; ++lane) {
-            const Word count = stream[2 + lane];
-            if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
+        std::vector<GeometryWorkgroup> jobs;
+        std::uint64_t snapshot_words = 0;
+        while (first < primitives.size() && jobs.size() < batch_limit) {
+            Word lanes = 1;
+            while (lanes < Virtual::Width && first + lanes < primitives.size() &&
+                   primitives[first + lanes].patch == primitives[first].patch)
+                ++lanes;
+            // A batch cannot exceed the private-resource memory budget.
+            while (lanes > 1 && std::uint64_t{lanes} * gs.max_vertices * stride > 500000)
+                --lanes;
+            const auto required =
+                4 + std::uint64_t{lanes} * (3 * inputs + 1 + gs.max_vertices * stride);
+            const auto words = required + gs.resources.storage.size();
+            if (words > Gpu::MaxGraphicsSnapshotWords)
                 return fail(DrawStatus::CapacityExceeded);
-            Word length = 0;
-            std::array<Word, 3> pending{};
-            const auto& identity = primitives[first + lane].patch;
-            for (Word i = 0; i < count; ++i) {
-                Word src = 2 + lanes + (lane * gs.max_vertices + i) * stride;
-                const Word cut = stream[src++];
-                if (cut > 1)
-                    return fail(DrawStatus::ShaderFailed);
-                VertexOutput vertex{identity, {}, {}};
-                for (Word& component : vertex.position)
-                    component = stream[src++];
-                for (Word t = 0; t < 32; ++t) {
-                    if (!(gs.output_targets & (1u << t)))
-                        continue;
-                    RawTarget target{t + 32, 15, {}};
-                    for (Word& component : target.values)
-                        component = stream[src++];
-                    vertex.parameters.push_back(target);
-                }
-                const Word slot = static_cast<Word>(result.vertices.size());
-                result.vertices.push_back(std::move(vertex));
-                pending[length % 3] = slot;
-                ++length;
-                if (length >= 3) {
-                    if (result.primitives.size() >= limits.primitives)
-                        return fail(DrawStatus::CapacityExceeded);
-                    std::array<Word, 3> tri{pending[(length - 3) % 3], pending[(length - 2) % 3],
-                                            pending[(length - 1) % 3]};
-                    Word provoking = gs.last_provoking ? 2 : 0;
-                    if ((length - 3) & 1u) {
-                        std::swap(tri[0], tri[1]);
-                        if (!gs.last_provoking)
-                            provoking = 1;
+            if (!jobs.empty() && words > Gpu::MaxGraphicsSnapshotWords - snapshot_words)
+                break;
+            snapshot_words += words;
+            std::vector<Word> storage(gs.resources.storage.begin(), gs.resources.storage.end());
+            std::vector<Gpu::RawBinding> bindings(gs.resources.bindings.begin(),
+                                                  gs.resources.bindings.end());
+            const Word input_start = static_cast<Word>(storage.size());
+            storage.push_back(3);
+            storage.push_back(gs.input_targets);
+            WorkgroupState group(lanes, 0);
+            auto& wave = group.Waves()[0];
+            for (Word s = 0; s < gs.user_data.size(); ++s)
+                wave.SetScalar(s, gs.user_data[s]);
+            for (Word lane = 0; lane < lanes; ++lane) {
+                const auto& primitive = primitives[first + lane];
+                if (primitive.corners != 3)
+                    return fail(DrawStatus::UnsupportedStage);
+                wave.SetVector(0, lane, 0);
+                wave.SetVector(1, lane, 4);
+                wave.SetVector(2, lane, primitive.ordinal);
+                wave.SetVector(3, lane, 8);
+                for (Word slot : primitive.output_slots) {
+                    if (slot >= vertices.size() || vertices[slot].patch != primitive.patch)
+                        return fail(DrawStatus::InvalidInput);
+                    const auto& vertex = vertices[slot];
+                    storage.insert(storage.end(), vertex.position.begin(), vertex.position.end());
+                    for (Word t = 0; t < 32; ++t) {
+                        if (!(gs.input_targets & (1u << t)))
+                            continue;
+                        const auto p = std::ranges::find_if(
+                            vertex.parameters, [=](const auto& x) { return x.target == t + 32; });
+                        if (p == vertex.parameters.end() || p->written != 15)
+                            return fail(DrawStatus::InvalidInput);
+                        storage.insert(storage.end(), p->values.begin(), p->values.end());
                     }
-                    result.primitives.push_back(
-                        {identity, static_cast<Word>(result.primitives.size()), 3, tri, provoking});
                 }
-                if (cut)
-                    length = 0;
+            }
+            bindings.push_back({{},
+                                input_start,
+                                2 + lanes * 3 * inputs,
+                                gs.input_slot,
+                                Virtual::ResourceKind::GeometryInput});
+            const Word output_start = static_cast<Word>(storage.size());
+            const Word output_words = 2 + lanes + lanes * gs.max_vertices * stride;
+            storage.resize(output_start + output_words);
+            storage[output_start] = gs.max_vertices;
+            storage[output_start + 1] = gs.output_targets;
+            bindings.push_back({{},
+                                output_start,
+                                output_words,
+                                gs.output_slot,
+                                Virtual::ResourceKind::GeometryStream});
+            const auto resources = gs.resources.WithScratch(bindings, storage);
+            if (!ReadOnlyBuffersAdmissible(gs.code, resources))
+                return fail(DrawStatus::UnsupportedStage);
+            jobs.push_back({first, std::move(group), std::move(bindings), std::move(storage),
+                            std::vector<Word>(output_words)});
+            first += lanes;
+        }
+        if constexpr (supports_private_batch) {
+            if (jobs.size() > 1) {
+                std::vector<DrawPrivateStageGroup> groups;
+                groups.reserve(jobs.size());
+                for (auto& job : jobs) {
+                    groups.push_back({&job.state, gs.resources.WithScratch(job.bindings, job.storage),
+                                      job.stream});
+                }
+                if (!backend.ExecutePrivateStageBatch(groups, gs.code, limits.instructions))
+                    return fail(DrawStatus::ShaderFailed);
             }
         }
-        first += lanes;
+        for (auto& job : jobs) {
+            if (jobs.size() == 1 &&
+                !backend.Execute(job.state, gs.code, limits.instructions,
+                                 gs.resources.WithScratch(job.bindings, job.storage), job.stream))
+                return fail(DrawStatus::ShaderFailed);
+            if (!gs.resources.PublishScratch(job.storage))
+                return fail(DrawStatus::ShaderFailed);
+            const Word lanes = job.state.InvocationCount();
+            const auto& stream = job.stream;
+            for (Word lane = 0; lane < lanes; ++lane) {
+                const Word count = stream[2 + lane];
+                if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
+                    return fail(DrawStatus::CapacityExceeded);
+                Word length = 0;
+                std::array<Word, 3> pending{};
+                const auto& identity = primitives[job.first + lane].patch;
+                for (Word i = 0; i < count; ++i) {
+                    Word src = 2 + lanes + (lane * gs.max_vertices + i) * stride;
+                    const Word cut = stream[src++];
+                    if (cut > 1)
+                        return fail(DrawStatus::ShaderFailed);
+                    VertexOutput vertex{identity, {}, {}};
+                    for (Word& component : vertex.position)
+                        component = stream[src++];
+                    for (Word t = 0; t < 32; ++t) {
+                        if (!(gs.output_targets & (1u << t)))
+                            continue;
+                        RawTarget target{t + 32, 15, {}};
+                        for (Word& component : target.values)
+                            component = stream[src++];
+                        vertex.parameters.push_back(target);
+                    }
+                    const Word slot = static_cast<Word>(result.vertices.size());
+                    result.vertices.push_back(std::move(vertex));
+                    pending[length % 3] = slot;
+                    ++length;
+                    if (length >= 3) {
+                        if (result.primitives.size() >= limits.primitives)
+                            return fail(DrawStatus::CapacityExceeded);
+                        std::array<Word, 3> tri{pending[(length - 3) % 3], pending[(length - 2) % 3],
+                                                pending[(length - 1) % 3]};
+                        Word provoking = gs.last_provoking ? 2 : 0;
+                        if ((length - 3) & 1u) {
+                            std::swap(tri[0], tri[1]);
+                            if (!gs.last_provoking)
+                                provoking = 1;
+                        }
+                        result.primitives.push_back(
+                            {identity, static_cast<Word>(result.primitives.size()), 3, tri, provoking});
+                    }
+                    if (cut)
+                        length = 0;
+                }
+            }
+        }
     }
     return result;
 }
@@ -2973,45 +3056,65 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         }
     }
 
-    // Consume one packed wave at a time; keep only the exported vertices,
-    // not all VGPR/SGPR snapshots of the entire draw.
+    const auto same_offchip = [](const auto& a, const auto& b) {
+        if (!a || !b)
+            return a.has_value() == b.has_value();
+        return a->binding == b->binding && a->words.data() == b->words.data() &&
+               a->words.size() == b->words.size();
+    };
     std::vector<VertexOutput> outputs;
     outputs.reserve(plan.invocations.size());
-    for (Word w = 0; w < plan.waves.size(); ++w) {
-        const auto& wave = plan.waves[w];
-        auto group = PrepareTesWave(plan, w, tes.wave_contexts[w], false);
-        if (!group)
-            return {DrawStatus::InvalidInput};
+    for (Word first = 0; first < plan.waves.size();) {
+        const auto& context = tes.wave_contexts[first];
+        const Word lanes = plan.waves[first].count;
         auto resources = tes.resources;
         std::vector<Gpu::RawBinding> bindings;
         std::vector<Word> storage;
-        if (const auto& offchip = tes.wave_contexts[w].offchip) {
+        if (context.offchip) {
             bindings.assign(resources.bindings.begin(), resources.bindings.end());
             storage.assign(resources.storage.begin(), resources.storage.end());
-            if (!AppendOffchip(bindings, storage, offchip->binding, offchip->words, false,
-                               !resources.resource_updates.empty()))
+            if (!AppendOffchip(bindings, storage, context.offchip->binding, context.offchip->words,
+                               false, !resources.resource_updates.empty()))
                 return {DrawStatus::InvalidInput};
             resources = tes.resources.WithScratch(bindings, storage);
         }
         if (!ReadOnlyBuffersAdmissible(tes.code, resources))
             return {DrawStatus::UnsupportedStage};
-        const auto packed = backend.Execute(*group, tes.code, limits.instructions, resources);
-        if (!packed || (!storage.empty() && !tes.resources.PublishScratch(storage)))
-            return {DrawStatus::ShaderFailed};
-        for (Word lane = 0; lane < wave.count; ++lane) {
-            const Word lds_words = static_cast<Word>(group->LdsWords());
-            const auto pos = ReadTarget(*packed, wave.count, lane, 12, lds_words);
-            if (!pos || pos->written != 15)
-                return {DrawStatus::ShaderFailed};
-            VertexOutput out{wave.patch, pos->values, {}};
-            for (Word target : tes.parameters) {
-                const auto p = ReadTarget(*packed, wave.count, lane, target, lds_words);
-                if (!p)
-                    return {DrawStatus::ShaderFailed};
-                out.parameters.push_back(*p);
-            }
-            outputs.push_back(std::move(out));
+        const Word batch_limit = resources.ParallelReadOnly() ? 16u : 1u;
+        std::vector<WorkgroupState> groups;
+        for (Word w = first; w < plan.waves.size() && groups.size() < batch_limit; ++w) {
+            const auto& peer = tes.wave_contexts[w];
+            if (plan.waves[w].count != lanes || peer.lds.size() != context.lds.size() ||
+                !same_offchip(peer.offchip, context.offchip))
+                break;
+            auto group = PrepareTesWave(plan, w, peer, false);
+            if (!group)
+                return {DrawStatus::InvalidInput};
+            groups.push_back(std::move(*group));
         }
+        const auto packed = ExecuteStageGroups(backend, groups, tes.code, limits.instructions,
+                                               resources);
+        if (!packed || packed->size() != groups.size() ||
+            (!storage.empty() && !tes.resources.PublishScratch(storage)))
+            return {DrawStatus::ShaderFailed};
+        for (Word g = 0; g < groups.size(); ++g) {
+            const auto& wave = plan.waves[first + g];
+            const Word lds_words = static_cast<Word>(groups[g].LdsWords());
+            for (Word lane = 0; lane < lanes; ++lane) {
+                const auto pos = ReadTarget((*packed)[g], lanes, lane, 12, lds_words);
+                if (!pos || pos->written != 15)
+                    return {DrawStatus::ShaderFailed};
+                VertexOutput out{wave.patch, pos->values, {}};
+                for (Word target : tes.parameters) {
+                    const auto p = ReadTarget((*packed)[g], lanes, lane, target, lds_words);
+                    if (!p)
+                        return {DrawStatus::ShaderFailed};
+                    out.parameters.push_back(*p);
+                }
+                outputs.push_back(std::move(out));
+            }
+        }
+        first += static_cast<Word>(groups.size());
     }
     auto result = geometry
                       ? ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs, raster,
