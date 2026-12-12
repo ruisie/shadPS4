@@ -333,6 +333,9 @@ constexpr Word TrackDispatchGds(Word previous, Word group, Word access,
 // a width-qualified reduction family. Dispatch snapshots are unchanged.
 inline constexpr Word GdsDrawGroupBits = 27;
 inline constexpr Word GdsDrawGroupMask = (1u << GdsDrawGroupBits) - 1;
+// Separate from the 1..16 width-qualified arithmetic reductions.
+// A shared store must overwrite a complete dword with its current value.
+inline constexpr Word GdsDrawStoreClass = 17;
 
 constexpr Word IntegerReductionClass(AtomicFunction fn, Word width) {
     Word family = 0;
@@ -371,7 +374,7 @@ struct GdsDrawAccess {
 };
 
 constexpr GdsDrawAccess TrackDrawGds(Word previous, Word last, Word group,
-                                    Word access, Word reduction) {
+                                    Word access, Word reduction, bool equal_store = false) {
     const Word old_reduction = last >> GdsDrawGroupBits;
     if (!previous || (previous & GdsOwnerMask) == group) {
         // A mixed history within one group loses its reduction certificate.
@@ -381,7 +384,9 @@ constexpr GdsDrawAccess TrackDrawGds(Word previous, Word last, Word group,
     }
     if ((previous & ~GdsOwnerMask) == access &&
         (access == GdsReadAccess ||
-         (access == GdsAtomicAccess && reduction && old_reduction == reduction)))
+         (access == GdsAtomicAccess && reduction && old_reduction == reduction) ||
+         (access == GdsWriteAccess && reduction == GdsDrawStoreClass &&
+          old_reduction == GdsDrawStoreClass && equal_store)))
         return {access, group | (reduction << GdsDrawGroupBits)};
     return {};
 }
@@ -2998,7 +3003,13 @@ private:
         std::array<LaneWords, Width> exchange_old{};
         const Word scale = bytes * (stride64 ? 64u : 1u);
         const bool draw_gds = kind == ResourceKind::GdsDrawSnapshot;
-        const Word reduction = draw_gds ? GdsReductionClass(inst) : 0;
+        // Keep overwrite admission local to the tracked draw path. In
+        // particular, an exchange must not enter the global reduction
+        // shortcut used for commuting arithmetic atomics.
+        const bool pure_store = draw_gds && store && !source2 && !narrow &&
+            (!atomic || (!rtn && !pair && fn == AtomicFunction::Swap));
+        const Word reduction = pure_store ? GdsDrawStoreClass :
+                               draw_gds ? GdsReductionClass(inst) : 0;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -3016,7 +3027,7 @@ private:
                 // SRC2 arithmetic is atomic at A, but is an ordinary
                 // read at B. Track the addresses independently; a
                 // memory copy or A==B stays in the conservative write class.
-                const bool address_atomic = atomic ||
+                const bool address_atomic = (atomic && !pure_store) ||
                     (source2 && !transfer && !same_source && fn != AtomicFunction::Swap);
                 const Word access = address_atomic ? GdsAtomicAccess :
                                     writes ? GdsWriteAccess : GdsReadAccess;
@@ -3031,8 +3042,11 @@ private:
                         if (!gws_scope.empty() && !GwsScopeAllows(gws_scope, owner - 1, index))
                             return Status::ConflictingWrites;
                         if (draw_gds) {
+                            const Word source = transfer ? second : inst.b;
+                            const bool equal_store = pure_store &&
+                                wave.vgpr[source + k][lane] == snapshot[index];
                             const auto tracked = TrackDrawGds(owners[index], last_group[index],
-                                                              owner, access, reduction);
+                                                              owner, access, reduction, equal_store);
                             next_owner[lane][slot] = tracked.owner;
                             next_last[lane][slot] = tracked.last;
                         } else {
@@ -3102,7 +3116,7 @@ private:
         // A uniform reduction is order independent across lanes. Paired
         // exchanges and returning operations have no such proof. SRC2
         // also reads another address, so its destinations are exclusive.
-        if (draw_gds && (atomic || source2) && !reduction) {
+        if (draw_gds && (atomic || source2) && (!reduction || pure_store)) {
             for (Word lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
