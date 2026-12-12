@@ -245,10 +245,11 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
     return {Status::Success, {{*raster, basis, original_w, provoking, 0, rectangle, false}}};
 }
 
-// Restricted reference profile: fully inside clip volume, single-pixel
-// centered points or axis-aligned unit-width lines. A line's final pixel
-// is selected explicitly. The interpolation triangle is a mathematical
-// basis only; its edges never determine point/line coverage.
+// Restricted reference profile: fully inside clip volume, centered points or
+// axis-aligned unit-width lines. Point size is taken from the vertex misc
+// export when present. A line's final pixel is selected explicitly. The
+// interpolation triangle is a mathematical basis only; its edges never
+// determine point/line coverage.
 inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, Word corners,
                                   Word provoking, const Viewport& viewport, ClipOptions options,
                                   bool last_pixel) {
