@@ -254,6 +254,18 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
             return EmitFloatCompare(inst, *cmp);
         const auto& dst = inst.dst[0];
         const bool unary = inst.encoding == InstEncoding::VOP1;
+        const bool signed_conversion = inst.opcode == Opcode::V_CVT_F32_I32;
+        if (unary && (signed_conversion || inst.opcode == Opcode::V_CVT_F32_U32) &&
+            ValidSdwaInteger(src) && src.sdwa_sel < SdwaSelector::Dword &&
+            (signed_conversion || !src.input_modifier.sext) &&
+            dst.field == OperandField::VectorGPR && dst.sdwa_sel == SdwaSelector::Dword &&
+            dst.sdwa_dst != SdwaDstUnused::Invalid && !dst.output_modifier.clamp &&
+            dst.output_modifier.multiplier == 0.f) {
+            const auto value = ReadSdwaInteger(src);
+            SetDst(dst, signed_conversion ? ir.ConvertSToF(32, 32, value)
+                                          : ir.ConvertUToF(32, 32, value));
+            return;
+        }
         if (IsDwordFloatAlu(inst.opcode) && (unary || inst.encoding == InstEncoding::VOP2) &&
             dst.field == OperandField::VectorGPR && dst.sdwa_sel == SdwaSelector::Dword &&
             dst.sdwa_dst != SdwaDstUnused::Invalid && ValidSdwaFloat(src) &&

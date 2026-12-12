@@ -989,18 +989,24 @@ enum class ModifierFunction : Word {
     FindLow, FindHighU, FindHighS, CountBits, MaskBits, Mul24S, Mul24U,
     MultiplyAccumulate,
     LaneMaskCountLow, LaneMaskCountHigh,
+    SignedToF32, UnsignedToF32,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
+constexpr bool ModifierIntToFloat(ModifierFunction f) {
+    return f == ModifierFunction::SignedToF32 || f == ModifierFunction::UnsignedToF32;
+}
 constexpr bool ModifierUnary(ModifierFunction f) {
     return f == ModifierFunction::Move || f == ModifierFunction::Not ||
            f == ModifierFunction::ReverseBits ||
-           (f >= ModifierFunction::FindLow && f <= ModifierFunction::FindHighS);
+           (f >= ModifierFunction::FindLow && f <= ModifierFunction::FindHighS) ||
+           ModifierIntToFloat(f);
 }
 constexpr bool ModifierFloat(ModifierFunction f) {
-    return f>=ModifierFunction::AddF32&&f<=ModifierFunction::MulF32;
+    return (f >= ModifierFunction::AddF32 && f <= ModifierFunction::MulF32) ||
+           ModifierIntToFloat(f);
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::LaneMaskCountHigh;
+    return f <= ModifierFunction::UnsignedToF32;
 }
 
 constexpr Word UnpackPrecisionMode(Word mode, bool wide) {
@@ -1105,6 +1111,10 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
     case F::SubF32:return Float32::Evaluate(Float32::Function::Sub,x,y,mode);
     case F::SubRevF32:return Float32::Evaluate(Float32::Function::Sub,y,x,mode);
     case F::MulF32:return Float32::Evaluate(Float32::Function::Mul,x,y,mode);
+    case F::SignedToF32:
+        return Float32::Evaluate(Float32::Function::I32ToF32, x, 0, mode);
+    case F::UnsignedToF32:
+        return Float32::Evaluate(Float32::Function::U32ToF32, x, 0, mode);
     case F::ReverseBits:return ReverseBits32(x);
     case F::ShlRev:return y<<(x&31u);
     case F::ShrRev:return y>>(x&31u);
@@ -2372,20 +2382,26 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         return next();
     }
     case Op::SdwaAlu: {
-        const auto fn=static_cast<ModifierFunction>(i.imm&31u);
+        const auto fn=static_cast<ModifierFunction>((i.imm&31u)|((i.imm>>25u)&32u));
         const auto ka=static_cast<OperandKind>((i.imm>>5)&3u),
                    kb=static_cast<OperandKind>((i.imm>>7)&3u);
         const Word s0=(i.imm>>9)&7u,s1=(i.imm>>12)&7u,
                    ds=(i.imm>>15)&7u,unused=(i.imm>>20)&3u;
         const Word mode = (i.imm >> 22) & 15u, mod0 = (i.imm >> 26) & 3u,
                    mod1 = (i.imm >> 28) & 3u;
+        const Word output = i.imm >> 32;
         const bool sx=(i.imm&(1u<<18))!=0,sy=(i.imm&(1u<<19))!=0;
         const bool unary=ModifierUnary(fn),preserve=unused==2&&ds!=6;
         const bool accumulate = fn == ModifierFunction::MultiplyAccumulate;
         const bool floating = ModifierFloat(fn) || accumulate;
-        if(i.imm>=(Mask{1}<<30)||!ValidModifier(fn)||!vr(i.dst)||
+        const bool conversion = ModifierIntToFloat(fn);
+        const bool bad_float_selection = conversion
+            ? s0 == 6 || ds != 6 || mod0 || output ||
+              (fn == ModifierFunction::UnsignedToF32 && sx)
+            : s0 != 6 || s1 != 6 || ds != 6 || sx || sy;
+        if((i.imm & (Mask{1} << 31)) || output > 7 || !ValidModifier(fn)||!vr(i.dst)||
            s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
-           (floating ? s0 != 6 || s1 != 6 || ds != 6 || sx || sy : mode || mod0 || mod1) ||
+           (floating ? bad_float_selection : mode || mod0 || mod1 || output) ||
            (unary&&(i.b||kb!=OperandKind::Immediate||s1!=6||sy)))return Status::InvalidProgram;
         if(!active)return next();
         if(!OperandDefined(s,ka,i.a,active)||

@@ -3373,8 +3373,9 @@ bool fp64_conversion_admissible(uint f, uvec2 x) {
     if (f == 2u) return fp_finite(x.x) || (x.x & 0x7fffffffu) == 0x7f800000u;
     return f < 3u || fp64_finite(x) || (f == 5u && fp64_infinity(x));
 }
-bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u);}
-bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u;}
+bool modifier_int_to_float(uint f){return f==31u||f==32u;}
+bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||modifier_int_to_float(f);}
+bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f);}
 bool valid_dpp(uint c){
     return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
            (c>=0x121u&&c<=0x12fu)||c==0x130u||c==0x134u||c==0x138u||
@@ -3434,6 +3435,8 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane){
     case 25u:return ((1u<<(x&31u))-1u)<<(y&31u);
     case 26u:return uint(bitfieldExtract(int(x),0,24))*uint(bitfieldExtract(int(y),0,24));
     case 27u:return (x&0xffffffu)*(y&0xffffffu);
+    case 31u:return fp_eval(7u,x,0u,mode);
+    case 32u:return fp_eval(8u,x,0u,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -5728,7 +5731,7 @@ uint step_wave(uint w) {
         break;
     }
     case SDWA_ALU: {
-        uint f=imm.x&31u,ka=(imm.x>>5u)&3u,kb=(imm.x>>7u)&3u,
+        uint f=(imm.x&31u)|((imm.x>>25u)&32u),ka=(imm.x>>5u)&3u,kb=(imm.x>>7u)&3u,
              s0=(imm.x>>9u)&7u,s1=(imm.x>>12u)&7u,ds=(imm.x>>15u)&7u,
              unused=(imm.x>>20u)&3u;
         uint mode = (imm.x >> 22u) & 15u, m0 = (imm.x >> 26u) & 3u,
@@ -5736,11 +5739,15 @@ uint step_wave(uint w) {
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
         bool accumulate=f==28u,floating=modifier_float(f);
-        if(imm.y!=0u||imm.x>=(1u<<30u)||f>30u||dst>=256u||
+        bool conversion=modifier_int_to_float(f);
+        bool bad_float_selection=conversion
+            ? s0==6u||ds!=6u||m0!=0u||imm.y!=0u||(f==32u&&sx)
+            : s0!=6u||s1!=6u||ds!=6u||sx||sy;
+        if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>32u||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
-           (floating ? s0 != 6u || s1 != 6u || ds != 6u || sx || sy :
-                       mode != 0u || m0 != 0u || m1 != 0u) ||
+           (floating ? bad_float_selection :
+                       mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u) ||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||
