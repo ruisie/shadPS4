@@ -1719,77 +1719,14 @@ struct VirtualGraphicsBackend {
         std::span<const Shader::Replay::DrawPrivateStageGroup> groups,
         std::span<const Shader::Virtual::Instruction> code, u32 budget) {
         namespace R = Shader::Replay;
-        namespace V = Shader::Virtual;
-        namespace G = V::Gpu;
         if (groups.size() > wave_budget)
             return false;
-        auto schedule = R::DrawWaveSchedule::Create(static_cast<u32>(groups.size()), budget);
-        const auto program = G::PackProgram(code);
-        if (!schedule || program.empty())
-            return false;
-        struct Checkpoint {
-            u32 invocations{}, lds_words{};
-            std::size_t group_words{};
-            std::vector<u32> state;
-        };
-        std::vector<Checkpoint> checkpoints;
-        checkpoints.reserve(groups.size());
-        for (const auto& group : groups) {
-            const auto& resources = group.resources;
-            if (!group.Valid())
-                return false;
-            const u32 invocations = group.state->InvocationCount();
-            auto state = G::PackWorkgroup(invocations, *group.state, V::Status::Advanced);
-            const auto group_words = state.size();
-            if (state.empty() ||
-                (!resources.bindings.empty() &&
-                 !G::AppendRawBuffers(state, resources.bindings, resources.storage)) ||
-                state.size() > max_bytes / sizeof(u32))
-                return false;
-            checkpoints.push_back({invocations, static_cast<u32>(group.state->LdsWords()),
-                                   group_words, std::move(state)});
-        }
         wave_budget -= groups.size();
-        const auto result = schedule->Run([&](auto slice) {
-            auto& checkpoint = checkpoints[slice.group];
-            const auto& resources = groups[slice.group].resources;
-            const G::Dispatch dispatch{
-                G::AbiVersion, 1, checkpoint.invocations, checkpoint.lds_words,
-                static_cast<u32>(code.size()), slice.budget,
-                static_cast<u32>(resources.storage.size()), 0,
-                static_cast<u32>(resources.bindings.size()), 0,
-                resources.capture_context.has_value()};
-            if (!Run(wave, dispatch, program, checkpoint.state) ||
-                checkpoint.state[0] > static_cast<u32>(V::Status::ResourceUnavailable))
-                return V::Status::InvalidProgram;
-            const auto status = static_cast<V::Status>(checkpoint.state[0]);
-            if (status == V::Status::ResourceUnavailable && resources.capture_context) {
-                const auto checkpoint_group = std::span{checkpoint.state}.first(checkpoint.group_words);
-                capture_fault(*resources.capture_context, code,
-                              G::ResourceFaultWave(checkpoint_group, checkpoint.invocations));
-            }
-            return status;
-        });
-        if (result != V::Status::Halted)
-            return false;
-        std::vector<std::vector<u32>> outputs;
-        outputs.reserve(groups.size());
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            const auto& resources = groups[i].resources;
-            outputs.emplace_back(groups[i].output.size());
-            if (!resources.AcceptOutput(std::span{checkpoints[i].state}.last(resources.storage.size()),
-                                        outputs.back()))
-                return false;
-        }
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            std::ranges::copy(outputs[i], groups[i].output.begin());
-            if (groups[i].checkpoint) {
-                auto& checkpoint = checkpoints[i];
-                checkpoint.state.resize(checkpoint.group_words);
-                *groups[i].checkpoint = std::move(checkpoint.state);
-            }
-        }
-        return true;
+        return R::ExecutePackedPrivateStageBatch(
+            groups, code, budget, max_bytes, R::DrawSynchronizedBatch::MaxCheckpointBytes,
+            [&](const auto& dispatch, auto program, auto state) {
+                return Run(wave, dispatch, program, state);
+            }, capture_fault);
     }
 
     Shader::Fragment::BatchResult Merge(
