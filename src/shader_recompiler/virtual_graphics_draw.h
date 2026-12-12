@@ -1906,6 +1906,125 @@ private:
     Virtual::Status failure = Virtual::Status::InvalidProgram;
 };
 
+// Explicit synchronized participant set. Unlike ordinary graphics
+// replay, these groups share one dispatch-style GWS/GDS backing and
+// cannot publish independently. This is a private execution primitive;
+// the renderer must establish the PS4 participant/allocation contract
+// before selecting it for a real graphics stage.
+class DrawSynchronizedBatch {
+public:
+    static constexpr std::uint64_t MaxCheckpointBytes = 256ull * 1024 * 1024;
+    struct Output {
+        std::vector<std::vector<Word>> groups;
+        std::vector<Word> gds;
+    };
+
+    static std::optional<DrawSynchronizedBatch> Create(
+        std::span<const WorkgroupState> participants, Virtual::GwsPartition partition,
+        std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes) {
+        using namespace Virtual;
+        if (participants.empty() || participants.size() > GwsMaxGroups ||
+            gds.size() > MaxGdsWords || !partition.Valid())
+            return std::nullopt;
+        DrawSynchronizedBatch batch;
+        const Word waves = static_cast<Word>(participants.front().Waves().size());
+        const Word count = static_cast<Word>(participants.size());
+        auto sync = MakeGwsStorage(count, waves, partition);
+        if (sync.empty())
+            return std::nullopt;
+        // The backing is stored only once, not duplicated into each
+        // checkpoint. Its synchronization metadata is never returned
+        // to the guest or included in the GDS writeback.
+        const auto bytes = (std::uint64_t{sync.size()} + gds.size() * 4ull) * sizeof(Word);
+        if (bytes > checkpoint_limit)
+            return std::nullopt;
+        checkpoint_limit -= bytes;
+        batch.gds_words = static_cast<Word>(gds.size());
+        if (!gds.empty()) {
+            batch.storage.resize(gds.size() * 4);
+            std::ranges::copy(gds, batch.storage.begin());
+            batch.bindings.push_back({{}, 0, batch.gds_words, 0,
+                                      ResourceKind::GdsDispatchSnapshot});
+        }
+        batch.sync_first = static_cast<Word>(batch.storage.size());
+        batch.bindings.push_back({{}, batch.sync_first, static_cast<Word>(sync.size()), 0,
+                                  ResourceKind::GwsSnapshot});
+        batch.storage.insert(batch.storage.end(), sync.begin(), sync.end());
+        if (!Gpu::RawBindingsFit(batch.bindings, batch.storage.size()))
+            return std::nullopt;
+        for (const auto& group : participants) {
+            if (!group.IsValid() || group.HasLanePrivateLds() || group.Waves().size() != waves)
+                return std::nullopt;
+            const Word n = group.InvocationCount();
+            const Word lds = static_cast<Word>(group.LdsWords());
+            const Word words = Gpu::GroupWords(n, lds);
+            if (!words || std::uint64_t{words} * sizeof(Word) > checkpoint_limit)
+                return std::nullopt;
+            checkpoint_limit -= std::uint64_t{words} * sizeof(Word);
+            auto packed = Gpu::PackWorkgroup(n, group, Status::Advanced);
+            if (packed.size() != words)
+                return std::nullopt;
+            batch.groups.push_back({n, lds, std::move(packed)});
+        }
+        return batch;
+    }
+
+    template <typename ExecuteSlice>
+    std::optional<Output> Execute(std::span<const Virtual::Instruction> code, Word budget,
+                                  Word quantum, ExecuteSlice&& execute) {
+        using namespace Virtual;
+        if (started || code.empty() || code.size() > std::numeric_limits<Word>::max())
+            return std::nullopt;
+        started = true;
+        auto schedule = DrawWaveSchedule::Create(static_cast<Word>(groups.size()), budget, quantum);
+        const auto program = Gpu::PackProgram(code);
+        if (!schedule || program.empty())
+            return std::nullopt;
+        const auto status = schedule->Run([&](auto slice) {
+            auto& group = groups[slice.group];
+            auto packed = group.words;
+            const std::size_t group_words = packed.size();
+            if (!Gpu::AppendRawBuffers(packed, bindings, storage))
+                return Status::InvalidProgram;
+            const Gpu::Dispatch dispatch{Gpu::AbiVersion, 1, group.invocations, group.lds_words,
+                static_cast<Word>(code.size()), slice.budget, static_cast<Word>(storage.size()),
+                0, static_cast<Word>(bindings.size()), slice.group + 1};
+            const auto headers = std::vector<Word>(packed.begin() + group_words,
+                packed.begin() + group_words + bindings.size() * Gpu::RawBufferHeader);
+            if (!execute(dispatch, std::span<const Word>{program}, std::span<Word>{packed}) ||
+                packed[0] > static_cast<Word>(Status::ResourceUnavailable) ||
+                !std::ranges::equal(headers, std::span{packed}.subspan(group_words, headers.size())))
+                return Status::InvalidProgram;
+            const auto result = static_cast<Status>(packed[0]);
+            if (result == Status::Halted || result == Status::BudgetExhausted) {
+                std::ranges::copy(std::span{packed}.first(group_words), group.words.begin());
+                std::ranges::copy(std::span{packed}.last(storage.size()), storage.begin());
+            }
+            return result;
+        });
+        if (status != Status::Halted ||
+            !GwsQuiescent(std::span{storage}.subspan(sync_first)))
+            return std::nullopt;
+        Output output;
+        output.groups.reserve(groups.size());
+        for (auto& group : groups)
+            output.groups.push_back(std::move(group.words));
+        output.gds.assign(storage.begin(), storage.begin() + gds_words);
+        return output;
+    }
+
+private:
+    struct Group {
+        Word invocations{}, lds_words{};
+        std::vector<Word> words;
+    };
+    std::vector<Group> groups;
+    std::vector<Gpu::RawBinding> bindings;
+    std::vector<Word> storage;
+    Word sync_first{}, gds_words{};
+    bool started{};
+};
+
 struct CpuDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& state,
                                              std::span<const Virtual::Instruction> code,
