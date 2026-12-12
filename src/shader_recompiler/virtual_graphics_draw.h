@@ -910,6 +910,8 @@ enum class Topology {
     AdjacentLineStrip,
     AdjacentTriangleList,
     AdjacentTriangleStrip,
+    QuadList,
+    QuadStrip,
 };
 
 constexpr Word PrimitiveCorners(Topology topology) {
@@ -925,6 +927,8 @@ constexpr Word PrimitiveCorners(Topology topology) {
     case Topology::AdjacentLineStrip: return 4;
     case Topology::AdjacentTriangleList:
     case Topology::AdjacentTriangleStrip: return 6;
+    case Topology::QuadList:
+    case Topology::QuadStrip: return 4;
     }
     return 0;
 }
@@ -1010,7 +1014,11 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                      std::uint64_t{limits.primitives} * 3 + limits.vertices)
         return {DrawStatus::CapacityExceeded, {}, {}};
     const Word corners = PrimitiveCorners(input.topology);
-    const bool adjacent = corners > 3;
+    const bool adjacent = input.topology == Topology::AdjacentLineList ||
+                          input.topology == Topology::AdjacentLineStrip ||
+                          input.topology == Topology::AdjacentTriangleList ||
+                          input.topology == Topology::AdjacentTriangleStrip;
+    const bool quad = input.topology == Topology::QuadList || input.topology == Topology::QuadStrip;
     for (Word instance = 0; instance < input.instance_count; ++instance) {
         const Word iid = input.base_instance + instance;
         Tessellation::PatchIdentity identity{input.draw, 0, iid, 0, 0, 0};
@@ -1051,7 +1059,24 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                                                  Tessellation::InvalidSlot,
                                                  Tessellation::InvalidSlot};
             Word provoking = input.last_provoking ? std::min<Word>(corners - 1, 2) : 0;
-            if (!adjacent) {
+            if (quad) {
+                const auto emit_quad = [&](std::array<Word, 3> triangle, Word provoking_slot) {
+                    if (result.primitives.size() >= limits.primitives)
+                        return false;
+                    result.primitives.push_back({identity,
+                                                 static_cast<Word>(result.primitives.size()),
+                                                 3,
+                                                 triangle,
+                                                 {},
+                                                 provoking_slot});
+                    return true;
+                };
+                const Word first_provoking = input.last_provoking ? 2u : 0u;
+                const Word second_provoking = input.last_provoking ? 2u : 0u;
+                if (!emit_quad({pending[0], pending[1], pending[2]}, first_provoking) ||
+                    !emit_quad({pending[2], pending[1], pending[3]}, second_provoking))
+                    return {DrawStatus::CapacityExceeded, {}, {}};
+            } else if (!adjacent) {
                 for (Word corner = 0; corner < corners; ++corner)
                     ordered[corner] = pending[corner];
                 if (input.topology == Topology::TriangleStrip && (parity & 1)) {
@@ -1082,7 +1107,8 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                                          provoking});
             if (input.topology == Topology::TriangleList || input.topology == Topology::PointList ||
                 input.topology == Topology::LineList || input.topology == Topology::AdjacentLineList ||
-                input.topology == Topology::AdjacentTriangleList) {
+                input.topology == Topology::AdjacentTriangleList ||
+                input.topology == Topology::QuadList) {
                 length = 0;
             } else if (input.topology == Topology::LineStrip || input.topology == Topology::LineLoop) {
                 pending[0] = pending[1];
@@ -1099,6 +1125,10 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
                     pending[corner] = pending[corner + 2];
                 length = keep;
                 ++parity;
+            } else if (input.topology == Topology::QuadStrip) {
+                pending[0] = pending[2];
+                pending[1] = pending[3];
+                length = 2;
             } else {
                 pending[1] = pending[2];
                 length = 2;
