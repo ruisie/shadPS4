@@ -185,6 +185,7 @@ enum class Op : std::uint8_t {
     ScalarMemtime,
     DeviceMemoryBarrier,
     Float64TrigPreop,
+    SetHalt,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -2934,6 +2935,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::Halt:
         s.halted = true;
         return Status::Halted;
+    case Op::SetHalt:
+        if (i.dst || i.a || i.b || i.imm > 1u)
+            return Status::InvalidProgram;
+        if (i.imm) {
+            s.halted = true;
+            return Status::Halted;
+        }
+        return next();
     }
     return Status::InvalidProgram;
 }

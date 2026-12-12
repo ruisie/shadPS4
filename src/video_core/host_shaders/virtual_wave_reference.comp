@@ -69,6 +69,7 @@ const uint GWS = 93u;
 const uint SCALAR_MEMTIME = 94u;
 const uint DEVICE_MEMORY_BARRIER = 95u;
 const uint FLOAT64_TRIG_PREOP = 96u;
+const uint SET_HALT = 97u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -6771,6 +6772,14 @@ uint step_wave(uint w) {
     case HALT:
         words[base + DONE] = 1u;
         return ADVANCED;
+    case SET_HALT:
+        if (dst != 0u || a != 0u || b != 0u || imm.y != 0u || imm.x > 1u)
+            return INVALID;
+        if (imm.x != 0u) {
+            words[base + DONE] = 1u;
+            return ADVANCED;
+        }
+        break;
     default:
         return INVALID;
     }
