@@ -3212,6 +3212,7 @@ struct DrawPrivateStageGroup {
                std::ranges::all_of(resources.bindings, [](const auto& binding) {
                    using Kind = Virtual::ResourceKind;
                    return Gpu::ParallelReadOnlyBinding(binding) ||
+                          binding.kind == Kind::GeometryInput ||
                           binding.kind == Kind::GeometryStream || binding.kind == Kind::TessFactors ||
                           binding.kind == Kind::PatchMemory;
                });
