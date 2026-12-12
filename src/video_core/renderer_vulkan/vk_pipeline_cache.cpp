@@ -468,6 +468,11 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
         requires_virtual_execution = true;
         return false;
     }
+    if (regs.primitive_type == AmdGpu::PrimitiveType::RectList &&
+        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::Vs) {
+        requires_virtual_execution = true;
+        return false;
+    }
     auto& key = graphics_key;
 
     const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
