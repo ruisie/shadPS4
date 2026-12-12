@@ -115,6 +115,10 @@ vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type) {
         return vk::PrimitiveTopology::eLineList;
     case AmdGpu::PrimitiveType::LineStrip:
         return vk::PrimitiveTopology::eLineStrip;
+    case AmdGpu::PrimitiveType::LineLoop:
+        // Graphics pipeline selection routes line loops to virtual replay;
+        // keep a valid fallback topology for state inspection paths.
+        return vk::PrimitiveTopology::eLineStrip;
     case AmdGpu::PrimitiveType::TriangleList:
         return vk::PrimitiveTopology::eTriangleList;
     case AmdGpu::PrimitiveType::TriangleFan:
