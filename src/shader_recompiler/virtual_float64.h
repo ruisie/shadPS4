@@ -176,7 +176,7 @@ constexpr Bits ModifyOutput(Bits value, Word modifier, Word mode) {
 // software range reduction. Keep the ROM as documented 24-bit chunks so this
 // path is independent of host floating-point or subgroup width.
 constexpr Bits TrigPreop(Bits input, Word selector, Word mode, Word output = 0) {
-    constexpr std::array<Word, 56> chunks{
+    constexpr std::array<Word, 51> chunks{
         0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C,
         0x439041, 0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A, 0x424DD2, 0xE00649,
         0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44,
