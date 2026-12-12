@@ -1549,6 +1549,7 @@ struct FragmentStage {
     FragmentExportLayout exports{};
     ReadOnlyBufferSet resources{};
     Word lds_bytes{};
+    const SynchronizedStageContract* synchronized{};
 };
 struct DrawRasterState {
     Viewport viewport;
@@ -1646,7 +1647,7 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::Gws:
             // Only a stage with a certified participant/allocation
             // contract may select the shared synchronization scheduler.
-            if (!synchronized || fragment)
+            if (!synchronized || local == LocalMemoryAccess::LanePrivate)
                 return false;
             break;
         case Op::GdsAccess32:
@@ -3055,10 +3056,14 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                     std::vector<Fragment::OrderedSampleEvent>& events,
                                     Word& quad_count, DrawLimits limits) {
     const bool resource_writes =
-        fs.resources.capture_context || !fs.resources.resource_updates.empty();
+        fs.resources.MayWrite() || (fs.synchronized && !fs.synchronized->gds.empty());
+    if (fs.synchronized && (!fs.synchronized->Valid(fs.resources) || fs.lds_bytes))
+        return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
-                                false, resource_writes) ||
-        !ReadOnlyBuffersAdmissible(fs.code, fs.resources) || fs.code.size() > limits.instructions ||
+                                false, resource_writes, fs.synchronized != nullptr) ||
+        !ReadOnlyBuffersAdmissible(fs.code, fs.resources, false,
+                                   fs.synchronized && !fs.synchronized->gds.empty()) ||
+        fs.code.size() > limits.instructions ||
         merger.schedule != Fragment::Schedule::Late)
         return {DrawStatus::UnsupportedStage};
     const auto samples = raster.samples.size();
@@ -3092,8 +3097,96 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         std::min(static_cast<int>(right_edge), raster.scissor.right),
         std::min(static_cast<int>(bottom_edge), raster.scissor.bottom)};
     if (scissor.left >= scissor.right || scissor.top >= scissor.bottom)
-        return {};
+        return fs.synchronized ? DrawResult{DrawStatus::InvalidInput} : DrawResult{};
     DrawResult result;
+    struct DeferredFragment {
+        Fragment::FragmentWave wave;
+        std::vector<Fragment::QuadRecord> quads;
+        ClippedTriangle triangle;
+    };
+    std::vector<DeferredFragment> deferred;
+    std::vector<WorkgroupState> participants;
+    std::uint64_t retained_bytes = 0;
+    if (fs.synchronized) {
+        deferred.reserve(fs.synchronized->wave_lanes.size());
+        participants.reserve(fs.synchronized->wave_lanes.size());
+    }
+    // The same export and coverage validation is used for ordinary
+    // replay and the complete synchronized participant set.
+    const auto consume = [&](const Fragment::FragmentWave& wave,
+                             std::span<const Fragment::QuadRecord> active_quads,
+                             const ClippedTriangle& triangle,
+                             const WorkgroupState& group,
+                             std::span<const Word> checkpoint) -> DrawResult {
+        const auto* state = &group;
+        const auto* packed = &checkpoint;
+        ++result.fragment_waves;
+        if (raster.attachmentless) {
+            // There are no framebuffer events, but the wave must still finish
+            // its fragment export protocol before its image writes can commit.
+            const Word lane = std::countr_zero(wave.coverage);
+            if (!ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports, 0,
+                                   static_cast<Word>(state->LdsWords())))
+                return {DrawStatus::ShaderFailed};
+            return {};
+        }
+        for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
+            if (!(wave.coverage & Virtual::LaneBit(lane)))
+                continue;
+            const auto& pixel = active_quads[wave.first_quad + lane / 4].lanes[lane % 4];
+            const auto positions = Fragment::SamplePositionsForLane(
+                raster.samples, raster.per_lane_samples, lane % 4);
+            if (!scissor.Contains(pixel.x, pixel.y))
+                return {DrawStatus::RasterFailed};
+            for (Word sample = 0; sample < samples; ++sample) {
+                if (!(pixel.coverage & (1u << sample)))
+                    continue;
+                auto shader =
+                    ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports,
+                                      sample, static_cast<Word>(state->LdsWords()));
+                if (!shader || (samples > 1 && shader->depth &&
+                                (*shader->depth < 0.0f || *shader->depth > 1.0f)))
+                    return {DrawStatus::ShaderFailed};
+                if (raster.alpha_coverage.enabled && !shader->killed &&
+                    shader->sample_enabled) {
+                    if ((shader->integer_targets & 1u) || !(shader->written[0] & 8u))
+                        return {DrawStatus::ShaderFailed};
+                    const auto alpha_mask = Fragment::AlphaCoverageMask(
+                        raster.alpha_coverage, static_cast<Word>(samples),
+                        lane % 4, shader->colors[0][3]);
+                    if (!alpha_mask)
+                        return {DrawStatus::UnsupportedStage};
+                    shader->sample_enabled = (*alpha_mask & (1u << sample)) != 0;
+                }
+                if (events.size() >= limits.events)
+                    return {DrawStatus::CapacityExceeded};
+                const Fragment::Point p{
+                    std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
+                    std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
+                std::array<double, 3> depth{};
+                for (Word i = 0; i < 3; ++i)
+                    depth[triangle.raster.source_indices[i]] =
+                        triangle.raster.vertices[i].depth;
+                const auto z = Fragment::Interpolate(triangle.raster, p, depth,
+                                                     Fragment::Interpolation::Linear);
+                if (!z || !std::isfinite(static_cast<float>(*z)))
+                    return {DrawStatus::RasterFailed};
+                const Word index = static_cast<Word>(
+                    (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} *
+                         raster.width +
+                     (static_cast<Word>(pixel.x) - raster.origin_x)) *
+                        samples +
+                    sample);
+                events.push_back(
+                    {events.size(),
+                     index,
+                     {static_cast<float>(*z), true,
+                      triangle.raster.positive_winding == raster.clip.front_positive},
+                     *shader});
+            }
+        }
+        return {};
+    };
     for (const auto& primitive : primitives) {
         std::array<VertexOutput, 3> original;
         if (!primitive.corners || primitive.corners > 3 ||
@@ -3203,83 +3296,61 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             return {DrawStatus::ShaderFailed};
                         states.push_back(std::move(*state));
                     }
-                    auto batch = ExecuteStageGroups(backend, states, fs.code, limits.instructions,
-                                                    fs.resources);
-                    if (!batch || batch->size() != states.size())
-                        return {DrawStatus::ShaderFailed};
-                    for (std::size_t j = 0; j < states.size(); ++j) {
-                        const auto& wave = waves.waves[first + j];
-                        const auto* state = &states[j];
-                        const auto* packed = &(*batch)[j];
-                        ++result.fragment_waves;
-                        if (raster.attachmentless) {
-                            // There are no framebuffer events, but the wave must still finish
-                            // its fragment export protocol before its image writes can commit.
-                            const Word lane = std::countr_zero(wave.coverage);
-                            if (!ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports, 0,
-                                                   static_cast<Word>(state->LdsWords())))
-                                return {DrawStatus::ShaderFailed};
-                            continue;
+                    if (fs.synchronized) {
+                        for (std::size_t j = 0; j < states.size(); ++j) {
+                            const auto& wave = waves.waves[first + j];
+                            const auto index = participants.size();
+                            if (index >= fs.synchronized->wave_lanes.size() ||
+                                fs.synchronized->wave_lanes[index] != states[j].InvocationCount())
+                                return {DrawStatus::InvalidInput};
+                            const auto words = Gpu::GroupWords(states[j].InvocationCount(), 0);
+                            retained_bytes += std::uint64_t{words} * sizeof(Word) +
+                                std::uint64_t{wave.quad_count} * sizeof(Fragment::QuadRecord) +
+                                sizeof(DeferredFragment);
+                            if (retained_bytes > DrawSynchronizedBatch::MaxCheckpointBytes)
+                                return {DrawStatus::CapacityExceeded};
+                            const auto records = active_quads.subspan(wave.first_quad, wave.quad_count);
+                            deferred.push_back({wave, {records.begin(), records.end()}, triangle});
+                            deferred.back().wave.first_quad = 0;
+                            participants.push_back(std::move(states[j]));
                         }
-                        for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
-                            if (!(wave.coverage & Virtual::LaneBit(lane)))
-                                continue;
-                            const auto& pixel = active_quads[wave.first_quad + lane / 4].lanes[lane % 4];
-                            const auto positions = Fragment::SamplePositionsForLane(
-                                raster.samples, raster.per_lane_samples, lane % 4);
-                            if (!scissor.Contains(pixel.x, pixel.y))
-                                return {DrawStatus::RasterFailed};
-                            for (Word sample = 0; sample < samples; ++sample) {
-                                if (!(pixel.coverage & (1u << sample)))
-                                    continue;
-                                auto shader =
-                                    ReadFragmentColor(*packed, wave.quad_count * 4, lane, fs.exports,
-                                                      sample, static_cast<Word>(state->LdsWords()));
-                                if (!shader || (samples > 1 && shader->depth &&
-                                                (*shader->depth < 0.0f || *shader->depth > 1.0f)))
-                                    return {DrawStatus::ShaderFailed};
-                                if (raster.alpha_coverage.enabled && !shader->killed &&
-                                    shader->sample_enabled) {
-                                    if ((shader->integer_targets & 1u) || !(shader->written[0] & 8u))
-                                        return {DrawStatus::ShaderFailed};
-                                    const auto alpha_mask = Fragment::AlphaCoverageMask(
-                                        raster.alpha_coverage, static_cast<Word>(samples),
-                                        lane % 4, shader->colors[0][3]);
-                                    if (!alpha_mask)
-                                        return {DrawStatus::UnsupportedStage};
-                                    shader->sample_enabled = (*alpha_mask & (1u << sample)) != 0;
-                                }
-                                if (events.size() >= limits.events)
-                                    return {DrawStatus::CapacityExceeded};
-                                const Fragment::Point p{
-                                    std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
-                                    std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
-                                std::array<double, 3> depth{};
-                                for (Word i = 0; i < 3; ++i)
-                                    depth[triangle.raster.source_indices[i]] =
-                                        triangle.raster.vertices[i].depth;
-                                const auto z = Fragment::Interpolate(triangle.raster, p, depth,
-                                                                     Fragment::Interpolation::Linear);
-                                if (!z || !std::isfinite(static_cast<float>(*z)))
-                                    return {DrawStatus::RasterFailed};
-                                const Word index = static_cast<Word>(
-                                    (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} *
-                                         raster.width +
-                                     (static_cast<Word>(pixel.x) - raster.origin_x)) *
-                                        samples +
-                                    sample);
-                                events.push_back(
-                                    {events.size(),
-                                     index,
-                                     {static_cast<float>(*z), true,
-                                      triangle.raster.positive_winding == raster.clip.front_positive},
-                                     *shader});
-                            }
+                    } else {
+                        auto batch = ExecuteStageGroups(backend, states, fs.code, limits.instructions,
+                                                        fs.resources);
+                        if (!batch || batch->size() != states.size())
+                            return {DrawStatus::ShaderFailed};
+                        for (std::size_t j = 0; j < states.size(); ++j) {
+                            const auto consumed = consume(waves.waves[first + j], active_quads,
+                                                          triangle, states[j], (*batch)[j]);
+                            if (consumed.status != DrawStatus::Success)
+                                return consumed;
                         }
                     }
                     first += states.size();
                 }
             }
+        }
+    }
+    if (fs.synchronized) {
+        if (!fs.synchronized->Matches(participants))
+            return {DrawStatus::InvalidInput};
+        auto batch = ExecuteCertifiedStage(*fs.synchronized, participants, fs.code,
+                                           limits.instructions, fs.resources, backend);
+        if (!batch)
+            return {DrawStatus::ShaderFailed};
+        const auto initial_events = events.size();
+        for (std::size_t i = 0; i < deferred.size(); ++i) {
+            const auto& job = deferred[i];
+            const auto consumed = consume(job.wave, job.quads, job.triangle,
+                                          participants[i], batch->groups[i]);
+            if (consumed.status != DrawStatus::Success) {
+                events.resize(initial_events);
+                return consumed;
+            }
+        }
+        if (!fs.synchronized->Publish(fs.resources, *batch)) {
+            events.resize(initial_events);
+            return {DrawStatus::ShaderFailed};
         }
     }
     return result;
@@ -3847,6 +3918,8 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                     const Fragment::MergerState& merger,
                                     std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                     DrawLimits limits = {}, const GeometryStage* gs = nullptr) {
+    if (fs.synchronized && draws.size() != 1)
+        return {DrawStatus::UnsupportedStage};
     Word quad_count = 0;
     DrawResult result;
     std::vector<Fragment::OrderedSampleEvent> events;
@@ -4007,9 +4080,11 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         !ReadOnlyBuffersAdmissible(tes.code, tes.resources, true,
                                    tes.synchronized && !tes.synchronized->gds.empty()) ||
         !ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
-                                false, fs.resources.capture_context ||
-                                           !fs.resources.resource_updates.empty()) ||
-        !ReadOnlyBuffersAdmissible(fs.code, fs.resources) ||
+                                false, fs.resources.MayWrite() ||
+                                    (fs.synchronized && !fs.synchronized->gds.empty()),
+                                fs.synchronized != nullptr) ||
+        !ReadOnlyBuffersAdmissible(fs.code, fs.resources, false,
+                                   fs.synchronized && !fs.synchronized->gds.empty()) ||
         tes.code.size() > limits.instructions || fs.code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};
     if (plan.invocations.size() > limits.vertices || plan.waves.size() > limits.vertices ||
