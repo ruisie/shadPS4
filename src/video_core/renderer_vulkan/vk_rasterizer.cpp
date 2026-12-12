@@ -2786,7 +2786,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
     const auto point_sprite = point_draw ? R::PointSpriteControl::Decode(interp_control)
                                          : std::nullopt;
-    if ((point_draw || line_draw) && (tessellated || geometry || multisampled))
+    if ((point_draw || line_draw) && (tessellated || geometry))
         return false;
     if (rectangle_draw && (tessellated || geometry))
         return false;

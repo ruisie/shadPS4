@@ -3594,7 +3594,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
             return {DrawStatus::InvalidInput};
         if (raster.screen_rectangles && primitive.corners != 3)
             return {DrawStatus::UnsupportedStage};
-        if (primitive.corners != 3 && (!raster.unit_point_line || samples != 1))
+        if (primitive.corners != 3 && !raster.unit_point_line)
             return {DrawStatus::UnsupportedStage};
         for (Word c = 0; c < primitive.corners; ++c) {
             const Word slot = primitive.output_slots[c];
