@@ -2081,7 +2081,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_CMPST_F32:
         case Opcode::DS_CMPST_RTN_F32:
         case Opcode::DS_CMPST_F64:
-        case Opcode::DS_CMPST_RTN_F64: {
+        case Opcode::DS_CMPST_RTN_F64:
+        case Opcode::DS_CONDXCHG32_RTN_B64: {
             bool wide = false, rtn = false;
             Word kind = 2;
             AtomicFunction fn{};
@@ -2417,6 +2418,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 wide = true;
                 rtn = true;
                 fn = AtomicFunction::CmpSwapF;
+                break;
+            case Opcode::DS_CONDXCHG32_RTN_B64:
+                wide = true;
+                rtn = true;
+                fn = AtomicFunction::ConditionalExchange;
                 break;
             case Opcode::DS_WRXCHG_RTN_B32:
                 wide = false;

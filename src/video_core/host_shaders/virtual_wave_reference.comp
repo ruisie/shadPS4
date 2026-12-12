@@ -351,15 +351,16 @@ uint step_lds(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, uve
 const uint ATOMIC_MASKED_OR = 16u;
 const uint ATOMIC_FLOAT_CAS = 17u;
 const uint ATOMIC_WRAP = 18u;
+const uint ATOMIC_CONDITIONAL_EXCHANGE = 19u;
 bool atomic_two_operand(uint fn) {
     return fn == 1u || fn == ATOMIC_MASKED_OR || fn == ATOMIC_FLOAT_CAS || fn == ATOMIC_WRAP;
 }
 bool valid_ds_atomic(uint base, uint extension) {
-    return extension <= 3u && (extension == 0u || base == 1u);
+    return extension <= 4u && (extension == 0u || base == 1u);
 }
 uint decode_ds_atomic(uint base, uint extension) {
     return extension == 1u ? ATOMIC_MASKED_OR : extension == 2u ? ATOMIC_FLOAT_CAS :
-           extension == 3u ? ATOMIC_WRAP : base;
+           extension == 3u ? ATOMIC_WRAP : extension == 4u ? ATOMIC_CONDITIONAL_EXCHANGE : base;
 }
 uint decode_buffer_image_atomic(uint fn) { return fn == 13u ? ATOMIC_FLOAT_CAS : fn; }
 bool float_atomic(uint fn) {return fn==14u||fn==15u;}
@@ -430,6 +431,9 @@ bool atomic_inputs_admissible(uint fn, uvec2 old, uvec2 value, uvec2 compare, bo
 uvec2 atomic_pair(uint fn,uvec2 old,uvec2 value,uvec2 cmp) {
     if (fn == 0u) return value;
     if (fn == 1u) return all(equal(old,cmp))?value:old;
+    if (fn == ATOMIC_CONDITIONAL_EXCHANGE)
+        return uvec2((value.x & 0x80000000u) != 0u ? value.x : old.x,
+                     (value.y & 0x80000000u) != 0u ? value.y : old.y);
     if (fn == ATOMIC_MASKED_OR) return (old & ~cmp) | value;
     if (fn == ATOMIC_FLOAT_CAS) return all(equal(old, cmp)) ||
         ((old.x | cmp.x) == 0u && ((old.y | cmp.y) & 0x7fffffffu) == 0u) ? value : old;
@@ -601,6 +605,7 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     bool cmp=atom&&atomic_two_operand(fn);
     if(!valid_ds_atomic(encoded, imm.y)||(!atom&&imm.y!=0u)||kind>2u||
        (fn==ATOMIC_WRAP&&(width!=1u||!rtn))||
+       (fn==ATOMIC_CONDITIONAL_EXCHANGE&&(width!=2u||!rtn))||
        (!atom&&(flags>>19u)!=0u)||(!cmp&&cmp_reg!=0u)||
        a>=256u||(!read&&b>256u-width)||((read||rtn)&&dst>256u-width)||
        (cmp&&cmp_reg>256u-width))return INVALID;
@@ -6360,7 +6365,8 @@ uint step_wave(uint w) {
                 (imm.x & ~(65535u | GDS_STORE)) != 0u)
                 return INVALID;
         } else if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
-                   (fn == ATOMIC_WRAP && (wide || !rtn))) {
+                   (fn == ATOMIC_WRAP && (wide || !rtn)) ||
+                   (fn == ATOMIC_CONDITIONAL_EXCHANGE && (!wide || !rtn))) {
             return INVALID;
         }
         if (a >= 256u || (store ? b > 256u - width : b != 0u) ||

@@ -45,6 +45,7 @@ enum class AtomicFunction : Word {
     MaskedOr,
     CmpSwapF,
     Wrap,
+    ConditionalExchange,
 };
 
 constexpr bool AtomicTwoOperand(AtomicFunction fn) {
@@ -56,18 +57,18 @@ constexpr bool AtomicTwoOperand(AtomicFunction fn) {
 // otherwise-invalid reverse-subtract selector for floating compare/store.
 constexpr Word DataShareAtomicExtension(AtomicFunction fn) {
     return fn == AtomicFunction::MaskedOr ? 1u : fn == AtomicFunction::CmpSwapF ? 2u :
-           fn == AtomicFunction::Wrap ? 3u : 0u;
+           fn == AtomicFunction::Wrap ? 3u : fn == AtomicFunction::ConditionalExchange ? 4u : 0u;
 }
 constexpr Word EncodeDataShareAtomic(AtomicFunction fn) {
     return DataShareAtomicExtension(fn) ? static_cast<Word>(AtomicFunction::CmpSwap)
                                        : static_cast<Word>(fn);
 }
 constexpr bool ValidDataShareAtomic(Word base, Mask extension) {
-    return extension <= 3 && (!extension || base == static_cast<Word>(AtomicFunction::CmpSwap));
+    return extension <= 4 && (!extension || base == static_cast<Word>(AtomicFunction::CmpSwap));
 }
 constexpr AtomicFunction DecodeDataShareAtomic(Word base, Mask extension) {
     return extension == 1 ? AtomicFunction::MaskedOr : extension == 2 ? AtomicFunction::CmpSwapF :
-           extension == 3 ? AtomicFunction::Wrap
+           extension == 3 ? AtomicFunction::Wrap : extension == 4 ? AtomicFunction::ConditionalExchange
                                                                     : static_cast<AtomicFunction>(base);
 }
 constexpr Word EncodeBufferImageAtomic(AtomicFunction fn) {
@@ -128,6 +129,8 @@ inline Word AtomicValue(AtomicFunction fn, Word old, Word value, Word compare) {
         return (old & ~compare) | value;
     case AtomicFunction::Wrap:
         return old >= compare ? old - compare : old + value;
+    case AtomicFunction::ConditionalExchange:
+        return (value & 0x80000000u) != 0 ? value : old;
     case AtomicFunction::CmpSwapF:
         return old == compare || ((old | compare) & 0x7fffffffu) == 0 ? value : old;
     case AtomicFunction::Add:
@@ -173,6 +176,12 @@ inline Mask AtomicValue64(AtomicFunction fn, Mask old, Mask value, Mask compare)
         return (old & ~compare) | value;
     case AtomicFunction::Wrap:
         return old; // The width validator rejects this 32-bit-only operation.
+    case AtomicFunction::ConditionalExchange:
+        return Mask{(value & 0x80000000u) != 0 ? static_cast<Word>(value)
+                                               : static_cast<Word>(old)} |
+               (Mask{(value & (Mask{1} << 63)) != 0 ? static_cast<Word>(value >> 32)
+                                                    : static_cast<Word>(old >> 32)}
+                << 32);
     case AtomicFunction::CmpSwapF:
         return old == compare || ((old | compare) & 0x7fffffffffffffffull) == 0 ? value : old;
     case AtomicFunction::Add:
@@ -2928,7 +2937,8 @@ private:
                 (static_cast<Word>(inst.imm) & ~(0xffffu | GdsWrite)))
                 return Status::InvalidProgram;
         } else if (!ValidDataShareAtomic(encoded, extension) || (!atomic && extension) ||
-                   (fn == AtomicFunction::Wrap && (wide || !rtn))) {
+                   (fn == AtomicFunction::Wrap && (wide || !rtn)) ||
+                   (fn == AtomicFunction::ConditionalExchange && (!wide || !rtn))) {
             return Status::InvalidProgram;
         }
         if (inst.a >= VectorRegisters || (store ? inst.b > VectorRegisters - width : inst.b != 0) ||
@@ -3923,6 +3933,7 @@ private:
         const Word compare_reg = flags >> 24;
         if (!ValidDataShareAtomic(encoded, extension) || (!atom && extension) || kind > 2 ||
             (fn == AtomicFunction::Wrap && (width != 1 || !rtn)) ||
+            (fn == AtomicFunction::ConditionalExchange && (width != 2 || !rtn)) ||
             (!atom && (flags >> 19) != 0) || (!cmp && compare_reg) ||
             inst.a >= VectorRegisters || ((!read) && inst.b > VectorRegisters - width) ||
             ((read || rtn) && inst.dst > VectorRegisters - width) ||

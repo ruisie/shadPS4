@@ -818,7 +818,7 @@ The graphics admission remains experimental.
 
 The implementation is present through `da1c01c8` plus subsequent Virtual Wave
 ABI 173 changes (`V_MBCNT`, legacy FP32 exp/log, scalar profiling no-ops, and
-`V_TRIG_PREOP_F64`).
+`V_TRIG_PREOP_F64`, and `DS_CONDXCHG32_RTN_B64`).
 This section records the code and admission boundaries; it does not claim
 physical Wave64 scheduling, GWS register semantics, or guest topology
 equivalence.

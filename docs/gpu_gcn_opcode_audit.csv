@@ -713,7 +713,7 @@ DS_MAX_RTN_F64,DS,115,DataShare,,src/shader_recompiler/frontend/translate/data_s
 DS_READ_B64,DS,118,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
 DS_READ2_B64,DS,119,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_READ2ST64_B64,DS,120,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-DS_CONDXCHG32_RTN_B64,DS,126,DataShare,,,,
+DS_CONDXCHG32_RTN_B64,DS,126,DataShare,,,yes,
 DS_ADD_SRC2_U32,DS,128,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_SUB_SRC2_U32,DS,129,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_RSUB_SRC2_U32,DS,130,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
