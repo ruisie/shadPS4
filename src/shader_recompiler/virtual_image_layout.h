@@ -305,6 +305,17 @@ struct FlatImageSnapshot {
         return true;
     }
 
+    static constexpr bool PreservesFixedBorder(U32 word1, U32 word3) {
+        if (CoherentComponents(word1) != 4 || ((word3 >> 9u) & 7u) != 7u)
+            return false;
+        for (U32 c = 0; c < 3; ++c) {
+            const U32 selector = (word3 >> (3u * c)) & 7u;
+            if (selector < 4 || selector >= 7)
+                return false;
+        }
+        return true;
+    }
+
     // Physical identity is independent of component boundaries for the
     // admitted fixed-size, bit-preserving codecs. Use a valid UINT format
     // of the same texel size as the representative key, so an unsupported

@@ -3934,6 +3934,19 @@ bool flat_alias_publish(uint source_header, uvec2 effect_mask, uint offsets[64],
     return true;
 }
 
+bool descriptor_preserves_fixed_border(uint word1, uint word3) {
+    uint component_bytes, components, number, packed_format;
+    bool raw32;
+    if (!coherent_image_format(word1, component_bytes, components, number, packed_format, raw32) ||
+        components != 4u || ((word3 >> 9u) & 7u) != 7u)
+        return false;
+    for (uint c = 0u; c < 3u; ++c) {
+        uint selector = (word3 >> (3u * c)) & 7u;
+        if (selector < 4u || selector >= 7u) return false;
+    }
+    return true;
+}
+
 uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {
     uint dmask=imm.x&15u,sampler_sgpr=(imm.x>>8u)&127u;
     bool sampled=(imm.x&16u)!=0u,unnormalized=(imm.x&32u)!=0u;
@@ -3990,6 +4003,9 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;
     uint packed_format_word=words[base+SGPR+b+1u];
+    uint format_word = packed_format_word;
+    uint selection_word = words[base+SGPR+b+3u];
+    uint image_number = (format_word >> 26u) & 15u;
     if(packed&&(!packed_image_mask(packed_format_word,words[base+SGPR+b+3u],dmask,false)||
                cube||depth_snapshot||integer_snapshot||(words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u))return INVALID;
     uint coords=query?1u:one_d?(array?2u:1u):(extended?3u:2u);
@@ -4028,8 +4044,10 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         uint border=words[base+SGPR+sampler_sgpr+3u]>>30u;
         cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
         compare_fn=(s0>>12u)&7u;
-        bool fixed_border=(words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u&&
-                          !cube&&!volume&&!unnormalized&&border!=3u;
+        bool descriptor_border = (integer_snapshot || (image_number != 4u && image_number != 5u)) &&
+            descriptor_preserves_fixed_border(format_word, selection_word);
+        bool fixed_border=((words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u||descriptor_border)&&
+                          !cube&&!unnormalized&&border!=3u;
         uint mag=(s2>>20u)&3u,min_filter=(s2>>22u)&3u;
         min_lod=s1&4095u;max_lod=(s1>>12u)&4095u;mip_filter=(s2>>26u)&3u;
         lod_bias=int((s2&0x3fffu)^0x2000u)-0x2000;

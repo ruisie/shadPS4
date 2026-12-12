@@ -844,13 +844,15 @@ struct VirtualSampledImage {
                                            view ? view->mip_count : sharp.NumLevels());
         if (!layout)
             return std::nullopt;
-        const bool fixed_border =
-            !cube && !volume &&
-            (depth || (swizzle == AmdGpu::IdentityMapping &&
-            (expected.pixel_format == vk::Format::eR8G8B8A8Unorm ||
-             expected.pixel_format == vk::Format::eR8G8B8A8Srgb ||
-             expected.pixel_format == vk::Format::eR32G32B32A32Sfloat ||
-             (format->Integer() && format->linear->Components() == 4))));
+        using S = AmdGpu::CompSwizzle;
+        const auto selects_rgb = [&](u32 channel) {
+            const auto select = swizzle.Get(channel);
+            return select >= S::Red && select <= S::Blue;
+        };
+        const bool fixed_border = !cube &&
+            (depth || (format->linear && format->linear->Components() == 4 &&
+                       swizzle.Get(3) == S::Alpha && selects_rgb(0) && selects_rgb(1) &&
+                       selects_rgb(2)));
         return VirtualSampledImage{desc, expected, *layout, *format,
                                    view ? view->base_mip : 0, view ? view->base_layer : 0,
                                    swizzle.raw, fixed_border, depth};

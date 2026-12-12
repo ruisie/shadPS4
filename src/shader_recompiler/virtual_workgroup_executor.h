@@ -2432,8 +2432,11 @@ private:
         const bool integer_snapshot = (data[0] & ImageSnapshotInteger) != 0;
         if (!query && comparison != depth_snapshot)
             return Status::MemoryFault;
+        const Word format_word = wave.sgpr[inst.b + 1];
+        const Word selection_word = wave.sgpr[inst.b + 3];
+        const Word number = (format_word >> 26u) & 15u;
         const auto packed_transfer = packed ?
-            PackedImageTransfer::Describe(wave.sgpr[inst.b + 1], wave.sgpr[inst.b + 3]) :
+            PackedImageTransfer::Describe(format_word, selection_word) :
             std::nullopt;
         if (packed && (!packed_transfer || !packed_transfer->Accepts(dmask, false) ||
                        cube || depth_snapshot || integer_snapshot ||
@@ -2496,8 +2499,11 @@ private:
             clamp_z = (s0 >> 6) & 7u;
             compare_function = (s0 >> 12) & 7u;
             const Word border = wave.sgpr[sampler + 3] >> 30;
-            const bool fixed_border = (data[0] & ImageSnapshotFixedBorder) && !cube && !volume &&
-                                      !unnormalized && border != 3;
+            const bool descriptor_border =
+                (integer_snapshot || (number != 4u && number != 5u)) &&
+                FlatImageSnapshot::PreservesFixedBorder(format_word, selection_word);
+            const bool fixed_border = ((data[0] & ImageSnapshotFixedBorder) || descriptor_border) &&
+                                      !cube && !unnormalized && border != 3;
             const auto valid_clamp_xy = [fixed_border](Word mode) {
                 return mode <= 2 || (fixed_border && mode == 6);
             };
