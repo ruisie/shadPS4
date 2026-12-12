@@ -5511,9 +5511,16 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
             wave.pc = i ? 1 : 0;
         }
         const std::array<Word, 4> gds{10, 20, 30, 40};
+        const std::array<Word, 4> input{11, 22, 33, 44};
+        const Gpu::RawBinding input_binding{{0x1000, 0, 16, 0}, 0, 4, 4,
+                                            ResourceKind::Buffer, false, false, true};
+        const R::ReadOnlyBufferSet immutable{std::span{&input_binding, 1}, input};
         assert(!R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds, 0));
-        auto batch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds);
-        assert(batch);
+        auto batch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable);
+        auto cpu_batch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable);
+        assert(batch && cpu_batch);
         const auto run = [&](const Gpu::Dispatch& dispatch, std::span<const Word> program_words,
                              std::span<Word> packed) {
             Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
@@ -5527,7 +5534,9 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         // The scheduler retains a stable participant ID across yields,
         // even when the first group consumes a different number of slices.
         auto output = batch->Execute(code, 32, quantum, run);
-        assert(output && output->groups.size() == count);
+        auto reference = cpu_batch->ExecuteReference(groups, code, 32, quantum);
+        assert(output && reference && output->groups.size() == count);
+        assert(output->groups == reference->groups && output->gds == reference->gds);
         assert(std::ranges::equal(output->gds, gds));
         for (const auto& packed : output->groups)
             assert(packed[0] == Word(Status::Halted));
@@ -5535,6 +5544,17 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         // A budget failure never returns the private shared GDS backing.
         auto exhausted = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds);
         assert(exhausted && !exhausted->Execute(code, 1, quantum, run));
+        auto corrupt = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable);
+        assert(corrupt);
+        assert(!corrupt->Execute(code, 32, quantum, [&](const auto& dispatch, auto program,
+                                                       std::span<Word> packed) {
+            if (!run(dispatch, program, packed))
+                return false;
+            // GDS has four tracking planes; immutable data follows it.
+            packed[packed.size() - dispatch.buffer_words + gds.size() * 4] ^= 1;
+            return true;
+        }));
     }
     return checks;
 }
