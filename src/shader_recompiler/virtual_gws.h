@@ -4,6 +4,8 @@
 #pragma once
 
 #include <limits>
+#include <optional>
+#include <utility>
 #include <vector>
 #include "shader_recompiler/virtual_wave_executor.h"
 
@@ -47,6 +49,87 @@ struct GwsPartition {
     constexpr bool Contains(Word resource) const {
         return Valid() && resource >= base && resource - base < count;
     }
+};
+
+// Host-side lease registry for an explicitly supplied GWS allocation.
+// It never infers privileged Liverpool partition registers or persists
+// semaphore state across submissions. One registry belongs to one
+// externally established allocation domain; callers serialize access.
+class GwsPartitionAllocator {
+public:
+    class Lease {
+    public:
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept
+            : owner(std::exchange(other.owner, nullptr)), partition(other.partition) {}
+        Lease& operator=(Lease&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                owner = std::exchange(other.owner, nullptr);
+                partition = other.partition;
+            }
+            return *this;
+        }
+        ~Lease() { Reset(); }
+
+        explicit operator bool() const { return owner != nullptr; }
+        GwsPartition Partition() const { return partition; }
+
+        void Reset() {
+            if (owner) {
+                owner->occupied &= ~RangeMask(partition);
+                owner = nullptr;
+            }
+        }
+
+    private:
+        friend class GwsPartitionAllocator;
+        Lease(GwsPartitionAllocator* allocator, GwsPartition range)
+            : owner(allocator), partition(range) {}
+        GwsPartitionAllocator* owner{};
+        GwsPartition partition{};
+    };
+
+    explicit GwsPartitionAllocator(GwsPartition available = {}) : available(available) {}
+    GwsPartitionAllocator(const GwsPartitionAllocator&) = delete;
+    GwsPartitionAllocator& operator=(const GwsPartitionAllocator&) = delete;
+
+    bool Valid() const { return available.Valid(); }
+
+    Word Remaining() const {
+        return Valid() ? available.count - static_cast<Word>(std::popcount(occupied)) : 0;
+    }
+
+    std::optional<Lease> Reserve(GwsPartition partition) {
+        if (!Valid() || !partition.Valid() || !available.Contains(partition.base) ||
+            !available.Contains(partition.base + partition.count - 1))
+            return std::nullopt;
+        const auto mask = RangeMask(partition);
+        if (occupied & mask)
+            return std::nullopt;
+        occupied |= mask;
+        return Lease{this, partition};
+    }
+
+    std::optional<Lease> Allocate(Word count) {
+        if (!Valid() || !count || count > Remaining())
+            return std::nullopt;
+        for (Word offset = 0; offset <= available.count - count; ++offset) {
+            if (auto lease = Reserve({available.base + offset, count}))
+                return lease;
+        }
+        return std::nullopt;
+    }
+
+private:
+    static constexpr Mask RangeMask(GwsPartition partition) {
+        return partition.count == GwsMaxResources ? ~Mask{0} :
+            ((Mask{1} << partition.count) - 1) << partition.base;
+    }
+
+    GwsPartition available;
+    Mask occupied{};
 };
 
 // This is the VM's candidate address contract: the six-bit relative
