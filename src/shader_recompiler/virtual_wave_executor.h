@@ -184,6 +184,7 @@ enum class Op : std::uint8_t {
     Gws,
     ScalarMemtime,
     DeviceMemoryBarrier,
+    Float64TrigPreop,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -2299,6 +2300,28 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.SetVector(i.dst, lane, static_cast<Word>(value));
             if (!narrow)
                 s.SetVector(i.dst + 1, lane, static_cast<Word>(value >> 32));
+        }
+        return next();
+    }
+    case Op::Float64TrigPreop: {
+        const Word mode = i.imm & 15u, output = (i.imm >> 4) & 7u,
+                   modifier = (i.imm >> 8) & 3u;
+        if (i.imm >= 1024u || i.dst >= VectorRegisters - 1 || i.b >= VectorRegisters ||
+            !WideOperandValid(i.a, true))
+            return Status::InvalidProgram;
+        if (!active)
+            return next();
+        if (!WideOperandDefined(s, i.a, true, active) ||
+            (s.vector_defined[i.b] & active) != active)
+            return Status::UndefinedInput;
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask input = Float64::ModifyInput(ReadWideOperand(s, i.a, true, lane), modifier);
+            const Word selector = s.vgpr[i.b][lane];
+            const Mask value = Float64::TrigPreop(input, selector, mode, output);
+            s.SetVector(i.dst, lane, static_cast<Word>(value));
+            s.SetVector(i.dst + 1, lane, static_cast<Word>(value >> 32));
         }
         return next();
     }

@@ -68,6 +68,7 @@ const uint VECTOR_MASK_ALU = 92u;
 const uint GWS = 93u;
 const uint SCALAR_MEMTIME = 94u;
 const uint DEVICE_MEMORY_BARRIER = 95u;
+const uint FLOAT64_TRIG_PREOP = 96u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -2930,6 +2931,38 @@ uvec2 fp64_modify_output(uvec2 value, uint modifier, uint mode) {
     }
     return value;
 }
+uvec2 fp64_trig_preop(uvec2 input_value, uint selector, uint mode, uint output) {
+    const uint chunks[56] = uint[56](
+        0xA2F983u,0x6E4E44u,0x1529FCu,0x2757D1u,0xF534DDu,0xC0DB62u,0x95993Cu,
+        0x439041u,0xFE5163u,0xABDEBBu,0xC561B7u,0x246E3Au,0x424DD2u,0xE00649u,
+        0x2EEA09u,0xD1921Cu,0xFE1DEBu,0x1CB129u,0xA73EE8u,0x8235F5u,0x2EBB44u,
+        0x84E99Cu,0x7026B4u,0x5F7E41u,0x3991D6u,0x398353u,0x39F49Cu,0x845F8Bu,
+        0xBDF928u,0x3B1FF8u,0x97FFDEu,0x05980Fu,0xEF2F11u,0x8B5A0Au,0x6D1F6Du,
+        0x367ECFu,0x27CB09u,0xB74F46u,0x3F669Eu,0x5FEA2Du,0x7527BAu,0xC7EBE5u,
+        0xF17B3Du,0x0739F7u,0x8A5292u,0xEA6BFBu,0x5FB11Fu,0x8D5D08u,0x560330u,
+        0x46FC7Bu,0x6BABF0u);
+    const uint valid_bits=1184u, exponent=(input_value.y>>20u)&2047u;
+    const uint shift=53u*(selector&31u)+(exponent>1077u?exponent-1077u:0u);
+    const uint first=min(shift,valid_bits);
+    uvec2 significand=uvec2(0u);
+    for(uint bit=first;bit<first+53u;++bit) {
+        uint value=bit<valid_bits?chunks[bit/24u]>>(23u-bit%24u):0u;
+        significand=shift_left_pair(significand,1u)|uvec2(value&1u,0u);
+    }
+    if(empty_mask(significand))return uvec2(0u);
+    uint leading=significand.y!=0u?32u+uint(findMSB(significand.y)):uint(findMSB(significand.x));
+    int scale=-53-int(shift)+(exponent>=1968u?128:0),result_exp=int(leading)+scale;
+    uvec2 result=uvec2(0u);
+    if(result_exp<-1022) {
+        int adjustment=scale+1074;
+        result=adjustment>=0?(adjustment>=64?uvec2(0u):shift_left_pair(significand,uint(adjustment))):
+               adjustment>-64?shift_right_pair(significand,uint(-adjustment),false):uvec2(0u);
+    } else {
+        uvec2 fraction=shift_left_pair(significand,52u-leading);
+        result=uvec2(fraction.x,(uint(result_exp+1023)<<20u)|(fraction.y&0xfffffu));
+    }
+    return fp64_modify_output(result,output,mode);
+}
 bool fp64_valid_modifiers(uint f, uint modifiers) {
     bool binary = f <= 1u || f == 8u || f == 9u;
     if (modifiers > 127u || (!binary && (modifiers & 12u) != 0u))
@@ -5505,6 +5538,19 @@ uint step_wave(uint w) {
             write_v(base,dst,lane,values[lane]);
         break;
     }
+    case FLOAT64_TRIG_PREOP: {
+        uint mode=imm.x&15u,output=(imm.x>>4u)&7u,modifier=(imm.x>>8u)&3u;
+        if(imm.y!=0u||imm.x>=1024u||dst>=255u||b>=256u||!wide_valid(a,true))return INVALID;
+        if(empty_mask(exec_mask))break;
+        if(!wide_defined(base,a,true,exec_mask)||!defined_mask(base,b,exec_mask))
+            return UNDEFINED_INPUT;
+        for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+            uvec2 input=fp64_modify_input(wide_read(base,a,true,lane),modifier);
+            uvec2 value=fp64_trig_preop(input,read_v(base,b,lane),mode,output);
+            write_v(base,dst,lane,value.x);write_v(base,dst+1u,lane,value.y);
+        }
+        break;
+    }
     case FLOAT64_DIVIDE:
     case FLOAT64_FMA: {
         bool division=op==FLOAT64_DIVIDE;
@@ -7155,7 +7201,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 172u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 173u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

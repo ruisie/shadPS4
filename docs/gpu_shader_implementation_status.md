@@ -816,7 +816,9 @@ The graphics admission remains experimental.
   CPU graphics test passes locally; full Vulkan/SPIR-V, GTX 1660 Ti, PS4, and
   game-regression validation remain pending.
 
-The implementation is present through `c3076905` (Virtual Wave ABI 172).
+The implementation is present through `da1c01c8` plus subsequent Virtual Wave
+ABI 173 changes (`V_MBCNT`, legacy FP32 exp/log, scalar profiling no-ops, and
+`V_TRIG_PREOP_F64`).
 This section records the code and admission boundaries; it does not claim
 physical Wave64 scheduling, GWS register semantics, or guest topology
 equivalence.

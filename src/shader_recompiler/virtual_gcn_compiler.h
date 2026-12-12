@@ -3221,6 +3221,21 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 Mask{third->token}|(Mask{control}<<32)};
             break;
         }
+        case Opcode::V_TRIG_PREOP_F64: {
+            if (inst.encoding != Gcn::InstEncoding::VOP3 || !fp64_mode || *fp64_mode > 15 ||
+                !Vector(dst) || dst.code >= VectorRegisters - 1 || !Vector(b) ||
+                b.input_modifier.abs || b.input_modifier.neg || b.op_sel.op_sel || b.op_sel.op_sel_hi)
+                return bad();
+            auto x = a, target = dst;
+            const Word modifier = TakeFloatSignModifier(x);
+            const auto output = TakeFloatOutputModifier(target);
+            const auto lhs = EncodeWideOperand(x);
+            if (!lhs || !lhs->vector || !output)
+                return bad();
+            op = {Op::Float64TrigPreop, dst.code, lhs->token, b.code,
+                  Mask{*fp64_mode} | (Mask{*output} << 4) | (Mask{modifier} << 8)};
+            break;
+        }
         case Opcode::V_ADD_F64:
         case Opcode::V_MUL_F64:
         case Opcode::V_MIN_F64:

@@ -572,7 +572,7 @@ V_QSAD_U8,VOP3,370,Undefined,V_QSAD_PK_U16_U8,src/shader_recompiler/frontend/tra
 V_QSAD_PK_U16_U8,VOP3,370,Undefined,V_QSAD_U8,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MQSAD_U8,VOP3,371,Undefined,V_MQSAD_PK_U16_U8,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MQSAD_PK_U16_U8,VOP3,371,Undefined,V_MQSAD_U8,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_TRIG_PREOP_F64,VOP3,372,VectorALU,,,,
+V_TRIG_PREOP_F64,VOP3,372,VectorALU,,,yes,
 V_MQSAD_U32_U8,VOP3,373,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MAD_U64_U32,VOP3,374,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MAD_I64_I32,VOP3,375,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,

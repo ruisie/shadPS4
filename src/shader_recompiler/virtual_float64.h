@@ -171,6 +171,48 @@ constexpr Bits ModifyOutput(Bits value, Word modifier, Word mode) {
     }
     return value;
 }
+
+// GCN's trig pre-op returns an exponent-selected 53-bit slice of 2/pi for
+// software range reduction. Keep the ROM as documented 24-bit chunks so this
+// path is independent of host floating-point or subgroup width.
+constexpr Bits TrigPreop(Bits input, Word selector, Word mode, Word output = 0) {
+    constexpr std::array<Word, 56> chunks{
+        0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C,
+        0x439041, 0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A, 0x424DD2, 0xE00649,
+        0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44,
+        0x84E99C, 0x7026B4, 0x5F7E41, 0x3991D6, 0x398353, 0x39F49C, 0x845F8B,
+        0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F, 0xEF2F11, 0x8B5A0A, 0x6D1F6D,
+        0x367ECF, 0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5,
+        0xF17B3D, 0x0739F7, 0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08, 0x560330,
+        0x46FC7B, 0x6BABF0,
+    };
+    constexpr unsigned valid_bits = 1184;
+    const unsigned exponent = static_cast<unsigned>((input >> 52) & 0x7ffu);
+    const unsigned shift = 53u * (selector & 31u) + (exponent > 1077u ? exponent - 1077u : 0u);
+    const unsigned first = shift < valid_bits ? shift : valid_bits;
+    Bits significand = 0;
+    for (unsigned bit = first; bit < first + 53; ++bit) {
+        const Word value = bit < valid_bits ? chunks[bit / 24u] >> (23u - bit % 24u) : 0u;
+        significand = (significand << 1) | (value & 1u);
+    }
+    if (!significand)
+        return 0;
+    unsigned leading = 0;
+    for (Bits value = significand; value > 1; value >>= 1)
+        ++leading;
+    const int scale = -53 - static_cast<int>(shift) + (exponent >= 1968u ? 128 : 0);
+    const int result_exponent = static_cast<int>(leading) + scale;
+    Bits result = 0;
+    if (result_exponent < -1022) {
+        const int adjustment = scale + 1074;
+        result = adjustment >= 0 ? (adjustment >= 64 ? 0 : significand << adjustment)
+                                 : adjustment > -64 ? significand >> -adjustment : 0;
+    } else {
+        result = (Bits(result_exponent + 1023) << 52) |
+                 ((significand << (52u - leading)) & Fraction);
+    }
+    return ModifyOutput(result, output, mode);
+}
 constexpr bool ValidModifiers(Function fn, Word modifiers) {
     if (modifiers > 127u)
         return false;
