@@ -451,6 +451,10 @@ constexpr bool IsNullImageDescriptor(std::span<const Word, 8> descriptor) {
     return std::ranges::all_of(descriptor, [](Word word) { return word == 0; });
 }
 
+constexpr bool IsNullBufferDescriptor(const std::array<Word, 4>& descriptor) {
+    return descriptor == std::array<Word, 4>{};
+}
+
 // A trace is private to one replay invocation, not shader-visible memory.
 // The host uses its physical byte ranges to validate draw-wide ordering.
 inline constexpr Word DrawTraceCapacity = 4096;
@@ -3369,7 +3373,7 @@ private:
         const Word width = subword ? 1 : count;
         const bool reg_offset = scalar && (inst.imm & 32u);
         const BufferAddress address{inst.imm & ~(formatted ? Mask{BufferFormatMask} : 0)};
-        if (inst.b > ScalarRegisters - 4 || buffers.empty() ||
+        if (inst.b > ScalarRegisters - 4 || (scalar && buffers.empty()) ||
             (scalar ? inst.imm >= 64 || !width || width > 16 || (width & (width - 1)) ||
                           inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
@@ -3388,6 +3392,16 @@ private:
                 return Status::UndefinedInput;
             descriptor[k] = wave.sgpr[inst.b + k];
         }
+        if (!scalar && IsNullBufferDescriptor(descriptor)) {
+            if (!address.Defined(wave, inst.a, active))
+                return Status::UndefinedInput;
+            if (!store)
+                WriteZeroVectorResult(wave, inst.dst, width, active);
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if (buffers.empty())
+            return Status::InvalidProgram;
         const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
             return binding.kind == ResourceKind::Buffer && binding.sgpr == inst.b &&
                    binding.descriptor == descriptor;
@@ -3541,6 +3555,16 @@ private:
                 return Status::UndefinedInput;
             descriptor[k] = wave.sgpr[inst.b + k];
         }
+        if (IsNullBufferDescriptor(descriptor)) {
+            if (!address.Defined(wave, inst.a, active))
+                return Status::UndefinedInput;
+            if (read || rtn)
+                WriteZeroVectorResult(wave, inst.dst, width, active);
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        if (buffers.empty())
+            return Status::InvalidProgram;
         const auto found = std::ranges::find_if(buffers, [&](const auto& binding) {
             return binding.kind == ResourceKind::Buffer && binding.sgpr == inst.b &&
                    binding.descriptor == descriptor;

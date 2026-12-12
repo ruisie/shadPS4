@@ -131,6 +131,8 @@ struct ResourcePrologue {
     bool CaptureBuffer(const BufferBinding& binding) {
         if (!ValidSlot(binding.sgpr, 4))
             return false;
+        if (IsNullBufferDescriptor(binding.descriptor))
+            return true;
         const auto existing = std::ranges::find_if(buffers, [&](const BufferBinding& candidate) {
             return candidate.sgpr == binding.sgpr && candidate.descriptor == binding.descriptor;
         });
@@ -280,7 +282,7 @@ bool CaptureResourceFault(ResourcePrologue& capture, std::span<const Instruction
                            [](Word value) { return value != 0; });
     if (UsesRawBuffer(inst.op)) {
         const auto descriptor = ResourcePrologue::ReadRegisters<4>(sgpr, defined, inst.b);
-        if (!descriptor || inst.b % 4)
+        if (!descriptor || inst.b % 4 || IsNullBufferDescriptor(*descriptor))
             return false;
         const bool written = WritesRawBuffer(inst);
         const auto existing = std::ranges::find_if(capture.buffers, [&](const auto& binding) {

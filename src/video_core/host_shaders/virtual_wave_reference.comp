@@ -858,6 +858,16 @@ bool buffer_byte_address(uint base, uint a, uint lane, uint control, uint stride
     return true;
 }
 
+bool null_buffer_descriptor(uint at) {
+    return (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) == 0u;
+}
+
+void write_zero_vector_result(uint base, uint dst, uint width, uvec2 mask) {
+    for (uint k = 0u; k < width; ++k)
+        for (uint lane = 0u; lane < 64u; ++lane)
+            if (lane_set(mask, lane)) write_v(base, dst + k, lane, 0u);
+}
+
 // Trace records are appended only after instruction validation. The
 // renderer validates the whole invocation before publishing any writes.
 uint draw_trace_begin(uint entries, out uint trace, out uint cursor) {
@@ -957,11 +967,16 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     bool cmp = atom && atomic_two_operand(fn), rtn = atom && (imm.x & (1u << 17u)) != 0u;
     uint width = wide ? 2u : 1u;
     uint operands = width * (cmp ? 2u : 1u);
-    if ((params.buffer_words == 0u && params.discover_resources == 0u) ||
-        dst > 256u - operands || b > 124u ||
+    if (dst > 256u - operands || b > 124u ||
         !buffer_address_valid(imm, a) || (!atom && (imm.x & (31u << 13u)) != 0u)) return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
+    if (null_buffer_descriptor(base + SGPR + b)) {
+        if (!buffer_address_defined(base, a, imm, exec_mask)) return UNDEFINED_INPUT;
+        if (read || rtn) write_zero_vector_result(base, dst, width, exec_mask);
+        return ADVANCED;
+    }
+    if (params.buffer_words == 0u && params.discover_resources == 0u) return INVALID;
     uint selected = 0xffffffffu;
     for (uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
@@ -1372,7 +1387,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
     uint transfer_width = scalar ? imm.x & 31u : 1u + ((imm.x >> 13u) & 3u);
     uint width = subword ? 1u : transfer_width;
     bool reg_offset=scalar&&(imm.x&32u)!=0u;
-    if(b>124u||(params.buffer_words==0u&&params.discover_resources==0u)||
+    if(b>124u||
        (scalar?(imm.y!=0u||imm.x>=64u||width==0u||width>16u||(width&(width-1u))!=0u||
                 dst>128u-width||(reg_offset&&a>=128u)):
                ((is_signed&&(!subword||store))||(subword&&transfer_width>2u)||
@@ -1380,6 +1395,12 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
                 dst>256u-width)))return INVALID;
     if(!scalar&&empty_mask(mask))return ADVANCED;
     for(uint k=0u;k<4u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
+    if (!scalar && null_buffer_descriptor(base + SGPR + b)) {
+        if (!buffer_address_defined(base, a, imm, mask)) return UNDEFINED_INPUT;
+        if (!store) write_zero_vector_result(base, dst, width, mask);
+        return ADVANCED;
+    }
+    if (params.buffer_words == 0u && params.discover_resources == 0u) return INVALID;
     uint selected=0xffffffffu;
     for(uint r=0u;r<buffer_count;++r) {
         uint at=buffer_base+r*7u;
@@ -3945,12 +3966,6 @@ bool descriptor_preserves_fixed_border(uint word1, uint word3) {
         if (selector < 4u || selector >= 7u) return false;
     }
     return true;
-}
-
-void write_zero_vector_result(uint base, uint dst, uint width, uvec2 mask) {
-    for (uint k = 0u; k < width; ++k)
-        for (uint lane = 0u; lane < 64u; ++lane)
-            if (lane_set(mask, lane)) write_v(base, dst + k, lane, 0u);
 }
 
 uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, uint b, uvec2 imm) {

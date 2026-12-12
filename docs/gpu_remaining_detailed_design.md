@@ -275,6 +275,15 @@ not capture a null image as writable storage. Coordinate SGPR validation is
 retained so the compact result has the same operand-definedness contract as a
 bound load.
 
+#### Null buffer descriptors
+
+An all-zero four-dword buffer descriptor follows the same compact profile for
+vector buffer reads and returning atomics: defined address operands are
+validated, then zero values are written without a resource snapshot. Stores
+and non-returning atomics are no-ops. Scalar reads still require a captured
+resource, and unsupported transfer modifiers retain the existing rejection
+rules; resource discovery does not materialize guest address zero.
+
 #### Gather and comparison sampling
 
 The adapter supports `IMAGE_GATHER4_LZ` and `IMAGE_GATHER4_LZ_O` for normalized 2D and
