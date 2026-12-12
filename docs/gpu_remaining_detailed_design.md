@@ -242,6 +242,16 @@ helper lanes and cubemap faces apply to the shifted coordinate registers. Nonfin
 biases reject the draw before attachment writes. Normalized fragment sampling is admitted. Other
 stages retain the existing native behavior.
 
+#### Sampler min/max reduction
+
+The GFX7 reduction selector in the sampler word admits `MIN` and `MAX` in
+addition to ordinary linear blending. Reduction is applied per texel component
+at each bilinear, layer, and mip boundary; zero interpolation weight avoids
+fetching the unused neighbor. NaN/denormal candidates are rejected under the
+existing finite texture profile. Comparison, gather, integer, cube, volume,
+unnormalized, and custom-border combinations remain outside this admitted
+profile.
+
 #### Packed texel offsets
 
 `IMAGE_SAMPLE_O`, `IMAGE_SAMPLE_D_O`, `IMAGE_SAMPLE_L_O`, `IMAGE_SAMPLE_B_O` and

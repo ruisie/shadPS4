@@ -2048,6 +2048,19 @@ private:
         return result;
     }
 
+    enum class TextureReduction : Word { Blend, Min, Max };
+
+    static std::optional<Word> TextureFilter(Word a, Word b, Word fraction,
+                                             TextureReduction reduction) {
+        if (reduction == TextureReduction::Blend)
+            return TextureLerp(a, b, fraction);
+        if (!Float32::Finite(a) || (fraction && !Float32::Finite(b)))
+            return std::nullopt;
+        if (!fraction)
+            return a;
+        return Float32::SelectMinMax(a, b, reduction == TextureReduction::Max, 12);
+    }
+
     static std::span<Word> FindImageStorage(std::span<RawBufferView> resources,
                                             const WaveState& wave, Word sgpr, bool writable,
                                             bool* image_alias = nullptr, Word* binding_index = nullptr) {
@@ -2512,6 +2525,7 @@ private:
         Word clamp_x = 0, clamp_y = 0, clamp_z = 0, min_lod = 0, max_lod = 0, mip_filter = 0;
         Word border_ones = 0;
         Word compare_function = 0;
+        auto reduction = TextureReduction::Blend;
         std::int32_t lod_bias = 0;
         bool linear_mag = false, linear_min = false, seamless_cube = false;
         if (sampled) {
@@ -2524,6 +2538,7 @@ private:
             clamp_y = (s0 >> 3) & 7u;
             clamp_z = (s0 >> 6) & 7u;
             compare_function = (s0 >> 12) & 7u;
+            reduction = static_cast<TextureReduction>((s0 >> 29) & 3u);
             const Word border = wave.sgpr[sampler + 3] >> 30;
             const bool descriptor_border =
                 (integer_snapshot || (number != 4u && number != 5u)) &&
@@ -2540,7 +2555,10 @@ private:
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
             if (!valid_clamp_xy(clamp_x) || (!one_d && !valid_clamp_xy(clamp_y)) ||
                 (one_d && array && unnormalized) || (volume && clamp_z > 2) ||
-                (volume && ((s2 >> 24) & 3u)) || (s0 & 0x6ff80e00u) ||
+                (volume && ((s2 >> 24) & 3u)) || (s0 & 0x0ff80e00u) ||
+                reduction > TextureReduction::Max ||
+                (reduction != TextureReduction::Blend &&
+                 (gather || comparison || cube || integer_snapshot || unnormalized || volume)) ||
                 ((s0 >> 15) & 1u) != Word(unnormalized) || (!select_lod && (min_lod || lod_bias)) ||
                 min_lod > max_lod || (s2 & 0x300fc000u) || mag > 1 || min > 1 ||
                 (unnormalized && mag != min) || mip_filter > 2 ||
@@ -2776,30 +2794,33 @@ private:
                     if (gather)
                         return fetch(ix + (output == 1 || output == 2), iy + (output < 2));
                     const auto p00 = fetch(ix, iy);
-                    if (!p00 || !linear)
-                        return p00;
-                    const auto p10 = fetch(ix + 1, iy);
+                    if (!p00)
+                        return std::nullopt;
+                    const bool reduce = reduction != TextureReduction::Blend;
+                    if (!linear)
+                        return !reduce || Float32::Finite(*p00) ? p00 : std::nullopt;
+                    const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
+                    const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
+                    const auto p10 = reduce && !fx ? p00 : fetch(ix + 1, iy);
                     if (!p10)
                         return std::nullopt;
-                    const Word fx = static_cast<Word>(*qx - 128 - ix * 256);
-                    if (one_d)
-                        return TextureLerp(*p00, *p10, fx);
+                    const auto top = TextureFilter(*p00, *p10, fx, reduction);
+                    if (!top || one_d || (reduce && !fy))
+                        return top;
                     const auto p01 = fetch(ix, iy + 1);
-                    const auto p11 = fetch(ix + 1, iy + 1);
+                    const auto p11 = reduce && !fx ? p01 : fetch(ix + 1, iy + 1);
                     if (!p01 || !p11)
                         return std::nullopt;
-                    const Word fy = static_cast<Word>(*qy - 128 - iy * 256);
-                    const auto top = TextureLerp(*p00, *p10, fx);
-                    const auto bottom = TextureLerp(*p01, *p11, fx);
+                    const auto bottom = TextureFilter(*p01, *p11, fx, reduction);
                     if (!top || !bottom)
                         return std::nullopt;
-                    return TextureLerp(*top, *bottom, fy);
+                    return TextureFilter(*top, *bottom, fy, reduction);
                 };
                 const auto first = sample_layer(layer0);
                 if (!first || !fz || layer0 == layer1)
                     return first;
                 const auto second = sample_layer(layer1);
-                return second ? TextureLerp(*first, *second, fz) : std::nullopt;
+                return second ? TextureFilter(*first, *second, fz, reduction) : std::nullopt;
             };
             for (Word component = 0; component < 4; ++component) {
                 if (!(output_mask & (1u << component)))
@@ -2814,7 +2835,7 @@ private:
                 const auto second_value = sample_level(hi_mip, component);
                 if (!second_value)
                     return Status::UndefinedInput;
-                const auto result = TextureLerp(*first_value, *second_value, blend);
+                const auto result = TextureFilter(*first_value, *second_value, blend, reduction);
                 if (!result)
                     return Status::UndefinedInput;
                 values[lane][component] = *result;

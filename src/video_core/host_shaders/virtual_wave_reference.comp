@@ -2335,6 +2335,12 @@ bool texture_lerp(uint a,uint b,uint fraction,out uint result) {
     result=fp_fma(b,t,fp_eval(2u,a,r,12u),12u);
     return fp_finite(result);
 }
+bool texture_filter(uint a,uint b,uint fraction,uint reduction,out uint result) {
+    if (reduction == 0u) return texture_lerp(a,b,fraction,result);
+    if (!fp_finite(a) || (fraction != 0u && !fp_finite(b))) return false;
+    result = fraction == 0u ? a : fp_eval(reduction == 2u ? FP_MAX : FP_MIN,a,b,12u);
+    return true;
+}
 // Private per-invocation staging. Keep the actual fetch order used by
 // the CPU reference, and publish records only after all taps succeed.
 const uint SAMPLE_LANE_TAPS = 24u;
@@ -2435,7 +2441,7 @@ bool fetch_texture_tap(uint start,uint w,uint h,int x,int y,uint cx,uint cy,
 
 bool sample_level(uint start,uint w,uint h,uint x,uint y,uint cx,uint cy,ivec2 offset_q8,
                   bool unnormalized,bool linear,uint component,uint border,uint gather_tap,
-                  bool comparison,uint reference,uint compare_fn,out uint value) {
+                  bool comparison,uint reference,uint compare_fn,uint reduction,out uint value) {
     int qx,qy;
     if(!texture_coordinate(x,unnormalized?1u:w,qx)||
        !texture_coordinate(y,unnormalized?1u:h,qy))return false;
@@ -2448,17 +2454,22 @@ bool sample_level(uint start,uint w,uint h,uint x,uint y,uint cx,uint cy,ivec2 o
     uint p00,p10,p01,p11;
     if(!fetch_texture_tap(start,w,h,ix,iy,cx,cy,component,border,comparison,
                           reference,compare_fn,p00))return false;
-    if(!linear){value=p00;return true;}
-    if(!fetch_texture_tap(start,w,h,ix+1,iy,cx,cy,component,border,comparison,
-                          reference,compare_fn,p10))return false;
-    if(!fetch_texture_tap(start,w,h,ix,iy+1,cx,cy,component,border,comparison,
-                          reference,compare_fn,p01))return false;
-    if(!fetch_texture_tap(start,w,h,ix+1,iy+1,cx,cy,component,border,comparison,
-                          reference,compare_fn,p11))return false;
+    if(!linear){value=p00;return reduction==0u||fp_finite(value);}
     uint fx=uint(qx-128-ix*256),fy=uint(qy-128-iy*256);
+    bool read_right = reduction == 0u || fx != 0u;
+    p10 = p00;
+    if (read_right && !fetch_texture_tap(start,w,h,ix+1,iy,cx,cy,component,border,comparison,
+                                         reference,compare_fn,p10)) return false;
     uint top,bottom;
-    return texture_lerp(p00,p10,fx,top)&&texture_lerp(p01,p11,fx,bottom)&&
-           texture_lerp(top,bottom,fy,value);
+    if (!texture_filter(p00,p10,fx,reduction,top)) return false;
+    if (reduction != 0u && fy == 0u) { value = top; return true; }
+    if (!fetch_texture_tap(start,w,h,ix,iy+1,cx,cy,component,border,comparison,
+                           reference,compare_fn,p01)) return false;
+    p11 = p01;
+    if (read_right && !fetch_texture_tap(start,w,h,ix+1,iy+1,cx,cy,component,border,comparison,
+                                         reference,compare_fn,p11)) return false;
+    return texture_filter(p01,p11,fx,reduction,bottom) &&
+           texture_filter(top,bottom,fy,reduction,value);
 }
 // Same candidate cube-as-2D-array coordinate profile as the CPU reference.
 bool fix_cube_coordinates(inout uint x,inout uint y,inout uint z,uint slices) {
@@ -2547,7 +2558,8 @@ bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,bool lin
 // A 1D image uses only X. Its array layer is selected independently
 // and is never filtered or included in derivative length.
 bool sample_line(uint start,uint width,uint x,uint cx,int offset_q8,
-                 bool unnormalized,bool linear,uint component,uint border,out uint value) {
+                 bool unnormalized,bool linear,uint component,uint border,uint reduction,
+                 out uint value) {
     int qx;
     if(!texture_coordinate(x,unnormalized?1u:width,qx))return false;
     qx+=offset_q8;
@@ -2555,18 +2567,20 @@ bool sample_line(uint start,uint width,uint x,uint cx,int offset_q8,
     uint x0=address_texel(ix,width,cx);
     if (x0 != width) sample_trace_tap(start+x0*4u);
     uint p0=x0==width?border:words[start+x0*4u+component];
-    if(!linear){value=p0;return true;}
+    if(!linear){value=p0;return reduction==0u||fp_finite(value);}
+    uint fx=uint(qx-128-ix*256);
+    if (reduction != 0u && fx == 0u) { value=p0; return fp_finite(value); }
     uint x1=address_texel(ix+1,width,cx);
     if (x1 != width) sample_trace_tap(start+x1*4u);
     uint p1=x1==width?border:words[start+x1*4u+component];
-    return texture_lerp(p0,p1,uint(qx-128-ix*256),value);
+    return texture_filter(p0,p1,fx,reduction,value);
 }
 
 bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,uint z,
                    uint cx,uint cy,uint cz,ivec3 offset_q8,
                    bool unnormalized,bool linear,bool seamless_cube,
                    uint component,uint border,uint gather_tap,bool comparison,
-                   uint reference,uint compare_fn,out uint value) {
+                   uint reference,uint compare_fn,uint reduction,out uint value) {
     uint layer0=0u,layer1=0u,fz=0u;
     if(kind==1u||kind==3u||kind==5u) {
         int qz;
@@ -2583,17 +2597,17 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
     }
     if(kind==4u||kind==5u)
         return sample_line(start+layer0*w*4u,w,x,cx,offset_q8.x,unnormalized,
-                           linear,component,border,value);
+                           linear,component,border,reduction,value);
     if(seamless_cube)return sample_seamless_cube(start,w,layer0,x,y,linear,component,value);
     uint v0,v1;
     if(!sample_level(start+layer0*w*h*4u,w,h,x,y,cx,cy,offset_q8.xy,
                      unnormalized,linear,component,border,gather_tap,comparison,
-                     reference,compare_fn,v0))return false;
+                     reference,compare_fn,reduction,v0))return false;
     if(fz==0u||layer0==layer1){value=v0;return true;}
     return sample_level(start+layer1*w*h*4u,w,h,x,y,cx,cy,offset_q8.xy,
                         unnormalized,linear,component,border,gather_tap,comparison,
-                        reference,compare_fn,v1)&&
-           texture_lerp(v0,v1,fz,value);
+                        reference,compare_fn,reduction,v1)&&
+           texture_filter(v0,v1,fz,reduction,value);
 }
 uint sdwa_read(uint value, uint sel, bool sext);
 uint fp16_flush(uint value, bool keep_denormals);
@@ -4072,7 +4086,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     uint levels = image_layout.levels;
     if (sampled && !level_zero && !select_lod && levels != 1u) return MEMORY_FAULT;
     uint cx=0u,cy=0u,cz=0u,min_lod=0u,max_lod=0u,mip_filter=0u;
-    uint border_ones=0u,compare_fn=0u;
+    uint border_ones=0u,compare_fn=0u,reduction=0u;
     int lod_bias=0;
     bool linear_mag=false,linear_min=false,seamless_cube=false;
     if(sampled) {
@@ -4082,6 +4096,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         uint border=words[base+SGPR+sampler_sgpr+3u]>>30u;
         cx=s0&7u;cy=(s0>>3u)&7u;cz=(s0>>6u)&7u;
         compare_fn=(s0>>12u)&7u;
+        reduction=(s0>>29u)&3u;
         bool descriptor_border = (integer_snapshot || (image_number != 4u && image_number != 5u)) &&
             descriptor_preserves_fixed_border(format_word, selection_word);
         bool fixed_border=((words[start]&IMAGE_SNAPSHOT_FIXED_BORDER)!=0u||descriptor_border)&&
@@ -4091,7 +4106,9 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         lod_bias=int((s2&0x3fffu)^0x2000u)-0x2000;
         if((cx>2u&&!(fixed_border&&cx==6u))||(!one_d&&cy>2u&&!(fixed_border&&cy==6u))||
            (one_d&&array&&unnormalized)||
-           (volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x6ff80e00u)!=0u||
+           (volume&&(cz>2u||((s2>>24u)&3u)!=0u))||(s0&0x0ff80e00u)!=0u||
+           reduction>2u||(reduction!=0u&&(gather||comparison||cube||integer_snapshot||
+                                         unnormalized||volume))||
            ((s0>>15u)&1u)!=uint(unnormalized)||
            (!select_lod&&(min_lod!=0u||lod_bias!=0))||min_lod>max_lod||
            (s2&0x300fc000u)!=0u||mag>1u||min_filter>1u||(unnormalized&&mag!=min_filter)||
@@ -4217,14 +4234,14 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             if(!sample_volume(start+image_layout.offsets[lo],max(1u,bw>>lo),max(1u,bh>>lo),
                               volume?max(1u,slices>>lo):slices,kind,x,y,z,cx,cy,cz,offset_q8,
                               unnormalized,linear,seamless_cube,component,border,gather_tap,
-                              comparison,reference,compare_fn,first_value))
+                              comparison,reference,compare_fn,reduction,first_value))
                 return UNDEFINED_INPUT;
             if(blend==0u||lo==hi){values[lane][out_index]=first_value;continue;}
             if(!sample_volume(start+image_layout.offsets[hi],max(1u,bw>>hi),max(1u,bh>>hi),
                               volume?max(1u,slices>>hi):slices,kind,x,y,z,cx,cy,cz,offset_q8,
                               unnormalized,linear,seamless_cube,component,border,gather_tap,
-                              comparison,reference,compare_fn,second_value)||
-               !texture_lerp(first_value,second_value,blend,result))return UNDEFINED_INPUT;
+                              comparison,reference,compare_fn,reduction,second_value)||
+               !texture_filter(first_value,second_value,blend,reduction,result))return UNDEFINED_INPUT;
             values[lane][out_index]=result;
         }
     }
