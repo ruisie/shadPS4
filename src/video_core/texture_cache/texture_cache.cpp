@@ -187,15 +187,15 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
+    if (!size)
+        return;
     // CPU page faults are guest writes as well.  Do not leave a raw FMASK
     // prefix marked readable after the backing metadata was modified.
-    if (size) {
-        const VAddr end = addr + size;
-        for (auto& [base, storage] : fmask_storage) {
-            const VAddr storage_end = base + std::max<u64>(1, storage.size);
-            if (addr < storage_end && base < end)
-                storage.raw_prefix = 0;
-        }
+    const VAddr end = addr + size;
+    for (auto& [base, storage] : fmask_storage) {
+        const VAddr storage_end = base + std::max<u64>(1, storage.size);
+        if (addr < storage_end && base < end)
+            storage.raw_prefix = 0;
     }
     const auto pages_start = PageManager::GetPageAddr(addr);
     const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
