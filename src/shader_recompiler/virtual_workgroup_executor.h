@@ -547,18 +547,22 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
 // ordering guarantee. When a draw records memory effects, colliding
 // atomic lanes need a reduction proof or an explicit architectural
 // ordering contract. Keep non-draw reference behavior unchanged.
-template <typename Address>
-bool DrawAtomicLanesAdmissible(std::span<const Address> addresses, Mask active,
-                               Word access) {
-    // Store certificates are checked between complete invocations.
-    // They do not certify the arbitration of colliding atomic lanes.
+template <typename Address, typename Value>
+bool DrawAtomicLanesAdmissible(std::span<const Address> addresses,
+                               std::span<const Value> values, Mask active, Word access) {
+    if (addresses.size() != values.size() || addresses.size() > Width)
+        return false;
     if (access > DrawTraceExclusive && access != DrawTraceStore)
         return true;
+    // A non-returning exchange can also commute when every colliding
+    // lane overwrites the entire operand with the same value. Returning
+    // operations still need an actual guest arbitration guarantee.
     for (Word lane = 0; lane < addresses.size(); ++lane) {
         if (!(active & LaneBit(lane)))
             continue;
         for (Word prior = 0; prior < lane; ++prior)
-            if ((active & LaneBit(prior)) && addresses[prior] == addresses[lane])
+            if ((active & LaneBit(prior)) && addresses[prior] == addresses[lane] &&
+                (access != DrawTraceStore || values[prior] != values[lane]))
                 return false;
     }
     return true;
@@ -2211,7 +2215,8 @@ private:
             if (!trace)
                 return Status::InvalidProgram;
             if (!trace->empty() &&
-                !DrawAtomicLanesAdmissible(std::span<const Word>{offsets}, active, access))
+                !DrawAtomicLanesAdmissible(std::span<const Word>{offsets},
+                    std::span<const std::array<Word, 4>>{values}, active, access))
                 return Status::ConflictingWrites;
         }
         // Stage all results, including each atomic's observed old value.
@@ -3136,7 +3141,8 @@ private:
                         continue;
                     for (Word slot = 0; slot < words_per_lane; ++slot)
                         for (Word other = 0; other < words_per_lane; ++other)
-                            if (indices[lane][slot] == indices[prior][other])
+                            if (indices[lane][slot] == indices[prior][other] &&
+                                (!pure_store || values[lane][slot] != values[prior][other]))
                                 return Status::ConflictingWrites;
                 }
             }
@@ -3515,7 +3521,8 @@ private:
             if (!trace)
                 return Status::InvalidProgram;
             if (!trace->empty() &&
-                !DrawAtomicLanesAdmissible(std::span<const std::size_t>{addresses}, active, access))
+                !DrawAtomicLanesAdmissible(std::span<const std::size_t>{addresses},
+                    std::span<const Mask>{values}, active, access))
                 return Status::ConflictingWrites;
         }
         const auto recorded = RecordDrawBufferTrace(buffers, descriptor,
