@@ -985,6 +985,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_NOP:
         case Opcode::S_NOP:
         case Opcode::S_WAITCNT:
+        case Opcode::S_SLEEP:
+        case Opcode::S_SETPRIO:
+        case Opcode::S_TRAP:
+        case Opcode::S_TTRACEDATA:
+        case Opcode::S_INCPERFLEVEL:
+        case Opcode::S_DECPERFLEVEL:
             // All operations admitted here complete synchronously.
             op.op = Op::Nop;
             break;
