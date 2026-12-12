@@ -398,6 +398,68 @@ static void CheckVertexStorageEffects() {
     assert((guest == std::array<Word,4>{139,20,30,40}));
 }
 
+static void CheckCertifiedVertexSynchronization() {
+    using Batch = R::DrawSynchronizedBatch;
+    const std::array<Word, 4> descriptor{0x1000, 0, 16, 0};
+    std::array<Word, 4> guest{10, 20, 30, 40};
+    const Gpu::RawBinding binding{descriptor, 0, 4, 0, ResourceKind::Buffer, false, true};
+    // The first logical wave initializes the GWS counter and produces
+    // a value. The second wave follows the same program but skips the
+    // initialization and store, then both rendezvous before exporting.
+    const Instruction code[] = {
+        {Op::SpecialMove, 132, 0, 0, 0},
+        {Op::VImm, 4, 0, 0, 0},
+        {Op::VImm, 5, 0, 0, 1},
+        {Op::VCmpEq, 0, 0, 4},
+        {Op::BranchVccZero, 0, 0, 0, 8},
+        {Op::Gws, 0, 5, 0, GwsControl(GwsFunction::Init, 0)},
+        {Op::VImm, 6, 0, 0, 71},
+        {Op::BufferWrite32, 6, 0, 0, BufferAddress::NoVector},
+        {Op::Gws, 0, 5, 0, GwsControl(GwsFunction::Barrier, 0, true)},
+        {Op::BufferRead32, 6, 0, 0, BufferAddress::NoVector},
+        {Op::VImm, 7, 0, 0, 0},
+        {Op::VImm, 8, 0, 0, 0},
+        {Op::VImm, 9, 0, 0, std::bit_cast<Word>(1.f)},
+        {Op::Export, 12, 15, 1, 0x09080706u},
+        {Op::Halt},
+    };
+    R::TriangleDrawPlan plan;
+    for (Word i = 0; i < 128; ++i)
+        plan.vertices.push_back({{}, i, 0});
+    const Word lanes[] = {64, 64};
+    const Batch::MemoryFence fences[] = {
+        {0, 8, Batch::FenceKind::Dispatch}, {1, 8, Batch::FenceKind::Dispatch}};
+    const R::SynchronizedVertexContract contract{{0, 1}, lanes, {}, fences, 8};
+    R::VertexStage stage{code, descriptor, {}, 0, 0, 0,
+                         {std::span{&binding, 1}, guest, guest}};
+    R::CpuDrawBackend backend;
+    const auto initial = guest;
+    // Ordinary draw replay must not guess the allocation contract.
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::UnsupportedStage);
+    stage.synchronized = &contract;
+    auto result = R::EvaluateVertexStage(plan, stage, backend);
+    assert(result.status == R::DrawStatus::Success && result.waves == 2 &&
+           result.outputs.size() == 128 && guest[0] == 71);
+    for (const auto& out : result.outputs)
+        assert(out.position[0] == 71);
+    guest = initial;
+    auto invalid = contract;
+    invalid.wave_lanes = std::span{lanes}.first(1);
+    stage.synchronized = &invalid;
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::InvalidInput);
+    assert(guest == initial);
+    invalid = contract;
+    invalid.fences = {};
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::ShaderFailed);
+    assert(guest == initial);
+    auto incomplete = std::to_array(code);
+    incomplete[13].a = 7;
+    stage.code = incomplete;
+    stage.synchronized = &contract;
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::ShaderFailed);
+    assert(guest == initial);
+}
+
 static void CheckSharedBufferWritePermissions() {
     using K = ResourceKind;
     const std::array<Word,4> a{0x1000,0,16,0};
@@ -1814,6 +1876,7 @@ int main() {
     CheckStencilExportsAndDepthBounds();
     CheckDrawWaveSchedule();
     CheckDrawWaveSlicePublication();
+    CheckCertifiedVertexSynchronization();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     namespace Tex = Shader::Virtual::Texture;
