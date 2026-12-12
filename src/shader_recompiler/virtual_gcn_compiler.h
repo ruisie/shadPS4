@@ -2663,6 +2663,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_MAD_LEGACY_F32:
         case Opcode::V_MADMK_F32:
         case Opcode::V_MADAK_F32:
+        case Opcode::V_MULLIT_F32:
+        case Opcode::V_CVT_PKACCUM_U8_F32:
         case Opcode::V_MIN3_F32:
         case Opcode::V_MAX3_F32:
         case Opcode::V_MED3_F32: {
@@ -2671,26 +2673,32 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                              inst.opcode == Opcode::V_MAC_LEGACY_F32;
             const bool legacy = inst.opcode == Opcode::V_MAC_LEGACY_F32 ||
                                 inst.opcode == Opcode::V_MAD_LEGACY_F32;
+            const bool pack_byte = inst.opcode == Opcode::V_CVT_PKACCUM_U8_F32;
+            const bool read_dst = mac || pack_byte;
             const auto fn = legacy ? Fn::LegacyMultiplyAdd :
+                            pack_byte ? Fn::PackByteAccumulate :
+                            inst.opcode == Opcode::V_MULLIT_F32 ? Fn::MultiplyLit :
                             inst.opcode == Opcode::V_FMA_F32 ? Fn::Fused :
                             inst.opcode == Opcode::V_MIN3_F32 ? Fn::Min3 :
                             inst.opcode == Opcode::V_MAX3_F32 ? Fn::Max3 :
                             inst.opcode == Opcode::V_MED3_F32 ? Fn::Median3 : Fn::MultiplyAdd;
             auto x = a, y = b, z = inst.src[2], target = dst;
             const Word mx = TakeFloatSignModifier(x);
-            Word my = TakeFloatSignModifier(y);
-            Word mz = mac ? 0 : TakeFloatSignModifier(z);
-            const auto mo = TakeFloatOutputModifier(target);
+            Word my = pack_byte ? 0 : TakeFloatSignModifier(y);
+            Word mz = read_dst ? 0 : TakeFloatSignModifier(z);
+            const auto mo = pack_byte ? std::optional<Word>{0} : TakeFloatOutputModifier(target);
             const auto lhs = EncodeOperand(x, true);
             auto rhs = EncodeOperand(y, true);
-            auto third = mac
+            auto third = read_dst
                              ? std::optional{EncodedOperand{OperandKind::Vector, Word(dst.code)}}
                              : EncodeOperand(z, true);
             if (inst.opcode == Opcode::V_MADMK_F32) {
                 std::swap(rhs, third);
                 std::swap(my, mz);
             }
-            if (!fp32_mode || *fp32_mode > 15 || !Vector(target) || !lhs || !rhs || !third || !mo)
+            if (!fp32_mode || *fp32_mode > 15 || !Vector(target) || !lhs || !rhs || !third || !mo ||
+                (pack_byte && inst.encoding != Gcn::InstEncoding::VOP2 &&
+                 inst.encoding != Gcn::InstEncoding::VOP3))
                 return bad();
             const Word control = static_cast<Word>(lhs->kind) |
                                  (static_cast<Word>(rhs->kind) << 2) |

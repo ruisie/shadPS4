@@ -1504,8 +1504,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const Word mode = (control >> 6) & 15u;
         const auto fn = static_cast<Float32::Ternary>((control >> 10) & 7u);
         const Word modifiers = control >> 13;
-        if (!vr(i.dst) || modifiers > 511u || fn > Float32::Ternary::LegacyMultiplyAdd || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
-            !OperandValid(kc, c))
+        const bool pack_byte = fn == Float32::Ternary::PackByteAccumulate;
+        if (!vr(i.dst) || modifiers > 511u || !OperandValid(ka, i.a) || !OperandValid(kb, i.b) ||
+            !OperandValid(kc, c) ||
+            (pack_byte && (modifiers > 3u || kc != OperandKind::Vector || c != i.dst)))
             return Status::InvalidProgram;
         if (!active)
             return next();

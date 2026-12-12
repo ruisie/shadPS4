@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <optional>
@@ -586,11 +587,14 @@ constexpr Word PackNormalized16(Word a, Word b, bool signed_format) {
     return (QuantizeNormalized(a, maximum, signed_format) & 65535u) |
            ((QuantizeNormalized(b, maximum, signed_format) & 65535u) << 16);
 }
-constexpr Word PackByte(Word a, Word selector, Word old) {
+constexpr Word PackByte(Word a, Word selector, Word old, Word mode = 0) {
+    a = FlushInput(a, mode);
+    constexpr std::array rounding{Function::RoundEven, Function::Ceil, Function::Floor,
+                                  Function::Trunc};
     Word byte = 0;
     if (!IsNan(a) && !(a & Sign)) {
         byte = a >= 0x437f0000u ? 255u :
-               IntegerConversion::FromFloat(RoundIntegral(Function::RoundEven, a), false);
+               IntegerConversion::FromFloat(RoundIntegral(rounding[mode & 3u], a), false);
     }
     const Word shift = (selector & 3u) * 8;
     return (old & ~(255u << shift)) | (byte << shift);
@@ -659,8 +663,25 @@ constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
     }
     return Finite(a) && Finite(b);
 }
-enum class Ternary : Word { Fused, MultiplyAdd, Min3, Max3, Median3, LegacyMultiplyAdd };
+enum class Ternary : Word {
+    Fused,
+    MultiplyAdd,
+    Min3,
+    Max3,
+    Median3,
+    LegacyMultiplyAdd,
+    MultiplyLit,
+    PackByteAccumulate,
+};
+constexpr bool LitPositive(Word value, Word mode) {
+    value = FlushInput(value, mode);
+    return value && value <= 0x7f800000u;
+}
 constexpr bool ValidTernary(Ternary f, Word a, Word b, Word c, Word mode) {
+    if (f == Ternary::PackByteAccumulate)
+        return true;
+    if (f == Ternary::MultiplyLit)
+        return !LitPositive(c, mode) || LegacyMultiplyAdmissible(a, b, mode);
     if (f == Ternary::Min3 || f == Ternary::Max3 || f == Ternary::Median3)
         return !IsNan(a) && !IsNan(b) && !IsNan(c);
     if (f == Ternary::LegacyMultiplyAdd)
@@ -678,6 +699,10 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
         return Fma(a, b, c, mode);
     case Ternary::LegacyMultiplyAdd:
         return Add(FlushInput(LegacyMultiply(a,b,mode),mode),FlushInput(c,mode),mode);
+    case Ternary::MultiplyLit:
+        return LitPositive(c, mode) ? LegacyMultiply(a, b, mode) : 0xff7fffffu;
+    case Ternary::PackByteAccumulate:
+        return PackByte(a, b, c, mode);
     case Ternary::MultiplyAdd: {
         const Word product = Mul(FlushInput(a, mode), FlushInput(b, mode), mode);
         return Add(FlushInput(product, mode), FlushInput(c, mode), mode);

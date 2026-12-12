@@ -2066,12 +2066,21 @@ uint fp_pack_normalized16(uint a,uint b,bool signed_format) {
     return (fp_quantize_normalized(a,maximum,signed_format)&65535u)|
           ((fp_quantize_normalized(b,maximum,signed_format)&65535u)<<16u);
 }
-uint fp_pack_byte(uint a,uint selector,uint old_value) {
+uint fp_pack_byte(uint a,uint selector,uint old_value,uint mode) {
+    a=fp_flush(a,mode);
     uint byte_value=0u;
+    uint rounding=(mode&3u)==0u?6u:(mode&3u)==1u?4u:(mode&3u)==2u?5u:3u;
     if(!fp_nan(a)&&(a&0x80000000u)==0u)
-        byte_value=a>=0x437f0000u?255u:fp32_to_int(fp_round_integral(6u,a),false);
+        byte_value=a>=0x437f0000u?255u:fp32_to_int(fp_round_integral(rounding,a),false);
     uint shift=(selector&3u)*8u;
     return (old_value&~(255u<<shift))|(byte_value<<shift);
+}
+uint fp_pack_byte(uint a,uint selector,uint old_value) {
+    return fp_pack_byte(a,selector,old_value,0u);
+}
+bool fp_lit_positive(uint value,uint mode) {
+    value=fp_flush(value,mode);
+    return value!=0u&&value<=0x7f800000u;
 }
 bool fp_valid_modifiers(uint f,uint modifiers) {
     if(fp_is_normalized_pack(f))return modifiers<=15u;
@@ -2098,6 +2107,8 @@ bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
     return fp_finite(a)&&fp_finite(b);
 }
 bool fp_valid_ternary(uint fn,uint a,uint b,uint c,uint mode) {
+    if(fn==7u)return true;
+    if(fn==6u)return !fp_lit_positive(c,mode)||fp_legacy_mul_valid(a,b,mode);
     if(fn>=2u&&fn<=4u)return !fp_nan(a)&&!fp_nan(b)&&!fp_nan(c);
     if(fn==5u)return fp_finite(c)&&fp_legacy_mul_valid(a,b,mode)&&fp_finite(fp_legacy_mul(a,b,mode));
     if(!fp_finite(a)||!fp_finite(b)||!fp_finite(c))return false;
@@ -2107,6 +2118,8 @@ bool fp_valid_ternary(uint fn,uint a,uint b,uint c,uint mode) {
 uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     if(fn==0u)return fp_fma(a,b,c,mode);
     if(fn==5u)return fp_add(fp_flush(fp_legacy_mul(a,b,mode),mode),fp_flush(c,mode),mode);
+    if(fn==6u)return fp_lit_positive(c,mode)?fp_legacy_mul(a,b,mode):0xff7fffffu;
+    if(fn==7u)return fp_pack_byte(a,b,c,mode);
     a=fp_flush(a,mode);b=fp_flush(b,mode);c=fp_flush(c,mode);
     if(fn==1u)return fp_add(fp_flush(fp_mul(a,b,mode),mode),c,mode);
     if(fp_ordered_key(b)<fp_ordered_key(a)){uint t=a;a=b;b=t;}
@@ -5352,8 +5365,9 @@ uint step_wave(uint w) {
         uint c=imm.x,control=imm.y,mode=(control>>6u)&15u,fn=(control>>10u)&7u;
         uint modifiers=control>>13u;
         uint ka=control&3u,kb=(control>>2u)&3u,kc=(control>>4u)&3u;
-        if(dst>=256u||fn>5u||modifiers>511u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
-           !valid_operand(kc,c,true))return INVALID;
+        bool pack_byte=fn==7u;
+        if(dst>=256u||modifiers>511u||!valid_operand(ka,a,true)||!valid_operand(kb,b,true)||
+           !valid_operand(kc,c,true)||(pack_byte&&(modifiers>3u||kc!=2u||c!=dst)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
            !defined_operand(base,kc,c,exec_mask))return UNDEFINED_INPUT;
@@ -5369,7 +5383,7 @@ uint step_wave(uint w) {
                 fp_modify_input(read_operand(base,ka,a,lane,exec_mask),modifiers&3u),
                 fp_modify_input(read_operand(base,kb,b,lane,exec_mask),(modifiers>>2u)&3u),
                 fp_modify_input(read_operand(base,kc,c,lane,exec_mask),(modifiers>>4u)&3u),mode);
-            write_v(base,dst,lane,fp_modify_output(value,modifiers>>6u,mode));
+            write_v(base,dst,lane,pack_byte?value:fp_modify_output(value,modifiers>>6u,mode));
         }
         break;
     }
