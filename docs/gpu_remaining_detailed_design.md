@@ -721,3 +721,9 @@ Vulkan reference executors validate the table index and finite RGBA words,
 then use the selected component for all out-of-range taps, including layer
 edges. The resource is immutable in parallel read-only dispatches and uses
 the same raw-buffer header ABI as the other virtual resources.
+
+Sampler address modes 3--7 are replayed explicitly: mirror-once reflects the
+integer tap, half-border modes clamp the Q8 coordinate to the texel edge, and
+volume Z filtering selects its own point or linear interpolation. Gather and
+offset combinations that would observe an unmodelled prefilter border are
+rejected before any destination register is changed.

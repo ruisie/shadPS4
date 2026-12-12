@@ -2023,8 +2023,32 @@ private:
         return q >= 0 ? q / 256 : -((-q + 255) / 256);
     }
 
+    static bool HalfBorder(Word mode) {
+        return mode == 4 || mode == 5;
+    }
+
+    static bool MirroredBorder(Word mode) {
+        return mode == 5 || mode == 7;
+    }
+
+    static std::int32_t ClampBorderCoordinate(std::int32_t q, Word width, Word mode) {
+        const auto end = static_cast<std::int32_t>(width) * 256;
+        if (mode == 4)
+            return std::clamp(q, 0, end);
+        if (mode == 5)
+            return std::clamp(q, 128, end);
+        if (mode == 7)
+            return std::clamp(q, 128, end + 128);
+        return q;
+    }
+
     static Word AddressTexel(std::int32_t x, Word width, Word clamp) {
         const auto n = static_cast<std::int32_t>(width);
+        if (clamp == 3) {
+            if (x < 0)
+                x = -1 - x;
+            clamp = 2;
+        }
         if (clamp == 2)
             return static_cast<Word>(std::clamp(x, 0, n - 1));
         if (clamp >= 4)
@@ -2530,13 +2554,15 @@ private:
         auto reduction = TextureReduction::Blend;
         std::int32_t lod_bias = 0;
         bool linear_mag = false, linear_min = false, seamless_cube = false;
+        bool half_border_xy = false, half_border_z = false;
+        Word z_filter = 0;
         if (sampled) {
             for (Word k = 0; k < 4; ++k)
                 if (!wave.scalar_defined[sampler + k])
                     return Status::UndefinedInput;
             const Word s0 = wave.sgpr[sampler], s1 = wave.sgpr[sampler + 1];
             const Word s2 = wave.sgpr[sampler + 2];
-            const Word z_filter = (s2 >> 24) & 3u;
+            z_filter = (s2 >> 24) & 3u;
             clamp_x = s0 & 7u;
             clamp_y = (s0 >> 3) & 7u;
             clamp_z = (s0 >> 6) & 7u;
@@ -2553,14 +2579,21 @@ private:
             const auto valid_clamp = [fixed_border](Word mode) {
                 return mode <= 3 || fixed_border;
             };
+            half_border_xy = HalfBorder(clamp_x) || (!one_d && HalfBorder(clamp_y));
+            half_border_z = volume && HalfBorder(clamp_z);
+            const bool prefilter_border = half_border_xy || half_border_z || clamp_x == 7 ||
+                                          (!one_d && clamp_y == 7) || (volume && clamp_z == 7);
             const Word mag = (s2 >> 20) & 3u, min = (s2 >> 22) & 3u;
             min_lod = s1 & 4095u;
             max_lod = (s1 >> 12) & 4095u;
             mip_filter = (s2 >> 26) & 3u;
             lod_bias = static_cast<std::int32_t>((s2 & 0x3fffu) ^ 0x2000u) - 0x2000;
             if (!valid_clamp(clamp_x) || (!one_d && !valid_clamp(clamp_y)) ||
-                (one_d && array && unnormalized) || (volume && clamp_z > 2) ||
-                (volume && z_filter) || (s0 & 0x0ff80e00u) ||
+                (one_d && array && unnormalized) ||
+                (prefilter_border && (gather || has_offset)) ||
+                (volume && (!valid_clamp(clamp_z) || z_filter == 3 ||
+                            (integer_snapshot && z_filter == 2))) ||
+                (s0 & 0x0ff80e00u) ||
                 reduction > TextureReduction::Max ||
                 (reduction != TextureReduction::Blend &&
                  (gather || comparison || cube || integer_snapshot || unnormalized || volume)) ||
@@ -2734,6 +2767,9 @@ private:
                     blend = q % 256;
                 }
             }
+            const bool linear_z = z_filter ? z_filter == 2 : linear;
+            if ((half_border_xy && !linear) || (half_border_z && !linear_z))
+                return Status::InvalidProgram;
             const Word reference = comparison ? wave.vgpr[reference_reg][lane] : 0;
             if (comparison && !ValidDepthOperand(reference))
                 return Status::UndefinedInput;
@@ -2745,18 +2781,20 @@ private:
             const auto sample_level = [&](Word level, Word output) -> std::optional<Word> {
                 if (comparison && !gather && output == 3)
                     return 0x3f800000u;
-                    const Word component = comparison ? 0u :
+                const Word component = comparison ? 0u :
                     gather ? static_cast<Word>(std::countr_zero(dmask)) : output;
                 const Word w = std::max(1u, base_width >> level);
                 const Word h = std::max(1u, base_height >> level);
-                auto qx = TextureCoordinate(x, unnormalized ? 1 : w);
+                const Word sample_x = MirroredBorder(clamp_x) ? x & 0x7fffffffu : x;
+                const Word sample_y = MirroredBorder(clamp_y) ? y & 0x7fffffffu : y;
+                auto qx = TextureCoordinate(sample_x, unnormalized ? 1 : w);
                 auto qy = one_d ? std::optional<std::int32_t>{128}
-                                : TextureCoordinate(y, unnormalized ? 1 : h);
+                                : TextureCoordinate(sample_y, unnormalized ? 1 : h);
                 if (!qx || !qy)
                     return std::nullopt;
-                *qx += offset_q8(0);
+                *qx = ClampBorderCoordinate(*qx + offset_q8(0), w, clamp_x);
                 if (!one_d)
-                    *qy += offset_q8(1);
+                    *qy = ClampBorderCoordinate(*qy + offset_q8(1), h, clamp_y);
                 const auto ix = FloorQ8(*qx - (linear ? 128 : 0));
                 const auto iy = FloorQ8(*qy - (linear ? 128 : 0));
                 const Word depth = depth_at(level);
@@ -2768,14 +2806,15 @@ private:
                     layer0 = layer1 = static_cast<Word>(
                         std::clamp(FloorQ8(*qz + 128), 0, static_cast<std::int32_t>(depth - 1)));
                 } else if (volume) {
-                    auto qz = TextureCoordinate(z, unnormalized ? 1 : depth);
+                    const Word sample_z = MirroredBorder(clamp_z) ? z & 0x7fffffffu : z;
+                    auto qz = TextureCoordinate(sample_z, unnormalized ? 1 : depth);
                     if (!qz)
                         return std::nullopt;
-                    *qz += offset_q8(2);
-                    const auto iz = FloorQ8(*qz - (linear ? 128 : 0));
+                    *qz = ClampBorderCoordinate(*qz + offset_q8(2), depth, clamp_z);
+                    const auto iz = FloorQ8(*qz - (linear_z ? 128 : 0));
                     layer0 = AddressTexel(iz, depth, clamp_z);
-                    layer1 = linear ? AddressTexel(iz + 1, depth, clamp_z) : layer0;
-                    fz = linear ? static_cast<Word>(*qz - 128 - iz * 256) : 0;
+                    layer1 = linear_z ? AddressTexel(iz + 1, depth, clamp_z) : layer0;
+                    fz = linear_z ? static_cast<Word>(*qz - 128 - iz * 256) : 0;
                 }
                 if (seamless_cube) {
                     const auto fetch = [&](CubeTexture::TexelTap tap) {
