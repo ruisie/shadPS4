@@ -3307,121 +3307,224 @@ inline bool ExtractPatchFactors(const PatchWork& patch, PatchEvaluation& result,
            factors(patch.inner_address, result.factors.inner_bits, result.factors.inner_written);
 }
 
-// Local and hull stages are independent schedulers sharing an exact LDS
-// snapshot, including partially defined bytes. Only private effects are
-// allowed. Real PS4 graphics-stage scheduling is still an evidence gate.
-template <typename Backend>
-PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word budget) {
-    const auto fail = [](DrawStatus status) {
-        PatchEvaluation result;
-        result.status = status;
-        return result;
-    };
-    const auto admissible = [&](const PatchStage& stage, ReadOnlyBufferSet resources,
-                                bool factors) {
+// Keep the LS and HS preparation and publication rules identical for
+// single-residency and batched replay. Each job owns its private scratch;
+// LDS and offchip data pass from LS to HS only after LS has completed.
+struct PatchExecution {
+    const PatchWork& patch;
+    std::optional<WorkgroupState> local, hull;
+    ReadOnlyBufferSet local_resources{}, hull_resources{};
+    std::vector<Gpu::RawBinding> local_bindings, hull_bindings;
+    std::vector<Word> local_storage, hull_storage, offchip_words;
+    std::vector<Word> local_output, hull_output, factor_output;
+    std::vector<Word> ls, hs;
+
+    static bool Admissible(const PatchStage& stage, ReadOnlyBufferSet resources,
+                           Word budget, bool factors) {
         return stage.code.size() <= budget &&
                ReplayShaderAdmissible(stage.code, false, {}, true, LocalMemoryAccess::ReadWrite,
                                       factors, false, resources.MayWrite()) &&
                ReadOnlyBuffersAdmissible(stage.code, resources) &&
-               std::ranges::none_of(
-                   stage.code, [](const auto& inst) { return inst.op == Virtual::Op::Export; });
-    };
-    std::vector<Gpu::RawBinding> hull_bindings;
-    std::vector<Word> hull_storage, factor_output;
-    auto hull_resources = patch.hull.resources;
-    if (patch.factor_surface) {
-        const auto& surface = *patch.factor_surface;
-        if (!surface.count || surface.count > 128 * 6 ||
-            surface.sgpr > Virtual::ScalarRegisters - 4 || surface.sgpr % 4 ||
-            !hull_resources.Valid() ||
-            hull_resources.storage.size() > Gpu::MaxGraphicsSnapshotWords - (2 + 2 * surface.count))
-            return fail(DrawStatus::InvalidInput);
-        hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
-        hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
-        const Word first = static_cast<Word>(hull_storage.size());
-        const Word count = 2 + 2 * surface.count;
-        hull_storage.resize(first + count);
-        hull_storage[first] = surface.scalar_offset;
-        hull_storage[first + 1] = surface.count;
-        hull_bindings.push_back(
-            {surface.descriptor, first, count, surface.sgpr, Virtual::ResourceKind::TessFactors});
-        factor_output.resize(count);
-        hull_resources = patch.hull.resources.WithScratch(hull_bindings, hull_storage);
+               std::ranges::none_of(stage.code, [](const auto& inst) {
+                   return inst.op == Virtual::Op::Export;
+               });
     }
-    auto local_resources = patch.local.resources;
-    std::vector<Gpu::RawBinding> local_bindings;
-    std::vector<Word> local_storage, offchip_words, local_output;
-    if (patch.offchip) {
-        if (!patch.offchip->words || patch.offchip->words > 262144)
-            return fail(DrawStatus::InvalidInput);
-        offchip_words.resize(2 + 2 * patch.offchip->words);
-        offchip_words[1] = patch.offchip->words;
-        if (patch.offchip->local) {
-            local_bindings.assign(local_resources.bindings.begin(), local_resources.bindings.end());
-            local_storage.assign(local_resources.storage.begin(), local_resources.storage.end());
-            if (!AppendOffchip(local_bindings, local_storage, *patch.offchip->local, offchip_words,
-                               true, !local_resources.resource_updates.empty()))
-                return fail(DrawStatus::InvalidInput);
-            local_output.resize(offchip_words.size());
-            local_resources = patch.local.resources.WithScratch(local_bindings, local_storage);
-        }
-    }
-    if (!admissible(patch.local, local_resources, false))
-        return fail(DrawStatus::UnsupportedStage);
-    auto local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
-    if (!local)
-        return fail(DrawStatus::InvalidInput);
-    const auto ls =
-        backend.Execute(*local, patch.local.code, budget, local_resources, local_output);
-    if (!ls || (!local_storage.empty() && !patch.local.resources.PublishScratch(local_storage)))
-        return fail(DrawStatus::ShaderFailed);
-    if (!local_output.empty())
-        offchip_words = std::move(local_output);
-    const auto factor_count = factor_output.size();
-    std::vector<Word> hull_output(factor_count);
-    if (patch.offchip && patch.offchip->hull) {
-        if (!patch.factor_surface) {
+
+    DrawStatus PrepareLocal(Word budget) {
+        hull_resources = patch.hull.resources;
+        if (patch.factor_surface) {
+            const auto& surface = *patch.factor_surface;
+            if (!surface.count || surface.count > 128 * 6 ||
+                surface.sgpr > Virtual::ScalarRegisters - 4 || surface.sgpr % 4 ||
+                !hull_resources.Valid() ||
+                hull_resources.storage.size() > Gpu::MaxGraphicsSnapshotWords - (2 + 2 * surface.count))
+                return DrawStatus::InvalidInput;
             hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
             hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
+            const Word first = static_cast<Word>(hull_storage.size());
+            const Word count = 2 + 2 * surface.count;
+            hull_storage.resize(first + count);
+            hull_storage[first] = surface.scalar_offset;
+            hull_storage[first + 1] = surface.count;
+            hull_bindings.push_back(
+                {surface.descriptor, first, count, surface.sgpr, Virtual::ResourceKind::TessFactors});
+            factor_output.resize(count);
+            hull_resources = patch.hull.resources.WithScratch(hull_bindings, hull_storage);
         }
-        if (!AppendOffchip(hull_bindings, hull_storage, *patch.offchip->hull, offchip_words, true,
-                           !patch.hull.resources.resource_updates.empty()))
-            return fail(DrawStatus::InvalidInput);
-        hull_output.resize(factor_count + offchip_words.size());
-        hull_resources = patch.hull.resources.WithScratch(hull_bindings, hull_storage);
+        local_resources = patch.local.resources;
+        if (patch.offchip) {
+            if (!patch.offchip->words || patch.offchip->words > 262144)
+                return DrawStatus::InvalidInput;
+            offchip_words.resize(2 + 2 * patch.offchip->words);
+            offchip_words[1] = patch.offchip->words;
+            if (patch.offchip->local) {
+                local_bindings.assign(local_resources.bindings.begin(), local_resources.bindings.end());
+                local_storage.assign(local_resources.storage.begin(), local_resources.storage.end());
+                if (!AppendOffchip(local_bindings, local_storage, *patch.offchip->local, offchip_words,
+                                   true, !local_resources.resource_updates.empty()))
+                    return DrawStatus::InvalidInput;
+                local_output.resize(offchip_words.size());
+                local_resources = patch.local.resources.WithScratch(local_bindings, local_storage);
+            }
+        }
+        if (!Admissible(patch.local, local_resources, budget, false))
+            return DrawStatus::UnsupportedStage;
+        local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
+        return local ? DrawStatus::Success : DrawStatus::InvalidInput;
     }
-    // Hull scratch may have been allocated before the local shader ran.
-    // Refresh its original prefix after the local stage's coherent writes,
-    // without touching the appended factor or offchip exchange surfaces.
-    if (!hull_storage.empty()) {
-        const auto prefix = patch.hull.resources.storage;
-        if (prefix.size() > hull_storage.size())
-            return fail(DrawStatus::InvalidInput);
-        std::ranges::copy(prefix, hull_storage.begin());
+
+    DrawPrivateStageGroup LocalJob() {
+        return {&*local, local_resources, local_output, &ls};
     }
-    if (!admissible(patch.hull, hull_resources, patch.factor_surface.has_value()))
-        return fail(DrawStatus::UnsupportedStage);
-    const auto payload = ReadPatchLds(*ls, patch.local.invocations, patch.lds_words);
-    if (!payload)
-        return fail(DrawStatus::ShaderFailed);
-    auto hull = PreparePatchGroup(patch.hull, patch.lds_words, *payload);
-    if (!hull)
-        return fail(DrawStatus::InvalidInput);
-    const auto hs = backend.Execute(*hull, patch.hull.code, budget, hull_resources, hull_output);
-    if (!hs || (!hull_storage.empty() && !patch.hull.resources.PublishScratch(hull_storage)))
-        return fail(DrawStatus::ShaderFailed);
-    auto lds = ReadPatchLds(*hs, patch.hull.invocations, patch.lds_words);
-    if (!lds)
-        return fail(DrawStatus::ShaderFailed);
-    std::copy_n(hull_output.begin(), factor_count, factor_output.begin());
-    if (patch.offchip && patch.offchip->hull)
-        offchip_words.assign(hull_output.begin() + factor_count, hull_output.end());
-    PatchEvaluation result;
-    result.lds = std::move(*lds);
-    result.offchip_words = std::move(offchip_words);
-    if (!ExtractPatchFactors(patch, result, factor_output))
-        return fail(DrawStatus::InvalidInput);
-    result.factor_words = std::move(factor_output);
+
+    DrawStatus PrepareHull(Word budget) {
+        if (ls.empty() || (!local_storage.empty() &&
+                           !patch.local.resources.PublishScratch(local_storage)))
+            return DrawStatus::ShaderFailed;
+        if (!local_output.empty())
+            offchip_words = std::move(local_output);
+        hull_output.resize(factor_output.size());
+        if (patch.offchip && patch.offchip->hull) {
+            if (!patch.factor_surface) {
+                hull_bindings.assign(hull_resources.bindings.begin(), hull_resources.bindings.end());
+                hull_storage.assign(hull_resources.storage.begin(), hull_resources.storage.end());
+            }
+            if (!AppendOffchip(hull_bindings, hull_storage, *patch.offchip->hull, offchip_words, true,
+                               !patch.hull.resources.resource_updates.empty()))
+                return DrawStatus::InvalidInput;
+            hull_output.resize(factor_output.size() + offchip_words.size());
+            hull_resources = patch.hull.resources.WithScratch(hull_bindings, hull_storage);
+        }
+        // The local shader may have updated a coherent guest resource.
+        // Refresh only the original prefix, not stage-private exchange data.
+        if (!hull_storage.empty()) {
+            const auto prefix = patch.hull.resources.storage;
+            if (prefix.size() > hull_storage.size())
+                return DrawStatus::InvalidInput;
+            std::ranges::copy(prefix, hull_storage.begin());
+        }
+        if (!Admissible(patch.hull, hull_resources, budget, patch.factor_surface.has_value()))
+            return DrawStatus::UnsupportedStage;
+        const auto payload = ReadPatchLds(ls, patch.local.invocations, patch.lds_words);
+        if (!payload)
+            return DrawStatus::ShaderFailed;
+        hull = PreparePatchGroup(patch.hull, patch.lds_words, *payload);
+        return hull ? DrawStatus::Success : DrawStatus::InvalidInput;
+    }
+
+    DrawPrivateStageGroup HullJob() {
+        return {&*hull, hull_resources, hull_output, &hs};
+    }
+
+    PatchEvaluation Finish() {
+        if (hs.empty() || (!hull_storage.empty() &&
+                           !patch.hull.resources.PublishScratch(hull_storage)))
+            return Failure(DrawStatus::ShaderFailed);
+        auto lds = ReadPatchLds(hs, patch.hull.invocations, patch.lds_words);
+        if (!lds)
+            return Failure(DrawStatus::ShaderFailed);
+        const auto factor_count = factor_output.size();
+        std::copy_n(hull_output.begin(), factor_count, factor_output.begin());
+        if (patch.offchip && patch.offchip->hull)
+            offchip_words.assign(hull_output.begin() + factor_count, hull_output.end());
+        PatchEvaluation result;
+        result.lds = std::move(*lds);
+        result.offchip_words = std::move(offchip_words);
+        if (!ExtractPatchFactors(patch, result, factor_output))
+            return Failure(DrawStatus::InvalidInput);
+        result.factor_words = std::move(factor_output);
+        return result;
+    }
+
+    static PatchEvaluation Failure(DrawStatus status) {
+        PatchEvaluation result;
+        result.status = status;
+        return result;
+    }
+};
+
+template <typename Backend>
+PatchEvaluation EvaluatePatch(const PatchWork& patch, Backend& backend, Word budget) {
+    PatchExecution job{patch};
+    if (const auto status = job.PrepareLocal(budget); status != DrawStatus::Success)
+        return PatchExecution::Failure(status);
+    auto ls = backend.Execute(*job.local, patch.local.code, budget, job.local_resources,
+                              job.local_output);
+    if (!ls)
+        return PatchExecution::Failure(DrawStatus::ShaderFailed);
+    job.ls = std::move(*ls);
+    if (const auto status = job.PrepareHull(budget); status != DrawStatus::Success)
+        return PatchExecution::Failure(status);
+    auto hs = backend.Execute(*job.hull, patch.hull.code, budget, job.hull_resources,
+                              job.hull_output);
+    if (!hs)
+        return PatchExecution::Failure(DrawStatus::ShaderFailed);
+    job.hs = std::move(*hs);
+    return job.Finish();
+}
+
+// Only independent residencies with immutable guest resources may run
+// in a stage-major batch. The guest's shared-residency packing and
+// relative patch numbering are intentionally not changed.
+inline bool IndependentPatchBatchable(const PatchWork& patch, const PatchWork& first) {
+    const auto same_code = [](const PatchStage& a, const PatchStage& b) {
+        return a.code.data() == b.code.data() && a.code.size() == b.code.size();
+    };
+    return patch.local.resources.ParallelReadOnly() && patch.hull.resources.ParallelReadOnly() &&
+           same_code(patch.local, first.local) && same_code(patch.hull, first.hull) &&
+           patch.relative_patch == 0;
+}
+
+template <typename Backend>
+std::optional<std::vector<PatchEvaluation>> EvaluateIndependentPatches(
+    std::span<const PatchWork> patches, Backend& backend, Word budget) {
+    if (patches.empty() || patches.size() > 16)
+        return std::nullopt;
+    if constexpr (requires(std::span<const DrawPrivateStageGroup> groups) {
+                      backend.ExecutePrivateStageBatch(groups, patches.front().local.code, budget);
+                  }) {
+        if (patches.size() > 1) {
+            std::vector<PatchExecution> jobs;
+            jobs.reserve(patches.size());
+            std::vector<DrawPrivateStageGroup> groups;
+            groups.reserve(patches.size());
+            for (const auto& patch : patches) {
+                if (!IndependentPatchBatchable(patch, patches.front()))
+                    return std::nullopt;
+                auto& job = jobs.emplace_back(PatchExecution{patch});
+                if (job.PrepareLocal(budget) != DrawStatus::Success)
+                    return std::nullopt;
+                groups.push_back(job.LocalJob());
+            }
+            if (!backend.ExecutePrivateStageBatch(groups, patches.front().local.code, budget))
+                return std::nullopt;
+            groups.clear();
+            for (auto& job : jobs) {
+                if (job.PrepareHull(budget) != DrawStatus::Success)
+                    return std::nullopt;
+                groups.push_back(job.HullJob());
+            }
+            if (!backend.ExecutePrivateStageBatch(groups, patches.front().hull.code, budget))
+                return std::nullopt;
+            std::vector<PatchEvaluation> result;
+            result.reserve(jobs.size());
+            for (auto& job : jobs) {
+                auto evaluation = job.Finish();
+                if (evaluation.status != DrawStatus::Success)
+                    return std::nullopt;
+                result.push_back(std::move(evaluation));
+            }
+            return result;
+        }
+    }
+    std::vector<PatchEvaluation> result;
+    result.reserve(patches.size());
+    for (const auto& patch : patches) {
+        auto evaluation = EvaluatePatch(patch, backend, budget);
+        if (evaluation.status != DrawStatus::Success)
+            return std::nullopt;
+        result.push_back(std::move(evaluation));
+    }
     return result;
 }
 
@@ -3570,7 +3673,38 @@ DrawResult ExecutePatchTriangleDraw(
             }
             ++count;
         }
-        auto residency =
+        const bool independent = patches_per_residency == 1;
+        if constexpr (requires(std::span<const DrawPrivateStageGroup> groups) {
+                          backend.ExecutePrivateStageBatch(groups, patches[first].local.code,
+                                                           limits.instructions);
+                      }) {
+            if (independent && IndependentPatchBatchable(patches[first], patches[first])) {
+                // Bound aggregate snapshots, including offchip and the
+                // packed register/LDS checkpoints retained by the backend.
+                constexpr std::uint64_t max_words = Gpu::MaxGraphicsSnapshotWords;
+                const auto estimate = [](const PatchWork& patch) {
+                    const auto stage = [&](const PatchStage& s) -> std::uint64_t {
+                        return Gpu::GroupWords(s.invocations, patch.lds_words) +
+                               std::uint64_t{s.resources.storage.size()};
+                    };
+                    return stage(patch.local) + stage(patch.hull) +
+                           (patch.offchip ? 8ull * patch.offchip->words + 8 : 0) +
+                           (patch.factor_surface ? 4ull * patch.factor_surface->count + 4 : 0);
+                };
+                auto words = estimate(patches[first]);
+                while (count < 16 && first + count < patches.size()) {
+                    const auto& peer = patches[first + count];
+                    const auto extra = estimate(peer);
+                    if (!IndependentPatchBatchable(peer, patches[first]) ||
+                        words > max_words || extra > max_words - words)
+                        break;
+                    words += extra;
+                    ++count;
+                }
+            }
+        }
+        auto residency = independent && count > 1 ?
+            EvaluateIndependentPatches(patches.subspan(first, count), backend, limits.instructions) :
             EvaluatePatchResidency(patches.subspan(first, count), backend, limits.instructions);
         if (!residency || residency->size() != count)
             return {DrawStatus::ShaderFailed};
