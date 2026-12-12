@@ -463,6 +463,11 @@ constexpr bool IsDrawTraceImage(Word tag) {
 inline constexpr Word DrawTraceWholeImage = ~Word{0};
 
 constexpr Word DrawTraceAtomicClass(AtomicFunction fn, Word width, bool returning) {
+    // A non-returning exchange is a full overwrite; its old value
+    // cannot affect shader execution. The host certifies equal final
+    // bytes/texels just as for ordinary stores.
+    if (!returning && fn == AtomicFunction::Swap)
+        return DrawTraceStore;
     const Word reduction = returning ? 0u : IntegerReductionClass(fn, width);
     return reduction ? reduction + DrawTraceExclusive : DrawTraceExclusive;
 }
@@ -540,7 +545,9 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
 template <typename Address>
 bool DrawAtomicLanesAdmissible(std::span<const Address> addresses, Mask active,
                                Word access) {
-    if (access > DrawTraceExclusive)
+    // Store certificates are checked between complete invocations.
+    // They do not certify the arbitration of colliding atomic lanes.
+    if (access > DrawTraceExclusive && access != DrawTraceStore)
         return true;
     for (Word lane = 0; lane < addresses.size(); ++lane) {
         if (!(active & LaneBit(lane)))
