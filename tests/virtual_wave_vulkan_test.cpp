@@ -526,11 +526,14 @@ struct VulkanDrawBackend {
     Vulkan::VirtualWaveReference& vm;
     Vulkan::VirtualFragmentMerger& merger;
     unsigned checks{};
+    std::vector<Word>* record_invocations{};
     std::optional<std::vector<Word>> Execute(WorkgroupState& group,
                                              std::span<const Instruction> code, Word budget,
                                              Shader::Replay::ReadOnlyBufferSet resources = {},
                                              std::span<Word> factors = {}) {
         const Word n=group.InvocationCount();
+        if (record_invocations)
+            record_invocations->push_back(n);
         if (resources.bindings.empty()) {
             std::vector<Word> state;
             checks+=Compare(device,vm,n,code,group,std::span{&budget,1},Status::Halted,&state);
@@ -1167,6 +1170,38 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     for (Word i = 0; i < certified_fb.size(); ++i)
         assert(certified_fb[i].colors == initial_fb[i].colors &&
                certified_fb[i].depth == initial_fb[i].depth);
+    // Capture only the test fixture's replay topology, then submit it
+    // as an explicit contract. Production code never derives hardware
+    // GWS membership from this software rasterization order.
+    std::vector<Word> fs_lanes;
+    backend.record_invocations = &fs_lanes;
+    auto ordinary_fs_fb = initial_fb;
+    const auto ordinary_fs_result = R::ExecuteTriangleFragments(
+        *vertices, plan.primitives, fragment, draw_raster, merger, ordinary_fs_fb, backend);
+    backend.record_invocations = nullptr;
+    assert(ordinary_fs_result.status == R::DrawStatus::Success && !fs_lanes.empty());
+    R::SynchronizedStageContract fs_contract{{0, 1}, fs_lanes, {}, {}, 3};
+    auto certified_fs = fragment;
+    certified_fs.synchronized = &fs_contract;
+    auto certified_fs_fb = initial_fb;
+    const auto certified_fs_result = R::ExecuteTriangleFragments(
+        *vertices, plan.primitives, certified_fs, draw_raster, merger, certified_fs_fb, backend);
+    assert(certified_fs_result.status == R::DrawStatus::Success &&
+           certified_fs_result.fragment_waves == ordinary_fs_result.fragment_waves &&
+           certified_fs_result.passed == ordinary_fs_result.passed);
+    for (Word i = 0; i < ordinary_fs_fb.size(); ++i)
+        assert(certified_fs_fb[i].colors == ordinary_fs_fb[i].colors &&
+               certified_fs_fb[i].depth == ordinary_fs_fb[i].depth &&
+               certified_fs_fb[i].stencil == ordinary_fs_fb[i].stencil);
+    auto invalid_fs_contract = fs_contract;
+    invalid_fs_contract.wave_lanes = std::span<const Word>{fs_lanes}.subspan(1);
+    certified_fs.synchronized = &invalid_fs_contract;
+    certified_fs_fb = initial_fb;
+    assert(R::ExecuteTriangleFragments(*vertices, plan.primitives, certified_fs, draw_raster,
+        merger, certified_fs_fb, backend).status == R::DrawStatus::InvalidInput);
+    for (Word i = 0; i < certified_fs_fb.size(); ++i)
+        assert(certified_fs_fb[i].colors == initial_fb[i].colors &&
+               certified_fs_fb[i].depth == initial_fb[i].depth);
     const Instruction mrtz_fs[] = {
         {Op::VImm, 0, 0, 0, std::bit_cast<Word>(0.25f)},
         {Op::VImm, 1, 0, 0, 1},
