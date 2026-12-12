@@ -5497,6 +5497,7 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         {Op::GdsAccess32, 0, 0, 2, GdsWrite},
         {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Barrier, 0, true)},
         {Op::GdsAccess32, 3, 0, 0, 0},
+        {Op::PatchMemoryTransfer, 3, 0, 8, (ScalarRegisters << 15) | 16384u | 4096u},
         {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Barrier, 0, true)},
         {Op::Halt},
     };
@@ -5512,6 +5513,9 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
             wave.SetVector(0, 32, 0);
             wave.SetVector(1, 32, count - 1);
             wave.SetVector(2, 32, 99);
+            wave.SetVector(4, 32, 100u + i);
+            for (Word reg = 8; reg < 12; ++reg)
+                wave.SetScalar(reg, 0);
             wave.pc = i ? 2 : 0;
         }
         const std::array<Word, 4> gds{10, 20, 30, 40};
@@ -5519,11 +5523,16 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         const Gpu::RawBinding input_binding{{0x1000, 0, 16, 0}, 0, 4, 4,
                                             ResourceKind::Buffer, false, false, true};
         const R::ReadOnlyBufferSet immutable{std::span{&input_binding, 1}, input};
+        const std::array<Word, 6> patch{0, 2, 0, 0, 0, 0};
+        const Gpu::RawBinding patch_binding{{}, 0, static_cast<Word>(patch.size()), 8,
+                                           ResourceKind::PatchMemory};
+        std::array<R::ReadOnlyBufferSet, count> scratch;
+        scratch.fill({std::span{&patch_binding, 1}, patch});
         assert(!R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds, 0));
         auto batch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
-            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable);
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable, scratch);
         auto cpu_batch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
-            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable);
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable, scratch);
         assert(batch && cpu_batch);
         const auto run = [&](const Gpu::Dispatch& dispatch, std::span<const Word> program_words,
                              std::span<Word> packed) {
@@ -5541,6 +5550,9 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         auto reference = cpu_batch->ExecuteReference(groups, code, 32, quantum);
         assert(output && reference && output->groups.size() == count);
         assert(output->groups == reference->groups && output->gds == reference->gds);
+        assert(output->stage_outputs == reference->stage_outputs);
+        for (Word i = 0; i < count; ++i)
+            assert((output->stage_outputs[i] == std::vector<Word>{0, 2, 99, 1, 100 + i, 1}));
         const std::array<Word, 4> expected_gds{99, 20, 30, 40};
         assert(std::ranges::equal(output->gds, expected_gds));
         for (const auto& packed : output->groups) {
@@ -5549,10 +5561,11 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         }
         assert(!batch->Execute(code, 32, quantum, run)); // single-use transaction
         // A budget failure never returns the private shared GDS backing.
-        auto exhausted = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds);
+        auto exhausted = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable, scratch);
         assert(exhausted && !exhausted->Execute(code, 1, quantum, run));
         auto corrupt = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
-            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable);
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable, scratch);
         assert(corrupt);
         assert(!corrupt->Execute(code, 32, quantum, [&](const auto& dispatch, auto program,
                                                        std::span<Word> packed) {
@@ -5560,6 +5573,16 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
                 return false;
             // GDS has four tracking planes; immutable data follows it.
             packed[packed.size() - dispatch.buffer_words + gds.size() * 4] ^= 1;
+            return true;
+        }));
+        auto corrupt_scratch = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds,
+            R::DrawSynchronizedBatch::MaxCheckpointBytes, immutable, scratch);
+        assert(corrupt_scratch);
+        assert(!corrupt_scratch->Execute(code, 32, quantum, [&](const auto& dispatch, auto program,
+                                                               std::span<Word> packed) {
+            if (!run(dispatch, program, packed))
+                return false;
+            packed[packed.size() - patch.size()] ^= 1;
             return true;
         }));
     }

@@ -1616,9 +1616,10 @@ struct VirtualGraphicsBackend {
         std::span<const Shader::Virtual::Instruction> code, u32 budget,
         Shader::Virtual::GwsPartition partition, std::span<const u32> gds,
         Shader::Replay::ReadOnlyBufferSet immutable = {},
-        u32 quantum = 256) {
+        u32 quantum = 256,
+        std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {}) {
         auto batch = Shader::Replay::DrawSynchronizedBatch::Create(
-            groups, partition, gds, max_bytes, immutable);
+            groups, partition, gds, max_bytes, immutable, stage_scratch);
         if (!batch)
             return std::nullopt;
         return batch->Execute(code, budget, quantum, [&](const auto& dispatch, auto program,

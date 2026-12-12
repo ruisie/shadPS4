@@ -1917,15 +1917,17 @@ public:
     struct Output {
         std::vector<std::vector<Word>> groups;
         std::vector<Word> gds;
+        std::vector<std::vector<Word>> stage_outputs;
     };
 
     static std::optional<DrawSynchronizedBatch> Create(
         std::span<const WorkgroupState> participants, Virtual::GwsPartition partition,
         std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes,
-        ReadOnlyBufferSet immutable = {}) {
+        ReadOnlyBufferSet immutable = {}, std::span<const ReadOnlyBufferSet> stage_scratch = {}) {
         using namespace Virtual;
         if (participants.empty() || participants.size() > GwsMaxGroups ||
             gds.size() > MaxGdsWords || !partition.Valid() || !immutable.ParallelReadOnly() ||
+            (!stage_scratch.empty() && stage_scratch.size() != participants.size()) ||
             immutable.capture_context || immutable.coherence || immutable.exact_coherence ||
             std::ranges::any_of(immutable.bindings, [](const auto& binding) {
                 return IsGdsSnapshot(binding.kind) || binding.kind == ResourceKind::GwsSnapshot;
@@ -1965,7 +1967,8 @@ public:
         batch.storage.insert(batch.storage.end(), sync.begin(), sync.end());
         if (!Gpu::RawBindingsFit(batch.bindings, batch.storage.size()))
             return std::nullopt;
-        for (const auto& group : participants) {
+        for (std::size_t i = 0; i < participants.size(); ++i) {
+            const auto& group = participants[i];
             if (!group.IsValid() || group.HasLanePrivateLds() || group.Waves().size() != waves)
                 return std::nullopt;
             const Word n = group.InvocationCount();
@@ -1977,7 +1980,17 @@ public:
             auto packed = Gpu::PackWorkgroup(n, group, Status::Advanced);
             if (packed.size() != words)
                 return std::nullopt;
-            batch.groups.push_back({n, lds, std::move(packed)});
+            Group checkpoint{n, lds, std::move(packed)};
+            if (!stage_scratch.empty() &&
+                !batch.CaptureScratch(checkpoint, stage_scratch[i], checkpoint_limit))
+                return std::nullopt;
+            const auto header_bytes =
+                std::uint64_t{batch.bindings.size() + checkpoint.scratch_bindings.size()} *
+                Gpu::RawBufferHeader * sizeof(Word);
+            if (header_bytes > checkpoint_limit)
+                return std::nullopt;
+            checkpoint_limit -= header_bytes;
+            batch.groups.push_back(std::move(checkpoint));
         }
         return batch;
     }
@@ -1997,25 +2010,34 @@ public:
             auto& group = groups[slice.group];
             auto packed = group.words;
             const std::size_t group_words = packed.size();
-            if (!Gpu::AppendRawBuffers(packed, bindings, storage))
+            const auto slice_bindings = SliceBindings(group);
+            auto slice_storage = storage;
+            slice_storage.insert(slice_storage.end(), group.scratch.begin(), group.scratch.end());
+            if (!Gpu::AppendRawBuffers(packed, slice_bindings, slice_storage))
                 return Status::InvalidProgram;
             const Gpu::Dispatch dispatch{Gpu::AbiVersion, 1, group.invocations, group.lds_words,
-                static_cast<Word>(code.size()), slice.budget, static_cast<Word>(storage.size()),
-                0, static_cast<Word>(bindings.size()), slice.group + 1};
+                static_cast<Word>(code.size()), slice.budget, static_cast<Word>(slice_storage.size()),
+                0, static_cast<Word>(slice_bindings.size()), slice.group + 1};
             const auto headers = std::vector<Word>(packed.begin() + group_words,
-                packed.begin() + group_words + bindings.size() * Gpu::RawBufferHeader);
+                packed.begin() + group_words + slice_bindings.size() * Gpu::RawBufferHeader);
             if (!execute(dispatch, std::span<const Word>{program}, std::span<Word>{packed}) ||
                 packed[0] > static_cast<Word>(Status::ResourceUnavailable) ||
                 !std::ranges::equal(headers, std::span{packed}.subspan(group_words, headers.size())))
                 return Status::InvalidProgram;
-            const auto shared = std::span{packed}.last(storage.size());
+            const auto data = std::span{packed}.last(slice_storage.size());
+            const auto shared = data.first(storage.size());
             if (!std::ranges::equal(shared.subspan(immutable_first, immutable_words),
                     std::span{storage}.subspan(immutable_first, immutable_words)))
                 return Status::InvalidProgram;
             const auto result = static_cast<Status>(packed[0]);
             if (result == Status::Halted || result == Status::BudgetExhausted) {
+                const auto scratch = data.subspan(storage.size());
+                if (!ReadOnlyBufferSet{group.scratch_bindings, group.scratch}
+                         .AcceptOutput(scratch, group.output))
+                    return Status::InvalidProgram;
                 std::ranges::copy(std::span{packed}.first(group_words), group.words.begin());
                 std::ranges::copy(shared, storage.begin());
+                std::ranges::copy(scratch, group.scratch.begin());
             }
             return result;
         });
@@ -2024,8 +2046,11 @@ public:
             return std::nullopt;
         Output output;
         output.groups.reserve(groups.size());
-        for (auto& group : groups)
+        output.stage_outputs.reserve(groups.size());
+        for (auto& group : groups) {
             output.groups.push_back(std::move(group.words));
+            output.stage_outputs.push_back(std::move(group.output));
+        }
         output.gds.assign(storage.begin(), storage.begin() + gds_words);
         return output;
     }
@@ -2050,11 +2075,12 @@ public:
             const Word index = dispatch.gds_group - 1;
             auto& state = states[index];
             const auto group_words = groups[index].words.size();
-            auto shared = packed.last(storage.size());
+            const auto& group = groups[index];
+            const auto data = packed.last(storage.size() + group.scratch.size());
             std::vector<RawBufferView> views;
-            for (const auto& binding : bindings) {
+            for (const auto& binding : SliceBindings(group)) {
                 views.push_back({binding.descriptor,
-                    shared.subspan(binding.first, ReadOnlyBufferSet::StorageWords(binding)),
+                    data.subspan(binding.first, ReadOnlyBufferSet::StorageWords(binding)),
                     binding.sgpr, binding.kind, binding.scalar_readable, dispatch.gds_group,
                     binding.read_only, binding.image_alias});
             }
@@ -2071,7 +2097,49 @@ private:
     struct Group {
         Word invocations{}, lds_words{};
         std::vector<Word> words;
+        std::vector<Gpu::RawBinding> scratch_bindings;
+        std::vector<Word> scratch, output;
     };
+    std::vector<Gpu::RawBinding> SliceBindings(const Group& group) const {
+        auto result = bindings;
+        for (auto binding : group.scratch_bindings) {
+            binding.first += static_cast<Word>(storage.size());
+            result.push_back(binding);
+        }
+        return result;
+    }
+
+    bool CaptureScratch(Group& group, ReadOnlyBufferSet scratch, std::uint64_t& limit) const {
+        using Kind = Virtual::ResourceKind;
+        if (!scratch.Valid() || scratch.MayWrite() || scratch.coherence ||
+            scratch.exact_coherence || scratch.gds_group_domain ||
+            scratch.storage.size() + storage.size() > Gpu::MaxGraphicsSnapshotWords)
+            return false;
+        std::size_t output_words = 0;
+        for (const auto& binding : scratch.bindings) {
+            switch (binding.kind) {
+            case Kind::TessFactors:
+            case Kind::GeometryStream:
+            case Kind::PatchMemory:
+                output_words += binding.count;
+                break;
+            case Kind::GeometryInput:
+            case Kind::PatchMemoryRead:
+                break;
+            default:
+                return false;
+            }
+        }
+        const auto bytes = (std::uint64_t{scratch.storage.size()} + output_words) * sizeof(Word);
+        if (bytes > limit)
+            return false;
+        limit -= bytes;
+        group.scratch_bindings.assign(scratch.bindings.begin(), scratch.bindings.end());
+        group.scratch.assign(scratch.storage.begin(), scratch.storage.end());
+        group.output.resize(output_words);
+        return scratch.AcceptOutput(group.scratch, group.output) &&
+               Gpu::RawBindingsFit(SliceBindings(group), storage.size() + group.scratch.size());
+    }
     std::vector<Group> groups;
     std::vector<Gpu::RawBinding> bindings;
     std::vector<Word> storage;
