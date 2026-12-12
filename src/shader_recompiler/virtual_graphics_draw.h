@@ -367,6 +367,24 @@ public:
         return true;
     }
 
+    // A full certified fence orders every preceding participant.
+    // Preserve mappings and payload; only the unordered access epoch ends.
+    void ResetAccessHistory() const {
+        access_history.clear();
+        access_owners.clear();
+    }
+
+    // A one-token release/acquire may order an exclusively owned byte.
+    // Shared or unknown ownership is never narrowed to a single wave.
+    void TransferAccessOwner(Word producer, Word consumer) const {
+        if (!producer || !consumer || producer == consumer)
+            return;
+        for (auto& [address, owners] : access_owners)
+            for (auto& owner : owners)
+                if (owner == producer)
+                    owner = consumer;
+    }
+
     struct WritebackSlice {
         Address address{};
         std::span<const Word> words;
@@ -711,6 +729,20 @@ public:
             cursor = std::max(cursor, std::size_t{end});
         }
         return std::ranges::equal(before.subspan(cursor), after.subspan(cursor));
+    }
+
+    void ResetAccessHistory() const {
+        for (auto& intervals : image_history)
+            intervals.clear();
+    }
+
+    void TransferAccessOwner(Word producer, Word consumer) const {
+        if (!producer || !consumer || producer == consumer)
+            return;
+        for (auto& intervals : image_history)
+            for (auto& [first, interval] : intervals)
+                if (interval.owner == producer)
+                    interval.owner = consumer;
     }
 
     // A registered raw image may skip reads only when no writable view
