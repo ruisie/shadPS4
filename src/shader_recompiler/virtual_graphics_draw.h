@@ -2773,6 +2773,192 @@ struct SynchronizedStageContract {
     }
 };
 
+// The renderer's draw snapshots are private until the final GPU/cache
+// writeback. Keep those snapshots address-stable (their descriptor
+// tables and stage views can refer to the same host allocation), but
+// journal the mutable words until the entire certified draw succeeds.
+// A failed late stage or output merger restores the entry snapshots.
+// Never use this journal for live guest memory or an external coherence
+// domain: its histories cannot be rolled back by copying payload words.
+class CertifiedDrawTransaction {
+public:
+    CertifiedDrawTransaction() = default;
+    CertifiedDrawTransaction(const CertifiedDrawTransaction&) = delete;
+    CertifiedDrawTransaction& operator=(const CertifiedDrawTransaction&) = delete;
+    ~CertifiedDrawTransaction() {
+        if (!committed)
+            for (const auto& entry : journal)
+                std::ranges::copy(entry.before, entry.destination.begin());
+    }
+
+    bool Register(ReadOnlyBufferSet resources, const SynchronizedStageContract* contract) {
+        using Kind = Virtual::ResourceKind;
+        if (committed || !resources.Valid() || resources.capture_context || resources.coherence ||
+            resources.exact_coherence || resources.gds_group_domain ||
+            (contract ? !contract->Valid(resources) : !resources.ParallelReadOnly()))
+            return false;
+        if (contract && !RegisterGds(contract->gds))
+            return false;
+        if (resources.storage.empty())
+            return true;
+        for (const auto& gds : gds_ranges)
+            if (Overlap(gds, resources.storage))
+                return false;
+        for (const auto& previous : tables) {
+            if (SameSpan(previous.storage, resources.storage) &&
+                previous.bindings.data() == resources.bindings.data() &&
+                previous.bindings.size() == resources.bindings.size() &&
+                SameSpan(previous.resource_updates, resources.resource_updates))
+                return true;
+            // Partially overlapping stage allocations require an explicit
+            // allocation registry. Exact shared allocations retain their
+            // identity; separate ones must not alias mutable guest bytes.
+            if (Overlap(previous.storage, resources.storage) &&
+                !SameSpan(previous.storage, resources.storage) &&
+                (previous.MayWrite() || resources.MayWrite()))
+                return false;
+        }
+        std::vector<Mapping> mappings;
+        mappings.reserve(resources.bindings.size());
+        for (std::size_t i = 0; i < resources.bindings.size(); ++i) {
+            const auto& binding = resources.bindings[i];
+            const auto words = resources.storage.subspan(binding.first, binding.count);
+            switch (binding.kind) {
+            case Kind::Buffer: {
+                const auto base = ReadOnlyBufferSet::BufferBase(binding);
+                if (base >= Virtual::BufferAddressLimit ||
+                    words.size_bytes() > Virtual::BufferAddressLimit - base)
+                    return false;
+                mappings.push_back({MappingKind::Buffer, words, base, {}, binding.draw_write});
+                break;
+            }
+            case Kind::ScalarMemory: {
+                const auto base = Virtual::Mask{binding.descriptor[0]} |
+                                  (Virtual::Mask{binding.descriptor[1]} << 32);
+                mappings.push_back({MappingKind::Scalar, words, base});
+                break;
+            }
+            case Kind::ImageLow:
+            case Kind::ImageWriteLow: {
+                if (i + 1 >= resources.bindings.size())
+                    return false;
+                const auto key = DrawExactCoherence::Image(binding, resources.bindings[++i]);
+                mappings.push_back({MappingKind::Image, words, 0, key.descriptor,
+                    binding.kind == Kind::ImageWriteLow || binding.image_alias});
+                break;
+            }
+            default:
+                // Stage-private rings and GWS/GDS ledgers are managed
+                // by their own checkpoint protocols, not by VMEM views.
+                return false;
+            }
+        }
+        for (const auto& mapping : mappings)
+            for (const auto& previous : accesses)
+                if (!Compatible(previous, mapping))
+                    return false;
+        if (!resources.resource_updates.empty() && !Save(resources.resource_updates))
+            return false;
+        accesses.insert(accesses.end(), mappings.begin(), mappings.end());
+        tables.push_back(resources);
+        return true;
+    }
+
+    template <typename Stage>
+    bool Register(const Stage& stage) {
+        return Register(stage.resources, stage.synchronized);
+    }
+
+    void Commit() { committed = true; }
+
+private:
+    enum class MappingKind { Buffer, Scalar, Image };
+    struct Mapping {
+        MappingKind kind;
+        std::span<const Word> words;
+        std::uint64_t address{};
+        Virtual::FlatImageSnapshot::Descriptor image{};
+        bool writes{};
+    };
+    struct Entry {
+        std::span<Word> destination;
+        std::vector<Word> before;
+    };
+
+    static bool SameSpan(std::span<const Word> a, std::span<const Word> b) {
+        return a.data() == b.data() && a.size() == b.size();
+    }
+
+    static bool Overlap(std::span<const Word> a, std::span<const Word> b) {
+        return !a.empty() && !b.empty() && DrawHostOverlap(a, b);
+    }
+
+    static bool SameLinearMapping(const Mapping& a, const Mapping& b) {
+        const auto x = reinterpret_cast<std::uintptr_t>(a.words.data());
+        const auto y = reinterpret_cast<std::uintptr_t>(b.words.data());
+        return x <= y ? a.address <= b.address && b.address - a.address == y - x :
+                        b.address <= a.address && a.address - b.address == x - y;
+    }
+
+    static bool Compatible(const Mapping& a, const Mapping& b) {
+        if (!a.writes && !b.writes)
+            return true;
+        const bool host_overlap = Overlap(a.words, b.words);
+        if (a.kind == MappingKind::Image || b.kind == MappingKind::Image) {
+            // Until the adapter supplies physical image allocation
+            // ranges, only an identical canonical view can cross a
+            // stage boundary involving a writer.
+            return a.kind == MappingKind::Image && b.kind == MappingKind::Image &&
+                   a.image == b.image && SameSpan(a.words, b.words);
+        }
+        const bool guest_overlap = a.address < b.address + b.words.size_bytes() &&
+                                   b.address < a.address + a.words.size_bytes();
+        if (!host_overlap && !guest_overlap)
+            return true;
+        return a.kind == MappingKind::Buffer && b.kind == MappingKind::Buffer &&
+               host_overlap && guest_overlap && SameLinearMapping(a, b);
+    }
+
+    bool RegisterGds(std::span<Word> words) {
+        if (words.empty())
+            return true;
+        for (const auto& table : tables)
+            if (Overlap(table.storage, words))
+                return false;
+        for (const auto& previous : gds_ranges) {
+            if (SameSpan(previous, words))
+                return true;
+            if (Overlap(previous, words))
+                return false;
+        }
+        if (!Save(words))
+            return false;
+        gds_ranges.push_back(words);
+        return true;
+    }
+
+    bool Save(std::span<Word> words) {
+        for (const auto& entry : journal) {
+            if (SameSpan(entry.destination, words))
+                return true;
+            if (Overlap(entry.destination, words))
+                return false;
+        }
+        if (words.size_bytes() > DrawSynchronizedBatch::MaxCheckpointBytes - journal_bytes)
+            return false;
+        journal_bytes += words.size_bytes();
+        journal.push_back({words, {words.begin(), words.end()}});
+        return true;
+    }
+
+    std::vector<Entry> journal;
+    std::vector<ReadOnlyBufferSet> tables;
+    std::vector<std::span<const Word>> gds_ranges;
+    std::vector<Mapping> accesses;
+    std::uint64_t journal_bytes{};
+    bool committed{};
+};
+
 template <typename Backend>
 std::optional<DrawSynchronizedBatch::Output> ExecuteCertifiedStage(
     const SynchronizedStageContract& contract, std::span<const WorkgroupState> groups,
