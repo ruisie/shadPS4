@@ -48,12 +48,18 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 
 ## Remaining implementation and verification
 
+The current feature-based planning estimate is approximately 4,700–8,800 production lines and
+2,000–3,500 test lines. This is not a subtraction of changed lines: it excludes the completed
+window-offset, viewport-index, point-size, image-unmap, FMASK invalidation, resolve-guard and
+native/virtual selection work, while retaining the unimplemented semantics and hardware-proof
+gates listed below.
+
 | Design requirement | Current implementation | Open work |
 | --- | --- | --- |
 | Guest opcode semantics and lowering | `frontend/translate`, `virtual_gcn_compiler.h`, `virtual_wave_executor.h`, `virtual_wave_reference.comp` | Extend scalar 64-bit operations and vector rounding, conversion, FP16/FP64 coverage. Audit modifiers, SDWA/DPP, valid encodings and native fallbacks from the per-instruction ledger. |
 | Virtual texture sampling | `virtual_texture_decode.h`, `virtual_cube_texture.h`, `virtual_graphics_draw.h` | Verify cube derivative LOD and the minification boundary on PS4. Extend gather beyond the admitted level-zero variants, comparison, custom and half-border modes, partial views, and cube gradients and offsets. Storage-image write and atomic mapping still require review. |
 | Memory and synchronization | `virtual_workgroup_executor.h`, `virtual_compute_inputs.h`, `emit_spirv_atomic.cpp` | Extend dynamic SRT, address resolution, GDS, alias and ordering rules, workgroup communication, 64-bit atomic fallbacks and off-chip LDS. Check each atomic against its guest operand and result contract. |
-| Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. Expand admitted stage I/O, effects and synchronization. |
+| Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. ViewportIndex and point-size exports are admitted for the restricted non-tessellated VS path; expand remaining stage I/O, layer/clip exports, effects and synchronization. |
 | Fragment coverage and output | `fragment_quad.h`, `fragment_merger.h`, `virtual_fragment_raster.comp`, `virtual_fragment_merger.comp` | Verify helper lanes, WQM, discard and output ordering. Extend point/line, multisample stencil and depth formats beyond D32, sample shading, EQAA, target formats and feedback. |
 | Draw and dispatch selection | `vk_rasterizer.cpp`, `vk_pipeline_cache.cpp` | Extend exact native and virtual plan selection. Indirect tessellation and geometry replay can batch records with zero base offsets. Virtual graphics is selected automatically for subgroup-size mismatch, vertex viewport-index replay, or explicit pipeline rejection; the environment variable remains available to opt in on other hosts. |
 | Build, hardware and performance | [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47501037477), [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47501037448) | Compare on GTX 1660 Ti and a Wave64 GPU, compare against PS4 captures, replay in-game PM4 command streams, run game regression and measure performance. |
