@@ -784,3 +784,39 @@ The graphics admission remains experimental.
   writes, atomic width and alignment, and unrecorded output changes.
   Build and differential execution have not been performed. Guest
   ordering of noncommutative accesses remains unverified.
+
+## Graphics stage scheduling and explicit synchronization (wave ABI 166–171)
+
+- Normal virtual graphics now schedules the admitted stage chain: independent
+  VS waves, LS/HS patch cohorts, TES replay, private GS streams, and deferred
+  FS participants. Resumable checkpoints retain logical Wave64 state, LDS
+  definedness, stage-private ring/factor storage, and output order until the
+  complete stage succeeds. Host subgroup size is therefore an execution
+  detail of the Vulkan reference kernel, not the guest wave width.
+- Explicit `SynchronizedStageContract` participant sets use one shared
+  `DrawSynchronizedBatch` backing. The contract carries the supplied GWS
+  partition, wave-lane counts, GDS snapshot, memory fences, and optional
+  allocation domain. `GwsPartitionAllocator` leases remain held through
+  every checkpoint slice and release on success, budget failure, resource
+  fault, or validation failure.
+- Cross-stage VMEM, image, GDS, and trace publications are journaled and
+  validated before writeback. Canonical writable LS/HS aliases, exact image
+  aliases, returning atomics, byte footprints, and nested draw rollback are
+  admitted only with explicit certificates. Unproved ordering remains a
+  rejection rather than a host-lane-order approximation.
+- Renderer integration keeps virtual graphics experimental and
+  capability-gated. Ordinary Graphics GWS is not inferred from raster order
+  or M0; the renderer rejects a GWS shader unless an explicit
+  certified/experimental contract is supplied. The standalone compute GWS
+  experiment and the graphics contract are not evidence of PS4 VMID
+  allocation or physical GWS persistence.
+- Regression sources cover independent stage scheduling, synchronized vertex,
+  tessellation, geometry and fragment participants, GDS/GWS lease lifetime,
+  writable VMEM rollback, image aliases, and rejected topology. The focused
+  CPU graphics test passes locally; full Vulkan/SPIR-V, GTX 1660 Ti, PS4, and
+  game-regression validation remain pending.
+
+The implementation is present through `c3076905` (Virtual Wave ABI 171).
+This section records the code and admission boundaries; it does not claim
+physical Wave64 scheduling, GWS register semantics, or guest topology
+equivalence.
