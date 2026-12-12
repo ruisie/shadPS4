@@ -1914,26 +1914,30 @@ private:
 class DrawSynchronizedBatch {
 public:
     static constexpr std::uint64_t MaxCheckpointBytes = 256ull * 1024 * 1024;
+    // This opt-in supplies a serial memory schedule certified by the
+    // caller. GWS alone does not prove arbitrary VMEM ordering.
+    enum class SharedMemoryOrder { ReadOnly, CallerCertified };
     struct Output {
         std::vector<std::vector<Word>> groups;
         std::vector<Word> gds;
         std::vector<std::vector<Word>> stage_outputs;
+        std::vector<Word> shared_resources;
     };
 
     static std::optional<DrawSynchronizedBatch> Create(
         std::span<const WorkgroupState> participants, Virtual::GwsPartition partition,
         std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes,
-        ReadOnlyBufferSet immutable = {}, std::span<const ReadOnlyBufferSet> stage_scratch = {}) {
+        ReadOnlyBufferSet immutable = {}, std::span<const ReadOnlyBufferSet> stage_scratch = {},
+        SharedMemoryOrder order = SharedMemoryOrder::ReadOnly) {
         using namespace Virtual;
         if (participants.empty() || participants.size() > GwsMaxGroups ||
-            gds.size() > MaxGdsWords || !partition.Valid() || !immutable.ParallelReadOnly() ||
+            gds.size() > MaxGdsWords || !partition.Valid() ||
             (!stage_scratch.empty() && stage_scratch.size() != participants.size()) ||
-            immutable.capture_context || immutable.coherence || immutable.exact_coherence ||
-            std::ranges::any_of(immutable.bindings, [](const auto& binding) {
-                return IsGdsSnapshot(binding.kind) || binding.kind == ResourceKind::GwsSnapshot;
-            }))
+            !ValidateSharedResources(immutable, order))
             return std::nullopt;
         DrawSynchronizedBatch batch;
+        batch.shared_order = order;
+        batch.shared_bindings.assign(immutable.bindings.begin(), immutable.bindings.end());
         const Word waves = static_cast<Word>(participants.front().Waves().size());
         const Word count = static_cast<Word>(participants.size());
         auto sync = MakeGwsStorage(count, waves, partition);
@@ -2026,9 +2030,19 @@ public:
                 return Status::InvalidProgram;
             const auto data = std::span{packed}.last(slice_storage.size());
             const auto shared = data.first(storage.size());
-            if (!std::ranges::equal(shared.subspan(immutable_first, immutable_words),
-                    std::span{storage}.subspan(immutable_first, immutable_words)))
-                return Status::InvalidProgram;
+            const auto resources = shared.subspan(immutable_first, immutable_words);
+            const auto before = std::span{storage}.subspan(immutable_first, immutable_words);
+            if (shared_order == SharedMemoryOrder::ReadOnly) {
+                if (!std::ranges::equal(resources, before))
+                    return Status::InvalidProgram;
+            } else {
+                // Validate against a private copy. AcceptOutput must never
+                // mutate the live domain, including on an invalid slice.
+                std::vector<Word> checked(before.begin(), before.end());
+                if (!ReadOnlyBufferSet{shared_bindings, checked, checked}.AcceptOutput(resources) ||
+                    !std::ranges::equal(checked, resources))
+                    return Status::InvalidProgram;
+            }
             const auto result = static_cast<Status>(packed[0]);
             if (result == Status::Halted || result == Status::BudgetExhausted) {
                 const auto scratch = data.subspan(storage.size());
@@ -2052,6 +2066,8 @@ public:
             output.stage_outputs.push_back(std::move(group.output));
         }
         output.gds.assign(storage.begin(), storage.begin() + gds_words);
+        const auto resources = std::span{storage}.subspan(immutable_first, immutable_words);
+        output.shared_resources.assign(resources.begin(), resources.end());
         return output;
     }
 
@@ -2094,6 +2110,97 @@ public:
     }
 
 private:
+    static bool ValidateSharedResources(ReadOnlyBufferSet resources, SharedMemoryOrder order) {
+        using Kind = Virtual::ResourceKind;
+        if (!resources.Valid() || resources.capture_context || resources.coherence ||
+            resources.exact_coherence || resources.gds_group_domain)
+            return false;
+        if (order == SharedMemoryOrder::ReadOnly) {
+            return resources.ParallelReadOnly() &&
+                   std::ranges::none_of(resources.bindings, [](const auto& binding) {
+                       return Virtual::IsGdsSnapshot(binding.kind) ||
+                              binding.kind == Kind::GwsSnapshot;
+                   });
+        }
+        if (order != SharedMemoryOrder::CallerCertified)
+            return false;
+        // Shared VMEM storage must already be a canonical snapshot.
+        // Do not silently synthesize coherence for separate physical
+        // allocations or for scalar/typed aliases we cannot prove.
+        bool buffer_write = false, image_write = false, scalar = false;
+        bool buffer = false, image = false;
+        std::vector<const Gpu::RawBinding*> buffers;
+        using Flat = Virtual::FlatImageSnapshot;
+        struct Image {
+            Flat::Descriptor descriptor, backing;
+            const Gpu::RawBinding* binding;
+        };
+        std::vector<Image> images;
+        for (std::size_t i = 0; i < resources.bindings.size(); ++i) {
+            const auto& binding = resources.bindings[i];
+            switch (binding.kind) {
+            case Kind::Buffer: {
+                if (!binding.draw_write && !Gpu::ParallelReadOnlyBinding(binding))
+                    return false;
+                buffer = true;
+                buffer_write |= binding.draw_write;
+                scalar |= binding.scalar_readable;
+                const auto base = ReadOnlyBufferSet::BufferBase(binding);
+                const auto end = base + std::uint64_t{binding.count} * sizeof(Word);
+                if (end > Virtual::BufferAddressLimit)
+                    return false;
+                for (const auto* other : buffers) {
+                    const auto other_base = ReadOnlyBufferSet::BufferBase(*other);
+                    const auto other_end = other_base +
+                                           std::uint64_t{other->count} * sizeof(Word);
+                    if (base < other_end && other_base < end &&
+                        (binding.draw_write || other->draw_write) &&
+                        !ReadOnlyBufferSet::SameBufferMapping(binding, *other))
+                        return false;
+                }
+                buffers.push_back(&binding);
+                break;
+            }
+            case Kind::ImageLow:
+            case Kind::ImageWriteLow: {
+                image = true;
+                image_write |= binding.kind == Kind::ImageWriteLow;
+                const auto descriptor = DrawExactCoherence::Image(binding, resources.bindings[++i])
+                                            .descriptor;
+                images.push_back({descriptor, Flat::CoherentBackingDescriptor(descriptor), &binding});
+                break;
+            }
+            case Kind::ScalarMemory:
+                scalar = true;
+                break;
+            default:
+                return false;
+            }
+        }
+        if ((buffer_write && (image || scalar)) || (image_write && (buffer || scalar)))
+            return false;
+        if (image_write) {
+            for (std::size_t i = 0; i < images.size(); ++i) {
+                for (std::size_t j = 0; j < i; ++j) {
+                    const auto& a = images[i];
+                    const auto& b = images[j];
+                    // Without physical allocation ranges, distinct raw
+                    // backing descriptors are not certified disjoint.
+                    if (a.backing != b.backing)
+                        return false;
+                    if (a.descriptor == b.descriptor &&
+                        a.binding->first == b.binding->first &&
+                        a.binding->count == b.binding->count)
+                        continue;
+                    if (!a.binding->image_alias || !b.binding->image_alias)
+                        return false;
+                }
+            }
+        }
+        std::vector<Word> checked(resources.storage.begin(), resources.storage.end());
+        return ReadOnlyBufferSet{resources.bindings, checked, checked}.AcceptOutput(resources.storage);
+    }
+
     struct Group {
         Word invocations{}, lds_words{};
         std::vector<Word> words;
@@ -2141,9 +2248,10 @@ private:
                Gpu::RawBindingsFit(SliceBindings(group), storage.size() + group.scratch.size());
     }
     std::vector<Group> groups;
-    std::vector<Gpu::RawBinding> bindings;
+    std::vector<Gpu::RawBinding> bindings, shared_bindings;
     std::vector<Word> storage;
     Word sync_first{}, gds_words{}, immutable_first{}, immutable_words{};
+    SharedMemoryOrder shared_order = SharedMemoryOrder::ReadOnly;
     bool started{};
 };
 
