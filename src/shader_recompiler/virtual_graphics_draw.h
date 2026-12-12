@@ -2052,7 +2052,11 @@ public:
         if (started || code.empty() || code.size() > std::numeric_limits<Word>::max())
             return std::nullopt;
         started = true;
-        auto schedule = DrawWaveSchedule::Create(static_cast<Word>(groups.size()), budget, quantum);
+        // Observe each instruction in proof mode. This makes an
+        // intermediate store observable to the ownership validator and
+        // avoids unbounded trace accumulation across a polling slice.
+        auto schedule = DrawWaveSchedule::Create(static_cast<Word>(groups.size()), budget,
+                                                 Proving() && quantum ? 1u : quantum);
         const auto program = Gpu::PackProgram(code);
         if (!schedule || program.empty())
             return std::nullopt;
@@ -2248,6 +2252,11 @@ private:
                         a.binding->first == b.binding->first &&
                         a.binding->count == b.binding->count)
                         continue;
+                    // Identical descriptors must share one physical
+                    // snapshot, including read-only aliases. Distinct
+                    // backing ranges cannot be silently reconciled.
+                    if (a.descriptor == b.descriptor)
+                        return false;
                     if (!a.binding->image_alias || !b.binding->image_alias)
                         return false;
                 }
