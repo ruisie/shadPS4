@@ -1419,6 +1419,10 @@ public:
                 return Status::InvalidProgram;
             }
             const auto inst = code[wave.pc];
+            if (wave.vskip && IsVectorInstruction(inst)) {
+                ++wave.pc;
+                return ResolveBarrier(code, buffers);
+            }
             switch (inst.op) {
             case Op::Barrier:
                 if (HasLanePrivateLds())

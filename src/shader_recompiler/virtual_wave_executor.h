@@ -50,6 +50,7 @@ struct WaveState {
     bool m0_defined{};
     Mask memtime{};
     bool memtime_defined{};
+    bool vskip{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};
@@ -186,6 +187,7 @@ enum class Op : std::uint8_t {
     DeviceMemoryBarrier,
     Float64TrigPreop,
     SetHalt,
+    SetVskip,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -1143,6 +1145,79 @@ struct Instruction {
     Mask imm{};
 };
 
+constexpr bool IsVectorInstruction(const Instruction& inst) {
+    switch (inst.op) {
+    case Op::VImm:
+    case Op::LaneId:
+    case Op::VAdd:
+    case Op::VCmpEq:
+    case Op::ReadLane:
+    case Op::ReadFirstLane:
+    case Op::WriteLane:
+    case Op::VMove:
+    case Op::VShiftLeft:
+    case Op::VAddCarry:
+    case Op::VectorAlu:
+    case Op::VectorCompare:
+    case Op::FloatAlu:
+    case Op::LdsRead32:
+    case Op::LdsWrite32:
+    case Op::LdsAtomicAdd32:
+    case Op::LdsTransfer:
+    case Op::LdsSource2:
+    case Op::LdsWideAccess:
+    case Op::Swizzle:
+    case Op::BufferRead32:
+    case Op::BufferWrite32:
+    case Op::BufferAtomic32:
+    case Op::BufferAtomic64:
+    case Op::FloatCompare:
+    case Op::FloatFma:
+    case Op::Interpolate:
+    case Op::VectorTernary:
+    case Op::ImageLoad2D:
+    case Op::TessFactorStore:
+    case Op::GeometryRead:
+    case Op::GeometryEmit:
+    case Op::ImageStore2D:
+    case Op::ImageAtomic2D:
+    case Op::PatchMemoryTransfer:
+    case Op::Float64Compare:
+    case Op::Float64Alu:
+    case Op::Float64Convert:
+    case Op::Float64Fma:
+    case Op::DppAlu:
+    case Op::SdwaAlu:
+    case Op::Float64Divide:
+    case Op::Int64Compare:
+    case Op::Vector64Shift:
+    case Op::Vector64Mad:
+    case Op::FloatClass:
+    case Op::Float16Alu:
+    case Op::GdsAccess32:
+    case Op::GdsAccess64:
+    case Op::FormattedBufferRead:
+    case Op::PackedFloat16Alu:
+    case Op::PackedInteger16Alu:
+    case Op::Float32Divide:
+    case Op::Half16Alu:
+    case Op::MixedFloatAlu:
+    case Op::VectorQuadSad:
+    case Op::VectorMaskAlu:
+    case Op::Gws:
+    case Op::Float64TrigPreop:
+        return true;
+    case Op::SpecialMove:
+        return inst.dst >= 256u;
+    case Op::RelativeMove:
+        return (inst.imm & 1u) != 0;
+    case Op::BufferTransfer:
+        return true;
+    default:
+        return false;
+    }
+}
+
 constexpr bool AllowsPackedBufferStride(const Instruction& inst) {
     return inst.op == Op::FormattedBufferRead ||
            (inst.op == Op::BufferTransfer && (inst.imm & BufferTransferSubword));
@@ -1166,6 +1241,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     if (!s.valid || (s.exec & ~s.valid) || s.pc >= code.size())
         return Status::InvalidProgram;
     const auto i = code[s.pc];
+    if (s.vskip && IsVectorInstruction(i))
+        return ++s.pc, Status::Advanced;
     const auto sr = [](unsigned r) { return r < ScalarRegisters; };
     const auto vr = [](unsigned r) { return r < VectorRegisters; };
     const auto sp = [](unsigned r) { return r < ScalarRegisters - 1; };
@@ -1214,6 +1291,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::UndefinedInput;
         s.SetScalar(i.dst, static_cast<Word>(s.memtime));
         s.SetScalar(i.dst + 1, static_cast<Word>(s.memtime >> 32));
+        return next();
+    case Op::SetVskip:
+        if (i.dst || i.a >= ScalarRegisters || i.b >= ScalarRegisters || i.imm)
+            return Status::InvalidProgram;
+        if (!s.scalar_defined[i.a] || !s.scalar_defined[i.b])
+            return Status::UndefinedInput;
+        s.vskip = (s.sgpr[i.a] & (Word{1} << (s.sgpr[i.b] & 31u))) != 0;
         return next();
     case Op::DeviceMemoryBarrier:
         if (i.dst || i.a || i.b || i.imm)
