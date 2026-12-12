@@ -5194,7 +5194,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     // it must not turn the already-proven virtual requirement into a second
     // rejection.  GWS remains admitted through its explicit synchronization
     // path even when the ordinary wave preference is false.
-    if ((!compiled.uses_gws && !prefer_virtual) ||
+    if ((!compiled.uses_gws && !prefer_virtual && !native_rejected) ||
         std::ranges::any_of(compiled.code,
                             [](const auto& inst) { return inst.op == V::Op::Export; })) {
         return false;
