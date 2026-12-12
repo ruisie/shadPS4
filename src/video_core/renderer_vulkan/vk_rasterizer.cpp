@@ -2618,7 +2618,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
-                           regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
+                           regs.primitive_type == AmdGpu::PrimitiveType::LineStrip ||
+                           regs.primitive_type == AmdGpu::PrimitiveType::LineLoop;
     const bool adjacency_draw = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineList ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleList ||
@@ -2649,6 +2650,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         break;
     case AmdGpu::PrimitiveType::LineStrip:
         draw.topology = R::Topology::LineStrip;
+        break;
+    case AmdGpu::PrimitiveType::LineLoop:
+        draw.topology = R::Topology::LineLoop;
         break;
     case AmdGpu::PrimitiveType::PatchPrimitive:
         if (!tessellated)
