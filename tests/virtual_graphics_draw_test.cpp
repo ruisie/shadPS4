@@ -1967,7 +1967,117 @@ static void CheckExactResourceCoherence() {
     assert(a==actual&&b==actual&&c==actual);
 }
 
+namespace T = Shader::Tessellation;
+
+struct StageSchedulerProbe : R::CpuDrawBackend {
+    Word gs{}, tes{};
+
+    bool ExecutePrivateStageBatch(std::span<const R::DrawPrivateStageGroup> groups,
+                                  std::span<const Instruction> code, Word budget) {
+        gs += static_cast<Word>(groups.size());
+        return CpuDrawBackend::ExecutePrivateStageBatch(groups, code, budget);
+    }
+    auto ExecuteReadOnlyBatch(std::span<WorkgroupState> groups,
+                              std::span<const Instruction> code, Word budget,
+                              R::ReadOnlyBufferSet resources) {
+        tes += static_cast<Word>(groups.size());
+        return CpuDrawBackend::ExecuteReadOnlyBatch(groups, code, budget, resources);
+    }
+};
+
+static void CheckScheduledGeometry() {
+    constexpr Word primitive_count = 129;
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {101, 102, 103, 104}, {}},
+        R::VertexOutput{patch, {201, 202, 203, 204}, {}},
+        R::VertexOutput{patch, {301, 302, 303, 304}, {}},
+    };
+    std::vector<T::ReplayPrimitive> primitives;
+    for (Word i = 0; i < primitive_count; ++i)
+        primitives.push_back({patch, i, 3, {0, 1, 2}, 2});
+    std::vector<Instruction> code(R::DrawWaveSchedule::DefaultSlice + 1, {Op::Nop});
+    for (Word corner = 0; corner < 3; ++corner) {
+        const Word addr = corner == 2 ? 3 : corner;
+        for (Word c = 0; c < 4; ++c)
+            code.push_back({Op::GeometryRead, 4 + c, addr, 0, c});
+        code.push_back({Op::Export, 12, 15, 0, 0x07060504u});
+        code.push_back({Op::GeometryEmit, 0, 0, 4, corner == 2 ? 3u : 2u});
+    }
+    code.push_back({Op::Halt});
+    const R::GeometryStage stage{code, {}, 0, 0, 0, 4, 3};
+    StageSchedulerProbe probe;
+    const auto draw = R::ExecuteGeometryStage(vertices, primitives, stage, probe, false);
+    assert(draw.status == R::DrawStatus::Success && probe.gs == 3);
+    assert(draw.primitives.size() == primitive_count && draw.vertices.size() == primitive_count * 3);
+    for (Word output = 0; output < draw.vertices.size(); ++output)
+        assert(draw.vertices[output].position == vertices[output % 3].position);
+    for (Word i = 0; i < primitive_count; ++i)
+        for (Word corner = 0; corner < 3; ++corner)
+            assert(draw.primitives[i].output_slots[corner] == i * 3 + corner);
+}
+
+static void CheckScheduledTessellation() {
+    T::ReplayPlan plan;
+    const T::PatchIdentity patch{};
+    std::vector<R::TesContext> contexts;
+    const std::array<Word, 4> first_payload{0, 1, 9, 1};
+    const std::array<Word, 4> distinct_payload{0, 1, 10, 1};
+    const R::OffchipBinding binding{{1, 0, 0, 0}, 4, 0};
+    for (Word i = 0; i < 3; ++i) {
+        plan.waves.push_back({patch, i * 2, 2, 3, 3});
+        for (Word lane = 0; lane < 2; ++lane)
+            plan.invocations.push_back({patch, i * 2 + lane, {}, i, lane});
+        const auto payload = i == 2 ? std::span<const Word>{distinct_payload} :
+                                     std::span<const Word>{first_payload};
+        contexts.push_back({patch, i, {}, {}, R::OffchipContext{binding, payload}});
+    }
+    const Instruction code[]{
+        {Op::VImm, 4, 0, 0, 0x3f800000},
+        {Op::Export, 12, 15, 1, 0x04040100},
+        {Op::Halt},
+    };
+    const R::TessellationStage stage{code, {}, contexts};
+    const Instruction fs_code[]{{Op::Halt}};
+    const R::FragmentStage fragment{fs_code};
+    const F::Point center[]{{128, 128}};
+    const R::DrawRasterState raster{{1, 1, 1, 0, 0, 0}, {}, {0, 0, 1, 1}, center, 1, 1, 1};
+    const F::MergerState merger;
+    std::array<F::SampleState, 1> framebuffer{};
+    StageSchedulerProbe probe;
+    const auto draw = R::ExecuteTessellatedTriangleDraw(plan, stage, fragment, raster, merger,
+                                                       framebuffer, probe, false);
+    assert(draw.status == R::DrawStatus::Success && draw.vertex_waves == 3 && probe.tes == 2);
+}
+
+static void CheckPrivateStageRollback() {
+    std::vector<Instruction> code(R::DrawWaveSchedule::DefaultSlice + 1, {Op::Nop});
+    code.push_back({Op::VMove, 1, 0, 0, 0});
+    code.push_back({Op::Halt});
+    std::array states{WorkgroupState{1, 0}, WorkgroupState{1, 0}};
+    states[0].Waves()[0].SetVector(0, 0, 9);
+    std::array checkpoints{std::vector<Word>{1}, std::vector<Word>{2}};
+    const auto initial = checkpoints;
+    const std::array groups{
+        R::DrawPrivateStageGroup{&states[0], {}, {}, &checkpoints[0]},
+        R::DrawPrivateStageGroup{&states[1], {}, {}, &checkpoints[1]},
+    };
+    R::CpuDrawBackend backend;
+    assert(!backend.ExecutePrivateStageBatch(groups, code, static_cast<Word>(code.size())));
+    assert(checkpoints == initial && !states[0].Waves()[0].vector_defined[1]);
+    states[1].Waves()[0].SetVector(0, 0, 5);
+    assert(backend.ExecutePrivateStageBatch(groups, code, static_cast<Word>(code.size())));
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        assert(checkpoints[i].size() == Gpu::GroupWords(1, 0));
+        assert(checkpoints[i][0] == static_cast<Word>(Status::Halted));
+        assert(!states[i].Waves()[0].vector_defined[1]);
+    }
+}
+
 int main() {
+    CheckScheduledGeometry();
+    CheckScheduledTessellation();
+    CheckPrivateStageRollback();
     CheckCrossStageAccessDomains();
     CheckCrossStageImageSubresources();
     CheckOverlappingImagePublication();
