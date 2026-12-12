@@ -130,6 +130,42 @@ inline bool DrawHostOverlap(std::span<const Word> a, std::span<const Word> b) {
     return x <= y ? y - x < a.size_bytes() : x - y < b.size_bytes();
 }
 
+// Ownership of historical accesses within a synchronized replay. A group
+// cohort is kept distinct from globally shared/unknown history; a local
+// fence may order its own cohort without discarding other groups' history.
+struct DrawAccessOwner {
+    static constexpr Word SharedGroup = 1u << 31;
+    static constexpr Word FencedGroup = 1u << 30;
+    static constexpr Word Flags = SharedGroup | FencedGroup;
+
+    static Word Group(Word owner) {
+        if (!owner)
+            return 0;
+        if (owner & Flags)
+            return owner & ~Flags;
+        return (owner - 1) / Virtual::GwsMaxWaves + 1;
+    }
+
+    static bool OrderedFor(Word prior, Word next) {
+        return next && (prior == next ||
+            ((prior & Flags) == FencedGroup && Group(prior) == Group(next)));
+    }
+
+    static Word Merge(Word prior, Word next) {
+        if (prior == next)
+            return prior;
+        if (!prior || !next || Group(prior) != Group(next))
+            return 0;
+        if ((prior & Flags) == FencedGroup)
+            return next;
+        return SharedGroup | Group(next);
+    }
+
+    static Word Fence(Word owner, Word group) {
+        return owner && Group(owner) == group ? FencedGroup | group : owner;
+    }
+};
+
 // A draw-private coherence domain for stage-local ABI snapshots. All
 // snapshots are registered before execution and remain address-stable.
 // Propagation is by physical guest word interval, not descriptor identity,
@@ -326,8 +362,8 @@ public:
                     // ownership stays shared until a certified reset.
                     if (!ByteAccess(entry->second, byte))
                         owners[byte] = group;
-                    else if (owners[byte] != group)
-                        owners[byte] = 0;
+                    else
+                        owners[byte] = DrawAccessOwner::Merge(owners[byte], group);
                 }
             }
             entry->second = MergeWord(entry->second, access);
@@ -383,6 +419,12 @@ public:
             for (auto& owner : owners)
                 if (owner == producer)
                     owner = consumer;
+    }
+
+    void FenceAccessGroup(Word group) const {
+        for (auto& entry : access_owners)
+            for (auto& owner : entry.second)
+                owner = DrawAccessOwner::Fence(owner, group);
     }
 
     struct WritebackSlice {
@@ -442,7 +484,8 @@ private:
         if (!group)
             return false;
         const auto owner = access_owners.find(word);
-        return owner != access_owners.end() && owner->second[byte] == group;
+        return owner != access_owners.end() &&
+               DrawAccessOwner::OrderedFor(owner->second[byte], group);
     }
     mutable AccessHistory access_history;
     mutable std::unordered_map<Address, std::array<Word, 4>> access_owners;
@@ -617,7 +660,7 @@ public:
                 --it;
             for (; it != intervals.end() && it->first < access.end; ++it)
                 if (it->second.end > access.first &&
-                    (!group || it->second.owner != group) &&
+                    !DrawAccessOwner::OrderedFor(it->second.owner, group) &&
                     (access.access == Virtual::DrawTraceExclusive || it->second.access != access.access))
                     return std::nullopt;
         }
@@ -654,8 +697,7 @@ public:
                 } else {
                     if (it->second.access != access.access)
                         it->second.access = Virtual::DrawTraceExclusive;
-                    if (it->second.owner != group)
-                        it->second.owner = 0;
+                    it->second.owner = DrawAccessOwner::Merge(it->second.owner, group);
                     cursor = it->second.end;
                     ++it;
                 }
@@ -713,7 +755,7 @@ public:
                 const Word first = std::max(record.first, it->first);
                 const Word end = std::min(record.end, it->second.end);
                 if (first < end && it->second.access == Virtual::DrawTraceStore &&
-                    (!group || it->second.owner != group) &&
+                    !DrawAccessOwner::OrderedFor(it->second.owner, group) &&
                     !std::ranges::equal(before.subspan(first, end - first),
                                         after.subspan(first, end - first)))
                     return false;
@@ -743,6 +785,12 @@ public:
             for (auto& [first, interval] : intervals)
                 if (interval.owner == producer)
                     interval.owner = consumer;
+    }
+
+    void FenceAccessGroup(Word group) const {
+        for (auto& intervals : image_history)
+            for (auto& entry : intervals)
+                entry.second.owner = DrawAccessOwner::Fence(entry.second.owner, group);
     }
 
     // A registered raw image may skip reads only when no writable view
@@ -2322,9 +2370,9 @@ private:
             images.ResetAccessHistory();
             tokens.fill(0);
         };
-        // Only a full-participant workgroup rendezvous can discard
-        // global history. A local barrier in a multi-group batch cannot.
-        if (inst.op == Op::Barrier && groups.size() == 1 &&
+        // A local barrier orders only its actual workgroup cohort.
+        // Other groups retain their complete unordered history.
+        if (inst.op == Op::Barrier &&
             HasFence(fences, index, pc, FenceKind::Workgroup) &&
             packed[2] != group.words[2]) {
             const Word waves = Gpu::WaveCount(group.invocations);
@@ -2335,7 +2383,14 @@ private:
                     packed[at + Gpu::Pc] != pc + 1 || packed[at + Gpu::Waiting])
                     return;
             }
-            reset();
+            if (groups.size() == 1) {
+                reset();
+            } else {
+                buffers.FenceAccessGroup(index + 1);
+                images.FenceAccessGroup(index + 1);
+                for (Word w = 0; w < waves; ++w)
+                    InvalidateTokens(tokens, index * GwsMaxWaves + w + 1);
+            }
             return;
         }
         if (inst.op != Op::Gws || !group.words[base + Gpu::M0Defined] ||
