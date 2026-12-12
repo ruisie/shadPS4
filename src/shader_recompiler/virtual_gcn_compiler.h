@@ -3099,7 +3099,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_RSQ_CLAMP_F32:
         case Opcode::V_RSQ_LEGACY_F32:
         case Opcode::V_EXP_F32:
+        case Opcode::V_EXP_LEGACY_F32:
         case Opcode::V_LOG_F32:
+        case Opcode::V_LOG_LEGACY_F32:
         case Opcode::V_LOG_CLAMP_F32:
         case Opcode::V_SIN_F32:
         case Opcode::V_COS_F32:
@@ -3128,8 +3130,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             case Opcode::V_RCP_LEGACY_F32: fn = Fn::ReciprocalLegacy; break;
             case Opcode::V_RSQ_CLAMP_F32: fn = Fn::ReciprocalSqrtClamp; break;
             case Opcode::V_RSQ_LEGACY_F32: fn = Fn::ReciprocalSqrtLegacy; break;
-            case Opcode::V_EXP_F32: fn = Fn::Exp2; break;
-            case Opcode::V_LOG_F32: fn = Fn::Log2; break;
+            case Opcode::V_EXP_F32:
+            case Opcode::V_EXP_LEGACY_F32: fn = Fn::Exp2; break;
+            case Opcode::V_LOG_F32:
+            case Opcode::V_LOG_LEGACY_F32: fn = Fn::Log2; break;
             case Opcode::V_LOG_CLAMP_F32: fn = Fn::Log2Clamp; break;
             case Opcode::V_SIN_F32: fn = Fn::SinTurns; break;
             case Opcode::V_COS_F32: fn = Fn::CosTurns; break;

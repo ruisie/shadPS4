@@ -514,8 +514,8 @@ V_CLREXCP,VOP1,65,Undefined,,,,
 V_MOVRELD_B32,VOP1,66,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MOVRELS_B32,VOP1,67,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MOVRELSD_B32,VOP1,68,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_LOG_LEGACY_F32,VOP1,69,,,,,
-V_EXP_LEGACY_F32,VOP1,70,,,,,
+V_LOG_LEGACY_F32,VOP1,69,,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
+V_EXP_LEGACY_F32,VOP1,70,,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_RCP_F16,VOP1,84,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 V_SQRT_F16,VOP1,85,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
 V_MAD_LEGACY_F32,VOP3,320,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,

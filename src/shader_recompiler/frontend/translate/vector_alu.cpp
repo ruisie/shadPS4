@@ -502,10 +502,12 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_FLOOR_F32:
         return V_FLOOR_F32(inst);
     case Opcode::V_EXP_F32:
+    case Opcode::V_EXP_LEGACY_F32:
         return V_EXP_F32(inst);
     case Opcode::V_LOG_CLAMP_F32:
         return V_LOG_CLAMP_F32(inst);
     case Opcode::V_LOG_F32:
+    case Opcode::V_LOG_LEGACY_F32:
         return V_LOG_F32(inst);
     case Opcode::V_RCP_F32:
         return V_RCP_F32(inst);
