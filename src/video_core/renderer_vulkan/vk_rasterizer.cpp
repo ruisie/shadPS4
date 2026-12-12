@@ -7127,6 +7127,11 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         .size = num_bytes,
     };
     runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
+    // A buffer-to-buffer copy writes the destination with complete raw dwords.
+    // Keep that range eligible for a later virtual FMASK read; render/image
+    // writes still invalidate the range through InvalidateMemoryFromGPU.
+    if (!dst_gds)
+        texture_cache.RecordFmaskFill(dst, num_bytes);
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
