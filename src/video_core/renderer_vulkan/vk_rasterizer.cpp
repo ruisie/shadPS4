@@ -2627,6 +2627,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool rectangle_draw = regs.primitive_type == AmdGpu::PrimitiveType::RectList;
     const bool quad_draw = regs.primitive_type == AmdGpu::PrimitiveType::QuadList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::QuadStrip;
+    const bool polygon_draw = regs.primitive_type == AmdGpu::PrimitiveType::Polygon;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
     const auto point_sprite = point_draw ? R::PointSpriteControl::Decode(interp_control)
@@ -2638,6 +2639,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (adjacency_draw && (!geometry || tessellated))
         return false;
     if (quad_draw && (tessellated || geometry))
+        return false;
+    if (polygon_draw && (tessellated || geometry))
         return false;
     if (point_draw && (regs.reg_array[0xA280] != 0x00080008u ||
                        ((interp_control & 2u) && !point_sprite)))
@@ -2669,6 +2672,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         draw.topology = R::Topology::TriangleStrip;
         break;
     case AmdGpu::PrimitiveType::TriangleFan:
+        draw.topology = R::Topology::TriangleFan;
+        break;
+    case AmdGpu::PrimitiveType::Polygon:
         draw.topology = R::Topology::TriangleFan;
         break;
     case AmdGpu::PrimitiveType::RectList:
