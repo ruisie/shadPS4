@@ -30,10 +30,22 @@ constexpr HardwareRegisterField DecodeHardwareRegisterField(std::uint32_t select
 }
 
 inline constexpr std::uint32_t ModeRegister = 1u;
+inline constexpr std::uint32_t StatusRegister = 2u;
 inline constexpr std::uint32_t HardwareIdRegister = 4u;
+inline constexpr std::uint32_t StatusScc = 1u << 0;
+inline constexpr std::uint32_t StatusExecZero = 1u << 9;
+inline constexpr std::uint32_t StatusVccZero = 1u << 10;
+inline constexpr std::uint32_t StatusValid = 1u << 16;
+inline constexpr std::uint32_t LogicalWaveStatus =
+    StatusScc | StatusExecZero | StatusVccZero | StatusValid;
 
 constexpr bool IsFloatModeField(HardwareRegisterField field) {
     return field.reg == ModeRegister && field.Within(0, 8);
+}
+
+constexpr bool IsLogicalWaveStatusField(HardwareRegisterField field) {
+    return field.reg == StatusRegister && field.Within(0, 32) &&
+           ((field.Mask() << field.offset) & ~LogicalWaveStatus) == 0;
 }
 
 constexpr std::optional<std::uint32_t> ReadInitialFloatMode(

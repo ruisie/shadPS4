@@ -74,6 +74,10 @@ const uint SET_VSKIP = 98u;
 const uint SET_KILL = 99u;
 const uint FORK = 100u, JOIN = 101u, FORK_GLOBAL = 102u;
 const uint SCALAR_READ_FLOAT_MODE = 103u, SCALAR_WRITE_FLOAT_MODE = 104u;
+const uint SCALAR_READ_STATUS = 105u;
+const uint STATUS_SCC = 1u, STATUS_EXECZ = 1u << 9u, STATUS_VCCZ = 1u << 10u;
+const uint STATUS_VALID = 1u << 16u;
+const uint LOGICAL_WAVE_STATUS = STATUS_SCC | STATUS_EXECZ | STATUS_VCCZ | STATUS_VALID;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -5314,6 +5318,23 @@ uint step_wave(uint w) {
         uint data = (from_sgpr ? words[base + SGPR + a] : a) << dst;
         words[base + FLOAT_MODE_OVERRIDE] =
             (words[base + FLOAT_MODE_OVERRIDE] & ~mask) | (data & mask) | (mask << 8u);
+        break;
+    }
+    case SCALAR_READ_STATUS: {
+        if (dst >= 104u || a >= 32u || b == 0u || b > 32u - a || imm.x != 0u || imm.y != 0u)
+            return INVALID;
+        uint mask = 0xffffffffu >> (32u - b);
+        uint needed = mask << a;
+        if ((needed & ~LOGICAL_WAVE_STATUS) != 0u)
+            return INVALID;
+        if ((needed & STATUS_SCC) != 0u && words[base + SCC_DEFINED] == 0u)
+            return UNDEFINED_INPUT;
+        if ((needed & STATUS_VCCZ) != 0u && words[base + VCC_DEFINED] != 3u)
+            return UNDEFINED_INPUT;
+        uint status = (words[base + SCC] != 0u ? STATUS_SCC : 0u) |
+                      (empty_mask(exec_mask) ? STATUS_EXECZ : 0u) |
+                      (empty_mask(get_mask(base + VCC)) ? STATUS_VCCZ : 0u) | STATUS_VALID;
+        write_s(base, dst, (status >> a) & mask);
         break;
     }
     case SCALAR_PC_IMMEDIATE:

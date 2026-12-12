@@ -120,6 +120,7 @@ static_assert(static_cast<Word>(Op::Join) == 101);
 static_assert(static_cast<Word>(Op::ForkGlobal) == 102);
 static_assert(static_cast<Word>(Op::ScalarReadFloatMode) == 103);
 static_assert(static_cast<Word>(Op::ScalarWriteFloatMode) == 104);
+static_assert(static_cast<Word>(Op::ScalarReadStatus) == 105);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 

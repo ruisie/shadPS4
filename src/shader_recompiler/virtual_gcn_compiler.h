@@ -1081,6 +1081,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             if (const auto mode = Gcn::ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
                 op = {Op::ScalarReadFloatMode, dst.code, field.offset, field.width, *mode};
+            } else if (Gcn::IsLogicalWaveStatusField(field)) {
+                op = {Op::ScalarReadStatus, dst.code, field.offset, field.width, 0};
             } else if (field.reg == Gcn::HardwareIdRegister && field.Within(13, 15)) {
                 op = {Op::SImm, dst.code, 0, 0, 0};
             } else {

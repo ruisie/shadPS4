@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include "shader_recompiler/gcn_wave_registers.h"
 #include "shader_recompiler/virtual_bitfield.h"
 #include "shader_recompiler/virtual_cube.h"
 #include "shader_recompiler/virtual_float32.h"
@@ -197,6 +198,7 @@ enum class Op : std::uint8_t {
     ForkGlobal,
     ScalarReadFloatMode,
     ScalarWriteFloatMode,
+    ScalarReadStatus,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -1376,6 +1378,21 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const Word data = (from_sgpr ? s.sgpr[i.a] : i.a) << i.dst;
         s.float_mode_override = static_cast<std::uint16_t>(
             (s.float_mode_override & ~mask) | (data & mask) | (mask << 8u));
+        return next();
+    }
+    case Op::ScalarReadStatus: {
+        const Gcn::HardwareRegisterField field{Gcn::StatusRegister, i.a, i.b};
+        if (i.dst >= OrdinaryScalarRegisters || i.imm || !Gcn::IsLogicalWaveStatusField(field))
+            return Status::InvalidProgram;
+        const Word needed = field.Mask() << field.offset;
+        if ((needed & Gcn::StatusScc) && !s.scc_defined)
+            return Status::UndefinedInput;
+        if ((needed & Gcn::StatusVccZero) && s.vcc_defined != 3)
+            return Status::UndefinedInput;
+        const Word status = (s.scc ? Gcn::StatusScc : 0u) |
+                            (!s.exec ? Gcn::StatusExecZero : 0u) |
+                            (!s.vcc ? Gcn::StatusVccZero : 0u) | Gcn::StatusValid;
+        s.SetScalar(i.dst, field.Read(status));
         return next();
     }
     case Op::ScalarPcImmediate:
