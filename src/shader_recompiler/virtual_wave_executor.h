@@ -1316,13 +1316,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
     case Op::Fork:
     case Op::ForkGlobal: {
         const bool global = i.op == Op::ForkGlobal;
-        if (i.dst || (i.a & 1u) || i.a >= ScalarRegisters - 1 ||
+        if (i.dst || !mask_source_valid(i.a) || (i.a < 128 && (i.a & 1u)) ||
             (global ? ((i.b & 1u) || i.b >= ScalarRegisters - 1 || i.imm == 0 ||
                        i.imm > code.size() || s.pc >= i.imm || Mask{i.imm} * 2 != code.size())
-                    : i.imm >= code.size()) ||
+                    : (i.b != 0 || i.imm >= code.size())) ||
             s.csp >= ScalarRegisters / 4)
             return Status::InvalidProgram;
-        if (!s.scalar_defined[i.a] || !s.scalar_defined[i.a + 1] ||
+        if (!mask_source_defined(i.a) ||
             (global && (!s.scalar_defined[i.b] || !s.scalar_defined[i.b + 1])))
             return Status::UndefinedInput;
         Word branch_target = static_cast<Word>(i.imm);
@@ -1350,7 +1350,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 return Status::InvalidProgram;
             branch_target = entry.dst;
         }
-        const Mask pass = (Mask{s.sgpr[i.a]} | (Mask{s.sgpr[i.a + 1]} << 32)) & active;
+        const Mask pass = read_mask_source(i.a) & active;
         const Mask fail = ~pass & active;
         const unsigned stack = s.csp * 4;
         if (pass == active)

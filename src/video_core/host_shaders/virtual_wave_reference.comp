@@ -5260,14 +5260,15 @@ uint step_wave(uint w) {
     case FORK:
     case FORK_GLOBAL: {
         bool global = op == FORK_GLOBAL;
-        if (dst != 0u || (a & 1u) != 0u || a >= 127u || imm.y != 0u ||
+        if (dst != 0u || !mask_source_valid(a) || (a < 128u && (a & 1u) != 0u) ||
+            imm.y != 0u ||
             words[base + CSP] >= 32u ||
             (!global && (b != 0u || imm.x >= params.instructions)) ||
             (global && ((b & 1u) != 0u || b >= 127u || imm.x == 0u ||
                         imm.x > params.instructions || pc >= imm.x ||
                         params.instructions - imm.x != imm.x)))
             return INVALID;
-        if (!s_defined(base, a) || !s_defined(base, a + 1u) ||
+        if (!mask_source_defined(base, a) ||
             (global && (!s_defined(base, b) || !s_defined(base, b + 1u))))
             return UNDEFINED_INPUT;
         uint branch_target = imm.x;
@@ -5301,7 +5302,7 @@ uint step_wave(uint w) {
             if (any(notEqual(candidate, address))) return MEMORY_FAULT;
             branch_target = code[entry + 1u];
         }
-        uvec2 pass = get_mask(base + SGPR + a) & exec_mask;
+        uvec2 pass = read_mask_source(base, a, exec_mask) & exec_mask;
         uvec2 fail = (~pass) & exec_mask;
         if (all(equal(pass, exec_mask))) {
             words[base + PC] = branch_target;
