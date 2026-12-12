@@ -492,9 +492,12 @@ struct GraphicsStaging {
 
 // FMASK is a tiled metadata surface, not a color image.  Virtual image
 // instructions still need a deterministic scalar representation, so decode
-// each guest coverage entry into four packed sample-map words.  The same
-// representation is consumed by the fragment EQAA helpers on Wave64 and
-// Wave32 hosts.
+// each guest coverage entry into the two packed sample-map words returned by
+// the GCN FMASK image read.  The virtual image ABI still reserves four words
+// per texel, so the unused words are zero.  Keeping the low and high halves
+// separate is important for 16-coverage formats: dropping the upper eight
+// nibbles makes a 16x MSAA map look valid while silently selecting the wrong
+// fragment for every sample in the upper half.
 struct VirtualFmaskImage {
     using Layout = Shader::Virtual::ImageSnapshotLayout;
 
@@ -577,7 +580,8 @@ struct VirtualFmaskImage {
 
     bool Pack(std::span<const u8> raw, std::span<u32> out) const {
         namespace F = Shader::Fragment;
-        if (out.size() != layout.words || raw.size() != tiling.guest_size)
+        if (out.size() != layout.words || raw.size() != tiling.guest_size ||
+            encoding.coverage > 16 || encoding.bits > 4)
             return false;
         const auto& mip = tiling.mips_layout[0];
         const u32 entry_bytes = encoding.Bytes();
@@ -586,6 +590,8 @@ struct VirtualFmaskImage {
                 for (u32 x = 0; x < layout.width; ++x) {
                     const auto address =
                         ((u64{base_layer + layer} * mip.height + y) * mip.pitch + x) * entry_bytes;
+                    if (address > raw.size() || entry_bytes > raw.size() - address)
+                        return false;
                     u64 packed{};
                     for (u32 byte = 0; byte < entry_bytes; ++byte)
                         packed |= u64{raw[address + byte]} << (byte * 8);
@@ -593,11 +599,21 @@ struct VirtualFmaskImage {
                                                       encoding.bits);
                     if (!map)
                         return false;
-                    u32 lanes{};
-                    for (u32 sample = 0; sample < 8; ++sample)
-                        lanes |= (*map)[sample] << (sample * 4);
+                    u32 low{}, high{};
+                    for (u32 sample = 0; sample < encoding.coverage; ++sample) {
+                        const u32 value = (*map)[sample];
+                        if (value >= 16)
+                            return false;
+                        if (sample < 8)
+                            low |= value << (sample * 4);
+                        else
+                            high |= value << ((sample - 8) * 4);
+                    }
                     const auto base = *layout.Texel(0, x, y, layer);
-                    std::ranges::fill(out.subspan(base, 4), lanes);
+                    out[base] = low;
+                    out[base + 1] = high;
+                    out[base + 2] = 0;
+                    out[base + 3] = 0;
                 }
             }
         }
