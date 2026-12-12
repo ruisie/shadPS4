@@ -1026,6 +1026,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op.op = Op::DeviceMemoryBarrier;
             break;
+        case Opcode::S_ICACHE_INV:
+            if (inst.encoding != Gcn::InstEncoding::SOPP)
+                return bad();
+            op.op = Op::DeviceMemoryBarrier;
+            break;
         case Opcode::S_SETPC_B64:
             if (!indirect_pc || !Pair(a))
                 return bad();

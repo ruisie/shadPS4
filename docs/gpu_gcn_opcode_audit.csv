@@ -148,7 +148,7 @@ S_SETPRIO,SOPP,15,FlowControl,,src/shader_recompiler/frontend/translate/scalar_f
 S_SENDMSG,SOPP,16,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_SENDMSGHALT,SOPP,17,FlowControl,,,,
 S_TRAP,SOPP,18,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,tests/gcn/test_virtual_gcn.cpp
-S_ICACHE_INV,SOPP,19,FlowControl,,,,
+S_ICACHE_INV,SOPP,19,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_INCPERFLEVEL,SOPP,20,DebugProfile,,,,
 S_DECPERFLEVEL,SOPP,21,DebugProfile,,,,
 S_TTRACEDATA,SOPP,22,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,

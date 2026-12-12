@@ -41,6 +41,11 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_CBRANCH_EXECNZ:
     case Opcode::S_BRANCH:
         return;
+    case Opcode::S_ICACHE_INV:
+        // The guest instruction stream is already decoded, but preserve the
+        // cache-invalidation ordering point for subsequent memory operations.
+        ir.DeviceMemoryBarrier();
+        return;
     case Opcode::S_ENDPGM:
         if (info.hw_stage == HwStage::Fragment && valid_mask_exported) {
             ir.Discard(ir.LogicalNot(ir.GetExec()));
