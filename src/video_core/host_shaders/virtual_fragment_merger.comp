@@ -19,6 +19,9 @@ layout(push_constant) uniform Dispatch {
 
 const uint CONFIG_WORDS = 137u, SAMPLE_WORDS = 36u, EVENT_WORDS = 49u, OUTPUT_WORDS = 36u;
 const uint SUCCESS = 0u, INVALID_STATE = 1u, INVALID_EXPORT = 2u;
+const uint UFLOAT_11_11_10 = 15u;
+const uint UNORM_565 = 16u, UNORM_5551 = 17u, UNORM_4444 = 18u;
+const uint UNORM_5551_ALPHA_LOW = 19u;
 
 bool finite_value(float x) { return !isnan(x) && !isinf(x); }
 bool finite_color(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
@@ -71,6 +74,10 @@ uint component_mask(uint format, uint c) {
     if (format == 3u || format == 13u || format == 14u) return 0xffffffffu;
     if (format == 4u || format == 5u || format == 8u || format == 11u || format == 12u) return 65535u;
     if (format == 6u) return c == 3u ? 3u : 1023u;
+    if (format == UFLOAT_11_11_10) return c < 2u ? 2047u : c == 2u ? 1023u : 0u;
+    if (format == UNORM_565) return c == 3u ? 0u : c == 1u ? 63u : 31u;
+    if (format == UNORM_5551 || format == UNORM_5551_ALPHA_LOW) return c == 3u ? 1u : 31u;
+    if (format == UNORM_4444) return 15u;
     if (format == 1u || format == 2u || format == 7u || format == 9u || format == 10u) return 255u;
     return 0u;
 }
@@ -107,9 +114,23 @@ float decode_half(uint bits) {
     while ((frac & 1024u) == 0u) { frac <<= 1u; --e; }
     return uintBitsToFloat(sign_bit | (e << 23u) | ((frac & 1023u) << 13u));
 }
+uint ufloat_fraction_bits(uint c) { return c < 2u ? 6u : 5u; }
+uint encode_ufloat(float value, uint fraction_bits) {
+    uint bits = floatBitsToUint(value);
+    uint exponent = (bits >> 23u) & 255u, fraction = bits & 0x7fffffu;
+    if ((bits & 0x80000000u) != 0u || exponent < 112u - fraction_bits) return 0u;
+    if (exponent > 142u) return 31u << fraction_bits;
+    uint shift = 23u - fraction_bits;
+    if (exponent < 113u)
+        return round_shift_even(fraction | 0x800000u, shift + 113u - exponent);
+    return ((exponent - 112u) << fraction_bits) + round_shift_even(fraction, shift);
+}
 float decode_color(uint format, uint bits, uint c) {
     if (format == 3u) return uintBitsToFloat(bits);
     if (format == 5u) return decode_half(bits);
+    if (format == UFLOAT_11_11_10)
+        return c == 3u ? 1.0 : decode_half(bits << (10u - ufloat_fraction_bits(c)));
+    if (format == UNORM_565 && c == 3u) return 1.0;
     uint mask = component_mask(format, c);
     if (mask == 0u) return 0.0;
     if (format == 7u || format == 8u) {
@@ -124,6 +145,8 @@ float decode_color(uint format, uint bits, uint c) {
 uint encode_color(uint format, float x, uint c) {
     if (format == 3u) return floatBitsToUint(x);
     if (format == 5u) return encode_half(x);
+    if (format == UFLOAT_11_11_10)
+        return c == 3u ? 0u : encode_ufloat(x, ufloat_fraction_bits(c));
     uint mask = component_mask(format, c);
     if (format == 7u || format == 8u) {
         precise float scaled = abs(clamp(x, -1.0, 1.0)) * float(mask >> 1u);
@@ -242,6 +265,13 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
         if ((written & ~15u) != 0u) return INVALID_EXPORT;
         uint mask = written & data[target + 2u];
         uint color_format = data[target];
+        if (color_format > UNORM_5551_ALPHA_LOW ||
+            (color_format >= UNORM_565 && flag(data[target + 1u], 0u)) ||
+            (color_format == UNORM_565 && (data[target + 2u] & 8u) != 0u))
+            return INVALID_STATE;
+        if (color_format == UFLOAT_11_11_10 &&
+            (((data[target + 2u] & 8u) != 0u) || flag(data[target + 1u], 3u)))
+            return INVALID_STATE;
         if (color_format == 0u || mask == 0u || !color_allowed) continue;
         if (integer_color(color_format)) {
             if (flag(data[target + 1u], 0u)) return INVALID_STATE;
@@ -267,6 +297,8 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
             if (!blend(target, c, src, dst, has_src1, src1, value) || !finite_value(value))
                 return INVALID_EXPORT;
             uint bits = encode_color(color_format, value, c);
+            if (color_format == UFLOAT_11_11_10 && bits >= (31u << ufloat_fraction_bits(c)))
+                return INVALID_EXPORT;
             if (flag(data[target + 1u], 3u)) {
                 bits = logic_op(data[target + 3u], bits, colors[t][c], data[target + 4u + c]);
                 bits &= component_mask(color_format, c);
@@ -283,7 +315,7 @@ void main() {
     uint dest = index * OUTPUT_WORDS;
     output_words[dest] = INVALID_STATE;
     uint length = uint(data.length());
-    if (params.version != 4u || params.reserved0 != 0u || params.reserved1 != 0u ||
+    if (params.version != 6u || params.reserved0 != 0u || params.reserved1 != 0u ||
         params.reserved2 != 0u || length < CONFIG_WORDS ||
         params.samples > (length - CONFIG_WORDS) / SAMPLE_WORDS) return;
     uint event_base = CONFIG_WORDS + params.samples * SAMPLE_WORDS;

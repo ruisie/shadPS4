@@ -2338,6 +2338,29 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eA2B10G10R10UnormPack32:
             target.format = F::ColorFormat::Unorm1010102;
             break;
+        case vk::Format::eB10G11R11UfloatPack32:
+            if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format10_11_11)
+                return false;
+            target.format = F::ColorFormat::Ufloat111110;
+            channels = 3;
+            break;
+        case vk::Format::eR5G6B5UnormPack16:
+            target.format = F::ColorFormat::Unorm565;
+            channels = 3;
+            break;
+        case vk::Format::eA1R5G5B5UnormPack16:
+            if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format1_5_5_5)
+                return false;
+            target.format = F::ColorFormat::Unorm5551;
+            break;
+        case vk::Format::eR5G5B5A1UnormPack16:
+            if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format5_5_5_1)
+                return false;
+            target.format = F::ColorFormat::Unorm5551AlphaLow;
+            break;
+        case vk::Format::eB4G4R4A4UnormPack16:
+            target.format = F::ColorFormat::Unorm4444;
+            break;
         case vk::Format::eR32G32B32A32Sfloat:
             target.format = F::ColorFormat::Float32;
             break;
@@ -2392,6 +2415,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto& blend = regs.blend_control[t];
         const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
         const bool blend_enabled = blend.enable && !cb.info.blend_bypass;
+        if (F::PackedUnorm16Color(target.format) &&
+            (blend_enabled || cb.GetFixedNumberFormat() != AmdGpu::NumberFormat::Unorm))
+            return false;
         if ((blend_enabled && (integer_color || export_masks[t] != 15u)) ||
             !F::SupportsGuestColorLogic(rop3, target.format, blend_enabled, blend.disable_rop3))
             return false;

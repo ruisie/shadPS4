@@ -7,7 +7,7 @@
 
 namespace Shader::Fragment::GpuMerge {
 
-constexpr Raw AbiVersion = 4;
+constexpr Raw AbiVersion = 6;
 constexpr Raw ConfigWords = 137;
 constexpr Raw SampleWords = 36;
 constexpr Raw EventWords = 49;
@@ -26,6 +26,11 @@ static_assert(sizeof(Dispatch) == 6 * sizeof(Raw));
 static_assert(static_cast<Raw>(MergeStatus::Success) == 0);
 static_assert(static_cast<Raw>(MergeStatus::InvalidExport) == 2);
 static_assert(static_cast<Raw>(MergeStatus::UnsupportedSchedule) == 4);
+static_assert(static_cast<Raw>(ColorFormat::Ufloat111110) == 15);
+static_assert(static_cast<Raw>(ColorFormat::Unorm565) == 16);
+static_assert(static_cast<Raw>(ColorFormat::Unorm5551) == 17);
+static_assert(static_cast<Raw>(ColorFormat::Unorm4444) == 18);
+static_assert(static_cast<Raw>(ColorFormat::Unorm5551AlphaLow) == 19);
 
 struct Input {
     MergeStatus status = MergeStatus::Success;
