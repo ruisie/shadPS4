@@ -1569,7 +1569,7 @@ struct VirtualGraphicsBackend {
         const auto gds_group = resources.AllocateGdsGroup();
         if (!gds_group)
             return std::nullopt;
-        const G::Dispatch dispatch{G::AbiVersion,
+        G::Dispatch dispatch{G::AbiVersion,
                                    1,
                                    invocations,
                                    static_cast<u32>(group.LdsWords()),
@@ -1580,11 +1580,21 @@ struct VirtualGraphicsBackend {
                                    static_cast<u32>(resources.bindings.size()),
                                    *gds_group,
                                    resources.capture_context.has_value()};
-        if (!Run(wave, dispatch, program, state))
+        auto schedule = Shader::Replay::DrawWaveSchedule::Create(1, budget);
+        if (!schedule || state.empty() || program.empty())
             return std::nullopt;
-        if (state[0] != static_cast<u32>(V::Status::Halted)) {
-            if (resources.capture_context &&
-                state[0] == static_cast<u32>(V::Status::ResourceUnavailable)) {
+        // Keep the same GDS group ID and private packed backing for the
+        // entire invocation. Budget exhaustion is a resumable checkpoint,
+        // not a reason to publish a partial output or restart a wave.
+        const auto status = schedule->Run([&](auto slice) {
+            dispatch.budget = slice.budget;
+            if (!Run(wave, dispatch, program, state) ||
+                state[0] > static_cast<u32>(V::Status::ResourceUnavailable))
+                return V::Status::InvalidProgram;
+            return static_cast<V::Status>(state[0]);
+        });
+        if (status != V::Status::Halted) {
+            if (resources.capture_context && status == V::Status::ResourceUnavailable) {
                 const auto fault =
                     G::ResourceFaultWave(std::span{state}.first(group_words), invocations);
                 capture_fault(*resources.capture_context, code, fault);
