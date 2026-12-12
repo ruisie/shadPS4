@@ -533,15 +533,16 @@ public:
                             const Word begin = std::max(first, a.first);
                             const Word limit = std::min(end, a.first + a.count);
                             if (begin < limit) {
-                                // A reinterpretation through a narrow/packed
-                                // representation cannot inherit a reduction
-                                // certificate for its different physical fields.
-                                const Word mapped_access = access > DrawTraceExclusive &&
-                                    !DrawImageAtomicField(target.key.descriptor[1],
-                                                          target.key.descriptor[3])
-                                    ? DrawTraceExclusive : access;
+                                // A reduction certificate describes the source
+                                // operation on the complete physical R32 texel,
+                                // not the target view's component representation.
+                                // Registered raw overlaps preserve these bits.
+                                // A packed view cannot issue a certified atomic
+                                // itself (checked above), but projecting the R32
+                                // operation through it must not turn two commuting
+                                // R32 operations into a false ordering conflict.
                                 local.push_back({i, b.first + begin - a.first,
-                                                 b.first + limit - a.first, mapped_access});
+                                                 b.first + limit - a.first, access});
                             }
                             return true;
                         }))
