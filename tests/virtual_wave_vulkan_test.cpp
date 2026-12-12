@@ -6119,6 +6119,77 @@ static unsigned TestGraphicsGdsOwnership(Device& device, Vulkan::VirtualWaveRefe
     return checks;
 }
 
+static unsigned TestGraphicsGdsWavePhase(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    constexpr Word count = 32, invocations = 128;
+    unsigned checks = 0;
+    for (bool wide : {false, true}) {
+        const auto op = wide ? Op::GdsAccess64 : Op::GdsAccess32;
+        const Word width = wide ? 2u : 1u;
+        for (Word mode = 0; mode < 8; ++mode) {
+            const bool write = mode < 2;
+            const bool swap = mode == 2 || mode == 3;
+            const bool returning = mode == 5 || mode == 6;
+            const bool distinct = mode == 6 || mode == 7;
+            const bool equal = mode == 0 || mode == 2;
+            const auto fn = swap ? AtomicFunction::Swap : AtomicFunction::Add;
+            const Instruction inst{op, returning ? 8u : 0u, 0, 1,
+                GdsWrite | (write ? 0u : GdsAtomic | (Word(fn) << GdsFunctionShift)) |
+                (returning ? GdsReturn : 0u)};
+            const Instruction code[] = {inst, {Op::Halt}};
+            WorkgroupState initial(invocations, 0);
+            for (Word i = 0; i < 2; ++i) {
+                auto& wave = initial.Waves()[i];
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                wave.m0 = count * 4;
+                wave.SetVector(0, 32, distinct ? i * width * 4 : 0u);
+                for (Word k = 0; k < width; ++k)
+                    wave.SetVector(1 + k, 32, equal ? 7u : 7u + i);
+            }
+            std::vector<Word> snapshot(count * 4);
+            std::fill_n(snapshot.begin(), count, 10u);
+            auto cpu = initial;
+            auto actual_cpu = snapshot;
+            RawBufferView raw{{}, actual_cpu, 0, ResourceKind::GdsDrawSnapshot, false, 1};
+            const bool admitted = equal || mode == 4 || distinct;
+            const auto expected_status = admitted ? Status::Halted : Status::ConflictingWrites;
+            assert(cpu.Run(code, 16, &raw) == expected_status);
+            const Gpu::RawBinding binding{{}, 0, count, 0, ResourceKind::GdsDrawSnapshot,
+                                          false, true};
+            auto packed = Gpu::PackWorkgroup(invocations, initial, Status::Advanced);
+            assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, snapshot));
+            Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+            assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+            device.Execute(vm, {Gpu::AbiVersion, 1, invocations, 0, Word(std::size(code)),
+                                16, Word(snapshot.size()), 0, 1, 1});
+            auto expected = Gpu::PackWorkgroup(invocations, cpu, expected_status);
+            assert(Gpu::AppendRawBuffers(expected, std::span{&binding, 1}, actual_cpu));
+            assert(std::equal(expected.begin(), expected.end(), state.mapped));
+            // The complete workgroup is the publication boundary. A
+            // later conflicting wave must not publish the first wave.
+            auto canonical = snapshot;
+            R::DrawExactCoherence domain;
+            assert(domain.Register(R::DrawExactCoherence::Gds(), canonical, true, 0));
+            domain.Seal();
+            R::ReadOnlyBufferSet resources{std::span{&binding, 1}, canonical, canonical,
+                                            {}, nullptr, &domain};
+            auto run = initial;
+            R::CpuDrawBackend backend;
+            assert(bool(backend.Execute(run, code, 16, resources)) == admitted);
+            if (!admitted) {
+                assert(canonical == snapshot);
+            } else {
+                assert(canonical == actual_cpu);
+                assert(canonical[0] == (equal ? 7u : distinct ? 17u : 25u));
+                if (distinct) assert(canonical[width] == 18u);
+            }
+            ++checks;
+        }
+    }
+    return checks;
+}
+
 static unsigned TestPackedSourceTwo(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr AtomicFunction functions[] = {
         AtomicFunction::Swap, AtomicFunction::Add, AtomicFunction::Sub, AtomicFunction::RSub,
@@ -8166,6 +8237,7 @@ int main(int argc, char** argv) {
     checks += TestGdsSourceTwo(device, vm);
     checks += TestPackedSourceTwo(device, vm);
     checks += TestGraphicsGdsOwnership(device, vm);
+    checks += TestGraphicsGdsWavePhase(device, vm);
     checks += TestGraphicsBufferOrderingTrace(device, vm);
     checks += TestDrawAtomicLaneArbitration(device, vm);
     checks += TestGlobalWaveSynchronization(device, vm);
