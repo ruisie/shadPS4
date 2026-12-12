@@ -498,6 +498,7 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_SUB_F32:return F::SubF32;
     case Opcode::V_SUBREV_F32:return F::SubRevF32;
     case Opcode::V_MUL_F32:return F::MulF32;
+    case Opcode::V_MAC_F32:return F::MultiplyAccumulate;
     case Opcode::V_BFREV_B32:return F::ReverseBits;
     case Opcode::V_LSHLREV_B32:return F::ShlRev;
     case Opcode::V_LSHRREV_B32:return F::ShrRev;
@@ -685,7 +686,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
             const bool unary=ModifierUnary(*fn);
-            const bool floating = ModifierFloat(*fn);
+            const bool floating = ModifierFloat(*fn) || *fn == ModifierFunction::MultiplyAccumulate;
             auto x=a,y=b,z=dst;
             const Word s0=static_cast<Word>(x.sdwa_sel),
                 s1=unary?6u:static_cast<Word>(y.sdwa_sel),
@@ -722,7 +723,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if(!fn||!Vector(dst)||dp.fetch_inactive||!ValidDppControl(dp.raw_control)||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
-            const bool floating=ModifierFloat(*fn);
+            const bool floating=ModifierFloat(*fn) || *fn == ModifierFunction::MultiplyAccumulate;
             if(floating&&(!fp32_mode||*fp32_mode>15))return bad();
             auto x=a,y=b;x.dpp.reset();
             const Word m0 = TakeFloatSignModifier(x),

@@ -3296,7 +3296,7 @@ bool fp64_conversion_admissible(uint f, uvec2 x) {
     return f < 3u || fp64_finite(x) || (f == 5u && fp64_infinity(x));
 }
 bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u);}
-bool modifier_float(uint f){return f>=13u&&f<=16u;}
+bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u;}
 bool valid_dpp(uint c){
     return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
            (c>=0x121u&&c<=0x12fu)||c==0x130u||c==0x134u||c==0x138u||
@@ -5434,8 +5434,8 @@ uint step_wave(uint w) {
              m1 = (imm.x >> 28u) & 3u;
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
-        bool floating = modifier_float(f);
-        if(imm.y!=0u||imm.x>=(1u<<30u)||f>27u||dst>=256u||
+        bool accumulate=f==28u,floating=modifier_float(f);
+        if(imm.y!=0u||imm.x>=(1u<<30u)||f>28u||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
            (floating ? s0 != 6u || s1 != 6u || ds != 6u || sx || sy :
@@ -5444,13 +5444,19 @@ uint step_wave(uint w) {
         if(empty_mask(exec_mask))break;
         if(!defined_operand(base,ka,a,exec_mask)||
            (!unary&&!defined_operand(base,kb,b,exec_mask))||
-           (preserve&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
+           ((preserve||accumulate)&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
         uint values[64];
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint x = modifier_input(sdwa_read(read_operand(base, ka, a, lane, exec_mask), s0, sx), m0);
             uint y = unary ? 0u :
                 modifier_input(sdwa_read(read_operand(base, kb, b, lane, exec_mask), s1, sy), m1);
+            if (accumulate) {
+                uint old_value=read_v(base,dst,lane);
+                if(!fp_valid_ternary(1u,x,y,old_value,mode))return UNDEFINED_INPUT;
+                values[lane]=fp_ternary(1u,x,y,old_value,mode);
+                continue;
+            }
             if (floating && (!fp_finite(x) || !fp_finite(y))) return UNDEFINED_INPUT;
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
             values[lane] = sdwa_write(old_value, modifier_eval(f, x, y, mode), ds, unused);
@@ -5463,8 +5469,9 @@ uint step_wave(uint w) {
         uint ctrl=imm.x&511u,rows=(imm.x>>10u)&15u,banks=(imm.x>>14u)&15u,
              mode=(imm.x>>23u)&15u,f=(imm.x>>18u)&31u,
              m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
-        bool bound=(imm.x&512u)!=0u,unary=modifier_unary(f),floating=modifier_float(f);
-        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>27u||
+        bool bound=(imm.x&512u)!=0u,unary=modifier_unary(f),accumulate=f==28u,
+             floating=modifier_float(f);
+        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>28u||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         uint values[64];uvec2 writes=uvec2(0u);
@@ -5478,8 +5485,14 @@ uint step_wave(uint w) {
                (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane)))return UNDEFINED_INPUT;
             uint x=modifier_input(available?read_v(base,a,src):0u,m0);
             uint y=unary?0u:modifier_input(read_v(base,b,lane),m1);
-            if(floating&&(!fp_finite(x)||!fp_finite(y)))return UNDEFINED_INPUT;
-            values[lane]=modifier_eval(f,x,y,mode);
+            if(accumulate){
+                uint old_value=read_v(base,dst,lane);
+                if(!fp_valid_ternary(1u,x,y,old_value,mode))return UNDEFINED_INPUT;
+                values[lane]=fp_ternary(1u,x,y,old_value,mode);
+            } else {
+                if(floating&&(!fp_finite(x)||!fp_finite(y)))return UNDEFINED_INPUT;
+                values[lane]=modifier_eval(f,x,y,mode);
+            }
             writes[lane>>5u]|=1u<<(lane&31u);
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(writes,lane))

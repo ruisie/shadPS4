@@ -969,8 +969,9 @@ enum class ModifierFunction : Word {
     Move, Not, And, Or, Xor, Shl, Shr, Sar, MinU, MaxU, MinS, MaxS, Mul,
     AddF32, SubF32, SubRevF32, MulF32, ReverseBits, ShlRev, ShrRev, SarRev,
     FindLow, FindHighU, FindHighS, CountBits, MaskBits, Mul24S, Mul24U,
+    MultiplyAccumulate,
 };
-static_assert(static_cast<Word>(ModifierFunction::Mul24U) < 32);
+static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
 constexpr bool ModifierUnary(ModifierFunction f) {
     return f == ModifierFunction::Move || f == ModifierFunction::Not ||
            f == ModifierFunction::ReverseBits ||
@@ -979,7 +980,9 @@ constexpr bool ModifierUnary(ModifierFunction f) {
 constexpr bool ModifierFloat(ModifierFunction f) {
     return f>=ModifierFunction::AddF32&&f<=ModifierFunction::MulF32;
 }
-constexpr bool ValidModifier(ModifierFunction f) { return f <= ModifierFunction::Mul24U; }
+constexpr bool ValidModifier(ModifierFunction f) {
+    return f <= ModifierFunction::MultiplyAccumulate;
+}
 constexpr bool ValidDppControl(Word ctrl) {
     return ctrl<256||(ctrl>=0x101&&ctrl<=0x10f)||(ctrl>=0x111&&ctrl<=0x11f)||
            (ctrl>=0x121&&ctrl<=0x12f)||ctrl==0x130||ctrl==0x134||ctrl==0x138||
@@ -2071,7 +2074,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                    mod1 = (i.imm >> 28) & 3u;
         const bool sx=(i.imm&(1u<<18))!=0,sy=(i.imm&(1u<<19))!=0;
         const bool unary=ModifierUnary(fn),preserve=unused==2&&ds!=6;
-        const bool floating = ModifierFloat(fn);
+        const bool accumulate = fn == ModifierFunction::MultiplyAccumulate;
+        const bool floating = ModifierFloat(fn) || accumulate;
         if(i.imm>=(Mask{1}<<30)||!ValidModifier(fn)||!vr(i.dst)||
            s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
            (floating ? s0 != 6 || s1 != 6 || ds != 6 || sx || sy : mode || mod0 || mod1) ||
@@ -2079,7 +2083,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if(!active)return next();
         if(!OperandDefined(s,ka,i.a,active)||
            (!unary&&!OperandDefined(s,kb,i.b,active))||
-           (preserve&&!vd(i.dst,active)))return Status::UndefinedInput;
+           ((preserve || accumulate)&&!vd(i.dst,active)))return Status::UndefinedInput;
         std::array<Word, Width> values{};
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
@@ -2087,6 +2091,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             const Word x = ModifierInput(SdwaRead(ReadOperand(s, ka, i.a, lane), s0, sx), mod0);
             const Word y = unary ? 0 :
                 ModifierInput(SdwaRead(ReadOperand(s, kb, i.b, lane), s1, sy), mod1);
+            if (accumulate) {
+                const Word old = s.vgpr[i.dst][lane];
+                if (!Float32::ValidTernary(Float32::Ternary::MultiplyAdd, x, y, old, mode))
+                    return Status::UndefinedInput;
+                values[lane] = Float32::EvaluateTernary(Float32::Ternary::MultiplyAdd,
+                                                        x, y, old, mode);
+                continue;
+            }
             if (floating && (!Float32::Finite(x) || !Float32::Finite(y)))
                 return Status::UndefinedInput;
             const Word old = preserve ? s.vgpr[i.dst][lane] : 0;
@@ -2103,7 +2115,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const bool bound=(i.imm&512u)!=0;
         const auto fn=static_cast<ModifierFunction>((i.imm>>18)&31u);
         const Word mod0=Word(i.imm>>27)&3u,mod1=Word(i.imm>>29)&3u;
-        const bool unary=ModifierUnary(fn),floating=ModifierFloat(fn);
+        const bool unary=ModifierUnary(fn),accumulate=fn==ModifierFunction::MultiplyAccumulate,
+                       floating=ModifierFloat(fn)||accumulate;
         if(i.imm>=Mask{1}<<31||!ValidDppControl(ctrl)||!ValidModifier(fn)||
            !vr(i.dst)||!vr(i.a)||(unary?i.b!=0:!vr(i.b))||
            (!floating&&(mode||mod0||mod1)))return Status::InvalidProgram;
@@ -2116,11 +2129,19 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             const bool available=source<Width&&(active&LaneBit(source));
             if(!available&&!bound)continue;
             if((available&&!vd(i.a,LaneBit(source)))||
-               (!unary&&!vd(i.b,LaneBit(lane))))return Status::UndefinedInput;
+               (!unary&&!vd(i.b,LaneBit(lane)))||
+               (accumulate&&!vd(i.dst,LaneBit(lane))))return Status::UndefinedInput;
             const Word x=ModifierInput(available?s.vgpr[i.a][source]:0,mod0);
             const Word y=unary?0:ModifierInput(s.vgpr[i.b][lane],mod1);
-            if(floating&&(!Float32::Finite(x)||!Float32::Finite(y)))return Status::UndefinedInput;
-            values[lane]=EvalModifier(fn,x,y,mode);
+            if(accumulate){
+                const Word old=s.vgpr[i.dst][lane];
+                if(!Float32::ValidTernary(Float32::Ternary::MultiplyAdd,x,y,old,mode))
+                    return Status::UndefinedInput;
+                values[lane]=Float32::EvaluateTernary(Float32::Ternary::MultiplyAdd,x,y,old,mode);
+            } else {
+                if(floating&&(!Float32::Finite(x)||!Float32::Finite(y)))return Status::UndefinedInput;
+                values[lane]=EvalModifier(fn,x,y,mode);
+            }
             writes|=LaneBit(lane);
         }
         // Snapshot every source before writing any destination (including aliases).
