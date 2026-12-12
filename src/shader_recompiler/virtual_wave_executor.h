@@ -970,6 +970,7 @@ enum class ModifierFunction : Word {
     AddF32, SubF32, SubRevF32, MulF32, ReverseBits, ShlRev, ShrRev, SarRev,
     FindLow, FindHighU, FindHighS, CountBits, MaskBits, Mul24S, Mul24U,
     MultiplyAccumulate,
+    LaneMaskCountLow, LaneMaskCountHigh,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
 constexpr bool ModifierUnary(ModifierFunction f) {
@@ -981,7 +982,7 @@ constexpr bool ModifierFloat(ModifierFunction f) {
     return f>=ModifierFunction::AddF32&&f<=ModifierFunction::MulF32;
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::MultiplyAccumulate;
+    return f <= ModifierFunction::LaneMaskCountHigh;
 }
 constexpr bool ValidDppControl(Word ctrl) {
     return ctrl<256||(ctrl>=0x101&&ctrl<=0x10f)||(ctrl>=0x111&&ctrl<=0x11f)||
@@ -1007,7 +1008,7 @@ constexpr Word DppSource(Word ctrl,Word lane) {
     default:return Width;
     }
 }
-inline Word EvalModifier(ModifierFunction f,Word x,Word y,Word mode) {
+inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lane = 0) {
     using F=ModifierFunction;
     switch(f){
     case F::Move:return x;
@@ -1051,6 +1052,14 @@ inline Word EvalModifier(ModifierFunction f,Word x,Word y,Word mode) {
     }
     case F::Mul24U:
         return (x & 0xffffffu) * (y & 0xffffffu);
+    case F::LaneMaskCountLow:
+    case F::LaneMaskCountHigh: {
+        const unsigned count = f == F::LaneMaskCountLow
+                                   ? (lane < 32 ? lane : 32)
+                                   : (lane < 32 ? 0 : lane - 32);
+        const Word mask = count == 32 ? ~Word{0} : (Word{1} << count) - 1;
+        return static_cast<Word>(std::popcount(x & mask)) + y;
+    }
     }
     return 0;
 }
@@ -2102,7 +2111,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             if (floating && (!Float32::Finite(x) || !Float32::Finite(y)))
                 return Status::UndefinedInput;
             const Word old = preserve ? s.vgpr[i.dst][lane] : 0;
-            values[lane] = SdwaWrite(old, EvalModifier(fn, x, y, mode), ds, unused);
+            values[lane] = SdwaWrite(old, EvalModifier(fn, x, y, mode, lane), ds, unused);
         }
         for (Word lane = 0; lane < Width; ++lane)
             if (active & LaneBit(lane))
@@ -2140,7 +2149,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 values[lane]=Float32::EvaluateTernary(Float32::Ternary::MultiplyAdd,x,y,old,mode);
             } else {
                 if(floating&&(!Float32::Finite(x)||!Float32::Finite(y)))return Status::UndefinedInput;
-                values[lane]=EvalModifier(fn,x,y,mode);
+                values[lane]=EvalModifier(fn,x,y,mode,lane);
             }
             writes|=LaneBit(lane);
         }

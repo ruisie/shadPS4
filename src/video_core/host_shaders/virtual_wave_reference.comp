@@ -3323,7 +3323,7 @@ uint modifier_input(uint x,uint m){
     if((m&2u)!=0u)x^=0x80000000u;
     return x;
 }
-uint modifier_eval(uint f,uint x,uint y,uint mode){
+uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane){
     switch(f){
     case 0u:return x;
     case 1u:return ~x;
@@ -3356,6 +3356,12 @@ uint modifier_eval(uint f,uint x,uint y,uint mode){
     case 25u:return ((1u<<(x&31u))-1u)<<(y&31u);
     case 26u:return uint(bitfieldExtract(int(x),0,24))*uint(bitfieldExtract(int(y),0,24));
     case 27u:return (x&0xffffffu)*(y&0xffffffu);
+    case 29u:
+    case 30u: {
+        uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
+        uint mask=count==32u?0xffffffffu:(1u<<count)-1u;
+        return uint(bitCount(x&mask))+y;
+    }
     }
     return 0u;
 }
@@ -5435,7 +5441,7 @@ uint step_wave(uint w) {
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
         bool accumulate=f==28u,floating=modifier_float(f);
-        if(imm.y!=0u||imm.x>=(1u<<30u)||f>28u||dst>=256u||
+        if(imm.y!=0u||imm.x>=(1u<<30u)||f>30u||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
            (floating ? s0 != 6u || s1 != 6u || ds != 6u || sx || sy :
@@ -5459,7 +5465,7 @@ uint step_wave(uint w) {
             }
             if (floating && (!fp_finite(x) || !fp_finite(y))) return UNDEFINED_INPUT;
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
-            values[lane] = sdwa_write(old_value, modifier_eval(f, x, y, mode), ds, unused);
+            values[lane] = sdwa_write(old_value, modifier_eval(f, x, y, mode, lane), ds, unused);
         }
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(exec_mask, lane)) write_v(base, dst, lane, values[lane]);
@@ -5471,7 +5477,7 @@ uint step_wave(uint w) {
              m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
         bool bound=(imm.x&512u)!=0u,unary=modifier_unary(f),accumulate=f==28u,
              floating=modifier_float(f);
-        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>28u||
+        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>30u||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         uint values[64];uvec2 writes=uvec2(0u);
@@ -5491,7 +5497,7 @@ uint step_wave(uint w) {
                 values[lane]=fp_ternary(1u,x,y,old_value,mode);
             } else {
                 if(floating&&(!fp_finite(x)||!fp_finite(y)))return UNDEFINED_INPUT;
-                values[lane]=modifier_eval(f,x,y,mode);
+                values[lane]=modifier_eval(f,x,y,mode,lane);
             }
             writes[lane>>5u]|=1u<<(lane&31u);
         }

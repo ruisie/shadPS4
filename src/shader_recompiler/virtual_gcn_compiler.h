@@ -507,6 +507,8 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_FFBH_U32:return F::FindHighU;
     case Opcode::V_FFBH_I32:return F::FindHighS;
     case Opcode::V_BCNT_U32_B32:return F::CountBits;
+    case Opcode::V_MBCNT_LO_U32_B32:return F::LaneMaskCountLow;
+    case Opcode::V_MBCNT_HI_U32_B32:return F::LaneMaskCountHigh;
     case Opcode::V_BFM_B32:return F::MaskBits;
     case Opcode::V_MUL_I32_I24:return F::Mul24S;
     case Opcode::V_MUL_U32_U24:return F::Mul24U;
