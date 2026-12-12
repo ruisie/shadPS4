@@ -1608,6 +1608,28 @@ struct VirtualGraphicsBackend {
         return state;
     }
 
+    // Explicit synchronized stages can supply a certified participant set.
+    // Do not infer this set from raster order or from the ordinary draw's
+    // private GDS ledger. GWS requires a single shared dispatch backing.
+    std::optional<Shader::Replay::DrawSynchronizedBatch::Output> ExecuteSynchronizedBatch(
+        std::span<const Shader::Virtual::WorkgroupState> groups,
+        std::span<const Shader::Virtual::Instruction> code, u32 budget,
+        Shader::Virtual::GwsPartition partition, std::span<const u32> gds,
+        Shader::Replay::ReadOnlyBufferSet immutable = {},
+        u32 quantum = 256) {
+        auto batch = Shader::Replay::DrawSynchronizedBatch::Create(
+            groups, partition, gds, max_bytes, immutable);
+        if (!batch)
+            return std::nullopt;
+        return batch->Execute(code, budget, quantum, [&](const auto& dispatch, auto program,
+                                                         auto state) {
+            if (!wave_budget)
+                return false;
+            --wave_budget;
+            return Run(wave, dispatch, program, state);
+        });
+    }
+
     std::optional<std::vector<std::vector<u32>>> ExecuteReadOnlyBatch(
         std::span<Shader::Virtual::WorkgroupState> groups,
         std::span<const Shader::Virtual::Instruction> code, u32 budget,
