@@ -2262,10 +2262,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
+    const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
+    const bool point_size_enabled = out.use_vtx_point_size && point_draw && !tessellated && !geometry;
     const bool viewport_indexed = out.use_vtx_viewport_idx && !tessellated && !geometry;
     const bool unsupported_misc =
         out.vs_out_misc_enable &&
-        (!out.use_vtx_viewport_idx || out.use_vtx_point_size || out.use_vtx_edge_flag ||
+        (!point_size_enabled && !viewport_indexed || out.use_vtx_edge_flag ||
          out.use_vtx_render_target_idx || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag);
     const bool indirect_base_registers =
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
@@ -2287,7 +2289,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
         pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
         out.clip_distance_enable || out.cull_distance_enable || unsupported_misc ||
-        out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable || out.use_vtx_point_size ||
+        out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable ||
+        (out.use_vtx_point_size && !point_size_enabled) ||
         out.use_vtx_edge_flag || out.use_vtx_render_target_idx ||
         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
         (out.use_vtx_viewport_idx && (tessellated || geometry)) || vp.xy_transformed ||
@@ -2784,7 +2787,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
          (regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCw &&
           regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCcw)))
         return false;
-    const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::LineStrip ||
                            regs.primitive_type == AmdGpu::PrimitiveType::LineLoop;
@@ -3487,6 +3489,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vgt_instance_step_rate_1,
                           {},
                           nullptr,
+                          point_size_enabled,
                           viewport_indexed};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;

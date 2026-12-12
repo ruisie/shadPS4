@@ -288,15 +288,24 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             return {Status::UnverifiedTopology, {}};
     }
     const auto a = projected[0].position;
-    const auto half = Fragment::Subpixel / 2;
+    double point_size = 1.0;
+    if (corners == 1 && original[0].has_point_size) {
+        point_size = std::bit_cast<float>(original[0].point_size);
+        if (!std::isfinite(point_size) || point_size <= 0.0 || point_size > 64.0)
+            return {Status::UnverifiedTopology, {}};
+    }
+    const auto half = static_cast<std::int64_t>(std::llround(
+        point_size * Fragment::Subpixel / 2.0));
+    if (half <= 0 || half > Fragment::CoordLimit / 2)
+        return {Status::InvalidInput, {}};
     Fragment::SampleRectangle rect{{a.x - half, a.y - half}, {a.x + half, a.y + half}};
     projected[2] = projected[0];
     cv[2] = cv[0];
     w[2] = w[0];
     if (corners == 1) {
         projected[1] = projected[0];
-        projected[1].position.x += Fragment::Subpixel;
-        projected[2].position.y += Fragment::Subpixel;
+        projected[1].position.x += 2 * half;
+        projected[2].position.y += 2 * half;
         cv[1] = cv[0];
         w[1] = w[0];
     } else {

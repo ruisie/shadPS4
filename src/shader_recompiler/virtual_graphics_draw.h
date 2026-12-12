@@ -1662,6 +1662,7 @@ struct VertexStage {
     Word step_rate0{}, step_rate1{};
     ReadOnlyBufferSet resources{};
     const SynchronizedVertexContract* synchronized{};
+    bool read_point_size{};
     bool read_viewport_index{};
 };
 enum class FragmentBuiltin {
@@ -3930,6 +3931,13 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
             if (!pos || pos->written != 15)
                 return fail(DrawStatus::ShaderFailed);
             VertexOutput out{inputs[g][lane].identity, pos->values, {}};
+            if (vs.read_point_size) {
+                const auto point_size = ReadPointSize(result->groups[g], lanes, lane);
+                if (!point_size)
+                    return fail(DrawStatus::ShaderFailed);
+                out.point_size = *point_size;
+                out.has_point_size = true;
+            }
             if (vs.read_viewport_index) {
                 const auto viewport = ReadViewportIndex(result->groups[g], lanes, lane);
                 if (!viewport)
@@ -4012,6 +4020,13 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                 if (!pos || pos->written != 15)
                     return fail(DrawStatus::ShaderFailed);
                 VertexOutput out{inputs[i][lane].identity, pos->values, {}};
+                if (vs.read_point_size) {
+                    const auto point_size = ReadPointSize((*packed)[i], count, lane);
+                    if (!point_size)
+                        return fail(DrawStatus::ShaderFailed);
+                    out.point_size = *point_size;
+                    out.has_point_size = true;
+                }
                 if (vs.read_viewport_index) {
                     const auto viewport = ReadViewportIndex((*packed)[i], count, lane);
                     if (!viewport)
