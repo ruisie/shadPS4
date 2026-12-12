@@ -1027,9 +1027,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::ForkGlobal, 0, a.code, b.code, static_cast<Mask>(source.size())};
             break;
         case Opcode::S_CBRANCH_JOIN:
-            if (!Scalar(a))
+            if (Scalar(a)) {
+                op = {Op::Join, 0, a.code, 0, 0};
+                break;
+            }
+            if (!Plain(a))
                 return bad();
-            op = {Op::Join, 0, a.code, 0, 0};
+            switch (a.field) {
+            case F::VccLo: op = {Op::Join, 0, 0, 0, 1}; break;
+            case F::VccHi: op = {Op::Join, 0, 1, 0, 1}; break;
+            case F::ExecLo: op = {Op::Join, 0, 2, 0, 1}; break;
+            case F::ExecHi: op = {Op::Join, 0, 3, 0, 1}; break;
+            case F::M0: op = {Op::Join, 0, 4, 0, 1}; break;
+            case F::Scc: op = {Op::Join, 0, 5, 0, 1}; break;
+            case F::VccZ: op = {Op::Join, 0, 6, 0, 1}; break;
+            case F::ExecZ: op = {Op::Join, 0, 7, 0, 1}; break;
+            default: return bad();
+            }
             break;
         case Opcode::S_SETKILL:
             if (!allow_interpolation || inst.encoding != Gcn::InstEncoding::SOPP ||

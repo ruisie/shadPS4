@@ -1379,14 +1379,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         s.pc = branch_target;
         return Status::Advanced;
     }
-    case Op::Join:
-        if (i.dst || i.b || i.imm || i.a >= ScalarRegisters)
+    case Op::Join: {
+        if (i.dst || i.b || i.imm > 1 || (i.imm ? i.a >= 8 : i.a >= ScalarRegisters))
             return Status::InvalidProgram;
-        if (!s.scalar_defined[i.a])
+        const Word saved_csp = i.imm ? ReadSpecial(s, i.a) : s.sgpr[i.a];
+        if (i.imm ? !SpecialDefined(s, i.a) : !s.scalar_defined[i.a])
             return Status::UndefinedInput;
-        if (s.sgpr[i.a] == s.csp)
+        if (saved_csp == s.csp)
             return next();
-        if (s.csp == 0 || s.sgpr[i.a] > s.csp)
+        if (s.csp == 0 || saved_csp > s.csp)
             return Status::InvalidProgram;
         {
             const unsigned stack = (s.csp - 1) * 4;
@@ -1399,6 +1400,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             --s.csp;
             return Status::Advanced;
         }
+    }
     case Op::DeviceMemoryBarrier:
         if (i.dst || i.a || i.b || i.imm)
             return Status::InvalidProgram;

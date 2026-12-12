@@ -5333,14 +5333,18 @@ uint step_wave(uint w) {
         return ADVANCED;
     }
     case JOIN:
-        if (dst != 0u || b != 0u || any(notEqual(imm, uvec2(0u))) || a >= 128u)
+        if (dst != 0u || b != 0u || imm.y != 0u || imm.x > 1u ||
+            (imm.x == 0u ? a >= 128u : a >= 8u))
             return INVALID;
-        if (!s_defined(base, a)) return UNDEFINED_INPUT;
-        if (words[base + SGPR + a] == words[base + CSP]) {
+        if (imm.x == 0u ? !s_defined(base, a) : !special_defined(base, a))
+            return UNDEFINED_INPUT;
+        uint saved_csp = imm.x == 0u ? words[base + SGPR + a] : read_operand(base, 3u, a, 0u,
+                                                                                exec_mask);
+        if (saved_csp == words[base + CSP]) {
             words[base + PC] = pc + 1u;
             return ADVANCED;
         }
-        if (words[base + CSP] == 0u || words[base + SGPR + a] > words[base + CSP])
+        if (words[base + CSP] == 0u || saved_csp > words[base + CSP])
             return INVALID;
         uint stack = (words[base + CSP] - 1u) * 4u;
         if (!s_defined(base, stack) || !s_defined(base, stack + 1u) ||
