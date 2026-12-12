@@ -6388,14 +6388,14 @@ uint step_wave(uint w) {
                     uint slot = transfer * width + k;
                     uint index = first_word + k;
                     indices[lane][slot] = index;
+                    uint source = transfer != 0u ? second : b;
+                    bool equal_store = pure_store &&
+                        read_v(base, source + k, lane) == words[index];
                     if (dispatch_gds) {
                         if (has_gws_scope && !gws_scope_allows(gws_scope, params.gds_group - 1u,
                                                                index - (buffer_data + first)))
                             return CONFLICTING_WRITES;
                         if (draw_gds) {
-                            uint source = transfer != 0u ? second : b;
-                            bool equal_store = pure_store &&
-                                read_v(base, source + k, lane) == words[index];
                             uvec2 tracked = track_draw_gds(words[index + count * 2u],
                                 words[index + count * 3u], params.gds_group, access, reduction,
                                 equal_store);
@@ -6418,7 +6418,14 @@ uint step_wave(uint w) {
                         uint other_waves = waves_in_phase & ~wave_bit;
                         bool all_atomic = address_atomic && (waves_in_phase == 0u ||
                                                    (previous & GDS_ATOMIC_ONLY_IN_PHASE) != 0u);
-                        if (other_waves != 0u && !all_atomic &&
+                        uint old_class = draw_gds ?
+                            words[index + count * 3u] >> GDS_DRAW_GROUP_BITS : 0u;
+                        bool compatible_atomic = all_atomic &&
+                            (!draw_gds || (reduction != 0u && !pure_store && old_class == reduction));
+                        bool compatible_store = draw_gds && pure_store && equal_store &&
+                            old_class == GDS_DRAW_STORE_CLASS &&
+                            (words[index + count * 2u] & ~GDS_OWNER_MASK) == GDS_WRITE_ACCESS;
+                        if (other_waves != 0u && !compatible_atomic && !compatible_store &&
                             (writes || (previous & GDS_WRITTEN_IN_PHASE) != 0u))
                             return CONFLICTING_WRITES;
                         next_access[lane][slot] =
@@ -6426,7 +6433,6 @@ uint step_wave(uint w) {
                             (writes ? GDS_WRITTEN_IN_PHASE : 0u) |
                             (all_atomic ? GDS_ATOMIC_ONLY_IN_PHASE : 0u);
                     }
-                    uint source = transfer != 0u ? second : b;
                     if (narrow) {
                         if (store) {
                             values[lane][slot] = (read_v(base, source, lane) & component_mask) << shift;
@@ -7087,7 +7093,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 169u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 170u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
