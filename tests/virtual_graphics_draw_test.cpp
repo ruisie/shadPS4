@@ -777,6 +777,9 @@ static void CheckImageAtomicReductionTrace() {
     assert(add > DrawTraceExclusive);
     assert(add == DrawImageAtomicAccess(AtomicFunction::Sub, false, r32s, 4));
     assert(DrawImageAtomicAccess(AtomicFunction::Add, true, r32u, 4) == DrawTraceExclusive);
+    assert(DrawImageAtomicAccess(AtomicFunction::Swap, false, r32u, 4) == DrawTraceStore);
+    assert(DrawImageAtomicAccess(AtomicFunction::Swap, true, r32u, 4) == DrawTraceExclusive);
+    assert(DrawImageAtomicAccess(AtomicFunction::Swap, false, rgba8u, 4) == DrawTraceExclusive);
     assert(DrawImageAtomicAccess(AtomicFunction::Add, false, rgba8u, 4) == DrawTraceExclusive);
     assert(DrawImageAtomicAccess(AtomicFunction::Add, false, r32u, 5) == DrawTraceExclusive);
     for (bool raw_peer : {false, true}) {
@@ -1583,7 +1586,15 @@ static void CheckIdenticalBufferStores() {
     assert(run(write, av, Op::BufferWrite32, 4, 0x11223344u));
     assert(a[1] == 0x11223344u && b[0] == a[1]);
     assert(run(peer_write, bv, Op::BufferWrite32, 0, 0x11223344u));
+    // Non-returning exchange has the same overwrite semantics. A
+    // returning exchange cannot use the equal-value certificate.
+    assert(DrawTraceAtomicClass(AtomicFunction::Swap, 1, false) == DrawTraceStore);
+    assert(DrawTraceAtomicClass(AtomicFunction::Swap, 2, false) == DrawTraceStore);
+    assert(DrawTraceAtomicClass(AtomicFunction::Swap, 1, true) == DrawTraceExclusive);
+    assert(run(peer_write, bv, Op::BufferAtomic32, 0, 0x11223344u));
     const auto saved_a = a, saved_b = b;
+    assert(!run(peer_write, bv, Op::BufferAtomic32, 0, 0x11223345u));
+    assert(!run(peer_write, bv, Op::BufferAtomic32, 1u << 17, 0x11223344u));
     assert(!run(peer_write, bv, Op::BufferWrite32, 0, 0x11223345u));
     assert(!run(peer_write, bv, Op::BufferRead32, 0, 0));
     assert(a == saved_a && b == saved_b);
