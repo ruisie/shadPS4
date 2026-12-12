@@ -71,8 +71,9 @@ struct VirtualComputeCache {
 };
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
-    // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
-    // is encountered and implemented in the recompiler.
+    // Draws that export ViewportIndex are routed through virtual graphics before
+    // native push data is built.  Native clip-space conversion therefore only
+    // needs the fixed viewport-zero transform represented by PushData.
     Shader::PushData push_data{};
     push_data.xoffset = regs.viewport_control.xoffset_enable ? regs.viewports[0].xoffset : 0.f;
     push_data.xscale = regs.viewport_control.xscale_enable ? regs.viewports[0].xscale : 1.f;
@@ -7065,16 +7066,21 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::Resolve() {
+    const auto& regs = liverpool->regs;
+    if (!regs.color_buffers[0] || !regs.color_buffers[1]) {
+        LOG_WARNING(Render_Vulkan,
+                    "Ignoring resolve without both MRT0 source and MRT1 destination");
+        return;
+    }
     const auto& mrt0_hint = liverpool->last_cb_extent[0];
     const auto& mrt1_hint = liverpool->last_cb_extent[1];
-    VideoCore::TextureCache::ImageDesc mrt0_desc{liverpool->regs.color_buffers[0], mrt0_hint};
-    VideoCore::TextureCache::ImageDesc mrt1_desc{liverpool->regs.color_buffers[1], mrt1_hint};
+    VideoCore::TextureCache::ImageDesc mrt0_desc{regs.color_buffers[0], mrt0_hint};
+    VideoCore::TextureCache::ImageDesc mrt1_desc{regs.color_buffers[1], mrt1_hint};
     auto& mrt0_image = texture_cache.GetImage(texture_cache.FindImage(mrt0_desc, true));
     auto& mrt1_image = texture_cache.GetImage(texture_cache.FindImage(mrt1_desc, true));
 
     ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
-                                 liverpool->regs.color_buffers[0].Address(),
-                                 liverpool->regs.color_buffers[1].Address()));
+                                 regs.color_buffers[0].Address(), regs.color_buffers[1].Address()));
     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
                          mrt1_desc.view_info.range);
     ScopeMarkerEnd();
