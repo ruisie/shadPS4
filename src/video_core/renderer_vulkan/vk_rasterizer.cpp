@@ -4017,6 +4017,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             for (const auto& binding : prologue->images) {
                 if (!binding.written || find_stage_image(binding.descriptor) != written_images.end())
                     continue;
+                if (AmdGpu::IsFmask(std::bit_cast<AmdGpu::Image>(binding.descriptor).GetDataFmt()))
+                    return false;
                 u32 slots = 0;
                 for (const auto& alias : prologue->images) {
                     if (alias.descriptor == binding.descriptor)
