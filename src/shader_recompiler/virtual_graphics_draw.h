@@ -2164,6 +2164,101 @@ struct DrawPrivateStageGroup {
     }
 };
 
+// Common packed execution protocol for Vulkan and differential tests.
+// The callbacks only submit a slice and report a resource fault. All
+// checkpoint validation, aggregate bounds and publication are shared.
+template <typename ExecuteSlice, typename CaptureFault>
+bool ExecutePackedPrivateStageBatch(
+    std::span<const DrawPrivateStageGroup> groups,
+    std::span<const Virtual::Instruction> code, Word budget,
+    std::uint64_t max_slice_bytes, std::uint64_t max_checkpoint_bytes,
+    ExecuteSlice&& execute, CaptureFault&& capture_fault,
+    Word quantum = DrawWaveSchedule::DefaultSlice) {
+    using namespace Virtual;
+    if (groups.empty() || groups.size() > DrawWaveSchedule::MaxGroups ||
+        code.empty() || code.size() > std::numeric_limits<Word>::max())
+        return false;
+    auto schedule = DrawWaveSchedule::Create(static_cast<Word>(groups.size()), budget, quantum);
+    const auto program = Gpu::PackProgram(code);
+    if (!schedule || program.empty())
+        return false;
+    struct Checkpoint {
+        Word invocations{}, lds_words{};
+        std::size_t group_words{};
+        std::vector<Word> state;
+    };
+    std::vector<Checkpoint> checkpoints;
+    checkpoints.reserve(groups.size());
+    for (const auto& group : groups) {
+        if (!group.Valid())
+            return false;
+        const auto& resources = group.resources;
+        const Word invocations = group.state->InvocationCount();
+        const Word lds_words = static_cast<Word>(group.state->LdsWords());
+        const Word group_words = Gpu::GroupWords(invocations, lds_words);
+        const auto words = std::uint64_t{group_words} + resources.storage.size() +
+                           resources.bindings.size() * Gpu::RawBufferHeader;
+        const auto bytes = words * sizeof(Word);
+        const auto output_bytes = std::uint64_t{group.output.size()} * sizeof(Word);
+        if (!group_words || bytes > max_slice_bytes || bytes > max_checkpoint_bytes ||
+            output_bytes > max_checkpoint_bytes - bytes)
+            return false;
+        max_checkpoint_bytes -= bytes + output_bytes;
+        auto state = Gpu::PackWorkgroup(invocations, *group.state, Status::Advanced);
+        if (state.size() != group_words ||
+            (!resources.bindings.empty() &&
+             !Gpu::AppendRawBuffers(state, resources.bindings, resources.storage)))
+            return false;
+        checkpoints.push_back({invocations, lds_words, group_words, std::move(state)});
+    }
+    const auto result = schedule->Run([&](auto slice) {
+        auto& checkpoint = checkpoints[slice.group];
+        const auto& resources = groups[slice.group].resources;
+        const Gpu::Dispatch dispatch{
+            Gpu::AbiVersion, 1, checkpoint.invocations, checkpoint.lds_words,
+            static_cast<Word>(code.size()), slice.budget,
+            static_cast<Word>(resources.storage.size()), 0,
+            static_cast<Word>(resources.bindings.size()), 0,
+            resources.capture_context.has_value()};
+        const auto headers = std::span{checkpoint.state}.subspan(
+            checkpoint.group_words, resources.bindings.size() * Gpu::RawBufferHeader);
+        const std::vector<Word> expected_headers(headers.begin(), headers.end());
+        if (!execute(dispatch, std::span<const Word>{program}, std::span<Word>{checkpoint.state}) ||
+            checkpoint.state[0] > static_cast<Word>(Status::ResourceUnavailable) ||
+            !std::ranges::equal(headers, expected_headers))
+            return Status::InvalidProgram;
+        const auto status = static_cast<Status>(checkpoint.state[0]);
+        if (status == Status::ResourceUnavailable && resources.capture_context) {
+            const auto packed = std::span{checkpoint.state}.first(checkpoint.group_words);
+            capture_fault(*resources.capture_context, code,
+                          Gpu::ResourceFaultWave(packed, checkpoint.invocations));
+        }
+        return status;
+    });
+    if (result != Status::Halted)
+        return false;
+    std::vector<std::vector<Word>> outputs;
+    outputs.reserve(groups.size());
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto& resources = groups[i].resources;
+        outputs.emplace_back(groups[i].output.size());
+        if (!resources.AcceptOutput(std::span{checkpoints[i].state}.last(resources.storage.size()),
+                                    outputs.back()))
+            return false;
+    }
+    // No external output or checkpoint is changed until every group
+    // and every private backing has passed validation.
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        std::ranges::copy(outputs[i], groups[i].output.begin());
+        if (groups[i].checkpoint) {
+            auto& checkpoint = checkpoints[i];
+            checkpoint.state.resize(checkpoint.group_words);
+            *groups[i].checkpoint = std::move(checkpoint.state);
+        }
+    }
+    return true;
+}
+
 struct CpuDrawBackend {
     std::optional<std::vector<Word>> Execute(WorkgroupState& state,
                                              std::span<const Virtual::Instruction> code,
