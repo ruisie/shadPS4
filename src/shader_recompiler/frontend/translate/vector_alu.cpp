@@ -254,6 +254,8 @@ bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
 void Translator::EmitVectorAlu(const GcnInst& inst) {
     const auto& src = inst.src[0];
     if (src.sdwa) {
+        if (const auto cmp = DecodeFloat16Compare(inst.opcode))
+            return EmitFloat16Compare(inst, *cmp);
         if (const auto cmp = DecodeFloatCompare(inst.opcode);
             cmp && !cmp->wide && inst.encoding == InstEncoding::VOPC && ValidSdwaFloat(src) &&
             ValidSdwaFloat(inst.src[1]) && ValidSdwaCompareDest(inst.dst[1]))
@@ -1810,12 +1812,33 @@ void Translator::EmitFloat16Compare(const GcnInst& inst, u32 predicate) {
     const auto is_register = [](const InstOperand& src) {
         return src.field == OperandField::ScalarGPR || src.field == OperandField::VectorGPR;
     };
-    if (inst.encoding != InstEncoding::VOPC || !is_register(inst.src[0]) ||
-        !is_register(inst.src[1]) || inst.dst[1].field != OperandField::VccLo)
+    const bool sdwa = inst.src[0].sdwa;
+    const auto valid_sdwa_source = [](const InstOperand& src) {
+        return ValidSdwaRegister(src) && !src.input_modifier.sext && IsSdwaWord(src.sdwa_sel);
+    };
+    const bool valid_operands =
+        sdwa ? valid_sdwa_source(inst.src[0]) && valid_sdwa_source(inst.src[1]) &&
+                   ValidSdwaCompareDest(inst.dst[1])
+             : is_register(inst.src[0]) && is_register(inst.src[1]) &&
+                   inst.dst[1].field == OperandField::VccLo;
+    if (inst.encoding != InstEncoding::VOPC || !valid_operands) {
+        info.requires_virtual_execution |= sdwa;
         return LogMissingOpcode(inst);
+    }
 
     const auto input = [&](const InstOperand& src) -> IR::F32 {
-        IR::U32 bits = GetSrc(src);
+        IR::U32 bits;
+        if (sdwa) {
+            auto unmodified = src;
+            unmodified.input_modifier = {};
+            bits = ReadSdwaInteger(unmodified);
+            if (src.input_modifier.abs)
+                bits = ir.BitwiseAnd(bits, ir.Imm32(0x7fffu));
+            if (src.input_modifier.neg)
+                bits = ir.BitwiseXor(bits, ir.Imm32(0x8000u));
+        } else {
+            bits = GetSrc(src);
+        }
         if (!(static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) & 1u)) {
             const auto exponent = ir.BitwiseAnd(bits, ir.Imm32(0x7c00u));
             const auto zero = ir.IEqual(exponent, ir.Imm32(0u));

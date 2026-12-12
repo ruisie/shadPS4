@@ -30,6 +30,8 @@ constexpr unsigned InterpComponents = 32 * 4;
 constexpr Word ExportDoneBit = 1;
 constexpr Word ExportValidMaskBit = 2;
 constexpr Word SdwaCompareFlag = 1u << 8;
+constexpr Word Float16CompareSrc0High = 1u << 4;
+constexpr Word Float16CompareSrc1High = 1u << 5;
 constexpr Word DppCompareFlag = 1u << 9;
 constexpr Word DppCompareControlMask = 511u;
 constexpr Word DppCompareModifiersShift = 10u;
@@ -2239,8 +2241,10 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         const Word dpp_control = selectors & DppCompareControlMask;
         const Word compare_modifiers = dpp_compare ? selectors >> DppCompareModifiersShift
                                                    : selectors;
+        const Word fp_compare_controls =
+            15u | (fp16_compare ? Float16CompareSrc0High | Float16CompareSrc1High : 0u);
         const bool invalid_selectors =
-            fp_compare ? fp16_compare || (!dpp_compare && (selectors & ~15u) != SdwaCompareFlag)
+            fp_compare ? (selectors & ~fp_compare_controls) != SdwaCompareFlag
                        : dpp_compare ? false : i.op != Op::VectorCompare || (selectors >> 8) != 1u ||
                              (selectors & 7u) > 6 || ((selectors >> 3) & 7u) > 6;
         if ((static_cast<Word>(i.imm) & ~(fp16_compare ? Float16CompareFlag : 0u)) >=
@@ -2348,9 +2352,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
         if (fp_compare) {
             Mask predicate = 0;
             const Word mode = (i.imm >> 12) & 15u;
-            const auto input = [&](Word bits, Word modifier) {
-                return fp16_compare ? Float16::ToFloatBits(Float16::Flush(bits & 65535u, mode & 4u))
-                                    : Float32::FlushInput(ModifierInput(bits, modifier), mode);
+            const auto input = [&](Word bits, Word modifier, Word high_flag) {
+                if (fp16_compare) {
+                    const Word shift = (selectors & high_flag) ? 16u : 0u;
+                    return ModifierInput(
+                        Float16::ToFloatBits(Float16::Flush((bits >> shift) & 65535u, mode & 4u)),
+                        modifier);
+                }
+                return Float32::FlushInput(ModifierInput(bits, modifier), mode);
             };
             for (Word lane = 0; lane < Width; ++lane) {
                 if (!(active & LaneBit(lane)))
@@ -2358,8 +2367,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
                 const auto lhs = compare_lhs(lane);
                 if (!lhs)
                     return Status::UndefinedInput;
-                const Word a = input(*lhs, compare_modifiers & 3u);
-                const Word b = input(read(kb, i.b, lane), (compare_modifiers >> 2) & 3u);
+                const Word a = input(*lhs, compare_modifiers & 3u, Float16CompareSrc0High);
+                const Word b = input(read(kb, i.b, lane), (compare_modifiers >> 2) & 3u,
+                                     Float16CompareSrc1High);
                 const auto nan = [](Word x) { return (x & 0x7fffffffu) > 0x7f800000u; };
                 Word relation;
                 if (nan(a) || nan(b))

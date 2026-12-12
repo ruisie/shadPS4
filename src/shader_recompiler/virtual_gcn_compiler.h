@@ -782,17 +782,71 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.code.push_back(op);
             continue;
         }
-        if (const auto predicate = Gcn::DecodeFloat16Compare(inst.opcode); predicate) {
-            const bool registers = (Scalar(a) || Vector(a)) && (Scalar(b) || Vector(b));
-            if (inst.encoding != Gcn::InstEncoding::VOPC || !fp64_mode || *fp64_mode > 15 ||
-                !registers || inst.dst[1].field != F::VccLo)
-                return bad();
-            const auto lhs = Scalar(a) ? OperandKind::Scalar : OperandKind::Vector;
-            const auto rhs = Scalar(b) ? OperandKind::Scalar : OperandKind::Vector;
-            const Mask control = CompareControl(*predicate, false, false, lhs, rhs) |
-                                 (Mask{*fp64_mode} << 12) | Float16CompareFlag;
-            result.code.push_back({Op::FloatCompare, 0, a.code, b.code, control});
-            continue;
+        const auto half_predicate = Gcn::DecodeFloat16Compare(inst.opcode);
+        const auto compare = Gcn::DecodeFloatCompare(inst.opcode);
+        if (half_predicate || (compare && !compare->wide && a.sdwa)) {
+            const bool half = half_predicate.has_value();
+            if (inst.encoding == Gcn::InstEncoding::VOPC) {
+                const auto mode = half ? fp64_mode : fp32_mode;
+                const auto is_sdwa_word = [](Gcn::SdwaSelector selector) {
+                    return selector == Gcn::SdwaSelector::Word0 ||
+                           selector == Gcn::SdwaSelector::Word1;
+                };
+                const auto valid_sdwa_register = [](const Gcn::InstOperand& operand) {
+                    return (operand.field == F::ScalarGPR || operand.field == F::VectorGPR) &&
+                           operand.sdwa_sel < Gcn::SdwaSelector::Invalid &&
+                           !operand.input_modifier.neg_hi;
+                };
+                const auto valid_selection = [&](Gcn::SdwaSelector selector) {
+                    return half ? is_sdwa_word(selector) :
+                                   selector == Gcn::SdwaSelector::Dword;
+                };
+                const auto mask_dst = inst.dst[1];
+                const bool sdwa = a.sdwa;
+                const bool valid_operands =
+                    sdwa ? valid_selection(a.sdwa_sel) && valid_selection(b.sdwa_sel) &&
+                               !a.input_modifier.sext && !b.input_modifier.sext &&
+                               valid_sdwa_register(a) && valid_sdwa_register(b) &&
+                               (mask_dst.field == F::VccLo || Pair(mask_dst))
+                         : (half ? ((Scalar(a) || Vector(a)) && (Scalar(b) || Vector(b)) &&
+                                   mask_dst.field == F::VccLo)
+                                 : false);
+                if (!mode || *mode > 15 || !valid_operands)
+                    return bad();
+                auto x = a, y = b;
+                const Word mod0 = TakeFloatSignModifier(x);
+                const Word mod1 = TakeFloatSignModifier(y);
+                if (sdwa) {
+                    x.sdwa = false;
+                    y.sdwa = false;
+                    x.sdwa_sel = Gcn::SdwaSelector::Invalid;
+                    y.sdwa_sel = Gcn::SdwaSelector::Invalid;
+                    x.input_modifier.sext = false;
+                    y.input_modifier.sext = false;
+                }
+                const auto lhs = EncodeOperand(x, true), rhs = EncodeOperand(y, true);
+                if (!lhs || !rhs || (half && (!(Scalar(x) || Vector(x)) ||
+                                              !(Scalar(y) || Vector(y)))))
+                    return bad();
+                const Word mask_register = mask_dst.field == F::VccLo ? 0u : mask_dst.code + 1;
+                const Word predicate = half ? *half_predicate : compare->predicate;
+                const bool update_exec = !half && compare->update_exec;
+                const Word selections =
+                    half && a.sdwa && a.sdwa_sel == Gcn::SdwaSelector::Word1
+                        ? Float16CompareSrc0High : 0u;
+                const Word selections_rhs =
+                    half && b.sdwa && b.sdwa_sel == Gcn::SdwaSelector::Word1
+                        ? Float16CompareSrc1High : 0u;
+                const Mask control = CompareControl(predicate, false, update_exec,
+                                                    lhs->kind, rhs->kind) |
+                                     (Mask{*mode} << 12) |
+                                     (half ? Float16CompareFlag : 0u) |
+                                     (Mask{SdwaCompareFlag | mod0 | (mod1 << 2) |
+                                           selections | selections_rhs} << 32);
+                result.code.push_back({Op::FloatCompare, mask_register, lhs->value, rhs->value,
+                                       control});
+                continue;
+            }
         }
         if (const auto compare = Gcn::DecodeFloatCompare(inst.opcode); compare) {
             const bool extended = inst.encoding == Gcn::InstEncoding::VOP3;

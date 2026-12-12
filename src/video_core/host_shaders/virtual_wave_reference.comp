@@ -2599,6 +2599,8 @@ uint sdwa_read(uint value, uint sel, bool sext);
 uint fp16_flush(uint value, bool keep_denormals);
 uint modifier_input(uint x, uint m);
 const uint FLOAT16_COMPARE = 1u << 16u;
+const uint FLOAT16_COMPARE_SRC0_HIGH = 1u << 4u;
+const uint FLOAT16_COMPARE_SRC1_HIGH = 1u << 5u;
 const uint DPP_COMPARE = 1u << 9u;
 const uint DPP_COMPARE_CONTROL_MASK = 511u;
 const uint DPP_COMPARE_MODIFIERS_SHIFT = 10u;
@@ -2617,8 +2619,9 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool sdwa_compare = imm.y != 0u && op != FLOAT_ALU && !dpp_compare;
     uint dpp_control = imm.y & DPP_COMPARE_CONTROL_MASK;
     uint compare_modifiers = dpp_compare ? imm.y >> DPP_COMPARE_MODIFIERS_SHIFT : imm.y;
-    bool invalid_selectors = fp_compare ? fp16_compare ||
-                            (!dpp_compare && (imm.y & ~15u) != 256u)
+    uint fp_compare_controls = 15u | (fp16_compare ?
+        FLOAT16_COMPARE_SRC0_HIGH | FLOAT16_COMPARE_SRC1_HIGH : 0u);
+    bool invalid_selectors = fp_compare ? (imm.y & ~fp_compare_controls) != 256u
                             : dpp_compare ? false : op != V_COMPARE || (imm.y >> 8u) != 1u || (imm.y & 7u) > 6u ||
                                   ((imm.y >> 3u) & 7u) > 6u;
     if ((imm.x & ~(fp16_compare ? FLOAT16_COMPARE : 0u)) >= (floating ? 65536u : 4096u) ||
@@ -2675,8 +2678,12 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
             }
             uint y = read_operand(base, kb, b, lane, mask);
             if (fp16_compare) {
-                x = fp16_to_fp32(fp16_flush(x & 65535u, (mode & 4u) != 0u));
-                y = fp16_to_fp32(fp16_flush(y & 65535u, (mode & 4u) != 0u));
+                uint shift_x = (imm.y & FLOAT16_COMPARE_SRC0_HIGH) != 0u ? 16u : 0u;
+                uint shift_y = (imm.y & FLOAT16_COMPARE_SRC1_HIGH) != 0u ? 16u : 0u;
+                x = fp16_to_fp32(fp16_flush((x >> shift_x) & 65535u, (mode & 4u) != 0u));
+                y = fp16_to_fp32(fp16_flush((y >> shift_y) & 65535u, (mode & 4u) != 0u));
+                x = modifier_input(x, imm.y & 3u);
+                y = modifier_input(y, (imm.y >> 2u) & 3u);
             } else {
                 x = fp_flush(modifier_input(x, compare_modifiers & 3u), mode);
                 y = fp_flush(modifier_input(y, (compare_modifiers >> 2u) & 3u), mode);

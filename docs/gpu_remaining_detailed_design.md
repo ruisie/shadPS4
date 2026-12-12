@@ -559,7 +559,10 @@ full-dword selectors, source ABS/NEG and the stage FP32 mode. FP32
 sub-dword selectors, output modifiers, flag-writing forms and unknown
 encodings still reject. A compiled DPP or SDWA operation can select normal
 virtual Compute on hosts without the native Wave64 and int64-atomic path,
-subject to the existing dispatch admission and resource checks.
+subject to the existing dispatch admission and resource checks. FP16 VOPC forms
+additionally accept SDWA word0/word1 selection, source ABS/NEG, and VCC or
+SGPR-pair predicates; both execution paths select the half before denorm
+handling and preserve the logical Wave64 mask.
 See [AMD's GCN SDWA instruction format](https://gpuopen.com/download/GDC2017-Advanced-Shader-Programming-On-GCN.pdf#page=66).
 
 Native translation can eliminate the DPP permutation in a plain V_MOV_B32
