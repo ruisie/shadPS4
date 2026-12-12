@@ -7098,6 +7098,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
+            // The host copy also makes a destination FMASK range directly
+            // readable by the virtual replay path.
+            texture_cache.RecordFmaskFill(dst, num_bytes);
             return;
         }
     }

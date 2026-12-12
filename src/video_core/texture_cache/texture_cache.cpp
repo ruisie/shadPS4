@@ -225,6 +225,17 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+    // A GPU write can modify a metadata surface without going through the
+    // render-target registration path.  Forget any raw FMASK prefix that
+    // overlaps the write before invalidating the corresponding image pages.
+    if (max_size) {
+        const VAddr end = address + max_size;
+        for (auto& [base, storage] : fmask_storage) {
+            const VAddr storage_end = base + std::max<u64>(1, storage.size);
+            if (address < storage_end && base < end)
+                storage.raw_prefix = 0;
+        }
+    }
     // Mark the image at the written address, then follow images stored right after it
     // (e.g. the chroma planes after a luma plane).
     const VAddr end = address + max_size;
@@ -253,9 +264,13 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+    const VAddr end = cpu_addr + size;
     for (auto it = fmask_storage.begin(); it != fmask_storage.end();) {
-        if (it->first >= cpu_addr &&
-            it->first + std::max<u64>(1, it->second.size) <= cpu_addr + size) {
+        const VAddr storage_end = it->first + std::max<u64>(1, it->second.size);
+        // A partially unmapped metadata surface is no longer a trustworthy
+        // source for a virtual read either.  Drop the complete record instead
+        // of retaining a prefix that may point into unmapped pages.
+        if (size && it->first < end && cpu_addr < storage_end) {
             fmask_storage.erase(it++);
         } else {
             ++it;
