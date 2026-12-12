@@ -1650,8 +1650,11 @@ private:
     static Status StepGeometry(WaveState& wave, const Instruction& inst,
                                std::span<RawBufferView> resources) {
         const bool emit = inst.op == Op::GeometryEmit;
+        const bool halt = emit && (inst.imm & GeometryEmitHalt) != 0;
+        const Word mode = static_cast<Word>(inst.imm & 3u);
         if (inst.b > ScalarRegisters - 4 || inst.b % 4 ||
-            (emit ? (inst.imm < 1 || inst.imm > 3 || inst.a || inst.dst)
+            (emit ? ((inst.imm & ~Word{GeometryEmitHalt | 3u}) != 0 || mode < 1 || mode > 3 ||
+                      inst.a || inst.dst)
                   : (inst.dst >= VectorRegisters || inst.a >= VectorRegisters)))
             return Status::InvalidProgram;
         const auto binding = std::ranges::find_if(resources, [&](const auto& r) {
@@ -1699,7 +1702,7 @@ private:
                 }
             }
         } else {
-            const bool vertex = (inst.imm & 2u) != 0, cut = (inst.imm & 1u) != 0;
+            const bool vertex = (mode & 2u) != 0, cut = (mode & 1u) != 0;
             const Word stride = 1 + components;
             if (!capacity || capacity > 256 ||
                 data.size() != 2 + lanes + Mask{lanes} * capacity * stride)
@@ -1746,6 +1749,10 @@ private:
             }
         }
         ++wave.pc;
+        if (halt) {
+            wave.halted = true;
+            return Status::Halted;
+        }
         return Status::Advanced;
     }
 

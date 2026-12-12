@@ -1138,6 +1138,7 @@ inline constexpr Word ImageQueryLod = 1u << 25;
 inline constexpr Word ImagePacked = 1u << 26;
 inline constexpr Word ImagePackedSigned = 1u << 27;
 inline constexpr Word ImageCoarseGradients = 1u << 28;
+inline constexpr Word GeometryEmitHalt = 1u << 8;
 
 struct Instruction {
     Op op;
@@ -1180,7 +1181,6 @@ constexpr bool IsVectorInstruction(const Instruction& inst) {
     case Op::ImageLoad2D:
     case Op::TessFactorStore:
     case Op::GeometryRead:
-    case Op::GeometryEmit:
     case Op::ImageStore2D:
     case Op::ImageAtomic2D:
     case Op::PatchMemoryTransfer:

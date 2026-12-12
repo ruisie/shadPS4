@@ -1013,17 +1013,21 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::SetKill, 0, 0, 0,
                   static_cast<Word>(inst.control.sopp.simm & 1u)};
             break;
-        case Opcode::S_SENDMSG: {
+        case Opcode::S_SENDMSG:
+        case Opcode::S_SENDMSGHALT: {
             if (!geometry_stream || *geometry_stream > ScalarRegisters - 4 || *geometry_stream % 4)
                 return bad();
             const Word msg = inst.control.sopp.simm;
             const Word mode = (msg >> 4) & 3u;
+            const bool halt = inst.opcode == Opcode::S_SENDMSGHALT;
             if (msg & ~63u)
                 return bad();
-            if (msg == 3 || (msg == 2 && mode == 0))
-                op.op = Op::Nop;
+            if (msg == 3 || (msg == 2 && mode == 0)) {
+                op = halt ? Instruction{Op::SetHalt, 0, 0, 0, 1} : Instruction{Op::Nop};
+            }
             else if ((msg & 15u) == 2 && mode)
-                op = {Op::GeometryEmit, 0, 0, *geometry_stream, mode};
+                op = {Op::GeometryEmit, 0, 0, *geometry_stream,
+                      mode | (halt ? GeometryEmitHalt : 0u)};
             else
                 return bad();
             break;

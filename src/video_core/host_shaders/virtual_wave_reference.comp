@@ -138,6 +138,7 @@ const uint IMAGE_QUERY_LOD = 1u << 25u;
 const uint IMAGE_PACKED = 1u << 26u;
 const uint IMAGE_PACKED_SIGNED = 1u << 27u;
 const uint IMAGE_COARSE_GRADIENTS = 1u << 28u;
+const uint GEOMETRY_EMIT_HALT = 1u << 8u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -192,7 +193,7 @@ bool is_vector_op(uint op, uint dst, uint imm) {
     case LDS_TRANSFER: case LDS_SOURCE2: case LDS_WIDE: case SWIZZLE:
     case BUFFER_READ: case BUFFER_WRITE: case BUFFER_ATOMIC: case BUFFER_ATOMIC64:
     case FLOAT_COMPARE: case FLOAT_FMA: case INTERPOLATE: case VECTOR_TERNARY:
-    case IMAGE_LOAD_2D: case TESS_FACTOR_STORE: case GEOMETRY_READ: case GEOMETRY_EMIT:
+    case IMAGE_LOAD_2D: case TESS_FACTOR_STORE: case GEOMETRY_READ:
     case IMAGE_STORE_2D: case IMAGE_ATOMIC_2D: case PATCH_MEMORY_TRANSFER:
     case FLOAT64_COMPARE: case FLOAT64_ALU: case FLOAT64_CONVERT: case FLOAT64_FMA:
     case DPP_ALU: case SDWA_ALU: case FLOAT64_DIVIDE: case INT64_COMPARE:
@@ -6061,8 +6062,11 @@ uint step_wave(uint w) {
     case GEOMETRY_READ:
     case GEOMETRY_EMIT: {
         bool emit=op==GEOMETRY_EMIT;
+        bool halt=emit&&(imm.x&GEOMETRY_EMIT_HALT)!=0u;
+        uint mode=imm.x&3u;
         if(wave_count!=1u||b>124u||(b&3u)!=0u||imm.y!=0u||
-           (emit?(imm.x<1u||imm.x>3u||a!=0u||dst!=0u):(dst>=256u||a>=256u)))return INVALID;
+           (emit?((imm.x&~(GEOMETRY_EMIT_HALT|3u))!=0u||mode<1u||mode>3u||a!=0u||dst!=0u)
+                :(dst>=256u||a>=256u)))return INVALID;
         uint binding=0xffffffffu;
         for(uint r=0u;r<buffer_count;++r) {
             uint at=buffer_base+r*7u;
@@ -6094,7 +6098,7 @@ uint step_wave(uint w) {
                 write_v(base,dst,lane,words[start+2u+(lane*3u+vertex)*components+component]);
             }
         } else {
-            bool vertex=(imm.x&2u)!=0u,cut=(imm.x&1u)!=0u;
+            bool vertex=(mode&2u)!=0u,cut=(mode&1u)!=0u;
             uint stride=1u+components;
             if(capacity==0u||capacity>256u||size!=2u+lanes+lanes*capacity*stride)return MEMORY_FAULT;
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
@@ -6127,6 +6131,7 @@ uint step_wave(uint w) {
                 if(cut&&count!=0u)words[slot+(count-1u)*stride]=1u;
             }
         }
+        if (halt) words[base + DONE] = 1u;
         break;
     }
     case PATCH_MEMORY_TRANSFER: {
@@ -7262,7 +7267,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 176u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 177u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
