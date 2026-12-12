@@ -416,13 +416,13 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
 
 // Source-two forms read another LDS location, not a data VGPR. Native
 // lowering is admitted only after both byte ranges and cross-invocation
-// ownership are proven by ValidateLdsAccesses. The alternate address-derived
-// displacement form remains on the unsupported path.
+// ownership are proven by ValidateLdsAccesses. Packed source-two addresses
+// carry the destination byte address and signed displacement in one VGPR.
 void Translator::DS_SOURCE2(const GcnInst& inst, AtomicOp op, u32 bit_size) {
     const auto& ds = inst.control.ds;
     const auto& addr = inst.src[0];
     const bool wide = bit_size == 64;
-    if (info.hw_stage != HwStage::Compute || ds.gds || (ds.offset1 & 128u) ||
+    if (info.hw_stage != HwStage::Compute || ds.gds ||
         addr.field != OperandField::VectorGPR ||
         addr.code >= runtime_info.props.num_allocated_vgprs ||
         (wide && (!profile.support_int64 || !profile.supports_shared_int64_atomics))) {
@@ -430,11 +430,19 @@ void Translator::DS_SOURCE2(const GcnInst& inst, AtomicOp op, u32 bit_size) {
     }
 
     const u32 encoded = (u32(ds.offset1) << 8u) | u32(ds.offset0);
-    const s32 displacement = (s32(encoded & 0x3fffu) - s32(encoded & 0x4000u)) * 4;
-    const IR::U32 address = ir.GetVectorReg(IR::VectorReg(addr.code));
-    lds_accesses.push_back({address.TryInst(), inst.opcode, pc >= inst.length ? pc - inst.length : 0,
-                            0, bit_size / 8, true, displacement});
-    const IR::U32 source = ir.IAdd(address, ir.Imm32(static_cast<u32>(displacement)));
+    const bool packed = (encoded & 0x8000u) != 0;
+    const s32 displacement = packed ? 0 : (s32(encoded & 0x3fffu) - s32(encoded & 0x4000u)) * 4;
+    const IR::U32 raw = ir.GetVectorReg(IR::VectorReg(addr.code));
+    lds_accesses.push_back({raw.TryInst(), inst.opcode, pc >= inst.length ? pc - inst.length : 0,
+                            0, bit_size / 8, true, displacement, packed});
+    IR::U32 address = raw;
+    IR::U32 relative = ir.Imm32(static_cast<u32>(displacement));
+    if (packed) {
+        address = ir.BitwiseAnd(raw, ir.Imm32(0x1ffffu));
+        relative = ir.ShiftLeftLogical(ir.ShiftRightArithmetic(raw, ir.Imm32(17u)),
+                                       ir.Imm32(2u));
+    }
+    const IR::U32 source = ir.IAdd(address, relative);
 
     // Read the entire source value before the destination is modified. Do not
     // split the 64-bit atomic into two independent 32-bit operations.
@@ -1190,12 +1198,29 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
                 if (!address || !m0 || (*m0 > 0xffffu && *m0 != 0xffffffffu)) {
                     return reject(access);
                 }
+                const u32 limit = *m0 == 0xffffffffu ? cs.shared_memory_size
+                                                     : std::min(cs.shared_memory_size, *m0);
+                if (access.source2_packed) {
+                    const auto target = EnumerateLdsAddress(dims, [&](u32 x, u32 y, u32 z) {
+                        return address->At(x, y, z, dims) & 0x1ffffu;
+                    });
+                    const auto source = EnumerateLdsAddress(
+                        dims, [&](u32 x, u32 y, u32 z) -> std::optional<u32> {
+                            const u32 raw = address->At(x, y, z, dims);
+                            const s32 displacement = (std::bit_cast<s32>(raw) >> 17) * 4;
+                            const s32 other = static_cast<s32>(raw & 0x1ffffu) + displacement;
+                            return other >= 0 ? std::optional<u32>{static_cast<u32>(other)}
+                                              : std::nullopt;
+                        });
+                    if (!target || !source ||
+                        !ProveSource2Access(*target, *source, dims, access.size, limit))
+                        reject(access);
+                    return;
+                }
                 const auto effective =
                     AddAddress(*address, LdsAddress{.base = access.offset}, dims);
                 const u32 alignment = access.source2_displacement ? access.size :
                                       access.size < 4 ? access.size : 16;
-                const u32 limit = *m0 == 0xffffffffu ? cs.shared_memory_size
-                                                     : std::min(cs.shared_memory_size, *m0);
                 if (!effective || !effective->Aligned(alignment)) {
                     return reject(access);
                 }

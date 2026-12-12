@@ -425,6 +425,7 @@ private:
         bool store;
         // Relative LDS source-two has two addresses evaluated from one VGPR.
         std::optional<s32> source2_displacement{};
+        bool source2_packed{};
     };
 
 private:
