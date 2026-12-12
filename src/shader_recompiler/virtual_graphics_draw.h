@@ -260,7 +260,10 @@ public:
         return true;
     }
 
-    std::optional<AccessHistory> PrepareTrace(std::span<const Word> trace) const {
+    // A nonzero group identifies a resumable, single-wave participant.
+    // Group zero preserves the original independent-invocation contract.
+    std::optional<AccessHistory> PrepareTrace(std::span<const Word> trace,
+                                               Word group = 0) const {
         using namespace Virtual;
         if (!sealed || trace.size() != DrawTraceWords || trace[0] > DrawTraceCapacity)
             return std::nullopt;
@@ -298,24 +301,44 @@ public:
         }
         for (const auto& [word, access] : local) {
             const auto previous = access_history.find(word);
-            if (previous != access_history.end() && !Compatible(previous->second, access))
-                return std::nullopt;
+            if (previous == access_history.end())
+                continue;
+            for (Word byte = 0; byte < 4; ++byte) {
+                const Word a = ByteAccess(previous->second, byte);
+                const Word b = ByteAccess(access, byte);
+                if (a && b && !OwnedBy(word, byte, group) &&
+                    (a != b || a == Virtual::DrawTraceExclusive))
+                    return std::nullopt;
+            }
         }
         return local;
     }
 
-    void CommitTrace(const AccessHistory& local) const {
+    void CommitTrace(const AccessHistory& local, Word group = 0) const {
         for (const auto& [word, access] : local) {
-            auto [entry, inserted] = access_history.try_emplace(word, access);
-            if (!inserted)
-                entry->second = MergeWord(entry->second, access);
+            auto [entry, inserted] = access_history.try_emplace(word, 0);
+            if (group || access_owners.contains(word)) {
+                auto& owners = access_owners[word];
+                for (Word byte = 0; byte < 4; ++byte) {
+                    if (!ByteAccess(access, byte))
+                        continue;
+                    // Once distinct participants have touched a byte,
+                    // ownership stays shared until a certified reset.
+                    if (!ByteAccess(entry->second, byte))
+                        owners[byte] = group;
+                    else if (owners[byte] != group)
+                        owners[byte] = 0;
+                }
+            }
+            entry->second = MergeWord(entry->second, access);
         }
     }
 
     // Verify the claimed write footprint against the actual private
     // snapshot delta before any history or peer snapshot is updated.
     bool CoversChanges(Address address, std::span<const Word> before,
-                       std::span<const Word> after, const AccessHistory& local) const {
+                       std::span<const Word> after, const AccessHistory& local,
+                       Word group = 0) const {
         if (before.size() != after.size() || !CanPublish(address, before))
             return false;
         for (std::size_t i = 0; i < before.size(); ++i) {
@@ -336,7 +359,8 @@ public:
                 // pure stores. Any read/atomic in either invocation is
                 // classified exclusive or incompatible before this check.
                 if (next == Virtual::DrawTraceStore && prior != access_history.end() &&
-                    ByteAccess(prior->second, byte) == Virtual::DrawTraceStore)
+                    ByteAccess(prior->second, byte) == Virtual::DrawTraceStore &&
+                    !OwnedBy(address + i * sizeof(Word), byte, group))
                     return false;
             }
         }
@@ -396,7 +420,14 @@ public:
 
 private:
     std::vector<Mapping> mappings;
+    bool OwnedBy(Address word, Word byte, Word group) const {
+        if (!group)
+            return false;
+        const auto owner = access_owners.find(word);
+        return owner != access_owners.end() && owner->second[byte] == group;
+    }
     mutable AccessHistory access_history;
+    mutable std::unordered_map<Address, std::array<Word, 4>> access_owners;
     bool sealed{};
 };
 
@@ -483,7 +514,7 @@ public:
 
     std::optional<ImageAccesses> PrepareImageTrace(
         std::span<const Word> trace, std::span<const Gpu::RawBinding> bindings,
-        std::span<const Word> storage) const {
+        std::span<const Word> storage, Word group = 0) const {
         using namespace Virtual;
         if (!sealed || trace.size() != DrawTraceWords || trace[0] > DrawTraceCapacity)
             return std::nullopt;
@@ -568,13 +599,14 @@ public:
                 --it;
             for (; it != intervals.end() && it->first < access.end; ++it)
                 if (it->second.end > access.first &&
+                    (!group || it->second.owner != group) &&
                     (access.access == Virtual::DrawTraceExclusive || it->second.access != access.access))
                     return std::nullopt;
         }
         return local;
     }
 
-    void CommitImageTrace(const ImageAccesses& local) const {
+    void CommitImageTrace(const ImageAccesses& local, Word group = 0) const {
         // Split at both endpoints before merging. A write to one texel
         // inside a sampled interval cannot poison the unrelated read
         // history on either side. Keep each interval half-open.
@@ -599,11 +631,13 @@ public:
                 if (it == intervals.end() || it->first > cursor) {
                     const Word end = it == intervals.end() ? access.end :
                                      std::min(access.end, it->first);
-                    intervals.emplace_hint(it, cursor, ImageInterval{end, access.access});
+                    intervals.emplace_hint(it, cursor, ImageInterval{end, access.access, group});
                     cursor = end;
                 } else {
                     if (it->second.access != access.access)
                         it->second.access = Virtual::DrawTraceExclusive;
+                    if (it->second.owner != group)
+                        it->second.owner = 0;
                     cursor = it->second.end;
                     ++it;
                 }
@@ -617,7 +651,8 @@ public:
                 if (next == intervals.end() || next->first > access.end)
                     break;
                 if (it->second.end == next->first &&
-                    it->second.access == next->second.access) {
+                    it->second.access == next->second.access &&
+                    it->second.owner == next->second.owner) {
                     it->second.end = next->second.end;
                     intervals.erase(next);
                 } else {
@@ -631,7 +666,8 @@ public:
     // unrecorded gap against the captured input. Alias projection has
     // already mapped writes onto every affected writable snapshot.
     bool CoversImageChanges(const Key& key, std::span<const Word> before,
-                            std::span<const Word> after, const ImageAccesses& local) const {
+                            std::span<const Word> after, const ImageAccesses& local,
+                            Word group = 0) const {
         if (key.kind != Kind::Image || before.size() != after.size())
             return false;
         const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
@@ -659,6 +695,7 @@ public:
                 const Word first = std::max(record.first, it->first);
                 const Word end = std::min(record.end, it->second.end);
                 if (first < end && it->second.access == Virtual::DrawTraceStore &&
+                    (!group || it->second.owner != group) &&
                     !std::ranges::equal(before.subspan(first, end - first),
                                         after.subspan(first, end - first)))
                     return false;
@@ -773,7 +810,7 @@ private:
         std::optional<ImageView> view;
         std::optional<FlatSnapshot> flat;
     };
-    struct ImageInterval { Word end; Word access; };
+    struct ImageInterval { Word end; Word access; Word owner{}; };
     std::vector<Mapping> mappings;
     mutable std::vector<std::map<Word, ImageInterval>> image_history;
     bool sealed{};
