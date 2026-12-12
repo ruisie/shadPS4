@@ -443,25 +443,6 @@ bool VirtualGraphicsEnabled(u32 subgroup_size) {
     return subgroup_size != 0 && subgroup_size != Shader::Virtual::Width;
 }
 
-// Until Liverpool's physical resource allocation and persistence are
-// verified, GWS replay is an explicit dispatch-private experiment.
-bool AllowExperimentalGwsReplay() {
-    static const bool enabled = [] {
-#ifdef _WIN32
-        char* value = nullptr;
-        size_t length = 0;
-        const auto error = _dupenv_s(&value, &length, "SHADPS4_EXPERIMENTAL_VIRTUAL_GWS");
-        const bool result = !error && value && std::string_view(value) == "1";
-        std::free(value);
-        return result;
-#else
-        const char* value = std::getenv("SHADPS4_EXPERIMENTAL_VIRTUAL_GWS");
-        return value && std::string_view(value) == "1";
-#endif
-    }();
-    return enabled;
-}
-
 // An explicit experiment can use a captured physical base/count
 // without assuming a particular Liverpool VMID or privileged register
 // mapping. The default remains the original dispatch-private partition.
@@ -5113,7 +5094,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         virtual_compute_code = std::move(cache);
     }
     const auto& compiled = virtual_compute_code->program;
-    if (!compiled || (compiled.uses_gws && !AllowExperimentalGwsReplay()) ||
+    if (!compiled ||
         (!compiled.writes_buffer && !compiled.write_image_mask && !compiled.writes_gds &&
          !compiled.uses_gws) ||
         (!compiled.buffer_mask && !compiled.image_mask && !compiled.uses_gds && !compiled.uses_gws) ||
