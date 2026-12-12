@@ -462,16 +462,26 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = liverpool->regs;
-    // Vulkan has no line-loop topology.  Route it through the virtual
-    // primitive assembler, which emits the closing segment explicitly.
-    if (regs.primitive_type == AmdGpu::PrimitiveType::LineLoop) {
+    // These guest topologies have no faithful Vulkan primitive equivalent.
+    // Route them through the virtual primitive assembler, which expands the
+    // guest topology before running the Wave64 stage replay.  Keeping this
+    // gate at pipeline-key construction prevents a native fallback from
+    // silently interpreting the same vertex stream with different winding or
+    // adjacency semantics.
+    switch (regs.primitive_type) {
+    case AmdGpu::PrimitiveType::LineLoop:
+    case AmdGpu::PrimitiveType::RectList:
+    case AmdGpu::PrimitiveType::QuadList:
+    case AmdGpu::PrimitiveType::QuadStrip:
+    case AmdGpu::PrimitiveType::Polygon:
+    case AmdGpu::PrimitiveType::AdjLineList:
+    case AmdGpu::PrimitiveType::AdjLineStrip:
+    case AmdGpu::PrimitiveType::AdjTriangleList:
+    case AmdGpu::PrimitiveType::AdjTriangleStrip:
         requires_virtual_execution = true;
         return false;
-    }
-    if (regs.primitive_type == AmdGpu::PrimitiveType::RectList &&
-        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::Vs) {
-        requires_virtual_execution = true;
-        return false;
+    default:
+        break;
     }
     auto& key = graphics_key;
 
