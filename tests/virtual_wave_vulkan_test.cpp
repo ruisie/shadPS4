@@ -5494,7 +5494,9 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
     constexpr Word count = 3, invocations = 64;
     const Instruction code[] = {
         {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Init, 0)},
+        {Op::GdsAccess32, 0, 0, 2, GdsWrite},
         {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Barrier, 0, true)},
+        {Op::GdsAccess32, 3, 0, 0, 0},
         {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Barrier, 0, true)},
         {Op::Halt},
     };
@@ -5506,9 +5508,11 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
             auto& wave = groups.back().Waves()[0];
             wave.exec = LaneBit(32);
             wave.m0_defined = true;
-            wave.m0 = 0;
+            wave.m0 = 4 * sizeof(Word);
+            wave.SetVector(0, 32, 0);
             wave.SetVector(1, 32, count - 1);
-            wave.pc = i ? 1 : 0;
+            wave.SetVector(2, 32, 99);
+            wave.pc = i ? 2 : 0;
         }
         const std::array<Word, 4> gds{10, 20, 30, 40};
         const std::array<Word, 4> input{11, 22, 33, 44};
@@ -5537,9 +5541,12 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
         auto reference = cpu_batch->ExecuteReference(groups, code, 32, quantum);
         assert(output && reference && output->groups.size() == count);
         assert(output->groups == reference->groups && output->gds == reference->gds);
-        assert(std::ranges::equal(output->gds, gds));
-        for (const auto& packed : output->groups)
+        const std::array<Word, 4> expected_gds{99, 20, 30, 40};
+        assert(std::ranges::equal(output->gds, expected_gds));
+        for (const auto& packed : output->groups) {
             assert(packed[0] == Word(Status::Halted));
+            assert(packed[Gpu::HeaderWords + Gpu::Vgpr + 3 * Width + 32] == 99);
+        }
         assert(!batch->Execute(code, 32, quantum, run)); // single-use transaction
         // A budget failure never returns the private shared GDS backing.
         auto exhausted = R::DrawSynchronizedBatch::Create(groups, {0, 1}, gds);
