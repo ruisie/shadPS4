@@ -5920,6 +5920,70 @@ static unsigned TestSynchronizedLogicalWaveOwnership(Device& device, Vulkan::Vir
     return checks;
 }
 
+static unsigned TestSynchronizedDistinctPrograms(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    using Batch = R::DrawSynchronizedBatch;
+    constexpr Word invocations = 64;
+    unsigned checks = 0;
+    const Instruction producer[] = {
+        {Op::Gws, 0, 1, 0, GwsControl(GwsFunction::Init, 0)},
+        {Op::GdsAccess32, 0, 0, 2, GdsWrite},
+        {Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Signal, 0, true)},
+        {Op::Halt},
+    };
+    const Instruction consumer[] = {
+        {Op::Gws, 0, 0, 0, GwsControl(GwsFunction::Acquire, 0)},
+        {Op::GdsAccess32, 4, 0, 0, 0},
+        {Op::Halt},
+    };
+    const std::array<std::span<const Instruction>, 2> codes{producer, consumer};
+    std::vector<WorkgroupState> groups;
+    for (Word i = 0; i < 2; ++i) {
+        groups.emplace_back(invocations, 0);
+        auto& wave = groups.back().Waves()[0];
+        wave.exec = LaneBit(63);
+        wave.m0_defined = true;
+        wave.m0 = 16;
+        wave.SetVector(0, 63, 0);
+        wave.SetVector(1, 63, 0);
+        wave.SetVector(2, 63, 123);
+    }
+    const std::array<Word, 4> original{1, 2, 3, 4};
+    for (auto order : {Batch::SharedMemoryOrder::ReadOnly,
+                       Batch::SharedMemoryOrder::ProveIndependent}) {
+        for (Word quantum : {1u, 2u, 7u}) {
+            const auto make = [&] {
+                return Batch::Create(groups, {0, 1}, original, Batch::MaxCheckpointBytes,
+                                     {}, {}, order);
+            };
+            auto cpu = make(), gpu = make();
+            assert(cpu && gpu);
+            const auto expected = cpu->ExecuteReferencePrograms(groups, codes, 64, quantum);
+            const auto actual = gpu->ExecutePrograms(codes, 64, quantum, [&](const auto& dispatch,
+                                                                             auto program_words,
+                                                                             auto packed) {
+                assert(dispatch.gds_group == 1 || dispatch.gds_group == 2);
+                assert(dispatch.instructions == codes[dispatch.gds_group - 1].size());
+                Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+                Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                device.Execute(vm, dispatch);
+                std::copy_n(state.mapped, packed.size(), packed.begin());
+                ++checks;
+                return true;
+            });
+            assert(expected && actual && expected->groups == actual->groups &&
+                   expected->gds == actual->gds);
+            assert(actual->gds[0] == 123);
+            assert(actual->groups[1][Gpu::HeaderWords + Gpu::Vgpr + 4 * Width + 63] == 123);
+            auto malformed = make();
+            assert(malformed);
+            assert(!malformed->ExecuteReferencePrograms(groups, {}, 64, quantum));
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -8679,6 +8743,7 @@ int main(int argc, char** argv) {
     checks += TestSynchronizedSharedVmem(device, vm);
     checks += TestSynchronizedIndependentVmem(device, vm);
     checks += TestSynchronizedLogicalWaveOwnership(device, vm);
+    checks += TestSynchronizedDistinctPrograms(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
