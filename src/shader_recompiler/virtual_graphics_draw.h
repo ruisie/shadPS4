@@ -2043,17 +2043,41 @@ public:
     template <typename ExecuteSlice>
     std::optional<Output> Execute(std::span<const Virtual::Instruction> code, Word budget,
                                   Word quantum, ExecuteSlice&& execute) {
+        return ExecutePrograms(std::span{&code, 1}, budget, quantum, execute);
+    }
+
+    // Different shader stages need not have identical instruction
+    // streams. A certified participant set can share synchronization
+    // state while retaining an independent program and PC per group.
+    // A single code span broadcasts the same program to every group.
+    template <typename ExecuteSlice>
+    std::optional<Output> ExecutePrograms(
+        std::span<const std::span<const Virtual::Instruction>> codes, Word budget,
+        Word quantum, ExecuteSlice&& execute) {
         using namespace Virtual;
-        if (started || code.empty() || code.size() > std::numeric_limits<Word>::max())
+        if (started || (codes.size() != 1 && codes.size() != groups.size()))
             return std::nullopt;
         started = true;
+        std::vector<std::vector<Word>> programs;
+        programs.reserve(codes.size());
+        std::uint64_t program_bytes = 0;
+        for (const auto code : codes) {
+            if (code.empty() || code.size() > std::numeric_limits<Word>::max() ||
+                code.size() > (MaxCheckpointBytes - program_bytes) /
+                                  (Gpu::InstructionWords * sizeof(Word)))
+                return std::nullopt;
+            auto packed = Gpu::PackProgram(code);
+            if (packed.empty())
+                return std::nullopt;
+            program_bytes += std::uint64_t{packed.size()} * sizeof(Word);
+            programs.push_back(std::move(packed));
+        }
         // Observe each instruction in proof mode. This makes an
         // intermediate store observable to the ownership validator and
         // avoids unbounded trace accumulation across a polling slice.
         auto schedule = DrawWaveSchedule::Create(static_cast<Word>(groups.size()), budget,
                                                  Proving() && quantum ? 1u : quantum);
-        const auto program = Gpu::PackProgram(code);
-        if (!schedule || program.empty())
+        if (!schedule)
             return std::nullopt;
         DrawBufferCoherence buffer_domain;
         DrawExactCoherence image_domain;
@@ -2061,6 +2085,9 @@ public:
             return std::nullopt;
         const auto status = schedule->Run([&](auto slice) {
             auto& group = groups[slice.group];
+            const std::size_t code_index = codes.size() == 1 ? 0 : slice.group;
+            const auto code = codes[code_index];
+            const auto& program = programs[code_index];
             const auto owner = Proving() ? SliceOwner(group, slice.group) : std::optional<Word>{0};
             if (!owner)
                 return Status::InvalidProgram;
@@ -2134,8 +2161,15 @@ public:
     std::optional<Output> ExecuteReference(
         std::span<const WorkgroupState> participants, std::span<const Virtual::Instruction> code,
         Word budget, Word quantum) {
+        return ExecuteReferencePrograms(participants, std::span{&code, 1}, budget, quantum);
+    }
+
+    std::optional<Output> ExecuteReferencePrograms(
+        std::span<const WorkgroupState> participants,
+        std::span<const std::span<const Virtual::Instruction>> codes, Word budget, Word quantum) {
         using namespace Virtual;
-        if (started || participants.size() != groups.size())
+        if (started || participants.size() != groups.size() ||
+            (codes.size() != 1 && codes.size() != groups.size()))
             return std::nullopt;
         for (std::size_t i = 0; i < groups.size(); ++i) {
             if (Gpu::PackWorkgroup(groups[i].invocations, participants[i], Status::Advanced) !=
@@ -2143,7 +2177,7 @@ public:
                 return std::nullopt;
         }
         std::vector<WorkgroupState> states(participants.begin(), participants.end());
-        return Execute(code, budget, quantum, [&](const Gpu::Dispatch& dispatch,
+        return ExecutePrograms(codes, budget, quantum, [&](const Gpu::Dispatch& dispatch,
                                                  std::span<const Word>, std::span<Word> packed) {
             const Word index = dispatch.gds_group - 1;
             auto& state = states[index];
@@ -2157,7 +2191,7 @@ public:
                     binding.sgpr, binding.kind, binding.scalar_readable, dispatch.gds_group,
                     binding.read_only, binding.image_alias});
             }
-            const auto status = state.Run(code, dispatch.budget, views);
+            const auto status = state.Run(codes[codes.size() == 1 ? 0 : index], dispatch.budget, views);
             const auto result = Gpu::PackWorkgroup(dispatch.invocations, state, status);
             if (result.size() != group_words)
                 return false;
