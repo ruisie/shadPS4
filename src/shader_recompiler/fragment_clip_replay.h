@@ -30,6 +30,7 @@ struct ClippedTriangle {
     Word provoking{};
     Word subprimitive{};
     std::optional<Fragment::SampleRectangle> rectangle{};
+    bool point{};
 };
 
 struct ClipResult {
@@ -258,7 +259,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         return {Status::InvalidInput, {}};
     // Nonpolygon primitives use the front face, independent of cull mode.
     triangle->positive_winding = options.front_positive;
-    return {Status::Success, {{*triangle, cv, w, provoking, 0, rect}}};
+    return {Status::Success, {{*triangle, cv, w, provoking, 0, rect, corners == 1}}};
 }
 
 // Return interpolation coefficients in the original primitive (not in the
@@ -412,16 +413,76 @@ inline std::optional<WorkgroupState> PrepareInterpolatedFragmentWave(
 // Candidate VINTRP provider: guest register identities and M0 context are
 // supplied explicitly, never inferred from the host GPU. Parameters retain
 // the original primitive's vertex order, including after clipping.
+enum class PointSpriteSource : std::uint8_t { Zero, One, S, T, Attribute };
+
+struct PointSpriteControl {
+    std::array<PointSpriteSource, 4> sources{};
+    bool top_is_one{};
+
+    static constexpr std::optional<PointSpriteControl> Decode(Word control) {
+        if (!(control & 2u))
+            return std::nullopt;
+        PointSpriteControl result;
+        for (Word c = 0; c < result.sources.size(); ++c) {
+            const auto selector = static_cast<PointSpriteSource>((control >> (2u + c * 3u)) & 7u);
+            if (selector > PointSpriteSource::Attribute)
+                return std::nullopt;
+            result.sources[c] = selector;
+        }
+        result.top_is_one = control & (1u << 14);
+        return result;
+    }
+};
+
+struct PointSpriteInputs {
+    Word s{}, t{};
+    bool top_is_one{};
+};
+
+inline bool BindPointSpriteInputs(Virtual::WaveState& state,
+                                  std::span<const Fragment::QuadRecord> quads,
+                                  const Fragment::FragmentWave& wave,
+                                  const ClippedTriangle& triangle, PointSpriteInputs inputs,
+                                  std::array<bool, Virtual::VectorRegisters>& used) {
+    namespace F = Fragment;
+    if (!triangle.point || !triangle.rectangle || inputs.s == inputs.t ||
+        inputs.s >= used.size() || inputs.t >= used.size() || used[inputs.s] || used[inputs.t])
+        return false;
+
+    const auto& bounds = *triangle.rectangle;
+    const auto width = bounds.max.x - bounds.min.x;
+    const auto height = bounds.max.y - bounds.min.y;
+    if (width <= 0 || height <= 0)
+        return false;
+
+    used[inputs.s] = used[inputs.t] = true;
+    for (Word q = 0; q < wave.quad_count; ++q) {
+        for (Word lane = 0; lane < 4; ++lane) {
+            const auto& pixel = quads[wave.first_quad + q].lanes[lane];
+            const auto x = std::int64_t{pixel.x} * F::Subpixel + F::Subpixel / 2;
+            const auto y = std::int64_t{pixel.y} * F::Subpixel + F::Subpixel / 2;
+            const auto sx = double(x - bounds.min.x) / double(width);
+            const auto ty = double(inputs.top_is_one ? bounds.max.y - y : y - bounds.min.y) /
+                            double(height);
+            state.SetVector(inputs.s, q * 4 + lane, std::bit_cast<Word>(static_cast<float>(sx)));
+            state.SetVector(inputs.t, q * 4 + lane, std::bit_cast<Word>(static_cast<float>(ty)));
+        }
+    }
+    return true;
+}
+
 struct VintrpAttribute {
     Word attribute{};
     Word target{};
     bool flat{};
+    std::optional<PointSpriteControl> sprite{};
 };
 struct BarycentricInput {
     Word i{}, j{};
     Fragment::Interpolation mode = Fragment::Interpolation::Perspective;
     SampleLocation location = SampleLocation::Center;
     Word sample{};
+    std::optional<Word> reciprocal_w{};
 };
 inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment::QuadRecord> quads,
                              const Fragment::FragmentWave& wave,
@@ -447,6 +508,20 @@ inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment
         seen |= 1u << attr.attribute;
         for (Word c = 0; c < 4; ++c) {
             const Word component = attr.attribute * 4 + c;
+            if (attr.sprite) {
+                const auto source = attr.sprite->sources[c];
+                if (source != PointSpriteSource::Attribute) {
+                    if (!triangle.point || attr.flat)
+                        return false;
+                    constexpr auto one = std::bit_cast<Word>(1.f);
+                    state.interp_values[component] = {
+                        source == PointSpriteSource::One ? one : 0u,
+                        source == PointSpriteSource::One || source == PointSpriteSource::S ? one : 0u,
+                        source == PointSpriteSource::One || source == PointSpriteSource::T ? one : 0u};
+                    state.interp_defined[component] = true;
+                    continue;
+                }
+            }
             bool present = true;
             for (Word v = 0; v < 3; ++v) {
                 const auto& out = original[attr.flat ? triangle.provoking : v];

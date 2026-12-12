@@ -104,6 +104,8 @@ struct PsInputControl {
     u32 : 2;
     u32 default_value : 2;
     u32 flat_shade : 1;
+    u32 : 6;
+    u32 point_sprite : 1;
 };
 
 struct PsInput {

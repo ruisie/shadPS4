@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include "shader_recompiler/virtual_image_layout.h"
+#include "shader_recompiler/virtual_resource_prologue.h"
 #include "shader_recompiler/virtual_workgroup_executor.h"
 #include "shader_recompiler/fragment_clip_replay.h"
 #include "shader_recompiler/fragment_eqaa.h"
@@ -1575,8 +1576,66 @@ struct FragmentStage {
     FragmentExportLayout exports{};
     ReadOnlyBufferSet resources{};
     Word lds_bytes{};
+    std::optional<PointSpriteInputs> sprite{};
     const SynchronizedStageContract* synchronized{};
 };
+
+inline bool RedirectPointSpriteInterpolants(std::span<Virtual::Instruction> code, Word attributes,
+                                            const PointSpriteControl& control,
+                                            std::span<const BarycentricInput> barycentrics,
+                                            PointSpriteInputs inputs) {
+    using Virtual::Op;
+    if (inputs.s >= Virtual::VectorRegisters || inputs.t >= Virtual::VectorRegisters ||
+        inputs.t <= inputs.s)
+        return false;
+    std::vector<std::size_t> pairs;
+    std::array<bool, Virtual::VectorRegisters> changed{};
+    bool unknown_vector_write = false;
+    for (std::size_t i = 0; i < code.size(); ++i) {
+        const auto& p1 = code[i];
+        if (p1.op == Op::VImm) {
+            if (p1.dst >= inputs.s)
+                return false;
+            changed[p1.dst] = true;
+            continue;
+        }
+        if (p1.op != Op::Interpolate) {
+            unknown_vector_write |= !Virtual::HasBranchTarget(p1.op) &&
+                                    !Virtual::ExecutesUniformPrologueInstruction(p1);
+            continue;
+        }
+        if (p1.dst >= inputs.s)
+            return false;
+        const Word component = p1.imm & 127u;
+        if (!(attributes & (1u << (component / 4))) ||
+            control.sources[component % 4] == PointSpriteSource::Attribute) {
+            changed[p1.dst] = true;
+            continue;
+        }
+        if (((p1.imm >> 7) & 3u) != 0 || i + 1 >= code.size() || unknown_vector_write)
+            return false;
+        const auto& p2 = code[i + 1];
+        if (p2.op != Op::Interpolate || p2.dst != p1.dst || p2.imm != (p1.imm | (1u << 7)) ||
+            p1.a >= inputs.s || p2.a >= inputs.s || p2.a == p1.dst || changed[p1.a] ||
+            changed[p2.a] ||
+            !std::ranges::any_of(barycentrics, [&](const auto& pair) {
+                return p1.a == pair.i && p2.a == pair.j && !pair.reciprocal_w;
+            }))
+            return false;
+        pairs.push_back(i++);
+        changed[p1.dst] = true;
+    }
+    if (pairs.empty() || std::ranges::any_of(code, [&](const auto& inst) {
+            return Virtual::HasDynamicBranch(inst.op) ||
+                   (Virtual::HasBranchTarget(inst.op) && inst.imm <= pairs.back() + 1);
+        }))
+        return false;
+    for (const auto index : pairs) {
+        code[index].a = inputs.s;
+        code[index + 1].a = inputs.t;
+    }
+    return true;
+}
 struct DrawRasterState {
     Viewport viewport;
     ClipOptions clip;
@@ -1955,6 +2014,10 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                           raster.per_lane_samples,
                           raster.sample_rate ? std::optional<Word>{wave.context.sample_group}
                                              : std::nullopt))
+        return std::nullopt;
+    if (stage.sprite &&
+        (raster.samples.size() != 1 ||
+         !BindPointSpriteInputs(state, quads, wave, triangle, *stage.sprite, used)))
         return std::nullopt;
     return group;
 }

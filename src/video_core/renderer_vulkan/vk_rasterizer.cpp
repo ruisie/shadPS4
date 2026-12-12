@@ -231,6 +231,25 @@ void Rasterizer::EliminateFastClear() {
     ScopeMarkerEnd();
 }
 
+static bool UsesPointSprites(const AmdGpu::Regs& regs) {
+    const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
+    if (!(interp_control & 2u))
+        return false;
+    const auto stage = regs.stage_enable.raw;
+    const bool geometry = stage == AmdGpu::ShaderStageEnable::EsGs ||
+                          stage == AmdGpu::ShaderStageEnable::LsHsEsGs;
+    const bool tessellation = stage == AmdGpu::ShaderStageEnable::LsHs;
+    const bool points = geometry ? regs.vgt_gs_out_prim_type.GetPrimitiveType(0) ==
+                                       AmdGpu::GsOutputPrimitiveType::PointList
+                        : tessellation ? regs.tess_config.topology ==
+                                             AmdGpu::TessellationTopology::Point
+                                       : regs.primitive_type == AmdGpu::PrimitiveType::PointList;
+    return points && std::ranges::any_of(
+                         std::span{regs.ps_inputs}.first(
+                             std::min<std::size_t>(regs.num_interp, regs.ps_inputs.size())),
+                         [](const auto& input) { return input.point_sprite; });
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
 
@@ -242,9 +261,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
+    const bool point_sprites = UsesPointSprites(regs);
+    if (point_sprites && TryVirtualGraphics(is_indexed, index_offset))
+        return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
-        if (requires_virtual_execution)
+        if (requires_virtual_execution && !point_sprites)
             TryVirtualGraphics(is_indexed, index_offset);
         return;
     }
@@ -304,14 +326,21 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
         .is_indirect = true,
     };
+    const auto try_virtual = [&] {
+        if (!max_count || !arg_address ||
+            offset > std::numeric_limits<VAddr>::max() - arg_address)
+            return false;
+        const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
+                                           max_count, vertex_sgpr_offset, instance_sgpr_offset};
+        return TryVirtualGraphics(is_indexed, 0, &indirect);
+    };
+    const bool point_sprites = UsesPointSprites(liverpool->regs);
+    if (point_sprites && try_virtual())
+        return;
     const auto [pipeline, requires_virtual_execution] = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
-        if (requires_virtual_execution && max_count && arg_address &&
-            offset <= std::numeric_limits<VAddr>::max() - arg_address) {
-            const VirtualIndirectDraw indirect{arg_address + offset, count_address, stride,
-                                               max_count, vertex_sgpr_offset, instance_sgpr_offset};
-            TryVirtualGraphics(is_indexed, 0, &indirect);
-        }
+        if (requires_virtual_execution && !point_sprites)
+            try_virtual();
         return;
     }
 
@@ -2591,10 +2620,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
+    const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
+    const auto point_sprite = point_draw ? R::PointSpriteControl::Decode(interp_control)
+                                         : std::nullopt;
     if ((point_draw || line_draw) && (tessellated || geometry || multisampled))
         return false;
     if (point_draw && (regs.reg_array[0xA280] != 0x00080008u ||
-                       (regs.reg_array[0xA1B5] & 2u)))
+                       ((interp_control & 2u) && !point_sprite)))
         return false;
     if (line_draw && (regs.line_control.width_fixed_point != 8u ||
                       (line_control & ~0x1400u)))
@@ -2797,7 +2829,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // ranges are rejected by the access ledger rather than replayed stale.
     if (attachmentless && exports.Components())
         return false;
-    u32 interpolated = 0;
+    u32 interpolated = 0, vertex_interpolated = 0, sprite_interpolated = 0;
     for (auto& inst : fs.code) {
         if (inst.op != V::Op::Interpolate)
             continue;
@@ -2806,8 +2838,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (attribute >= regs.num_interp)
             return false;
         const auto& input = regs.ps_inputs[attribute];
+        const u32 bit = 1u << attribute;
+        if (point_sprite && input.point_sprite &&
+            point_sprite->sources[component % 4] != R::PointSpriteSource::Attribute) {
+            if (input.flat_shade)
+                return false;
+            interpolated |= bit;
+            sprite_interpolated |= bit;
+            continue;
+        }
         if (!input.use_default) {
-            interpolated |= 1u << attribute;
+            interpolated |= bit;
+            vertex_interpolated |= bit;
             continue;
         }
         if (input.flat_shade)
@@ -2946,8 +2988,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const u32 i = std::countr_zero(mask);
             const auto& input = regs.ps_inputs[i];
             const u32 target = 32 + input.input_offset;
-            attributes.push_back({i, target, bool(input.flat_shade)});
-            if (std::ranges::find(parameters, target) == parameters.end()) {
+            const auto sprite = (sprite_interpolated & (1u << i)) ? point_sprite : std::nullopt;
+            attributes.push_back({i, target, bool(input.flat_shade), sprite});
+            if ((vertex_interpolated & (1u << i)) &&
+                std::ranges::find(parameters, target) == parameters.end()) {
                 parameters.push_back(target);
             }
         }
@@ -3039,6 +3083,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (gs_input_mask & (1u << t))
                 es_parameters.push_back(t + 32);
     }
+    std::optional<R::PointSpriteInputs> sprite_inputs;
+    if (sprite_interpolated) {
+        const u32 count = regs.ps_program.NumVgprs();
+        if (count > V::VectorRegisters - 2)
+            return false;
+        sprite_inputs = R::PointSpriteInputs{count, count + 1, point_sprite->top_is_one};
+        if (!R::RedirectPointSpriteInterpolants(fs.code, sprite_interpolated, *point_sprite,
+                                                barycentrics, *sprite_inputs))
+            return false;
+    }
     R::FragmentStage fragment{
         fs.code,
         std::span{regs.ps_program.user_data}.first(regs.ps_program.settings.num_user_regs),
@@ -3048,7 +3102,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         m0.value_or(0),
         exports,
         {},
-        fragment_lds_bytes};
+        fragment_lds_bytes,
+        sprite_inputs,
+        nullptr};
 
     auto& pool = runtime.GetStagingPool();
     const auto host_read = [&](vk::PipelineStageFlags2 stage = vk::PipelineStageFlagBits2::eCopy,

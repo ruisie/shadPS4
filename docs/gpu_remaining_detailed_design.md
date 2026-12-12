@@ -727,3 +727,14 @@ integer tap, half-border modes clamp the Q8 coordinate to the texel edge, and
 volume Z filtering selects its own point or linear interpolation. Gather and
 offset combinations that would observe an unmodelled prefilter border are
 rejected before any destination register is changed.
+
+### Virtual point-sprite interpolation
+
+For single-sample point-list replay, `SPI_INTERP_CONTROL_0` is decoded into
+the guest's zero/one/S/T/attribute selectors. The fragment compiler redirects
+only the original adjacent I/J interpolation pair to private S/T VGPRs,
+rejecting dynamic control flow or intervening vector writes that could change
+the pair. S and T are populated from the clipped pixel rectangle with the
+guest top-origin bit, while constant sprite components are materialized in the
+interpolation context. Multisample, geometry/tessellation, and point-size
+variants remain conservative fallback gates.
