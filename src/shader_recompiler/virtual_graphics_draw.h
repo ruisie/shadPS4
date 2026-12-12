@@ -1986,6 +1986,13 @@ public:
     // This opt-in supplies a serial memory schedule certified by the
     // caller. GWS alone does not prove arbitrary VMEM ordering.
     enum class SharedMemoryOrder { ReadOnly, CallerCertified, ProveIndependent };
+    // These are adapter-supplied VMEM visibility certificates, not
+    // conclusions drawn from LGKM draining or the GWS opcode alone.
+    enum class FenceKind { Workgroup, Dispatch, Release, Acquire };
+    struct MemoryFence {
+        Word group{}, pc{};
+        FenceKind kind{};
+    };
     struct Output {
         std::vector<std::vector<Word>> groups;
         std::vector<Word> gds;
@@ -2074,8 +2081,9 @@ public:
 
     template <typename ExecuteSlice>
     std::optional<Output> Execute(std::span<const Virtual::Instruction> code, Word budget,
-                                  Word quantum, ExecuteSlice&& execute) {
-        return ExecutePrograms(std::span{&code, 1}, budget, quantum, execute);
+                                  Word quantum, ExecuteSlice&& execute,
+                                  std::span<const MemoryFence> fences = {}) {
+        return ExecutePrograms(std::span{&code, 1}, budget, quantum, execute, fences);
     }
 
     // Different shader stages need not have identical instruction
@@ -2085,9 +2093,10 @@ public:
     template <typename ExecuteSlice>
     std::optional<Output> ExecutePrograms(
         std::span<const std::span<const Virtual::Instruction>> codes, Word budget,
-        Word quantum, ExecuteSlice&& execute) {
+        Word quantum, ExecuteSlice&& execute, std::span<const MemoryFence> fences = {}) {
         using namespace Virtual;
-        if (started || (codes.size() != 1 && codes.size() != groups.size()))
+        if (started || (codes.size() != 1 && codes.size() != groups.size()) ||
+            (!fences.empty() && !Proving()) || !ValidateFencePlan(codes, fences))
             return std::nullopt;
         started = true;
         std::vector<std::vector<Word>> programs;
@@ -2115,6 +2124,7 @@ public:
         DrawExactCoherence image_domain;
         if (Proving() && !RegisterSharedDomains(buffer_domain, image_domain))
             return std::nullopt;
+        std::array<Word, GwsMaxResources> tokens{};
         const auto status = schedule->Run([&](auto slice) {
             auto& group = groups[slice.group];
             const std::size_t code_index = codes.size() == 1 ? 0 : slice.group;
@@ -2162,9 +2172,18 @@ public:
                 if (!ReadOnlyBufferSet{group.scratch_bindings, group.scratch}
                          .AcceptOutput(scratch, group.output))
                     return Status::InvalidProgram;
-                if (Proving() && !ValidateIndependentSlice(buffer_domain, image_domain,
-                        slice_bindings, shared, data.last(DrawTraceWords), *owner))
-                    return Status::ConflictingWrites;
+                if (Proving()) {
+                    const auto trace = data.last(DrawTraceWords);
+                    if (!ValidateIndependentSlice(buffer_domain, image_domain,
+                            slice_bindings, shared, trace, *owner))
+                        return Status::ConflictingWrites;
+                    if (!fences.empty()) {
+                        if (trace[0])
+                            InvalidateTokens(tokens, *owner);
+                        ObserveMemoryFence(buffer_domain, image_domain, tokens, codes, fences,
+                                           slice.group, *owner, packed, shared);
+                    }
+                }
                 std::ranges::copy(std::span{packed}.first(group_words), group.words.begin());
                 std::ranges::copy(shared, storage.begin());
                 std::ranges::copy(scratch, group.scratch.begin());
@@ -2192,13 +2211,14 @@ public:
     // the captured initial state before any slice is issued.
     std::optional<Output> ExecuteReference(
         std::span<const WorkgroupState> participants, std::span<const Virtual::Instruction> code,
-        Word budget, Word quantum) {
-        return ExecuteReferencePrograms(participants, std::span{&code, 1}, budget, quantum);
+        Word budget, Word quantum, std::span<const MemoryFence> fences = {}) {
+        return ExecuteReferencePrograms(participants, std::span{&code, 1}, budget, quantum, fences);
     }
 
     std::optional<Output> ExecuteReferencePrograms(
         std::span<const WorkgroupState> participants,
-        std::span<const std::span<const Virtual::Instruction>> codes, Word budget, Word quantum) {
+        std::span<const std::span<const Virtual::Instruction>> codes, Word budget, Word quantum,
+        std::span<const MemoryFence> fences = {}) {
         using namespace Virtual;
         if (started || participants.size() != groups.size() ||
             (codes.size() != 1 && codes.size() != groups.size()))
@@ -2229,10 +2249,160 @@ public:
                 return false;
             std::ranges::copy(result, packed.begin());
             return true;
-        });
+        }, fences);
     }
 
 private:
+    using FenceTokens = std::array<Word, Virtual::GwsMaxResources>;
+
+    static bool FenceInstruction(const Virtual::Instruction& inst, FenceKind kind) {
+        using namespace Virtual;
+        switch (kind) {
+        case FenceKind::Workgroup:
+            return inst.op == Op::Barrier;
+        case FenceKind::Dispatch:
+            return IsGwsMemoryBarrier(inst);
+        case FenceKind::Release:
+            return inst.op == Op::Gws && DecodeGwsFunction(inst.imm) == GwsFunction::Signal &&
+                   (inst.imm & GwsDrainsGds);
+        case FenceKind::Acquire:
+            return inst.op == Op::Gws && DecodeGwsFunction(inst.imm) == GwsFunction::Acquire;
+        }
+        return false;
+    }
+
+    bool ValidateFencePlan(std::span<const std::span<const Virtual::Instruction>> codes,
+                           std::span<const MemoryFence> fences) const {
+        if (fences.size() > 65536)
+            return false;
+        std::optional<std::pair<Word, Word>> previous;
+        for (const auto& fence : fences) {
+            if (fence.group >= groups.size())
+                return false;
+            const auto code = codes[codes.size() == 1 ? 0 : fence.group];
+            const auto key = std::pair{fence.group, fence.pc};
+            if (fence.pc >= code.size() || !FenceInstruction(code[fence.pc], fence.kind) ||
+                (previous && *previous >= key))
+                return false;
+            previous = key;
+        }
+        return true;
+    }
+
+    static bool HasFence(std::span<const MemoryFence> fences, Word group, Word pc, FenceKind kind) {
+        const auto key = std::pair{group, pc};
+        const auto found = std::ranges::lower_bound(fences, key, {},
+            [](const MemoryFence& f) { return std::pair{f.group, f.pc}; });
+        return found != fences.end() && found->group == group && found->pc == pc &&
+               found->kind == kind;
+    }
+
+    static void InvalidateTokens(FenceTokens& tokens, Word owner) {
+        for (auto& token : tokens)
+            if (token == owner)
+                token = 0;
+    }
+
+    void ObserveMemoryFence(const DrawBufferCoherence& buffers, const DrawExactCoherence& images,
+                            FenceTokens& tokens,
+                            std::span<const std::span<const Virtual::Instruction>> codes,
+                            std::span<const MemoryFence> fences, Word index, Word owner,
+                            std::span<const Word> packed, std::span<const Word> shared) const {
+        using namespace Virtual;
+        const auto& group = groups[index];
+        const Word wave = (owner - 1) % GwsMaxWaves;
+        const Word base = Gpu::HeaderWords + wave * Gpu::WaveWords;
+        const Word pc = group.words[base + Gpu::Pc];
+        const auto code = codes[codes.size() == 1 ? 0 : index];
+        if (pc >= code.size())
+            return;
+        const auto& inst = code[pc];
+        const auto reset = [&] {
+            buffers.ResetAccessHistory();
+            images.ResetAccessHistory();
+            tokens.fill(0);
+        };
+        // Only a full-participant workgroup rendezvous can discard
+        // global history. A local barrier in a multi-group batch cannot.
+        if (inst.op == Op::Barrier && groups.size() == 1 &&
+            HasFence(fences, index, pc, FenceKind::Workgroup) &&
+            packed[2] != group.words[2]) {
+            const Word waves = Gpu::WaveCount(group.invocations);
+            for (Word w = 0; w < waves; ++w) {
+                const Word at = Gpu::HeaderWords + w * Gpu::WaveWords;
+                if (group.words[at + Gpu::Halted] || group.words[at + Gpu::Pc] != pc ||
+                    (w != wave && !group.words[at + Gpu::Waiting]) ||
+                    packed[at + Gpu::Pc] != pc + 1 || packed[at + Gpu::Waiting])
+                    return;
+            }
+            reset();
+            return;
+        }
+        if (inst.op != Op::Gws || !group.words[base + Gpu::M0Defined] ||
+            !(group.words[base + Gpu::Exec] | group.words[base + Gpu::Exec + 1]))
+            return;
+        const auto before = std::span{storage}.subspan(sync_first);
+        const auto after = shared.subspan(sync_first);
+        const Word relative = GwsRelativeResource(group.words[base + Gpu::M0], Word(inst.imm & 63u));
+        if (!GwsStorageHeaderValid(before) || !GwsStorageHeaderValid(after) ||
+            relative >= before[2] || !GwsPartition{before[4], before[2]}.Contains(before[4] + relative))
+            return;
+        const Word rid = before[4] + relative;
+        const auto old = before.subspan(GwsResourceBase + rid * GwsResourceWords, GwsResourceWords);
+        const auto next = after.subspan(GwsResourceBase + rid * GwsResourceWords, GwsResourceWords);
+        const Word waves = before[1];
+        const Word self = index * waves + wave;
+        const bool retired = packed[base + Gpu::Pc] == pc + 1;
+        const auto fn = DecodeGwsFunction(inst.imm);
+        if (fn == GwsFunction::Barrier) {
+            tokens[rid] = 0;
+            // Check the actual release, not a nominal barrier count.
+            // Every other wave must be parked in this exact generation,
+            // and its own program PC must carry a VMEM certificate.
+            if (!retired || !(inst.imm & GwsDrainsGds) ||
+                !HasFence(fences, index, pc, FenceKind::Dispatch) ||
+                old[2] == std::numeric_limits<Word>::max() || next[2] != old[2] + 1 ||
+                old[3] != before[0] * waves - 1 ||
+                !GwsAllPeersDrained(before, self, rid, old[2]))
+                return;
+            for (Word peer = 0; peer < before[0] * waves; ++peer) {
+                if (peer == self)
+                    continue;
+                const auto waiter = before.subspan(GwsWaitBase + peer * GwsWaitWords, GwsWaitWords);
+                if (!HasFence(fences, peer / waves, waiter[3], FenceKind::Dispatch))
+                    return;
+            }
+            reset();
+            return;
+        }
+        if (fn == GwsFunction::Acquire) {
+            if (!retired)
+                return;
+            const Word producer = tokens[rid];
+            tokens[rid] = 0;
+            if (waves != 1 || !producer || producer == owner ||
+                !HasFence(fences, index, pc, FenceKind::Acquire) ||
+                old[0] != Word(GwsResourceMode::Semaphore) || old[1] != 1 ||
+                old[2] != (producer - 1) / GwsMaxWaves + 1 || next[1] || next[2])
+                return;
+            // Do not order any shared/unknown owner, or any producer
+            // whose accesses advanced after its release. Invalidate its
+            // other tokens and the receiver's earlier release tokens.
+            InvalidateTokens(tokens, producer);
+            InvalidateTokens(tokens, owner);
+            buffers.TransferAccessOwner(producer, owner);
+            images.TransferAccessOwner(producer, owner);
+            return;
+        }
+        // INIT, bulk signal, release-all, and ambiguous token producers
+        // must not leave a stale release certificate behind.
+        tokens[rid] = 0;
+        if (fn == GwsFunction::Signal && retired && waves == 1 && !old[1] &&
+            next[0] == Word(GwsResourceMode::Semaphore) && next[1] == 1 &&
+            next[2] == index + 1 && HasFence(fences, index, pc, FenceKind::Release))
+            tokens[rid] = owner;
+    }
+
     static bool ValidateSharedResources(ReadOnlyBufferSet resources, SharedMemoryOrder order) {
         using Kind = Virtual::ResourceKind;
         if (!resources.Valid() || resources.capture_context || resources.coherence ||
