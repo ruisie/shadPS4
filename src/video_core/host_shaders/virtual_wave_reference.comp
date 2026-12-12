@@ -4365,17 +4365,6 @@ bool fp16_unambiguous_mad(uint a, uint b, uint c, uint mode, out uint result) {
 
 // Binary16 unary operations use integer restoring arithmetic; no native
 // half type, subgroup size, or host floating-point mode is required.
-void fp16_normalize(uint value, out uint significand, out int exponent) {
-    uint field = (value >> 10u) & 31u;
-    significand = (value & 1023u) | (field != 0u ? 1024u : 0u);
-    exponent = int(max(1u, field));
-    if (significand != 0u) {
-        while (significand < 1024u) {
-            significand <<= 1u;
-            --exponent;
-        }
-    }
-}
 uint fp16_reciprocal(uint value, uint mode) {
     value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
     uint sign_bit = value & 32768u;
@@ -4932,10 +4921,10 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     uint relative = ((words[base + M0] >> 16u) + (imm.x & 63u)) & 63u;
     if (relative >= resources) return MEMORY_FAULT;
     uint rid = words[backing + 4u] + relative;
-    uint resource = backing + GWS_RESOURCE_BASE + rid * GWS_RESOURCE_WORDS;
-    uint mode = words[resource], counter = words[resource + 1u];
-    uint epoch = words[resource + 2u], outstanding = words[resource + 3u];
-    uint head = words[resource + 4u], tail = words[resource + 5u];
+    uint resource_at = backing + GWS_RESOURCE_BASE + rid * GWS_RESOURCE_WORDS;
+    uint mode = words[resource_at], counter = words[resource_at + 1u];
+    uint epoch = words[resource_at + 2u], outstanding = words[resource_at + 3u];
+    uint head = words[resource_at + 4u], tail = words[resource_at + 5u];
     uint max_waiters = groups * waves;
     if (mode > 3u || counter > GWS_MAX_COUNTER || outstanding > max_waiters ||
         head > tail || (mode == 2u && (tail - head != outstanding ||
@@ -4961,11 +4950,11 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
             if (outstanding == 0u) { head = 0u; tail = 0u; }
         }
         for (uint k = 0u; k < GWS_WAIT_WORDS; ++k) words[waiter + k] = 0u;
-        words[resource + 1u] = counter;
-        words[resource + 2u] = epoch;
-        words[resource + 3u] = outstanding;
-        words[resource + 4u] = head;
-        words[resource + 5u] = tail;
+        words[resource_at + 1u] = counter;
+        words[resource_at + 2u] = epoch;
+        words[resource_at + 3u] = outstanding;
+        words[resource_at + 4u] = head;
+        words[resource_at + 5u] = tail;
         retired = true;
         return ADVANCED;
     }
@@ -4980,11 +4969,11 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     }
     if (fn == 0u) {
         if (outstanding != 0u) return BARRIER_MISMATCH;
-        words[resource] = 1u;
-        words[resource + 1u] = value;
-        words[resource + 2u] = 0u;
-        words[resource + 4u] = 0u;
-        words[resource + 5u] = 0u;
+        words[resource_at] = 1u;
+        words[resource_at + 1u] = value;
+        words[resource_at + 2u] = 0u;
+        words[resource_at + 4u] = 0u;
+        words[resource_at + 5u] = 0u;
         retired = true;
         return ADVANCED;
     }
@@ -5007,16 +4996,16 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
                 gws_release_scoped_gds(backing, metadata, metadata_words,
                     (params.gds_group - 1u) * waves + w, rid, epoch);
             }
-            words[resource] = 3u;
-            words[resource + 2u] = epoch + 1u;
-            words[resource + 1u] = value;
+            words[resource_at] = 3u;
+            words[resource_at + 2u] = epoch + 1u;
+            words[resource_at + 1u] = value;
             retired = true;
             return ADVANCED;
         }
         if (outstanding >= max_waiters) return INVALID;
-        words[resource] = 3u;
-        words[resource + 1u] = counter - 1u;
-        words[resource + 3u] = outstanding + 1u;
+        words[resource_at] = 3u;
+        words[resource_at + 1u] = counter - 1u;
+        words[resource_at + 3u] = outstanding + 1u;
         words[waiter] = drains_gds ? 3u : 2u;
         words[waiter + 1u] = rid;
         words[waiter + 2u] = epoch;
@@ -5041,21 +5030,21 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
             --counter;
         } else {
             if (outstanding >= max_waiters || tail == 0xffffffffu) return INVALID;
-            words[resource] = 2u;
+            words[resource_at] = 2u;
             words[waiter] = 1u;
             words[waiter + 1u] = rid;
             words[waiter + 2u] = tail;
             words[waiter + 3u] = pc;
-            words[resource + 5u] = tail + 1u;
-            words[resource + 3u] = outstanding + 1u;
+            words[resource_at + 5u] = tail + 1u;
+            words[resource_at + 3u] = outstanding + 1u;
             return ADVANCED;
         }
     } else {
         return INVALID;
     }
-    words[resource] = 2u;
-    words[resource + 1u] = counter;
-    words[resource + 2u] = epoch;
+    words[resource_at] = 2u;
+    words[resource_at + 1u] = counter;
+    words[resource_at + 2u] = epoch;
     retired = true;
     return ADVANCED;
 }

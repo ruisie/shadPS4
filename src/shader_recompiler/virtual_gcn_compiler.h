@@ -775,7 +775,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                            ? Mask{SdwaCompareFlag | mod0 | (mod1 << 2)} << 32
                                            : 0;
                 op = {Op::FloatCompare, mask_register, lhs->value, rhs->value,
-                      predicate | (Mask{lhs->kind} << 8) | (Mask{rhs->kind} << 10) |
+                      predicate | (static_cast<Mask>(lhs->kind) << 8) |
+                          (static_cast<Mask>(rhs->kind) << 10) |
                           (Mask{*fp32_mode} << 12) | modifiers};
             }
             result.code.push_back(op);
@@ -791,7 +792,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // The resource ID is not an ordinary GDS byte address.
             // Require the reserved offsets to be clear and keep all
             // allocation decisions in the dispatch adapter.
-            if (fragment || !inst.control.ds.gds || inst.control.ds.offset1 ||
+            if (allow_interpolation || !inst.control.ds.gds || inst.control.ds.offset1 ||
                 inst.control.ds.offset0 > 63)
                 return bad();
             GwsFunction fn;
@@ -3628,7 +3629,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 b.code + count > VectorRegisters || !Scalar(inst.src[2]) ||
                 sharp > ScalarRegisters - 4)
                 return bad();
-            const Word layout = typed ? Word{format.dfmt} | (Word{format.nfmt} << 4) : 0u;
+            const Word layout = typed ? static_cast<Word>(format.dfmt) |
+                                            (static_cast<Word>(format.nfmt) << 4)
+                                      : 0u;
             if (!result.raw_buffer_sgpr)
                 result.raw_buffer_sgpr = sharp;
             result.buffer_mask |= 1u << (sharp / 4);
