@@ -886,6 +886,7 @@ void draw_image_trace_record(uint trace, inout uint cursor, uint binding_header,
 }
 
 uint draw_trace_atomic_class(uint fn, uint width, bool returning) {
+    if (!returning && fn == 0u) return 19u;
     uint family = 0u;
     if (!returning) {
         if (fn == 2u || fn == 3u) family = 1u;
@@ -960,7 +961,8 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     uint trace, cursor;
     uint trace_status = draw_trace_for_access(0u, selected, !read, trace, cursor);
     if (trace_status != ADVANCED) return trace_status;
-    if (atom && trace != 0xffffffffu && draw_trace_atomic_class(fn, width, rtn) == 2u) {
+    uint atomic_class = draw_trace_atomic_class(fn, width, rtn);
+    if (atom && trace != 0xffffffffu && (atomic_class == 2u || atomic_class == 19u)) {
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(exec_mask, lane))
                 for (uint prior = 0u; prior < lane; ++prior)
@@ -972,7 +974,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if (trace_status != ADVANCED) return trace_status;
     if (trace != 0xffffffffu) {
         // Pure stores use class 19; host checks equal final bytes on overlap.
-        uint access = read ? 1u : atom ? draw_trace_atomic_class(fn, width, rtn) : 19u;
+        uint access = read ? 1u : atom ? atomic_class : 19u;
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(exec_mask, lane) &&
                 !draw_trace_address_valid(selected, (addresses[lane] - first) * 4u, width * 4u))
@@ -6147,7 +6149,7 @@ uint step_wave(uint w) {
         uint trace, cursor;
         uint trace_status = draw_trace_begin(0u, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
-        if (atom && trace != 0xffffffffu && access == 2u) {
+        if (atom && trace != 0xffffffffu && (access == 2u || access == 19u)) {
             for (uint lane = 0u; lane < 64u; ++lane)
                 if (lane_set(effect_mask, lane))
                     for (uint prior = 0u; prior < lane; ++prior)
@@ -7074,7 +7076,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 167u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 168u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
