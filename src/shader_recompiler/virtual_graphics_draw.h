@@ -4326,17 +4326,20 @@ struct PatchExecution {
     std::vector<Word> ls, hs;
 
     static bool Admissible(const PatchStage& stage, ReadOnlyBufferSet resources,
-                           Word budget, bool factors) {
+                           Word budget, bool factors,
+                           const SynchronizedStageContract* contract = nullptr) {
         return stage.code.size() <= budget &&
                ReplayShaderAdmissible(stage.code, false, {}, true, LocalMemoryAccess::ReadWrite,
-                                      factors, false, resources.MayWrite()) &&
-               ReadOnlyBuffersAdmissible(stage.code, resources) &&
+                                      factors, false, resources.MayWrite() ||
+                                          (contract && !contract->gds.empty()), contract != nullptr) &&
+               ReadOnlyBuffersAdmissible(stage.code, resources, false,
+                                         contract && !contract->gds.empty()) &&
                std::ranges::none_of(stage.code, [](const auto& inst) {
                    return inst.op == Virtual::Op::Export;
                });
     }
 
-    DrawStatus PrepareLocal(Word budget) {
+    DrawStatus PrepareLocal(Word budget, const SynchronizedStageContract* contract = nullptr) {
         hull_resources = patch.hull.resources;
         if (patch.factor_surface) {
             const auto& surface = *patch.factor_surface;
@@ -4373,7 +4376,7 @@ struct PatchExecution {
                 local_resources = patch.local.resources.WithScratch(local_bindings, local_storage);
             }
         }
-        if (!Admissible(patch.local, local_resources, budget, false))
+        if (!Admissible(patch.local, local_resources, budget, false, contract))
             return DrawStatus::UnsupportedStage;
         local = PreparePatchGroup(patch.local, patch.lds_words, patch.initial_lds);
         return local ? DrawStatus::Success : DrawStatus::InvalidInput;
@@ -4383,7 +4386,7 @@ struct PatchExecution {
         return {&*local, local_resources, local_output, &ls};
     }
 
-    DrawStatus PrepareHull(Word budget) {
+    DrawStatus PrepareHull(Word budget, const SynchronizedStageContract* contract = nullptr) {
         if (ls.empty() || (!local_storage.empty() &&
                            !patch.local.resources.PublishScratch(local_storage)))
             return DrawStatus::ShaderFailed;
@@ -4409,7 +4412,7 @@ struct PatchExecution {
                 return DrawStatus::InvalidInput;
             std::ranges::copy(prefix, hull_storage.begin());
         }
-        if (!Admissible(patch.hull, hull_resources, budget, patch.factor_surface.has_value()))
+        if (!Admissible(patch.hull, hull_resources, budget, patch.factor_surface.has_value(), contract))
             return DrawStatus::UnsupportedStage;
         const auto payload = ReadPatchLds(ls, patch.local.invocations, patch.lds_words);
         if (!payload)
@@ -4534,6 +4537,145 @@ std::optional<std::vector<PatchEvaluation>> EvaluateIndependentPatches(
     return result;
 }
 
+// LS and HS use separate certified participant sets. The stage boundary
+// transfers completed LDS/offchip snapshots; it is not an implicit GWS
+// semaphore handoff. GWS allocations are fresh per stage. For now shared
+// VMEM must be read-only; GDS is staged privately across both phases.
+struct SynchronizedPatchStages {
+    const SynchronizedStageContract* local{};
+    const SynchronizedStageContract* hull{};
+    const SynchronizedStageContract* tes{};
+};
+
+template <typename Backend>
+std::optional<std::vector<PatchEvaluation>> EvaluateCertifiedPatches(
+    std::span<const PatchWork> patches, const SynchronizedPatchStages& contract,
+    Backend& backend, Word budget) {
+    if (patches.empty() || !contract.local || !contract.hull ||
+        contract.local->wave_lanes.size() != patches.size() ||
+        contract.hull->wave_lanes.size() != patches.size())
+        return std::nullopt;
+    const auto& first = patches.front();
+    if (!contract.local->Valid(first.local.resources) ||
+        !contract.hull->Valid(first.hull.resources) ||
+        !first.local.resources.ParallelReadOnly() || !first.hull.resources.ParallelReadOnly())
+        return std::nullopt;
+    const auto& ls_gds = contract.local->gds;
+    const auto& hs_gds = contract.hull->gds;
+    const bool same_gds = ls_gds.data() == hs_gds.data() && ls_gds.size() == hs_gds.size();
+    if ((!same_gds && !ls_gds.empty() && !hs_gds.empty() && DrawHostOverlap(ls_gds, hs_gds)) ||
+        (!ls_gds.empty() && !first.hull.resources.storage.empty() &&
+         DrawHostOverlap(ls_gds, first.hull.resources.storage)) ||
+        (!hs_gds.empty() && !first.local.resources.storage.empty() &&
+         DrawHostOverlap(hs_gds, first.local.resources.storage)))
+        return std::nullopt;
+    std::vector<Word> ls_data(ls_gds.begin(), ls_gds.end());
+    std::vector<Word> hs_data(hs_gds.begin(), hs_gds.end());
+    auto ls_contract = *contract.local;
+    auto hs_contract = *contract.hull;
+    ls_contract.gds = ls_data;
+    hs_contract.gds = same_gds ? std::span<Word>{ls_data} : std::span<Word>{hs_data};
+    const auto same_stage = [](const PatchStage& a, const PatchStage& b) {
+        return a.code.data() == b.code.data() && a.code.size() == b.code.size() &&
+               a.resources.ParallelReadOnly() &&
+               a.resources.bindings.data() == b.resources.bindings.data() &&
+               a.resources.bindings.size() == b.resources.bindings.size() &&
+               a.resources.storage.data() == b.resources.storage.data() &&
+               a.resources.storage.size() == b.resources.storage.size() &&
+               !a.resources.capture_context && !a.resources.coherence &&
+               !a.resources.exact_coherence && !a.resources.gds_group_domain;
+    };
+    std::vector<PatchExecution> jobs;
+    jobs.reserve(patches.size());
+    std::uint64_t retained = 0;
+    for (std::size_t i = 0; i < patches.size(); ++i) {
+        const auto& patch = patches[i];
+        if (patch.relative_patch || !same_stage(patch.local, first.local) ||
+            !same_stage(patch.hull, first.hull) ||
+            patch.local.invocations != ls_contract.wave_lanes[i] ||
+            patch.hull.invocations != hs_contract.wave_lanes[i])
+            return std::nullopt;
+        const auto local_words = Gpu::GroupWords(patch.local.invocations, patch.lds_words);
+        const auto hull_words = Gpu::GroupWords(patch.hull.invocations, patch.lds_words);
+        if (!local_words || !hull_words)
+            return std::nullopt;
+        retained += std::uint64_t{local_words} + hull_words +
+                    patch.local.resources.storage.size() + patch.hull.resources.storage.size() +
+                    (patch.offchip ? 12ull * patch.offchip->words + 12 : 0) +
+                    (patch.factor_surface ? 6ull * patch.factor_surface->count + 6 : 0);
+        if (retained > DrawSynchronizedBatch::MaxCheckpointBytes / sizeof(Word))
+            return std::nullopt;
+        auto& job = jobs.emplace_back(PatchExecution{patch});
+        if (job.PrepareLocal(budget, &ls_contract) != DrawStatus::Success)
+            return std::nullopt;
+    }
+
+    const auto execute = [&](bool hull, const SynchronizedStageContract& stage_contract,
+                             const PatchStage& stage) -> bool {
+        struct Scratch {
+            std::vector<Gpu::RawBinding> bindings;
+            std::span<const Word> words;
+        };
+        std::vector<Scratch> private_surfaces(jobs.size());
+        std::vector<ReadOnlyBufferSet> scratch;
+        std::vector<WorkgroupState> groups;
+        scratch.reserve(jobs.size());
+        groups.reserve(jobs.size());
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            auto& job = jobs[i];
+            const auto resources = hull ? job.hull_resources : job.local_resources;
+            auto& surface = private_surfaces[i];
+            const auto prefix = stage.resources.storage.size();
+            const auto binding_count = stage.resources.bindings.size();
+            if (resources.storage.size() < prefix || resources.bindings.size() < binding_count)
+                return false;
+            // PatchExecution's ordinary path appends synthetic bindings.
+            // Rebase only those bindings into the group-private backing.
+            for (auto binding : resources.bindings.subspan(binding_count)) {
+                if (binding.first < prefix)
+                    return false;
+                binding.first -= static_cast<Word>(prefix);
+                surface.bindings.push_back(binding);
+            }
+            surface.words = resources.storage.subspan(prefix);
+            scratch.push_back({surface.bindings, surface.words});
+            groups.push_back(hull ? *job.hull : *job.local);
+        }
+        auto result = ExecuteCertifiedStage(stage_contract, groups, stage.code, budget,
+                                            stage.resources, backend, scratch);
+        if (!result)
+            return false;
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            auto& job = jobs[i];
+            auto& output = hull ? job.hull_output : job.local_output;
+            if (output.size() != result->stage_outputs[i].size())
+                return false;
+            output = std::move(result->stage_outputs[i]);
+            (hull ? job.hs : job.ls) = std::move(result->groups[i]);
+        }
+        return stage_contract.Publish(stage.resources, *result);
+    };
+    if (!execute(false, ls_contract, first.local))
+        return std::nullopt;
+    for (auto& job : jobs)
+        if (job.PrepareHull(budget, &hs_contract) != DrawStatus::Success)
+            return std::nullopt;
+    if (!execute(true, hs_contract, first.hull))
+        return std::nullopt;
+    std::vector<PatchEvaluation> results;
+    results.reserve(jobs.size());
+    for (auto& job : jobs) {
+        auto result = job.Finish();
+        if (result.status != DrawStatus::Success)
+            return std::nullopt;
+        results.push_back(std::move(result));
+    }
+    std::ranges::copy(ls_data, ls_gds.begin());
+    if (!same_gds)
+        std::ranges::copy(hs_data, hs_gds.begin());
+    return results;
+}
+
 // Pack several patches into one logical LS/HS residency. Every scalar
 // register is replicated per wave; relative patch and CP registers are
 // supplied explicitly by the caller. Identical shader/resources are
@@ -4643,15 +4785,20 @@ DrawResult ExecutePatchTriangleDraw(
     const FragmentStage& fragment, const DrawRasterState& raster,
     const Fragment::MergerState& merger, std::span<Fragment::SampleState> framebuffer,
     Backend& backend, bool strict, DrawLimits limits = {}, const GeometryStage* geometry = nullptr,
-    Word patches_per_residency = 1) {
+    Word patches_per_residency = 1, const SynchronizedPatchStages* synchronized = nullptr) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
-        patches_per_residency > 128)
+        patches_per_residency > 128 ||
+        (synchronized && (bool(synchronized->local) != bool(synchronized->hull) ||
+                          (synchronized->local && patches_per_residency != 1))))
         return {DrawStatus::InvalidInput};
+    const auto* tes_contract = synchronized ? synchronized->tes : nullptr;
     if (!ReplayShaderAdmissible(tes_code, false, {}, true, LocalMemoryAccess::Read, false,
-                                false, tes_resources.MayWrite()) ||
-        !ReadOnlyBuffersAdmissible(tes_code, tes_resources, true) ||
+                                false, tes_resources.MayWrite() ||
+                                    (tes_contract && !tes_contract->gds.empty()), tes_contract != nullptr) ||
+        !ReadOnlyBuffersAdmissible(tes_code, tes_resources, true,
+                                   tes_contract && !tes_contract->gds.empty()) ||
         tes_code.size() > limits.instructions)
         return {DrawStatus::UnsupportedStage};
     std::vector<PatchEvaluation> evaluations;
@@ -4680,11 +4827,14 @@ DrawResult ExecutePatchTriangleDraw(
             ++count;
         }
         const bool independent = patches_per_residency == 1;
+        const bool certified = synchronized && synchronized->local;
+        if (certified)
+            count = static_cast<Word>(patches.size());
         if constexpr (requires(std::span<const DrawPrivateStageGroup> groups) {
                           backend.ExecutePrivateStageBatch(groups, patches[first].local.code,
                                                            limits.instructions);
                       }) {
-            if (independent && IndependentPatchBatchable(patches[first], patches[first])) {
+            if (!certified && independent && IndependentPatchBatchable(patches[first], patches[first])) {
                 // Bound aggregate snapshots, including offchip and the
                 // packed register/LDS checkpoints retained by the backend.
                 constexpr std::uint64_t max_words = Gpu::MaxGraphicsSnapshotWords;
@@ -4709,7 +4859,10 @@ DrawResult ExecutePatchTriangleDraw(
                 }
             }
         }
-        auto residency = independent && count > 1 ?
+        auto residency = certified ?
+            EvaluateCertifiedPatches(patches.subspan(first, count), *synchronized, backend,
+                                     limits.instructions) :
+            independent && count > 1 ?
             EvaluateIndependentPatches(patches.subspan(first, count), backend, limits.instructions) :
             EvaluatePatchResidency(patches.subspan(first, count), backend, limits.instructions);
         if (!residency || residency->size() != count)
@@ -4770,7 +4923,7 @@ DrawResult ExecutePatchTriangleDraw(
                 OffchipContext{*found->offchip->tes, evaluations[index].offchip_words};
         contexts.push_back(context);
     }
-    const TessellationStage stage{tes_code, parameters, contexts, tes_resources};
+    const TessellationStage stage{tes_code, parameters, contexts, tes_resources, tes_contract};
     return ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
                                           backend, false, limits, geometry);
 }
