@@ -274,7 +274,7 @@ public:
             if (!bytes || bytes > 64 || !access || access > DrawTraceMaxClass ||
                 address >= BufferAddressLimit || bytes > BufferAddressLimit - address)
                 return std::nullopt;
-            if (access > DrawTraceExclusive) {
+            if (access > DrawTraceExclusive && access != DrawTraceStore) {
                 const Word atomic_bytes = access > DrawTraceExclusive + 8 ? 8u : 4u;
                 if (bytes != atomic_bytes || address % atomic_bytes)
                     return std::nullopt;
@@ -325,10 +325,20 @@ public:
             const auto found = local.find(address + i * sizeof(Word));
             if (found == local.end())
                 return false;
-            for (Word byte = 0; byte < 4; ++byte)
-                if ((changed & (255u << (byte * 8))) &&
-                    ByteAccess(found->second, byte) <= Virtual::DrawTraceRead)
+            const auto prior = access_history.find(address + i * sizeof(Word));
+            for (Word byte = 0; byte < 4; ++byte) {
+                if (!(changed & (255u << (byte * 8))))
+                    continue;
+                const Word next = ByteAccess(found->second, byte);
+                if (next <= Virtual::DrawTraceRead)
                     return false;
+                // Equal final bytes are the only admitted overlapping
+                // pure stores. Any read/atomic in either invocation is
+                // classified exclusive or incompatible before this check.
+                if (next == Virtual::DrawTraceStore && prior != access_history.end() &&
+                    ByteAccess(prior->second, byte) == Virtual::DrawTraceStore)
+                    return false;
+            }
         }
         return true;
     }
