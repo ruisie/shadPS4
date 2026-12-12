@@ -607,7 +607,7 @@ S_BUFFER_LOAD_DWORDX2,SMRD,9,ScalarMemory,,src/shader_recompiler/frontend/transl
 S_BUFFER_LOAD_DWORDX4,SMRD,10,ScalarMemory,,src/shader_recompiler/frontend/translate/scalar_memory.cpp,yes,
 S_BUFFER_LOAD_DWORDX8,SMRD,11,ScalarMemory,,src/shader_recompiler/frontend/translate/scalar_memory.cpp,yes,
 S_BUFFER_LOAD_DWORDX16,SMRD,12,ScalarMemory,,src/shader_recompiler/frontend/translate/scalar_memory.cpp,yes,
-S_MEMTIME,SMRD,30,ScalarMemory,,src/shader_recompiler/frontend/translate/scalar_memory.cpp,,
+S_MEMTIME,SMRD,30,ScalarMemory,,src/shader_recompiler/frontend/translate/scalar_memory.cpp,yes,
 S_DCACHE_INV,SMRD,31,ScalarMemory,,,,
 DS_ADD_U32,DS,0,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
 DS_SUB_U32,DS,1,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,

@@ -1016,6 +1016,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             op = {Op::ScalarPcImmediate,dst.code,0,0,*guest_base + pcs[index] + inst.length};
             break;
+        case Opcode::S_MEMTIME:
+            if (inst.encoding != Gcn::InstEncoding::SMRD || !Pair(dst))
+                return bad();
+            op = {Op::ScalarMemtime, dst.code, 0, 0, 0};
+            break;
         case Opcode::S_SETPC_B64:
             if (!indirect_pc || !Pair(a))
                 return bad();

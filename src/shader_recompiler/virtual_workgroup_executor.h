@@ -1379,6 +1379,11 @@ public:
         return count;
     }
 
+    void SetMemtime(Mask value) {
+        for (auto& wave : waves)
+            wave.SetMemtime(value);
+    }
+
     bool InitializeLds(unsigned byte_address, Word value, Word defined_bytes = 15) {
         if (HasLanePrivateLds() || defined_bytes > 15 || byte_address % sizeof(Word) != 0 ||
             byte_address / sizeof(Word) >= lds.size()) {

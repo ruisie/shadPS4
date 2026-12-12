@@ -48,6 +48,8 @@ struct WaveState {
     bool scc_defined{};
     Word m0{};
     bool m0_defined{};
+    Mask memtime{};
+    bool memtime_defined{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};
@@ -77,6 +79,11 @@ struct WaveState {
             return;
         vgpr.at(reg).at(lane) = value;
         vector_defined.at(reg) |= LaneBit(lane);
+    }
+
+    void SetMemtime(Mask value) {
+        memtime = value;
+        memtime_defined = true;
     }
 };
 
@@ -169,6 +176,7 @@ enum class Op : std::uint8_t {
     Half16Alu,
     MixedFloatAlu,
     ScalarPcImmediate,
+    ScalarMemtime,
     ScalarIndirectPc,
     GuestPcEntry,
     LdsSource2,
@@ -1182,6 +1190,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             return Status::InvalidProgram;
         s.SetScalar(i.dst, static_cast<Word>(i.imm));
         s.SetScalar(i.dst + 1, static_cast<Word>(i.imm >> 32));
+        return next();
+    case Op::ScalarMemtime:
+        if ((i.dst & 1u) || i.dst >= OrdinaryScalarRegisters - 1 || i.a || i.b || i.imm)
+            return Status::InvalidProgram;
+        if (!s.memtime_defined)
+            return Status::UndefinedInput;
+        s.SetScalar(i.dst, static_cast<Word>(s.memtime));
+        s.SetScalar(i.dst + 1, static_cast<Word>(s.memtime >> 32));
         return next();
     case Op::ScalarIndirectPc: {
         const bool link = i.dst != NoPcLink;
