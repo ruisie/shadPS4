@@ -6137,7 +6137,13 @@ uint step_wave(uint w) {
         uint atomic_number = (word1 >> 26u) & 15u;
         bool raw_r32 = ((word1 >> 20u) & 63u) == 4u &&
                        (atomic_number == 4u || atomic_number == 5u) && (word3 & 7u) == 4u;
-        uint access = atom ? (raw_r32 ? draw_trace_atomic_class(fn, 1u, rtn) : 2u) : 19u;
+        uint cb, physical_components, physical_number, pf;
+        bool raw32;
+        bool full_store = packed || (coherent_image_format(word1, cb, physical_components,
+            physical_number, pf, raw32) && coherent_identity_selection(word1, word3) &&
+            n == physical_components);
+        uint access = atom ? (raw_r32 ? draw_trace_atomic_class(fn, 1u, rtn) : 2u) :
+                      full_store ? 19u : 2u;
         uint trace, cursor;
         uint trace_status = draw_trace_begin(0u, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
