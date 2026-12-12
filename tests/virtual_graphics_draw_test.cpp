@@ -1474,6 +1474,90 @@ static void CheckDrawBufferOrderingTrace() {
     assert(a == saved_a && b == saved_b);
 }
 
+static void CheckIdenticalBufferStores() {
+    using K = ResourceKind;
+    constexpr Word base = 0x2000, count = 4;
+    const Gpu::RawBinding write{{base, 0, count * 4, 0},
+                               0, count, 0, K::Buffer, false, true};
+    const Gpu::RawBinding peer_write{{base + 4, 0, count * 4, 0},
+                                    0, count, 0, K::Buffer, false, true};
+    const Gpu::RawBinding trace{{}, count, DrawTraceWords, 0, K::DrawBufferTrace, false, true};
+    const std::array wa{write, trace}, wb{peer_write, trace};
+    std::vector<Word> a(count + DrawTraceWords), b(count + DrawTraceWords);
+    R::DrawBufferCoherence domain;
+    assert(domain.Register(base, std::span{a}.first(count), true));
+    assert(domain.Register(base + 4, std::span{b}.first(count), true));
+    domain.Seal();
+    R::ReadOnlyBufferSet av{wa, a, a, {}, &domain}, bv{wb, b, b, {}, &domain};
+    R::CpuDrawBackend backend;
+    const auto run = [&](const auto& binding, const auto& resources, Op op,
+                         Word offset, Word value) {
+        WorkgroupState group(1, 0);
+        auto& wave = group.Waves()[0];
+        for (Word i = 0; i < 4; ++i)
+            wave.SetScalar(i, binding.descriptor[i]);
+        wave.SetVector(20, 0, value);
+        const Instruction code[] = {
+            {op, 20, 0, 0, BufferAddress::NoVector | offset}, {Op::Halt},
+        };
+        return bool(backend.Execute(group, code, 4, resources));
+    };
+    assert(run(write, av, Op::BufferWrite32, 4, 0x11223344u));
+    assert(a[1] == 0x11223344u && b[0] == a[1]);
+    assert(run(peer_write, bv, Op::BufferWrite32, 0, 0x11223344u));
+    const auto saved_a = a, saved_b = b;
+    assert(!run(peer_write, bv, Op::BufferWrite32, 0, 0x11223345u));
+    assert(!run(peer_write, bv, Op::BufferRead32, 0, 0));
+    assert(a == saved_a && b == saved_b);
+
+    // A partially overlapping store is admissible only if its old
+    // covered bytes agree; previously untouched bytes may change.
+    const auto publish_byte_range = [&](Word offset, Word bytes, Word value) {
+        auto output = b;
+        output[0] = value;
+        output[count] = 1;
+        output[count + 1] = base + 4 + offset;
+        output[count + 2] = 0;
+        output[count + 3] = bytes;
+        output[count + 4] = DrawTraceStore;
+        return bv.AcceptOutput(output);
+    };
+    assert(publish_byte_range(1, 2, 0x11223344u));
+    assert(!publish_byte_range(1, 2, 0x11223444u));
+    assert(a == saved_a && b == saved_b);
+
+    // Distinct byte lanes in a previously untouched dword can be
+    // updated separately, including a second partially overlapping store.
+    const auto partial = [&](Word offset, Word bytes, Word value) {
+        auto output = b;
+        output[1] = value;
+        output[count] = 1;
+        output[count + 1] = base + 8 + offset;
+        output[count + 2] = 0;
+        output[count + 3] = bytes;
+        output[count + 4] = DrawTraceStore;
+        return bv.AcceptOutput(output);
+    };
+    assert(partial(0, 2, 0x00003344u));
+    assert(partial(1, 2, 0x00223344u));
+    assert(a[2] == 0x00223344u && b[1] == a[2]);
+    assert(!partial(1, 2, 0x00223444u));
+    assert(a[2] == 0x00223344u && b[1] == a[2]);
+
+    // A store followed by a read in the same wave cannot earn the
+    // pure-store certificate even if the final bytes are unchanged.
+    auto mixed = b;
+    mixed[count] = 2;
+    for (Word i = 0; i < 2; ++i) {
+        const Word at = count + 1 + i * DrawTraceRecordWords;
+        mixed[at] = base + 4;
+        mixed[at + 2] = 4;
+        mixed[at + 3] = i ? DrawTraceRead : DrawTraceStore;
+    }
+    assert(!bv.AcceptOutput(mixed));
+    assert(b[count] == 0);
+}
+
 static void CheckExactResourceCoherence() {
     using K=ResourceKind;
     for(bool extended:{false,true}) {
@@ -1550,6 +1634,7 @@ int main() {
     CheckConvertedCrossStageImages();
     CheckCrossStageBufferCoherence();
     CheckDrawBufferOrderingTrace();
+    CheckIdenticalBufferStores();
     CheckTraceWriteCoverage();
     CheckExactResourceCoherence();
     CheckRecordSnapshotIdentity();
