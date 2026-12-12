@@ -829,6 +829,33 @@ static void CheckImageAtomicReductionTrace() {
         assert(!domain.PrepareImageTrace(trace(DrawTraceRead), bb, b));
         const Word min = DrawImageAtomicAccess(AtomicFunction::MinU, false, r32u, 4);
         assert(!domain.PrepareImageTrace(trace(min), ab, a));
+
+        // Exercise the common CPU/Vulkan output acceptance path as well
+        // as the trace classifier. Each invocation consumes the last
+        // committed snapshot and publishes to the peer in its own format.
+        const R::ReadOnlyBufferSet writer{ab, a, a, {}, nullptr, &domain};
+        const R::ReadOnlyBufferSet peer{bb, b, b, {}, nullptr, &domain};
+        assert(writer.Valid() && peer.Valid());
+        const auto transfer = CoherentImageTransfer::Describe(r32u, bb[0].descriptor[1]);
+        assert(transfer);
+        for (Word value : {0x01020304u, 0x02030405u}) {
+            auto output = a;
+            output[2] = value;
+            std::ranges::copy(trace(add), output.begin() + count);
+            assert(writer.AcceptOutput(output));
+            assert(a[2] == value && a[count] == 0 && b[count] == 0);
+            const auto converted = transfer->Texel(std::array<Word, 4>{value, 0, 0, 1});
+            assert(converted);
+            assert(std::ranges::equal(*converted, std::span{b}.subspan(2, 4)));
+        }
+        const auto saved_a = a, saved_b = b;
+        auto rejected = b;
+        const auto changed = transfer->Texel(std::array<Word, 4>{0x03040506u, 0, 0, 1});
+        assert(changed);
+        std::ranges::copy(*changed, rejected.begin() + 2);
+        std::ranges::copy(trace(DrawTraceExclusive), rejected.begin() + count);
+        assert(!peer.AcceptOutput(rejected));
+        assert(a == saved_a && b == saved_b);
     }
 }
 
