@@ -66,6 +66,8 @@ const uint LDS_SOURCE2 = 90u;
 const uint VECTOR_QUAD_SAD = 91u;
 const uint VECTOR_MASK_ALU = 92u;
 const uint GWS = 93u;
+const uint SCALAR_MEMTIME = 94u;
+const uint DEVICE_MEMORY_BARRIER = 95u;
 const uint GWS_BINDING = 16u << 8u;
 const uint GWS_MAX_COUNTER = 65535u;
 const uint GWS_RESOURCE_BASE = 5u;
@@ -140,8 +142,9 @@ const uint M0 = 34059u, M0_DEFINED = 34060u;
 const uint INTERP_M0 = 34061u, INTERP_CONTEXT_DEFINED = 34062u;
 const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
 const uint EXPORT_LANES = 34575u, EXPORT_VALID = 34577u;
+const uint MEMTIME = 34579u, MEMTIME_DEFINED = 34581u;
 const uint EXPORT_DONE_BIT = 1u, EXPORT_VALID_MASK_BIT = 2u;
-const uint WAVE_WORDS = 34579u;
+const uint WAVE_WORDS = 34582u;
 const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
@@ -5140,6 +5143,17 @@ uint step_wave(uint w) {
         write_s(base,dst,imm.x);
         write_s(base,dst+1u,imm.y);
         break;
+    case SCALAR_MEMTIME:
+        if ((dst&1u)!=0u || dst>=103u || a!=0u || b!=0u || any(notEqual(imm,uvec2(0u))))
+            return INVALID;
+        if (words[base + MEMTIME_DEFINED] == 0u) return UNDEFINED_INPUT;
+        write_s(base, dst, words[base + MEMTIME]);
+        write_s(base, dst + 1u, words[base + MEMTIME + 1u]);
+        break;
+    case DEVICE_MEMORY_BARRIER:
+        if (dst != 0u || a != 0u || b != 0u || any(notEqual(imm,uvec2(0u))))
+            return INVALID;
+        break;
     case SCALAR_INDIRECT_PC: {
         bool link=dst!=128u;
         if ((a&1u)!=0u || a>=103u ||
@@ -7108,7 +7122,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 171u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 172u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

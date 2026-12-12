@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 171;
+constexpr Word AbiVersion = 172;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -45,9 +45,11 @@ constexpr Word InterpDefined = InterpContextDefined + 1;
 constexpr Word InterpValues = InterpDefined + InterpComponents;
 constexpr Word ExportLanes = InterpValues + InterpComponents * 3;
 constexpr Word ExportValid = ExportLanes + 2;
-constexpr Word WaveWords = ExportValid + 2;
+constexpr Word Memtime = ExportValid + 2;
+constexpr Word MemtimeDefined = Memtime + 2;
+constexpr Word WaveWords = MemtimeDefined + 1;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34579);
+static_assert(WaveWords == 34582);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -103,6 +105,8 @@ static_assert(static_cast<Word>(Op::LdsSource2) == 90);
 static_assert(static_cast<Word>(Op::VectorQuadSad) == 91);
 static_assert(static_cast<Word>(Op::VectorMaskAlu) == 92);
 static_assert(static_cast<Word>(Op::Gws) == 93);
+static_assert(static_cast<Word>(Op::ScalarMemtime) == 94);
+static_assert(static_cast<Word>(Op::DeviceMemoryBarrier) == 95);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
@@ -185,6 +189,8 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
         dest[SccDefined] = source.scc_defined;
         dest[M0] = source.m0;
         dest[M0Defined] = source.m0_defined;
+        PutMask(dest, Memtime, source.memtime);
+        dest[MemtimeDefined] = source.memtime_defined;
         dest[InterpM0] = source.interp_m0;
         dest[InterpContextDefined] = source.interp_context_defined;
         for (Word c = 0; c < InterpComponents; ++c) {

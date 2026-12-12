@@ -165,7 +165,6 @@ enum class Op : std::uint8_t {
     FloatClass,
     BufferAtomic64,
     ScalarMemoryRead,
-    DeviceMemoryBarrier,
     Float16Alu,
     GdsAccess32,
     GdsAccess64,
@@ -177,13 +176,14 @@ enum class Op : std::uint8_t {
     Half16Alu,
     MixedFloatAlu,
     ScalarPcImmediate,
-    ScalarMemtime,
     ScalarIndirectPc,
     GuestPcEntry,
     LdsSource2,
     VectorQuadSad,
     VectorMaskAlu,
     Gws,
+    ScalarMemtime,
+    DeviceMemoryBarrier,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
