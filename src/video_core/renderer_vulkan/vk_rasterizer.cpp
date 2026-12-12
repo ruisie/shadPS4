@@ -443,6 +443,23 @@ bool VirtualGraphicsEnabled(u32 subgroup_size) {
     return subgroup_size != 0 && subgroup_size != Shader::Virtual::Width;
 }
 
+bool RequiresVirtualTopology(AmdGpu::PrimitiveType type) {
+    switch (type) {
+    case AmdGpu::PrimitiveType::LineLoop:
+    case AmdGpu::PrimitiveType::RectList:
+    case AmdGpu::PrimitiveType::QuadList:
+    case AmdGpu::PrimitiveType::QuadStrip:
+    case AmdGpu::PrimitiveType::Polygon:
+    case AmdGpu::PrimitiveType::AdjLineList:
+    case AmdGpu::PrimitiveType::AdjLineStrip:
+    case AmdGpu::PrimitiveType::AdjTriangleList:
+    case AmdGpu::PrimitiveType::AdjTriangleStrip:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Until Liverpool's physical resource allocation and persistence are
 // verified, GWS replay is an explicit dispatch-private experiment.
 bool AllowExperimentalGwsReplay() {
@@ -2147,7 +2164,9 @@ struct Rasterizer::VirtualGraphicsResources {
 
 bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
                                     const VirtualIndirectDraw* indirect) {
-    if (!VirtualGraphicsEnabled(instance.SubgroupSize()) || EmulatorSettings.IsPatchShaders() ||
+    const bool topology_requires_virtual = RequiresVirtualTopology(liverpool->regs.primitive_type);
+    if ((!VirtualGraphicsEnabled(instance.SubgroupSize()) && !topology_requires_virtual) ||
+        EmulatorSettings.IsPatchShaders() ||
         EmulatorSettings.IsShaderCollect())
         return false;
     static const bool reported = [this] {
