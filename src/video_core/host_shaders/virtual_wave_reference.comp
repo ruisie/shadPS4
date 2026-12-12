@@ -111,6 +111,7 @@ const uint GDS_ATOMIC_ONLY_IN_PHASE = 1u << 17u;
 const uint GDS_OWNER_MASK = (1u << 29u) - 1u;
 const uint GDS_DRAW_GROUP_BITS = 27u;
 const uint GDS_DRAW_GROUP_MASK = (1u << GDS_DRAW_GROUP_BITS) - 1u;
+const uint GDS_DRAW_STORE_CLASS = 17u;
 const uint GDS_READ_ACCESS = 1u << 29u;
 const uint GDS_ATOMIC_ACCESS = 1u << 30u;
 const uint GDS_WRITE_ACCESS = 1u << 31u;
@@ -230,7 +231,8 @@ uint gds_reduction_class(uint op, uint dst, uint a, uint b, uvec2 imm) {
     return family == 0u ? 0u : family + (width == 2u ? 8u : 0u);
 }
 
-uvec2 track_draw_gds(uint previous, uint last, uint group, uint access, uint reduction) {
+uvec2 track_draw_gds(uint previous, uint last, uint group, uint access, uint reduction,
+                     bool equal_store) {
     uint old_reduction = last >> GDS_DRAW_GROUP_BITS;
     if (previous == 0u || (previous & GDS_OWNER_MASK) == group) {
         uint next = previous == 0u ? reduction : old_reduction == reduction ? reduction : 0u;
@@ -238,7 +240,9 @@ uvec2 track_draw_gds(uint previous, uint last, uint group, uint access, uint red
     }
     if ((previous & ~GDS_OWNER_MASK) == access &&
         (access == GDS_READ_ACCESS ||
-         (access == GDS_ATOMIC_ACCESS && reduction != 0u && old_reduction == reduction)))
+         (access == GDS_ATOMIC_ACCESS && reduction != 0u && old_reduction == reduction) ||
+         (access == GDS_WRITE_ACCESS && reduction == GDS_DRAW_STORE_CLASS &&
+          old_reduction == GDS_DRAW_STORE_CLASS && equal_store)))
         return uvec2(access, group | (reduction << GDS_DRAW_GROUP_BITS));
     return uvec2(0u);
 }
@@ -6346,7 +6350,10 @@ uint step_wave(uint w) {
         uvec4 exchange_old[64];
 
         uint scale = bytes * (stride64 ? 64u : 1u);
-        uint reduction = draw_gds ? gds_reduction_class(op, dst, a, b, imm) : 0u;
+        bool pure_store = draw_gds && store && !source2 && !narrow &&
+            (!atom || (!rtn && !pair && fn == 0u));
+        uint reduction = pure_store ? GDS_DRAW_STORE_CLASS :
+                         draw_gds ? gds_reduction_class(op, dst, a, b, imm) : 0u;
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint relative = counter ? 0u : read_v(base, a, lane);
@@ -6369,7 +6376,7 @@ uint step_wave(uint w) {
                 if ((address & (alignment - 1u)) != 0u || address > size || bytes > size - address)
                     return MEMORY_FAULT;
                 bool writes = store && (!source2 || transfer == 0u || displacement == 0);
-                bool address_atomic = atom ||
+                bool address_atomic = (atom && !pure_store) ||
                     (source2 && transfer == 0u && displacement != 0 && fn != 0u);
                 uint access = address_atomic ? GDS_ATOMIC_ACCESS :
                               writes ? GDS_WRITE_ACCESS : GDS_READ_ACCESS;
@@ -6386,8 +6393,12 @@ uint step_wave(uint w) {
                                                                index - (buffer_data + first)))
                             return CONFLICTING_WRITES;
                         if (draw_gds) {
+                            uint source = transfer != 0u ? second : b;
+                            bool equal_store = pure_store &&
+                                read_v(base, source + k, lane) == words[index];
                             uvec2 tracked = track_draw_gds(words[index + count * 2u],
-                                words[index + count * 3u], params.gds_group, access, reduction);
+                                words[index + count * 3u], params.gds_group, access, reduction,
+                                equal_store);
                             next_owner[lane][slot] = tracked.x;
                             next_last[lane][slot] = tracked.y;
                         } else {
@@ -6454,7 +6465,7 @@ uint step_wave(uint w) {
                 }
             }
         }
-        if (draw_gds && (atom || source2) && reduction == 0u) {
+        if (draw_gds && (atom || source2) && (reduction == 0u || pure_store)) {
             for (uint lane = 0u; lane < 64u; ++lane) {
                 if (!lane_set(exec_mask, lane)) continue;
                 for (uint prior = 0u; prior < lane; ++prior) {
@@ -7076,7 +7087,7 @@ void main() {
     }
     buffer_base = stride * params.groups;
     buffer_count = params.buffer_words != 0u ? max(1u, params.buffer_count) : 0u;
-    if (params.version != 168u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 169u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
