@@ -569,6 +569,43 @@ struct VulkanDrawBackend {
         assert(std::equal(factors.begin(),factors.end(),expected_factors.begin()));
         return expected;
     }
+    bool ExecutePrivateStageBatch(
+        std::span<const Shader::Replay::DrawPrivateStageGroup> groups,
+        std::span<const Instruction> code, Word budget) {
+        namespace R = Shader::Replay;
+        // Compare the very same packed execution helper used by the
+        // real rasterizer against the independent CPU oracle.
+        std::vector<std::vector<Word>> outputs(groups.size()), checkpoints(groups.size());
+        std::vector<R::DrawPrivateStageGroup> oracle;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            outputs[i].resize(groups[i].output.size());
+            oracle.push_back({groups[i].state, groups[i].resources, outputs[i],
+                              groups[i].checkpoint ? &checkpoints[i] : nullptr});
+        }
+        R::CpuDrawBackend cpu;
+        const bool expected = cpu.ExecutePrivateStageBatch(oracle, code, budget);
+        const bool actual = R::ExecutePackedPrivateStageBatch(
+            groups, code, budget, 64ull * 1024 * 1024,
+            R::DrawSynchronizedBatch::MaxCheckpointBytes,
+            [&](const auto& dispatch, auto program_words, auto packed) {
+                Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+                Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                device.Execute(vm, dispatch);
+                std::copy_n(state.mapped, packed.size(), packed.begin());
+                ++checks;
+                return true;
+            }, [](auto, auto, auto) {});
+        assert(expected == actual);
+        if (actual) {
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                assert(std::ranges::equal(outputs[i], groups[i].output));
+                if (groups[i].checkpoint)
+                    assert(checkpoints[i] == *groups[i].checkpoint);
+            }
+        }
+        return actual;
+    }
     Shader::Fragment::BatchResult Merge(const Shader::Fragment::MergerState& state,
         std::span<Shader::Fragment::SampleState> framebuffer,
         std::span<const Shader::Fragment::OrderedSampleEvent> events) {
@@ -1202,6 +1239,40 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     assert(off_evaluated.status==R::DrawStatus::Success&&
            off_evaluated.offchip_words[2+2*off_index]==half&&
            off_evaluated.offchip_words[3+2*off_index]==1);
+    // Independent LS/HS residencies have separate LDS and offchip
+    // surfaces even when their shader and descriptor values are identical.
+    auto independent_a = off_patch, independent_b = off_patch;
+    independent_a.relative_patch = independent_b.relative_patch = 0;
+    ++independent_b.mode.patch.patch;
+    std::vector<Instruction> independent_ls(std::begin(off_ls), std::end(off_ls));
+    independent_ls[1] = {Op::VMove, 1, 6, 0};
+    const R::PatchRegister local_a[] = {
+        {0,0,5,true},{0,1,6,true},{0,2,7,true},{0,3,8,true},{0,6,half,false}};
+    const R::PatchRegister local_b[] = {
+        {0,0,5,true},{0,1,6,true},{0,2,7,true},{0,3,8,true},{0,6,one,false}};
+    independent_a.local = {independent_ls, 1, local_a};
+    independent_b.local = {independent_ls, 1, local_b};
+    const std::array<R::PatchWork, 2> independent{independent_a, independent_b};
+    const auto independent_results = R::EvaluateIndependentPatches(independent, backend, 64);
+    assert(independent_results && independent_results->size() == 2);
+    assert((*independent_results)[0].offchip_words[2 + 2 * off_index] == half);
+    assert((*independent_results)[1].offchip_words[2 + 2 * off_index] == one);
+    for (Word i = 0; i < independent.size(); ++i) {
+        const auto single = R::EvaluatePatch(independent[i], backend, 64);
+        assert(single.status == R::DrawStatus::Success);
+        const auto& batched = (*independent_results)[i];
+        assert(single.offchip_words == batched.offchip_words &&
+               single.factor_words == batched.factor_words);
+        assert(single.lds.size() == batched.lds.size());
+        for (Word k = 0; k < single.lds.size(); ++k)
+            assert(single.lds[k].value == batched.lds[k].value &&
+                   single.lds[k].defined_bytes == batched.lds[k].defined_bytes);
+    }
+    auto broken = independent;
+    const R::PatchRegister missing_value[] = {
+        {0,0,5,true},{0,1,6,true},{0,2,7,true},{0,3,8,true}};
+    broken[1].local.inputs = missing_value;
+    assert(!R::EvaluateIndependentPatches(broken, backend, 64));
     auto off_tes=std::vector<Instruction>(std::begin(tes),std::end(tes));
     off_tes[0]={Op::VImm,4,0,0,off_addr};
     off_tes.insert(off_tes.begin()+1,{Op::PatchMemoryTransfer,4,4,0,immediate_base});
