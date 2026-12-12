@@ -494,7 +494,7 @@ public:
                 continue;
             const Word index = trace[at], offset = trace[at + 2], access = trace[at + 3];
             if (index >= bindings.size() || bindings.size() - index < 2 ||
-                !access || access > DrawTraceExclusive + 8)
+                !access || (access > DrawTraceExclusive + 8 && access != DrawTraceStore))
                 return std::nullopt;
             const auto& low = bindings[index];
             const auto& high = bindings[index + 1];
@@ -509,7 +509,7 @@ public:
                 low.first != high.first || low.count != high.count)
                 return std::nullopt;
             const auto key = Image(low, high);
-            if (access > DrawTraceExclusive &&
+            if (access > DrawTraceExclusive && access != DrawTraceStore &&
                 !DrawImageAtomicField(key.descriptor[1], key.descriptor[3]))
                 return std::nullopt;
             const auto source = std::ranges::find_if(mappings, [&](const auto& m) {
@@ -642,9 +642,28 @@ public:
             return false;
         const auto index = static_cast<std::size_t>(source - mappings.begin());
         std::vector<std::pair<Word, Word>> writes;
-        for (const auto& record : local)
-            if (record.mapping == index && record.access > Virtual::DrawTraceRead)
-                writes.emplace_back(record.first, record.end);
+        for (const auto& record : local) {
+            if (record.mapping != index || record.access <= Virtual::DrawTraceRead)
+                continue;
+            writes.emplace_back(record.first, record.end);
+            if (record.access != Virtual::DrawTraceStore)
+                continue;
+            // Raw aliases project a physical store to every writable view.
+            // Require the same final canonical texel on all intersections
+            // with earlier pure stores before publishing any snapshot.
+            const auto& intervals = image_history[index];
+            auto it = intervals.lower_bound(record.first);
+            if (it != intervals.begin())
+                --it;
+            for (; it != intervals.end() && it->first < record.end; ++it) {
+                const Word first = std::max(record.first, it->first);
+                const Word end = std::min(record.end, it->second.end);
+                if (first < end && it->second.access == Virtual::DrawTraceStore &&
+                    !std::ranges::equal(before.subspan(first, end - first),
+                                        after.subspan(first, end - first)))
+                    return false;
+            }
+        }
         std::ranges::sort(writes);
         std::size_t cursor = 0;
         for (const auto& [first, end] : writes) {
