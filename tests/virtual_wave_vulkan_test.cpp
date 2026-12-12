@@ -5660,6 +5660,107 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
     return checks;
 }
 
+static unsigned TestSynchronizedSharedVmem(Device& device, Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    using Batch = R::DrawSynchronizedBatch;
+    constexpr Word invocations = 64, count = 2;
+    unsigned checks = 0;
+    for (bool image : {false, true}) {
+        for (Word quantum : {1u, 3u, 8u}) {
+            std::vector<Word> memory(image ? 18u : 4u);
+            if (image)
+                memory[0] = memory[1] = 2;
+            std::vector<Gpu::RawBinding> bindings;
+            if (image) {
+                bindings.push_back({{1, (4u << 20) | (4u << 26), 3, 4},
+                                    0, 18, 0, ResourceKind::ImageWriteLow});
+                bindings.push_back({{5, 6, 7, 8}, 0, 18, 4, ResourceKind::ImageWriteHigh});
+            } else {
+                bindings.push_back({{0x1000, 0, 16, 0}, 0, 4, 0,
+                                    ResourceKind::Buffer, false, true});
+            }
+            const R::ReadOnlyBufferSet shared{bindings, memory, memory};
+            const Instruction store = image ? Instruction{Op::ImageStore2D, 2, 0, 0, 1} :
+                                               Instruction{Op::BufferWrite32, 2, 0, 0, 0};
+            const Instruction load = image ? Instruction{Op::ImageLoad2D, 4, 0, 0, 1} :
+                                              Instruction{Op::BufferRead32, 4, 0, 0, 0};
+            const Instruction code[] = {
+                {Op::Gws, 0, 3, 0, GwsControl(GwsFunction::Init, 0)},
+                store,
+                {Op::Gws, 0, 3, 0, GwsControl(GwsFunction::Barrier, 0)},
+                load,
+                {Op::Halt},
+            };
+            std::vector<WorkgroupState> groups;
+            for (Word i = 0; i < count; ++i) {
+                groups.emplace_back(invocations, 0);
+                auto& wave = groups.back().Waves()[0];
+                wave.pc = i ? 2 : 0;
+                wave.exec = LaneBit(32);
+                wave.m0_defined = true;
+                wave.m0 = 0;
+                for (Word k = 0; k < (image ? 8u : 4u); ++k)
+                    wave.SetScalar(k, bindings[k / 4].descriptor[k % 4]);
+                wave.SetVector(0, 32, 0);
+                wave.SetVector(1, 32, 0);
+                wave.SetVector(2, 32, 71);
+                wave.SetVector(3, 32, count - 1);
+            }
+            const auto original = memory;
+            assert(!Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes, shared));
+            const auto create = [&] {
+                return Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes, shared, {},
+                                     Batch::SharedMemoryOrder::CallerCertified);
+            };
+            auto cpu = create(), gpu = create();
+            assert(cpu && gpu);
+            const auto run = [&](const auto& dispatch, auto program_words, auto packed) {
+                Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+                Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+                assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+                device.Execute(vm, dispatch);
+                std::copy_n(state.mapped, packed.size(), packed.begin());
+                ++checks;
+                return true;
+            };
+            const auto expected = cpu->ExecuteReference(groups, code, 32, quantum);
+            const auto actual = gpu->Execute(code, 32, quantum, run);
+            assert(expected && actual && expected->groups == actual->groups &&
+                   expected->shared_resources == actual->shared_resources);
+            assert(actual->shared_resources[image ? 2u : 0u] == 71);
+            for (const auto& checkpoint : actual->groups)
+                assert(checkpoint[Gpu::HeaderWords + Gpu::Vgpr + 4 * Width + 32] == 71);
+            assert(memory == original); // never publish directly to the caller
+            auto failed = create();
+            assert(failed && !failed->Execute(code, 1, quantum, run));
+            assert(memory == original);
+            if (image) {
+                auto corrupt = create();
+                assert(corrupt);
+                assert(!corrupt->Execute(code, 32, quantum, [&](const auto& dispatch,
+                                                               auto program, auto packed) {
+                    if (!run(dispatch, program, packed))
+                        return false;
+                    // Header dimensions must remain immutable.
+                    packed[packed.size() - dispatch.buffer_words] ^= 1u;
+                    return true;
+                }));
+            } else {
+                // A separately backed physical alias is not a canonical
+                // snapshot, even when both initial values are identical.
+                auto alias = bindings.front();
+                alias.sgpr = 4;
+                alias.first = 4;
+                std::vector<Word> duplicated(8);
+                std::array<Gpu::RawBinding, 2> split{bindings.front(), alias};
+                assert(!Batch::Create(groups, {0, 1}, {}, Batch::MaxCheckpointBytes,
+                    {split, duplicated, duplicated}, {}, Batch::SharedMemoryOrder::CallerCertified));
+            }
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsCheckpointReplay(Device& device, Vulkan::VirtualWaveReference& vm) {
     // A dispatch containing no backwards branches can still need global
     // progress. Compare resident and spilled scheduling with one shared
@@ -8416,6 +8517,7 @@ int main(int argc, char** argv) {
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGraphicsSynchronizedBatch(device, vm);
+    checks += TestSynchronizedSharedVmem(device, vm);
     checks += TestGwsGdsDispatchFences(device, vm);
     checks += TestGwsFenceRetirement(device, vm);
     checks += TestPartialGwsGroupFences(device, vm);
