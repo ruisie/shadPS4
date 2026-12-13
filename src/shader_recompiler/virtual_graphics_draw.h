@@ -4152,6 +4152,13 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     if ((gs.clip_distance_mask & ~0xffu) || (gs.cull_distance_mask & ~0xffu) ||
         (gs.clip_distance_mask & gs.cull_distance_mask))
         return fail(DrawStatus::InvalidInput);
+    for (Word target = 14; target <= 15; ++target) {
+        const Word first = (target - 14) * 4;
+        const Word enabled = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
+        const bool exported = (gs.output_targets & (1u << target)) != 0;
+        if (bool(enabled) != exported)
+            return fail(DrawStatus::UnsupportedStage);
+    }
     if (gs.synchronized && !gs.synchronized->Valid(gs.resources))
         return fail(DrawStatus::InvalidInput);
     GeometryResult result;
