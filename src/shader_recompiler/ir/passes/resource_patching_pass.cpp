@@ -239,8 +239,18 @@ void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors
                       const Profile& profile) {
     IR::Inst& inst = *resource.user;
 
+    const auto sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(resource.sharps[0]);
+    if (sharp_fetch.summary == SharpFetch<AmdGpu::Buffer>::Summary::Invalid) {
+        LOG_ERROR(Render_Recompiler,
+                  "Invalid buffer descriptor source requires virtual execution at shader {:#x}",
+                  info.pgm_hash);
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return;
+    }
+
     const u32 buffer_binding = descriptors.Add(BufferResource{
-        .sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(resource.sharps[0]),
+        .sharp_fetch = sharp_fetch,
         .used_types = BufferDataType(inst, profile),
         .buffer_type = BufferType::Guest,
         .is_written = IsBufferStore(inst),
@@ -920,6 +930,16 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
                           const AmdGpu::Image& image) {
     const auto handle = inst.Arg(0);
     const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
+    if (sampler_res.sharp_fetch.summary ==
+            SharpFetch<AmdGpu::Sampler>::Summary::Invalid ||
+        (sampler_res.post_op == SharpFetchPostOp::DisableAnisoIfSingleLod &&
+         sampler_res.post_op_tsharp_dw3_off >= info.flattened_ud_buf.size())) {
+        // GetSharp cannot recover a sampler from an unknown flat-buffer
+        // source.  Do not let it manufacture a zero sampler or let the
+        // post-op index read outside the captured user-data snapshot.
+        RejectUnsupportedImage(info, "Invalid sampler descriptor");
+        return;
+    }
     const auto sampler = sampler_res.GetSharp(info);
     if (HasUnsupportedNativeSamplerClamp(sampler)) {
         RejectUnsupportedImage(info, "Unsupported sampler clamp");
