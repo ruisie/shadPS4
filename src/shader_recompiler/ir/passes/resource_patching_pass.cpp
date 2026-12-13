@@ -360,6 +360,20 @@ void RejectUnsupportedImage(Info& info, const char* kind) {
     info.requires_virtual_execution = true;
 }
 
+bool HasUnsupportedNativeSamplerClamp(const AmdGpu::Sampler& sampler) {
+    const auto unsupported = [](const AmdGpu::ClampMode mode) {
+        // Vulkan has no address mode for the guest's half-border variants.
+        // Mapping them to clamp-to-border or mirror-clamp-to-edge changes
+        // samples outside the [0, 1] interval, so they must not reach the
+        // native sampler constructor.
+        return mode == AmdGpu::ClampMode::ClampHalfBorder ||
+               mode == AmdGpu::ClampMode::MirrorOnceHalfBorder ||
+               mode == AmdGpu::ClampMode::MirrorOnceBorder;
+    };
+    return unsupported(sampler.clamp_x) || unsupported(sampler.clamp_y) ||
+           unsupported(sampler.clamp_z);
+}
+
 void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
                      const Profile& profile) {
     IR::Inst& inst = *resource.user;
@@ -907,6 +921,10 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     const auto handle = inst.Arg(0);
     const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
     const auto sampler = sampler_res.GetSharp(info);
+    if (HasUnsupportedNativeSamplerClamp(sampler)) {
+        RejectUnsupportedImage(info, "Unsupported sampler clamp");
+        return;
+    }
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
