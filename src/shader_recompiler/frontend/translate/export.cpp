@@ -152,18 +152,6 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
         color_buffer_idx = 0;
     }
 
-    if (mrt == IR::Attribute::RenderTarget0 && runtime_info.hw.fs.alpha_to_mask_enable) {
-        IR::U32 level = ir.Imm32(0u);
-        if (exp.compr ? (exp.en & 4) : (exp.en & 8)) {
-            level =
-                exp.compr
-                    ? AlphaToMaskLevel(ir.GetVectorReg(IR::VectorReg(inst.src[1].code)),
-                                       runtime_info.hw.fs.mrt0_export_format)
-                    : AlphaToMaskLevel(ir.GetVectorReg<IR::F32>(IR::VectorReg(inst.src[3].code)));
-        }
-        ExportAlphaToMask(level);
-    }
-
     const auto color_buffer = runtime_info.hw.fs.color_buffers[color_buffer_idx];
     const auto export_format = AmdGpu::ShaderExportFormat(color_buffer.export_format);
     if (export_format == AmdGpu::ShaderExportFormat::Zero || exp.en == 0) {
@@ -176,6 +164,18 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
         // packing domains. Do not call a format helper with a mismatched
         // domain and turn malformed state into an assertion.
         return LogMissingOpcode(inst);
+    }
+
+    if (mrt == IR::Attribute::RenderTarget0 && runtime_info.hw.fs.alpha_to_mask_enable) {
+        IR::U32 level = ir.Imm32(0u);
+        if (exp.compr ? (exp.en & 4) : (exp.en & 8)) {
+            level =
+                exp.compr
+                    ? AlphaToMaskLevel(ir.GetVectorReg(IR::VectorReg(inst.src[1].code)),
+                                       runtime_info.hw.fs.mrt0_export_format)
+                    : AlphaToMaskLevel(ir.GetVectorReg<IR::F32>(IR::VectorReg(inst.src[3].code)));
+        }
+        ExportAlphaToMask(level);
     }
 
     std::array<IR::F32, 4> components{};
@@ -302,6 +302,14 @@ void Translator::EmitExport(const GcnInst& inst) {
     }
 
     const IR::Attribute attrib{inst.control.exp.target};
+    const u32 target = static_cast<u32>(attrib);
+    const bool legal_target = target <= static_cast<u32>(IR::Attribute::RenderTarget7) ||
+                              attrib == IR::Attribute::Depth ||
+                              (attrib == IR::Attribute::Null && inst.control.exp.en == 0) ||
+                              target >= static_cast<u32>(IR::Attribute::Position0);
+    if (!legal_target) {
+        return LogMissingOpcode(inst);
+    }
     if (IR::IsMrt(attrib)) {
         return ExportRenderTarget(inst);
     }
