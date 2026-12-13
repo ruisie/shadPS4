@@ -695,13 +695,46 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
         key.num_samples = std::max(key.num_samples, color_samples);
     }
 
-    // Force all color samples to match depth samples to avoid unsupported MSAA configuration
+    const auto sample_count_bit = [](u32 samples) -> vk::SampleCountFlags {
+        switch (samples) {
+        case 1:
+            return vk::SampleCountFlagBits::e1;
+        case 2:
+            return vk::SampleCountFlagBits::e2;
+        case 4:
+            return vk::SampleCountFlagBits::e4;
+        case 8:
+            return vk::SampleCountFlagBits::e8;
+        case 16:
+            return vk::SampleCountFlagBits::e16;
+        default:
+            return {};
+        }
+    };
+    const auto supports_samples = [&](u32 samples, vk::SampleCountFlags supported) {
+        const auto bit = sample_count_bit(samples);
+        return bit && (supported & bit);
+    };
+    if (db_enabled && !supports_samples(key.depth_samples, instance.GetDepthSampleCounts())) {
+        requires_virtual_execution = true;
+        return false;
+    }
+    for (const u8 samples : key.color_samples) {
+        if (samples && !supports_samples(samples, instance.GetColorSampleCounts())) {
+            requires_virtual_execution = true;
+            return false;
+        }
+    }
+
+    // Native Vulkan cannot represent these mixed guest attachment counts. Do
+    // not replace them with the depth count: that changes sample addressing
+    // and the fragment shader's sample mask semantics.
     if (color_samples != 0) {
         const bool depth_mismatch = db_enabled && color_samples != key.depth_samples;
         if (!all_color_samples_same && !instance.IsMixedAnySamplesSupported() ||
             all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported()) {
-            key.color_samples.fill(key.depth_samples);
-            key.num_samples = key.depth_samples;
+            requires_virtual_execution = true;
+            return false;
         }
     }
 
