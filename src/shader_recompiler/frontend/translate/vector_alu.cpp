@@ -214,6 +214,77 @@ static bool IsNativeFp16Arithmetic(Opcode opcode) {
     }
 }
 
+static bool NativeFp64ArithmeticSupported(const Profile& profile,
+                                          const RuntimeInfo& runtime_info) {
+    if (!profile.support_float64) {
+        return false;
+    }
+    if (profile.fast_shader_math) {
+        return true;
+    }
+
+    const auto fp32_denorm = runtime_info.props.fp_denorm_mode32;
+    const auto fp64_denorm = runtime_info.props.fp_denorm_mode16_64;
+    if (fp32_denorm != fp64_denorm && !profile.supports_denorm_behavior_independence) {
+        return false;
+    }
+    const auto supports_denorm = [](AmdGpu::FpDenormMode mode, bool preserve, bool flush) {
+        switch (mode) {
+        case AmdGpu::FpDenormMode::InOutFlush:
+            return flush;
+        case AmdGpu::FpDenormMode::InOutAllow:
+            return preserve;
+        case AmdGpu::FpDenormMode::InAllowOutFlush:
+        case AmdGpu::FpDenormMode::InFlushOutAllow:
+            return false;
+        }
+        return false;
+    };
+    if (!supports_denorm(fp64_denorm, profile.support_fp64_denorm_preserve,
+                         profile.support_fp64_denorm_flush)) {
+        return false;
+    }
+
+    const auto fp32_round = runtime_info.props.fp_round_mode32;
+    const auto fp64_round = runtime_info.props.fp_round_mode16_64;
+    if (fp32_round != fp64_round && !profile.supports_rounding_mode_independence) {
+        return false;
+    }
+    if (fp64_round != AmdGpu::FpRoundMode::NearestEven &&
+        (fp64_round != AmdGpu::FpRoundMode::ToZero || !profile.support_fp64_round_to_zero)) {
+        return false;
+    }
+
+    return profile.support_fp64_signed_zero_inf_nan_preserve;
+}
+
+static bool IsNativeFp64Arithmetic(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_CVT_I32_F64:
+    case Opcode::V_CVT_F64_I32:
+    case Opcode::V_CVT_F64_U32:
+    case Opcode::V_CVT_U32_F64:
+    case Opcode::V_CVT_F32_F64:
+    case Opcode::V_CVT_F64_F32:
+    case Opcode::V_TRUNC_F64:
+    case Opcode::V_FLOOR_F64:
+    case Opcode::V_CEIL_F64:
+    case Opcode::V_RNDNE_F64:
+    case Opcode::V_FREXP_EXP_I32_F64:
+    case Opcode::V_FREXP_MANT_F64:
+    case Opcode::V_FRACT_F64:
+    case Opcode::V_FMA_F64:
+    case Opcode::V_LDEXP_F64:
+    case Opcode::V_ADD_F64:
+    case Opcode::V_MUL_F64:
+    case Opcode::V_MIN_F64:
+    case Opcode::V_MAX_F64:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // These integer families are lane-local but do not share the generic
 // floating-point modifier semantics. Only admit explicitly modeled fields.
 static bool PlainIntegerOperand(const InstOperand& operand, bool allow_half = false,
@@ -462,6 +533,14 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     }
     if ((IsNativeFp16Arithmetic(inst.opcode) || DecodeFloat16Compare(inst.opcode)) &&
         !NativeFp16ArithmeticSupported(profile, runtime_info)) {
+        return LogMissingOpcode(inst);
+    }
+    if (IsNativeFp64Arithmetic(inst.opcode) &&
+        !NativeFp64ArithmeticSupported(profile, runtime_info)) {
+        return LogMissingOpcode(inst);
+    }
+    if (const auto cmp = DecodeFloatCompare(inst.opcode);
+        cmp && cmp->wide && !NativeFp64ArithmeticSupported(profile, runtime_info)) {
         return LogMissingOpcode(inst);
     }
     const auto& src = inst.src[0];
