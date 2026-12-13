@@ -49,7 +49,7 @@ public:
             return false;
         }
         return kernel.Record(cmd, std::as_bytes(std::span{&info, 1}),
-                             static_cast<std::uint32_t>((pixels + LocalSize - 1) / LocalSize));
+                             static_cast<std::uint32_t>((layer_pixels + LocalSize - 1) / LocalSize));
     }
 
 private:
