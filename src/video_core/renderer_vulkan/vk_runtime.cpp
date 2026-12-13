@@ -469,7 +469,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
-void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
+bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
         if ((instance.IsMaintenance8Supported() ||
              src->info.props.is_depth == dst->info.props.is_depth) &&
@@ -482,6 +482,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                 staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
         }
+        return true;
     } else if (src->info.num_samples > 1 && dst->info.num_samples == 1 &&
                !src->info.props.is_depth && !dst->info.props.is_depth &&
                src->aspect_mask == dst->aspect_mask &&
@@ -496,6 +497,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             .extent = {},
         };
         ResolveImage(src, dst, full_range, full_range);
+        return true;
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
                !src->info.props.is_depth && !dst->info.props.is_depth &&
                src->aspect_mask == dst->aspect_mask &&
@@ -520,6 +522,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                          src->GetImage(), dst->GetImage());
         dst->flags |= VideoCore::ImageFlagBits::GpuModified;
         dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+        return true;
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
                dst->info.props.is_depth) {
         // Perform a rendering pass to transfer the channels of source as samples in dest.
@@ -538,8 +541,12 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
         blit_helper->ReinterpretColorAsMsDepth(
             dst->info.size.width, dst->info.size.height, actual_dst_samples, src->info.pixel_format,
             dst->info.pixel_format, src->GetImage(), dst->GetImage());
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+        return true;
     } else {
         LOG_WARNING(Render_Vulkan, "Unimplemented depth overlap copy");
+        return false;
     }
 }
 
