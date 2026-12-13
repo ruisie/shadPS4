@@ -265,8 +265,20 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_BITSET_B64(inst, 1);
         case Opcode::S_AND_SAVEEXEC_B64:
             return S_SAVEEXEC_B64(NegateMode::None, false, inst);
+        case Opcode::S_OR_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(NegateMode::None, true, inst);
+        case Opcode::S_XOR_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(NegateMode::None, false, inst, true);
+        case Opcode::S_ANDN2_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(NegateMode::Src1, false, inst);
         case Opcode::S_ORN2_SAVEEXEC_B64:
             return S_SAVEEXEC_B64(NegateMode::Src1, true, inst);
+        case Opcode::S_NAND_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(NegateMode::Result, false, inst);
+        case Opcode::S_NOR_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(NegateMode::Result, true, inst);
+        case Opcode::S_XNOR_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(NegateMode::Result, false, inst, true);
         case Opcode::S_ABS_I32:
             return S_ABS_I32(inst);
         default:
@@ -789,7 +801,8 @@ void Translator::S_BITSET_B64(const GcnInst& inst, u32 bit_value) {
     SetDst64(inst.dst[0], result);
 }
 
-void Translator::S_SAVEEXEC_B64(NegateMode negate, bool is_or, const GcnInst& inst) {
+void Translator::S_SAVEEXEC_B64(NegateMode negate, bool is_or, const GcnInst& inst,
+                                bool is_xor) {
     IR::U64 exec{ir.Ballot(ir.GetExec())};
     const IR::U64 src{GetSrc64(inst.src[0])};
     SetDst64(inst.dst[0], exec);
@@ -798,7 +811,8 @@ void Translator::S_SAVEEXEC_B64(NegateMode negate, bool is_or, const GcnInst& in
     if (negate == NegateMode::Src1) {
         exec = ir.BitwiseNot(exec);
     }
-    IR::U64 result = is_or ? ir.BitwiseOr(exec, src) : ir.BitwiseAnd(exec, src);
+    IR::U64 result = is_xor ? ir.BitwiseXor(exec, src) :
+                              is_or ? ir.BitwiseOr(exec, src) : ir.BitwiseAnd(exec, src);
     if (negate == NegateMode::Result) {
         result = ir.BitwiseNot(result);
     }
