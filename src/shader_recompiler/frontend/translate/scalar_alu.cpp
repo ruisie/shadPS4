@@ -156,11 +156,9 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
                 return;
             }
             if (dst.field == OperandField::ExecLo) {
-                if (info.hw_stage == HwStage::Compute) {
-                    info.requires_virtual_execution = true;
-                    return LogMissingOpcode(inst);
-                }
-                break;
+                // Native SSA carries the execution predicate separately; it
+                // cannot represent a packed WQM writeback to EXEC.
+                return LogMissingOpcode(inst);
             }
             if (dst.field != OperandField::ScalarGPR && dst.field != OperandField::VccLo) {
                 LogMissingOpcode(inst);
