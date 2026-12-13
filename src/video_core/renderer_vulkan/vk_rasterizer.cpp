@@ -325,9 +325,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
         return;
     }
+    if (!BindVertexBuffers(pipeline)) {
+        TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
+        return;
+    }
     const auto state = BeginRendering(pipeline);
 
-    BindVertexBuffers(pipeline);
     if (is_indexed) {
         BindIndexBuffer(index_offset);
     }
@@ -420,9 +423,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         try_virtual(true);
         return;
     }
+    if (!BindVertexBuffers(pipeline)) {
+        try_virtual(true);
+        return;
+    }
     const auto state = BeginRendering(pipeline);
 
-    BindVertexBuffers(pipeline);
     if (is_indexed) {
         BindIndexBuffer(0, true);
     }
@@ -6442,7 +6448,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     return true;
 }
 
-void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+bool Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto& regs = liverpool->regs;
     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
@@ -6452,6 +6458,20 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
                               regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
 
+    for (const auto& buffer : guest_buffers) {
+        const u64 required_size = buffer.GetSize();
+        const u64 mapped_size = buffer.base_address != 0
+                                    ? MappedSize(buffer.base_address, required_size)
+                                    : 0;
+        if (!buffer.Valid() || buffer.base_address == 0 || required_size == 0 ||
+            mapped_size < required_size) {
+            LOG_ERROR(Render_Vulkan,
+                      "Rejecting native vertex descriptor address={:#x}, size={}, mapped={}",
+                      buffer.base_address, required_size, mapped_size);
+            return false;
+        }
+    }
+
     if (instance.IsVertexInputDynamicState()) {
         // Update current vertex inputs.
         const auto cmdbuf = scheduler.CommandBuffer();
@@ -6460,7 +6480,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
 
     if (bindings.empty()) {
         // If there are no bindings, there is nothing further to do.
-        return;
+        return true;
     }
 
     struct BufferRange {
@@ -6543,6 +6563,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         cmdbuf.bindVertexBuffers2(0, num_buffers, host_buffers.data(), host_offsets.data(),
                                   host_sizes.data(), host_strides.data());
     }
+    return true;
 }
 
 bool Rasterizer::ValidateNativeIndexBuffer(u32 index_offset, u32 num_indices) {

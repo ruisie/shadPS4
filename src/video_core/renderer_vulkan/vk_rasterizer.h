@@ -154,7 +154,7 @@ private:
     void BindTextures(u32 num_images);
     bool BindResources(const Pipeline* pipeline);
 
-    void BindVertexBuffers(const GraphicsPipeline* pipeline);
+    bool BindVertexBuffers(const GraphicsPipeline* pipeline);
     bool ValidateNativeIndexBuffer(u32 index_offset, u32 num_indices);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
 
