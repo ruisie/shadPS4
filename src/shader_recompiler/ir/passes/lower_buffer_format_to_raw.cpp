@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/logging/log.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -25,6 +26,34 @@ static bool IsBufferFormatLoad(const IR::Inst& inst) {
 
 static bool IsBufferFormatStore(const IR::Inst& inst) {
     return inst.GetOpcode() == IR::Opcode::StoreBufferFormatF32;
+}
+
+static bool IsNativeBufferFormat(AmdGpu::DataFormat format) {
+    switch (format) {
+    case AmdGpu::DataFormat::Format8:
+    case AmdGpu::DataFormat::Format16:
+    case AmdGpu::DataFormat::Format8_8:
+    case AmdGpu::DataFormat::Format32:
+    case AmdGpu::DataFormat::Format16_16:
+    case AmdGpu::DataFormat::Format10_11_11:
+    case AmdGpu::DataFormat::Format2_10_10_10:
+    case AmdGpu::DataFormat::Format8_8_8_8:
+    case AmdGpu::DataFormat::Format32_32:
+    case AmdGpu::DataFormat::Format16_16_16_16:
+    case AmdGpu::DataFormat::Format32_32_32:
+    case AmdGpu::DataFormat::Format32_32_32_32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void RejectBufferFormat(Info& info, AmdGpu::DataFormat format) {
+    LOG_ERROR(Render_Recompiler,
+              "Native typed buffer lowering does not support data format {} at shader {:#x}",
+              format, info.pgm_hash);
+    info.translation_failed = true;
+    info.requires_virtual_execution = true;
 }
 
 static IR::Value LoadBufferFormat(IR::IREmitter& ir, const IR::Value handle, const IR::U32 address,
@@ -202,11 +231,37 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
     const auto is_inst_typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
     const auto data_format =
         is_inst_typed ? AmdGpu::RemapDataFormat(flags.inst_data_fmt.Value()) : buffer.GetDataFmt();
+    const auto num_format = is_inst_typed
+                                ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), data_format)
+                                : buffer.GetNumberFmt();
+
+    if (data_format == AmdGpu::DataFormat::FormatInvalid) {
+        LOG_WARNING(Render_Recompiler, "Skipping lowering for null buffer sharp");
+        if (IsBufferFormatLoad(inst)) {
+            inst.ReplaceUsesWithAndRemove(
+                ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));
+        } else {
+            inst.Invalidate();
+        }
+        return;
+    }
+    if (!IsNativeBufferFormat(data_format)) {
+        RejectBufferFormat(info, data_format);
+        return;
+    }
+    if ((data_format == AmdGpu::DataFormat::Format32 ||
+         data_format == AmdGpu::DataFormat::Format32_32 ||
+         data_format == AmdGpu::DataFormat::Format32_32_32 ||
+         data_format == AmdGpu::DataFormat::Format32_32_32_32) &&
+        num_format != AmdGpu::NumberFormat::Uint && num_format != AmdGpu::NumberFormat::Sint &&
+        num_format != AmdGpu::NumberFormat::Float) {
+        RejectBufferFormat(info, data_format);
+        return;
+    }
+
     const auto format_info = FormatInfo{
         .data_format = data_format,
-        .num_format = is_inst_typed
-                          ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), data_format)
-                          : buffer.GetNumberFmt(),
+        .num_format = num_format,
         // Typed instructions keep the components in order, only the host channel order applies.
         .load_swizzle = is_inst_typed ? AmdGpu::RemapLoadSwizzle(flags.inst_data_fmt.Value(),
                                                                  AmdGpu::IdentityMapping)
@@ -219,17 +274,6 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
                                         : buffer.GetNumberConversion(),
         .num_components = AmdGpu::NumComponents(data_format),
     };
-
-    if (data_format == AmdGpu::DataFormat::FormatInvalid) {
-        LOG_WARNING(Render_Recompiler, "Skipping lowering for null buffer sharp");
-        if (IsBufferFormatLoad(inst)) {
-            inst.ReplaceUsesWithAndRemove(
-                ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));
-        } else {
-            inst.Invalidate();
-        }
-        return;
-    }
 
     if (IsBufferFormatLoad(inst)) {
         const auto interpreted =
