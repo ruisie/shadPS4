@@ -820,6 +820,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_BFI_B32(inst);
     case Opcode::V_FMA_F32:
         return V_FMA_F32(inst);
+    case Opcode::V_DIV_FMAS_F32:
+        // The admitted native form is the ordinary (VCC flag clear) FMAS
+        // step of the reciprocal sequence.
+        return V_FMA_F32(inst);
     case Opcode::V_DIV_FIXUP_F32: {
         // Operands are quotient, denominator, numerator.  Preserve the
         // quotient magnitude for ordinary values while fixing the signed
@@ -885,6 +889,8 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return;
     }
     case Opcode::V_FMA_F64:
+        return V_FMA_F64(inst);
+    case Opcode::V_DIV_FMAS_F64:
         return V_FMA_F64(inst);
     case Opcode::V_LDEXP_F64: {
         if (!profile.support_float64) {
