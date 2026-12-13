@@ -2260,8 +2260,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_CMPST_RTN_F32:
         case Opcode::DS_CMPST_F64:
         case Opcode::DS_CMPST_RTN_F64:
-        case Opcode::DS_CONDXCHG32_RTN_B64: {
+        case Opcode::DS_CONDXCHG32_RTN_B64:
+        case Opcode::DS_CONDXCHG32_RTN_B128: {
             bool wide = false, rtn = false;
+            const bool wide128 = inst.opcode == Opcode::DS_CONDXCHG32_RTN_B128;
             Word kind = 2;
             AtomicFunction fn{};
             switch (inst.opcode) {
@@ -2602,6 +2604,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 rtn = true;
                 fn = AtomicFunction::ConditionalExchange;
                 break;
+            case Opcode::DS_CONDXCHG32_RTN_B128:
+                wide = true;
+                rtn = true;
+                fn = AtomicFunction::ConditionalExchange;
+                break;
             case Opcode::DS_WRXCHG_RTN_B32:
                 wide = false;
                 rtn = true;
@@ -2618,7 +2625,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool read = kind == 0;
             const bool cmp = kind == 2 && AtomicTwoOperand(fn);
             const auto& value = cmp ? inst.src[2] : b;
-            const Word width = wide ? 2u : 1u;
+            const Word width = wide128 ? 4u : wide ? 2u : 1u;
             if (!Vector(a) ||
                 (!read && (!Vector(value) || value.code > VectorRegisters - width)) ||
                 ((read || rtn) && (!Vector(dst) || dst.code > VectorRegisters - width)) ||
@@ -2627,6 +2634,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word offset =
                 (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             if (inst.control.ds.gds) {
+                if (wide128)
+                    return bad();
                 result.uses_gds = true;
                 result.writes_gds |= !read;
                 const Word flags = offset | (read ? 0u : GdsWrite) |
@@ -2643,7 +2652,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                (kind == 2 ? (EncodeDataShareAtomic(fn) << 20) : 0u) |
                                (cmp ? Word{b.code} << 24 : 0u);
             op = {Op::LdsWideAccess, read || rtn ? dst.code : 0u, a.code, read ? 0u : value.code,
-                  flags | (Mask{DataShareAtomicExtension(fn)} << 32)};
+                  flags | (Mask{DataShareAtomicExtension(fn) |
+                                 (wide128 ? LdsAtomicWide128 : 0u)} << 32)};
             break;
         }
         case Opcode::V_QSAD_PK_U16_U8:

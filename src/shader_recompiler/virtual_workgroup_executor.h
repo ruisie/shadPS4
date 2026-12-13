@@ -255,6 +255,11 @@ inline constexpr Word GdsFunctionShift = 19;
 inline constexpr Word LdsSource2Wide = 1u << 15;
 inline constexpr Word LdsSource2FunctionShift = 16;
 inline constexpr Word LdsSource2AddressOffset = 1u << 20;
+// The B128 conditional-exchange form shares the normal LDS-wide virtual op,
+// but needs four VGPR words instead of the two-word atomic payload. Keep the
+// marker in the high extension word so the legacy low-word layout (offset,
+// kind, return bit and function) remains ABI-compatible.
+inline constexpr Mask LdsAtomicWide128 = Mask{1} << 3;
 constexpr std::int32_t LdsSource2Displacement(Word flags) {
     return static_cast<std::int32_t>(flags & 0x3fffu) -
            static_cast<std::int32_t>(flags & 0x4000u);
@@ -4099,13 +4104,16 @@ private:
     // The logical scheduler serializes atomic transactions in guest lane order.
     Status StepLdsWide(WaveState& wave, const Instruction& inst) {
         const Word flags = static_cast<Word>(inst.imm);
+        const Mask extension = inst.imm >> 32;
+        if (extension & LdsAtomicWide128) {
+            return StepLdsConditionalExchange128(wave, inst, flags, extension);
+        }
         const Word width = (flags & (1u << 16)) ? 2u : 1u;
         const Word kind = (flags >> 17) & 3u;
         const bool read = kind == 0, atom = kind == 2;
         const bool lane_private = HasLanePrivateLds();
         const bool rtn = (flags & (1u << 19)) != 0;
         const Word encoded = (flags >> 20) & 15u;
-        const Mask extension = inst.imm >> 32;
         const auto fn = DecodeDataShareAtomic(encoded, extension);
         const bool cmp = atom && AtomicTwoOperand(fn);
         const Word compare_reg = flags >> 24;
@@ -4188,6 +4196,77 @@ private:
             if (read || rtn)
                 for (Word k = 0; k < width; ++k)
                     wave.SetVector(inst.dst + k, lane, static_cast<Word>(old >> (k * 32)));
+        }
+        ++wave.pc;
+        return Status::Advanced;
+    }
+
+    Status StepLdsConditionalExchange128(WaveState& wave, const Instruction& inst,
+                                         Word flags, Mask extension) {
+        constexpr Word width = 4;
+        const Word kind = (flags >> 17) & 3u;
+        const bool rtn = (flags & (1u << 19)) != 0;
+        const Word encoded = (flags >> 20) & 15u;
+        const Word compare_reg = flags >> 24;
+        if ((extension & ~Mask{LdsAtomicWide128 | DataShareAtomicExtension(
+                                   AtomicFunction::ConditionalExchange)}) != 0 ||
+            (extension & 7u) != DataShareAtomicExtension(AtomicFunction::ConditionalExchange) ||
+            kind != 2 || !rtn || encoded != static_cast<Word>(AtomicFunction::CmpSwap) ||
+            compare_reg || inst.a >= VectorRegisters || inst.b > VectorRegisters - width ||
+            inst.dst > VectorRegisters - width)
+            return Status::InvalidProgram;
+        const Mask active = wave.exec;
+        if (!active) {
+            ++wave.pc;
+            return Status::Advanced;
+        }
+        const auto has = [&](Word reg, Word count) {
+            for (Word k = 0; k < count; ++k) {
+                if ((wave.vector_defined[reg + k] & active) != active)
+                    return false;
+            }
+            return true;
+        };
+        if (!has(inst.a, 1))
+            return Status::UndefinedInput;
+        if (!has(inst.b, width))
+            return Status::UndefinedInput;
+        const auto byte_limit = LdsByteLimit(wave);
+        if (!byte_limit)
+            return Status::UndefinedInput;
+        std::array<std::size_t, Width> addresses{};
+        std::array<std::array<Word, width>, Width> replacement{};
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const Mask address = Mask{wave.vgpr[inst.a][lane]} + (flags & 65535u);
+            if (address % (width * sizeof(Word)) ||
+                address + width * sizeof(Word) > *byte_limit)
+                return Status::MemoryFault;
+            addresses[lane] = static_cast<std::size_t>(address / sizeof(Word));
+            for (Word k = 0; k < width; ++k) {
+                const Word at = static_cast<Word>(addresses[lane] + k);
+                if (LdsOwnedByAnotherLane(defined[at], lane) || (defined[at] & 15u) != 15u)
+                    return LdsOwnedByAnotherLane(defined[at], lane) ? Status::MemoryFault
+                                                                     : Status::UndefinedInput;
+                replacement[lane][k] = wave.vgpr[inst.b + k][lane];
+            }
+        }
+        // Conditional exchange is an atomic transaction. Distinct lanes may
+        // target one address and observe the preceding lane's publication,
+        // but all source words must have been captured before any write.
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            const auto at = addresses[lane];
+            for (Word k = 0; k < width; ++k) {
+                const Word old = lds[at + k];
+                const Word value = replacement[lane][k];
+                const Word next = (value & 0x80000000u) != 0 ? value : old;
+                lds[at + k] = next;
+                defined[at + k] = LdsMarkWritten(0, lane, 15u);
+                wave.SetVector(inst.dst + k, lane, old);
+            }
         }
         ++wave.pc;
         return Status::Advanced;

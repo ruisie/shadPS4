@@ -276,6 +276,35 @@ static void TestFloatAtomicTransactions() {
     }
 }
 
+static void TestConditionalExchange128() {
+    WorkgroupState group(1, 16);
+    const std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                      0x44444444u};
+    const std::array<Word, 4> replacement{0x800000aau, 0x000000bbu, 0x800000ccu,
+                                          0x000000ddu};
+    for (Word i = 0; i < initial.size(); ++i)
+        assert(group.InitializeLds(i * sizeof(Word), initial[i]));
+    auto& wave = group.Waves()[0];
+    wave.SetVector(0, 0, 0);
+    for (Word i = 0; i < replacement.size(); ++i)
+        wave.SetVector(4 + i, 0, replacement[i]);
+    const Mask extension = DataShareAtomicExtension(AtomicFunction::ConditionalExchange) |
+                           LdsAtomicWide128;
+    const Instruction code[] = {
+        {Op::LdsWideAccess, 8, 0, 4,
+         (1u << 16) | (2u << 17) | (1u << 19) |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << 20) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+    assert(group.Run(code, 4) == Status::Halted);
+    for (Word i = 0; i < initial.size(); ++i) {
+        assert(wave.vgpr[8 + i][0] == initial[i]);
+        const Word expected = replacement[i] & 0x80000000u ? replacement[i] : initial[i];
+        assert(group.LdsValue(i) == expected);
+    }
+}
+
 static void TestPackedImageCodec() {
     constexpr Word identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
     // Every narrow integer encoding must survive the canonical snapshot.
@@ -414,6 +443,7 @@ int main() {
     TestPackedImageTransactions();
     TestUnequalPackedBufferFormats();
     TestFloatAtomicTransactions();
+    TestConditionalExchange128();
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();

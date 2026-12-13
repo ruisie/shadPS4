@@ -1887,6 +1887,40 @@ TEST(VirtualGcn, LowersGdsWaveCounters) {
     }
 }
 
+TEST(VirtualGcn, LowersConditionalExchange128) {
+    using namespace Shader::Gcn;
+    GcnInst ds{};
+    ds.opcode = Opcode::DS_CONDXCHG32_RTN_B128;
+    ds.encoding = InstEncoding::DS;
+    ds.length = 8;
+    ds.dst[0].field = OperandField::VectorGPR;
+    ds.dst[0].code = 8;
+    ds.src[0].field = OperandField::VectorGPR;
+    ds.src[0].code = 0;
+    ds.src[1].field = OperandField::VectorGPR;
+    ds.src[1].code = 4;
+    ds.control.ds.offset0 = 12;
+    GcnInst end{};
+    end.opcode = Opcode::S_ENDPGM;
+    end.length = 4;
+    std::array source{ds, end};
+    const auto compiled = CompileVirtualProgram(source);
+    ASSERT_TRUE(compiled);
+    ASSERT_EQ(compiled.code.size(), 2u);
+    EXPECT_EQ(compiled.code[0].op, Op::LdsWideAccess);
+    EXPECT_EQ(compiled.code[0].dst, 8u);
+    EXPECT_EQ(compiled.code[0].a, 0u);
+    EXPECT_EQ(compiled.code[0].b, 4u);
+    EXPECT_EQ(compiled.code[0].imm,
+              Mask{12u | (1u << 16) | (2u << 17) | (1u << 19) |
+                   (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << 20)} |
+                  (Mask{DataShareAtomicExtension(AtomicFunction::ConditionalExchange) |
+                        LdsAtomicWide128}
+                   << 32));
+    ds.control.ds.gds = true;
+    EXPECT_FALSE(CompileVirtualProgram(std::array{ds, end}));
+}
+
 TEST(VirtualGcn, LowersSelectedHalfArithmeticAndPreservesOtherHalf) {
     using namespace Shader::Gcn;
     using Fn=Half16Function;
