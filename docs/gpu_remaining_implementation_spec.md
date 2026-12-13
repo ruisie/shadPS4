@@ -12,6 +12,8 @@ Compute、VS、LS/HS/TES、GS/copy shader、FS と、subgroup 32 の Vulkan ホ�
 変更箇所、データ配置、処理順、固定入力と期待値は
 [命令・Wave64・メモリ・テクスチャ](gpu_execution_implementation_details.md) と
 [Graphics・Fragment・Renderer](gpu_graphics_implementation_details.md) に記載する。
+公開 ISA で確定した規則、現行コードとの差、PS4 採取が必要な入力は
+[ゲスト意味論の確定と残る実機入力](gpu_guest_semantics_resolution.md) に記載する。
 
 ## 1. 共通の実行と経路選択
 
@@ -55,7 +57,7 @@ workgroup をまたぐ待機は既存 checkpoint と有限 dispatch を使う。
 | MOVREL、動的 SGPR、相対 VGPR | 既存 virtual 実装を起点とし、命令ごとの基数・M0 のビット・範囲、scalar/特殊レジスタ境界を検証してから読み書きする。ソースと実効添字は書き込み前に確定する。 | 範囲外の扱いは ISA または PS4 観測で確定したものだけ許可。自己エイリアス、境界、未定義 M0、空 EXEC を含める。 |
 | SDWA、DPP、整数の残り | 既存の修飾器を再利用し、許可表をソース選択、符号拡張、宛先の preserve/zero/sign、row/bank mask、境界、EXEC で分ける。算術とレーン取得を別段階にし、carry、比較 VCC、CMPX と複合した場合も元の状態から計算する。 | 未登録の組み合わせを拒否。行またぎ、lane 31/32、無効ソース、宛先エイリアス、VCC 未定義、64-bit ペア境界を比較する。 |
 | saveexec と制御 | 更新前 EXEC とソースを確保し、旧値の戻り先、新 EXEC、SCC を命令ごとに確定する。fork/join、halt、vskip、MODE は既存の wave state を使う。 | EXEC/VCC と戻り先の重なり、SCC、空 EXEC、halt 時の PC、checkpoint 再開を比較する。 |
-| DIV_SCALE / FMAS / FIXUP | 現行 native の除外を維持。virtual の対応範囲を個別に明示。SCALE からの VCC をゲスト状態に書き、FMAS は命令前の適用レーンのビットを読み、FIXUP は元の分子・分母と候補値を受け取る。 | 正規値だけの証明なしに native を広げない。0、±0、±∞、qNaN/sNaN、非正規、指数境界、VCC 0/1 と未定義の独立ベクトルを取る。入力の引数順・NaN 優先順位・スケーリング閾値は ISA と PS4 で照合する。 |
+| DIV_SCALE / FMAS / FIXUP | 現行 native の除外を維持。virtual の対応範囲を個別に明示。SCALE のマスクは明示 SDST に書き、FMAS は命令前の VCC、FIXUP は元の分子・分母と候補値を受け取る。 | 正規値だけの証明なしに native を広げない。0、±0、±∞、qNaN/sNaN、非正規、指数境界、VCC 0/1 と未定義の独立ベクトルを取る。入力の引数順・NaN 優先順位・スケーリング閾値は ISA と PS4 で照合する。 |
 | FP16/64、packed byte | typed SSA の幅を保ち、MODE の丸め・denorm と修飾の適用順を共有する。FP64 sqrt は `FPSqrt64` の生成 SPIR-V と対象能力を調べ、RCP/RSQ、TRIG_PREOP は既存 virtual の入力範囲を基準にする。packed byte は byte 選択、整数和、変換、加算の丸め位置を分ける。 | sqrt の −∞、−0、非正規、丸め境界、TRIG の区間・符号、packed byte の丸め差を独立参照と比較。同値を示せない native 条件は virtual または拒否へ。 |
 | SENDMSGHALT、SETKILL、CLREXCP | メッセージの効果と停止を順に扱う。SETKILL は wave の状態変更点と FS の export/coverage への効果を別に追う。CLREXCP は exception 状態の観測経路と対で分類する。 | 未対応のメッセージを送信済み扱いにしない。discard で置換する場合は後続命令、副作用、状態読出しまで同値を証明。exception を観測できる場合は no-op 禁止。 |
 | 特権・デバッグ・プロファイル命令 | 各 opcode を許可レベル、PS4 の実行モード、状態の観測経路で分類する。デバッグ・RFE・FED 等は実行可能な根拠が得られるまで明示拒否。 | 予約エンコード、権限違反、有効なコードからの到達例を区別。プロファイル命令の no-op は観測可能なゲスト効果の有無を個別に判定する。 |

@@ -40,7 +40,7 @@ spin は使わず既存 GWS dispatcher へ戻す。予算切れでは未公開�
   の二語の OR で判定する。例として AND_SAVEEXEC の old `{0x80000000,1}`、
   source `{0,1}` は同じ old を戻し、新 EXEC は `{0,1}`、SCC は 1。
 - **DIV と浮動小数点**。`vector_alu.cpp` の六形式は現状 virtual を試す。
-  `Float32Divide`/`Float64Divide` で、SCALE は result と VCC、FMAS は命令前の
+  `Float32Divide`/`Float64Divide` で、SCALE は result と明示 SDST のマスク、FMAS は命令前の
   VCC と三入力、FIXUP は候補値と元の二入力を扱う。FP 判定は raw bit から符号、
   normal/subnormal/zero/inf/qNaN/sNaN を分け、MODE を適用する順は個々の演算の表に置く。
   「normal なら全形を native」の一括許可は不可。FMAS は VCC=0/1 を半波ごとに変え、
@@ -49,10 +49,10 @@ spin は使わず既存 GWS dispatcher へ戻す。予算切れでは未公開�
   既存 `FPSqrt64` では `4 → 2`、`-0 → -0`、`+∞ → +∞` を比較し、負有限と −∞ の
   NaN payload・丸め境界は guest 資料に合わせる。RCP/RSQ/TRIG_PREOP は既存 virtual の
   対応域を試験に列挙し、PS4 と差がある区間のみ差し替える。
-- **Packed byte と FP16**。byte 選択 → byte の整数和 → FP への変換 → accumulate →
-  修飾/丸めを観測点として分ける。実機では `2^24+1` 相当を作る蓄積と
-  `2^24+3` 相当を作る蓄積を全 MODE で実行し、毎回丸める場合と最後だけ丸める場合を
-  区別する。FP16 は未選択 half の保持を必ず比較し、signed zero、境界 subnormal、
+- **Packed byte と FP16**。`V_CVT_PKACCUM_U8_F32` は F32→U8 変換後に選択した byte
+  を置き換える。旧宛先は未選択 byte の保持に使う。丸め・飽和・選択ビットと
+  修飾の受理は [ISA 照合と固定入力](gpu_guest_semantics_resolution.md#packed-byte)。
+  FP16 は未選択 half の保持を必ず比較し、signed zero、境界 subnormal、
   FMA と乗算→加算で異なる入力を加える。FP64/FP16 の SPIR-V 対応能力も別判定。
 - **停止、kill、exception**。`S_SENDMSGHALT` はメッセージ結果を一回確定してから halted、
   resume 位置は実行後 PC。再開で emit し直さない。`SETKILL 1 → SETKILL 0 → EXP` と
@@ -112,11 +112,13 @@ domain の再利用は、全要求の消費と lease 完了後。validation/budg
 request と shadow counter を破棄する。分割 release/done が PS4 で観測される場合は
 解放と sequence 前進を別イベントにする。
 
+Sea Islands の順序は wavefront 生成順。内部 sequence は命令の到着時刻やホスト
+レーン順から生成しない。[エンコードと試験](gpu_guest_semantics_resolution.md#ds_ordered_count)。
 実機では同じ値の二つの wave では順を特定できないため、要求 A/B に `1/0x100` の
 別加算値と ID を付け、後発 ID を先に到着させた実行を変化させる。release/done の
 00/01/10/11 は各々独立 test、offset の各 bit は baseline から一つだけ反転。
 VGPR を lane ごとに変え、lane 0 inactive・31/32 active と空 EXEC を別々に測る。
-結果から「ID 順」「所有者引継ぎのみ」「順序を観測できる未対応形式」を判別する。
+結果からゲスト生成順を表す ID、所有者引継ぎ、未発行 wave の順序枠の解放条件を判別する。
 比較対象の GFX11 Mesa 例から PS4 の lane や offset 値を採用しない。
 
 **GWS/off-chip LDS と SRT。** 既存 `SynchronizedStageContract` に、guest 側の
