@@ -302,7 +302,7 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
         return LogMissingOpcode(inst);
     }
     const u32 address_words = mubuf.idxen || mubuf.offen ? 1u + (mubuf.idxen && mubuf.offen) : 0u;
-    if (inst.dst[0].code > 256u - num_dwords ||
+    if (inst.src[1].code > 256u - num_dwords ||
         (address_words && inst.src[0].code > 256u - address_words) ||
         inst.src[2].code * 4 > 252u) {
         return LogMissingOpcode(inst);
