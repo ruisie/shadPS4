@@ -206,6 +206,7 @@ static bool IsNativeFp16Arithmetic(Opcode opcode) {
     case Opcode::V_PK_MIN_F16:
     case Opcode::V_PK_MAX_F16:
     case Opcode::V_PK_FMA_F16:
+    case Opcode::V_MAD_MIX_F32:
     case Opcode::V_MAD_MIXLO_F16:
     case Opcode::V_MAD_MIXHI_F16:
         return true;
