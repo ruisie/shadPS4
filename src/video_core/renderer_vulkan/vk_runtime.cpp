@@ -497,6 +497,30 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
         };
         ResolveImage(src, dst, full_range, full_range);
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
+               !src->info.props.is_depth && !dst->info.props.is_depth &&
+               src->aspect_mask == dst->aspect_mask &&
+               src->info.pixel_format == dst->info.pixel_format) {
+        // The inverse alias view exposes one color sample as every sample in
+        // the multisample destination.  The dedicated blit shader performs
+        // that replication without reinterpreting the format.
+        const u32 actual_dst_samples = static_cast<u32>(dst->backing->image.image_ci.samples);
+        scheduler.EndRendering();
+        bool needs_flush =
+            Transit(src, vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::PipelineStageFlagBits2::eFragmentShader,
+                    vk::AccessFlagBits2::eShaderRead);
+        needs_flush |= Transit(dst, vk::ImageLayout::eColorAttachmentOptimal,
+                               vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                               vk::AccessFlagBits2::eColorAttachmentWrite);
+        if (needs_flush) {
+            FlushBarriers();
+        }
+        blit_helper->CopyBetweenMsImages(dst->info.size.width, dst->info.size.height,
+                                         actual_dst_samples, src->info.pixel_format, false,
+                                         src->GetImage(), dst->GetImage());
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
                dst->info.props.is_depth) {
         // Perform a rendering pass to transfer the channels of source as samples in dest.
         bool needs_flush =
