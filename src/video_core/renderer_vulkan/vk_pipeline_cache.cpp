@@ -748,6 +748,11 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
         }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+            // The native Vulkan geometry path cannot preserve the guest
+            // on-chip ring or stream-output side effects.  Do not report a
+            // plain compilation miss: the caller must select the virtual
+            // geometry replay path for this draw.
+            requires_virtual_execution = true;
             return false;
         }
         if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
@@ -779,6 +784,7 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
         }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+            requires_virtual_execution = true;
             return false;
         }
         if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {

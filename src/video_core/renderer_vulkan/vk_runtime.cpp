@@ -482,6 +482,20 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                 staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
         }
+    } else if (src->info.num_samples > 1 && dst->info.num_samples == 1 &&
+               !src->info.props.is_depth && !dst->info.props.is_depth &&
+               src->aspect_mask == dst->aspect_mask &&
+               src->info.pixel_format == dst->info.pixel_format) {
+        // Overlap resolution can expose an MSAA color image through a new
+        // single-sample color view.  Use Vulkan's resolve operation for this
+        // exact color-compatible case instead of falling through to the
+        // depth-overlap warning below.  ResolveImage also updates the
+        // backing sample count and destination coherency flags.
+        const VideoCore::SubresourceRange full_range{
+            .base = {},
+            .extent = {},
+        };
+        ResolveImage(src, dst, full_range, full_range);
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
                dst->info.props.is_depth) {
         // Perform a rendering pass to transfer the channels of source as samples in dest.
