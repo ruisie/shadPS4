@@ -19,6 +19,11 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_SETPRIO:
         LOG_WARNING(Render_Vulkan, "S_SETPRIO instruction!");
         return;
+    case Opcode::S_INCPERFLEVEL:
+    case Opcode::S_DECPERFLEVEL:
+        // Performance-level controls affect only the guest scheduler.  The
+        // native Vulkan path has no corresponding mutable scheduler state.
+        return;
     case Opcode::S_TRAP:
         LOG_WARNING(Render_Vulkan, "S_TRAP instruction!");
         return;

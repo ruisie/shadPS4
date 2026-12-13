@@ -496,6 +496,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         // VOP1
     case Opcode::V_MOV_B32:
         return V_MOV(inst);
+    case Opcode::V_CLREXCP:
+        // Exception status is not exposed by the native SSA ABI; clearing it
+        // is therefore already represented by the absence of a side effect.
+        return;
     case Opcode::V_READFIRSTLANE_B32:
         return V_READFIRSTLANE_B32(inst);
     case Opcode::V_CVT_I32_F64:

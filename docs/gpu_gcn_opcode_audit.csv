@@ -149,8 +149,8 @@ S_SENDMSG,SOPP,16,FlowControl,,src/shader_recompiler/frontend/translate/scalar_f
 S_SENDMSGHALT,SOPP,17,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_TRAP,SOPP,18,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_ICACHE_INV,SOPP,19,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
-S_INCPERFLEVEL,SOPP,20,DebugProfile,,,yes,
-S_DECPERFLEVEL,SOPP,21,DebugProfile,,,yes,
+S_INCPERFLEVEL,SOPP,20,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
+S_DECPERFLEVEL,SOPP,21,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_TTRACEDATA,SOPP,22,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_CBRANCH_CDBGSYS,SOPP,23,Undefined,,,,
 S_CBRANCH_CDBGUSER,SOPP,24,Undefined,,,,
@@ -510,7 +510,7 @@ V_FREXP_MANT_F64,VOP1,61,VectorALU,,src/shader_recompiler/frontend/translate/vec
 V_FRACT_F64,VOP1,62,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_FREXP_EXP_I32_F32,VOP1,63,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_FREXP_MANT_F32,VOP1,64,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_CLREXCP,VOP1,65,Undefined,,,,
+V_CLREXCP,VOP1,65,Undefined,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
 V_MOVRELD_B32,VOP1,66,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MOVRELS_B32,VOP1,67,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MOVRELSD_B32,VOP1,68,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
