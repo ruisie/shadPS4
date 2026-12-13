@@ -586,6 +586,12 @@ void Translator::IMAGE_PACKED(bool store, bool mip, bool sign, const GcnInst& in
 
 void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
+    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
+        // TFE writes a status VGPR and the coherence bits have no equivalent
+        // in TextureInstInfo. Do not emit a load that silently drops either
+        // observable part of the MIMG instruction.
+        return LogMissingOpcode(inst);
+    }
     IR::VectorReg addr_reg{inst.src[0].code};
     IR::VectorReg dest_reg{inst.dst[0].code};
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
@@ -621,6 +627,11 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
 
 void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
+    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
+        // Storage-image writes do not carry TFE or MIMG coherence state
+        // through the native image IR. The virtual path owns these variants.
+        return LogMissingOpcode(inst);
+    }
     IR::VectorReg addr_reg{inst.src[0].code};
     IR::VectorReg data_reg{inst.dst[0].code};
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
@@ -657,6 +668,8 @@ void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
 
 void Translator::IMAGE_GET_RESINFO(const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
+    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc)
+        return LogMissingOpcode(inst);
     IR::VectorReg dst_reg{inst.dst[0].code};
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
     const auto flags = ImageResFlags(inst.control.mimg.dmask);
@@ -696,7 +709,7 @@ void Translator::IMAGE_GET_RESINFO(const GcnInst& inst) {
 void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
     const u32 operands = op == AtomicOp::CmpSwap || op == AtomicOp::FCmpSwap ? 2u : 1u;
-    if (mimg.tfe || mimg.lwe || inst.dst[0].code > 256u - operands ||
+    if (mimg.tfe || mimg.lwe || mimg.slc || inst.dst[0].code > 256u - operands ||
         inst.src[0].code > 252u) {
         return LogMissingOpcode(inst);
     }
@@ -925,7 +938,8 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
 
 void Translator::IMAGE_GET_LOD(const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
-    if (info.sw_stage != SwStage::Fragment || mimg.unrm || (mimg.dmask & ~3u)) {
+    if (info.sw_stage != SwStage::Fragment || mimg.unrm || (mimg.dmask & ~3u) || mimg.tfe ||
+        mimg.lwe || mimg.glc || mimg.slc) {
         return LogMissingOpcode(inst);
     }
     IR::VectorReg dst_reg{inst.dst[0].code};
