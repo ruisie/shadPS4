@@ -2634,8 +2634,6 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word offset =
                 (Word(inst.control.ds.offset1) << 8) | Word(inst.control.ds.offset0);
             if (inst.control.ds.gds) {
-                if (wide128)
-                    return bad();
                 result.uses_gds = true;
                 result.writes_gds |= !read;
                 const Word flags = offset | (read ? 0u : GdsWrite) |
@@ -2643,9 +2641,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                                     (EncodeDataShareAtomic(fn) << GdsFunctionShift) |
                                                     (cmp ? Word{b.code} << GdsCompareShift : 0u)
                                               : 0u);
+                const Word extension = wide128 ? GdsWideTransfer | GdsWide128 |
+                                                       DataShareAtomicExtension(fn)
+                                                 : DataShareAtomicExtension(fn);
                 op = {wide ? Op::GdsAccess64 : Op::GdsAccess32, read || rtn ? dst.code : 0u,
                       a.code, read ? 0u : value.code,
-                      flags | (Mask{DataShareAtomicExtension(fn)} << 32)};
+                      flags | (Mask{extension} << 32)};
                 break;
             }
             const Word flags = offset | (Word{wide} << 16) | (kind << 17) | (Word{rtn} << 19) |

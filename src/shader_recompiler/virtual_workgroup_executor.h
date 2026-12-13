@@ -3051,6 +3051,9 @@ private:
         const bool wide = inst.op == Op::GdsAccess64;
         const Word extension = static_cast<Word>(inst.imm >> 32);
         const bool extended = (extension & GdsWideTransfer) != 0;
+        const bool extended_conditional = extended && wide &&
+                                          (extension & 7u) ==
+                                              DataShareAtomicExtension(AtomicFunction::ConditionalExchange);
         const bool narrow = (extension & GdsNarrowTransfer) != 0;
         const bool source2 = (extension & GdsSource2) != 0;
         const bool packed_source2 = source2 && (extension & GdsSource2AddressOffset);
@@ -3069,7 +3072,9 @@ private:
         const Word transfers = pair || source2 ? 2u : 1u;
         const Word words_per_lane = transfers * width;
         const auto fn = source2 ? static_cast<AtomicFunction>((extension >> GdsSource2FunctionShift) & 15u)
-                                : DecodeDataShareAtomic(encoded, pair || extended || narrow ? 0u : extension);
+                                : extended_conditional ? AtomicFunction::ConditionalExchange
+                                                        : DecodeDataShareAtomic(
+                                                              encoded, pair || extended || narrow ? 0u : extension);
         const Word compare = (inst.imm >> GdsCompareShift) & 255u;
         const bool counter = (inst.imm & GdsWaveCounter) != 0;
         const bool cmp = atomic && AtomicTwoOperand(fn);
@@ -3094,10 +3099,25 @@ private:
                 fn == AtomicFunction::CmpSwap)
                 return Status::InvalidProgram;
         } else if (extended || narrow) {
-            const Word allowed = extended ? GdsWideTransfer | GdsWide128 :
+            const Word allowed = extended ? GdsWideTransfer | GdsWide128 |
+                                                  (extended_conditional ?
+                                                       DataShareAtomicExtension(
+                                                           AtomicFunction::ConditionalExchange) :
+                                                       0u) :
                                             GdsNarrowTransfer | GdsNarrow16 | GdsNarrowSigned;
-            if (wide || (extension & ~allowed) || (store && sign) ||
-                (static_cast<Word>(inst.imm) & ~(0xffffu | GdsWrite)))
+            const bool valid_conditional = extended_conditional && store && atomic && rtn &&
+                                           fn == AtomicFunction::ConditionalExchange &&
+                                           encoded == static_cast<Word>(AtomicFunction::CmpSwap) &&
+                                           (static_cast<Word>(inst.imm) &
+                                            (GdsWrite | GdsAtomic | GdsReturn)) ==
+                                               (GdsWrite | GdsAtomic | GdsReturn);
+            const Word allowed_low = extended_conditional
+                                         ? 0xffffu | GdsWrite | GdsAtomic | GdsReturn |
+                                               (static_cast<Word>(AtomicFunction::CmpSwap)
+                                                << GdsFunctionShift)
+                                         : 0xffffu | GdsWrite;
+            if ((wide && !valid_conditional) || (extension & ~allowed) || (store && sign) ||
+                (static_cast<Word>(inst.imm) & ~allowed_low))
                 return Status::InvalidProgram;
         } else if (!ValidDataShareAtomic(encoded, extension) || (!atomic && extension) ||
                    (fn == AtomicFunction::Wrap && (wide || !rtn)) ||
@@ -3206,8 +3226,15 @@ private:
             return Mask{snapshot[index]} | (wide ? Mask{snapshot[index + 1]} << 32 : 0);
         };
         using LaneWords = std::array<Word, 4>;
-        std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, next_last{}, write_masks{};
-        std::array<Mask, Width> comparisons{}, loaded{}, stored{};
+        std::array<LaneWords, Width> indices{}, values{}, next_access{}, next_owner{}, next_last{},
+            write_masks{}, loaded{}, stored{};
+        std::array<Mask, Width> comparisons{};
+        const auto ToMask = [&](const LaneWords& words, Word count) {
+            Mask result = 0;
+            for (Word k = 0; k < count; ++k)
+                result |= Mask{words[k]} << (k * 32);
+            return result;
+        };
         std::array<LaneWords, Width> exchange_old{};
         const Word scale = bytes * (stride64 ? 64u : 1u);
         const bool draw_gds = kind == ResourceKind::GdsDrawSnapshot;
@@ -3378,14 +3405,16 @@ private:
                 for (Word other = lane; other != 0;) {
                     --other;
                     if ((active & LaneBit(other)) && indices[other][0] == indices[lane][0]) {
-                        old = stored[other];
+                        old = ToMask(stored[other], width);
                         break;
                     }
                 }
                 if (!AtomicInputsAdmissible(fn, old, operand, 0, wide))
                     return Status::UndefinedInput;
-                stored[lane] = wide ? AtomicValue64(fn, old, operand, 0)
-                                    : AtomicValue(fn, Word(old), Word(operand), 0);
+                const Mask result = wide ? AtomicValue64(fn, old, operand, 0)
+                                         : AtomicValue(fn, Word(old), Word(operand), 0);
+                for (Word k = 0; k < width; ++k)
+                    stored[lane][k] = static_cast<Word>(result >> (k * 32));
             }
         } else if (atomic && pair) {
             // Exchange each address in guest logical lane order. Each
@@ -3422,10 +3451,10 @@ private:
                 if (!(active & LaneBit(lane)))
                     continue;
                 const Word index = indices[lane][0];
-                Mask old = read_memory(index);
-                const Mask operand = Mask{values[lane][0]} |
-                                     (wide ? Mask{values[lane][1]} << 32 : 0);
-                if (!counter) {
+                if (extended_conditional) {
+                    LaneWords old{};
+                    for (Word k = 0; k < width; ++k)
+                        old[k] = snapshot[index + k];
                     for (Word other = lane; other != 0;) {
                         --other;
                         if ((active & LaneBit(other)) && indices[other][0] == index) {
@@ -3433,13 +3462,35 @@ private:
                             break;
                         }
                     }
+                    for (Word k = 0; k < width; ++k) {
+                        loaded[lane][k] = old[k];
+                        const Word value = values[lane][k];
+                        stored[lane][k] = (value & 0x80000000u) != 0 ? value : old[k];
+                    }
+                    continue;
+                }
+                Mask old = read_memory(index);
+                const Mask operand = Mask{values[lane][0]} |
+                                     (wide ? Mask{values[lane][1]} << 32 : 0);
+                if (!counter) {
+                    for (Word other = lane; other != 0;) {
+                        --other;
+                        if ((active & LaneBit(other)) && indices[other][0] == index) {
+                            old = ToMask(stored[other], width);
+                            break;
+                        }
+                    }
                 }
                 if (!AtomicInputsAdmissible(fn, old, operand, comparisons[lane], wide))
                     return Status::UndefinedInput;
-                loaded[lane] = old;
-                stored[lane] = counter ? AtomicValue(fn, Word(old), std::popcount(active), 0)
-                              : wide   ? AtomicValue64(fn, old, operand, comparisons[lane])
-                                       : AtomicValue(fn, Word(old), Word(operand), Word(comparisons[lane]));
+                const Mask result = counter ? AtomicValue(fn, Word(old), std::popcount(active), 0)
+                                            : wide ? AtomicValue64(fn, old, operand, comparisons[lane])
+                                                   : AtomicValue(fn, Word(old), Word(operand),
+                                                                 Word(comparisons[lane]));
+                for (Word k = 0; k < width; ++k) {
+                    loaded[lane][k] = static_cast<Word>(old >> (k * 32));
+                    stored[lane][k] = static_cast<Word>(result >> (k * 32));
+                }
             }
         }
         for (Word lane = 0; lane < Width; ++lane) {
@@ -3455,16 +3506,16 @@ private:
                     access_state[index] = next_access[lane][slot];
                 if (source2) {
                     if (slot < width)
-                        snapshot[index] = static_cast<Word>(stored[lane] >> (slot * 32));
+                    snapshot[index] = stored[lane][slot];
                 } else if (atomic && pair) {
                     snapshot[index] = values[lane][slot];
                     wave.SetVector(inst.dst + slot, lane, exchange_old[lane][slot]);
                 } else if (atomic) {
                     if (!counter || lane == static_cast<Word>(std::countr_zero(active)))
-                        snapshot[index] = static_cast<Word>(stored[lane] >> (slot * 32));
+                        snapshot[index] = stored[lane][slot];
                     if (rtn)
                         wave.SetVector(inst.dst + slot, lane,
-                                       static_cast<Word>(loaded[lane] >> (slot * 32)));
+                                       loaded[lane][slot]);
                 } else if (store) {
                     const Word mask = write_masks[lane][slot];
                     snapshot[index] = (snapshot[index] & ~mask) | values[lane][slot];

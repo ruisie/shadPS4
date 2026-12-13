@@ -1918,7 +1918,17 @@ TEST(VirtualGcn, LowersConditionalExchange128) {
                         LdsAtomicWide128}
                    << 32));
     ds.control.ds.gds = true;
-    EXPECT_FALSE(CompileVirtualProgram(std::array{ds, end}));
+    const auto gds = CompileVirtualProgram(std::array{ds, end});
+    ASSERT_TRUE(gds);
+    EXPECT_TRUE(gds.uses_gds && gds.writes_gds);
+    EXPECT_EQ(gds.code[0].op, Op::GdsAccess64);
+    EXPECT_EQ(gds.code[0].imm,
+              Mask{GdsWrite | GdsAtomic | GdsReturn |
+                   (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange)
+                    << GdsFunctionShift)} |
+                  (Mask{GdsWideTransfer | GdsWide128 |
+                        DataShareAtomicExtension(AtomicFunction::ConditionalExchange)}
+                   << 32));
 }
 
 TEST(VirtualGcn, LowersSelectedHalfArithmeticAndPreservesOtherHalf) {

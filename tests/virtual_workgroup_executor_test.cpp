@@ -305,6 +305,36 @@ static void TestConditionalExchange128() {
     }
 }
 
+static void TestGdsConditionalExchange128() {
+    WorkgroupState group(1, 0);
+    std::array<Word, 4> gds{0x01010101u, 0x02020202u, 0x03030303u, 0x04040404u};
+    RawBufferView binding{{}, gds, 0, ResourceKind::GdsAtomicSnapshot};
+    auto& wave = group.Waves()[0];
+    wave.m0 = 16;
+    wave.m0_defined = true;
+    wave.SetVector(0, 0, 0);
+    const std::array<Word, 4> replacement{0x80000011u, 0x00000022u, 0x80000033u,
+                                          0x00000044u};
+    for (Word i = 0; i < replacement.size(); ++i)
+        wave.SetVector(4 + i, 0, replacement[i]);
+    const Mask extension = GdsWideTransfer | GdsWide128 |
+                           DataShareAtomicExtension(AtomicFunction::ConditionalExchange);
+    const Instruction code[] = {
+        {Op::GdsAccess64, 8, 0, 4,
+         GdsWrite | GdsAtomic | GdsReturn |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << GdsFunctionShift) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+    std::array resources{binding};
+    assert(group.Run(code, 4, resources) == Status::Halted);
+    const std::array<Word, 4> expected{replacement[0], gds[1], replacement[2], gds[3]};
+    for (Word i = 0; i < expected.size(); ++i) {
+        assert(wave.vgpr[8 + i][0] == (i + 1) * 0x01010101u);
+        assert(gds[i] == expected[i]);
+    }
+}
+
 static void TestPackedImageCodec() {
     constexpr Word identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
     // Every narrow integer encoding must survive the canonical snapshot.
@@ -444,6 +474,7 @@ int main() {
     TestUnequalPackedBufferFormats();
     TestFloatAtomicTransactions();
     TestConditionalExchange128();
+    TestGdsConditionalExchange128();
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();
