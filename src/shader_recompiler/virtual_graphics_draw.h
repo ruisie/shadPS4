@@ -4479,6 +4479,8 @@ struct TessellationStage {
     std::span<const TesContext> wave_contexts;
     ReadOnlyBufferSet resources{};
     const SynchronizedStageContract* synchronized{};
+    Word clip_distance_mask{};
+    Word cull_distance_mask{};
 };
 
 // TES groups preserve their individual patch LDS and offchip views.
@@ -4558,6 +4560,9 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
             if (!pos || pos->written != 15)
                 return fail(DrawStatus::ShaderFailed);
             VertexOutput output{wave.patch, pos->values, {}};
+            if (!ReadVertexDistances(result->groups[w], wave.count, lane,
+                                     tes.clip_distance_mask, tes.cull_distance_mask, output, lds))
+                return fail(DrawStatus::ShaderFailed);
             for (Word target : tes.parameters) {
                 const auto parameter = ReadTarget(result->groups[w], wave.count, lane, target, lds);
                 if (!parameter)
@@ -4705,6 +4710,9 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                 if (!pos || pos->written != 15)
                     return {DrawStatus::ShaderFailed};
                 VertexOutput out{wave.patch, pos->values, {}};
+                if (!ReadVertexDistances((*packed)[g], lanes, lane, tes.clip_distance_mask,
+                                         tes.cull_distance_mask, out, lds_words))
+                    return {DrawStatus::ShaderFailed};
                 for (Word target : tes.parameters) {
                     const auto p = ReadTarget((*packed)[g], lanes, lane, target, lds_words);
                     if (!p)
@@ -5381,7 +5389,8 @@ DrawResult ExecutePatchTriangleDraw(
     const FragmentStage& fragment, const DrawRasterState& raster,
     const Fragment::MergerState& merger, std::span<Fragment::SampleState> framebuffer,
     Backend& backend, bool strict, DrawLimits limits = {}, const GeometryStage* geometry = nullptr,
-    Word patches_per_residency = 1, const SynchronizedPatchStages* synchronized = nullptr) {
+    Word patches_per_residency = 1, const SynchronizedPatchStages* synchronized = nullptr,
+    Word clip_distance_mask = 0, Word cull_distance_mask = 0) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
@@ -5533,7 +5542,13 @@ DrawResult ExecutePatchTriangleDraw(
                 OffchipContext{*found->offchip->tes, evaluations[index].offchip_words};
         contexts.push_back(context);
     }
-    const TessellationStage stage{tes_code, parameters, contexts, tes_resources, tes_contract};
+    const TessellationStage stage{tes_code,
+                                  parameters,
+                                  contexts,
+                                  tes_resources,
+                                  tes_contract,
+                                  clip_distance_mask,
+                                  cull_distance_mask};
     const auto result = ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
                                                       backend, false, limits, geometry);
     if (result.status == DrawStatus::Success)

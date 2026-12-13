@@ -2289,7 +2289,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
         pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
-        out.clip_distance_enable || out.cull_distance_enable || unsupported_misc ||
+        // Clip/cull distances are replayed from POS2/POS3 for direct VS and
+        // final TES output.  Geometry output still rejects them below because
+        // its stream ABI has no distance contract yet.
+        (geometry && (out.clip_distance_enable || out.cull_distance_enable)) ||
+        unsupported_misc ||
         out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable ||
         (out.use_vtx_point_size && !point_size_enabled) ||
         out.use_vtx_edge_flag || out.use_vtx_render_target_idx ||
@@ -4896,7 +4900,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters, vertex.resources,
                                           fragment, raster, merge, framebuffer, backend, false,
                                           bounds, geometry ? &geometry_stage : nullptr,
-                                          regs.ls_hs_config.num_patches)
+                                          regs.ls_hs_config.num_patches, nullptr,
+                                          regs.vs_output_control.clip_distance_enable,
+                                          regs.vs_output_control.cull_distance_enable)
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
