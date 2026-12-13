@@ -103,6 +103,11 @@ void Translator::S_GETPC_B64(const GcnInst& inst) {
 
 void Translator::S_SENDMSG(const GcnInst& inst) {
     const auto& simm = reinterpret_cast<const SendMsgSimm&>(inst.control.sopp.simm);
+    if (info.hw_stage != HwStage::Geometry || simm.stream != 0) {
+        // Native EmitVertex/EmitPrimitive has no stream selector and is only
+        // legal in a geometry-stage entry point.
+        return LogMissingOpcode(inst);
+    }
     switch (simm.msg) {
     case SendMsgSimm::Message::Gs: {
         switch (simm.op) {
