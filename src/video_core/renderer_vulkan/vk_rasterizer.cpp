@@ -6380,9 +6380,17 @@ void Rasterizer::OnFence() {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    const auto reject_native = [&] {
+        // Resource discovery can have populated bindings for earlier stages
+        // before a later stage is rejected. Clear those observations before
+        // the caller enters virtual replay; otherwise the next draw can see
+        // stale image state or pending buffer accesses from this failed bind.
+        ResetBindings(pipeline->IsCompute());
+        return false;
+    };
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
-        return false;
+        return reject_native();
     }
 
     set_write_index = 0;
@@ -6414,14 +6422,14 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                 LOG_ERROR(Render_Vulkan,
                           "Rejecting native buffer descriptor address={:#x}, size={}, mapped={}",
                           sharp.base_address, required_size, mapped_size);
-                return false;
+                return reject_native();
             }
         }
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
         if (!PrepareTextures(*stage, binding, num_images)) {
-            return false;
+            return reject_native();
         }
         uses_dma |= stage->uses_dma;
     }
