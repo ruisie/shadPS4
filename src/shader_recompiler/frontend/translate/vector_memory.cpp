@@ -864,6 +864,12 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
     const IR::ScalarReg sampler_reg{inst.src[3].code * 4};
     const auto flags = MimgModifierFlags(mimg.mod);
+    if (flags.test(MimgModifier::CoarseDerivative)) {
+        // GCN CD derives one LOD from the quad. Native SPIR-V Grad consumes
+        // lane-local operands, so it is not equivalent without a quad-sharing
+        // proof; the virtual sampler enforces that contract.
+        return LogMissingOpcode(inst);
+    }
     if (flags.test(MimgModifier::LodClamp) &&
         (!profile.supports_shader_resource_min_lod || mimg.unrm ||
         (!flags.test(MimgModifier::Derivative) &&
@@ -895,6 +901,14 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
     const IR::ScalarReg sampler_reg{inst.src[3].code * 4};
     const auto flags = MimgModifierFlags(mimg.mod);
+
+    if (flags.test(MimgModifier::Lod) || flags.test(MimgModifier::LodBias) ||
+        flags.test(MimgModifier::LodClamp) || flags.test(MimgModifier::Level0) ||
+        flags.test(MimgModifier::CoarseDerivative)) {
+        // The native gather emitter has no LOD/bias/min-LOD operands. Do not
+        // silently turn the guest gather variant into implicit-LOD gather.
+        return LogMissingOpcode(inst);
+    }
 
     // For gather4 instructions dmask selects which component to read and must have
     // only one bit set to 1
