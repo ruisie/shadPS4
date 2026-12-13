@@ -1664,6 +1664,7 @@ struct VertexStage {
     const SynchronizedVertexContract* synchronized{};
     bool read_point_size{};
     bool read_viewport_index{};
+    bool read_render_target_index{};
     Word clip_distance_mask{};
     Word cull_distance_mask{};
 };
@@ -3611,6 +3612,24 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         }
         for (Word c = primitive.corners; c < 3; ++c)
             original[c] = original[0];
+        const bool render_target_indexed = std::ranges::any_of(
+            std::span{original}.first(primitive.corners),
+            [](const auto& vertex) { return vertex.has_render_target_index; });
+        if (render_target_indexed) {
+            const Word index = original[0].render_target_index;
+            if (index != 0 || std::ranges::any_of(
+                                  std::span{original}.first(primitive.corners),
+                                  [index](const auto& vertex) {
+                                      return !vertex.has_render_target_index ||
+                                             vertex.render_target_index != index;
+                                  })) {
+                // Layered attachment replay is not yet part of the one-layer
+                // framebuffer ABI. A declared index of zero is equivalent to
+                // the current host attachment; any other value must fall
+                // back instead of being silently written to layer zero.
+                return {DrawStatus::UnsupportedStage};
+            }
+        }
         Viewport viewport = raster.viewport;
         if (raster.viewport_indexed) {
             if (primitive.corners == 0)
@@ -3951,6 +3970,13 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                 out.viewport_index = *viewport;
                 out.has_viewport_index = true;
             }
+            if (vs.read_render_target_index) {
+                const auto target = ReadRenderTargetIndex(result->groups[g], lanes, lane);
+                if (!target)
+                    return fail(DrawStatus::ShaderFailed);
+                out.render_target_index = *target;
+                out.has_render_target_index = true;
+            }
             for (Word target : vs.parameters) {
                 const auto p = ReadTarget(result->groups[g], lanes, lane, target);
                 if (!p)
@@ -4043,6 +4069,13 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                     out.viewport_index = *viewport;
                     out.has_viewport_index = true;
                 }
+                if (vs.read_render_target_index) {
+                    const auto target = ReadRenderTargetIndex((*packed)[i], count, lane);
+                    if (!target)
+                        return fail(DrawStatus::ShaderFailed);
+                    out.render_target_index = *target;
+                    out.has_render_target_index = true;
+                }
                 for (Word target : vs.parameters) {
                     const auto p = ReadTarget((*packed)[i], count, lane, target);
                     if (!p)
@@ -4124,6 +4157,7 @@ struct GeometryStage {
     Word cull_distance_mask{};
     bool read_point_size{};
     bool read_viewport_index{};
+    bool read_render_target_index{};
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -4259,7 +4293,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             continue;
                         }
                         if (t == 13) {
-                            if (!gs.read_point_size && !gs.read_viewport_index)
+                            if (!gs.read_point_size && !gs.read_viewport_index &&
+                                !gs.read_render_target_index)
                                 return fail(DrawStatus::UnsupportedStage);
                             if (gs.read_point_size) {
                                 if (!vertex.has_point_size)
@@ -4269,7 +4304,13 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 storage.push_back(0);
                             }
                             storage.push_back(0);
-                            storage.push_back(0);
+                            if (gs.read_render_target_index) {
+                                if (!vertex.has_render_target_index)
+                                    return fail(DrawStatus::UnsupportedStage);
+                                storage.push_back(vertex.render_target_index);
+                            } else {
+                                storage.push_back(0);
+                            }
                             if (gs.read_viewport_index) {
                                 if (!vertex.has_viewport_index)
                                     return fail(DrawStatus::UnsupportedStage);
@@ -4416,6 +4457,10 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 vertex.viewport_index = target.values[3];
                                 vertex.has_viewport_index = true;
                             }
+                            if (gs.read_render_target_index) {
+                                vertex.render_target_index = target.values[2];
+                                vertex.has_render_target_index = true;
+                            }
                         } else {
                             vertex.parameters.push_back(target);
                         }
@@ -4560,6 +4605,7 @@ struct TessellationStage {
     Word cull_distance_mask{};
     bool read_point_size{};
     bool read_viewport_index{};
+    bool read_render_target_index{};
 };
 
 // TES groups preserve their individual patch LDS and offchip views.
@@ -4655,6 +4701,13 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
                     return fail(DrawStatus::ShaderFailed);
                 output.viewport_index = *viewport;
                 output.has_viewport_index = true;
+            }
+            if (tes.read_render_target_index) {
+                const auto target = ReadRenderTargetIndex(result->groups[w], wave.count, lane, lds);
+                if (!target)
+                    return fail(DrawStatus::ShaderFailed);
+                output.render_target_index = *target;
+                output.has_render_target_index = true;
             }
             for (Word target : tes.parameters) {
                 const auto parameter = ReadTarget(result->groups[w], wave.count, lane, target, lds);
@@ -4819,6 +4872,13 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                         return {DrawStatus::ShaderFailed};
                     out.viewport_index = *viewport;
                     out.has_viewport_index = true;
+                }
+                if (tes.read_render_target_index) {
+                    const auto target = ReadRenderTargetIndex((*packed)[g], lanes, lane, lds_words);
+                    if (!target)
+                        return {DrawStatus::ShaderFailed};
+                    out.render_target_index = *target;
+                    out.has_render_target_index = true;
                 }
                 for (Word target : tes.parameters) {
                     const auto p = ReadTarget((*packed)[g], lanes, lane, target, lds_words);
@@ -5498,7 +5558,8 @@ DrawResult ExecutePatchTriangleDraw(
     Backend& backend, bool strict, DrawLimits limits = {}, const GeometryStage* geometry = nullptr,
     Word patches_per_residency = 1, const SynchronizedPatchStages* synchronized = nullptr,
     Word clip_distance_mask = 0, Word cull_distance_mask = 0,
-    bool read_point_size = false, bool read_viewport_index = false) {
+    bool read_point_size = false, bool read_viewport_index = false,
+    bool read_render_target_index = false) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
@@ -5658,7 +5719,8 @@ DrawResult ExecutePatchTriangleDraw(
                                   clip_distance_mask,
                                   cull_distance_mask,
                                   read_point_size,
-                                  read_viewport_index};
+                                  read_viewport_index,
+                                  read_render_target_index};
     const auto result = ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
                                                       backend, false, limits, geometry);
     if (result.status == DrawStatus::Success)

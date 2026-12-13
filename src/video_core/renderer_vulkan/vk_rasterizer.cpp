@@ -2279,8 +2279,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool ccdist1_used = (distance_mask & 0xf0u) != 0;
     const bool unsupported_misc =
         out.vs_out_misc_enable &&
-        (!point_size_enabled && !viewport_indexed || out.use_vtx_edge_flag ||
-         out.use_vtx_render_target_idx || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag);
+        (!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx ||
+         out.use_vtx_edge_flag ||
+         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag);
     const bool indirect_base_registers =
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
     const bool indirect_batch = indirect && !tessellated && (!geometry || indirect_base_registers);
@@ -2304,7 +2305,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         bool(out.vs_out_ccdist0_enable) != ccdist0_used ||
         bool(out.vs_out_ccdist1_enable) != ccdist1_used ||
         (out.use_vtx_point_size && !point_size_enabled) ||
-        out.use_vtx_edge_flag || out.use_vtx_render_target_idx ||
+        out.use_vtx_edge_flag ||
         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
         vp.xy_transformed ||
         vp.z_transformed ||
@@ -3504,6 +3505,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           nullptr,
                           point_size_enabled && !tessellated && !geometry,
                           viewport_indexed,
+                          out.use_vtx_render_target_idx,
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable};
     std::vector<IndirectSubdraw> subdraws;
@@ -4366,7 +4368,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable,
                           point_size_enabled,
-                          viewport_indexed};
+                          viewport_indexed,
+                          out.use_vtx_render_target_idx};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
@@ -4924,7 +4927,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           regs.ls_hs_config.num_patches, nullptr,
                                           regs.vs_output_control.clip_distance_enable,
                                           regs.vs_output_control.cull_distance_enable,
-                                          point_size_enabled, viewport_indexed)
+                                          point_size_enabled, viewport_indexed,
+                                          out.use_vtx_render_target_idx)
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,

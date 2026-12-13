@@ -67,11 +67,9 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         S_SENDMSG(inst);
         return;
     case Opcode::S_SENDMSGHALT:
-        // The CFG marks S_SENDMSGHALT as a terminator. Emit the message in
-        // the native stage and let the terminated block provide the halt
-        // semantics; no later instruction in this guest block is reachable.
-        S_SENDMSG(inst);
-        return;
+        // S_SENDMSGHALT must stop the guest wave after the message. Native
+        // geometry emission has no equivalent termination state.
+        return LogMissingOpcode(inst);
     default:
         UNREACHABLE();
     }

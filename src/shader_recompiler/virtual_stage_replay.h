@@ -95,6 +95,8 @@ struct VertexOutput {
     bool has_point_size{};
     Word viewport_index{};
     bool has_viewport_index{};
+    Word render_target_index{};
+    bool has_render_target_index{};
 };
 
 inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word invocations,
@@ -126,6 +128,14 @@ inline std::optional<Word> ReadViewportIndex(std::span<const Word> state, Word i
     if (!misc || !(misc->written & 8u))
         return std::nullopt;
     return misc->values[3];
+}
+
+inline std::optional<Word> ReadRenderTargetIndex(std::span<const Word> state, Word invocations,
+                                                 Word invocation, Word lds_words = 0) {
+    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+    if (!misc || !(misc->written & 4u))
+        return std::nullopt;
+    return misc->values[2];
 }
 
 inline std::optional<Word> ReadPointSize(std::span<const Word> state, Word invocations,
