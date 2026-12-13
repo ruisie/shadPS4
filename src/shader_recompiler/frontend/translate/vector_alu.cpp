@@ -444,6 +444,12 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_SUBBREV_U32(inst);
     case Opcode::V_LDEXP_F32:
         return V_LDEXP_F32(inst);
+    case Opcode::V_LDEXP_F16: {
+        const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+        const IR::U32 src1{GetSrc(inst.src[1])};
+        SetDst16(inst.dst[0], ir.FPLdexp(src0, src1));
+        return;
+    }
     case Opcode::V_CVT_PKNORM_U16_F32:
         return V_CVT_PKNORM_U16_F32(inst);
     case Opcode::V_CVT_PKNORM_I16_F32:

@@ -449,7 +449,7 @@ V_SUBREV_F16,VOP2,52,,,src/shader_recompiler/frontend/translate/vector_alu.cpp,y
 V_MUL_F16,VOP2,53,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MAX_F16,VOP2,57,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MIN_F16,VOP2,58,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_LDEXP_F16,VOP2,59,,,,yes,tests/gcn/test_virtual_gcn.cpp
+V_LDEXP_F16,VOP2,59,,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_NOP,VOP1,0,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MOV_B32,VOP1,1,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_READFIRSTLANE_B32,VOP1,2,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
