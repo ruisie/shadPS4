@@ -42,7 +42,7 @@ void main() {
         values[linear * params.samples + sample_index] =
             uint(round(clamp(value, 0.0, 1.0) * 65535.0));
 #else
-        values[pixel * params.samples + sample_index] = floatBitsToUint(value);
+        values[linear * params.samples + sample_index] = floatBitsToUint(value);
 #endif
 #endif
     }
