@@ -89,6 +89,14 @@ const uint GWS_DRAINS_GDS = 1u << 9u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
+const uint GDS_ORDERED_COUNT = 1u << 22u;
+const uint GDS_ORDERED_RELEASE = 1u << 22u;
+const uint GDS_ORDERED_DONE = 1u << 23u;
+const uint GDS_ORDERED_SWAP = 1u << 24u;
+const uint GDS_ORDERED_STAGE_SHIFT = 25u;
+const uint GDS_ORDERED_STAGE_MASK = 3u << GDS_ORDERED_STAGE_SHIFT;
+const uint GDS_ORDERED_CONTROL_MASK = GDS_ORDERED_RELEASE | GDS_ORDERED_DONE |
+                                      GDS_ORDERED_SWAP | GDS_ORDERED_STAGE_MASK;
 const uint GDS_PAIR = 1u << 8u;
 const uint GDS_PAIR_STRIDE64 = 1u << 9u;
 const uint GDS_PAIR_SECOND_SHIFT = 16u;
@@ -6846,8 +6854,20 @@ uint step_wave(uint w) {
                             extended_conditional ? ATOMIC_CONDITIONAL_EXCHANGE :
                             decode_ds_atomic(encoded, pair || extended || narrow ? 0u : imm.y);
         uint compare = imm.x >> 24u;
-        bool counter = (imm.x & (1u << 23u)) != 0u;
+        bool ordered = (imm.x & GDS_ORDERED_COUNT) != 0u;
+        bool counter = (imm.x & (1u << 23u)) != 0u || ordered;
         bool cmp = atom && atomic_two_operand(fn);
+        if (ordered) {
+            uint control = imm.y & GDS_ORDERED_CONTROL_MASK;
+            bool release = (control & GDS_ORDERED_RELEASE) != 0u;
+            bool done = (control & GDS_ORDERED_DONE) != 0u;
+            uint stage = (control & GDS_ORDERED_STAGE_MASK) >> GDS_ORDERED_STAGE_SHIFT;
+            if (wide || source2 || pair || extended || narrow ||
+                (imm.y & ~GDS_ORDERED_CONTROL_MASK) != 0u || !store || !atom || !rtn ||
+                fn != 2u || stage > 3u || (done && !release) ||
+                (imm.x & (1u << 23u)) != 0u)
+                return INVALID;
+        }
         if (pair) {
             uint mode = imm.x & ~65535u;
             uint exchange = GDS_STORE | GDS_ATOMIC | GDS_RETURN;
@@ -6877,16 +6897,16 @@ uint step_wave(uint w) {
             if ((wide && !valid_conditional) || (imm.y & ~allowed) != 0u ||
                 (store && sign) || (imm.x & ~allowed_low) != 0u)
                 return INVALID;
-        } else if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
+        } else if (!ordered && (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
                    (fn == ATOMIC_WRAP && (wide || !rtn)) ||
-                   (fn == ATOMIC_CONDITIONAL_EXCHANGE && (!wide || !rtn))) {
+                   (fn == ATOMIC_CONDITIONAL_EXCHANGE && (!wide || !rtn)))) {
             return INVALID;
         }
         if (a >= 256u || (store ? b > 256u - width : b != 0u) ||
             (store && !rtn ? dst != 0u : dst > 256u - words_per_lane) ||
             (counter && (wide || !store || !atom || !rtn || a != 0u || b != 0u ||
                          (fn != 2u && fn != 3u))) ||
-            (!pair && !extended && !narrow && !source2 && (atom ? !store ||
+            (!ordered && !pair && !extended && !narrow && !source2 && (atom ? !store ||
                                 (cmp ? compare > 256u - width : compare != 0u)
                           : imm.x >= GDS_ATOMIC)))
             return INVALID;

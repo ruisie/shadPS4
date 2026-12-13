@@ -277,6 +277,22 @@ constexpr Source2Addresses DecodeSource2Addresses(Word address, Word flags, bool
 }
 inline constexpr Word GdsWaveCounter = 1u << 23;
 inline constexpr Word GdsCompareShift = 24;
+// DS_ORDERED_COUNT has a distinct admission bit. Its byte offset is the
+// ordered-counter index (offset0 in the guest encoding), while the high
+// extension preserves release/done/shader-type bits without conflating it
+// with the ordinary wave-popcount counter.
+inline constexpr Word GdsOrderedCount = 1u << 22;
+inline constexpr Word GdsOrderedRelease = 1u << 22;
+inline constexpr Word GdsOrderedDone = 1u << 23;
+inline constexpr Word GdsOrderedSwap = 1u << 24;
+inline constexpr Word GdsOrderedStageShift = 25;
+inline constexpr Word GdsOrderedStageMask = 3u << GdsOrderedStageShift;
+inline constexpr Word GdsOrderedControlMask = GdsOrderedRelease | GdsOrderedDone |
+                                               GdsOrderedSwap | GdsOrderedStageMask;
+constexpr Word GdsOrderedControl(bool release, bool done, Word stage, bool swap = false) {
+    return (release ? GdsOrderedRelease : 0u) | (done ? GdsOrderedDone : 0u) |
+           (swap ? GdsOrderedSwap : 0u) | (stage << GdsOrderedStageShift);
+}
 // Non-atomic dual-address transfers reuse the GDS access opcode. Their high
 // immediate word is disjoint from the existing atomic extensions (0..3).
 inline constexpr Word GdsPair = 1u << 8;
@@ -3076,8 +3092,20 @@ private:
                                                         : DecodeDataShareAtomic(
                                                               encoded, pair || extended || narrow ? 0u : extension);
         const Word compare = (inst.imm >> GdsCompareShift) & 255u;
-        const bool counter = (inst.imm & GdsWaveCounter) != 0;
+        const bool ordered = (inst.imm & GdsOrderedCount) != 0;
+        const bool counter = (inst.imm & GdsWaveCounter) != 0 || ordered;
         const bool cmp = atomic && AtomicTwoOperand(fn);
+        if (ordered) {
+            const Word control = extension & GdsOrderedControlMask;
+            const bool release = (control & GdsOrderedRelease) != 0;
+            const bool done = (control & GdsOrderedDone) != 0;
+            const Word stage = (control & GdsOrderedStageMask) >> GdsOrderedStageShift;
+            if (wide || source2 || pair || extended || narrow ||
+                (extension & ~GdsOrderedControlMask) || !store || !atomic || !rtn ||
+                encoded != static_cast<Word>(AtomicFunction::Add) || stage > 3 ||
+                (done && !release) || (inst.imm & GdsWaveCounter))
+                return Status::InvalidProgram;
+        }
         if (pair) {
             const Word flags = static_cast<Word>(inst.imm);
             // The single-address degeneration of a paired instruction
@@ -3119,16 +3147,16 @@ private:
             if ((wide && !valid_conditional) || (extension & ~allowed) || (store && sign) ||
                 (static_cast<Word>(inst.imm) & ~allowed_low))
                 return Status::InvalidProgram;
-        } else if (!ValidDataShareAtomic(encoded, extension) || (!atomic && extension) ||
-                   (fn == AtomicFunction::Wrap && (wide || !rtn)) ||
-                   (fn == AtomicFunction::ConditionalExchange && (!wide || !rtn))) {
+        } else if (!ordered && (!ValidDataShareAtomic(encoded, extension) ||
+                   (!atomic && extension) || (fn == AtomicFunction::Wrap && (wide || !rtn)) ||
+                   (fn == AtomicFunction::ConditionalExchange && (!wide || !rtn)))) {
             return Status::InvalidProgram;
         }
         if (inst.a >= VectorRegisters || (store ? inst.b > VectorRegisters - width : inst.b != 0) ||
             (store && !rtn ? inst.dst != 0 : inst.dst > VectorRegisters - words_per_lane) ||
             (counter && (wide || !store || !atomic || !rtn || inst.a || inst.b ||
                          (fn != AtomicFunction::Add && fn != AtomicFunction::Sub))) ||
-            (!pair && !extended && !narrow && !source2 && (atomic ? !store ||
+            (!ordered && !pair && !extended && !narrow && !source2 && (atomic ? !store ||
                                     (cmp ? compare > VectorRegisters - width : compare != 0)
                               : inst.imm >= GdsAtomic)))
             return Status::InvalidProgram;

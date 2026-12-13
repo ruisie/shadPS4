@@ -1062,11 +1062,29 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   (packed_address ? LdsSource2AddressOffset : 0u)};
             break;
         }
-        case Opcode::DS_ORDERED_COUNT:
-            // DS_ORDERED_COUNT updates one of four dedicated GDS packers and
-            // uses offset bits for packer selection and release. It is not the
-            // wave-popcount counter used by DS_APPEND/DS_CONSUME.
-            return bad();
+        case Opcode::DS_ORDERED_COUNT: {
+            // Sea Islands encodes the ordered counter in offset0 and keeps
+            // release/done/shader type in offset1. The virtual executor
+            // serializes the same wave-counter update and retains the raw
+            // control in its high extension word. Swap and legacy mutex
+            // forms remain outside this admission contract.
+            if (!inst.control.ds.gds || !Vector(dst) || inst.control.ds.offset0 & 3u ||
+                inst.control.ds.offset0 > 252u || (inst.control.ds.offset1 & ~0x1fu) ||
+                (inst.control.ds.offset1 & 0x10u) ||
+                (inst.control.ds.offset1 & 3u) == 2u)
+                return bad();
+            const Word release = inst.control.ds.offset1 & 1u;
+            const Word done = (inst.control.ds.offset1 >> 1) & 1u;
+            const Word stage = (inst.control.ds.offset1 >> 2) & 3u;
+            const Word control = GdsOrderedControl(release, done, stage);
+            result.uses_gds = true;
+            result.writes_gds = true;
+            op = {Op::GdsAccess32, dst.code, 0, 0,
+                  Mask{inst.control.ds.offset0 | GdsWrite | GdsAtomic | GdsReturn |
+                       GdsOrderedCount | (Word(AtomicFunction::Add) << GdsFunctionShift)} |
+                      (Mask{control} << 32)};
+            break;
+        }
         case Opcode::DS_APPEND:
         case Opcode::DS_CONSUME: {
             // The PS4 GDS form uses M0.base plus the 16-bit byte offset.
