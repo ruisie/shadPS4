@@ -294,6 +294,12 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
 void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                              const GcnInst& inst, u32 scalar_width, bool is_signed) {
     const auto& mubuf = inst.control.mubuf;
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
+        // The native buffer ABI carries one 32-bit address tuple and no TFE
+        // status VGPR. Do not reinterpret 64-bit/LDS/status variants as an
+        // ordinary resource-buffer access.
+        return LogMissingOpcode(inst);
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::ScalarReg sharp{inst.src[2].code * 4};
 
@@ -362,6 +368,11 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
 void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                               const GcnInst& inst, u32 scalar_width) {
     const auto& mubuf = inst.control.mubuf;
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
+        // LDS and address-width variants have different address spaces/ABI;
+        // TFE is not represented by a native store operation.
+        return LogMissingOpcode(inst);
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::ScalarReg sharp{inst.src[2].code * 4};
 
@@ -431,6 +442,9 @@ void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer
 template <typename T>
 void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mubuf = inst.control.mubuf;
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
+        return LogMissingOpcode(inst);
+    }
     constexpr bool wide = std::is_same_v<T, IR::U64>;
     if constexpr (wide) {
         const u32 data_count = (op == AtomicOp::CmpSwap || op == AtomicOp::FCmpSwap) ? 4 : 2;
