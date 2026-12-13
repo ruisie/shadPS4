@@ -38,7 +38,14 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_GETPC_B64:
         return S_GETPC_B64(inst);
     case Opcode::S_SETPC_B64:
+        // The native CFG has no dynamic program-counter state.  Treating a
+        // computed jump as a no-op can execute the wrong guest instructions.
+        return LogMissingOpcode(inst);
     case Opcode::S_WAITCNT:
+        // Memory operations are not exposed through the guest wait-counter
+        // ABI in native SSA.  Preserve the completion point in the virtual
+        // wave executor instead of assuming host scheduling is equivalent.
+        return LogMissingOpcode(inst);
     case Opcode::S_NOP:
     case Opcode::S_CBRANCH_EXECZ:
     case Opcode::S_CBRANCH_SCC0:
@@ -134,7 +141,11 @@ void Translator::S_SENDMSG(const GcnInst& inst) {
         break;
     }
     case SendMsgSimm::Message::GsDone: {
-        break;
+        // GS_DONE is a completion message, not an ordinary geometry
+        // emission.  Native Vulkan geometry has no guest-wave completion
+        // state that can observe this message, so do not turn it into a
+        // successful no-op.
+        return LogMissingOpcode(inst);
     }
     default:
         return LogMissingOpcode(inst);
