@@ -118,6 +118,23 @@ static bool IsNativeFp32Arithmetic(Opcode opcode) {
     }
 }
 
+static bool IsUnverifiedNativeFpApproximation(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_RCP_F32:
+    case Opcode::V_RCP_LEGACY_F32:
+    case Opcode::V_RCP_IFLAG_F32:
+    case Opcode::V_RCP_CLAMP_F32:
+    case Opcode::V_RSQ_F32:
+    case Opcode::V_RSQ_LEGACY_F32:
+    case Opcode::V_RSQ_CLAMP_F32:
+    case Opcode::V_SQRT_F32:
+    case Opcode::V_SQRT_F64:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool NativeFp16ArithmeticSupported(const Profile& profile,
                                           const RuntimeInfo& runtime_info) {
     if (!profile.support_float16) {
@@ -429,6 +446,12 @@ bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
 }
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
+    if (IsUnverifiedNativeFpApproximation(inst.opcode)) {
+        // Host reciprocal and square-root instructions do not establish the
+        // guest approximation table or exceptional-value rules.  The virtual
+        // evaluator is the only admitted path until those are captured.
+        return LogMissingOpcode(inst);
+    }
     if (IsNativeFp32Arithmetic(inst.opcode) &&
         !NativeFp32ArithmeticSupported(profile, runtime_info)) {
         return LogMissingOpcode(inst);
