@@ -1774,6 +1774,7 @@ struct DrawRasterState {
     bool screen_rectangles{};
     std::span<const Viewport> viewports{};
     bool viewport_indexed{};
+    Word layers{1};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -3477,8 +3478,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     const auto samples = raster.samples.size();
     const std::uint64_t right_edge = std::uint64_t{raster.origin_x} + raster.width;
     const std::uint64_t bottom_edge = std::uint64_t{raster.origin_y} + raster.height;
-    const std::uint64_t sample_slots = std::uint64_t{raster.width} * raster.height * samples;
-    if (!raster.width || !raster.height ||
+    const std::uint64_t pixels = std::uint64_t{raster.width} * raster.height;
+    const std::uint64_t sample_slots = pixels * raster.layers * samples;
+    if (!raster.width || !raster.height || !raster.layers ||
         !Fragment::ValidSamplePositions(raster.samples, raster.per_lane_samples) ||
         right_edge > Fragment::CoordLimit / Fragment::Subpixel ||
         bottom_edge > Fragment::CoordLimit / Fragment::Subpixel ||
@@ -3511,6 +3513,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         Fragment::FragmentWave wave;
         std::vector<Fragment::QuadRecord> quads;
         ClippedTriangle triangle;
+        Word layer{};
     };
     std::vector<DeferredFragment> deferred;
     std::vector<WorkgroupState> participants;
@@ -3524,6 +3527,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     const auto consume = [&](const Fragment::FragmentWave& wave,
                              std::span<const Fragment::QuadRecord> active_quads,
                              const ClippedTriangle& triangle,
+                             Word layer,
                              const WorkgroupState& group,
                              std::span<const Word> checkpoint) -> DrawResult {
         const auto* state = &group;
@@ -3584,7 +3588,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                          raster.width +
                      (static_cast<Word>(pixel.x) - raster.origin_x)) *
                         samples +
-                    sample);
+                    sample + layer * pixels * samples);
                 events.push_back(
                     {events.size(),
                      index,
@@ -3615,20 +3619,18 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         const bool render_target_indexed = std::ranges::any_of(
             std::span{original}.first(primitive.corners),
             [](const auto& vertex) { return vertex.has_render_target_index; });
+        Word layer = 0;
         if (render_target_indexed) {
             const Word index = original[0].render_target_index;
-            if (index != 0 || std::ranges::any_of(
+            if (index >= raster.layers || std::ranges::any_of(
                                   std::span{original}.first(primitive.corners),
                                   [index](const auto& vertex) {
                                       return !vertex.has_render_target_index ||
                                              vertex.render_target_index != index;
                                   })) {
-                // Layered attachment replay is not yet part of the one-layer
-                // framebuffer ABI. A declared index of zero is equivalent to
-                // the current host attachment; any other value must fall
-                // back instead of being silently written to layer zero.
                 return {DrawStatus::UnsupportedStage};
             }
+            layer = index;
         }
         Viewport viewport = raster.viewport;
         if (raster.viewport_indexed) {
@@ -3758,7 +3760,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             if (retained_bytes > DrawSynchronizedBatch::MaxCheckpointBytes)
                                 return {DrawStatus::CapacityExceeded};
                             const auto records = active_quads.subspan(wave.first_quad, wave.quad_count);
-                            deferred.push_back({wave, {records.begin(), records.end()}, triangle});
+                            deferred.push_back({wave, {records.begin(), records.end()}, triangle,
+                                                 layer});
                             deferred.back().wave.first_quad = 0;
                             participants.push_back(std::move(states[j]));
                         }
@@ -3769,7 +3772,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             return {DrawStatus::ShaderFailed};
                         for (std::size_t j = 0; j < states.size(); ++j) {
                             const auto consumed = consume(waves.waves[first + j], active_quads,
-                                                          triangle, states[j], (*batch)[j]);
+                                                          triangle, layer, states[j], (*batch)[j]);
                             if (consumed.status != DrawStatus::Success)
                                 return consumed;
                         }
@@ -3789,7 +3792,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         const auto initial_events = events.size();
         for (std::size_t i = 0; i < deferred.size(); ++i) {
             const auto& job = deferred[i];
-            const auto consumed = consume(job.wave, job.quads, job.triangle,
+            const auto consumed = consume(job.wave, job.quads, job.triangle, job.layer,
                                           participants[i], batch->groups[i]);
             if (consumed.status != DrawStatus::Success) {
                 events.resize(initial_events);

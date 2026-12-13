@@ -26,6 +26,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
+#include "video_core/host_shaders/fs_tri_layer_vert.h"
 #include "video_core/host_shaders/virtual_color16_samples_comp.h"
 #include "video_core/host_shaders/virtual_color32_samples_comp.h"
 #include "video_core/host_shaders/virtual_color_packed_samples_comp.h"
@@ -2324,6 +2325,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         u64 offset{};
         vk::Format sample_view_format = vk::Format::eUndefined;
         F::ColorAttachmentLayout color_layout{};
+        u32 base_layer{};
+        u32 layers{1};
     };
     std::vector<Plane> planes;
     F::MergerState merge;
@@ -2353,6 +2356,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return F::DecodeGuestBlendEquation(static_cast<u32>(src), static_cast<u32>(dst),
                                             static_cast<u32>(op), dual);
     };
+    u32 attachment_base_layer = 0;
+    u32 attachment_layers = 0;
+    const auto set_attachment_layers = [&](u32 base, u32 end) {
+        if (end <= base)
+            return false;
+        const u32 count = end - base;
+        if (!attachment_layers) {
+            attachment_base_layer = base;
+            attachment_layers = count;
+            return true;
+        }
+        return attachment_base_layer == base && attachment_layers == count;
+    };
     for (u32 t = 0; !color_disabled && t < F::TargetCount; ++t) {
         const u32 mask = regs.color_target_mask.GetMask(t) & regs.color_shader_mask.GetMask(t);
         if (!mask)
@@ -2370,8 +2386,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false; // Unequal mappings need validated FMASK/anchor transport.
         }
         if (!cb || cb.NumSamples() != sample_count ||
-            (multisampled && cb.attrib.num_samples_log2 != sample_log2) || cb.BaseSlice() ||
-            cb.NumSlices() != 1 || cb.info.fast_clear || cb.info.compression ||
+            (multisampled && cb.attrib.num_samples_log2 != sample_log2) ||
+            !set_attachment_layers(cb.BaseSlice(), cb.NumSlices()) || cb.info.fast_clear ||
             cb.info.dcc_enable || cb.CmaskAddress() || cb.FmaskAddress() ||
             cb.attrib.force_dst_alpha_1 ||
             cb.GetNumberConversion() != AmdGpu::NumberConversion::None ||
@@ -2675,6 +2691,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         planes.push_back(
             {desc, desc.info, {}, t, bytes_per_pixel, vk::ImageAspectFlagBits::eColor, true, 0,
              sample_view_format, *color_layout});
+        planes.back().base_layer = attachment_base_layer;
+        planes.back().layers = attachment_layers;
     }
     if (db.depth_enable || db.stencil_enable || db.depth_bounds_enable) {
         const auto& depth = regs.depth_buffer;
@@ -2685,7 +2703,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             (depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid &&
              !depth.StencilValid()) ||
             depth.NumSamples() != sample_count || depth.z_info.tile_surface_enable ||
-            view.slice_start || view.NumSlices() != 1 || render.depth_clear_enable ||
+            !set_attachment_layers(view.slice_start, view.NumSlices()) || render.depth_clear_enable ||
             render.stencil_clear_enable || render.depth_copy || render.stencil_copy ||
             render.resummarize_enable || render.decompress_enable ||
             override.force_shader_z_order || override.force_color_kill || override.force_z_read ||
@@ -2736,6 +2754,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           bytes_per_pixel,
                           vk::ImageAspectFlagBits::eDepth,
                           merge.depth_write});
+        planes.back().base_layer = attachment_base_layer;
+        planes.back().layers = attachment_layers;
         if (db.stencil_enable) {
             const auto& sc = regs.stencil_control;
             const auto make_face = [](auto compare, auto fail, auto zfail, auto pass,
@@ -2775,11 +2795,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                               multisampled ? 4u : 1u,
                               vk::ImageAspectFlagBits::eStencil,
                               write});
+            planes.back().base_layer = attachment_base_layer;
+            planes.back().layers = attachment_layers;
         }
     } else if (db.enable_color_writes_on_depth_fail || db.disable_color_writes_on_depth_pass) {
         return false;
     }
     const bool attachmentless = planes.empty();
+    const u32 layer_count = attachment_layers ? attachment_layers : 1;
     if (!F::ValidState(merge) || (attachmentless && (multisampled || alpha_coverage)))
         return false;
     R::TriangleDrawInput draw;
@@ -3674,9 +3697,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 origin_x = left, origin_y = top;
     const u32 width = right - left, height = bottom - top;
     const u64 pixels = u64{width} * height;
-    if (!pixels || pixels > bounds.samples / sample_count)
+    if (!pixels || pixels > bounds.samples / (sample_count * layer_count))
         return false;
-    const u64 sample_slots = pixels * sample_count;
+    const u64 sample_slots = pixels * layer_count * sample_count;
     const auto limits =
         static_cast<VkPhysicalDeviceLimits>(instance.GetPhysicalDevice().getProperties().limits);
     if (multisampled && !(limits.storageImageSampleCounts & sample_count))
@@ -3695,7 +3718,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         if (!plane_address(plane) || !plane_size(plane) ||
             !IsMapped(plane_address(plane), plane_size(plane)) || info.size.width != image_width ||
-            info.size.height != image_height || info.size.depth != 1 || info.resources.layers != 1 ||
+            info.size.height != image_height || info.size.depth != 1 ||
+            plane.base_layer > info.resources.layers ||
+            plane.layers > info.resources.layers - plane.base_layer ||
             info.resources.levels != 1 || info.num_samples != sample_count ||
             info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
             return false;
@@ -4650,7 +4675,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                             : vk::ImageUsageFlagBits::eStorage;
         if (image.info.guest_address != expected.guest_address ||
             image.info.guest_size != expected.guest_size || image.info.size != expected.size ||
-            image.info.type != AmdGpu::ImageType::Color2D || image.info.resources.layers != 1 ||
+            image.info.type != AmdGpu::ImageType::Color2D ||
+            plane.base_layer > image.info.resources.layers ||
+            plane.layers > image.info.resources.layers - plane.base_layer ||
             image.info.resources.levels != 1 || image.info.num_samples != sample_count ||
             !image.backing || image.backing->num_samples != sample_count ||
             image.backing->image.image_ci.format != expected.pixel_format ||
@@ -4723,7 +4750,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         attachmentless,
         rectangle_draw,
         replay_viewports,
-        viewport_indexed};
+        viewport_indexed,
+        layer_count};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
@@ -4753,7 +4781,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     const auto copy_for = [&](const Plane& plane) {
         return vk::BufferImageCopy{.bufferOffset = attachment.ref.offset + plane.offset,
-                                   .imageSubresource = {plane.aspect, 0, 0, 1},
+                                   .imageSubresource = {plane.aspect, 0, plane.base_layer,
+                                                        plane.layers},
                                    .imageOffset = {left, top, 0},
                                    .imageExtent = {width, height, 1}};
     };
@@ -4765,7 +4794,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     vk::UniqueImageView depth_target, stencil_target;
     VirtualDepthWriteback depth_writeback, stencil_writeback;
     if (multisampled) {
-        if ((pixels + 63) / 64 > limits.maxComputeWorkGroupCount[0])
+        if ((pixels * layer_count + 63) / 64 > limits.maxComputeWorkGroupCount[0])
             return false;
         transfers.reserve(planes.size());
         for (const auto& plane : planes) {
@@ -4780,9 +4809,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const vk::ImageViewCreateInfo view_info{.pNext = &usage,
                                                     .image =
                                                         texture_cache.GetImage(plane.id).GetImage(),
-                                                    .viewType = vk::ImageViewType::e2D,
+                                                    .viewType = vk::ImageViewType::e2DArray,
                                                     .format = sample_view_format,
-                                                    .subresourceRange = {plane.aspect, 0, 1, 0, 1}};
+                                                    .subresourceRange = {plane.aspect, 0, 1,
+                                                                         plane.base_layer,
+                                                                         plane.layers}};
             auto [status, view] = instance.GetDevice().createImageViewUnique(view_info);
             if (status != vk::Result::eSuccess)
                 return false;
@@ -4835,10 +4866,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     instance.GetDevice().createImageViewUnique(depth_view_info);
                 if (created != vk::Result::eSuccess ||
                     writeback.Initialize(
-                        dev, get, limits, FS_TRI_VERT, write_module, {width, height},
+                        dev, get, limits,
+                        layer_count == 1 ? std::span<const u32>{FS_TRI_VERT}
+                                         : std::span<const u32>{FS_TRI_LAYER_VERT},
+                        write_module, {width, height},
                         static_cast<VkSampleCountFlagBits>(sample_count),
                         static_cast<VkFormat>(plane.expected.pixel_format), stencil,
-                        {left, top}) != VK_SUCCESS ||
+                        {left, top}, layer_count) != VK_SUCCESS ||
                     !writeback.BindBuffer(
                         {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
                          attachment.ref.offset + plane.offset,
@@ -4863,8 +4897,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             runtime.FlushBarriers();
         ASSERT(
             transfers[index].kernel->Record(static_cast<VkCommandBuffer>(scheduler.CommandBuffer()),
-                                            {width, height, sample_count, u32{upload}, origin_x,
-                                             origin_y}));
+                                            {width, height, layer_count, sample_count,
+                                             u32{upload}, origin_x, origin_y}));
         runtime.AccessBuffer(attachment.ref.buffer, offset, bytes, compute, upload ? read : write);
     };
     scheduler.EndRendering();

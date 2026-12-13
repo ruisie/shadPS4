@@ -3,6 +3,8 @@
 
 #version 450
 
+#extension GL_ARB_shader_viewport_layer_array : require
+
 layout(set = 0, binding = 0, std430) readonly buffer DepthSamples {
     uint values[];
 };
@@ -13,13 +15,18 @@ layout(push_constant) uniform Parameters {
     uint origin_x;
     uint origin_y;
     uint height;
+    uint layers;
 } params;
 
 void main() {
     uvec2 pixel = uvec2(gl_FragCoord.xy) - uvec2(params.origin_x, params.origin_y);
     if (pixel.x >= params.width || pixel.y >= params.height)
         discard;
-    uint depth = values[(pixel.y * params.width + pixel.x) * params.samples + uint(gl_SampleID)];
+    uint layer = uint(gl_Layer);
+    if (layer >= params.layers)
+        discard;
+    uint depth = values[((layer * params.height + pixel.y) * params.width + pixel.x) *
+                        params.samples + uint(gl_SampleID)];
 #ifdef STENCIL_WRITEBACK
     // The attachment pass inverts only this bit; unchanged samples are discarded.
     if ((depth & params.bit) == 0u)

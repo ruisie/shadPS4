@@ -5,9 +5,9 @@
 
 layout(local_size_x = 64) in;
 #ifdef STENCIL_SAMPLES
-layout(set = 0, binding = 0) uniform utexture2DMS depth_image;
+    layout(set = 0, binding = 0) uniform utexture2DMSArray depth_image;
 #else
-layout(set = 0, binding = 0) uniform texture2DMS depth_image;
+    layout(set = 0, binding = 0) uniform texture2DMSArray depth_image;
 #endif
 layout(set = 0, binding = 1, std430) writeonly buffer DepthSamples {
     uint values[];
@@ -15,6 +15,7 @@ layout(set = 0, binding = 1, std430) writeonly buffer DepthSamples {
 layout(push_constant) uniform Parameters {
     uint width;
     uint height;
+    uint layers;
     uint samples;
     uint upload;
     uint origin_x;
@@ -22,19 +23,23 @@ layout(push_constant) uniform Parameters {
 } params;
 
 void main() {
-    uint pixel = gl_GlobalInvocationID.x;
-    if (pixel >= params.width * params.height)
+    uint layer_pixels = params.width * params.height;
+    uint linear = gl_GlobalInvocationID.x;
+    if (linear >= layer_pixels * params.layers)
         return;
+    uint layer = linear / layer_pixels;
+    uint pixel = linear - layer * layer_pixels;
     ivec2 position = ivec2(params.origin_x + pixel % params.width,
                            params.origin_y + pixel / params.width);
+    ivec3 layered_position = ivec3(position, layer);
     for (uint sample_index = 0; sample_index < params.samples; ++sample_index) {
 #ifdef STENCIL_SAMPLES
-        values[pixel * params.samples + sample_index] =
-            texelFetch(depth_image, position, int(sample_index)).x;
+        values[linear * params.samples + sample_index] =
+            texelFetch(depth_image, layered_position, int(sample_index)).x;
 #else
-        float value = texelFetch(depth_image, position, int(sample_index)).x;
+        float value = texelFetch(depth_image, layered_position, int(sample_index)).x;
 #ifdef DEPTH_UNORM16
-        values[pixel * params.samples + sample_index] =
+        values[linear * params.samples + sample_index] =
             uint(round(clamp(value, 0.0, 1.0) * 65535.0));
 #else
         values[pixel * params.samples + sample_index] = floatBitsToUint(value);

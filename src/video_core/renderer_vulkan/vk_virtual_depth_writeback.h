@@ -48,7 +48,8 @@ public:
                         std::span<const std::uint32_t> vertex,
                         std::span<const std::uint32_t> fragment, VkExtent2D size,
                         VkSampleCountFlagBits samples, VkFormat format = VK_FORMAT_D32_SFLOAT,
-                        bool stencil_only = false, VkOffset2D origin = {}) {
+                        bool stencil_only = false, VkOffset2D origin = {},
+                        std::uint32_t layers = 1) {
         if (device || !dev || !get || vertex.empty() || fragment.empty() || !size.width ||
             !size.height || origin.x < 0 || origin.y < 0 ||
             std::uint64_t{static_cast<std::uint32_t>(origin.x)} + size.width >
@@ -57,6 +58,7 @@ public:
                 limits.maxFramebufferHeight ||
             size.width > limits.maxViewportDimensions[0] ||
             size.height > limits.maxViewportDimensions[1] ||
+            !layers || layers > limits.maxFramebufferLayers ||
             (samples != VK_SAMPLE_COUNT_2_BIT && samples != VK_SAMPLE_COUNT_4_BIT &&
              samples != VK_SAMPLE_COUNT_8_BIT) ||
             (format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
@@ -68,15 +70,16 @@ public:
             return VK_ERROR_INITIALIZATION_FAILED;
 
         const std::uint64_t pixels = std::uint64_t{size.width} * size.height;
-        if (pixels > limits.maxStorageBufferRange / (samples * sizeof(std::uint32_t)) ||
+        if (pixels > limits.maxStorageBufferRange /
+                         (std::uint64_t{layers} * samples * sizeof(std::uint32_t)) ||
             limits.maxPushConstantsSize < sizeof(PushConstants) ||
             !limits.maxPerStageDescriptorStorageBuffers || !limits.maxDescriptorSetStorageBuffers)
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        bytes = pixels * samples * sizeof(std::uint32_t);
+        bytes = pixels * layers * samples * sizeof(std::uint32_t);
         region = {origin, size};
         constants = {size.width, static_cast<std::uint32_t>(samples), 0,
                      static_cast<std::uint32_t>(origin.x), static_cast<std::uint32_t>(origin.y),
-                     size.height};
+                     size.height, layers};
         write_stencil = stencil_only;
         buffer_alignment = limits.minStorageBufferOffsetAlignment;
         device = dev;
@@ -292,7 +295,7 @@ public:
                                         nullptr,
                                         0,
                                         region,
-                                        1,
+                                        constants.layers,
                                         0,
                                         0,
                                         nullptr,
@@ -309,12 +312,12 @@ public:
                 pass.bit = bit;
                 set_stencil_write_mask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
                 push_constants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pass), &pass);
-                draw(cmd, 3, 1, 0, 0);
+                draw(cmd, 3, constants.layers, 0, 0);
             }
         } else {
             push_constants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants),
                            &constants);
-            draw(cmd, 3, 1, 0, 0);
+            draw(cmd, 3, constants.layers, 0, 0);
         }
         end_rendering(cmd);
         return true;
@@ -322,7 +325,7 @@ public:
 
 private:
     struct PushConstants {
-        std::uint32_t width, samples, bit, origin_x, origin_y, height;
+        std::uint32_t width, samples, bit, origin_x, origin_y, height, layers;
     };
     PushConstants constants{};
     VkRect2D region{};
