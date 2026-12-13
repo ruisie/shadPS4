@@ -352,6 +352,13 @@ void RejectPackedImage(Info& info) {
     info.requires_virtual_execution = true;
 }
 
+void RejectUnsupportedImage(Info& info, const char* kind) {
+    LOG_ERROR(Render_Recompiler, "{} image operation requires virtual execution at shader {:#x}",
+              kind, info.pgm_hash);
+    info.translation_failed = true;
+    info.requires_virtual_execution = true;
+}
+
 void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
                      const Profile& profile) {
     IR::Inst& inst = *resource.user;
@@ -459,7 +466,10 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     // Patch image instruction if image is FMask.
     if (AmdGpu::IsFmask(image.GetDataFmt())) {
-        ASSERT_MSG(!is_written, "FMask storage instructions are not supported");
+        if (is_written) {
+            RejectUnsupportedImage(info, "FMask storage");
+            return;
+        }
 
         IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
         switch (inst.GetOpcode()) {
@@ -488,7 +498,8 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
             return;
         }
         default:
-            UNREACHABLE_MSG("Can't patch fmask instruction {}", inst.GetOpcode());
+            RejectUnsupportedImage(info, "FMask");
+            return;
         }
     }
 
