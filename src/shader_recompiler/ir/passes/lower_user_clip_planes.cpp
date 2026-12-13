@@ -22,12 +22,6 @@ void LowerUserClipPlanes(IR::Program& program, const RuntimeInfo& runtime_info) 
         return;
     }
 
-    const u32 binding = static_cast<u32>(info.buffers.size());
-    info.buffers.push_back(BufferResource{
-        .used_types = IR::Type::F32,
-        .buffer_type = BufferType::ClipPlanes,
-    });
-
     const u32 enabled_mask = runtime_info.hw.vs.user_clip_plane_mask;
     if (enabled_mask == 0) {
         return;
@@ -67,6 +61,12 @@ void LowerUserClipPlanes(IR::Program& program, const RuntimeInfo& runtime_info) 
     if (std::ranges::any_of(position, [](const IR::Value& v) { return v.IsEmpty(); })) {
         return;
     }
+
+    const u32 binding = static_cast<u32>(info.buffers.size());
+    info.buffers.push_back(BufferResource{
+        .used_types = IR::Type::F32,
+        .buffer_type = BufferType::ClipPlanes,
+    });
 
     IR::IREmitter ir{*target_block, target_it};
     const IR::U32 handle = ir.Imm32(binding);
