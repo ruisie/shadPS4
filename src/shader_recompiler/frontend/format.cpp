@@ -3798,8 +3798,8 @@ constexpr std::array<InstFormat, 256> InstructionFormatDS = {{
     {},
     {},
     // 253 = DS_CONDXCHG32_RTN_B128
-    {InstClass::Undefined, InstCategory::Undefined, 3, 1, ScalarType::Undefined,
-     ScalarType::Undefined},
+    {InstClass::DsIdxCondXchg, InstCategory::DataShare, 3, 1, ScalarType::Uint32,
+     ScalarType::Uint32},
     // 254 = DS_READ_B96
     {InstClass::DsIdxRd, InstCategory::DataShare, 3, 1, ScalarType::Uint32, ScalarType::Uint32},
     // 255 = DS_READ_B128

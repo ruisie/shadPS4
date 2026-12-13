@@ -1270,7 +1270,8 @@ void GcnDecodeContext::decodeInstructionDS(uint64_t hexInstruction) {
         m_instruction.control.ds.size = 2;
     } else if (op == OpcodeDS::DS_WRITE_B96 || op == OpcodeDS::DS_READ_B96) {
         m_instruction.control.ds.size = 12;
-    } else if (op == OpcodeDS::DS_WRITE_B128 || op == OpcodeDS::DS_READ_B128) {
+    } else if (op == OpcodeDS::DS_WRITE_B128 || op == OpcodeDS::DS_READ_B128 ||
+               op == OpcodeDS::DS_CONDXCHG32_RTN_B128) {
         m_instruction.control.ds.size = 16;
     } else {
         if (instFormat.src_type == ScalarType::Sint32 ||

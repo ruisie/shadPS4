@@ -746,7 +746,7 @@ DS_MIN_SRC2_F64,DS,210,DataShare,,src/shader_recompiler/frontend/translate/data_
 DS_MAX_SRC2_F64,DS,211,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_WRITE_B96,DS,222,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_WRITE_B128,DS,223,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-DS_CONDXCHG32_RTN_B128,DS,253,Undefined,,,yes,tests/gcn/test_virtual_gcn.cpp
+DS_CONDXCHG32_RTN_B128,DS,253,DataShare,,,yes,tests/gcn/test_virtual_gcn.cpp
 DS_READ_B96,DS,254,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_READ_B128,DS,255,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 BUFFER_LOAD_FORMAT_X,MUBUF,0,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
