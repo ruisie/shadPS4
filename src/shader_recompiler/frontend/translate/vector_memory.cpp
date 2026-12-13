@@ -301,6 +301,12 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
         // resource-buffer accesses.
         return LogMissingOpcode(inst);
     }
+    const u32 address_words = mubuf.idxen || mubuf.offen ? 1u + (mubuf.idxen && mubuf.offen) : 0u;
+    if (inst.dst[0].code > 256u - num_dwords ||
+        (address_words && inst.src[0].code > 256u - address_words) ||
+        inst.src[2].code * 4 > 252u) {
+        return LogMissingOpcode(inst);
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::ScalarReg sharp{inst.src[2].code * 4};
 
@@ -373,6 +379,12 @@ void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer
         // LDS and address-width variants have different address spaces/ABI;
         // TFE and per-instruction coherence are not represented by a native
         // store operation.
+        return LogMissingOpcode(inst);
+    }
+    const u32 address_words = mubuf.idxen || mubuf.offen ? 1u + (mubuf.idxen && mubuf.offen) : 0u;
+    if (inst.src[1].code > 256u - num_dwords ||
+        (address_words && inst.src[0].code > 256u - address_words) ||
+        inst.src[2].code * 4 > 252u) {
         return LogMissingOpcode(inst);
     }
     const IR::VectorReg vaddr{inst.src[0].code};
@@ -448,9 +460,16 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         return LogMissingOpcode(inst);
     }
     constexpr bool wide = std::is_same_v<T, IR::U64>;
+    const u32 data_count = op == AtomicOp::CmpSwap || op == AtomicOp::FCmpSwap ? 2u : 1u;
+    const u32 address_words = mubuf.idxen || mubuf.offen ? 1u + (mubuf.idxen && mubuf.offen) : 0u;
+    if (inst.src[1].code > 256u - (wide ? data_count * 2u : data_count) ||
+        (address_words && inst.src[0].code > 256u - address_words) ||
+        inst.src[2].code * 4 > 252u) {
+        return LogMissingOpcode(inst);
+    }
     if constexpr (wide) {
-        const u32 data_count = (op == AtomicOp::CmpSwap || op == AtomicOp::FCmpSwap) ? 4 : 2;
-        if (mubuf.addr64 || mubuf.lds || mubuf.tfe || inst.src[1].code + data_count > 256 ||
+        const u32 wide_data_count = data_count * 2u;
+        if (inst.src[1].code + wide_data_count > 256 ||
             (mubuf.idxen && mubuf.offen && inst.src[0].code == 255)) {
             LOG_ERROR(Render_Recompiler, "Unsupported 64-bit buffer atomic operands at PC {}",
                       pc);
