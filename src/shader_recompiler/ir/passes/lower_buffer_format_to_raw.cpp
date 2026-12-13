@@ -236,13 +236,12 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
                                 : buffer.GetNumberFmt();
 
     if (data_format == AmdGpu::DataFormat::FormatInvalid) {
-        LOG_WARNING(Render_Recompiler, "Skipping lowering for null buffer sharp");
-        if (IsBufferFormatLoad(inst)) {
-            inst.ReplaceUsesWithAndRemove(
-                ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));
-        } else {
-            inst.Invalidate();
-        }
+        // A null T# has no native descriptor or guest-defined load value.
+        // Do not turn it into a fabricated zero or a successful no-op store.
+        LOG_ERROR(Render_Recompiler,
+                  "Typed buffer operation uses a null descriptor at shader {:#x}", info.pgm_hash);
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
         return;
     }
     if (!IsNativeBufferFormat(data_format)) {
