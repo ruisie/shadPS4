@@ -6390,6 +6390,22 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         if (!stage) {
             continue;
         }
+        for (const auto& desc : stage->buffers) {
+            if (desc.IsSpecial()) {
+                continue;
+            }
+            const auto sharp = desc.GetSharp(*stage);
+            const u64 required_size = sharp.GetSize();
+            const u64 mapped_size = sharp.base_address != 0
+                                        ? MappedSize(sharp.base_address, required_size)
+                                        : 0;
+            if (sharp.base_address == 0 || required_size == 0 || mapped_size < required_size) {
+                LOG_ERROR(Render_Vulkan,
+                          "Rejecting native buffer descriptor address={:#x}, size={}, mapped={}",
+                          sharp.base_address, required_size, mapped_size);
+                return false;
+            }
+        }
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
