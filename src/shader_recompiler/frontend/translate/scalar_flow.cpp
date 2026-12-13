@@ -119,7 +119,7 @@ void Translator::S_SENDMSG(const GcnInst& inst) {
             ir.EmitPrimitive();
             break;
         default:
-            UNREACHABLE();
+            return LogMissingOpcode(inst);
         }
         break;
     }
@@ -127,7 +127,7 @@ void Translator::S_SENDMSG(const GcnInst& inst) {
         break;
     }
     default:
-        UNREACHABLE();
+        return LogMissingOpcode(inst);
     }
 }
 
