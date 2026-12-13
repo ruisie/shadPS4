@@ -6316,31 +6316,35 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
-    const bool virtual_args = size == 3 * sizeof(u32) &&
-                              address <= std::numeric_limits<VAddr>::max() - offset &&
-                              (address + offset) != 0;
-    if (virtual_args && TryVirtualCompute(address + offset)) {
+    const bool valid_address = address != 0 &&
+                               address <= std::numeric_limits<VAddr>::max() - offset &&
+                               (address + offset) != 0;
+    if (size != 3 * sizeof(u32) || !valid_address) {
+        return;
+    }
+    const VAddr indirect_address = address + offset;
+    if (MappedSize(indirect_address, size) < size) {
+        TryVirtualCompute(indirect_address, true);
+        return;
+    }
+    if (TryVirtualCompute(indirect_address)) {
         return;
     }
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
-        if (virtual_args) {
-            TryVirtualCompute(address + offset, true);
-        }
+        TryVirtualCompute(indirect_address, true);
         return;
     }
 
     if (!BindResources(pipeline)) {
-        if (virtual_args) {
-            // The indirect argument contract is already validated above, so
-            // let the virtual executor handle a native descriptor rejection.
-            TryVirtualCompute(address + offset, true);
-        }
+        // The indirect argument contract is already validated above, so let
+        // the virtual executor handle a native descriptor rejection.
+        TryVirtualCompute(indirect_address, true);
         return;
     }
 
-    const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size);
+    const auto [buffer, base] = buffer_cache.ObtainBuffer(indirect_address, size);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
 
