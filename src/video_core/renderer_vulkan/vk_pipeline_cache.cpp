@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <ranges>
 
+#include <magic_enum/magic_enum.hpp>
+
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -462,6 +464,10 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = liverpool->regs;
+    if (!magic_enum::enum_contains(regs.primitive_type)) {
+        requires_virtual_execution = true;
+        return false;
+    }
     // These guest topologies have no faithful Vulkan primitive equivalent.
     // Route them through the virtual primitive assembler, which expands the
     // guest topology before running the Wave64 stage replay.  Keeping this
@@ -488,6 +494,13 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
         // Vulkan has no Pow2 tessellation execution mode. The native backend
         // would otherwise silently substitute integer spacing; use the
         // virtual tessellation path that retains this guest partitioning.
+        requires_virtual_execution = true;
+        return false;
+    }
+    if (regs.stage_enable.hs_en &&
+        (!magic_enum::enum_contains(regs.tess_config.type) ||
+         !magic_enum::enum_contains(regs.tess_config.partitioning) ||
+         !magic_enum::enum_contains(regs.tess_config.topology))) {
         requires_virtual_execution = true;
         return false;
     }
@@ -689,6 +702,33 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
             all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported()) {
             key.color_samples.fill(key.depth_samples);
             key.num_samples = key.depth_samples;
+        }
+    }
+
+    if (db_enabled) {
+        const auto depth_format = LiverpoolToVK::DepthFormat(key.z_format, key.stencil_format);
+        const auto supported_depth =
+            instance.GetSupportedFormat(depth_format,
+                                        vk::FormatFeatureFlagBits2::eDepthStencilAttachment);
+        if (!instance.IsFormatSupported(supported_depth,
+                                        vk::FormatFeatureFlagBits2::eDepthStencilAttachment)) {
+            requires_virtual_execution = true;
+            return false;
+        }
+    }
+    for (u32 cb = 0; cb < key.num_color_attachments; ++cb) {
+        const auto& color_buffer = regs.color_buffers[cb];
+        if (!color_buffer || !(key.mrt_mask & (1u << cb))) {
+            continue;
+        }
+        const auto format =
+            LiverpoolToVK::SurfaceFormat(color_buffer.GetDataFmt(), color_buffer.GetNumberFmt());
+        const auto supported_color =
+            instance.GetSupportedFormat(format, vk::FormatFeatureFlagBits2::eColorAttachment);
+        if (!instance.IsFormatSupported(supported_color,
+                                        vk::FormatFeatureFlagBits2::eColorAttachment)) {
+            requires_virtual_execution = true;
+            return false;
         }
     }
 
