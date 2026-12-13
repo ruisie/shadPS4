@@ -311,6 +311,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
+        // Resource binding can reject a native descriptor after the pipeline
+        // itself compiled successfully.  Do not turn that rejection into a
+        // silently dropped draw: the virtual replay owns the guest resource
+        // contract and can either execute it or report an explicit failure.
+        TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -399,6 +404,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
+        // Keep indirect draws on the same fallback path as direct draws when
+        // native resource binding cannot represent the guest descriptors.
+        try_virtual(true);
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -6254,6 +6262,10 @@ void Rasterizer::DispatchDirect() {
     }
 
     if (!BindResources(pipeline)) {
+        // A compiled native shader is not sufficient when its descriptors
+        // cannot be bound.  Retry through the virtual Wave64 executor before
+        // abandoning the dispatch.
+        TryVirtualCompute(0, true);
         return;
     }
 
@@ -6294,6 +6306,11 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
 
     if (!BindResources(pipeline)) {
+        if (virtual_args) {
+            // The indirect argument contract is already validated above, so
+            // let the virtual executor handle a native descriptor rejection.
+            TryVirtualCompute(address + offset, true);
+        }
         return;
     }
 
