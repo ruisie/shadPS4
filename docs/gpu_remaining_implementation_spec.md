@@ -14,6 +14,8 @@ Compute、VS、LS/HS/TES、GS/copy shader、FS と、subgroup 32 の Vulkan ホ�
 [Graphics・Fragment・Renderer](gpu_graphics_implementation_details.md) に記載する。
 公開 ISA で確定した規則、現行コードとの差、PS4 採取が必要な入力は
 [ゲスト意味論の確定と残る実機入力](gpu_guest_semantics_resolution.md) に記載する。
+未確認の規則を実装と試験に進める際の初期値・差し替え点・隔離方法は
+[残項目の候補実行設計](gpu_candidate_execution_design.md) を使用する。
 
 ## 1. 共通の実行と経路選択
 
