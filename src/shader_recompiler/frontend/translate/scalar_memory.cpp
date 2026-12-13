@@ -31,6 +31,8 @@ void Translator::EmitScalarMemory(const GcnInst& inst) {
     case Opcode::S_BUFFER_LOAD_DWORDX16:
         return S_BUFFER_LOAD_DWORD(16, inst);
     case Opcode::S_MEMTIME:
+        if (!profile.supports_shader_subgroup_clock)
+            return LogMissingOpcode(inst);
         return S_MEMTIME(inst);
     case Opcode::S_DCACHE_INV:
         ir.DeviceMemoryBarrier();
