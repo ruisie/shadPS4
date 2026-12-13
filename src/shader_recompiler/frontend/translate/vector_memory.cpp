@@ -907,6 +907,12 @@ IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::Scal
         // The image type is unknown, so add all 6 possible derivative registers and resolve later.
         num_addr_regs += 6;
     }
+    if (info.has_lod) {
+        ++num_addr_regs;
+    }
+    if (info.has_lod_clamp) {
+        ++num_addr_regs;
+    }
 
     // Fetch all the address registers to pass in the IR instruction. There can be up to 13
     // registers.
