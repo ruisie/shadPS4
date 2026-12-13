@@ -2265,7 +2265,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const bool point_size_enabled = out.use_vtx_point_size && point_draw && !tessellated && !geometry;
-    const bool viewport_indexed = out.use_vtx_viewport_idx && !tessellated && !geometry;
+    const bool viewport_indexed = out.use_vtx_viewport_idx;
     const bool unsupported_misc =
         out.vs_out_misc_enable &&
         (!point_size_enabled && !viewport_indexed || out.use_vtx_edge_flag ||
@@ -2294,7 +2294,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (out.use_vtx_point_size && !point_size_enabled) ||
         out.use_vtx_edge_flag || out.use_vtx_render_target_idx ||
         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
-        (out.use_vtx_viewport_idx && (tessellated || geometry)) || vp.xy_transformed ||
+        vp.xy_transformed ||
         vp.z_transformed ||
         vp.w_transformed || regs.viewports[0].xscale == 0) {
         return false;
@@ -4352,7 +4352,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           draw.last_provoking,
                           nullptr,
                           regs.vs_output_control.clip_distance_enable,
-                          regs.vs_output_control.cull_distance_enable};
+                          regs.vs_output_control.cull_distance_enable,
+                          false,
+                          viewport_indexed};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
@@ -4898,7 +4900,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           bounds, geometry ? &geometry_stage : nullptr,
                                           regs.ls_hs_config.num_patches, nullptr,
                                           regs.vs_output_control.clip_distance_enable,
-                                          regs.vs_output_control.cull_distance_enable)
+                                          regs.vs_output_control.cull_distance_enable,
+                                          false, viewport_indexed)
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
