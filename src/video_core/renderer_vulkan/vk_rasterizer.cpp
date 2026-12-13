@@ -114,10 +114,28 @@ bool Rasterizer::FilterDraw() {
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
-        // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
-        LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
         ScopedMarkerInsert("FmaskDecompress");
         const auto& color = regs.color_buffers[0];
+        const auto& destination = regs.color_buffers[1];
+        // A decompression draw with a compatible MRT1 is the same observable
+        // operation as a color resolve: expand the multisample source into the
+        // single-sample destination.  Do not guess for the other forms.  In
+        // particular, Vulkan resolve requires compatible formats and sample
+        // counts, while silently treating an arbitrary MRT1 as a destination
+        // would discard the guest's FMask state.
+        const bool can_promote =
+            color && destination && color.Address() != destination.Address() &&
+            color.FmaskAddress() && color.FmaskSizeBytes() && color.NumSamples() > 1 &&
+            destination.NumSamples() == 1 && color.GetDataFmt() == destination.GetDataFmt() &&
+            color.GetNumberFmt() == destination.GetNumberFmt() &&
+            color.BaseSlice() == destination.BaseSlice() &&
+            color.NumSlices() == destination.NumSlices() && color.Pitch() == destination.Pitch();
+        if (can_promote) {
+            LOG_TRACE(Render_Vulkan, "Promoting compatible FMask decompression to resolve");
+            Resolve();
+        } else {
+            LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped: incompatible MRT1");
+        }
         texture_cache.InvalidateFmaskBytes(color.FmaskAddress(), color.FmaskSizeBytes());
         EliminateFastClear();
         return false;
