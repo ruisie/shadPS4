@@ -553,6 +553,45 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
             return false;
         }
     }
+    const auto nontrivial_blend_factor = [](const AmdGpu::BlendControl::BlendFactor factor) {
+        return factor != AmdGpu::BlendControl::BlendFactor::Zero &&
+               factor != AmdGpu::BlendControl::BlendFactor::One;
+    };
+    const auto unsupported_min_max_blend = [&](const AmdGpu::BlendControl& blend) {
+        if (!blend.enable)
+            return false;
+        const bool color_min_max =
+            blend.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
+            blend.color_func == AmdGpu::BlendControl::BlendFunc::Max;
+        const bool alpha_min_max =
+            blend.alpha_func == AmdGpu::BlendControl::BlendFunc::Min ||
+            blend.alpha_func == AmdGpu::BlendControl::BlendFunc::Max;
+        // The native shader has a dedicated, already-reviewed lowering for
+        // the RGB SrcColor/DstColor self-scale case.  Other non-trivial
+        // factors are left to Vulkan's min/max operation and are not
+        // equivalent to the guest's factor-scaled result.
+        const bool color_unsupported =
+            color_min_max && !blend.NeedsSelfScale() &&
+            (nontrivial_blend_factor(blend.color_src_factor) ||
+             nontrivial_blend_factor(blend.color_dst_factor));
+        const bool alpha_unsupported =
+            blend.separate_alpha_blend && alpha_min_max &&
+            (nontrivial_blend_factor(blend.alpha_src_factor) ||
+             nontrivial_blend_factor(blend.alpha_dst_factor));
+        return color_unsupported || alpha_unsupported;
+    };
+    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+        const auto& color_buffer = regs.color_buffers[cb];
+        if (color_buffer &&
+            (regs.color_target_mask.GetMask(cb) & regs.color_shader_mask.GetMask(cb)) &&
+            !color_buffer.info.blend_bypass &&
+            unsupported_min_max_blend(regs.blend_control[cb])) {
+            // The virtual merger evaluates the factors before MIN/MAX.  Do
+            // not compile a native pipeline that silently drops that scale.
+            requires_virtual_execution = true;
+            return false;
+        }
+    }
     // Fixed-function user clip planes are evaluated after the final position
     // export. Native Vulkan lowering cannot safely combine them with a shader
     // that also owns guest ClipDistance exports, so route the complete draw to
