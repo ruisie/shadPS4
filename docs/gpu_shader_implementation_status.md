@@ -46,6 +46,7 @@ Updated 2026-12-13 on `refactor/gpu-shader-architecture`.
 | Lower native geometry/message and vector gaps | `cca0731a`, `fd49df3f`, `5e389db8`, `0c195611`, `84ac229c` | `S_SENDMSGHALT` now shares geometry emission with `S_SENDMSG`; native packed-byte accumulation, FP64 sqrt, multiply-literal, DIV_FIXUP FP32/FP64 and ordinary DIV_FMAS FP32/FP64 are lowered through typed SSA. Translation syntax checks and opcode-ledger audit pass. |
 | Route native image variants | `f20ffb58`, `c756b4e3` | Gather4 LOD/bias/clamp/compare/offset aliases and coarse-derivative sample aliases now use the existing native image sampling/gather lowering. Coarse gradients are passed as explicit derivative operands; virtual fallback remains for unsupported sampler/resource combinations. Vector-memory syntax check and opcode-ledger audit pass. |
 | Add native-width FP64 LDEXP | `c6d9679b` | Added `FPLdexp64` to typed SSA, SPIR-V, FP64-to-FP32 lowering and both IR ledgers. Native `V_LDEXP_F64` no longer narrows through the F32-only IR operation. IR/backend syntax checks and opcode-ledger audit pass. |
+| Complete ordinary native divide/control dispatch | `3bfb5d1d`, `6579e884`, `c95fde09`, `c6582435` | Native ordinary `V_DIV_SCALE_F32/F64` returns the selected input and clears the scale flag; fragment `S_SETKILL` emits a native discard; profiling/exception-clear no-ops are explicit; the opcode audit records category-dispatched `EXP` exports. Syntax checks and audit pass. Exceptional divide scaling, debug register control and wave halt remain virtual-only. |
 
 The zero-bit tests cover scalar execution with empty EXEC, SCC updates for counts, preservation for scans and reversal, an all-ones input, bit 63, and a destination aliased to a source register pair.
 
@@ -55,7 +56,7 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 
 ## Remaining implementation and verification
 
-The current feature-based planning estimate is approximately 4,500–8,400 production lines and
+The current feature-based planning estimate is approximately 4,400–8,200 production lines and
 2,000–3,500 test lines. This is not a subtraction of changed lines: it excludes the completed
 window-offset, viewport-index, point-size, image-unmap, FMASK invalidation, resolve-guard and
 native/virtual selection work, while retaining the unimplemented semantics and hardware-proof
