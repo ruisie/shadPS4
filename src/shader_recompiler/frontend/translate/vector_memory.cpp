@@ -602,7 +602,10 @@ void Translator::IMAGE_PACKED(bool store, bool mip, bool sign, const GcnInst& in
 
 void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
-    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
+    const u32 count = std::popcount(u32(mimg.dmask));
+    if (!count || inst.src[0].code > 252 || inst.dst[0].code > 256 - count ||
+        inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
+        mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
         // TFE writes a status VGPR and the coherence bits have no equivalent
         // in TextureInstInfo. Do not emit a load that silently drops either
         // observable part of the MIMG instruction.
@@ -643,7 +646,10 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
 
 void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
-    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
+    const u32 count = std::popcount(u32(mimg.dmask));
+    if (!count || inst.src[0].code > 252 || inst.dst[0].code > 256 - count ||
+        inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
+        mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
         // Storage-image writes do not carry TFE or MIMG coherence state
         // through the native image IR. The virtual path owns these variants.
         return LogMissingOpcode(inst);
@@ -684,7 +690,10 @@ void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
 
 void Translator::IMAGE_GET_RESINFO(const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
-    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc)
+    const u32 count = std::popcount(u32(mimg.dmask));
+    if (!count || inst.src[0].code > 255 || inst.dst[0].code > 256 - count ||
+        inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
+        mimg.tfe || mimg.lwe || mimg.glc || mimg.slc)
         return LogMissingOpcode(inst);
     IR::VectorReg dst_reg{inst.dst[0].code};
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
@@ -725,8 +734,10 @@ void Translator::IMAGE_GET_RESINFO(const GcnInst& inst) {
 void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
     const u32 operands = op == AtomicOp::CmpSwap || op == AtomicOp::FCmpSwap ? 2u : 1u;
-    if (mimg.tfe || mimg.lwe || mimg.slc || inst.dst[0].code > 256u - operands ||
-        inst.src[0].code > 252u) {
+    const u32 expected_mask = operands == 2 ? 3u : 1u;
+    if (mimg.dmask != expected_mask || mimg.tfe || mimg.lwe || mimg.slc ||
+        inst.dst[0].code > 256u - operands || inst.src[0].code > 252u ||
+        inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u)) {
         return LogMissingOpcode(inst);
     }
     IR::VectorReg val_reg{inst.dst[0].code};
@@ -798,6 +809,24 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
                                                         : IR::U32{prev};
         ir.SetVectorReg(val_reg, bits);
     }
+}
+
+static u32 ImageSampleAddressCount(const InstControlMIMG& mimg, bool gather) {
+    const auto flags = MimgModifierFlags(mimg.mod);
+    u32 count = 4;
+    if (flags.test(MimgModifier::Offset)) {
+        ++count;
+    }
+    if (flags.test(MimgModifier::LodBias)) {
+        ++count;
+    }
+    if (flags.test(MimgModifier::Pcf)) {
+        ++count;
+    }
+    if (!gather && flags.test(MimgModifier::Derivative)) {
+        count += 6;
+    }
+    return count;
 }
 
 IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::ScalarReg tsharp_reg,
@@ -893,8 +922,12 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const IR::ScalarReg tsharp_reg{inst.src[2].code * 4};
     const IR::ScalarReg sampler_reg{inst.src[3].code * 4};
     const auto flags = MimgModifierFlags(mimg.mod);
+    const u32 count = std::popcount(u32(mimg.dmask));
     if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc ||
-        flags.test(MimgModifier::CoarseDerivative)) {
+        flags.test(MimgModifier::CoarseDerivative) || !count ||
+        inst.src[0].code > 256 - ImageSampleAddressCount(mimg, false) ||
+        inst.dst[0].code > 256 - count ||
+        inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) || inst.src[3].code * 4 > 252u) {
         // GCN CD derives one LOD from the quad. Native SPIR-V Grad consumes
         // lane-local operands, so it is not equivalent without a quad-sharing
         // proof; the virtual sampler enforces that contract. TFE and the
@@ -936,7 +969,10 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
     if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc || flags.test(MimgModifier::Lod) ||
         flags.test(MimgModifier::LodBias) ||
         flags.test(MimgModifier::LodClamp) || flags.test(MimgModifier::Level0) ||
-        flags.test(MimgModifier::CoarseDerivative)) {
+        flags.test(MimgModifier::CoarseDerivative) ||
+        inst.src[0].code > 256 - ImageSampleAddressCount(mimg, true) ||
+        inst.dst[0].code > 252 || inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
+        inst.src[3].code * 4 > 252u) {
         // The native gather emitter has no LOD/bias/min-LOD operands. Do not
         // silently turn the guest gather variant into implicit-LOD gather, and
         // do not drop status or coherence state from the MIMG instruction.
@@ -958,8 +994,11 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
 
 void Translator::IMAGE_GET_LOD(const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
-    if (info.sw_stage != SwStage::Fragment || mimg.unrm || (mimg.dmask & ~3u) || mimg.tfe ||
-        mimg.lwe || mimg.glc || mimg.slc) {
+    if (info.sw_stage != SwStage::Fragment || !mimg.dmask || mimg.unrm ||
+        (mimg.dmask & ~3u) || inst.src[0].code > 252 ||
+        inst.dst[0].code > 256 - std::popcount(u32(mimg.dmask)) ||
+        inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) || inst.src[3].code * 4 > 252u ||
+        mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
         return LogMissingOpcode(inst);
     }
     IR::VectorReg dst_reg{inst.dst[0].code};
