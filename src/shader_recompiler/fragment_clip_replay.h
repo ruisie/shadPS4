@@ -14,6 +14,7 @@ struct ClipVertex {
     std::array<double, 3> basis{};
     std::array<double, 8> clip_distances{};
     std::array<double, 8> cull_distances{};
+    std::array<double, 6> user_clip_distances{};
 };
 
 enum class ClipDepth : std::uint8_t { ZeroToOne, NegativeOneToOne };
@@ -23,6 +24,8 @@ struct ClipOptions {
     ClipDepth depth = ClipDepth::ZeroToOne;
     CullMode cull = CullMode::None;
     bool front_positive = true;
+    Word user_clip_mask{};
+    std::span<const std::array<double, 4>> user_clip_planes{};
 };
 
 struct ClippedTriangle {
@@ -55,6 +58,18 @@ inline double PlaneDistance(const ClipVertex& v, Word plane, ClipDepth depth) {
         return depth == ClipDepth::ZeroToOne ? p[2] : p[3] + p[2];
     case 5:
         return p[3] - p[2];
+    case 14:
+        return v.user_clip_distances[0];
+    case 15:
+        return v.user_clip_distances[1];
+    case 16:
+        return v.user_clip_distances[2];
+    case 17:
+        return v.user_clip_distances[3];
+    case 18:
+        return v.user_clip_distances[4];
+    case 19:
+        return v.user_clip_distances[5];
     default:
         return v.clip_distances[plane - 6];
     }
@@ -72,6 +87,9 @@ inline ClipVertex ClipIntersection(const ClipVertex& a, const ClipVertex& b, dou
         v.clip_distances[k] = (wa * a.clip_distances[k] + wb * b.clip_distances[k]) / sum;
         v.cull_distances[k] = (wa * a.cull_distances[k] + wb * b.cull_distances[k]) / sum;
     }
+    for (Word k = 0; k < 6; ++k)
+        v.user_clip_distances[k] =
+            (wa * a.user_clip_distances[k] + wb * b.user_clip_distances[k]) / sum;
     // Put the intersection exactly on the clipping plane. Symmetric edge
     // evaluation avoids a different endpoint when adjacent triangles reverse
     // the direction of the same edge.
@@ -103,7 +121,8 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
                                 const Viewport& viewport, ClipOptions options = {}) {
     using Status = Fragment::RasterStatus;
     if (provoking >= 3 || static_cast<unsigned>(options.depth) > 1 ||
-        static_cast<unsigned>(options.cull) > 3) {
+        static_cast<unsigned>(options.cull) > 3 || options.user_clip_mask & ~0x3fu ||
+        (options.user_clip_mask && options.user_clip_planes.size() < 6)) {
         return {Status::InvalidInput, {}};
     }
     const Word clip_mask = original[0].clip_distance_mask & 0xffu;
@@ -140,6 +159,16 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
                     return {Status::InvalidInput, {}};
             }
         }
+        for (Word plane = 0; plane < 6; ++plane) {
+            if (!(options.user_clip_mask & (1u << plane)))
+                continue;
+            const auto& equation = options.user_clip_planes[plane];
+            polygon[v].user_clip_distances[plane] =
+                polygon[v].position[0] * equation[0] + polygon[v].position[1] * equation[1] +
+                polygon[v].position[2] * equation[2] + polygon[v].position[3] * equation[3];
+            if (!std::isfinite(polygon[v].user_clip_distances[plane]))
+                return {Status::InvalidInput, {}};
+        }
     }
     for (Word distance = 0; distance < 8; ++distance) {
         if (!(cull_mask & (1u << distance)))
@@ -149,8 +178,10 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
             }))
             return {Status::Empty, {}};
     }
-    for (Word plane = 0; plane < 14; ++plane) {
-        if (plane >= 6 && !(clip_mask & (1u << (plane - 6))))
+    for (Word plane = 0; plane < 20; ++plane) {
+        if (plane >= 6 && plane < 14 && !(clip_mask & (1u << (plane - 6))))
+            continue;
+        if (plane >= 14 && !(options.user_clip_mask & (1u << (plane - 14))))
             continue;
         if (polygon.empty())
             return {Status::Empty, {}};
@@ -224,6 +255,8 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
     using Status = Fragment::RasterStatus;
     if (provoking >= 3)
         return {Status::InvalidInput, {}};
+    if (options.user_clip_mask)
+        return {Status::UnverifiedTopology, {}};
     if ((original[0].clip_distance_mask | original[0].cull_distance_mask) & 0xffu)
         return {Status::UnverifiedTopology, {}};
     std::array<ClipVertex, 3> basis{};
@@ -295,7 +328,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                                   Word provoking, const Viewport& viewport, ClipOptions options,
                                   bool last_pixel) {
     using Status = Fragment::RasterStatus;
-    if (corners < 1 || corners > 2 || provoking >= corners)
+    if (corners < 1 || corners > 2 || provoking >= corners || options.user_clip_mask & ~0x3fu ||
+        (options.user_clip_mask && options.user_clip_planes.size() < 6))
         return {Status::InvalidInput, {}};
     const Word clip_mask = original[0].clip_distance_mask & 0xffu;
     const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
@@ -328,12 +362,26 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                     return {Status::InvalidInput, {}};
             }
         }
+        for (Word plane = 0; plane < 6; ++plane) {
+            if (!(options.user_clip_mask & (1u << plane)))
+                continue;
+            const auto& equation = options.user_clip_planes[plane];
+            cv[i].user_clip_distances[plane] =
+                cv[i].position[0] * equation[0] + cv[i].position[1] * equation[1] +
+                cv[i].position[2] * equation[2] + cv[i].position[3] * equation[3];
+            if (!std::isfinite(cv[i].user_clip_distances[plane]))
+                return {Status::InvalidInput, {}};
+        }
         const auto& p = cv[i].position;
         if (p[3] <= 0.0)
             return {Status::UnverifiedTopology, {}};
         for (Word plane = 0; plane < 6; ++plane)
             if (corners == 1 && PlaneDistance(cv[i], plane, options.depth) < 0)
                 return {Status::UnverifiedTopology, {}};
+        for (Word plane = 0; plane < 6; ++plane)
+            if (corners == 1 && (options.user_clip_mask & (1u << plane)) &&
+                cv[i].user_clip_distances[plane] < 0)
+                return {Status::Empty, {}};
         w[i] = p[3];
         const double iw = 1.0 / p[3];
         const double x = (p[0] * iw * viewport.scale_x + viewport.offset_x) * Fragment::Subpixel;
@@ -354,8 +402,10 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         // A line is clipped as a homogeneous segment.  Reusing the polygon
         // intersection rule preserves both the original endpoint basis and
         // every enabled guest distance for later interpolation.
-        for (Word plane = 0; plane < 14; ++plane) {
-            if (plane >= 6 && !(clip_mask & (1u << (plane - 6))))
+        for (Word plane = 0; plane < 20; ++plane) {
+            if (plane >= 6 && plane < 14 && !(clip_mask & (1u << (plane - 6))))
+                continue;
+            if (plane >= 14 && !(options.user_clip_mask & (1u << (plane - 14))))
                 continue;
             const double d0 = PlaneDistance(cv[0], plane, options.depth);
             const double d1 = PlaneDistance(cv[1], plane, options.depth);

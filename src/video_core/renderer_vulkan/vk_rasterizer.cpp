@@ -2214,6 +2214,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& pc = regs.polygon_control;
     const auto& cc = regs.clipper_control;
     const auto& out = regs.vs_output_control;
+    const u32 user_clip_mask = cc.user_clip_plane_enable;
     const auto& db = regs.depth_control;
     const auto& ds = regs.depth_shader_control;
     const auto& vp = regs.viewport_control;
@@ -2292,7 +2293,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) ||
         bool(regs.mode_control.msaa_enable) != multisampled ||
-        regs.mode_control.line_stripple_enable || cc.clip_disable || cc.user_clip_plane_enable ||
+        regs.mode_control.line_stripple_enable || cc.clip_disable || (user_clip_mask & ~0x3fu) ||
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
         pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
@@ -4678,10 +4679,21 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             vp.zoffset_enable ? v.zoffset : 0.f};
     }
     const auto& viewport = replay_viewports[0];
+    std::array<std::array<double, 4>, AmdGpu::NUM_CLIP_PLANES> user_clip_planes{};
+    for (u32 i = 0; i < AmdGpu::NUM_CLIP_PLANES; ++i) {
+        const auto& plane = regs.clip_user_data[i];
+        user_clip_planes[i] = {
+            static_cast<double>(std::bit_cast<float>(plane.data_x)),
+            static_cast<double>(std::bit_cast<float>(plane.data_y)),
+            static_cast<double>(std::bit_cast<float>(plane.data_z)),
+            static_cast<double>(std::bit_cast<float>(plane.data_w)),
+        };
+    }
     const R::ClipOptions clip{
         cc.clip_space == AmdGpu::ClipSpace::MinusWToW ? R::ClipDepth::NegativeOneToOne
                                                       : R::ClipDepth::ZeroToOne,
-        static_cast<R::CullMode>(pc.CullingMode()), pc.front_face == AmdGpu::FrontFace::Clockwise};
+        static_cast<R::CullMode>(pc.CullingMode()), pc.front_face == AmdGpu::FrontFace::Clockwise,
+        user_clip_mask, std::span{user_clip_planes}};
     const R::DrawRasterState raster{
         viewport,
         clip,
