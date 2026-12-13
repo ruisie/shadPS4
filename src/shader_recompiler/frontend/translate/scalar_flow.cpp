@@ -67,9 +67,12 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         ir.Discard(ir.Imm1(true));
         return;
     case Opcode::S_SENDMSG:
-    case Opcode::S_SENDMSGHALT:
         S_SENDMSG(inst);
         return;
+    case Opcode::S_SENDMSGHALT:
+        // S_SENDMSGHALT must stop the guest wave after the message. Native
+        // geometry emission has no equivalent termination state.
+        return LogMissingOpcode(inst);
     default:
         UNREACHABLE();
     }
