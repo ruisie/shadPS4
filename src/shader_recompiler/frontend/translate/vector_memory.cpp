@@ -294,10 +294,11 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
 void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                              const GcnInst& inst, u32 scalar_width, bool is_signed) {
     const auto& mubuf = inst.control.mubuf;
-    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
-        // The native buffer ABI carries one 32-bit address tuple and no TFE
-        // status VGPR. Do not reinterpret 64-bit/LDS/status variants as an
-        // ordinary resource-buffer access.
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe || mubuf.glc || mubuf.slc) {
+        // The native buffer ABI carries one 32-bit address tuple and has no
+        // per-instruction coherence/status model. Do not reinterpret
+        // address-space, cache-control, or status variants as ordinary
+        // resource-buffer accesses.
         return LogMissingOpcode(inst);
     }
     const IR::VectorReg vaddr{inst.src[0].code};
@@ -368,9 +369,10 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
 void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                               const GcnInst& inst, u32 scalar_width) {
     const auto& mubuf = inst.control.mubuf;
-    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe || mubuf.glc || mubuf.slc) {
         // LDS and address-width variants have different address spaces/ABI;
-        // TFE is not represented by a native store operation.
+        // TFE and per-instruction coherence are not represented by a native
+        // store operation.
         return LogMissingOpcode(inst);
     }
     const IR::VectorReg vaddr{inst.src[0].code};
@@ -442,7 +444,7 @@ void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer
 template <typename T>
 void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mubuf = inst.control.mubuf;
-    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe || mubuf.glc || mubuf.slc) {
         return LogMissingOpcode(inst);
     }
     constexpr bool wide = std::is_same_v<T, IR::U64>;
