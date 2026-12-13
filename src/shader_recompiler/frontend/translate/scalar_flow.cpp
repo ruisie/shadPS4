@@ -14,23 +14,20 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // A cross-workgroup rendezvous is not a Vulkan workgroup barrier.
         return LogMissingOpcode(inst);
     case Opcode::S_TTRACEDATA:
-        LOG_WARNING(Render_Vulkan, "S_TTRACEDATA instruction!");
-        return;
+        // Trace-buffer side effects are not represented by the native SSA
+        // ABI. A warning followed by a successful no-op changes observables.
+        return LogMissingOpcode(inst);
     case Opcode::S_SETPRIO:
-        LOG_WARNING(Render_Vulkan, "S_SETPRIO instruction!");
-        return;
+        return LogMissingOpcode(inst);
     case Opcode::S_INCPERFLEVEL:
     case Opcode::S_DECPERFLEVEL:
-        // Performance-level controls affect only the guest scheduler.  The
-        // native Vulkan path has no corresponding mutable scheduler state.
-        return;
+        // Performance-level controls affect guest scheduler state that the
+        // native Vulkan path does not carry.
+        return LogMissingOpcode(inst);
     case Opcode::S_TRAP:
-        LOG_WARNING(Render_Vulkan, "S_TRAP instruction!");
-        return;
+        return LogMissingOpcode(inst);
     case Opcode::S_SLEEP:
-        LOG_WARNING(Render_Vulkan,
-                    "S_SLEEP instruction ignored (wave scheduling delay is not emulated).");
-        return;
+        return LogMissingOpcode(inst);
     case Opcode::S_GETREG_B32:
         return S_GETREG_B32(inst);
     case Opcode::S_GETPC_B64:
