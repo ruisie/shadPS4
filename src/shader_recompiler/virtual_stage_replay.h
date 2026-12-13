@@ -171,7 +171,8 @@ inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, W
 // stream refers to these slots, never to a deduplicated domain-point index.
 inline std::optional<std::vector<VertexOutput>> GatherTesOutputs(
     const Tessellation::ReplayPlan& plan, std::span<const std::vector<Word>> states,
-    std::span<const Word> parameters) {
+    std::span<const Word> parameters, Word clip_distance_mask = 0,
+    Word cull_distance_mask = 0) {
     if (!plan || states.size() != plan.waves.size() || parameters.size() > 32) {
         return std::nullopt;
     }
@@ -201,6 +202,10 @@ inline std::optional<std::vector<VertexOutput>> GatherTesOutputs(
                 return std::nullopt;
             }
             VertexOutput out{wave.patch, pos->values, {}};
+            if (!ReadVertexDistances(states[w], wave.count, lane, clip_distance_mask,
+                                     cull_distance_mask, out)) {
+                return std::nullopt;
+            }
             for (Word target : parameters) {
                 auto param = ReadTarget(states[w], wave.count, lane, target);
                 if (!param) {

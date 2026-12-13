@@ -332,7 +332,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         if (p[3] <= 0.0)
             return {Status::UnverifiedTopology, {}};
         for (Word plane = 0; plane < 6; ++plane)
-            if (PlaneDistance(cv[i], plane, options.depth) < 0)
+            if (corners == 1 && PlaneDistance(cv[i], plane, options.depth) < 0)
                 return {Status::UnverifiedTopology, {}};
         w[i] = p[3];
         const double iw = 1.0 / p[3];
@@ -349,6 +349,42 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             (q.x - Fragment::Subpixel / 2) % Fragment::Subpixel ||
             (q.y - Fragment::Subpixel / 2) % Fragment::Subpixel)
             return {Status::UnverifiedTopology, {}};
+    }
+    if (corners == 2) {
+        // A line is clipped as a homogeneous segment.  Reusing the polygon
+        // intersection rule preserves both the original endpoint basis and
+        // every enabled guest distance for later interpolation.
+        for (Word plane = 0; plane < 14; ++plane) {
+            if (plane >= 6 && !(clip_mask & (1u << (plane - 6))))
+                continue;
+            const double d0 = PlaneDistance(cv[0], plane, options.depth);
+            const double d1 = PlaneDistance(cv[1], plane, options.depth);
+            if (!std::isfinite(d0) || !std::isfinite(d1))
+                return {Status::InvalidInput, {}};
+            if (d0 < 0.0 && d1 < 0.0)
+                return {Status::Empty, {}};
+            if (d0 < 0.0)
+                cv[0] = ClipIntersection(cv[0], cv[1], d0, d1, plane, options.depth);
+            else if (d1 < 0.0)
+                cv[1] = ClipIntersection(cv[1], cv[0], d1, d0, plane, options.depth);
+        }
+        for (Word i = 0; i < 2; ++i) {
+            const auto& p = cv[i].position;
+            if (p[3] <= 0.0)
+                return {Status::UnverifiedTopology, {}};
+            const double iw = 1.0 / p[3];
+            const double x = (p[0] * iw * viewport.scale_x + viewport.offset_x) *
+                             Fragment::Subpixel;
+            const double y = (p[1] * iw * viewport.scale_y + viewport.offset_y) *
+                             Fragment::Subpixel;
+            const double z = p[2] * iw * viewport.scale_z + viewport.offset_z;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                std::abs(x) >= Fragment::CoordLimit - Fragment::Subpixel ||
+                std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
+                return {Status::InvalidInput, {}};
+            projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
+            w[i] = p[3];
+        }
     }
     for (Word distance = 0; distance < 8; ++distance) {
         if (cull_mask & (1u << distance) &&
