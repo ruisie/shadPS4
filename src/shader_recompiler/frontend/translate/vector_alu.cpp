@@ -450,6 +450,21 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         SetDst16(inst.dst[0], ir.FPLdexp(src0, src1));
         return;
     }
+    case Opcode::V_CVT_PKACCUM_U8_F32: {
+        // The accumulator is the destination register itself.  The second
+        // operand selects the byte (0..3), matching the VOP3 virtual path.
+        const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
+        const IR::U32 selector{GetSrc(inst.src[1])};
+        const IR::U32 old_value{GetSrc(inst.dst[0])};
+        const IR::F32 clamped{
+            ir.FPClamp(ir.FPRoundEven(src0), ir.Imm32(0.0f), ir.Imm32(255.0f))};
+        const IR::F32 value{ir.Select(ir.FPIsNan(src0), ir.Imm32(0.0f), clamped)};
+        const IR::U32 byte{ir.ConvertFToU(32, value)};
+        const IR::U32 shift{ir.ShiftLeftLogical(ir.BitwiseAnd(selector, ir.Imm32(3u)),
+                                                ir.Imm32(3u))};
+        SetDst(inst.dst[0], ir.BitFieldInsert(old_value, byte, shift, ir.Imm32(8u)));
+        return;
+    }
     case Opcode::V_CVT_PKNORM_U16_F32:
         return V_CVT_PKNORM_U16_F32(inst);
     case Opcode::V_CVT_PKNORM_I16_F32:
@@ -492,6 +507,20 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CVT_U32_F64: {
         const IR::F64 src{GetSrc64<IR::F64>(inst.src[0])};
         SetDst(inst.dst[0], ir.ConvertFToU(32, src));
+        return;
+    }
+    case Opcode::V_SQRT_F64: {
+        if (!profile.support_float64) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
+        }
+        const IR::F64 src{GetSrc64<IR::F64>(inst.src[0])};
+        // The IR exposes reciprocal-square-root for both widths.  Recover
+        // sqrt with the IEEE-preserving zero/infinity cases selected back in
+        // before multiplying (0*inf would otherwise become NaN).
+        const IR::F64 product{ir.FPMul(src, ir.FPRecipSqrt(src))};
+        const auto special = ir.LogicalOr(ir.FPEqual(src, ir.Imm64(0.0)), ir.FPIsInf(src));
+        SetDst64(inst.dst[0], IR::F64{ir.Select(special, src, product)});
         return;
     }
     case Opcode::V_CVT_F32_I32:
