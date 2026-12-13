@@ -95,6 +95,7 @@ const uint GDS_PAIR_SECOND_SHIFT = 16u;
 const uint GDS_PAIR_CONTROL_MASK = GDS_PAIR | GDS_PAIR_STRIDE64 | (255u << GDS_PAIR_SECOND_SHIFT);
 const uint GDS_WIDE_TRANSFER = 1u << 10u;
 const uint GDS_WIDE_128 = 1u << 11u;
+const uint LDS_ATOMIC_WIDE128 = 1u << 3u;
 const uint GDS_NARROW_TRANSFER = 1u << 12u;
 const uint GDS_NARROW_16 = 1u << 13u;
 const uint GDS_NARROW_SIGNED = 1u << 14u;
@@ -638,7 +639,11 @@ uint step_lds_transfer(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     return ADVANCED;
 }
 
+uint validate_lds_conditional128(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm);
+
 uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    if ((imm.y & LDS_ATOMIC_WIDE128) != 0u)
+        return validate_lds_conditional128(base, mask, dst, a, b, imm);
     uint flags=imm.x,width=(flags&(1u<<16u))!=0u?2u:1u,kind=(flags>>17u)&3u;
     bool read=kind==0u,atom=kind==2u,rtn=(flags&(1u<<19u))!=0u;
     uint encoded=(flags>>20u)&15u,cmp_reg=flags>>24u;
@@ -658,7 +663,58 @@ uint validate_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
     return ADVANCED;
 }
 
+uint validate_lds_conditional128(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint flags=imm.x;
+    uint kind=(flags>>17u)&3u, encoded=(flags>>20u)&15u, cmp_reg=flags>>24u;
+    if ((imm.y & ~(LDS_ATOMIC_WIDE128 | 4u)) != 0u ||
+        (imm.y & 7u) != 4u || kind != 2u || (flags & (1u<<19u)) == 0u ||
+        encoded != 1u || cmp_reg != 0u || a >= 256u || b > 252u || dst > 252u)
+        return INVALID;
+    if (!defined_mask(base,a,mask)) return UNDEFINED_INPUT;
+    for (uint k=0u;k<4u;++k)
+        if (!defined_mask(base,b+k,mask)) return UNDEFINED_INPUT;
+    return ADVANCED;
+}
+
+uint step_lds_conditional128(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    uint status=validate_lds_conditional128(base,mask,dst,a,b,imm);
+    if (status!=ADVANCED) return status;
+    uint byte_limit;
+    if (!lds_byte_limit(base,mask,byte_limit)) return UNDEFINED_INPUT;
+    uint flags=imm.x,addresses[64];
+    uvec4 replacements[64];
+    for (uint lane=0u;lane<64u;++lane) {
+        if (!lane_set(mask,lane)) continue;
+        uint address=read_v(base,a,lane),offset=flags&65535u;
+        if (address>0xffffffffu-offset) return MEMORY_FAULT;
+        address+=offset;
+        if ((address&15u)!=0u || address>byte_limit || 16u>byte_limit-address)
+            return MEMORY_FAULT;
+        addresses[lane]=lds_base+(address>>2u);
+        for (uint k=0u;k<4u;++k) {
+            uint at=addresses[lane]+k;
+            uint state=words[at+params.lds_words];
+            if (lds_owned_by_another_lane(state,lane,15u)) return MEMORY_FAULT;
+            if ((state&15u)!=15u) return UNDEFINED_INPUT;
+            replacements[lane][k]=read_v(base,b+k,lane);
+        }
+    }
+    for (uint lane=0u;lane<64u;++lane) {
+        if (!lane_set(mask,lane)) continue;
+        uint at=addresses[lane];
+        for (uint k=0u;k<4u;++k) {
+            uint old=words[at+k],value=replacements[lane][k];
+            write_v(base,dst+k,lane,old);
+            words[at+k]=(value&0x80000000u)!=0u?value:old;
+            words[at+k+params.lds_words]=lds_mark_written(0u,lane,15u);
+        }
+    }
+    return ADVANCED;
+}
+
 uint step_lds_wide(uint base,uvec2 mask,uint dst,uint a,uint b,uvec2 imm) {
+    if ((imm.y & LDS_ATOMIC_WIDE128) != 0u)
+        return step_lds_conditional128(base,mask,dst,a,b,imm);
     uint status = validate_lds_wide(base, mask, dst, a, b, imm);
     if (status != ADVANCED) return status;
     uint byte_limit;
@@ -6769,6 +6825,7 @@ uint step_wave(uint w) {
     case GDS_ACCESS64: {
         bool wide = op == GDS_ACCESS64;
         bool extended = (imm.y & GDS_WIDE_TRANSFER) != 0u;
+        bool extended_conditional = extended && wide && (imm.y & 7u) == 4u;
         bool narrow = (imm.y & GDS_NARROW_TRANSFER) != 0u;
         bool source2 = (imm.y & GDS_SOURCE2) != 0u;
         bool packed_source2 = source2 && (imm.y & GDS_SOURCE2_ADDRESS_OFFSET) != 0u;
@@ -6786,6 +6843,7 @@ uint step_wave(uint w) {
         uint transfers = pair || source2 ? 2u : 1u;
         uint words_per_lane = transfers * width;
         uint fn = source2 ? (imm.y >> GDS_SOURCE2_FUNCTION_SHIFT) & 15u :
+                            extended_conditional ? ATOMIC_CONDITIONAL_EXCHANGE :
                             decode_ds_atomic(encoded, pair || extended || narrow ? 0u : imm.y);
         uint compare = imm.x >> 24u;
         bool counter = (imm.x & (1u << 23u)) != 0u;
@@ -6806,10 +6864,18 @@ uint step_wave(uint w) {
                 b != 0u || dst != 0u || fn == 1u)
                 return INVALID;
         } else if (extended || narrow) {
-            uint allowed = extended ? GDS_WIDE_TRANSFER | GDS_WIDE_128 :
+            uint allowed = extended ? GDS_WIDE_TRANSFER | GDS_WIDE_128 |
+                                             (extended_conditional ? 4u : 0u) :
                                       GDS_NARROW_TRANSFER | GDS_NARROW_16 | GDS_NARROW_SIGNED;
-            if (wide || (imm.y & ~allowed) != 0u || (store && sign) ||
-                (imm.x & ~(65535u | GDS_STORE)) != 0u)
+            bool valid_conditional = extended_conditional && store && atom && rtn &&
+                fn == ATOMIC_CONDITIONAL_EXCHANGE && encoded == 1u &&
+                (imm.x & (GDS_STORE | GDS_ATOMIC | GDS_RETURN)) ==
+                    (GDS_STORE | GDS_ATOMIC | GDS_RETURN);
+            uint allowed_low = extended_conditional ?
+                65535u | GDS_STORE | GDS_ATOMIC | GDS_RETURN | (1u << 19u) :
+                65535u | GDS_STORE;
+            if ((wide && !valid_conditional) || (imm.y & ~allowed) != 0u ||
+                (store && sign) || (imm.x & ~allowed_low) != 0u)
                 return INVALID;
         } else if (!valid_ds_atomic(encoded, imm.y) || (!atom && imm.y != 0u) ||
                    (fn == ATOMIC_WRAP && (wide || !rtn)) ||
@@ -6907,6 +6973,7 @@ uint step_wave(uint w) {
         uint offset = imm.x & 65535u;
         uvec4 indices[64], values[64], next_access[64], next_owner[64], next_last[64], write_masks[64];
         uvec2 comparisons[64], loaded[64], stored[64];
+        uvec4 loaded128[64], stored128[64];
         uvec4 exchange_old[64];
 
         uint scale = bytes * (stride64 ? 64u : 1u);
@@ -7103,6 +7170,28 @@ uint step_wave(uint w) {
                     exchange_old[lane][slot] = old;
                 }
             }
+        } else if (atom && extended_conditional) {
+            for (uint lane = 0u; lane < 64u; ++lane) {
+                if (!lane_set(exec_mask, lane)) continue;
+                uint index = indices[lane][0];
+                uvec4 old = uvec4(words[index], words[index + 1u],
+                                  words[index + 2u], words[index + 3u]);
+                for (uint prior = lane; prior != 0u;) {
+                    --prior;
+                    if (lane_set(exec_mask, prior) && indices[prior][0] == index) {
+                        old = stored128[prior];
+                        break;
+                    }
+                }
+                loaded128[lane] = old;
+                uvec4 value = uvec4(values[lane][0], values[lane][1],
+                                    values[lane][2], values[lane][3]);
+                stored128[lane] = uvec4(
+                    (value.x & 0x80000000u) != 0u ? value.x : old.x,
+                    (value.y & 0x80000000u) != 0u ? value.y : old.y,
+                    (value.z & 0x80000000u) != 0u ? value.z : old.z,
+                    (value.w & 0x80000000u) != 0u ? value.w : old.w);
+            }
         } else if (atom) {
             for (uint lane = 0u; lane < 64u; ++lane) {
                 if (!lane_set(exec_mask, lane)) continue;
@@ -7158,6 +7247,9 @@ uint step_wave(uint w) {
                     }
                     if (last) words[index] = values[lane][slot];
                     write_v(base, dst + slot, lane, exchange_old[lane][slot]);
+                } else if (atom && extended_conditional) {
+                    words[index] = stored128[lane][slot];
+                    if (rtn) write_v(base, dst + slot, lane, loaded128[lane][slot]);
                 } else if (atom) {
                     uint first_lane = exec_mask.x != 0u ? uint(findLSB(exec_mask.x)) :
                                       32u + uint(findLSB(exec_mask.y));
@@ -7273,6 +7365,7 @@ shared uint selected_wave;
 shared uint lane_predicate[64];
 shared uint lane_address[64], lane_value[64], lane_error[64], lane_writer[64];
 shared uvec2 lane_lds_value[64], lane_lds_compare[64];
+shared uvec4 lane_lds_value128[64];
 shared uint memory_first, memory_count, memory_stride, memory_scalar_base;
 
 void rendezvous() {
@@ -7462,6 +7555,86 @@ void cooperative_memory(uint base,uint pc,uvec2 mask,uint op,uint dst,uint a,uin
     rendezvous();
 }
 
+void cooperative_lds_conditional128(uint base, uint pc, uvec2 mask, uint dst, uint a,
+                                    uint b, uvec2 imm) {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) {
+        cooperative_status = validate_lds_conditional128(base, mask, dst, a, b, imm);
+        uint byte_limit;
+        if (cooperative_status == ADVANCED) {
+            if (lds_byte_limit(base, mask, byte_limit))
+                memory_count = byte_limit / 4u;
+            else
+                cooperative_status = UNDEFINED_INPUT;
+        }
+    }
+    rendezvous();
+    if (cooperative_status != ADVANCED) return;
+    lane_error[lane] = ADVANCED;
+    if (lane_set(mask, lane)) {
+        uint offset = imm.x & 65535u;
+        uint address = read_v(base, a, lane);
+        if (address > 0xffffffffu - offset) {
+            lane_error[lane] = MEMORY_FAULT;
+        } else {
+            address += offset;
+            uint first = address / 4u;
+            if ((address & 15u) != 0u || first > memory_count ||
+                4u > memory_count - first) {
+                lane_error[lane] = MEMORY_FAULT;
+            } else {
+                lane_address[lane] = lds_base + first;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint at = lane_address[lane] + k;
+                    if (words[at + params.lds_words] != 15u)
+                        lane_error[lane] = UNDEFINED_INPUT;
+                    lane_lds_value128[lane][k] = read_v(base, b + k, lane);
+                }
+            }
+        }
+    }
+    rendezvous();
+    if (lane == 0u) {
+        for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
+            if (lane_set(mask, logical_lane) && lane_error[logical_lane] != ADVANCED) {
+                cooperative_status = lane_error[logical_lane];
+                break;
+            }
+        }
+        if (cooperative_status == ADVANCED) {
+            uvec2 pending = mask;
+            for (uint logical_lane = 0u; logical_lane < 64u; ++logical_lane) {
+                if (!lane_set(pending, logical_lane)) continue;
+                uint address = lane_address[logical_lane];
+                uvec4 current = uvec4(words[address], words[address + 1u],
+                                      words[address + 2u], words[address + 3u]);
+                for (uint next = logical_lane; next < 64u; ++next) {
+                    if (!lane_set(pending, next) || lane_address[next] != address) continue;
+                    pending[next >> 5u] &= ~(1u << (next & 31u));
+                    write_v(base, dst, next, current.x);
+                    write_v(base, dst + 1u, next, current.y);
+                    write_v(base, dst + 2u, next, current.z);
+                    write_v(base, dst + 3u, next, current.w);
+                    uvec4 value = lane_lds_value128[next];
+                    current = uvec4(
+                        (value.x & 0x80000000u) != 0u ? value.x : current.x,
+                        (value.y & 0x80000000u) != 0u ? value.y : current.y,
+                        (value.z & 0x80000000u) != 0u ? value.z : current.z,
+                        (value.w & 0x80000000u) != 0u ? value.w : current.w);
+                }
+                words[address] = current.x;
+                words[address + 1u] = current.y;
+                words[address + 2u] = current.z;
+                words[address + 3u] = current.w;
+                for (uint k = 0u; k < 4u; ++k)
+                    words[address + k + params.lds_words] = 15u;
+            }
+            words[base + PC] = pc + 1u;
+        }
+    }
+    rendezvous();
+}
+
 void cooperative_lds_atomic(uint base, uint pc, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     uint lane = gl_LocalInvocationID.x;
     uint width = (imm.x & (1u << 16u)) != 0u ? 2u : 1u;
@@ -7568,6 +7741,14 @@ void cooperative_step(uint w) {
         uint offset=pc*6u;
         cooperative_memory(base,pc,mask,op,code[offset+1u],code[offset+2u],
                            code[offset+3u],uvec2(code[offset+4u],code[offset+5u]));
+        return;
+    }
+    if (!lane_private_lds && op == LDS_WIDE &&
+        (code[pc * 6u + 5u] & LDS_ATOMIC_WIDE128) != 0u) {
+        uint offset = pc * 6u;
+        cooperative_lds_conditional128(base, pc, mask, code[offset + 1u], code[offset + 2u],
+                                       code[offset + 3u], uvec2(code[offset + 4u],
+                                                                code[offset + 5u]));
         return;
     }
     if (!lane_private_lds && op == LDS_WIDE && ((code[pc * 6u + 4u] >> 17u) & 3u) == 2u) {
