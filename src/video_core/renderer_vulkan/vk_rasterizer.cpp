@@ -6820,7 +6820,13 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
 
     // Perform image clear
-    const float* values = reinterpret_cast<float*>(buf0.base_address);
+    std::array<u32, 4> clear_words{};
+    if (!ReadVirtualShaderMemory(buf0.base_address, clear_words)) {
+        LOG_ERROR(Render_Vulkan, "Rejecting image clear with unreadable clear values at {:#x}",
+                  buf0.base_address);
+        return false;
+    }
+    const auto* values = reinterpret_cast<const float*>(clear_words.data());
     const vk::ClearValue clear = {
         .color = {.float32 = std::array<float, 4>{values[0], values[1], values[2], values[3]}},
     };
