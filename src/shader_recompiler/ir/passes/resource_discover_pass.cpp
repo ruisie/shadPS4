@@ -11,9 +11,9 @@
 namespace Shader::Optimization {
 
 static bool IsSharpSource(const IR::Inst* inst) {
-    return inst->GetOpcode() == IR::Opcode::GetUserData ||
-           inst->GetOpcode() == IR::Opcode::ReadConst ||
-           inst->GetOpcode() == IR::Opcode::ReadConstBuffer;
+    return inst && (inst->GetOpcode() == IR::Opcode::GetUserData ||
+                    inst->GetOpcode() == IR::Opcode::ReadConst ||
+                    inst->GetOpcode() == IR::Opcode::ReadConstBuffer);
 }
 
 struct StridePatchResult {
@@ -96,6 +96,9 @@ InlineCbufResult CheckInlineCbufPattern(IR::Value value) {
     }
     const u32 offset = inst->Arg(0).IsImmediate() ? inst->Arg(0).U32() : inst->Arg(1).U32();
     auto* prod = inst->Arg(0).IsImmediate() ? inst->Arg(1).Inst() : inst->Arg(0).Inst();
+    if (!prod) {
+        return {value, false};
+    }
     if (prod->GetOpcode() != IR::Opcode::GetPcLo) {
         return {value, false};
     }
@@ -132,7 +135,10 @@ CubeTo2DArrayResult CheckCubeTo2DArrayPattern(IR::Value dword3, IR::Value dword4
         return {dword3, dword4, false};
     }
 
-    auto* dw3_and = dw3_inst->Arg(1).Inst();
+    auto* dw3_and = dw3_inst->Arg(1).TryInst();
+    if (!dw3_and) {
+        return {dword3, dword4, false};
+    }
     if (dw3_and->GetOpcode() != IR::Opcode::BitwiseAnd32 || !dw3_and->Arg(1).IsImmediate() ||
         dw3_and->Arg(1).U32() != 0xfffffffu) {
         return {dword3, dword4, false};
@@ -149,7 +155,10 @@ CubeTo2DArrayResult CheckCubeTo2DArrayPattern(IR::Value dword3, IR::Value dword4
         return {dword3, dword4, false};
     }
 
-    auto* dw4_rhs = dw4_inst->Arg(1).Inst();
+    auto* dw4_rhs = dw4_inst->Arg(1).TryInst();
+    if (!dw4_rhs) {
+        return {dword3, dword4, false};
+    }
     if (dw4_rhs->GetOpcode() != IR::Opcode::BitwiseAnd32 || !dw4_rhs->Arg(1).IsImmediate() ||
         dw4_rhs->Arg(1).U32() != 0xffffe000u) {
         return {dword3, dword4, false};
@@ -183,14 +192,16 @@ AnisoLod0Result CheckDisableAnisoLod0Pattern(IR::Value value) {
     }
 
     // Select should be based on zero check
-    const auto* prod0 = inst->Arg(0).Inst();
-    if (prod0->GetOpcode() != IR::Opcode::IEqual32 ||
+    const auto* prod0 = inst->Arg(0).TryInst();
+    if (!prod0 || prod0->GetOpcode() != IR::Opcode::IEqual32 ||
         !(prod0->Arg(1).IsImmediate() && prod0->Arg(1).U32() == 0u)) {
         return {value, {}, false};
     }
 
-    auto* prod0_arg0 = prod0->Arg(0).Inst();
-    ASSERT(prod0_arg0->GetOpcode() != IR::Opcode::Phi);
+    auto* prod0_arg0 = prod0->Arg(0).TryInst();
+    if (!prod0_arg0 || prod0_arg0->GetOpcode() == IR::Opcode::Phi) {
+        return {value, {}, false};
+    }
 
     // The bits range is for lods (note that constants are changed after constant propagation pass)
     if (prod0_arg0->GetOpcode() != IR::Opcode::BitFieldUExtract ||
@@ -200,14 +211,17 @@ AnisoLod0Result CheckDisableAnisoLod0Pattern(IR::Value value) {
     }
 
     // Make sure mask is masking out anisotropy
-    const auto* prod1 = inst->Arg(1).Inst();
-    if (prod1->GetOpcode() != IR::Opcode::BitwiseAnd32 || prod1->Arg(1).U32() != 0xfffff1ff) {
+    const auto* prod1 = inst->Arg(1).TryInst();
+    if (!prod1 || prod1->GetOpcode() != IR::Opcode::BitwiseAnd32 ||
+        !prod1->Arg(1).IsImmediate() || prod1->Arg(1).U32() != 0xfffff1ff) {
         return {value, {}, false};
     }
 
     // We're working on the first dword of S#
-    auto* prod2 = inst->Arg(2).Inst();
-    ASSERT(prod2->GetOpcode() != IR::Opcode::Phi);
+    auto* prod2 = inst->Arg(2).TryInst();
+    if (!prod2 || prod2->GetOpcode() == IR::Opcode::Phi) {
+        return {value, {}, false};
+    }
     return {inst->Arg(2), prod0_arg0->Arg(0), true};
 }
 
@@ -247,8 +261,9 @@ SamplerPatchResult CheckForceClampToLastTexelPattern(IR::Value value) {
         return {value, false};
     }
 
-    auto* prod = inst->Arg(1).Inst();
-    if (prod->GetOpcode() != IR::Opcode::BitwiseAnd32 || !prod->Arg(0).IsImmediate() ||
+    auto* prod = inst->Arg(1).TryInst();
+    if (!prod || prod->GetOpcode() != IR::Opcode::BitwiseAnd32 ||
+        !prod->Arg(0).IsImmediate() ||
         prod->Arg(0).U32() != 0xfffffe00u) {
         return {value, false};
     }
@@ -286,7 +301,9 @@ void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
         if (!source) {
             continue;
         }
-        ASSERT(IsSharpSource(source));
+        if (!IsSharpSource(source)) {
+            continue;
+        }
         if (source->GetOpcode() == IR::Opcode::ReadConstBuffer) {
             auto flags = source->Flags<IR::BufferInstInfo>();
             flags.sharp_source.Assign(1u);
