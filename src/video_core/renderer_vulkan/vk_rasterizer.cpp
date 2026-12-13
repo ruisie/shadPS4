@@ -2266,6 +2266,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const bool point_size_enabled = out.use_vtx_point_size && point_draw && !tessellated && !geometry;
     const bool viewport_indexed = out.use_vtx_viewport_idx;
+    // C/C distance exports occupy POS2/POS3 in the virtual export ring. The
+    // register bits are part of the ABI as well as the per-component masks;
+    // accepting only one side would make replay read undefined distances or
+    // treat a real distance export as an ordinary parameter.
+    const u32 distance_mask = out.clip_distance_enable | out.cull_distance_enable;
+    const bool ccdist0_used = (distance_mask & 0x0fu) != 0;
+    const bool ccdist1_used = (distance_mask & 0xf0u) != 0;
     const bool unsupported_misc =
         out.vs_out_misc_enable &&
         (!point_size_enabled && !viewport_indexed || out.use_vtx_edge_flag ||
@@ -2290,7 +2297,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
         pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
         unsupported_misc ||
-        out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable ||
+        bool(out.vs_out_ccdist0_enable) != ccdist0_used ||
+        bool(out.vs_out_ccdist1_enable) != ccdist1_used ||
         (out.use_vtx_point_size && !point_size_enabled) ||
         out.use_vtx_edge_flag || out.use_vtx_render_target_idx ||
         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
