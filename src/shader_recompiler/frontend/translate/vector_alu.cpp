@@ -532,12 +532,24 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_READFIRSTLANE_B32:
         return V_READFIRSTLANE_B32(inst);
     case Opcode::V_CVT_I32_F64:
-        return V_CVT_I32_F64(inst);
     case Opcode::V_CVT_F64_I32:
-        return V_CVT_F64_I32(inst);
-    case Opcode::V_CVT_F64_U32:
-        return V_CVT_F64_U32(inst);
+    case Opcode::V_CVT_F64_U32: {
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
+        switch (inst.opcode) {
+        case Opcode::V_CVT_I32_F64:
+            return V_CVT_I32_F64(inst);
+        case Opcode::V_CVT_F64_I32:
+            return V_CVT_F64_I32(inst);
+        case Opcode::V_CVT_F64_U32:
+            return V_CVT_F64_U32(inst);
+        default:
+            UNREACHABLE();
+        }
+    }
     case Opcode::V_CVT_U32_F64: {
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
         const IR::F64 src{GetSrc64<IR::F64>(inst.src[0])};
         SetDst(inst.dst[0], ir.ConvertFToU(32, src));
         return;
@@ -566,9 +578,11 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CVT_FLR_I32_F32:
         return V_CVT_FLR_I32_F32(inst);
     case Opcode::V_CVT_F32_F64:
-        return V_CVT_F32_F64(inst);
     case Opcode::V_CVT_F64_F32:
-        return V_CVT_F64_F32(inst);
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
+        return inst.opcode == Opcode::V_CVT_F32_F64 ? V_CVT_F32_F64(inst)
+                                                    : V_CVT_F64_F32(inst);
     case Opcode::V_CVT_RPI_I32_F32:
         return V_CVT_RPI_I32_F32(inst);
     case Opcode::V_CVT_OFF_F32_I4:
@@ -582,9 +596,11 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CVT_F32_UBYTE3:
         return V_CVT_F32_UBYTE(3, inst);
     case Opcode::V_TRUNC_F64:
-        return V_TRUNC_F64(inst);
     case Opcode::V_FLOOR_F64:
-        return V_FLOOR_F64(inst);
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
+        return inst.opcode == Opcode::V_TRUNC_F64 ? V_TRUNC_F64(inst)
+                                                  : V_FLOOR_F64(inst);
     case Opcode::V_CEIL_F64:
     case Opcode::V_RNDNE_F64: {
         if (!profile.support_float64) {
@@ -653,11 +669,20 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_FFBH_I32:
         return V_FFBH_I32(inst);
     case Opcode::V_FREXP_EXP_I32_F64:
-        return V_FREXP_EXP_I32_F64(inst);
     case Opcode::V_FREXP_MANT_F64:
-        return V_FREXP_MANT_F64(inst);
     case Opcode::V_FRACT_F64:
-        return V_FRACT_F64(inst);
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
+        switch (inst.opcode) {
+        case Opcode::V_FREXP_EXP_I32_F64:
+            return V_FREXP_EXP_I32_F64(inst);
+        case Opcode::V_FREXP_MANT_F64:
+            return V_FREXP_MANT_F64(inst);
+        case Opcode::V_FRACT_F64:
+            return V_FRACT_F64(inst);
+        default:
+            UNREACHABLE();
+        }
     case Opcode::V_FREXP_EXP_I32_F32:
         return V_FREXP_EXP_I32_F32(inst);
     case Opcode::V_FREXP_MANT_F32:
@@ -869,6 +894,8 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return;
     }
     case Opcode::V_FMA_F64:
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
         return V_FMA_F64(inst);
     case Opcode::V_LDEXP_F64: {
         if (!profile.support_float64) {
@@ -1018,17 +1045,28 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_ASHR_I64:
         return V_ASHR_I64(inst);
     case Opcode::V_ADD_F64:
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
         return V_ADD_F64(inst);
     case Opcode::V_ALIGNBIT_B32:
         return V_ALIGNBIT_B32(inst);
     case Opcode::V_ALIGNBYTE_B32:
         return V_ALIGNBYTE_B32(inst);
     case Opcode::V_MUL_F64:
-        return V_MUL_F64(inst);
     case Opcode::V_MIN_F64:
-        return V_MIN_F64(inst);
     case Opcode::V_MAX_F64:
-        return V_MAX_F64(inst);
+        if (!profile.support_float64)
+            return LogMissingOpcode(inst);
+        switch (inst.opcode) {
+        case Opcode::V_MUL_F64:
+            return V_MUL_F64(inst);
+        case Opcode::V_MIN_F64:
+            return V_MIN_F64(inst);
+        case Opcode::V_MAX_F64:
+            return V_MAX_F64(inst);
+        default:
+            UNREACHABLE();
+        }
     case Opcode::V_MUL_LO_U32:
         return V_MUL_LO_U32(inst);
     case Opcode::V_MUL_HI_U32:
