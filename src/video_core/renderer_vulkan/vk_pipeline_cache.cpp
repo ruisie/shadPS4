@@ -491,6 +491,68 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
         requires_virtual_execution = true;
         return false;
     }
+    if (regs.color_control.rop3 == AmdGpu::ColorControl::LogicOp::BrushXor) {
+        // Vulkan's logic-op XOR has no brush input and is not equivalent to
+        // the guest ROP3 operation.  Do not let liverpool_to_vk silently
+        // substitute it for BrushXor.
+        requires_virtual_execution = true;
+        return false;
+    }
+    if (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid()) {
+        const auto unsupported_stencil_op = [](const AmdGpu::StencilFunc op) {
+            switch (op) {
+            case AmdGpu::StencilFunc::Ones:
+            case AmdGpu::StencilFunc::And:
+            case AmdGpu::StencilFunc::Or:
+            case AmdGpu::StencilFunc::Xor:
+            case AmdGpu::StencilFunc::Nand:
+            case AmdGpu::StencilFunc::Nor:
+            case AmdGpu::StencilFunc::Xnor:
+                return true;
+            default:
+                return false;
+            }
+        };
+        const auto uses_op_value = [](const AmdGpu::StencilFunc fail,
+                                      const AmdGpu::StencilFunc zpass,
+                                      const AmdGpu::StencilFunc zfail) {
+            return fail == AmdGpu::StencilFunc::ReplaceOp ||
+                   zpass == AmdGpu::StencilFunc::ReplaceOp ||
+                   zfail == AmdGpu::StencilFunc::ReplaceOp;
+        };
+        const auto conflicting_replace = [](const AmdGpu::CompareFunc compare,
+                                            const AmdGpu::StencilRefMask& ref) {
+            return compare != AmdGpu::CompareFunc::Never &&
+                   compare != AmdGpu::CompareFunc::Always &&
+                   ref.stencil_test_val != ref.stencil_op_val;
+        };
+        const auto& sc = regs.stencil_control;
+        const bool front_unsupported =
+            unsupported_stencil_op(sc.stencil_fail_front) ||
+            unsupported_stencil_op(sc.stencil_zfail_front) ||
+            unsupported_stencil_op(sc.stencil_zpass_front) ||
+            (uses_op_value(sc.stencil_fail_front, sc.stencil_zpass_front,
+                           sc.stencil_zfail_front) &&
+             conflicting_replace(regs.depth_control.stencil_ref_func,
+                                 regs.stencil_ref_front));
+        const bool back_unsupported =
+            regs.depth_control.backface_enable &&
+            (unsupported_stencil_op(sc.stencil_fail_back) ||
+             unsupported_stencil_op(sc.stencil_zfail_back) ||
+             unsupported_stencil_op(sc.stencil_zpass_back) ||
+             (uses_op_value(sc.stencil_fail_back, sc.stencil_zpass_back,
+                            sc.stencil_zfail_back) &&
+              conflicting_replace(regs.depth_control.stencil_bf_func,
+                                  regs.stencil_ref_back));
+        if (front_unsupported || back_unsupported) {
+            // Native Vulkan state cannot represent these guest operations or
+            // two distinct test/replace references.  The virtual merger has
+            // the guest bitwise operations and applies the references per
+            // operation.
+            requires_virtual_execution = true;
+            return false;
+        }
+    }
     // Fixed-function user clip planes are evaluated after the final position
     // export. Native Vulkan lowering cannot safely combine them with a shader
     // that also owns guest ClipDistance exports, so route the complete draw to
