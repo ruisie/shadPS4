@@ -941,11 +941,11 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
         return LogMissingOpcode(inst);
     }
 
-    // For gather4 instructions dmask selects which component to read and must have
-    // only one bit set to 1
-    ASSERT_MSG(std::popcount(mimg.dmask) == 1, "Unexpected bits in gather dmask");
-    // should be always 1st (R) component for depth
-    ASSERT(!flags.test(MimgModifier::Pcf) || mimg.dmask & 1);
+    // For gather4 instructions dmask selects which component to read and must
+    // have exactly one bit set. Depth comparison gathers select component R.
+    if (std::popcount(mimg.dmask) != 1 || (flags.test(MimgModifier::Pcf) && !(mimg.dmask & 1))) {
+        return LogMissingOpcode(inst);
+    }
 
     const IR::Value texel = EmitImageSample(ir, inst, tsharp_reg, sampler_reg, addr_reg, true, pc);
     for (u32 i = 0; i < 4; i++) {
