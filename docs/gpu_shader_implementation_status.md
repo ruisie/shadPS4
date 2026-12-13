@@ -4,7 +4,7 @@ Updated 2026-12-13 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
-- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 726 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
+- [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 720 have an explicit case in `CompileVirtualProgram`; six previously accepted scheduler/debug instructions are now explicit rejects rather than no-ops. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 459 declared IR opcodes, including the native-width `FPLdexp64` and `FPSqrt64` operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
@@ -130,8 +130,9 @@ SDWA, DPP, operand selection and other FP16 arithmetic remain open.
 | Admit `S_MOVK_I32`, `S_ADDK_I32` and all twelve `S_CMPK` variants | `657c5efa` | Decoded GCN cases verify execution with empty EXEC, signed overflow into SCC, and all immediate predicates. Native Vulkan tests verify zero extension for unsigned comparisons and sign extension for signed comparisons. |
 | Decode and execute `DS_NOP` in both paths | `44ea267a` | Native Vulkan without allocated LDS and virtual execution with an undefined address VGPR passed. |
 
-The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 726 explicit
-virtual compiler cases still require individual operand and execution review. The remaining
+The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 720 explicit
+virtual compiler cases still require individual operand and execution review. The removed
+scheduler/debug cases now fail admission rather than being treated as synchronous no-ops. The remaining
 renderer coverage and host/guest verification requirements are listed above.
 
 The local Linux Release emulator built with Clang 19 and completed `shadps4 --help`.
