@@ -65,8 +65,8 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 
 ## Remaining implementation and verification
 
-The current feature-based planning estimate is approximately 4,400–8,200 production lines and
-2,000–3,500 test lines. This is not a subtraction of changed lines: it excludes the completed
+The current feature-based planning estimate is approximately 4,500–9,100 production lines and
+2,200–4,600 test lines. This is not a subtraction of changed lines: it excludes the completed
 window-offset, viewport-index, point-size, image-unmap, FMASK invalidation, resolve-guard and
 native/virtual selection work, while retaining the unimplemented semantics and hardware-proof
 gates listed below.
