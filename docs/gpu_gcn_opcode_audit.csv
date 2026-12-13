@@ -140,7 +140,7 @@ S_CBRANCH_VCCNZ,SOPP,7,FlowControl,,src/shader_recompiler/frontend/translate/sca
 S_CBRANCH_EXECZ,SOPP,8,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_CBRANCH_EXECNZ,SOPP,9,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_BARRIER,SOPP,10,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
-S_SETKILL,SOPP,11,,,,yes,
+S_SETKILL,SOPP,11,,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_WAITCNT,SOPP,12,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_SETHALT,SOPP,13,Undefined,,,yes,
 S_SLEEP,SOPP,14,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,

@@ -51,6 +51,16 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
             ir.Discard(ir.LogicalNot(ir.GetExec()));
         }
         return;
+    case Opcode::S_SETKILL:
+        // Native fragment execution can represent the only admitted form:
+        // an unconditional kill.  Clearing the wave kill bit is a virtual
+        // wave operation and must remain on the fallback path.
+        if (info.hw_stage != HwStage::Fragment ||
+            (inst.control.sopp.simm & ~1u) != 0 || inst.control.sopp.simm == 0) {
+            return LogMissingOpcode(inst);
+        }
+        ir.Discard(ir.Imm1(true));
+        return;
     case Opcode::S_SENDMSG:
     case Opcode::S_SENDMSGHALT:
         S_SENDMSG(inst);
