@@ -2000,12 +2000,16 @@ static void CheckScheduledGeometry() {
     for (Word corner = 0; corner < 3; ++corner) {
         const Word addr = corner == 2 ? 3 : corner;
         for (Word c = 0; c < 4; ++c)
-            code.push_back({Op::GeometryRead, 4 + c, addr, 0, c});
+            code.push_back({Op::GeometryRead, 4 + c, addr, 4, c});
         code.push_back({Op::Export, 12, 15, 0, 0x07060504u});
-        code.push_back({Op::GeometryEmit, 0, 0, 4, corner == 2 ? 3u : 2u});
+        code.push_back({Op::GeometryEmit, 0, 0, 8, corner == 2 ? 3u : 2u});
     }
     code.push_back({Op::Halt});
-    const R::GeometryStage stage{code, {}, 0, 0, 0, 4, 3};
+    const R::GeometryStage stage{.code = code,
+                                 .input_corners = 3,
+                                 .input_slot = 4,
+                                 .output_slot = 8,
+                                 .max_vertices = 3};
     StageSchedulerProbe probe;
     const auto draw = R::ExecuteGeometryStage(vertices, primitives, stage, probe, false);
     assert(draw.status == R::DrawStatus::Success && probe.gs == 3);
