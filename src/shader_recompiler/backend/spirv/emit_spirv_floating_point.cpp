@@ -122,6 +122,10 @@ Id EmitFPLdexp(EmitContext& ctx, Id value, Id exp) {
     return ctx.OpLdexp(ctx.F32[1], value, exp);
 }
 
+Id EmitFPLdexp64(EmitContext& ctx, Id value, Id exp) {
+    return ctx.OpLdexp(ctx.F64[1], value, exp);
+}
+
 Id EmitFPLog2(EmitContext& ctx, Id value) {
     return ctx.OpLog2(ctx.F32[1], value);
 }

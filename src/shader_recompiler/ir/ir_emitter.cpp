@@ -1359,6 +1359,10 @@ F32 IREmitter::FPLdexp(const F32& value, const U32& exp) {
     return Inst<F32>(Opcode::FPLdexp, value, exp);
 }
 
+F64 IREmitter::FPLdexp(const F64& value, const U32& exp) {
+    return Inst<F64>(Opcode::FPLdexp64, value, exp);
+}
+
 F32 IREmitter::FPLog2(const F32& value) {
     return Inst<F32>(Opcode::FPLog2, value);
 }

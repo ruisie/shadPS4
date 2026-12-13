@@ -137,6 +137,7 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
     case IR::Opcode::FPNeg64:
     case IR::Opcode::FPRecip64:
     case IR::Opcode::FPRecipSqrt64:
+    case IR::Opcode::FPLdexp64:
     case IR::Opcode::FPSaturate64:
     case IR::Opcode::FPClamp64:
     case IR::Opcode::FPRoundEven64:

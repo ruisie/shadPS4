@@ -886,6 +886,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     }
     case Opcode::V_FMA_F64:
         return V_FMA_F64(inst);
+    case Opcode::V_LDEXP_F64: {
+        if (!profile.support_float64) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
+        }
+        const IR::F64 src0{GetSrc64<IR::F64>(inst.src[0])};
+        const IR::U32 src1{GetSrc(inst.src[1])};
+        SetDst64(inst.dst[0], ir.FPLdexp(src0, src1));
+        return;
+    }
     case Opcode::V_MIN3_F32:
         return V_MIN3_F32(inst);
     case Opcode::V_MIN3_I32:

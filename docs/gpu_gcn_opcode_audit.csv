@@ -558,7 +558,7 @@ V_ADD_F64,VOP3,356,VectorALU,,src/shader_recompiler/frontend/translate/vector_al
 V_MUL_F64,VOP3,357,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MIN_F64,VOP3,358,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MAX_F64,VOP3,359,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_LDEXP_F64,VOP3,360,VectorALU,,,yes,
+V_LDEXP_F64,VOP3,360,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MUL_LO_U32,VOP3,361,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MUL_HI_U32,VOP3,362,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MUL_LO_I32,VOP3,363,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
