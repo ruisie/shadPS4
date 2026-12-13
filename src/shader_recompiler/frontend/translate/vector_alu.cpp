@@ -20,6 +20,85 @@ static std::pair<u32, u32> SdwaField(SdwaSelector selection) {
     return {32, 0};
 }
 
+static bool NativeFp16ArithmeticSupported(const Profile& profile,
+                                          const RuntimeInfo& runtime_info) {
+    if (!profile.support_float16) {
+        return false;
+    }
+
+    const auto fp32_denorm = runtime_info.props.fp_denorm_mode32;
+    const auto fp16_denorm = runtime_info.props.fp_denorm_mode16_64;
+    if (fp32_denorm != fp16_denorm && !profile.supports_denorm_behavior_independence) {
+        return false;
+    }
+    const auto supports_denorm = [](AmdGpu::FpDenormMode mode, bool preserve, bool flush) {
+        switch (mode) {
+        case AmdGpu::FpDenormMode::InOutFlush:
+            return flush;
+        case AmdGpu::FpDenormMode::InOutAllow:
+            return preserve;
+        case AmdGpu::FpDenormMode::InAllowOutFlush:
+        case AmdGpu::FpDenormMode::InFlushOutAllow:
+            // Vulkan exposes preserve and flush as whole-width execution
+            // modes, not the mixed input/output modes used by GCN.
+            return false;
+        }
+        return false;
+    };
+    if (!supports_denorm(fp32_denorm, profile.support_fp32_denorm_preserve,
+                         profile.support_fp32_denorm_flush) ||
+        !supports_denorm(fp16_denorm, profile.support_fp16_denorm_preserve,
+                         profile.support_fp16_denorm_flush)) {
+        return false;
+    }
+
+    const auto fp32_round = runtime_info.props.fp_round_mode32;
+    const auto fp16_round = runtime_info.props.fp_round_mode16_64;
+    if (fp32_round != fp16_round && !profile.supports_rounding_mode_independence) {
+        return false;
+    }
+    const auto supports_round = [](AmdGpu::FpRoundMode mode, bool round_to_zero) {
+        return mode == AmdGpu::FpRoundMode::NearestEven ||
+               (mode == AmdGpu::FpRoundMode::ToZero && round_to_zero);
+    };
+    if (!supports_round(fp32_round, profile.support_fp32_round_to_zero) ||
+        !supports_round(fp16_round, profile.support_fp16_round_to_zero)) {
+        return false;
+    }
+
+    return profile.fast_shader_math ||
+           (profile.support_fp32_signed_zero_inf_nan_preserve &&
+            profile.support_fp16_signed_zero_inf_nan_preserve);
+}
+
+static bool IsNativeFp16Arithmetic(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_MIN3_F16:
+    case Opcode::V_MAX3_F16:
+    case Opcode::V_MED3_F16:
+    case Opcode::V_ADD_F16:
+    case Opcode::V_SUB_F16:
+    case Opcode::V_SUBREV_F16:
+    case Opcode::V_MUL_F16:
+    case Opcode::V_MIN_F16:
+    case Opcode::V_MAX_F16:
+    case Opcode::V_LDEXP_F16:
+    case Opcode::V_MAD_F16:
+    case Opcode::V_RCP_F16:
+    case Opcode::V_SQRT_F16:
+    case Opcode::V_PK_ADD_F16:
+    case Opcode::V_PK_MUL_F16:
+    case Opcode::V_PK_MIN_F16:
+    case Opcode::V_PK_MAX_F16:
+    case Opcode::V_PK_FMA_F16:
+    case Opcode::V_MAD_MIXLO_F16:
+    case Opcode::V_MAD_MIXHI_F16:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // These integer families are lane-local but do not share the generic
 // floating-point modifier semantics. Only admit explicitly modeled fields.
 static bool PlainIntegerOperand(const InstOperand& operand, bool allow_half = false,
@@ -252,6 +331,10 @@ bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
 }
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
+    if ((IsNativeFp16Arithmetic(inst.opcode) || DecodeFloat16Compare(inst.opcode)) &&
+        !NativeFp16ArithmeticSupported(profile, runtime_info)) {
+        return LogMissingOpcode(inst);
+    }
     const auto& src = inst.src[0];
     if (src.sdwa) {
         if (const auto cmp = DecodeFloat16Compare(inst.opcode))
