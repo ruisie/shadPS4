@@ -52,6 +52,7 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         }
         return;
     case Opcode::S_SENDMSG:
+    case Opcode::S_SENDMSGHALT:
         S_SENDMSG(inst);
         return;
     default:
