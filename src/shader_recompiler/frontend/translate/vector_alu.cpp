@@ -820,6 +820,19 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_BFI_B32(inst);
     case Opcode::V_FMA_F32:
         return V_FMA_F32(inst);
+    case Opcode::V_MULLIT_F32: {
+        const IR::F32 lhs{GetSrc<IR::F32>(inst.src[0])};
+        const IR::F32 rhs{GetSrc<IR::F32>(inst.src[1])};
+        const IR::F32 literal{GetSrc<IR::F32>(inst.src[2])};
+        // V_MULLIT uses the literal operand as an admissibility sentinel;
+        // when it is not positive GCN returns the canonical invalid value.
+        const auto valid = ir.LogicalAnd(ir.FPGreaterThan(literal, ir.Imm32(0.0f)),
+                                         ir.LogicalNot(ir.FPIsNan(literal)));
+        const IR::F32 product{LegacyMul(lhs, rhs)};
+        const IR::F32 invalid{ir.BitCast<IR::F32>(ir.Imm32(0xff7fffffu))};
+        SetDst(inst.dst[0], IR::F32{ir.Select(valid, product, invalid)});
+        return;
+    }
     case Opcode::V_FMA_F64:
         return V_FMA_F64(inst);
     case Opcode::V_MIN3_F32:

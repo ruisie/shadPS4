@@ -534,7 +534,7 @@ V_FMA_F64,VOP3,332,VectorALU,,src/shader_recompiler/frontend/translate/vector_al
 V_LERP_U8,VOP3,333,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_ALIGNBIT_B32,VOP3,334,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_ALIGNBYTE_B32,VOP3,335,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_MULLIT_F32,VOP3,336,VectorALU,,,yes,
+V_MULLIT_F32,VOP3,336,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MIN3_F32,VOP3,337,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MIN3_I32,VOP3,338,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MIN3_U32,VOP3,339,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
