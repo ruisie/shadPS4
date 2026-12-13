@@ -386,6 +386,15 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         info.requires_virtual_execution = true;
         return program;
     }
+    if (info.stores.Get(IR::Attribute::StencilRef) &&
+        !profile.supports_shader_stencil_export) {
+        LOG_ERROR(Render_Recompiler,
+                  "{} shader {:#x} requires unsupported stencil export", info.hw_stage,
+                  info.pgm_hash);
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return program;
+    }
     if (info.uses_fp64 && !profile.support_float64) {
         LOG_ERROR(Render_Recompiler, "{} shader {:#x} requires native binary64 support",
                   info.hw_stage, info.pgm_hash);
