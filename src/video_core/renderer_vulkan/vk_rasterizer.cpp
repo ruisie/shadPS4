@@ -7161,12 +7161,25 @@ void Rasterizer::Resolve() {
                     "Ignoring resolve without both MRT0 source and MRT1 destination");
         return;
     }
+    const auto& source = regs.color_buffers[0];
+    const auto& destination = regs.color_buffers[1];
+    if (destination.NumSamples() != 1 || source.GetDataFmt() != destination.GetDataFmt() ||
+        source.GetNumberFmt() != destination.GetNumberFmt()) {
+        LOG_WARNING(Render_Vulkan, "Ignoring resolve with incompatible color-buffer formats");
+        return;
+    }
     const auto& mrt0_hint = liverpool->last_cb_extent[0];
     const auto& mrt1_hint = liverpool->last_cb_extent[1];
     VideoCore::TextureCache::ImageDesc mrt0_desc{regs.color_buffers[0], mrt0_hint};
     VideoCore::TextureCache::ImageDesc mrt1_desc{regs.color_buffers[1], mrt1_hint};
     auto& mrt0_image = texture_cache.GetImage(texture_cache.FindImage(mrt0_desc, true));
     auto& mrt1_image = texture_cache.GetImage(texture_cache.FindImage(mrt1_desc, true));
+    if (mrt0_image.info.pixel_format != mrt1_image.info.pixel_format ||
+        mrt0_image.info.size.width != mrt1_image.info.size.width ||
+        mrt0_image.info.size.height != mrt1_image.info.size.height) {
+        LOG_WARNING(Render_Vulkan, "Ignoring resolve with incompatible image views");
+        return;
+    }
 
     ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
                                  regs.color_buffers[0].Address(), regs.color_buffers[1].Address()));
