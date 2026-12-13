@@ -3096,15 +3096,10 @@ private:
         const bool counter = (inst.imm & GdsWaveCounter) != 0 || ordered;
         const bool cmp = atomic && AtomicTwoOperand(fn);
         if (ordered) {
-            const Word control = extension & GdsOrderedControlMask;
-            const bool release = (control & GdsOrderedRelease) != 0;
-            const bool done = (control & GdsOrderedDone) != 0;
-            const Word stage = (control & GdsOrderedStageMask) >> GdsOrderedStageShift;
-            if (wide || source2 || pair || extended || narrow ||
-                (extension & ~GdsOrderedControlMask) || !store || !atomic || !rtn ||
-                encoded != static_cast<Word>(AtomicFunction::Add) || stage > 3 ||
-                (done && !release) || (inst.imm & GdsWaveCounter))
-                return Status::InvalidProgram;
+            // DS_ORDERED_COUNT needs a dedicated ordering domain and a
+            // wave-creation scheduler.  The ordinary GDS snapshot cannot
+            // provide its release/done and old-value handoff semantics.
+            return Status::InvalidProgram;
         }
         if (pair) {
             const Word flags = static_cast<Word>(inst.imm);

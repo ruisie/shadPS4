@@ -1063,27 +1063,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::DS_ORDERED_COUNT: {
-            // Sea Islands encodes the ordered counter in offset0 and keeps
-            // release/done/shader type in offset1. The virtual executor
-            // serializes the same wave-counter update and retains the raw
-            // control in its high extension word. Swap and legacy mutex
-            // forms remain outside this admission contract.
-            if (!inst.control.ds.gds || !Vector(dst) || inst.control.ds.offset0 & 3u ||
-                inst.control.ds.offset0 > 252u || (inst.control.ds.offset1 & ~0x1fu) ||
-                (inst.control.ds.offset1 & 0x10u) ||
-                (inst.control.ds.offset1 & 3u) == 2u)
-                return bad();
-            const Word release = inst.control.ds.offset1 & 1u;
-            const Word done = (inst.control.ds.offset1 >> 1) & 1u;
-            const Word stage = (inst.control.ds.offset1 >> 2) & 3u;
-            const Word control = GdsOrderedControl(release, done, stage);
-            result.uses_gds = true;
-            result.writes_gds = true;
-            op = {Op::GdsAccess32, dst.code, 0, 0,
-                  Mask{inst.control.ds.offset0 | GdsWrite | GdsAtomic | GdsReturn |
-                       GdsOrderedCount | (Word(AtomicFunction::Add) << GdsFunctionShift)} |
-                      (Mask{control} << 32)};
-            break;
+            // The guest ordering domain and wave-creation scheduler are not
+            // represented by the current GDS snapshot ABI.  A wave-counter
+            // add is not an equivalent implementation of DS_ORDERED_COUNT:
+            // release/done and the ordered old-value handoff are observable.
+            return bad();
         }
         case Opcode::DS_APPEND:
         case Opcode::DS_CONSUME: {

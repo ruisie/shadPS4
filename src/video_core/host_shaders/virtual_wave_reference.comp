@@ -6858,15 +6858,9 @@ uint step_wave(uint w) {
         bool counter = (imm.x & (1u << 23u)) != 0u || ordered;
         bool cmp = atom && atomic_two_operand(fn);
         if (ordered) {
-            uint control = imm.y & GDS_ORDERED_CONTROL_MASK;
-            bool release = (control & GDS_ORDERED_RELEASE) != 0u;
-            bool done = (control & GDS_ORDERED_DONE) != 0u;
-            uint stage = (control & GDS_ORDERED_STAGE_MASK) >> GDS_ORDERED_STAGE_SHIFT;
-            if (wide || source2 || pair || extended || narrow ||
-                (imm.y & ~GDS_ORDERED_CONTROL_MASK) != 0u || !store || !atom || !rtn ||
-                fn != 2u || stage > 3u || (done && !release) ||
-                (imm.x & (1u << 23u)) != 0u)
-                return INVALID;
+            // DS_ORDERED_COUNT is not a wave-counter add.  Its ordered
+            // namespace and release/done scheduler are not in this ABI.
+            return INVALID;
         }
         if (pair) {
             uint mode = imm.x & ~65535u;
