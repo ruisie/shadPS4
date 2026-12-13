@@ -66,15 +66,10 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         }
         return;
     case Opcode::S_SETKILL:
-        // Native fragment execution can represent the only admitted form:
-        // an unconditional kill.  Clearing the wave kill bit is a virtual
-        // wave operation and must remain on the fallback path.
-        if (info.hw_stage != HwStage::Fragment ||
-            (inst.control.sopp.simm & ~1u) != 0 || inst.control.sopp.simm == 0) {
-            return LogMissingOpcode(inst);
-        }
-        ir.Discard(ir.Imm1(true));
-        return;
+        // SETKILL mutates guest wave state; a native discard is irreversible
+        // and cannot model a later SETKILL 0 before export.  Keep every form
+        // on the virtual path, including the apparently unconditional one.
+        return LogMissingOpcode(inst);
     case Opcode::S_SENDMSG:
         S_SENDMSG(inst);
         return;
