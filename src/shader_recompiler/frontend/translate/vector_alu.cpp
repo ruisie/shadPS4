@@ -1080,6 +1080,13 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MAD_MIXLO_F16(inst);
     case Opcode::V_MAD_MIXHI_F16:
         return V_MAD_MIXHI_F16(inst);
+    case Opcode::V_MAD_F16: {
+        const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+        const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
+        const auto src2 = GetSrc16<IR::F32>(inst.src[2]);
+        SetDst16(inst.dst[0], ir.FPFma(src0, src1, src2));
+        return;
+    }
 
     default:
         LogMissingOpcode(inst);
