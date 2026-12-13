@@ -387,7 +387,10 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
     };
 
     auto image = image_res.GetSharp(info);
-    ASSERT(image.GetType() != AmdGpu::ImageType::Invalid);
+    if (image.GetType() == AmdGpu::ImageType::Invalid) {
+        RejectUnsupportedImage(info, "Invalid image descriptor");
+        return;
+    }
 
     if (IsPackedImageInstruction(inst)) {
         const auto layout = NativePackedImageLayout::Describe(image);
@@ -1158,7 +1161,28 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
     }
 
     // Now that we know the image type, adjust texture coordinate vector.
-    IR::Inst* body = inst.Arg(1).Inst();
+    IR::Inst* body = inst.Arg(1).TryInst();
+    if (!body) {
+        RejectUnsupportedImage(info, "Malformed image coordinate");
+        return;
+    }
+    const bool is_msaa = view_type == AmdGpu::ImageType::Color2DMsaa;
+    const bool is_msaa_array = view_type == AmdGpu::ImageType::Color2DMsaaArray;
+    if (inst_info.has_lod && is_msaa_array) {
+        RejectUnsupportedImage(info, "MSAA array image LOD");
+        return;
+    }
+    if (inst_info.has_lod && is_msaa) {
+        if (body->NumArgs() <= 2) {
+            RejectUnsupportedImage(info, "Malformed MSAA image LOD");
+            return;
+        }
+        const auto mipid = body->Arg(2);
+        if (!mipid.IsImmediate() || mipid.U32() != 0) {
+            RejectUnsupportedImage(info, "Non-zero MSAA image LOD");
+            return;
+        }
+    }
     const auto [coords, arg] = [&] -> std::pair<IR::Value, IR::Value> {
         switch (view_type) {
         case AmdGpu::ImageType::Color1D: // x, [lod]
@@ -1178,9 +1202,6 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
                                                    "image, and mipid is 0, skipping LoD");
                     inst_info.has_lod.Assign(false);
                     skip_lod = true;
-                } else {
-                    UNREACHABLE_MSG(
-                        "Encountered a _mip instruction with MSAA image, and mipid is non-zero");
                 }
             }
             return {ir.CompositeConstruct(body->Arg(0), body->Arg(1)), body->Arg(skip_lod ? 3 : 2)};
@@ -1196,9 +1217,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
         }
     }();
 
-    const auto has_ms = view_type == AmdGpu::ImageType::Color2DMsaa ||
-                        view_type == AmdGpu::ImageType::Color2DMsaaArray;
-    ASSERT(!inst_info.has_lod || !has_ms);
+    const auto has_ms = is_msaa || is_msaa_array;
     // If we are binding a single mip level as fallback, drop the argument
     const auto lod =
         (inst_info.has_lod && image_res.mip_fallback_mode != MipStorageFallbackMode::ConstantIndex)
