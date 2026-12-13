@@ -828,6 +828,12 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         // The admitted native form is the ordinary (VCC flag clear) FMAS
         // step of the reciprocal sequence.
         return V_FMA_F32(inst);
+    case Opcode::V_DIV_SCALE_F32:
+        // Ordinary division scaling returns the selected input and clears the
+        // scale flag. Exceptional exponent/denormal scaling remains virtual.
+        SetDst(inst.dst[0], GetSrc<IR::F32>(inst.src[0]));
+        SetCarryOut(inst, ir.Imm1(false));
+        return;
     case Opcode::V_DIV_FIXUP_F32: {
         // Operands are quotient, denominator, numerator.  Preserve the
         // quotient magnitude for ordinary values while fixing the signed
@@ -896,6 +902,10 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_FMA_F64(inst);
     case Opcode::V_DIV_FMAS_F64:
         return V_FMA_F64(inst);
+    case Opcode::V_DIV_SCALE_F64:
+        SetDst64(inst.dst[0], GetSrc64<IR::F64>(inst.src[0]));
+        SetCarryOut(inst, ir.Imm1(false));
+        return;
     case Opcode::V_LDEXP_F64: {
         if (!profile.support_float64) {
             info.requires_virtual_execution = true;

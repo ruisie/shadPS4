@@ -563,8 +563,8 @@ V_MUL_LO_U32,VOP3,361,VectorALU,,src/shader_recompiler/frontend/translate/vector
 V_MUL_HI_U32,VOP3,362,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MUL_LO_I32,VOP3,363,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MUL_HI_I32,VOP3,364,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_DIV_SCALE_F32,VOP3,365,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
-V_DIV_SCALE_F64,VOP3,366,VectorALU,,,yes,tests/gcn/test_virtual_gcn.cpp
+V_DIV_SCALE_F32,VOP3,365,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
+V_DIV_SCALE_F64,VOP3,366,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_DIV_FMAS_F32,VOP3,367,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_DIV_FMAS_F64,VOP3,368,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MSAD_U8,VOP3,369,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
