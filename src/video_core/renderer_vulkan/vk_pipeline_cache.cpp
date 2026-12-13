@@ -483,6 +483,14 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     default:
         break;
     }
+    if (regs.stage_enable.hs_en &&
+        regs.tess_config.partitioning == AmdGpu::TessellationPartitioning::Pow2) {
+        // Vulkan has no Pow2 tessellation execution mode. The native backend
+        // would otherwise silently substitute integer spacing; use the
+        // virtual tessellation path that retains this guest partitioning.
+        requires_virtual_execution = true;
+        return false;
+    }
     // Fixed-function user clip planes are evaluated after the final position
     // export. Native Vulkan lowering cannot safely combine them with a shader
     // that also owns guest ClipDistance exports, so route the complete draw to
