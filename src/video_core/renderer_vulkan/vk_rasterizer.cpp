@@ -387,6 +387,19 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                                            max_count, vertex_sgpr_offset, instance_sgpr_offset};
         return TryVirtualGraphics(is_indexed, 0, &indirect, force_virtual);
     };
+    const auto indirect_bytes =
+        Shader::Replay::IndirectArgumentBytes(max_count, stride, is_indexed);
+    if (!indirect_bytes || *indirect_bytes > std::numeric_limits<u32>::max() || !max_count ||
+        !arg_address || offset > std::numeric_limits<VAddr>::max() - arg_address) {
+        try_virtual(true);
+        return;
+    }
+    const VAddr indirect_address = arg_address + offset;
+    if (MappedSize(indirect_address, *indirect_bytes) < *indirect_bytes ||
+        (count_address && MappedSize(count_address, sizeof(u32)) < sizeof(u32))) {
+        try_virtual(true);
+        return;
+    }
     const auto& regs = liverpool->regs;
     if (is_indexed && !ValidateNativeIndexBuffer(0, regs.max_index_size)) {
         try_virtual(true);
@@ -433,8 +446,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         BindIndexBuffer(0, true);
     }
 
-    const auto size = stride * max_count;
-    const auto [buffer, base] = buffer_cache.ObtainBuffer(arg_address + offset, size);
+    const u32 size = static_cast<u32>(*indirect_bytes);
+    const auto [buffer, base] = buffer_cache.ObtainBuffer(indirect_address, size);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
 
@@ -459,8 +472,6 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
 
     if (is_indexed) {
-        ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
-
         if (count_address != 0) {
             cmdbuf.drawIndexedIndirectCount(buffer->Handle(), base, count_buffer->Handle(),
                                             count_offset, max_count, stride);
@@ -469,8 +480,6 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         }
         DebugState.IncDrawCall();
     } else {
-        ASSERT(sizeof(VkDrawIndirectCommand) == stride);
-
         if (count_address != 0) {
             cmdbuf.drawIndirectCount(buffer->Handle(), base, count_buffer->Handle(), count_offset,
                                      max_count, stride);
