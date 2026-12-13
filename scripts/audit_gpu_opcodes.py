@@ -65,6 +65,10 @@ def make_rows():
         *sorted((FRONTEND / "translate").glob("*.cpp")),
         FRONTEND / "structured_control_flow.cpp",
     ])
+    # Export instructions dispatch through their category entry point rather
+    # than an opcode switch; keep that real native lowering visible in the
+    # ledger instead of reporting EXP as an unimplemented case.
+    native["EXP"].add("src/shader_recompiler/frontend/translate/export.cpp")
     virtual_path = SHADERS / "virtual_gcn_compiler.h"
     program = virtual_path.read_text().split("CompileResult CompileVirtualProgram(", 1)[1]
     virtual_cases = set(re.findall(r"\bcase Opcode::(\w+)\s*:", program))

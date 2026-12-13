@@ -905,7 +905,7 @@ IMAGE_SAMPLE_CD_O,MIMG,108,VectorMemory,,src/shader_recompiler/frontend/translat
 IMAGE_SAMPLE_CD_CL_O,MIMG,109,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_SAMPLE_C_CD_O,MIMG,110,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
 IMAGE_SAMPLE_C_CD_CL_O,MIMG,111,VectorMemory,,src/shader_recompiler/frontend/translate/vector_memory.cpp,yes,
-EXP,EXP,0,Export,,,yes,
+EXP,EXP,0,Export,,src/shader_recompiler/frontend/translate/export.cpp,yes,
 V_PK_MAD_I16,VOP3P,0,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_PK_MUL_LO_U16,VOP3P,1,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_PK_ADD_I16,VOP3P,2,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
