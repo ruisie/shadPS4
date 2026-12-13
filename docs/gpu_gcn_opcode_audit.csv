@@ -549,8 +549,8 @@ V_SAD_HI_U8,VOP3,347,VectorALU,,src/shader_recompiler/frontend/translate/vector_
 V_SAD_U16,VOP3,348,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_SAD_U32,VOP3,349,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CVT_PK_U8_F32,VOP3,350,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_DIV_FIXUP_F32,VOP3,351,VectorALU,,,yes,
-V_DIV_FIXUP_F64,VOP3,352,VectorALU,,,yes,
+V_DIV_FIXUP_F32,VOP3,351,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
+V_DIV_FIXUP_F64,VOP3,352,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_LSHL_B64,VOP3,353,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_LSHR_B64,VOP3,354,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_ASHR_I64,VOP3,355,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,

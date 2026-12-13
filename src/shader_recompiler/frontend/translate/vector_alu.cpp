@@ -820,6 +820,57 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_BFI_B32(inst);
     case Opcode::V_FMA_F32:
         return V_FMA_F32(inst);
+    case Opcode::V_DIV_FIXUP_F32: {
+        // Operands are quotient, denominator, numerator.  Preserve the
+        // quotient magnitude for ordinary values while fixing the signed
+        // zero/infinity cases required by the GCN divide sequence.
+        const IR::F32 quotient{GetSrc<IR::F32>(inst.src[0])};
+        const IR::F32 denominator{GetSrc<IR::F32>(inst.src[1])};
+        const IR::F32 numerator{GetSrc<IR::F32>(inst.src[2])};
+        const IR::U32 qbits{ir.BitCast<IR::U32>(quotient)};
+        const IR::U32 dbits{ir.BitCast<IR::U32>(denominator)};
+        const IR::U32 nbits{ir.BitCast<IR::U32>(numerator)};
+        const IR::U32 sign{ir.BitwiseAnd(ir.BitwiseXor(dbits, nbits), ir.Imm32(0x80000000u))};
+        const IR::U32 signed_q{ir.BitwiseOr(ir.BitwiseAnd(qbits, ir.Imm32(0x7fffffffu)), sign)};
+        const IR::U32 signed_inf{ir.BitwiseOr(sign, ir.Imm32(0x7f800000u))};
+        const IR::U32 signed_zero{sign};
+        const IR::U1 den_zero{ir.FPEqual(denominator, ir.Imm32(0.0f))};
+        const IR::U1 num_zero{ir.FPEqual(numerator, ir.Imm32(0.0f))};
+        const IR::U1 den_inf{ir.FPIsInf(denominator)};
+        const IR::U1 num_inf{ir.FPIsInf(numerator)};
+        const IR::U1 invalid{ir.LogicalOr(ir.LogicalAnd(den_zero, num_zero),
+                                          ir.LogicalAnd(den_inf, num_inf))};
+        const IR::U32 value{ir.Select(ir.LogicalOr(den_zero, num_inf), signed_inf,
+                                      ir.Select(ir.LogicalOr(den_inf, num_zero), signed_zero,
+                                                signed_q))};
+        const IR::U32 result{ir.Select(invalid, ir.Imm32(0x7fc00000u), value)};
+        SetDst(inst.dst[0], ir.BitCast<IR::F32>(result));
+        return;
+    }
+    case Opcode::V_DIV_FIXUP_F64: {
+        const IR::F64 quotient{GetSrc64<IR::F64>(inst.src[0])};
+        const IR::F64 denominator{GetSrc64<IR::F64>(inst.src[1])};
+        const IR::F64 numerator{GetSrc64<IR::F64>(inst.src[2])};
+        const IR::U64 qbits{ir.BitCast<IR::U64>(quotient)};
+        const IR::U64 dbits{ir.BitCast<IR::U64>(denominator)};
+        const IR::U64 nbits{ir.BitCast<IR::U64>(numerator)};
+        const IR::U64 sign{ir.BitwiseAnd(ir.BitwiseXor(dbits, nbits), ir.Imm64(u64{0x8000000000000000ull}))};
+        const IR::U64 signed_q{ir.BitwiseOr(ir.BitwiseAnd(qbits, ir.Imm64(u64{0x7fffffffffffffffull})), sign)};
+        const IR::U64 signed_inf{ir.BitwiseOr(sign, ir.Imm64(u64{0x7ff0000000000000ull}))};
+        const IR::U64 signed_zero{sign};
+        const IR::U1 den_zero{ir.FPEqual(denominator, ir.Imm64(0.0))};
+        const IR::U1 num_zero{ir.FPEqual(numerator, ir.Imm64(0.0))};
+        const IR::U1 den_inf{ir.FPIsInf(denominator)};
+        const IR::U1 num_inf{ir.FPIsInf(numerator)};
+        const IR::U1 invalid{ir.LogicalOr(ir.LogicalAnd(den_zero, num_zero),
+                                          ir.LogicalAnd(den_inf, num_inf))};
+        const IR::U64 value{ir.Select(ir.LogicalOr(den_zero, num_inf), signed_inf,
+                                      ir.Select(ir.LogicalOr(den_inf, num_zero), signed_zero,
+                                                signed_q))};
+        const IR::U64 result{ir.Select(invalid, ir.Imm64(u64{0x7ff8000000000000ull}), value)};
+        SetDst64(inst.dst[0], ir.BitCast<IR::F64>(result));
+        return;
+    }
     case Opcode::V_MULLIT_F32: {
         const IR::F32 lhs{GetSrc<IR::F32>(inst.src[0])};
         const IR::F32 rhs{GetSrc<IR::F32>(inst.src[1])};
