@@ -9,6 +9,10 @@ Compute、VS、LS/HS/TES、GS/copy shader、FS と、subgroup 32 の Vulkan ホ�
 [Fragment](gpu_virtual_fragment_renderer_design.md)を前提とし、ここでは残項目の
 入力・状態・出力・失敗条件と、PS4 で追加観測する項目を定める。
 
+変更箇所、データ配置、処理順、固定入力と期待値は
+[命令・Wave64・メモリ・テクスチャ](gpu_execution_implementation_details.md) と
+[Graphics・Fragment・Renderer](gpu_graphics_implementation_details.md) に記載する。
+
 ## 1. 共通の実行と経路選択
 
 - 既存のデコーダから命令とゲスト PC を受け、native の型付き SSA と virtual の命令列で
@@ -61,8 +65,9 @@ workgroup をまたぐ待機は既存 checkpoint と有限 dispatch を使う。
 - **B64/B128 条件交換。** B128 は実デコーダ・virtual compiler・CPU・GLSL にコードがある。
   `GdsAccess64` の wide/128/conditional extension と LDS 側の extension を ABI の
   正本とする。実命令語から data0/data1 の VGPR 並び、旧 4 dword、16-byte alignment、
-  GDS ownership、全対象レーンの事前検査を照合する。全語の比較と更新は一つの操作で、
-  帰り値は当該レーンの操作直前の値。入力と戻り先の重なりでも書き込み前の値を使う。
+  GDS ownership、全対象レーンの事前検査を照合する。B128 は置換値の bit31 が立つ
+  dword を各々選んで一つの操作内で更新し、戻り値は当該レーンの操作直前の 4 dword。
+  入力と戻り先の重なりでも書き込み前の値を使う。
   独立アドレス、同一アドレスの lane 31/32、比較不一致、未定義の最終 dword、範囲末端、
   バリア前後とロールバックを双方の Vulkan モードで検査する。同一アドレスの戻り値が
   arbitration 順に依存する場合、厳密経路は順序が確認されるまで拒否する。
