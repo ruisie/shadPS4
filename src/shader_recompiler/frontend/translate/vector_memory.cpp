@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/profile.h"
 
 namespace Shader::Gcn {
 
@@ -248,12 +249,26 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
 
         // Image gather operations
     case Opcode::IMAGE_GATHER4:
+    case Opcode::IMAGE_GATHER4_CL:
     case Opcode::IMAGE_GATHER4_L:
+    case Opcode::IMAGE_GATHER4_B:
+    case Opcode::IMAGE_GATHER4_B_CL:
     case Opcode::IMAGE_GATHER4_LZ:
     case Opcode::IMAGE_GATHER4_C:
+    case Opcode::IMAGE_GATHER4_C_CL:
+    case Opcode::IMAGE_GATHER4_C_B:
+    case Opcode::IMAGE_GATHER4_C_B_CL:
     case Opcode::IMAGE_GATHER4_C_L:
     case Opcode::IMAGE_GATHER4_O:
+    case Opcode::IMAGE_GATHER4_CL_O:
+    case Opcode::IMAGE_GATHER4_L_O:
+    case Opcode::IMAGE_GATHER4_B_O:
+    case Opcode::IMAGE_GATHER4_B_CL_O:
     case Opcode::IMAGE_GATHER4_C_O:
+    case Opcode::IMAGE_GATHER4_C_CL_O:
+    case Opcode::IMAGE_GATHER4_C_L_O:
+    case Opcode::IMAGE_GATHER4_C_B_O:
+    case Opcode::IMAGE_GATHER4_C_B_CL_O:
     case Opcode::IMAGE_GATHER4_C_LZ:
     case Opcode::IMAGE_GATHER4_LZ_O:
     case Opcode::IMAGE_GATHER4_C_LZ_O:
