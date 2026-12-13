@@ -1,12 +1,12 @@
 # GPU shader implementation status
 
-Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
+Updated 2026-12-13 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
 - [GCN opcode audit](gpu_gcn_opcode_audit.csv) lists all 929 normalized opcode declarations, including encoding aliases. Of these, 921 have a format-table row and 726 have an explicit case in `CompileVirtualProgram`. Counts are by declaration, so aliases with the same encoding and value count separately.
 - The native and virtual columns record source cases. Each case still needs review for operand restrictions, modifiers, stage admission, and lowering. A blank native column leaves range and table dispatch for manual review. A blank decoder category identifies a declaration with no format row at its primary encoding. The test column records enum references and does not include tests written as raw instruction words.
-- The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 457 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
+- The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 458 declared IR opcodes, including the shared and storage-buffer reverse subtraction operations and the native-width `FPLdexp64` operation. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
 
 ## Implemented and tested on this branch
@@ -43,6 +43,9 @@ Updated 2026-12-12 on `refactor/gpu-shader-architecture`.
 | Execute virtual LDS/GDS `DS_CONDXCHG32_RTN_B128` | `1b2a0f82` + GDS follow-up | The virtual compiler admits the four-dword conditional exchange with explicit wide-128 extensions for LDS and GDS. The CPU workgroup executor validates 16-byte alignment, definedness and ownership, snapshots replacement operands, serializes lane-local publication, tracks GDS phase/ownership planes and returns all four old words. Compiler and workgroup regression checks pass. |
 | Lower native scalar save/EXEC boolean forms | `6be764b2` | Native translation now covers `S_OR/XOR/ANDN2/ORN2/NAND/NOR/XNOR_SAVEEXEC_B64` through the shared EXEC-save lowering, including source/result negation and XOR selection. Scalar translation syntax check passed; virtual compiler already covered the same forms. |
 | Lower native half/vector gaps | `a57ef206`, `0f8480a6`, `d0c492c1` | Native translation now covers `V_CVT_U32_F64`, `V_RCP_F16`, `V_SQRT_F16`, `V_MAD_F16`, and `V_LDEXP_F16` using existing typed-SSA conversions, FP operations and packed-half writeback. Translation syntax checks and opcode-ledger audit pass. |
+| Lower native geometry/message and vector gaps | `cca0731a`, `fd49df3f`, `5e389db8`, `0c195611`, `84ac229c` | `S_SENDMSGHALT` now shares geometry emission with `S_SENDMSG`; native packed-byte accumulation, FP64 sqrt, multiply-literal, DIV_FIXUP FP32/FP64 and ordinary DIV_FMAS FP32/FP64 are lowered through typed SSA. Translation syntax checks and opcode-ledger audit pass. |
+| Route native image variants | `f20ffb58`, `c756b4e3` | Gather4 LOD/bias/clamp/compare/offset aliases and coarse-derivative sample aliases now use the existing native image sampling/gather lowering. Coarse gradients are passed as explicit derivative operands; virtual fallback remains for unsupported sampler/resource combinations. Vector-memory syntax check and opcode-ledger audit pass. |
+| Add native-width FP64 LDEXP | `c6d9679b` | Added `FPLdexp64` to typed SSA, SPIR-V, FP64-to-FP32 lowering and both IR ledgers. Native `V_LDEXP_F64` no longer narrows through the F32-only IR operation. IR/backend syntax checks and opcode-ledger audit pass. |
 
 The zero-bit tests cover scalar execution with empty EXEC, SCC updates for counts, preservation for scans and reversal, an all-ones input, bit 63, and a destination aliased to a source register pair.
 
@@ -52,7 +55,7 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 
 ## Remaining implementation and verification
 
-The current feature-based planning estimate is approximately 4,700–8,800 production lines and
+The current feature-based planning estimate is approximately 4,500–8,400 production lines and
 2,000–3,500 test lines. This is not a subtraction of changed lines: it excludes the completed
 window-offset, viewport-index, point-size, image-unmap, FMASK invalidation, resolve-guard and
 native/virtual selection work, while retaining the unimplemented semantics and hardware-proof
@@ -60,7 +63,7 @@ gates listed below.
 
 | Design requirement | Current implementation | Open work |
 | --- | --- | --- |
-| Guest opcode semantics and lowering | `frontend/translate`, `virtual_gcn_compiler.h`, `virtual_wave_executor.h`, `virtual_wave_reference.comp` | Extend scalar 64-bit operations and vector rounding, conversion, FP16/FP64 coverage. Audit modifiers, SDWA/DPP, valid encodings and native fallbacks from the per-instruction ledger. |
+| Guest opcode semantics and lowering | `frontend/translate`, `virtual_gcn_compiler.h`, `virtual_wave_executor.h`, `virtual_wave_reference.comp` | Extend scalar 64-bit operations and vector rounding, conversion, FP16/FP64 coverage. Audit DIV_SCALE/TRIG_PREOP and privileged/debug opcodes, modifiers, SDWA/DPP, valid encodings and native fallbacks from the per-instruction ledger. |
 | Virtual texture sampling | `virtual_texture_decode.h`, `virtual_cube_texture.h`, `virtual_graphics_draw.h` | Verify cube derivative LOD and the minification boundary on PS4. Extend gather beyond the admitted level-zero variants, comparison, custom and half-border modes, partial views, and cube gradients and offsets. Storage-image write and atomic mapping still require review. |
 | Memory and synchronization | `virtual_workgroup_executor.h`, `virtual_compute_inputs.h`, `emit_spirv_atomic.cpp` | Extend dynamic SRT, address resolution, GDS, alias and ordering rules, workgroup communication, 64-bit atomic fallbacks and off-chip LDS. Check each atomic against its guest operand and result contract. |
 | Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. ViewportIndex and point-size exports are admitted for the restricted non-tessellated VS path; expand remaining stage I/O, layer/clip exports, effects and synchronization. |
@@ -112,7 +115,7 @@ SDWA, DPP, operand selection and other FP16 arithmetic remain open.
 | Admit `S_MOVK_I32`, `S_ADDK_I32` and all twelve `S_CMPK` variants | `657c5efa` | Decoded GCN cases verify execution with empty EXEC, signed overflow into SCC, and all immediate predicates. Native Vulkan tests verify zero extension for unsigned comparisons and sign extension for signed comparisons. |
 | Decode and execute `DS_NOP` in both paths | `44ea267a` | Native Vulkan without allocated LDS and virtual execution with an undefined address VGPR passed. |
 
-The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 725 explicit
+The opcode ledgers pass `python3 scripts/audit_gpu_opcodes.py --check`. The 726 explicit
 virtual compiler cases still require individual operand and execution review. The remaining
 renderer coverage and host/guest verification requirements are listed above.
 
