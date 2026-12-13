@@ -654,8 +654,12 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
-        ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
-                   "Unexpected shared memory offset alignment: {}", offset);
+        if (is_gds || is_pair || bit_size != 32 || offset % 256 != 0) {
+            // Fragment LDS replay uses the private scratch slot selected by
+            // the validated 256-byte offset. GDS and other DS forms have a
+            // different address/visibility contract.
+            return LogMissingOpcode(inst);
+        }
         ir.SetVectorReg(GetScratchVgpr(offset), ir.GetVectorReg(data0));
         return;
     }
@@ -711,8 +715,11 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
     if (info.hw_stage == HwStage::Fragment) {
-        ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
-                   "Unexpected shared memory offset alignment: {}", offset);
+        if (is_gds || is_pair || bit_size != 32 || offset % 256 != 0) {
+            // Keep fragment LDS replay restricted to the validated scratch
+            // representation; do not reinterpret GDS or paired transactions.
+            return LogMissingOpcode(inst);
+        }
         ir.SetVectorReg(dst_reg, ir.GetVectorReg(GetScratchVgpr(offset)));
         return;
     }
