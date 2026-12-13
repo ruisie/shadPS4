@@ -2265,7 +2265,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
-    const bool point_size_enabled = out.use_vtx_point_size && point_draw && !tessellated && !geometry;
+    // MISC13 is produced by the final position-exporting stage.  The replay
+    // path already carries this value through TES/GS; only the primitive kind
+    // determines whether point size is meaningful.
+    const bool point_size_enabled = out.use_vtx_point_size && point_draw;
     const bool viewport_indexed = out.use_vtx_viewport_idx;
     // C/C distance exports occupy POS2/POS3 in the virtual export ring. The
     // register bits are part of the ABI as well as the per-component masks;
@@ -3499,7 +3502,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vgt_instance_step_rate_1,
                           {},
                           nullptr,
-                          point_size_enabled,
+                          point_size_enabled && !tessellated && !geometry,
                           viewport_indexed,
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable};
@@ -4362,7 +4365,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           nullptr,
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable,
-                          false,
+                          point_size_enabled,
                           viewport_indexed};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
@@ -4921,7 +4924,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           regs.ls_hs_config.num_patches, nullptr,
                                           regs.vs_output_control.clip_distance_enable,
                                           regs.vs_output_control.cull_distance_enable,
-                                          false, viewport_indexed)
+                                          point_size_enabled, viewport_indexed)
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
