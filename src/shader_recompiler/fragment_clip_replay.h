@@ -12,6 +12,8 @@ namespace Shader::Replay {
 struct ClipVertex {
     std::array<double, 4> position{};
     std::array<double, 3> basis{};
+    std::array<double, 8> clip_distances{};
+    std::array<double, 8> cull_distances{};
 };
 
 enum class ClipDepth : std::uint8_t { ZeroToOne, NegativeOneToOne };
@@ -51,8 +53,10 @@ inline double PlaneDistance(const ClipVertex& v, Word plane, ClipDepth depth) {
         return p[3] - p[1];
     case 4:
         return depth == ClipDepth::ZeroToOne ? p[2] : p[3] + p[2];
-    default:
+    case 5:
         return p[3] - p[2];
+    default:
+        return v.clip_distances[plane - 6];
     }
 }
 
@@ -64,6 +68,10 @@ inline ClipVertex ClipIntersection(const ClipVertex& a, const ClipVertex& b, dou
         v.position[k] = (wa * a.position[k] + wb * b.position[k]) / sum;
     for (Word k = 0; k < 3; ++k)
         v.basis[k] = (wa * a.basis[k] + wb * b.basis[k]) / sum;
+    for (Word k = 0; k < 8; ++k) {
+        v.clip_distances[k] = (wa * a.clip_distances[k] + wb * b.clip_distances[k]) / sum;
+        v.cull_distances[k] = (wa * a.cull_distances[k] + wb * b.cull_distances[k]) / sum;
+    }
     // Put the intersection exactly on the clipping plane. Symmetric edge
     // evaluation avoids a different endpoint when adjacent triangles reverse
     // the direction of the same edge.
@@ -98,6 +106,13 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
         static_cast<unsigned>(options.cull) > 3) {
         return {Status::InvalidInput, {}};
     }
+    const Word clip_mask = original[0].clip_distance_mask & 0xffu;
+    const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
+    for (Word v = 1; v < 3; ++v) {
+        if ((original[v].clip_distance_mask & 0xffu) != clip_mask ||
+            (original[v].cull_distance_mask & ~clip_mask & 0xffu) != cull_mask)
+            return {Status::InvalidInput, {}};
+    }
     std::vector<ClipVertex> polygon(3);
     std::array<double, 3> original_w{};
     for (Word v = 0; v < 3; ++v) {
@@ -111,8 +126,32 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
         }
         original_w[v] = polygon[v].position[3];
         polygon[v].basis[v] = 1.0;
+        for (Word distance = 0; distance < 8; ++distance) {
+            if (clip_mask & (1u << distance)) {
+                polygon[v].clip_distances[distance] =
+                    std::bit_cast<float>(original[v].clip_distances[distance]);
+                if (!std::isfinite(polygon[v].clip_distances[distance]))
+                    return {Status::InvalidInput, {}};
+            }
+            if (cull_mask & (1u << distance)) {
+                polygon[v].cull_distances[distance] =
+                    std::bit_cast<float>(original[v].cull_distances[distance]);
+                if (!std::isfinite(polygon[v].cull_distances[distance]))
+                    return {Status::InvalidInput, {}};
+            }
+        }
     }
-    for (Word plane = 0; plane < 6; ++plane) {
+    for (Word distance = 0; distance < 8; ++distance) {
+        if (!(cull_mask & (1u << distance)))
+            continue;
+        if (std::ranges::all_of(polygon, [distance](const auto& vertex) {
+                return vertex.cull_distances[distance] < 0.0;
+            }))
+            return {Status::Empty, {}};
+    }
+    for (Word plane = 0; plane < 14; ++plane) {
+        if (plane >= 6 && !(clip_mask & (1u << (plane - 6))))
+            continue;
         if (polygon.empty())
             return {Status::Empty, {}};
         std::vector<ClipVertex> next;
@@ -185,6 +224,8 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
     using Status = Fragment::RasterStatus;
     if (provoking >= 3)
         return {Status::InvalidInput, {}};
+    if ((original[0].clip_distance_mask | original[0].cull_distance_mask) & 0xffu)
+        return {Status::UnverifiedTopology, {}};
     std::array<ClipVertex, 3> basis{};
     std::array<Fragment::Vertex, 3> projected{};
     std::array<double, 3> original_w{1.0, 1.0, 1.0};
@@ -256,6 +297,13 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     using Status = Fragment::RasterStatus;
     if (corners < 1 || corners > 2 || provoking >= corners)
         return {Status::InvalidInput, {}};
+    const Word clip_mask = original[0].clip_distance_mask & 0xffu;
+    const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
+    for (Word i = 1; i < corners; ++i) {
+        if ((original[i].clip_distance_mask & 0xffu) != clip_mask ||
+            (original[i].cull_distance_mask & ~clip_mask & 0xffu) != cull_mask)
+            return {Status::InvalidInput, {}};
+    }
     std::array<ClipVertex, 3> cv{};
     std::array<Fragment::Vertex, 3> projected{};
     std::array<double, 3> w{};
@@ -266,6 +314,20 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 return {Status::InvalidInput, {}};
         }
         cv[i].basis[i] = 1.0;
+        for (Word distance = 0; distance < 8; ++distance) {
+            if (clip_mask & (1u << distance)) {
+                cv[i].clip_distances[distance] =
+                    std::bit_cast<float>(original[i].clip_distances[distance]);
+                if (!std::isfinite(cv[i].clip_distances[distance]))
+                    return {Status::InvalidInput, {}};
+            }
+            if (cull_mask & (1u << distance)) {
+                cv[i].cull_distances[distance] =
+                    std::bit_cast<float>(original[i].cull_distances[distance]);
+                if (!std::isfinite(cv[i].cull_distances[distance]))
+                    return {Status::InvalidInput, {}};
+            }
+        }
         const auto& p = cv[i].position;
         if (p[3] <= 0.0)
             return {Status::UnverifiedTopology, {}};
@@ -287,6 +349,22 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             (q.x - Fragment::Subpixel / 2) % Fragment::Subpixel ||
             (q.y - Fragment::Subpixel / 2) % Fragment::Subpixel)
             return {Status::UnverifiedTopology, {}};
+    }
+    for (Word distance = 0; distance < 8; ++distance) {
+        if (cull_mask & (1u << distance) &&
+            std::ranges::all_of(std::span{cv}.first(corners), [distance](const auto& vertex) {
+                return vertex.cull_distances[distance] < 0.0;
+            }))
+            return {Status::Empty, {}};
+        if (!(clip_mask & (1u << distance)))
+            continue;
+        const bool outside = std::ranges::any_of(
+            std::span{cv}.first(corners), [distance](const auto& vertex) {
+                return vertex.clip_distances[distance] < 0.0;
+            });
+        if (outside)
+            return corners == 1 ? ClipResult{Status::Empty, {}}
+                                : ClipResult{Status::UnverifiedTopology, {}};
     }
     const auto a = projected[0].position;
     double point_size = 1.0;

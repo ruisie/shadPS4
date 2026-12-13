@@ -87,6 +87,10 @@ struct VertexOutput {
     Tessellation::PatchIdentity patch;
     std::array<Word, 4> position{};
     std::vector<RawTarget> parameters;
+    std::array<Word, 8> clip_distances{};
+    std::array<Word, 8> cull_distances{};
+    Word clip_distance_mask{};
+    Word cull_distance_mask{};
     Word point_size{};
     bool has_point_size{};
     Word viewport_index{};
@@ -130,6 +134,37 @@ inline std::optional<Word> ReadPointSize(std::span<const Word> state, Word invoc
     if (!misc || !(misc->written & 1u))
         return std::nullopt;
     return misc->values[0];
+}
+
+inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, Word invocation,
+                                Word clip_mask, Word cull_mask, VertexOutput& output,
+                                Word lds_words = 0) {
+    clip_mask &= 0xffu;
+    cull_mask &= 0xffu & ~clip_mask;
+    output.clip_distance_mask = clip_mask;
+    output.cull_distance_mask = cull_mask;
+    for (Word target = 14; target <= 15; ++target) {
+        const Word first = (target - 14) * 4;
+        const Word needed = ((clip_mask | cull_mask) >> first) & 15u;
+        if (!needed)
+            continue;
+        const auto distances = ReadTarget(state, invocations, invocation, target, lds_words);
+        if (!distances || (distances->written & needed) != needed)
+            return false;
+        for (Word component = 0; component < 4; ++component) {
+            const Word index = first + component;
+            if (!(needed & (1u << component)))
+                continue;
+            const Word value = distances->values[component];
+            if (!std::isfinite(std::bit_cast<float>(value)))
+                return false;
+            if (clip_mask & (1u << index))
+                output.clip_distances[index] = value;
+            else
+                output.cull_distances[index] = value;
+        }
+    }
+    return true;
 }
 
 // Collect the output slots in the original admission order. The primitive

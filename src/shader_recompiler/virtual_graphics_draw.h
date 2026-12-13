@@ -1664,6 +1664,8 @@ struct VertexStage {
     const SynchronizedVertexContract* synchronized{};
     bool read_point_size{};
     bool read_viewport_index{};
+    Word clip_distance_mask{};
+    Word cull_distance_mask{};
 };
 enum class FragmentBuiltin {
     Zero,
@@ -3932,6 +3934,9 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
             if (!pos || pos->written != 15)
                 return fail(DrawStatus::ShaderFailed);
             VertexOutput out{inputs[g][lane].identity, pos->values, {}};
+            if (!ReadVertexDistances(result->groups[g], lanes, lane, vs.clip_distance_mask,
+                                     vs.cull_distance_mask, out))
+                return fail(DrawStatus::ShaderFailed);
             if (vs.read_point_size) {
                 const auto point_size = ReadPointSize(result->groups[g], lanes, lane);
                 if (!point_size)
@@ -4021,6 +4026,9 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                 if (!pos || pos->written != 15)
                     return fail(DrawStatus::ShaderFailed);
                 VertexOutput out{inputs[i][lane].identity, pos->values, {}};
+                if (!ReadVertexDistances((*packed)[i], count, lane, vs.clip_distance_mask,
+                                         vs.cull_distance_mask, out))
+                    return fail(DrawStatus::ShaderFailed);
                 if (vs.read_point_size) {
                     const auto point_size = ReadPointSize((*packed)[i], count, lane);
                     if (!point_size)

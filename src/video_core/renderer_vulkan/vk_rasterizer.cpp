@@ -3481,6 +3481,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     const auto vertex_user =
         std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs);
+    if (geometry && (regs.vs_output_control.clip_distance_enable ||
+                     regs.vs_output_control.cull_distance_enable))
+        return false;
     R::VertexStage vertex{vs.code,
                           vertex_user,
                           geometry ? std::span<const u32>{es_parameters}
@@ -3491,7 +3494,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           {},
                           nullptr,
                           point_size_enabled,
-                          viewport_indexed};
+                          viewport_indexed,
+                          geometry ? 0u : regs.vs_output_control.clip_distance_enable,
+                          geometry ? 0u : regs.vs_output_control.cull_distance_enable};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
