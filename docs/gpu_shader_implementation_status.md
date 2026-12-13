@@ -72,6 +72,15 @@ gates listed below.
 | Draw and dispatch selection | `vk_rasterizer.cpp`, `vk_pipeline_cache.cpp` | Extend exact native and virtual plan selection. Indirect tessellation and geometry replay can batch records with zero base offsets. Virtual graphics is selected automatically for subgroup-size mismatch, vertex viewport-index replay, or explicit pipeline rejection; the environment variable remains available to opt in on other hosts. |
 | Build, hardware and performance | [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47501037477), [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47501037448) | Compare on GTX 1660 Ti and a Wave64 GPU, compare against PS4 captures, replay in-game PM4 command streams, run game regression and measure performance. |
 
+The remaining blank native entries in the opcode ledger are intentional fallback gates, not
+unhandled ordinary arithmetic: dynamic SGPR/REGRD and MOVREL/FED debug-register access,
+debug-conditional branches and `S_SETHALT` require guest wave state; `V_TRIG_PREOP_F64` needs
+the software π-table kernel; `DS_ORDERED_COUNT` and conditional 64-bit exchanges require GDS
+or a 64-bit compare/exchange contract that Vulkan shared memory does not provide; and the
+privileged `V_MOV_FED_B32`/RFE forms are rejected. Their virtual/compiler paths or explicit
+unsupported results remain the source of truth. This keeps the native path from silently
+substituting a host operation with different Wave64 semantics.
+
 The coverage and pass/fail records apply to the listed revisions. Virtual graphics tests exercise the software Vulkan implementation. Real GPU execution and guest topology remain separate validation requirements.
 
 ## Integer conversion extension (2026-12-05)
