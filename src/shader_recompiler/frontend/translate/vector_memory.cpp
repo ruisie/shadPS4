@@ -583,7 +583,7 @@ void Translator::IMAGE_PACKED(bool store, bool mip, bool sign, const GcnInst& in
     // As with virtual replay, reject status-return and unusual coherence
     // forms until their packed-result register ABI is established.
     if (!mask || mimg.r128 || mimg.tfe || mimg.lwe || mimg.glc || mimg.slc ||
-        inst.src[0].code > 252 || inst.src[2].code * 4 > 120 ||
+        inst.src[0].code > 252 || inst.src[2].code * 4 > 248u ||
         inst.dst[0].code + std::popcount(mask) > 256) {
         info.translation_failed = true;
         info.requires_virtual_execution = true;
