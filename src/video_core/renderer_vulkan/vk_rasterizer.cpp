@@ -283,6 +283,18 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
+    const bool nonstandard_restart =
+        is_indexed && (regs.enable_primitive_restart & 1) &&
+        regs.primitive_restart_index != 0xFFFF && regs.primitive_restart_index != 0xFFFFFFFF;
+    if (nonstandard_restart) {
+        // Vulkan's fixed-index primitive-restart path cannot represent an
+        // arbitrary guest restart value. The virtual assembler already
+        // removes the marker before building strips, fans, and adjacency
+        // primitives, so do not let the native path reinterpret it as a
+        // vertex index (or hit the native assertion below).
+        TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
+        return;
+    }
     const bool point_sprites = UsesPointSprites(regs);
     if (regs.vs_output_control.use_vtx_viewport_idx &&
         TryVirtualGraphics(is_indexed, index_offset, nullptr, true)) {
@@ -360,6 +372,18 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                                            max_count, vertex_sgpr_offset, instance_sgpr_offset};
         return TryVirtualGraphics(is_indexed, 0, &indirect, force_virtual);
     };
+    const auto& regs = liverpool->regs;
+    const bool nonstandard_restart =
+        is_indexed && (regs.enable_primitive_restart & 1) &&
+        regs.primitive_restart_index != 0xFFFF && regs.primitive_restart_index != 0xFFFFFFFF;
+    if (nonstandard_restart) {
+        // Indirect draws use the same guest index stream and the same
+        // virtual restart handling as direct draws. Keep the native Vulkan
+        // path out of this case because its fixed restart value is not the
+        // guest register value.
+        try_virtual(true);
+        return;
+    }
     const bool point_sprites = UsesPointSprites(liverpool->regs);
     if (liverpool->regs.vs_output_control.use_vtx_viewport_idx && try_virtual(true)) {
         return;
@@ -7163,7 +7187,9 @@ void Rasterizer::Resolve() {
     }
     const auto& source = regs.color_buffers[0];
     const auto& destination = regs.color_buffers[1];
-    if (destination.NumSamples() != 1 || source.GetDataFmt() != destination.GetDataFmt() ||
+    if (source.NumSamples() <= 1 || destination.NumSamples() != 1 ||
+        source.Address() == destination.Address() ||
+        source.GetDataFmt() != destination.GetDataFmt() ||
         source.GetNumberFmt() != destination.GetNumberFmt()) {
         LOG_WARNING(Render_Vulkan, "Ignoring resolve with incompatible color-buffer formats");
         return;
