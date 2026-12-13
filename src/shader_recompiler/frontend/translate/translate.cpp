@@ -1324,6 +1324,10 @@ void Translator::TranslateInstruction(const GcnInst& inst) {
         EmitVectorAlu(inst);
         break;
     case InstCategory::DebugProfile:
+        // Debug/profiling instructions have guest-visible effects that are
+        // not part of the native SSA ABI. Treating them as a no-op can make a
+        // shader appear translated while silently changing its state.
+        LogMissingOpcode(inst);
         break;
     default:
         UNREACHABLE();
