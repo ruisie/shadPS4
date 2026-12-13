@@ -49,6 +49,31 @@ static u32 MaskFromExportFormat(u8 mask, AmdGpu::ShaderExportFormat export_forma
     }
 }
 
+static bool IsCompressedExportFormat(AmdGpu::ShaderExportFormat export_format) {
+    switch (export_format) {
+    case AmdGpu::ShaderExportFormat::ABGR_FP16:
+    case AmdGpu::ShaderExportFormat::ABGR_UNORM16:
+    case AmdGpu::ShaderExportFormat::ABGR_SNORM16:
+    case AmdGpu::ShaderExportFormat::ABGR_UINT16:
+    case AmdGpu::ShaderExportFormat::ABGR_SINT16:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool IsUncompressedExportFormat(AmdGpu::ShaderExportFormat export_format) {
+    switch (export_format) {
+    case AmdGpu::ShaderExportFormat::R_32:
+    case AmdGpu::ShaderExportFormat::GR_32:
+    case AmdGpu::ShaderExportFormat::AR_32:
+    case AmdGpu::ShaderExportFormat::ABGR_32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 IR::U32 Translator::AlphaToMaskLevel(const IR::F32& alpha) {
     const u32 max_level = 8u << runtime_info.hw.fs.alpha_to_mask_num_samples;
     const IR::U32 scaled{
@@ -145,6 +170,13 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
         // No export
         return;
     }
+    if ((exp.compr && !IsCompressedExportFormat(export_format)) ||
+        (!exp.compr && !IsUncompressedExportFormat(export_format))) {
+        // The export packet and the render-target format select different
+        // packing domains. Do not call a format helper with a mismatched
+        // domain and turn malformed state into an assertion.
+        return LogMissingOpcode(inst);
+    }
 
     std::array<IR::F32, 4> components{};
     if (exp.compr) {
@@ -210,6 +242,12 @@ void Translator::ExportDepth(const GcnInst& inst) {
     if (exp.en == 0) {
         // No export
         return;
+    }
+
+    const auto export_format = runtime_info.hw.fs.z_export_format;
+    if ((exp.compr && !IsCompressedExportFormat(export_format)) ||
+        (!exp.compr && !IsUncompressedExportFormat(export_format))) {
+        return LogMissingOpcode(inst);
     }
 
     std::array<IR::F32, 4> components{};
