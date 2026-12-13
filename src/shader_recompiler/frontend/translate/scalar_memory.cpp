@@ -45,6 +45,11 @@ void Translator::EmitScalarMemory(const GcnInst& inst) {
 void Translator::S_LOAD_DWORD(int num_dwords, const GcnInst& inst) {
     const auto& smrd = inst.control.smrd;
     const IR::ScalarReg sbase{inst.src[0].code * 2};
+    if (inst.src[0].code * 2 > ScalarGPRMax - 1 ||
+        inst.dst[0].code > ScalarGPRMax + 1 - u32(num_dwords) ||
+        (!smrd.imm && smrd.offset > ScalarGPRMax)) {
+        return LogMissingOpcode(inst);
+    }
     const IR::U32 dword_offset = [&] -> IR::U32 {
         if (smrd.imm) {
             return ir.Imm32(smrd.offset);
@@ -66,6 +71,11 @@ void Translator::S_LOAD_DWORD(int num_dwords, const GcnInst& inst) {
 void Translator::S_BUFFER_LOAD_DWORD(int num_dwords, const GcnInst& inst) {
     const auto& smrd = inst.control.smrd;
     const IR::ScalarReg sbase{inst.src[0].code * 2};
+    if (inst.src[0].code * 2 > ScalarGPRMax - 3 ||
+        inst.dst[0].code > ScalarGPRMax + 1 - u32(num_dwords) ||
+        (!smrd.imm && smrd.offset > ScalarGPRMax)) {
+        return LogMissingOpcode(inst);
+    }
     const IR::U32 dword_offset = [&] -> IR::U32 {
         if (smrd.imm) {
             return ir.Imm32(smrd.offset);
