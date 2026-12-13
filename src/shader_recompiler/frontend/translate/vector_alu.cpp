@@ -20,6 +20,104 @@ static std::pair<u32, u32> SdwaField(SdwaSelector selection) {
     return {32, 0};
 }
 
+static bool NativeFp32ArithmeticSupported(const Profile& profile,
+                                          const RuntimeInfo& runtime_info) {
+    if (profile.fast_shader_math) {
+        return true;
+    }
+
+    const auto denorm_mode = runtime_info.props.fp_denorm_mode32;
+    const bool denorm_supported = [&] {
+        switch (denorm_mode) {
+        case AmdGpu::FpDenormMode::InOutFlush:
+            return profile.support_fp32_denorm_flush;
+        case AmdGpu::FpDenormMode::InOutAllow:
+            return profile.support_fp32_denorm_preserve;
+        case AmdGpu::FpDenormMode::InAllowOutFlush:
+        case AmdGpu::FpDenormMode::InFlushOutAllow:
+            return false;
+        }
+        return false;
+    }();
+    if (!denorm_supported) {
+        return false;
+    }
+
+    const auto round_mode = runtime_info.props.fp_round_mode32;
+    if (round_mode != AmdGpu::FpRoundMode::NearestEven &&
+        (round_mode != AmdGpu::FpRoundMode::ToZero || !profile.support_fp32_round_to_zero)) {
+        return false;
+    }
+
+    return profile.support_fp32_signed_zero_inf_nan_preserve;
+}
+
+static bool IsNativeFp32Arithmetic(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_ADD_F32:
+    case Opcode::V_SUB_F32:
+    case Opcode::V_SUBREV_F32:
+    case Opcode::V_MAC_LEGACY_F32:
+    case Opcode::V_MUL_LEGACY_F32:
+    case Opcode::V_MUL_F32:
+    case Opcode::V_MIN_LEGACY_F32:
+    case Opcode::V_MAX_LEGACY_F32:
+    case Opcode::V_MIN_F32:
+    case Opcode::V_MAX_F32:
+    case Opcode::V_MAC_F32:
+    case Opcode::V_MADMK_F32:
+    case Opcode::V_MADAK_F32:
+    case Opcode::V_LDEXP_F32:
+    case Opcode::V_CVT_F32_I32:
+    case Opcode::V_CVT_F32_U32:
+    case Opcode::V_CVT_U32_F32:
+    case Opcode::V_CVT_I32_F32:
+    case Opcode::V_CVT_FLR_I32_F32:
+    case Opcode::V_CVT_RPI_I32_F32:
+    case Opcode::V_CVT_OFF_F32_I4:
+    case Opcode::V_CVT_F32_UBYTE0:
+    case Opcode::V_CVT_F32_UBYTE1:
+    case Opcode::V_CVT_F32_UBYTE2:
+    case Opcode::V_CVT_F32_UBYTE3:
+    case Opcode::V_FRACT_F32:
+    case Opcode::V_TRUNC_F32:
+    case Opcode::V_CEIL_F32:
+    case Opcode::V_RNDNE_F32:
+    case Opcode::V_FLOOR_F32:
+    case Opcode::V_EXP_F32:
+    case Opcode::V_EXP_LEGACY_F32:
+    case Opcode::V_LOG_CLAMP_F32:
+    case Opcode::V_LOG_F32:
+    case Opcode::V_LOG_LEGACY_F32:
+    case Opcode::V_RCP_F32:
+    case Opcode::V_RCP_LEGACY_F32:
+    case Opcode::V_RCP_IFLAG_F32:
+    case Opcode::V_RCP_CLAMP_F32:
+    case Opcode::V_RSQ_CLAMP_F32:
+    case Opcode::V_RSQ_LEGACY_F32:
+    case Opcode::V_RSQ_F32:
+    case Opcode::V_SQRT_F32:
+    case Opcode::V_SIN_F32:
+    case Opcode::V_COS_F32:
+    case Opcode::V_FREXP_EXP_I32_F32:
+    case Opcode::V_FREXP_MANT_F32:
+    case Opcode::V_MAD_LEGACY_F32:
+    case Opcode::V_MAD_F32:
+    case Opcode::V_CUBEID_F32:
+    case Opcode::V_CUBESC_F32:
+    case Opcode::V_CUBETC_F32:
+    case Opcode::V_CUBEMA_F32:
+    case Opcode::V_FMA_F32:
+    case Opcode::V_MULLIT_F32:
+    case Opcode::V_MIN3_F32:
+    case Opcode::V_MAX3_F32:
+    case Opcode::V_MED3_F32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool NativeFp16ArithmeticSupported(const Profile& profile,
                                           const RuntimeInfo& runtime_info) {
     if (!profile.support_float16) {
@@ -331,6 +429,14 @@ bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
 }
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
+    if (IsNativeFp32Arithmetic(inst.opcode) &&
+        !NativeFp32ArithmeticSupported(profile, runtime_info)) {
+        return LogMissingOpcode(inst);
+    }
+    if (const auto cmp = DecodeFloatCompare(inst.opcode);
+        cmp && !cmp->wide && !NativeFp32ArithmeticSupported(profile, runtime_info)) {
+        return LogMissingOpcode(inst);
+    }
     if ((IsNativeFp16Arithmetic(inst.opcode) || DecodeFloat16Compare(inst.opcode)) &&
         !NativeFp16ArithmeticSupported(profile, runtime_info)) {
         return LogMissingOpcode(inst);
