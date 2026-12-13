@@ -9,6 +9,11 @@ namespace Shader::Gcn {
 void Translator::EmitFlowControl(const GcnInst& inst) {
     switch (inst.opcode) {
     case Opcode::S_BARRIER:
+        // OpControlBarrier is valid for compute and tessellation-control
+        // entry points.  A GCN barrier in a graphics stage with no matching
+        // Vulkan execution scope cannot be represented by the native ABI.
+        if (info.hw_stage != HwStage::Compute && info.hw_stage != HwStage::Local)
+            return LogMissingOpcode(inst);
         return S_BARRIER();
     case Opcode::DS_GWS_BARRIER:
         // A cross-workgroup rendezvous is not a Vulkan workgroup barrier.
