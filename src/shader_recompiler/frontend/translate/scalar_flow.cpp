@@ -12,7 +12,7 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // OpControlBarrier is valid for compute and tessellation-control
         // entry points.  A GCN barrier in a graphics stage with no matching
         // Vulkan execution scope cannot be represented by the native ABI.
-        if (info.hw_stage != HwStage::Compute && info.hw_stage != HwStage::Local)
+        if (info.hw_stage != HwStage::Compute && info.hw_stage != HwStage::Hull)
             return LogMissingOpcode(inst);
         return S_BARRIER();
     case Opcode::DS_GWS_BARRIER:
