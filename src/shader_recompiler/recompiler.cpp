@@ -370,6 +370,22 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         return program;
     }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
+    if (info.uses_buffer_int64_atomics && !profile.supports_buffer_int64_atomics) {
+        LOG_ERROR(Render_Recompiler,
+                  "{} shader {:#x} requires unsupported 64-bit buffer atomics",
+                  info.hw_stage, info.pgm_hash);
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return program;
+    }
+    if (info.uses_shared_int64_atomics && !profile.supports_shared_int64_atomics) {
+        LOG_ERROR(Render_Recompiler,
+                  "{} shader {:#x} requires unsupported 64-bit shared atomics",
+                  info.hw_stage, info.pgm_hash);
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return program;
+    }
     if (info.uses_fp64 && !profile.support_float64) {
         LOG_ERROR(Render_Recompiler, "{} shader {:#x} requires native binary64 support",
                   info.hw_stage, info.pgm_hash);
