@@ -1160,6 +1160,7 @@ void Translator::ValidateLdsAccesses(std::span<IR::Block* const> blocks) {
                   "Cannot prove LDS access in shader {:#x} at PC {:#x}: opcode {}", info.pgm_hash,
                   access.pc, u32(access.opcode));
         info.translation_failed = true;
+        info.requires_virtual_execution = true;
     };
     const auto* entry = blocks.front();
     if (!entry->ImmPredecessors().empty() ||

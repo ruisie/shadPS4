@@ -474,6 +474,7 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
             LOG_ERROR(Render_Recompiler, "Unsupported 64-bit buffer atomic operands at PC {}",
                       pc);
             info.translation_failed = true;
+            info.requires_virtual_execution = true;
             return;
         }
     }

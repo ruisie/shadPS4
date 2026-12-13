@@ -97,6 +97,7 @@ void Translator::EmitPrologue(IR::Block* first_block) {
             LOG_ERROR(Render_Recompiler, "{} shader {:#x}: invalid indirect base SGPR offsets",
                       info.hw_stage, info.pgm_hash);
             info.translation_failed = true;
+            info.requires_virtual_execution = true;
             return;
         }
         if (base_vertex_sgpr) {
@@ -119,6 +120,7 @@ void Translator::EmitPrologue(IR::Block* first_block) {
             LOG_ERROR(Render_Recompiler, "{} shader {:#x}: indirect base SGPR conflicts with fetch shader",
                       info.hw_stage, info.pgm_hash);
             info.translation_failed = true;
+            info.requires_virtual_execution = true;
             return;
         }
 
