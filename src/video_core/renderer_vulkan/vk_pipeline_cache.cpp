@@ -483,6 +483,14 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     default:
         break;
     }
+    // Fixed-function user clip planes are evaluated after the final position
+    // export. Native Vulkan lowering cannot safely combine them with a shader
+    // that also owns guest ClipDistance exports, so route the complete draw to
+    // the virtual rasterizer, which evaluates both plane sets together.
+    if (regs.clipper_control.user_clip_plane_enable) {
+        requires_virtual_execution = true;
+        return false;
+    }
     auto& key = graphics_key;
 
     const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
