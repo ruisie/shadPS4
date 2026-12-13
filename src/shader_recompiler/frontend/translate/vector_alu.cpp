@@ -502,10 +502,15 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         SetDst(inst.dst[0], ir.ConvertFToU(32, src));
         return;
     }
-    case Opcode::V_SQRT_F64:
-        // The native IR has no correctly-rounded F64 sqrt. x*rsqrt(x) also
-        // mishandles negative infinity and is not an admissible substitute.
-        return LogMissingOpcode(inst);
+    case Opcode::V_SQRT_F64: {
+        if (!profile.support_float64) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
+        }
+        const IR::F64 src{GetSrc64<IR::F64>(inst.src[0])};
+        SetDst64(inst.dst[0], ir.FPSqrt(src));
+        return;
+    }
     case Opcode::V_CVT_F32_I32:
         return V_CVT_F32_I32(inst);
     case Opcode::V_CVT_F32_U32:
