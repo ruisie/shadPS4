@@ -461,6 +461,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MAX_F16(inst);
     case Opcode::V_MIN_F16:
         return V_MIN_F16(inst);
+    case Opcode::V_RCP_F16: {
+        const auto src = GetSrc16<IR::F32>(inst.src[0]);
+        SetDst16(inst.dst[0], ir.FPRecip(src));
+        return;
+    }
+    case Opcode::V_SQRT_F16: {
+        const auto src = GetSrc16<IR::F32>(inst.src[0]);
+        SetDst16(inst.dst[0], ir.FPSqrt(src));
+        return;
+    }
 
         // VOP1
     case Opcode::V_MOV_B32:
@@ -473,6 +483,11 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CVT_F64_I32(inst);
     case Opcode::V_CVT_F64_U32:
         return V_CVT_F64_U32(inst);
+    case Opcode::V_CVT_U32_F64: {
+        const IR::F64 src{GetSrc64<IR::F64>(inst.src[0])};
+        SetDst(inst.dst[0], ir.ConvertFToU(32, src));
+        return;
+    }
     case Opcode::V_CVT_F32_I32:
         return V_CVT_F32_I32(inst);
     case Opcode::V_CVT_F32_U32:
