@@ -1062,9 +1062,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   (packed_address ? LdsSource2AddressOffset : 0u)};
             break;
         }
+        case Opcode::DS_ORDERED_COUNT:
+            // DS_ORDERED_COUNT updates one of four dedicated GDS packers and
+            // uses offset bits for packer selection and release. It is not the
+            // wave-popcount counter used by DS_APPEND/DS_CONSUME.
+            return bad();
         case Opcode::DS_APPEND:
-        case Opcode::DS_CONSUME:
-        case Opcode::DS_ORDERED_COUNT: {
+        case Opcode::DS_CONSUME: {
             // The PS4 GDS form uses M0.base plus the 16-bit byte offset.
             // Do not assume the LDS variant has identical M0 addressing.
             if (!inst.control.ds.gds || !Vector(dst))
