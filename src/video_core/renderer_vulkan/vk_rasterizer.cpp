@@ -283,6 +283,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
+    if (is_indexed && !ValidateNativeIndexBuffer(index_offset, regs.num_indices)) {
+        // A null or truncated native index buffer changes invalid guest reads
+        // into arbitrary zero/short draws. The virtual assembler is the only
+        // path that can apply the guest index and restart rules here.
+        TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
+        return;
+    }
     const bool nonstandard_restart =
         is_indexed && (regs.enable_primitive_restart & 1) &&
         regs.primitive_restart_index != 0xFFFF && regs.primitive_restart_index != 0xFFFFFFFF;
@@ -378,6 +385,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return TryVirtualGraphics(is_indexed, 0, &indirect, force_virtual);
     };
     const auto& regs = liverpool->regs;
+    if (is_indexed && !ValidateNativeIndexBuffer(0, regs.max_index_size)) {
+        try_virtual(true);
+        return;
+    }
     const bool nonstandard_restart =
         is_indexed && (regs.enable_primitive_restart & 1) &&
         regs.primitive_restart_index != 0xFFFF && regs.primitive_restart_index != 0xFFFFFFFF;
@@ -6524,6 +6535,37 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         cmdbuf.bindVertexBuffers2(0, num_buffers, host_buffers.data(), host_offsets.data(),
                                   host_sizes.data(), host_strides.data());
     }
+}
+
+bool Rasterizer::ValidateNativeIndexBuffer(u32 index_offset, u32 num_indices) {
+    const auto& regs = liverpool->regs;
+    const auto type = regs.index_buffer_type.index_type;
+    if (type != AmdGpu::IndexType::Index16 && type != AmdGpu::IndexType::Index32) {
+        return false;
+    }
+    if (regs.index_buffer_type.swap_mode != AmdGpu::IndexSwapMode::None ||
+        num_indices > regs.max_index_size) {
+        return false;
+    }
+
+    const u64 index_size = type == AmdGpu::IndexType::Index16 ? sizeof(u16) : sizeof(u32);
+    const VAddr base_address = regs.index_base_address.Address<VAddr>();
+    if (!num_indices) {
+        return true;
+    }
+    if (!base_address || base_address % index_size) {
+        return false;
+    }
+    const u64 index_offset_bytes = u64{index_offset} * index_size;
+    const u64 index_bytes = u64{num_indices} * index_size;
+    if (index_offset_bytes > std::numeric_limits<VAddr>::max() - base_address) {
+        return false;
+    }
+    const VAddr index_address = base_address + index_offset_bytes;
+    if (index_bytes > std::numeric_limits<VAddr>::max() - index_address) {
+        return false;
+    }
+    return MappedSize(index_address, index_bytes) >= index_bytes;
 }
 
 void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
