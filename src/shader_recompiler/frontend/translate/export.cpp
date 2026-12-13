@@ -271,7 +271,12 @@ void Translator::EmitExport(const GcnInst& inst) {
         return ExportDepth(inst);
     }
 
-    ASSERT_MSG(!inst.control.exp.compr, "Compressed exports only supported for render targets");
+    if (inst.control.exp.compr) {
+        // Compressed export encoding is only defined for color/depth targets
+        // in the native export ABI. Do not turn an invalid or unsupported
+        // compressed parameter export into a translator assertion.
+        return LogMissingOpcode(inst);
+    }
 
     const bool tess_emulated_primitive =
         info.sw_stage == SwStage::Vertex && runtime_info.sw.vs.tess_emulated_primitive;
