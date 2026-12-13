@@ -50,6 +50,7 @@ Updated 2026-12-13 on `refactor/gpu-shader-architecture`.
 
 | Replay clip/cull distances through all triangle stages | `7389dba7`, `4a8ed92d`, `ed288a18`, `baa623c2` | Direct VS, TES, and GS replay now carry POS2/POS3 masks and values through clipping, culling, geometry rings, and final rasterization. Missing geometry distance exports are rejected; no distance is silently treated as zero. |
 | Clip line primitives against guest distance planes | `b5d65564` | Homogeneous line clipping preserves endpoint basis and distance interpolation. Points outside are discarded; screen rectangles and unresolved partial contracts remain explicit unsupported results. |
+| Replay viewport index through tessellation and geometry | `2cfcfc22` | Final-stage POS1.w exports are captured from TES/GS output, carried through geometry input/output rings, and selected as a primitive viewport. Mixed or undefined indices remain rejected. Point-size replay remains limited to direct point draws because the current tessellation/geometry replay emits triangles. |
 | Record native FP64 square root in IR ledgers | `f25e54b3` | Added the FPSqrt64 operation to both ledgers; the opcode audit now passes with 459/459 IR declarations. |
 
 The zero-bit tests cover scalar execution with empty EXEC, SCC updates for counts, preservation for scans and reversal, an all-ones input, bit 63, and a destination aliased to a source register pair.
