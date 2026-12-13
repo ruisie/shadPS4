@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include <optional>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -548,16 +549,17 @@ static std::pair<IR::Value, bool> IsMbcntWithExec(IR::Value value, IR::U1 exec) 
     return std::make_pair(inst->Arg(1), is_hi);
 }
 
-static IR::Use FindUniqueUser(IR::Inst* inst, auto&& pred) {
+static std::optional<IR::Use> FindUniqueUser(IR::Inst* inst, auto&& pred) {
     IR::Use picked{};
     for (auto& use : inst->Uses()) {
         if (pred(use.user)) {
-            ASSERT(!picked.user);
+            if (picked.user) {
+                return std::nullopt;
+            }
             picked = use;
         }
     }
-    ASSERT(picked.user);
-    return picked;
+    return picked.user ? std::optional{picked} : std::nullopt;
 }
 
 static void RemoveAppendBufferLaneOffset(IR::Inst& vx) {
@@ -591,16 +593,21 @@ static void RemoveAppendBufferLaneOffset(IR::Inst& vx) {
         const auto& [user, operand] = use;
         if (user->GetOpcode() == IR::Opcode::MaskedBitCount32) {
             // First pattern
-            ASSERT(vx.GetOpcode() == IR::Opcode::DataAppend);
+            if (vx.GetOpcode() != IR::Opcode::DataAppend)
+                continue;
             IR::Inst* vy = user;
             auto [vx_2, is_hi_1] = IsMbcntWithExec(IR::Value{vy}, exec);
-            ASSERT(!vx_2.IsEmpty() && vx_2 == IR::Value{&vx});
-            const auto [idx, operand] = FindUniqueUser(vy, [](const IR::Inst* inst) {
+            if (vx_2.IsEmpty() || vx_2 != IR::Value{&vx})
+                continue;
+            const auto idx_use = FindUniqueUser(vy, [](const IR::Inst* inst) {
                 return inst->GetOpcode() == IR::Opcode::MaskedBitCount32;
             });
+            if (!idx_use)
+                continue;
+            const auto idx = idx_use->user;
             auto [vy_2, is_hi_2] = IsMbcntWithExec(IR::Value{idx}, exec);
-            ASSERT(!vy_2.IsEmpty() && vy_2 == IR::Value{vy});
-            ASSERT(is_hi_1 != is_hi_2);
+            if (vy_2.IsEmpty() || vy_2 != IR::Value{vy} || is_hi_1 == is_hi_2)
+                continue;
             idx->ReplaceUsesWithAndRemove(IR::Value{&vx});
             continue;
         }
@@ -609,22 +616,28 @@ static void RemoveAppendBufferLaneOffset(IR::Inst& vx) {
         }
         const auto other = user->Arg(1 - operand);
         if (other.IsImmediate()) {
-            ASSERT_MSG(other.U32() == 1u || other.U32() == std::numeric_limits<u32>::max() &&
-                                                vx.GetOpcode() == IR::Opcode::DataConsume,
-                       "Unexpected constant offset {} to DataConsume result", other.U32());
-            use = FindUniqueUser(user, [](const IR::Inst* inst) {
+            if (other.U32() != 1u &&
+                (other.U32() != std::numeric_limits<u32>::max() ||
+                 vx.GetOpcode() != IR::Opcode::DataConsume))
+                continue;
+            const auto next_use = FindUniqueUser(user, [](const IR::Inst* inst) {
                 return inst->GetOpcode() == IR::Opcode::IAdd32 ||
                        inst->GetOpcode() == IR::Opcode::ISub32;
             });
+            if (!next_use)
+                continue;
+            use = *next_use;
         }
 
         // Other patterns
         auto vz = user->Arg(1 - operand);
         auto [vy, is_hi_1] = IsMbcntWithExec(vz, exec);
-        ASSERT(!vy.IsEmpty() && !vy.IsImmediate());
+        if (vy.IsEmpty() || vy.IsImmediate())
+            continue;
         auto [zero_const, is_hi_2] = IsMbcntWithExec(vy, exec);
-        ASSERT(!zero_const.IsEmpty() && zero_const.IsImmediate() && zero_const.U32() == 0u);
-        ASSERT(is_hi_1 != is_hi_2);
+        if (zero_const.IsEmpty() || !zero_const.IsImmediate() || zero_const.U32() != 0u ||
+            is_hi_1 == is_hi_2)
+            continue;
         user->SetArg(1 - operand, IR::Value{u32{0u}});
     }
 }

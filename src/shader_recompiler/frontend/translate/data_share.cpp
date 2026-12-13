@@ -65,6 +65,16 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return;
     case Opcode::DS_SWIZZLE_B32:
         return DS_SWIZZLE_B32(inst);
+    case Opcode::DS_APPEND:
+    case Opcode::DS_CONSUME:
+        if (!inst.control.ds.gds || inst.dst[0].field != OperandField::VectorGPR ||
+            inst.dst[0].code >= runtime_info.props.num_allocated_vgprs) {
+            // The native patcher lowers these operations to the GDS counter
+            // buffer ABI.  LDS forms and non-vector destinations have no
+            // equivalent in that ABI.
+            return LogMissingOpcode(inst);
+        }
+        return inst.opcode == Opcode::DS_APPEND ? DS_APPEND(inst) : DS_CONSUME(inst);
     default:
         break;
     }
@@ -303,10 +313,6 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(32, false, true, true, inst);
     case Opcode::DS_READ_U16:
         return DS_READ(16, false, false, false, inst);
-    case Opcode::DS_CONSUME:
-        return DS_CONSUME(inst);
-    case Opcode::DS_APPEND:
-        return DS_APPEND(inst);
     case Opcode::DS_WRITE_B16:
         return DS_WRITE(16, false, false, false, inst);
     case Opcode::DS_WRITE_B64:
