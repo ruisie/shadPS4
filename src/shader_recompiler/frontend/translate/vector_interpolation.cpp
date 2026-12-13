@@ -29,6 +29,21 @@ static Interpolation GetInterpolation(IR::Attribute attribute) {
     }
 }
 
+static bool IsBarycentricAttribute(IR::Attribute attribute) {
+    switch (attribute) {
+    case IR::Attribute::BaryCoordNoPersp:
+    case IR::Attribute::BaryCoordNoPerspCentroid:
+    case IR::Attribute::BaryCoordNoPerspSample:
+    case IR::Attribute::BaryCoordSmooth:
+    case IR::Attribute::BaryCoordSmoothCentroid:
+    case IR::Attribute::BaryCoordSmoothSample:
+    case IR::Attribute::BaryCoordPullModel:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void Translator::EmitVectorInterpolation(const GcnInst& inst) {
     switch (inst.opcode) {
         // VINTRP
@@ -46,10 +61,13 @@ void Translator::EmitVectorInterpolation(const GcnInst& inst) {
 // VINTRP
 
 void Translator::V_INTERP_P1_F32(const GcnInst& inst) {
+    const u32 attr_index = inst.control.vintrp.attr;
+    if (attr_index >= runtime_info.hw.fs.inputs.size()) {
+        return LogMissingOpcode(inst);
+    }
     if (!profile.needs_manual_interpolation) {
         return;
     }
-    const u32 attr_index = inst.control.vintrp.attr;
     const auto& attr = runtime_info.hw.fs.inputs[attr_index];
     if (attr.IsDefault()) {
         return;
@@ -65,6 +83,9 @@ void Translator::V_INTERP_P1_F32(const GcnInst& inst) {
 
 void Translator::V_INTERP_P2_F32(const GcnInst& inst) {
     const u32 attr_index = inst.control.vintrp.attr;
+    if (attr_index >= runtime_info.hw.fs.inputs.size()) {
+        return LogMissingOpcode(inst);
+    }
     const IR::Attribute attrib = IR::Attribute::Param0 + attr_index;
     const auto& attr = runtime_info.hw.fs.inputs[attr_index];
     auto& interp = info.fs_interpolation[attr_index];
@@ -73,8 +94,14 @@ void Translator::V_INTERP_P2_F32(const GcnInst& inst) {
         SetDst(inst.dst[0], ir.Imm32(value));
         return;
     }
-    ASSERT(!attr.is_flat);
+    if (attr.is_flat) {
+        return LogMissingOpcode(inst);
+    }
     if (!profile.needs_manual_interpolation) {
+        if (inst.src[0].code >= MaxInterpVgpr ||
+            !IsBarycentricAttribute(vgpr_to_interp[inst.src[0].code])) {
+            return LogMissingOpcode(inst);
+        }
         interp = GetInterpolation(vgpr_to_interp[inst.src[0].code]);
         SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
         return;
@@ -90,11 +117,16 @@ void Translator::V_INTERP_P2_F32(const GcnInst& inst) {
 
 void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
     const u32 attr_index = inst.control.vintrp.attr;
+    if (attr_index >= runtime_info.hw.fs.inputs.size()) {
+        return LogMissingOpcode(inst);
+    }
     const IR::Attribute attrib = IR::Attribute::Param0 + attr_index;
     const auto& attr = runtime_info.hw.fs.inputs[attr_index];
     auto& interp = info.fs_interpolation[attr_index];
     const u32 src_select = inst.src[0].code;
-    ASSERT_MSG(src_select < 3, "Invalid V_INTERP_MOV_F32 selector {}", src_select);
+    if (src_select >= 3) {
+        return LogMissingOpcode(inst);
+    }
     if (attr.IsDefault()) {
         const float value = src_select == 2
                                 ? attr.DecodeDefault(attr.default_value, inst.control.vintrp.chan)
@@ -102,9 +134,11 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
         SetDst(inst.dst[0], ir.Imm32(value));
         return;
     }
-    ASSERT(attr.is_flat || src_select == 2 ||
-           profile.supports_amd_shader_explicit_vertex_parameter ||
-           profile.supports_fragment_shader_barycentric);
+    if (!attr.is_flat && src_select != 2 &&
+        !profile.supports_amd_shader_explicit_vertex_parameter &&
+        !profile.supports_fragment_shader_barycentric) {
+        return LogMissingOpcode(inst);
+    }
     if (profile.supports_amd_shader_explicit_vertex_parameter ||
         profile.supports_fragment_shader_barycentric) {
         // VSRC 0=P10, 1=P20, 2=P0
