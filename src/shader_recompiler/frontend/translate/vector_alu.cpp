@@ -450,10 +450,50 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         SetDst16(inst.dst[0], ir.FPLdexp(src0, src1));
         return;
     }
-    case Opcode::V_CVT_PKACCUM_U8_F32:
-        // The conversion uses the guest FP rounding mode, which native SSA
-        // cannot carry through this packed-byte update.
-        return LogMissingOpcode(inst);
+    case Opcode::V_CVT_PKACCUM_U8_F32: {
+        using RoundMode = AmdGpu::FpRoundMode;
+        const auto denorm_mode = runtime_info.props.fp_denorm_mode32;
+        const auto round_mode = runtime_info.props.fp_round_mode32;
+        if ((round_mode == RoundMode::ToZero && !profile.support_fp32_round_to_zero) ||
+            round_mode == RoundMode::PlusInf || round_mode == RoundMode::MinInf ||
+            (denorm_mode == AmdGpu::FpDenormMode::InOutFlush &&
+             !profile.support_fp32_denorm_flush) ||
+            (denorm_mode == AmdGpu::FpDenormMode::InOutAllow &&
+             !profile.support_fp32_denorm_preserve) ||
+            (denorm_mode != AmdGpu::FpDenormMode::InOutFlush &&
+             denorm_mode != AmdGpu::FpDenormMode::InOutAllow) ||
+            inst.encoding != InstEncoding::VOP2 && inst.encoding != InstEncoding::VOP3) {
+            info.requires_virtual_execution = true;
+            return LogMissingOpcode(inst);
+        }
+
+        const IR::F32 input{GetSrc<IR::F32>(inst.src[0])};
+        const IR::U32 selector{GetSrc(inst.src[1])};
+        const IR::U32 old_value{GetSrc(inst.dst[0])};
+        const IR::U1 valid = ir.LogicalAnd(ir.LogicalNot(ir.FPIsNan(input)),
+                                           ir.FPGreaterThanEqual(input, ir.Imm32(0.0f)));
+        const IR::F32 safe_input{ir.Select(valid, input, ir.Imm32(0.0f))};
+        const IR::F32 rounded = [&] {
+            switch (round_mode) {
+            case RoundMode::NearestEven:
+                return IR::F32{ir.FPRoundEven(safe_input)};
+            case RoundMode::PlusInf:
+                return IR::F32{ir.FPCeil(safe_input)};
+            case RoundMode::MinInf:
+                return IR::F32{ir.FPFloor(safe_input)};
+            case RoundMode::ToZero:
+                return IR::F32{ir.FPTrunc(safe_input)};
+            }
+            UNREACHABLE();
+        }();
+        const IR::F32 clamped{ir.FPClamp(rounded, ir.Imm32(0.0f), ir.Imm32(255.0f))};
+        const IR::U32 converted{ir.ConvertFToU(32, clamped)};
+        const IR::U32 value{ir.Select(valid, converted, ir.Imm32(0u))};
+        const IR::U32 shift{ir.ShiftLeftLogical(ir.BitwiseAnd(selector, ir.Imm32(3u)),
+                                                ir.Imm32(3u))};
+        SetDst(inst.dst[0], ir.BitFieldInsert(old_value, value, shift, ir.Imm32(8u)));
+        return;
+    }
     case Opcode::V_CVT_PKNORM_U16_F32:
         return V_CVT_PKNORM_U16_F32(inst);
     case Opcode::V_CVT_PKNORM_I16_F32:
