@@ -6393,7 +6393,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
-        PrepareTextures(*stage, binding, num_images);
+        if (!PrepareTextures(*stage, binding, num_images)) {
+            return false;
+        }
         uses_dma |= stage->uses_dma;
     }
     BindTextures(num_images);
@@ -6840,8 +6842,37 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     }
 }
 
-void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+bool Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                                  u32& num_images) {
+    // A null/default image or sampler descriptor is not a guest-defined
+    // result.  Binding it would make an invalid resource look like a native
+    // zero-load/no-op store, so reject the native pipeline before publishing
+    // any descriptor writes and let the virtual path decide whether it can
+    // execute the shader.
+    for (const auto& image_desc : stage.images) {
+        const auto sharp = image_desc.GetSharp(stage);
+        const auto data_fmt = sharp.GetDataFmt();
+        const auto num_fmt = sharp.GetNumberFmt();
+        if (sharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid ||
+            !memory->IsValidGpuMapping(sharp.Address(), 0) || !magic_enum::enum_contains(data_fmt) ||
+            !magic_enum::enum_contains(num_fmt)) {
+            LOG_ERROR(Render_Vulkan,
+                      "Rejecting native image descriptor address={:#x}, data_format={}, "
+                      "num_format={}",
+                      sharp.Address(), static_cast<u32>(data_fmt), static_cast<u32>(num_fmt));
+            return false;
+        }
+    }
+    for (const auto& sampler : stage.samplers) {
+        const auto sharp = sampler.GetSharp(stage);
+        if (!sharp.Valid() ||
+            (sharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
+             liverpool->regs.ta_bc_base.Address() == 0)) {
+            LOG_ERROR(Render_Vulkan, "Rejecting native sampler descriptor");
+            return false;
+        }
+    }
+
     auto& stage_writes = stage_image_writes.emplace_back(StageImageWrites{
         .first_image_binding = num_images,
         .first_set_write = set_write_index,
@@ -6866,24 +6897,6 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
         const auto tsharp = image_desc.GetSharp(stage);
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
-        if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
-            image_bindings[num_images++].image_id = {};
-            write_image_descriptor(image_idx, 1, image_desc.is_written);
-            continue;
-        }
-
-        if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
-            LOG_WARNING(Render_Vulkan,
-                        "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
-                        "data_format={}, num_format={}",
-                        tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
-                        static_cast<u32>(num_fmt));
-            image_bindings[num_images++].image_id = {};
-            write_image_descriptor(image_idx, 1, image_desc.is_written);
-            continue;
-        }
-
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
         const u32 num_bindings = image_desc.NumBindings(stage);
 
@@ -6947,6 +6960,8 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
         set_write.descriptorType = vk::DescriptorType::eSampler;
         set_write.pImageInfo = &image_infos.back();
     }
+
+    return true;
 }
 
 void Rasterizer::BindTextures(u32 num_images) {

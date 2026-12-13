@@ -149,7 +149,7 @@ private:
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
-    void PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+    bool PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                          u32& num_images);
     void BindTextures(u32 num_images);
     bool BindResources(const Pipeline* pipeline);
