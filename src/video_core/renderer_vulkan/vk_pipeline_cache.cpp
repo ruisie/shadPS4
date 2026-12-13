@@ -808,6 +808,11 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
         break;
     default:
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
+        // Do not let an unknown stage configuration look like a normal
+        // pipeline cache miss.  The caller must give the virtual graphics
+        // path an opportunity to interpret the guest state or reject it
+        // explicitly.
+        requires_virtual_execution = true;
         return false;
     }
 
