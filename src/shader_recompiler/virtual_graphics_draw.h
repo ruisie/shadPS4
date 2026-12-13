@@ -4120,6 +4120,8 @@ struct GeometryStage {
     ReadOnlyBufferSet resources{};
     bool last_provoking = true;
     const SynchronizedStageContract* synchronized{};
+    Word clip_distance_mask{};
+    Word cull_distance_mask{};
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -4147,6 +4149,9 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                     (gs.synchronized && !gs.synchronized->gds.empty()),
                                 gs.synchronized != nullptr))
         return fail(DrawStatus::UnsupportedStage);
+    if ((gs.clip_distance_mask & ~0xffu) || (gs.cull_distance_mask & ~0xffu) ||
+        (gs.clip_distance_mask & gs.cull_distance_mask))
+        return fail(DrawStatus::InvalidInput);
     if (gs.synchronized && !gs.synchronized->Valid(gs.resources))
         return fail(DrawStatus::InvalidInput);
     GeometryResult result;
@@ -4229,6 +4234,21 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                     for (Word t = 0; t < 32; ++t) {
                         if (!(gs.input_targets & (1u << t)))
                             continue;
+                        if (t == 14 || t == 15) {
+                            const Word first = (t - 14) * 4;
+                            const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
+                            if (!mask)
+                                return fail(DrawStatus::InvalidInput);
+                            for (Word component = 0; component < 4; ++component) {
+                                if (!(mask & (1u << component)))
+                                    return fail(DrawStatus::UnsupportedStage);
+                                const Word index = first + component;
+                                storage.push_back(gs.clip_distance_mask & (1u << index)
+                                                      ? vertex.clip_distances[index]
+                                                      : vertex.cull_distances[index]);
+                            }
+                            continue;
+                        }
                         const auto p = std::ranges::find_if(
                             vertex.parameters, [=](const auto& x) { return x.target == t + 32; });
                         if (p == vertex.parameters.end() || p->written != 15)
@@ -4341,7 +4361,25 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                         RawTarget target{t + 32, 15, {}};
                         for (Word& component : target.values)
                             component = stream[src++];
-                        vertex.parameters.push_back(target);
+                        if (t == 14 || t == 15) {
+                            const Word first = (t - 14) * 4;
+                            const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
+                            if (!mask)
+                                return fail(DrawStatus::InvalidInput);
+                            for (Word component = 0; component < 4; ++component) {
+                                const Word index = first + component;
+                                if (gs.clip_distance_mask & (1u << index))
+                                    vertex.clip_distances[index] = target.values[component];
+                                else
+                                    vertex.cull_distances[index] = target.values[component];
+                            }
+                            if (gs.clip_distance_mask & (0xfu << first))
+                                vertex.clip_distance_mask |= gs.clip_distance_mask & (0xfu << first);
+                            if (gs.cull_distance_mask & (0xfu << first))
+                                vertex.cull_distance_mask |= gs.cull_distance_mask & (0xfu << first);
+                        } else {
+                            vertex.parameters.push_back(target);
+                        }
                     }
                     const Word slot = static_cast<Word>(result.vertices.size());
                     result.vertices.push_back(std::move(vertex));

@@ -2289,10 +2289,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable || pc.PolyMode() != AmdGpu::PolygonMode::Fill ||
         pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
-        // Clip/cull distances are replayed from POS2/POS3 for direct VS and
-        // final TES output.  Geometry output still rejects them below because
-        // its stream ABI has no distance contract yet.
-        (geometry && (out.clip_distance_enable || out.cull_distance_enable)) ||
         unsupported_misc ||
         out.vs_out_ccdist0_enable || out.vs_out_ccdist1_enable ||
         (out.use_vtx_point_size && !point_size_enabled) ||
@@ -3485,9 +3481,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     const auto vertex_user =
         std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs);
-    if (geometry && (regs.vs_output_control.clip_distance_enable ||
-                     regs.vs_output_control.cull_distance_enable))
-        return false;
     R::VertexStage vertex{vs.code,
                           vertex_user,
                           geometry ? std::span<const u32>{es_parameters}
@@ -3499,8 +3492,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           nullptr,
                           point_size_enabled,
                           viewport_indexed,
-                          geometry ? 0u : regs.vs_output_control.clip_distance_enable,
-                          geometry ? 0u : regs.vs_output_control.cull_distance_enable};
+                          regs.vs_output_control.clip_distance_enable,
+                          regs.vs_output_control.cull_distance_enable};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
@@ -4356,7 +4349,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           gs_output_slot,
                           regs.vgt_gs_max_vert_out,
                           geometry_buffers.View(writes_resources(gs)),
-                          draw.last_provoking};
+                          draw.last_provoking,
+                          nullptr,
+                          regs.vs_output_control.clip_distance_enable,
+                          regs.vs_output_control.cull_distance_enable};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
