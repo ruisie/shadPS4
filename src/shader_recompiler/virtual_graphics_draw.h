@@ -1924,7 +1924,8 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
                 if (inst.dst < Fragment::TargetCount &&
                     (exports.PackedTargets() & (1u << inst.dst)) && (inst.a & ~5u))
                     return false;
-            } else if (inst.dst != 12 && (inst.dst < 32 || inst.dst >= 64)) {
+            } else if (inst.dst != 12 && (inst.dst < 13 || inst.dst > 15) &&
+                       (inst.dst < 32 || inst.dst >= 64)) {
                 return false;
             }
             break;
@@ -4150,6 +4151,10 @@ struct GeometryStage {
     Word input_targets{};
     Word input_corners = 3;
     Word output_targets{};
+    Word input_special_targets{};
+    Word output_special_targets{};
+    Word input_special_components{};
+    Word output_special_components{};
     Word input_slot{};
     Word output_slot{};
     Word max_vertices{};
@@ -4161,6 +4166,7 @@ struct GeometryStage {
     bool read_point_size{};
     bool read_viewport_index{};
     bool read_render_target_index{};
+    bool read_gs_cut_flag{};
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -4194,15 +4200,30 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     for (Word target = 14; target <= 15; ++target) {
         const Word first = (target - 14) * 4;
         const Word enabled = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-        const bool exported = (gs.output_targets & (1u << target)) != 0;
+        const Word special = target == 14 ? Virtual::GeometrySpecialClipCull0
+                                         : Virtual::GeometrySpecialClipCull1;
+        const bool exported = (gs.output_special_targets & special) != 0;
         if (bool(enabled) != exported)
             return fail(DrawStatus::UnsupportedStage);
     }
     if (gs.synchronized && !gs.synchronized->Valid(gs.resources))
         return fail(DrawStatus::InvalidInput);
     GeometryResult result;
-    const Word inputs = 4 * (1 + std::popcount(gs.input_targets));
-    const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets));
+    const auto valid_special_targets = [](Word targets) {
+        return !(targets & ~(Virtual::GeometrySpecialMisc |
+                             Virtual::GeometrySpecialClipCull0 |
+                             Virtual::GeometrySpecialClipCull1));
+    };
+    if (!valid_special_targets(gs.input_special_targets) ||
+        !valid_special_targets(gs.output_special_targets))
+        return fail(DrawStatus::InvalidInput);
+    if ((gs.input_special_components & ~0xfffu) ||
+        (gs.output_special_components & ~0xfffu))
+        return fail(DrawStatus::InvalidInput);
+    const Word inputs = 4 * (1 + std::popcount(gs.input_targets) +
+                             std::popcount(gs.input_special_targets));
+    const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets) +
+                                 std::popcount(gs.output_special_targets));
     struct GeometryWorkgroup {
         std::size_t first;
         WorkgroupState state;
@@ -4258,6 +4279,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             const Word input_start = static_cast<Word>(storage.size());
             storage.push_back(gs.input_corners);
             storage.push_back(gs.input_targets);
+            storage.push_back(gs.input_special_targets);
+            storage.push_back(gs.input_special_components);
             WorkgroupState group(lanes, 0);
             auto& wave = group.Waves()[0];
             for (Word s = 0; s < gs.user_data.size(); ++s)
@@ -4333,14 +4356,16 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             }
             bindings.push_back({{},
                                 input_start,
-                                2 + lanes * gs.input_corners * inputs,
+                                4 + lanes * gs.input_corners * inputs,
                                 gs.input_slot,
                                 Virtual::ResourceKind::GeometryInput});
             const Word output_start = static_cast<Word>(storage.size());
-            const Word output_words = 2 + lanes + lanes * gs.max_vertices * stride;
+            const Word output_words = 4 + lanes + lanes * gs.max_vertices * stride;
             storage.resize(output_start + output_words);
             storage[output_start] = gs.max_vertices;
             storage[output_start + 1] = gs.output_targets;
+            storage[output_start + 2] = gs.output_special_targets;
+            storage[output_start + 3] = gs.output_special_components;
             bindings.push_back({{},
                                 output_start,
                                 output_words,
@@ -4415,31 +4440,43 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             const Word lanes = job.state.InvocationCount();
             const auto& stream = job.stream;
             for (Word lane = 0; lane < lanes; ++lane) {
-                const Word count = stream[2 + lane];
+                const Word count = stream[4 + lane];
                 if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
                     return fail(DrawStatus::CapacityExceeded);
                 Word length = 0;
                 std::array<Word, 3> pending{};
                 const auto& identity = primitives[job.first + lane].patch;
                 for (Word i = 0; i < count; ++i) {
-                    Word src = 2 + lanes + (lane * gs.max_vertices + i) * stride;
-                    const Word cut = stream[src++];
-                    if (cut > 1)
+                    Word src = 4 + lanes + (lane * gs.max_vertices + i) * stride;
+                    bool cut = stream[src++] != 0;
+                    if (stream[src - 1] > 1)
                         return fail(DrawStatus::ShaderFailed);
                     VertexOutput vertex{identity, {}, {}};
                     for (Word& component : vertex.position)
                         component = stream[src++];
-                    for (Word t = 0; t < 32; ++t) {
-                        if (!(gs.output_targets & (1u << t)))
-                            continue;
-                        RawTarget target{t + 32, 15, {}};
+                    bool invalid_output = false;
+                    const auto read_target = [&](Word target_id) {
+                        const Word component_mask = target_id == 13
+                                                        ? gs.output_special_components & 0xfu
+                                                        : target_id == 14
+                                                              ? (gs.output_special_components >> 4) & 0xfu
+                                                              : target_id == 15
+                                                                    ? (gs.output_special_components >> 8) & 0xfu
+                                                                    : 15u;
+                        if (!component_mask) {
+                            invalid_output = true;
+                            return;
+                        }
+                        RawTarget target{target_id, component_mask, {}};
                         for (Word& component : target.values)
                             component = stream[src++];
-                        if (t == 14 || t == 15) {
-                            const Word first = (t - 14) * 4;
+                        if (target_id == 14 || target_id == 15) {
+                            const Word first = (target_id - 14) * 4;
                             const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-                            if (!mask)
-                                return fail(DrawStatus::InvalidInput);
+                            if (!mask) {
+                                invalid_output = true;
+                                return;
+                            }
                             for (Word component = 0; component < 4; ++component) {
                                 const Word index = first + component;
                                 if (gs.clip_distance_mask & (1u << index))
@@ -4451,7 +4488,9 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 vertex.clip_distance_mask |= gs.clip_distance_mask & (0xfu << first);
                             if (gs.cull_distance_mask & (0xfu << first))
                                 vertex.cull_distance_mask |= gs.cull_distance_mask & (0xfu << first);
-                        } else if (t == 13) {
+                        } else if (target_id == 13) {
+                            if (gs.read_gs_cut_flag)
+                                cut = cut || target.values[1] != 0;
                             if (gs.read_point_size) {
                                 vertex.point_size = target.values[0];
                                 vertex.has_point_size = true;
@@ -4464,10 +4503,22 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 vertex.render_target_index = target.values[2];
                                 vertex.has_render_target_index = true;
                             }
-                        } else {
+                        } else if (target_id >= 32) {
                             vertex.parameters.push_back(target);
                         }
+                    };
+                    if (gs.output_special_targets & Virtual::GeometrySpecialMisc)
+                        read_target(13);
+                    if (gs.output_special_targets & Virtual::GeometrySpecialClipCull0)
+                        read_target(14);
+                    if (gs.output_special_targets & Virtual::GeometrySpecialClipCull1)
+                        read_target(15);
+                    for (Word t = 0; t < 32; ++t) {
+                        if (gs.output_targets & (1u << t))
+                            read_target(t + 32);
                     }
+                    if (invalid_output)
+                        return fail(DrawStatus::InvalidInput);
                     const Word slot = static_cast<Word>(result.vertices.size());
                     result.vertices.push_back(std::move(vertex));
                     pending[length % 3] = slot;

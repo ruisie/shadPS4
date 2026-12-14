@@ -1731,11 +1731,19 @@ private:
             return r.sgpr == inst.b &&
                    r.kind == (emit ? ResourceKind::GeometryStream : ResourceKind::GeometryInput);
         });
-        if (binding == resources.end() || binding->data.size() < 2)
+        if (binding == resources.end() || binding->data.size() < 4)
             return Status::MemoryFault;
         auto data = binding->data;
         const Word capacity = data[0], targets = data[1];
-        const Word components = 4 * (1 + std::popcount(targets));
+        const Word special_targets = data[2];
+        const Word special_components = data[3];
+        if (special_targets & ~(GeometrySpecialMisc | GeometrySpecialClipCull0 |
+                                GeometrySpecialClipCull1))
+            return Status::InvalidProgram;
+        if (special_components & ~0xfffu)
+            return Status::InvalidProgram;
+        const Word components = 4 * (1 + std::popcount(targets) +
+                                     std::popcount(special_targets));
         const Mask active = wave.exec;
         const Word lanes = static_cast<Word>(std::popcount(wave.valid));
         if (!emit) {
@@ -1754,7 +1762,7 @@ private:
             }
             if (!capacity || capacity > 6u ||
                 capacity == 5 || component >= components ||
-                data.size() != 2 + Mask{lanes} * capacity * components)
+                data.size() != 4 + Mask{lanes} * capacity * components)
                 return Status::MemoryFault;
             if ((wave.vector_defined[inst.a] & active) != active)
                 return Status::UndefinedInput;
@@ -1769,51 +1777,72 @@ private:
                 if (active & LaneBit(lane)) {
                     const Word vertex = wave.vgpr[inst.a][lane] / 4;
                     wave.SetVector(inst.dst, lane,
-                                   data[2 + (lane * capacity + vertex) * components + component]);
+                                   data[4 + (lane * capacity + vertex) * components + component]);
                 }
             }
         } else {
             const bool vertex = (mode & 2u) != 0, cut = (mode & 1u) != 0;
             const Word stride = 1 + components;
             if (!capacity || capacity > 256 ||
-                data.size() != 2 + lanes + Mask{lanes} * capacity * stride)
+                data.size() != 4 + lanes + Mask{lanes} * capacity * stride)
                 return Status::MemoryFault;
             // Validate every active lane before changing any stream.
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                const Word count = data[2 + lane];
+                const Word count = data[4 + lane];
                 if (count > capacity || (vertex && count == capacity))
                     return Status::MemoryFault;
                 if (!vertex)
                     continue;
                 for (Word target = 0; target < ExportTargets; ++target) {
-                    if (target != 12 && (target < 32 || !(targets & (1u << (target - 32)))))
+                    const bool special = target == 13 ? (special_targets & GeometrySpecialMisc) :
+                                         target == 14 ? (special_targets & GeometrySpecialClipCull0) :
+                                         target == 15 ? (special_targets & GeometrySpecialClipCull1) : false;
+                    if (target != 12 && !special &&
+                        (target < 32 || !(targets & (1u << (target - 32)))))
                         continue;
+                    const Word component_mask = target == 13 ? special_components & 0xfu :
+                                                target == 14 ? (special_components >> 4) & 0xfu :
+                                                target == 15 ? (special_components >> 8) & 0xfu : 15u;
+                    if (!component_mask)
+                        return Status::InvalidProgram;
                     for (Word component = 0; component < 4; ++component)
-                        if (!(wave.export_defined[target * 4 + component] & LaneBit(lane)))
+                        if ((component_mask & (1u << component)) &&
+                            !(wave.export_defined[target * 4 + component] & LaneBit(lane)))
                             return Status::UndefinedInput;
                 }
             }
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                Word count = data[2 + lane];
-                const Word first = 2 + lanes + lane * capacity * stride;
+                Word count = data[4 + lane];
+                const Word first = 4 + lanes + lane * capacity * stride;
                 if (vertex) {
                     Word dest = first + count * stride;
                     data[dest++] = 0;
                     for (Word target = 0; target < ExportTargets; ++target) {
-                        if (target != 12 && (target < 32 || !(targets & (1u << (target - 32)))))
+                        const bool special = target == 13 ? (special_targets & GeometrySpecialMisc) :
+                                             target == 14 ? (special_targets & GeometrySpecialClipCull0) :
+                                             target == 15 ? (special_targets & GeometrySpecialClipCull1) : false;
+                        if (target != 12 && !special &&
+                            (target < 32 || !(targets & (1u << (target - 32)))))
                             continue;
+                        const Word component_mask = target == 13 ? special_components & 0xfu :
+                                                    target == 14 ? (special_components >> 4) & 0xfu :
+                                                    target == 15 ? (special_components >> 8) & 0xfu : 15u;
+                        if (!component_mask)
+                            return Status::InvalidProgram;
                         for (Word component = 0; component < 4; ++component) {
                             const Word index = target * 4 + component;
-                            data[dest++] = wave.exports[index][lane];
+                            data[dest++] = (component_mask & (1u << component))
+                                                ? wave.exports[index][lane]
+                                                : 0;
                             // Output values after EmitVertex are not assumed to persist.
                             wave.export_defined[index] &= ~LaneBit(lane);
                         }
                     }
-                    data[2 + lane] = ++count;
+                    data[4 + lane] = ++count;
                 }
                 if (cut && count)
                     data[first + (count - 1) * stride] = 1;

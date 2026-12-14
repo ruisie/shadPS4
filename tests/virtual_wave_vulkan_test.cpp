@@ -1259,7 +1259,13 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         gs_code.push_back({Op::GeometryEmit,0,0,4,corner==2?3u:2u});
     }
     gs_code.push_back({Op::Halt});
-    const R::GeometryStage geometry{gs_code,{},2,2,0,4,3};
+    const R::GeometryStage geometry{.code = gs_code,
+                                   .input_targets = 2,
+                                   .input_corners = 2,
+                                   .output_targets = 2,
+                                   .input_slot = 0,
+                                   .output_slot = 4,
+                                   .max_vertices = 3};
     const auto expanded=R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,false);
     assert(expanded.status==R::DrawStatus::Success&&expanded.vertices.size()==6&&
            expanded.primitives.size()==2);

@@ -2369,11 +2369,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 distance_mask = out.clip_distance_enable | out.cull_distance_enable;
     const bool ccdist0_used = (distance_mask & 0x0fu) != 0;
     const bool ccdist1_used = (distance_mask & 0xf0u) != 0;
+    const bool gs_cut_enabled = geometry && out.use_vtx_gs_cut_flag;
     const bool unsupported_misc =
-        out.vs_out_misc_enable &&
+        (!out.vs_out_misc_enable &&
+         (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
+        (out.vs_out_misc_enable &&
         (!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx ||
          out.use_vtx_edge_flag ||
-         out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag);
+         out.use_vtx_kill_flag || (out.use_vtx_gs_cut_flag && !gs_cut_enabled)));
     const bool indirect_base_registers =
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
     const bool indirect_batch = indirect && !tessellated && (!geometry || indirect_base_registers);
@@ -2398,7 +2401,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         bool(out.vs_out_ccdist1_enable) != ccdist1_used ||
         (out.use_vtx_point_size && !point_size_enabled) ||
         out.use_vtx_edge_flag ||
-        out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag ||
+        out.use_vtx_kill_flag || (out.use_vtx_gs_cut_flag && !gs_cut_enabled) ||
         vp.xy_transformed ||
         vp.z_transformed ||
         vp.w_transformed || regs.viewports[0].xscale == 0) {
@@ -3113,7 +3116,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     std::vector<V::GeometryCopyAttribute> copy_attributes;
     std::optional<V::GeometryRingLayout> es_ring, gs_ring;
-    u32 gs_input_mask = 0, gs_output_mask = 0;
+    u32 gs_input_mask = 0, gs_output_mask = 0, gs_output_special_targets = 0,
+        gs_output_special_components = 0;
     constexpr u32 gs_input_slot = 120, gs_output_slot = 124;
     if (geometry) {
         const u32 input_components = regs.vgt_esgs_ring_itemsize;
@@ -3158,6 +3162,22 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         }
         const u32 count = input_components / 4 - 1;
         gs_input_mask = count == 32 ? ~u32{0} : (1u << count) - 1;
+        if (out.vs_out_misc_enable &&
+            (point_size_enabled || viewport_indexed || out.use_vtx_render_target_idx ||
+             out.use_vtx_gs_cut_flag))
+            gs_output_special_targets |= V::GeometrySpecialMisc;
+        if (gs_output_special_targets & V::GeometrySpecialMisc) {
+            gs_output_special_components |= point_size_enabled ? 1u : 0u;
+            gs_output_special_components |= out.use_vtx_gs_cut_flag ? 2u : 0u;
+            gs_output_special_components |= out.use_vtx_render_target_idx ? 4u : 0u;
+            gs_output_special_components |= viewport_indexed ? 8u : 0u;
+        }
+        if (ccdist0_used)
+            gs_output_special_targets |= V::GeometrySpecialClipCull0;
+        if (ccdist1_used)
+            gs_output_special_targets |= V::GeometrySpecialClipCull1;
+        gs_output_special_components |= (distance_mask & 0x0fu) << 4;
+        gs_output_special_components |= ((distance_mask >> 4) & 0x0fu) << 8;
         es_ring = V::GeometryRingLayout{true, input_components, 0, 0, 0, 0, {}};
         gs_ring =
             V::GeometryRingLayout{false,        input_components,  gs_input_slot,  gs_output_slot,
@@ -4483,6 +4503,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           gs_input_mask,
                           input_corners,
                           gs_output_mask,
+                          0,
+                          gs_output_special_targets,
+                          0,
+                          gs_output_special_components,
                           gs_input_slot,
                           gs_output_slot,
                           regs.vgt_gs_max_vert_out,
@@ -4493,7 +4517,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vs_output_control.cull_distance_enable,
                           point_size_enabled,
                           viewport_indexed,
-                          out.use_vtx_render_target_idx};
+                          out.use_vtx_render_target_idx,
+                          out.use_vtx_gs_cut_flag};
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;

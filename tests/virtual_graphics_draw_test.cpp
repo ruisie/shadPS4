@@ -2021,6 +2021,46 @@ static void CheckScheduledGeometry() {
             assert(draw.primitives[i].output_slots[corner] == i * 3 + corner);
 }
 
+static void CheckGeometryMiscCutFlag() {
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {0, 0, 0, 0}, {}},
+        R::VertexOutput{patch, {1, 0, 0, 1}, {}},
+        R::VertexOutput{patch, {0, 1, 0, 1}, {}},
+    };
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 2}}};
+    std::vector<Instruction> code{
+        {Op::VImm, 0, 0, 0, 0}, {Op::VImm, 1, 0, 0, 0},
+        {Op::VImm, 2, 0, 0, 0}, {Op::VImm, 3, 0, 0, 0x3f800000u},
+        {Op::VImm, 4, 0, 0, 0},
+        {Op::Export, 12, 15, 0, 0x03020100u},
+        {Op::Export, 13, 2, 0, 4u << 8},
+        {Op::GeometryEmit, 0, 0, 8, 2},
+        {Op::VImm, 0, 0, 0, 0}, {Op::VImm, 1, 0, 0, 0},
+        {Op::VImm, 2, 0, 0, 0}, {Op::VImm, 3, 0, 0, 0x3f800000u},
+        {Op::Export, 12, 15, 0, 0x03020100u},
+        {Op::Export, 13, 2, 0, 4u << 8},
+        {Op::GeometryEmit, 0, 0, 8, 2},
+        {Op::VImm, 4, 0, 0, 1},
+        {Op::Export, 12, 15, 0, 0x03020100u},
+        {Op::Export, 13, 2, 0, 4u << 8},
+        {Op::GeometryEmit, 0, 0, 8, 2},
+        {Op::Halt},
+    };
+    const R::GeometryStage stage{.code = code,
+                                 .input_corners = 3,
+                                 .output_special_targets = GeometrySpecialMisc,
+                                 .output_special_components = 2,
+                                 .input_slot = 4,
+                                 .output_slot = 8,
+                                 .max_vertices = 3,
+                                 .read_gs_cut_flag = true};
+    R::CpuDrawBackend backend;
+    const auto draw = R::ExecuteGeometryStage(vertices, primitives, stage, backend, false);
+    assert(draw.status == R::DrawStatus::Success);
+    assert(draw.vertices.size() == 3 && draw.primitives.size() == 1);
+}
+
 static void CheckScheduledTessellation() {
     T::ReplayPlan plan;
     const T::PatchIdentity patch{};
@@ -2080,6 +2120,7 @@ static void CheckPrivateStageRollback() {
 
 int main() {
     CheckScheduledGeometry();
+    CheckGeometryMiscCutFlag();
     CheckScheduledTessellation();
     CheckPrivateStageRollback();
     CheckCrossStageAccessDomains();
