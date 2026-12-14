@@ -5339,6 +5339,10 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             return true;
         if (inst.op == V::Op::Float64Divide)
             return true;
+        if (inst.op == V::Op::FloatFma) {
+            const auto fn = static_cast<V::Float32::Ternary>((inst.imm >> 42) & 7u);
+            return fn == V::Float32::Ternary::PackByteAccumulate;
+        }
         if (inst.op == V::Op::Half16Alu) {
             const auto fn = V::DecodeHalf16Function(static_cast<V::Word>(inst.imm));
             // Half reciprocal uses the software divide candidate and is kept

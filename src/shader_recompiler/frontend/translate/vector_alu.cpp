@@ -176,6 +176,18 @@ static bool IsUnverifiedNativeFpDecomposition(Opcode opcode) {
     }
 }
 
+static bool IsUnverifiedNativeFpPacking(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_CVT_PKACCUM_U8_F32:
+        // The native lowering depends on the device rounding and denormal
+        // profile. The virtual implementation applies the guest mode and
+        // preserves the destination byte lanes explicitly.
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool NativeFp16ArithmeticSupported(const Profile& profile,
                                           const RuntimeInfo& runtime_info) {
     if (!profile.support_float16) {
@@ -569,6 +581,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return LogMissingOpcode(inst);
     }
     if (IsUnverifiedNativeFpDecomposition(inst.opcode)) {
+        return LogMissingOpcode(inst);
+    }
+    if (IsUnverifiedNativeFpPacking(inst.opcode)) {
         return LogMissingOpcode(inst);
     }
     if (IsNativeFp32Arithmetic(inst.opcode) &&
