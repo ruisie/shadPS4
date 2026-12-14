@@ -1005,7 +1005,7 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     if (count > std::numeric_limits<Word>::max() || !input.instance_count ||
         std::uint64_t{input.base_instance} + input.instance_count - 1 >
             std::numeric_limits<Word>::max() ||
-        !PrimitiveCorners(input.topology) || input.topology == Topology::LineLoop && input.restart)
+        !PrimitiveCorners(input.topology))
         return {DrawStatus::InvalidInput, {}, {}};
     TriangleDrawPlan result;
     // Reject huge input streams before walking them, even if all vertices
@@ -1030,7 +1030,22 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
         for (Word index = 0; index < count; ++index) {
             const Word raw = input.indices.empty() ? index : input.indices[index];
             if (input.restart && raw == *input.restart) {
+                if (input.topology == Topology::LineLoop &&
+                    first_loop_slot != Tessellation::InvalidSlot && length == 1 &&
+                    pending[0] != first_loop_slot) {
+                    if (result.primitives.size() >= limits.primitives)
+                        return {DrawStatus::CapacityExceeded, {}, {}};
+                    const Word provoking = input.last_provoking ? 1u : 0u;
+                    result.primitives.push_back(
+                        {identity,
+                         static_cast<Word>(result.primitives.size()),
+                         2,
+                         {pending[0], first_loop_slot, Tessellation::InvalidSlot},
+                         {},
+                         provoking});
+                }
                 length = parity = 0;
+                first_loop_slot = Tessellation::InvalidSlot;
                 continue;
             }
             if (input.base_vertex < -std::int64_t{raw} ||

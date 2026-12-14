@@ -160,6 +160,16 @@ static void CheckPointLineReplay() {
     input.topology = R::Topology::LineList;
     const auto pairs = R::BuildTriangleDraw(input);
     assert(pairs.status == R::DrawStatus::Success && pairs.primitives.size() == 2);
+    const Word loops[] = {0, 1, 0xffffffffu, 2, 3};
+    input.topology = R::Topology::LineLoop;
+    input.indices = loops;
+    const auto restarted_loops = R::BuildTriangleDraw(input);
+    assert(restarted_loops.status == R::DrawStatus::Success &&
+           restarted_loops.primitives.size() == 4);
+    assert(restarted_loops.primitives[1].output_slots[0] == 1 &&
+           restarted_loops.primitives[1].output_slots[1] == 0);
+    assert(restarted_loops.primitives[3].output_slots[0] == 3 &&
+           restarted_loops.primitives[3].output_slots[1] == 2);
 
     const auto bits = [](float v) { return std::bit_cast<Word>(v); };
     std::vector<R::VertexOutput> vertices(2);
