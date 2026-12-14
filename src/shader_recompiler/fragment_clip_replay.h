@@ -125,11 +125,15 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
         (options.user_clip_mask && options.user_clip_planes.size() < 6)) {
         return {Status::InvalidInput, {}};
     }
-    const Word clip_mask = original[0].clip_distance_mask & 0xffu;
-    const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
+    const Word raw_clip_mask = original[0].clip_distance_mask;
+    const Word raw_cull_mask = original[0].cull_distance_mask;
+    if ((raw_clip_mask | raw_cull_mask) & ~0xffu || (raw_clip_mask & raw_cull_mask))
+        return {Status::InvalidInput, {}};
+    const Word clip_mask = raw_clip_mask;
+    const Word cull_mask = raw_cull_mask;
     for (Word v = 1; v < 3; ++v) {
-        if ((original[v].clip_distance_mask & 0xffu) != clip_mask ||
-            (original[v].cull_distance_mask & ~clip_mask & 0xffu) != cull_mask)
+        if (original[v].clip_distance_mask != clip_mask ||
+            original[v].cull_distance_mask != cull_mask)
             return {Status::InvalidInput, {}};
     }
     std::vector<ClipVertex> polygon(3);
@@ -259,11 +263,15 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
         static_cast<unsigned>(options.cull) > 3 || options.user_clip_mask & ~0x3fu ||
         (options.user_clip_mask && options.user_clip_planes.size() < 6))
         return {Status::InvalidInput, {}};
-    const Word clip_mask = original[0].clip_distance_mask & 0xffu;
-    const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
+    const Word raw_clip_mask = original[0].clip_distance_mask;
+    const Word raw_cull_mask = original[0].cull_distance_mask;
+    if ((raw_clip_mask | raw_cull_mask) & ~0xffu || (raw_clip_mask & raw_cull_mask))
+        return {Status::InvalidInput, {}};
+    const Word clip_mask = raw_clip_mask;
+    const Word cull_mask = raw_cull_mask;
     for (Word i = 1; i < 3; ++i) {
-        if ((original[i].clip_distance_mask & 0xffu) != clip_mask ||
-            (original[i].cull_distance_mask & ~clip_mask & 0xffu) != cull_mask)
+        if (original[i].clip_distance_mask != clip_mask ||
+            original[i].cull_distance_mask != cull_mask)
             return {Status::InvalidInput, {}};
     }
     std::array<ClipVertex, 3> basis{};
@@ -403,14 +411,20 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                                   Word provoking, const Viewport& viewport, ClipOptions options,
                                   bool last_pixel) {
     using Status = Fragment::RasterStatus;
-    if (corners < 1 || corners > 2 || provoking >= corners || options.user_clip_mask & ~0x3fu ||
+    if (corners < 1 || corners > 2 || provoking >= corners ||
+        static_cast<unsigned>(options.depth) > 1 || static_cast<unsigned>(options.cull) > 3 ||
+        options.user_clip_mask & ~0x3fu ||
         (options.user_clip_mask && options.user_clip_planes.size() < 6))
         return {Status::InvalidInput, {}};
-    const Word clip_mask = original[0].clip_distance_mask & 0xffu;
-    const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
+    const Word raw_clip_mask = original[0].clip_distance_mask;
+    const Word raw_cull_mask = original[0].cull_distance_mask;
+    if ((raw_clip_mask | raw_cull_mask) & ~0xffu || (raw_clip_mask & raw_cull_mask))
+        return {Status::InvalidInput, {}};
+    const Word clip_mask = raw_clip_mask;
+    const Word cull_mask = raw_cull_mask;
     for (Word i = 1; i < corners; ++i) {
-        if ((original[i].clip_distance_mask & 0xffu) != clip_mask ||
-            (original[i].cull_distance_mask & ~clip_mask & 0xffu) != cull_mask)
+        if (original[i].clip_distance_mask != clip_mask ||
+            original[i].cull_distance_mask != cull_mask)
             return {Status::InvalidInput, {}};
     }
     std::array<ClipVertex, 3> cv{};

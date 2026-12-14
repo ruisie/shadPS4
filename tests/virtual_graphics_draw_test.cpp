@@ -202,6 +202,21 @@ static void CheckPointLineReplay() {
         raster,merger,frame,backend).status == R::DrawStatus::RasterFailed);
     for (Word i=0;i<64;++i)
         assert(frame[i].colors == saved[i].colors && frame[i].depth == saved[i].depth);
+
+    const std::array<R::VertexOutput, 3> point_line_vertices{vertices[0], vertices[1],
+                                                              vertices[0]};
+    auto invalid_options = R::ClipOptions{};
+    invalid_options.depth = static_cast<R::ClipDepth>(2);
+    assert(R::SetupPointOrLine(point_line_vertices, 1, 0, raster.viewport, invalid_options, false).status ==
+           F::RasterStatus::InvalidInput);
+    invalid_options = {};
+    invalid_options.cull = static_cast<R::CullMode>(4);
+    assert(R::SetupPointOrLine(point_line_vertices, 1, 0, raster.viewport, invalid_options, false).status ==
+           F::RasterStatus::InvalidInput);
+    auto overlapping = point_line_vertices;
+    overlapping[0].clip_distance_mask = overlapping[0].cull_distance_mask = 1;
+    assert(R::SetupPointOrLine(overlapping, 1, 0, raster.viewport, {}, false).status ==
+           F::RasterStatus::InvalidInput);
 }
 
 static void CheckStencilExportsAndDepthBounds() {
@@ -2217,6 +2232,15 @@ static void CheckRectangleDistanceAdmission() {
     planes[0] = {1, 0, 0, -0.5};
     assert(R::SetupScreenRectangle(with_user_clip, 2, viewport, options).status ==
            F::RasterStatus::UnverifiedTopology);
+
+    auto overlapping = vertices;
+    overlapping[0].clip_distance_mask = overlapping[0].cull_distance_mask = 1;
+    assert(R::SetupScreenRectangle(overlapping, 2, viewport).status ==
+           F::RasterStatus::InvalidInput);
+    overlapping = vertices;
+    overlapping[0].clip_distance_mask = 1u << 8;
+    assert(R::SetupScreenRectangle(overlapping, 2, viewport).status ==
+           F::RasterStatus::InvalidInput);
 }
 
 static void CheckScheduledTessellation() {
