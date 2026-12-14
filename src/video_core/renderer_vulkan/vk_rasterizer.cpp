@@ -2295,7 +2295,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& db = regs.depth_control;
     const auto& ds = regs.depth_shader_control;
     const auto& vp = regs.viewport_control;
-    if (out.clip_distance_enable & out.cull_distance_enable)
+    if ((out.clip_distance_enable & out.cull_distance_enable) ||
+        out.vs_out_misc_side_bus_ena)
         return false;
     const u32 sample_log2 = regs.aa_config.msaa_num_samples;
     if (sample_log2 > 3)
