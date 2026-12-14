@@ -1005,7 +1005,7 @@ inline TriangleDrawPlan BuildTriangleDraw(const TriangleDrawInput& input, DrawLi
     if (count > std::numeric_limits<Word>::max() || !input.instance_count ||
         std::uint64_t{input.base_instance} + input.instance_count - 1 >
             std::numeric_limits<Word>::max() ||
-        !PrimitiveCorners(input.topology))
+        !PrimitiveCorners(input.topology) || (input.restart && input.indices.empty()))
         return {DrawStatus::InvalidInput, {}, {}};
     TriangleDrawPlan result;
     // Reject huge input streams before walking them, even if all vertices

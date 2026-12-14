@@ -170,6 +170,12 @@ static void CheckPointLineReplay() {
            restarted_loops.primitives[1].output_slots[1] == 0);
     assert(restarted_loops.primitives[3].output_slots[0] == 3 &&
            restarted_loops.primitives[3].output_slots[1] == 2);
+    R::TriangleDrawInput non_indexed_restart;
+    non_indexed_restart.strict = false;
+    non_indexed_restart.vertex_count = 4;
+    non_indexed_restart.restart = 3;
+    non_indexed_restart.topology = R::Topology::LineStrip;
+    assert(R::BuildTriangleDraw(non_indexed_restart).status == R::DrawStatus::InvalidInput);
 
     const auto bits = [](float v) { return std::bit_cast<Word>(v); };
     std::vector<R::VertexOutput> vertices(2);
