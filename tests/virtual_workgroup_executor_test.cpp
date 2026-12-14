@@ -161,6 +161,34 @@ static void TestBoundedImageAtomics() {
     }
 }
 
+static void TestBufferTfePreservesStatusRegister() {
+    const std::array<Word, 4> descriptor{0x1000, 0, 1, 0};
+    std::array<Word, 1> data{0x12345678u};
+    RawBufferView resource{descriptor, data, 0};
+    WorkgroupState group(1, 0);
+    auto& wave = group.Waves()[0];
+    for (Word i = 0; i < 4; ++i)
+        wave.SetScalar(i, descriptor[i]);
+    wave.SetVector(4, 0, 0xdeadbeefu);
+    wave.SetVector(5, 0, 0xcafebabeu);
+    const Instruction code[] = {
+        {Op::BufferRead32, 4, 0, 0, BufferAddress::NoVector | BufferTfe}, {Op::Halt}};
+    assert(group.Run(code, 4, &resource) == Status::Halted);
+    assert(wave.vgpr[4][0] == data[0]);
+    assert(wave.vgpr[5][0] == 0xcafebabeu);
+    assert((wave.vector_defined[5] & LaneBit(0)) != 0);
+
+    WorkgroupState rejected(1, 0);
+    auto& rejected_wave = rejected.Waves()[0];
+    for (Word i = 0; i < 4; ++i)
+        rejected_wave.SetScalar(i, descriptor[i]);
+    rejected_wave.SetVector(4, 0, 0xdeadbeefu);
+    const Instruction invalid[] = {
+        {Op::BufferWrite32, 4, 0, 0, BufferAddress::NoVector | BufferTfe}};
+    assert(rejected.Run(invalid, 1, &resource) == Status::InvalidProgram);
+    assert(data[0] == 0x12345678u);
+}
+
 static void TestUnequalPackedBufferFormats() {
     constexpr Word identity=4u|(5u<<3)|(6u<<6)|(7u<<9);
     for(Word format:{6u,7u,8u,9u}) {
@@ -478,6 +506,7 @@ int main() {
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();
+    TestBufferTfePreservesStatusRegister();
     using namespace Shader::Virtual;
     std::size_t checks = 0;
     for (unsigned n = 1; n <= 1024; ++n) {
