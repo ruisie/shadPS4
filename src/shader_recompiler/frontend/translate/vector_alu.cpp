@@ -128,6 +128,8 @@ static bool IsUnverifiedNativeFpApproximation(Opcode opcode) {
     case Opcode::V_RSQ_LEGACY_F32:
     case Opcode::V_RSQ_CLAMP_F32:
     case Opcode::V_SQRT_F32:
+    case Opcode::V_RCP_F16:
+    case Opcode::V_SQRT_F16:
     case Opcode::V_SQRT_F64:
         return true;
     default:
