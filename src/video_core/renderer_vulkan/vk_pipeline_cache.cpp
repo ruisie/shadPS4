@@ -1015,6 +1015,17 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     } else {
         module = CompileSPV(spv, instance.GetDevice());
     }
+    if (!module) {
+        // A module failure is an admission failure, not an ordinary pipeline
+        // miss.  Keep the program out of the native cache and let the caller
+        // retry the draw/dispatch through the Wave64 virtual executor.
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        LOG_ERROR(Render_Vulkan,
+                  "Cannot create Vulkan module for {} shader {:#x}; using virtual execution",
+                  info.hw_stage, info.pgm_hash);
+        return {};
+    }
 
     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
 
