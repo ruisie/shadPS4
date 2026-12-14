@@ -169,6 +169,7 @@ struct PassInfo {
 
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
+    bool dynamic_pointer_use{};
 
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
@@ -844,6 +845,28 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
             IR::ScalarReg ud_reg = ptr_lo->Arg(0).ScalarReg();
             pass_info.srt_roots[ud_reg] = ptr_lo;
         }
+    }
+
+    // The native SRT walker compacts each pointer's children into a new flat
+    // layout. A dynamic child offset cannot be compacted without preserving
+    // the guest sparse address space, so accepting it would make a dynamic
+    // descriptor index read a different resource. Route the whole shader to
+    // the virtual executor until the native ABI has a sparse SRT table.
+    for (const auto& [_, uses] : pass_info.pointer_uses) {
+        if (std::ranges::any_of(uses, [](const auto& entry) {
+                return !entry.first.IsImmediate();
+            })) {
+            pass_info.dynamic_pointer_use = true;
+            break;
+        }
+    }
+    if (pass_info.dynamic_pointer_use) {
+        LOG_ERROR(Render_Recompiler,
+                  "Shader {:#x}: dynamic shader-resource-table indexing requires virtual execution",
+                  program.info.pgm_hash);
+        program.info.translation_failed = true;
+        program.info.requires_virtual_execution = true;
+        return;
     }
 
     GenerateSrtProgram(program.info, pass_info);
