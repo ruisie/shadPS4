@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <limits>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
@@ -92,16 +93,17 @@ static std::optional<u32> ResolveSetPcTarget(std::span<const GcnInst> list, u32 
     if (arith.src_count < 2 || arith.src[1].field != OperandField::LiteralConst)
         return std::nullopt;
 
-    const u32 imm = arith.src[1].code;
-
-    const s32 signed_offset =
-        (arith.opcode == Opcode::S_ADD_U32) ? static_cast<s32>(imm) : -static_cast<s32>(imm);
-
-    const u32 base_pc = pc_map[setpc_index - 3] + getpc.length;
-
-    const u32 result_pc = static_cast<u32>(static_cast<s32>(base_pc) + signed_offset);
+    const s64 imm = static_cast<s32>(arith.src[1].code);
+    const s64 signed_offset =
+        (arith.opcode == Opcode::S_ADD_U32) ? imm : -imm;
+    const s64 base_pc = static_cast<s64>(pc_map[setpc_index - 3]) + getpc.length;
+    const s64 result = base_pc + signed_offset;
+    if (result < 0 || result > std::numeric_limits<u32>::max() || (result & 3) != 0) {
+        return std::nullopt;
+    }
+    const u32 result_pc = static_cast<u32>(result);
     LOG_DEBUG(Render_Recompiler, "SetPC target: {} + {} = {}", base_pc, signed_offset, result_pc);
-    return result_pc & ~0x3u;
+    return result_pc;
 }
 
 static constexpr size_t LabelReserveSize = 32;
