@@ -418,6 +418,8 @@ private:
 
     IR::VectorReg GetScratchVgpr(u32 offset);
 
+    void RejectInvalidOperand();
+
     struct LdsAccess {
         const IR::Inst* address;
         Opcode opcode;

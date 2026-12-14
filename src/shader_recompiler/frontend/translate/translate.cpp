@@ -22,6 +22,22 @@
 
 namespace Shader::Gcn {
 
+namespace {
+
+bool ValidRegisterOperand(const InstOperand& operand, u32 width) {
+    switch (operand.field) {
+    case OperandField::ScalarGPR:
+        return width <= ScalarGPRMax + 1u && operand.code <= ScalarGPRMax + 1u - width;
+    case OperandField::VectorGPR:
+        return width <= VectorGPRMax - VectorGPRMin + 1u &&
+               operand.code <= VectorGPRMax - VectorGPRMin + 1u - width;
+    default:
+        return true;
+    }
+}
+
+} // namespace
+
 static IR::VectorReg IterateBarycentrics(const RuntimeInfo& runtime_info, auto&& set_attribute) {
     if (runtime_info.hw_stage != HwStage::Fragment) {
         return IR::VectorReg::V0;
@@ -351,7 +367,10 @@ void Translator::EmitPrologue(IR::Block* first_block) {
 IR::VectorReg Translator::GetScratchVgpr(u32 offset) {
     const auto [it, is_new] = vgpr_map.try_emplace(offset);
     if (is_new) {
-        ASSERT_MSG(next_vgpr_num < 256, "Out of VGPRs");
+        if (next_vgpr_num >= 256) {
+            RejectInvalidOperand();
+            return IR::VectorReg::V0;
+        }
         const auto new_vgpr = static_cast<IR::VectorReg>(next_vgpr_num++);
         it->second = new_vgpr;
     }
@@ -369,6 +388,11 @@ T Translator::GetSrc(const InstOperand& operand) {
             return ir.Imm32(std::bit_cast<u32>(value));
         }
     };
+
+    if (!ValidRegisterOperand(operand, 1)) {
+        RejectInvalidOperand();
+        return get_imm(0U);
+    }
 
     T value{};
     switch (operand.field) {
@@ -418,9 +442,11 @@ T Translator::GetSrc(const InstOperand& operand) {
         value = get_imm(static_cast<float>(1.0f / (2.0f * std::numbers::pi)));
         break;
     case OperandField::Sdwa:
-        UNREACHABLE_MSG("unhandled SDWA");
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::Dpp:
-        UNREACHABLE_MSG("unhandled DPP");
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::VccLo:
         if constexpr (is_float) {
             value = ir.BitCast<IR::F32>(ir.GetVccLo());
@@ -444,7 +470,8 @@ T Translator::GetSrc(const InstOperand& operand) {
         break;
     case OperandField::Scc:
         if constexpr (is_float) {
-            UNREACHABLE();
+            RejectInvalidOperand();
+            return get_imm(0U);
         } else {
             value = IR::U32{ir.Select(ir.GetScc(), ir.Imm32(1u), ir.Imm32(0u))};
         }
@@ -466,7 +493,8 @@ T Translator::GetSrc(const InstOperand& operand) {
         }
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return get_imm(0U);
     }
 
     if constexpr (is_float) {
@@ -501,6 +529,11 @@ T Translator::GetSrc16(const InstOperand& operand) {
             return ir.Imm32(std::bit_cast<u32>(value));
         }
     };
+
+    if (!ValidRegisterOperand(operand, 1)) {
+        RejectInvalidOperand();
+        return get_imm(0U);
+    }
 
     const auto number_format = []() -> AmdGpu::NumberFormat {
         if constexpr (is_float) {
@@ -583,13 +616,11 @@ T Translator::GetSrc16(const InstOperand& operand) {
         value = get_imm(static_cast<float>(1.0f / (2.0f * std::numbers::pi)));
         break;
     case OperandField::Sdwa:
-        LOG_ERROR(Render_Recompiler, "unhandled SDWA");
-        value = get_imm(0U);
-        break;
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::Dpp:
-        LOG_ERROR(Render_Recompiler, "unhandled DPP");
-        value = get_imm(0U);
-        break;
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::VccLo:
         if constexpr (is_float) {
             value = IR::F32{
@@ -600,7 +631,8 @@ T Translator::GetSrc16(const InstOperand& operand) {
         }
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return get_imm(0U);
     }
 
     if constexpr (is_float) {
@@ -629,6 +661,11 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
     const auto get_imm = [&](auto value) -> IR::F32 {
         return ir.Imm32(std::bit_cast<float>(value));
     };
+
+    if (!ValidRegisterOperand(operand, 1)) {
+        RejectInvalidOperand();
+        return get_imm(0U);
+    }
 
     const auto extract = [&](auto value) -> IR::F32 {
         const auto getter_u = [&]() {
@@ -710,19 +747,20 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
         break;
     }
     case OperandField::VccHi:
-        UNREACHABLE();
-        break;
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::M0:
-        UNREACHABLE();
-        break;
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::Scc:
-        UNREACHABLE();
-        break;
+        RejectInvalidOperand();
+        return get_imm(0U);
     case OperandField::Inv2Pi:
         value = get_imm(static_cast<float>(1.0f / (2.0f * std::numbers::pi)));
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return get_imm(0U);
     }
 
     if (operand.input_modifier.neg_hi) {
@@ -745,6 +783,11 @@ T Translator::GetSrc64(const InstOperand& operand) {
             return ir.Imm64(std::bit_cast<u64>(value));
         }
     };
+
+    if (!ValidRegisterOperand(operand, 2)) {
+        RejectInvalidOperand();
+        return get_imm(0ULL);
+    }
 
     T value{};
     switch (operand.field) {
@@ -817,13 +860,15 @@ T Translator::GetSrc64(const InstOperand& operand) {
         break;
     case OperandField::ExecLo:
         if constexpr (is_float) {
-            UNREACHABLE();
+            RejectInvalidOperand();
+            return get_imm(0ULL);
         } else {
             value = ir.Ballot(ir.GetExec());
         }
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return get_imm(0ULL);
     }
 
     if constexpr (is_float) {
@@ -872,6 +917,11 @@ pk_type<T> Translator::GetSrcPk(const InstOperand& operand) {
                     operand.op_sel.op_sel_hi ? ir.Imm32(0U) : imm};
         }
     };
+
+    if (!ValidRegisterOperand(operand, 1)) {
+        RejectInvalidOperand();
+        return get_imm(0U);
+    }
 
     constexpr auto number_format = [&]() {
         if constexpr (is_float) {
@@ -962,7 +1012,8 @@ pk_type<T> Translator::GetSrcPk(const InstOperand& operand) {
         value = extract(ir.GetVccLo());
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return get_imm(0U);
     }
 
     if constexpr (is_float) {
@@ -988,6 +1039,10 @@ template pk_type<IR::U32> Translator::GetSrcPk<IR::U32, false>(const InstOperand
 template pk_type<IR::F32> Translator::GetSrcPk<IR::F32, false>(const InstOperand&);
 
 void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
+    if (!ValidRegisterOperand(operand, 1)) {
+        RejectInvalidOperand();
+        return;
+    }
     IR::U32F32 result = value;
     if (value.Type() == IR::Type::F32) {
         if (operand.output_modifier.multiplier != 0.f) {
@@ -1020,12 +1075,17 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
     case OperandField::M0:
         return ir.SetM0(result);
     default:
-        UNREACHABLE_MSG("Unknown field {}", u32(operand.field));
+        RejectInvalidOperand();
+        return;
     }
 }
 
 template <bool is_signed>
 void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
+    if (!ValidRegisterOperand(operand, 1)) {
+        RejectInvalidOperand();
+        return;
+    }
     IR::U32F32 result = value;
     if (value.Type() == IR::Type::F32) {
         if (operand.output_modifier.multiplier != 0.f) {
@@ -1076,7 +1136,8 @@ void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
         return ir.SetVectorReg(IR::VectorReg(operand.code), new_dst);
     }
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return;
     }
 }
 
@@ -1084,6 +1145,10 @@ template void Translator::SetDst16<false>(const InstOperand&, const IR::U32F32& 
 template void Translator::SetDst16<true>(const InstOperand&, const IR::U32F32& value);
 
 void Translator::SetDst64(const InstOperand& operand, const IR::U64F64& value_raw) {
+    if (!ValidRegisterOperand(operand, 2)) {
+        RejectInvalidOperand();
+        return;
+    }
     IR::U64F64 value_untyped = value_raw;
 
     const bool is_float = value_raw.Type() == IR::Type::F64 || value_raw.Type() == IR::Type::F32;
@@ -1131,7 +1196,8 @@ void Translator::SetDst64(const InstOperand& operand, const IR::U64F64& value_ra
         ir.SetExec(ir.InverseBallot(value_untyped));
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        RejectInvalidOperand();
+        return;
     }
 }
 
@@ -1263,6 +1329,11 @@ void Translator::LogMissingOpcode(const GcnInst& inst) {
               inst.src[0].dpp    ? " DPP"
               : inst.src[0].sdwa ? " SDWA"
                                  : "");
+    info.translation_failed = true;
+    info.requires_virtual_execution = true;
+}
+
+void Translator::RejectInvalidOperand() {
     info.translation_failed = true;
     info.requires_virtual_execution = true;
 }
