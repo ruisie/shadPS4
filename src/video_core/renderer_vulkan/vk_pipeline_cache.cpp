@@ -464,6 +464,22 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = liverpool->regs;
+    const auto& output_control = regs.vs_output_control;
+    const bool misc_outputs_requested = output_control.use_vtx_point_size ||
+                                        output_control.use_vtx_edge_flag ||
+                                        output_control.use_vtx_render_target_idx ||
+                                        output_control.use_vtx_viewport_idx ||
+                                        output_control.use_vtx_kill_flag ||
+                                        output_control.use_vtx_gs_cut_flag;
+    // MISC.{y,z} each carry one guest export. MapOutputs cannot preserve two
+    // meanings in the same component; its priority would otherwise silently
+    // discard either GS-cut/edge or render-target/kill state.
+    if ((!output_control.vs_out_misc_enable && misc_outputs_requested) ||
+        (output_control.use_vtx_edge_flag && output_control.use_vtx_gs_cut_flag) ||
+        (output_control.use_vtx_kill_flag && output_control.use_vtx_render_target_idx)) {
+        requires_virtual_execution = true;
+        return false;
+    }
     if (!magic_enum::enum_contains(regs.primitive_type)) {
         requires_virtual_execution = true;
         return false;
