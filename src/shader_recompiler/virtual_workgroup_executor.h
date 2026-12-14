@@ -741,7 +741,8 @@ struct BufferAddress {
     static constexpr Word ControlLimit = 4u << 20;
 
     explicit BufferAddress(Mask encoding)
-        : control{static_cast<Word>(encoding)}, scalar{static_cast<Word>(encoding >> 32)} {}
+        : control{static_cast<Word>(encoding) & ~(BufferGloballyCoherent | BufferSystemCoherent)},
+          scalar{static_cast<Word>(encoding >> 32)} {}
 
     bool IsIndexed() const { return control & Indexed; }
     bool HasVectorOffset() const { return control & VectorOffset; }

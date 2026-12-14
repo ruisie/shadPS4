@@ -3784,7 +3784,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const bool is_signed = inst.opcode == Opcode::BUFFER_LOAD_SBYTE ||
                                    inst.opcode == Opcode::BUFFER_LOAD_SSHORT;
             if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
-                buf.glc || buf.slc || !address || !Vector(b) || !Scalar(inst.src[2]) ||
+                !address || !Vector(b) || !Scalar(inst.src[2]) ||
                 sharp > ScalarRegisters - 4 || (buf.size != 1 && buf.size != 2))
                 return bad();
             if (!result.raw_buffer_sgpr)
@@ -3796,7 +3796,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             op = {Op::BufferTransfer, b.code, buf.idxen || buf.offen ? a.code : 0, sharp,
                   *address | (Mask{buf.size - 1u} << 13) | BufferTransferSubword |
-                      (store ? BufferTransferStore : 0u) | (is_signed ? BufferTransferSigned : 0u)};
+                      (store ? BufferTransferStore : 0u) | (is_signed ? BufferTransferSigned : 0u) |
+                      (buf.glc ? BufferGloballyCoherent : 0u) |
+                      (buf.slc ? BufferSystemCoherent : 0u)};
             break;
         }
         case Opcode::BUFFER_WBINVL1_SC:
@@ -3850,7 +3852,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             const auto address = EncodeBufferAddress(buf, a, inst.src[3]);
             if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
-                buf.glc || buf.slc || !address || !Vector(b) ||
+                !address || !Vector(b) ||
                 !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4 ||
                 count < 2 || count > 4 || b.code + count > VectorRegisters)
                 return bad();
@@ -3862,7 +3864,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 result.write_buffer_mask |= 1u << (sharp / 4);
             op = {Op::BufferTransfer, b.code, buf.idxen || buf.offen ? a.code : 0, sharp,
                   *address | ((count - 1) << 13) |
-                      (store ? 32768u : 0u)};
+                      (store ? 32768u : 0u) |
+                      (buf.glc ? BufferGloballyCoherent : 0u) |
+                      (buf.slc ? BufferSystemCoherent : 0u)};
             break;
         }
         case Opcode::BUFFER_LOAD_FORMAT_X:
@@ -3897,9 +3901,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                        : EncodeBufferAddress(raw, a, inst.src[3]);
             const Word sharp = inst.src[2].code * 4;
             const Word count = typed ? format.count : raw.count;
-            const bool invalid = typed ? format.addr64 || format.glc || format.slc || format.tfe ||
+            const bool invalid = typed ? format.addr64 || format.tfe ||
                                              !format.dfmt
-                                       : raw.addr64 || raw.lds || raw.glc || raw.slc || raw.tfe;
+                                       : raw.addr64 || raw.lds || raw.tfe;
             if (invalid || !count || count > 4 || !address || !Vector(b) ||
                 b.code + count > VectorRegisters || !Scalar(inst.src[2]) ||
                 sharp > ScalarRegisters - 4)
@@ -3917,7 +3921,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::FormattedBufferRead, b.code,
                   (*address & BufferAddress::NoVector) ? 0u : a.code, sharp,
                   *address | (Mask{count - 1} << 13) | (Mask{layout} << BufferFormatShift) |
-                      (store ? BufferTransferStore : 0u)};
+                      (store ? BufferTransferStore : 0u) |
+                      ((typed ? format.glc : raw.glc) ? BufferGloballyCoherent : 0u) |
+                      ((typed ? format.slc : raw.slc) ? BufferSystemCoherent : 0u)};
             break;
         }
         case Opcode::IMAGE_STORE:
@@ -4464,7 +4470,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             }
             const auto address = EncodeBufferAddress(buf, a, inst.src[3]);
             if (inst.encoding != Gcn::InstEncoding::MUBUF || buf.addr64 || buf.lds || buf.tfe ||
-                (!atomic && buf.glc) || buf.slc || !address || !Vector(b) ||
+                !address || !Vector(b) ||
                 !Scalar(inst.src[2]) || sharp > ScalarRegisters - 4)
                 return bad();
             if (!result.raw_buffer_sgpr)
@@ -4548,8 +4554,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 const Word operands = (wide ? 2u : 1u) * (AtomicTwoOperand(fn) ? 2u : 1u);
                 if (b.code > VectorRegisters - operands)
                     return bad();
-                flags |= (Mask{EncodeBufferImageAtomic(fn)} << 13) | (buf.glc ? 1u << 17 : 0u);
+                flags |= (Mask{EncodeBufferImageAtomic(fn)} << 13) |
+                         (buf.glc ? 1u << 17 : 0u);
             }
+            flags |= (buf.glc ? BufferGloballyCoherent : 0u) |
+                     (buf.slc ? BufferSystemCoherent : 0u);
             op = {wide    ? Op::BufferAtomic64
                   : atomic ? Op::BufferAtomic32
                   : write ? Op::BufferWrite32

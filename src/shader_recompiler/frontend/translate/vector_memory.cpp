@@ -294,11 +294,10 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
 void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                              const GcnInst& inst, u32 scalar_width, bool is_signed) {
     const auto& mubuf = inst.control.mubuf;
-    if (mubuf.addr64 || mubuf.lds || mubuf.tfe || mubuf.glc || mubuf.slc) {
-        // The native buffer ABI carries one 32-bit address tuple and has no
-        // per-instruction coherence/status model. Do not reinterpret
-        // address-space, cache-control, or status variants as ordinary
-        // resource-buffer accesses.
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
+        // Address-width, LDS, and trap/status variants use a different
+        // address space or result ABI. GLC/SLC are carried in BufferInstInfo
+        // and lowered by the SPIR-V memory-access path.
         return LogMissingOpcode(inst);
     }
     const u32 address_words = mubuf.idxen || mubuf.offen ? 1u + (mubuf.idxen && mubuf.offen) : 0u;
@@ -375,10 +374,10 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
 void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                               const GcnInst& inst, u32 scalar_width) {
     const auto& mubuf = inst.control.mubuf;
-    if (mubuf.addr64 || mubuf.lds || mubuf.tfe || mubuf.glc || mubuf.slc) {
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
         // LDS and address-width variants have different address spaces/ABI;
-        // TFE and per-instruction coherence are not represented by a native
-        // store operation.
+        // TFE has a status-result ABI. Coherence qualifiers are preserved in
+        // BufferInstInfo for the backend.
         return LogMissingOpcode(inst);
     }
     const u32 address_words = mubuf.idxen || mubuf.offen ? 1u + (mubuf.idxen && mubuf.offen) : 0u;
@@ -456,7 +455,7 @@ void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer
 template <typename T>
 void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mubuf = inst.control.mubuf;
-    if (mubuf.addr64 || mubuf.lds || mubuf.tfe || mubuf.glc || mubuf.slc) {
+    if (mubuf.addr64 || mubuf.lds || mubuf.tfe) {
         return LogMissingOpcode(inst);
     }
     constexpr bool wide = std::is_same_v<T, IR::U64>;

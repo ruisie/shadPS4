@@ -875,16 +875,28 @@ const uint BUFFER_TRANSFER_SUBWORD = 1u << 16u;
 const uint BUFFER_TRANSFER_SIGNED = 1u << 17u;
 const uint BUFFER_VECTOR_OFFSET = 1u << 18u;
 const uint BUFFER_NO_VECTOR = 1u << 19u;
+const uint BUFFER_GLOBALLY_COHERENT = 1u << 30u;
+const uint BUFFER_SYSTEM_COHERENT = 1u << 31u;
+const uint BUFFER_COHERENCE_MASK = BUFFER_GLOBALLY_COHERENT | BUFFER_SYSTEM_COHERENT;
 
 bool buffer_address_valid(uvec2 imm, uint a) {
-    uint kind = (imm.x >> 20u) & 3u;
-    bool indexed = (imm.x & BUFFER_INDEXED) != 0u;
-    bool offset = (imm.x & BUFFER_VECTOR_OFFSET) != 0u;
-    bool vector_address = (imm.x & BUFFER_NO_VECTOR) == 0u;
-    return imm.x < (1u << 22u) && kind != 3u && (kind != 1u || imm.y < 128u) &&
+    uint control = imm.x & ~BUFFER_COHERENCE_MASK;
+    uint kind = (control >> 20u) & 3u;
+    bool indexed = (control & BUFFER_INDEXED) != 0u;
+    bool offset = (control & BUFFER_VECTOR_OFFSET) != 0u;
+    bool vector_address = (control & BUFFER_NO_VECTOR) == 0u;
+    return control < (1u << 22u) && kind != 3u && (kind != 1u || imm.y < 128u) &&
            (kind != 2u || imm.y == 0u) &&
            (vector_address ? a < 256u - uint(offset) : a == 0u) &&
            (!offset || (vector_address && indexed)) && (!indexed || vector_address);
+}
+
+void buffer_coherence_before(uint control) {
+    if ((control & BUFFER_COHERENCE_MASK) != 0u) memoryBarrierBuffer();
+}
+
+void buffer_coherence_after(uint control) {
+    if ((control & BUFFER_COHERENCE_MASK) != 0u) memoryBarrierBuffer();
 }
 
 bool buffer_stride_valid(uint control, uint stride, uint bytes) {
@@ -1037,6 +1049,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
     if (dst > 256u - operands || b > 124u ||
         !buffer_address_valid(imm, a) || (!atom && (imm.x & (31u << 13u)) != 0u)) return INVALID;
     if (empty_mask(exec_mask)) return ADVANCED;
+    buffer_coherence_before(imm.x);
     for (uint i=0u;i<4u;++i) if (!s_defined(base,b+i)) return UNDEFINED_INPUT;
     if (null_buffer_descriptor(base + SGPR + b)) {
         if (!buffer_address_defined(base, a, imm, exec_mask)) return UNDEFINED_INPUT;
@@ -1143,6 +1156,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
             words[address] = value.x;
             if (wide) words[address + 1u] = value.y;
         }
+        buffer_coherence_after(imm.x);
         return ADVANCED;
     }
     for (uint lane = 0u; lane < 64u; ++lane) {
@@ -1153,6 +1167,7 @@ uint step_buffer(uint base, uvec2 exec_mask, uint op, uint dst, uint a, uint b, 
         else
             words[address] = values[lane].x;
     }
+    buffer_coherence_after(imm.x);
     return ADVANCED;
 }
 
@@ -1461,6 +1476,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
                 (formatted&&subword)||!buffer_address_valid(imm,a)||
                 dst>256u-width)))return INVALID;
     if(!scalar&&empty_mask(mask))return ADVANCED;
+    buffer_coherence_before(imm.x);
     for(uint k=0u;k<4u;++k)if(!s_defined(base,b+k))return UNDEFINED_INPUT;
     if (!scalar && null_buffer_descriptor(base + SGPR + b)) {
         if (!buffer_address_defined(base, a, imm, mask)) return UNDEFINED_INPUT;
@@ -1608,6 +1624,7 @@ uint step_buffer_transfer(uint base,uvec2 mask,uint op,uint dst,uint a,uint b,uv
             else write_v(base,dst+k,lane,values[lane*4u+k]);
         }
     }
+    buffer_coherence_after(imm.x);
     return ADVANCED;
 }
 

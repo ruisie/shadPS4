@@ -124,6 +124,15 @@ VGPR を lane ごとに変え、lane 0 inactive・31/32 active と空 EXEC を�
 結果からゲスト生成順を表す ID、所有者引継ぎ、未発行 wave の順序枠の解放条件を判別する。
 比較対象の GFX11 Mesa 例から PS4 の lane や offset 値を採用しない。
 
+**MUBUF GLC/SLC。** 通常の raw/typed buffer load/store/atomic は、アドレス幅、LDS、
+TFE/status ABI と分離したうえで、GLC/SLC を `BufferInstInfo` から native SPIR-V と
+virtual ABI の両方へ渡す。native の load/store は `Volatile`、coherent atomic は
+Device scope の `AcquireRelease | CrossWorkgroupMemory` とし、virtual Vulkan の
+coherent SSBO は操作の前後で `memoryBarrierBuffer()` を発行する。GLC の atomic old-value
+返却は既存の IR 戻り値で維持する。これは Vulkan device 内の可視性を実装する限定 profile
+であり、CPU/host との system scope を証明するものではない。`addr64`、`lds`、`tfe` と
+geometry/off-chip の専用 ring 契約は従来どおり拒否する。
+
 **GWS/off-chip LDS と SRT。** 既存 `SynchronizedStageContract` に、guest 側の
 参加者が確定する場合のみ GWS partition lease を与える。barrier/fence の世代、
 slot、owner を checkpoint ごとに保持する。off-chip は `base + patch_slot * stride +

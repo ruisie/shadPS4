@@ -334,6 +334,10 @@ constexpr bool IsGdsAccess(Op op) {
 inline constexpr Word BufferTransferStore = 1u << 15;
 inline constexpr Word BufferTransferSubword = 1u << 16;
 inline constexpr Word BufferTransferSigned = 1u << 17;
+// Bits 30 and 31 are outside the encoded address/control fields. They carry
+// the MUBUF cache-coherence qualifiers through the virtual ABI.
+inline constexpr Word BufferGloballyCoherent = 1u << 30;
+inline constexpr Word BufferSystemCoherent = 1u << 31;
 
 constexpr bool HasDynamicBranch(Op op) {
     return op == Op::ScalarIndirectPc || op == Op::Join || op == Op::ForkGlobal;
