@@ -167,7 +167,8 @@ struct ImageResource {
         } else if (post_op == SharpFetchPostOp::BitwiseAndDw1WithImm) {
             reinterpret_cast<u32*>(&image)[1] &= post_op_dw1_mask;
         }
-        if (!image.Valid()) {
+        if (!image.Valid() || image.base_level > image.last_level ||
+            image.base_array > image.last_array) {
             image = AmdGpu::Image::Null(is_depth);
         } else if (is_depth) {
             const auto data_fmt = image.GetDataFmt();
@@ -240,6 +241,10 @@ struct SamplerResource {
         } else if (post_op == SharpFetchPostOp::ClearAnisoRatioAndThreshold) {
             sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
             sampler.aniso_threshold.Assign(0);
+        }
+        if (!sampler.Valid()) {
+            info.user_data_read_failed = true;
+            return {};
         }
         return sampler;
     }

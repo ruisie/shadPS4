@@ -149,8 +149,13 @@ inline std::optional<Word> ReadPointSize(std::span<const Word> state, Word invoc
 inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, Word invocation,
                                 Word clip_mask, Word cull_mask, VertexOutput& output,
                                 Word lds_words = 0) {
+    if ((clip_mask | cull_mask) & ~0xffu || (clip_mask & cull_mask)) {
+        // A component cannot be both clip and cull distance.  Choosing one
+        // side here would make the export ABI depend on helper call order.
+        return false;
+    }
     clip_mask &= 0xffu;
-    cull_mask &= 0xffu & ~clip_mask;
+    cull_mask &= 0xffu;
     output.clip_distance_mask = clip_mask;
     output.cull_distance_mask = cull_mask;
     for (Word target = 14; target <= 15; ++target) {
