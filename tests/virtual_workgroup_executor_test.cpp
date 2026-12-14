@@ -161,6 +161,37 @@ static void TestBoundedImageAtomics() {
     }
 }
 
+static void TestSystemCoherentImageTransactions() {
+    constexpr Word system = ImageSystemCoherent;
+    const std::array<Word, 8> descriptor{1, 4u << 20, 1, 4u | (5u << 3) |
+                                                (6u << 6) | (7u << 9),
+                                         0, 0, 0, 0};
+    std::array<Word, 6> data{1, 1, 0, 0, 0, 1};
+    RawBufferView bindings[] = {
+        {std::array<Word, 4>{descriptor[0], descriptor[1], descriptor[2], descriptor[3]}, data,
+         0, ResourceKind::ImageWriteLow},
+        {std::array<Word, 4>{descriptor[4], descriptor[5], descriptor[6], descriptor[7]}, data,
+         4, ResourceKind::ImageWriteHigh},
+    };
+    WorkgroupState group(1, 0);
+    auto& wave = group.Waves()[0];
+    for (Word i = 0; i < 8; ++i)
+        wave.SetScalar(i, descriptor[i]);
+    wave.SetVector(0, 0, 0);
+    wave.SetVector(1, 0, 0);
+    wave.SetVector(2, 0, 9);
+    const Instruction code[] = {
+        {Op::ImageStore2D, 2, 0, 0, system | 1u},
+        {Op::ImageLoad2D, 4, 0, 0, system | 1u},
+        {Op::ImageAtomic2D, 6, 0, 0, system | Word(AtomicFunction::Add) | 16u},
+        {Op::Halt},
+    };
+    assert(group.Run(code, 8, std::span{bindings}) == Status::Halted);
+    assert(data[2] == 18u);
+    assert(wave.vgpr[4][0] == 9u);
+    assert(wave.vgpr[6][0] == 9u);
+}
+
 static void TestBufferTfePreservesStatusRegister() {
     const std::array<Word, 4> descriptor{0x1000, 0, 1, 0};
     std::array<Word, 1> data{0x12345678u};
@@ -506,6 +537,7 @@ int main() {
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();
+    TestSystemCoherentImageTransactions();
     TestBufferTfePreservesStatusRegister();
     using namespace Shader::Virtual;
     std::size_t checks = 0;

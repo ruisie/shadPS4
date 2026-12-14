@@ -1524,6 +1524,18 @@ struct VirtualStorageImage {
         if (inst.op != V::Op::ImageLoad2D && inst.op != V::Op::ImageStore2D &&
             inst.op != V::Op::ImageAtomic2D)
             return true;
+        // Coherence is a storage-image qualifier.  It is not meaningful for
+        // sampler queries, packed transfers, or sampled reads, and the
+        // high-bit system-coherent form must not be confused with the
+        // low-bit atomic old-value return flag.  Keep malformed IR out of
+        // snapshot admission instead of deferring the failure to the wave
+        // executor after resources have been captured.
+        const V::Mask coherence = V::ImageGloballyCoherent | V::ImageSystemCoherent;
+        const bool query = (inst.imm & (V::ImageQueryDimensions | V::ImageQueryLod)) != 0;
+        if ((inst.imm & coherence) &&
+            ((inst.imm & (16u | V::ImagePacked)) || query ||
+             (inst.op == V::Op::ImageAtomic2D && (inst.imm & V::ImageGloballyCoherent))))
+            return false;
         if (bool(inst.imm & V::ImageArrayView) != layout.IsArray() ||
             (inst.op == V::Op::ImageLoad2D && (inst.imm & V::ImageDepthCompare)))
             return false;
