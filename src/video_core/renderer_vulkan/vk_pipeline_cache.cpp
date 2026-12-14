@@ -111,7 +111,15 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
         BuildCommon(regs.ls_program);
         Shader::TessellationDataConstantBuffer tess_constants{};
         const auto* hull_info = infos[u32(SwStage::TessellationControl)];
-        hull_info->ReadTessConstantBuffer(tess_constants);
+        if (!hull_info || !hull_info->ReadTessConstantBuffer(tess_constants)) {
+            // The LS ABI depends on the HS tessellation constant buffer.  A
+            // missing or unmapped V# must not turn into a zero stride and a
+            // native pipeline with a different patch layout.
+            info.user_data_read_failed = true;
+            info.translation_failed = true;
+            info.requires_virtual_execution = true;
+            break;
+        }
         info.hw.ls.ls_stride = tess_constants.ls_stride;
         break;
     }
