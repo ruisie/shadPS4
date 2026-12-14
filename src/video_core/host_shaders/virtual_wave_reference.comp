@@ -5772,6 +5772,7 @@ uint step_wave(uint w) {
     case DEVICE_MEMORY_BARRIER:
         if (dst != 0u || a != 0u || b != 0u || any(notEqual(imm,uvec2(0u))))
             return INVALID;
+        memoryBarrierBuffer();
         break;
     case SCALAR_INDIRECT_PC: {
         bool link=dst!=128u;

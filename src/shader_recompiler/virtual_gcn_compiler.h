@@ -1106,9 +1106,17 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::DS_NOP:
         case Opcode::V_NOP:
         case Opcode::S_NOP:
-        case Opcode::S_WAITCNT:
             // All operations admitted here complete synchronously.
             op.op = Op::Nop;
+            break;
+        case Opcode::S_WAITCNT:
+            // The reference executor has no asynchronous guest queues, but
+            // the all-zero wait still carries a device-memory ordering point
+            // for the Vulkan implementation. Other thresholds require queue
+            // completion state and must remain an explicit fallback.
+            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm != 0)
+                return bad();
+            op.op = Op::DeviceMemoryBarrier;
             break;
         case Opcode::S_SETHALT:
             if (inst.encoding != Gcn::InstEncoding::SOPP ||
