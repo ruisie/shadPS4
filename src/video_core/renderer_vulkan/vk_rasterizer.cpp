@@ -7520,6 +7520,8 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
 }
 
 u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
+    if (!size || static_cast<u64>(addr) > std::numeric_limits<u64>::max() - size)
+        return 0;
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto it = mapped_ranges.find(addr);
     if (it == mapped_ranges.end()) {
@@ -7529,6 +7531,8 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
+    if (!size || static_cast<u64>(addr) > std::numeric_limits<u64>::max() - size)
+        return;
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
@@ -7540,6 +7544,8 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+    if (!size || static_cast<u64>(addr) > std::numeric_limits<u64>::max() - size)
+        return;
     buffer_cache.InvalidateMemory(addr, size);
     liverpool->SendCommand<true>([this, addr, size] { texture_cache.UnmapMemory(addr, size); });
     {
