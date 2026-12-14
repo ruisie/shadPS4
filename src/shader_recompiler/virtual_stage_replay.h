@@ -234,6 +234,12 @@ inline std::optional<std::vector<VertexOutput>> GatherTesOutputs(
                                      cull_distance_mask, out)) {
                 return std::nullopt;
             }
+            if (const auto layer = ReadLayer(states[w], wave.count, lane)) {
+                out.layer = *layer;
+                out.has_layer = true;
+                out.render_target_index = *layer;
+                out.has_render_target_index = true;
+            }
             for (Word target : parameters) {
                 auto param = ReadTarget(states[w], wave.count, lane, target);
                 if (!param) {
