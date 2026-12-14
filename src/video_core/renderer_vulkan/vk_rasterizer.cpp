@@ -5334,7 +5334,20 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         }
         using Fn = V::Float64::Function;
         const auto fn = V::Float64::DecodeFunction(inst.imm);
-        return fn == Fn::Reciprocal || fn == Fn::Sqrt;
+        // FP64 sqrt is evaluated by the integer-only reference routine in the
+        // virtual kernel.  RCP/RSQ (including their clamp forms) are guest
+        // approximation instructions; the approximation table and exceptional
+        // value behavior are not established, so keep those on the explicit
+        // rejection path.
+        switch (fn) {
+        case Fn::Reciprocal:
+        case Fn::ReciprocalSqrt:
+        case Fn::ReciprocalClamp:
+        case Fn::ReciprocalSqrtClamp:
+            return true;
+        default:
+            return false;
+        }
     });
     if (needs_guest_approximation) {
         return false;
