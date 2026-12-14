@@ -434,7 +434,10 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     }
     std::array<ClipVertex, 3> cv{};
     std::array<Fragment::Vertex, 3> projected{};
-    std::array<double, 3> w{};
+    // Keep the source clip W values.  The clipped endpoint has a different W,
+    // but linear interpolation is reconstructed in the original primitive
+    // basis and must not use that generated W as a source weight.
+    std::array<double, 3> original_w{};
     for (Word i = 0; i < corners; ++i) {
         for (Word c = 0; c < 4; ++c) {
             cv[i].position[c] = std::bit_cast<float>(original[i].position[c]);
@@ -476,7 +479,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             if (corners == 1 && (options.user_clip_mask & (1u << plane)) &&
                 cv[i].user_clip_distances[plane] < 0)
                 return {Status::Empty, {}};
-        w[i] = p[3];
+        original_w[i] = p[3];
         const double iw = 1.0 / p[3];
         const double x = (p[0] * iw * viewport.scale_x + viewport.offset_x) * Fragment::Subpixel;
         const double y = (p[1] * iw * viewport.scale_y + viewport.offset_y) * Fragment::Subpixel;
@@ -526,7 +529,6 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
             if (!centered(projected[i].position, x, y))
                 return {Status::UnverifiedTopology, {}};
-            w[i] = p[3];
         }
     }
     for (Word distance = 0; distance < 8; ++distance) {
@@ -559,13 +561,13 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     Fragment::SampleRectangle rect{{a.x - half, a.y - half}, {a.x + half, a.y + half}};
     projected[2] = projected[0];
     cv[2] = cv[0];
-    w[2] = w[0];
+    original_w[2] = original_w[0];
     if (corners == 1) {
         projected[1] = projected[0];
         projected[1].position.x += 2 * half;
         projected[2].position.y += 2 * half;
         cv[1] = cv[0];
-        w[1] = w[0];
+        original_w[1] = original_w[0];
     } else {
         const auto b = projected[1].position;
         if ((a.x == b.x) == (a.y == b.y))
@@ -597,7 +599,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         return {Status::InvalidInput, {}};
     // Nonpolygon primitives use the front face, independent of cull mode.
     triangle->positive_winding = options.front_positive;
-    return {Status::Success, {{*triangle, cv, w, provoking, 0, rect, corners == 1}}};
+    return {Status::Success,
+            {{*triangle, cv, original_w, provoking, 0, rect, corners == 1}}};
 }
 
 // Return interpolation coefficients in the original primitive (not in the

@@ -66,6 +66,21 @@ int main() {
     fractional_clipped[1] = V(0.375f, -0.625f, 0.7f, 1, 29);
     assert(R::SetupPointOrLine(fractional_clipped, 2, 0, vp, {}, false).status ==
            F::RasterStatus::UnverifiedTopology);
+    // The generated z=0 endpoint has W=1.5, while the source endpoint W values
+    // are 1 and 2.  Non-perspective interpolation must retain those source W
+    // values for reconstruction rather than replacing them with the cut W.
+    std::array<R::VertexOutput, 3> nonuniform_line{
+        V(-0.625f, -0.625f, -0.5f, 1.0f, 17),
+        V(0.25f, -1.25f, 0.5f, 2.0f, 29),
+        V(-0.625f, -0.625f, -0.5f, 1.0f, 17),
+    };
+    const auto clipped_line = R::SetupPointOrLine(nonuniform_line, 2, 0, vp, {}, false);
+    assert(clipped_line.status == F::RasterStatus::Success && clipped_line.triangles.size() == 1);
+    const auto& clipped_line_triangle = clipped_line.triangles[0];
+    assert(clipped_line_triangle.original_w[0] == 1.0);
+    assert(clipped_line_triangle.original_w[1] == 2.0);
+    assert(clipped_line_triangle.vertices[0].position[3] !=
+           clipped_line_triangle.original_w[0]);
     const auto a=V(-1,-1,0.5f,1,17),b=V(2,-1,0.5f,1,29);
     const auto c=V(2,1,0.5f,1,43),d=V(-1,1,0.5f,1,59);
     const std::array<R::VertexOutput,3> originals[]={{a,b,c},{a,c,d}};
