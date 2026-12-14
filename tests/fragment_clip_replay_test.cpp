@@ -58,6 +58,14 @@ int main() {
     diagonal[1] = V(0.375f,0.375f,0.75f,1,29);
     assert(R::SetupPointOrLine(diagonal, 2, 0, vp, {}, false).status ==
            F::RasterStatus::UnverifiedTopology);
+    // Both source endpoints are pixel centered, but clipping the first one
+    // against z=0 produces a fractional screen coordinate. The axis-aligned
+    // rectangle replay cannot represent that endpoint exactly.
+    auto fractional_clipped = line;
+    fractional_clipped[0] = V(-0.625f, -0.625f, -0.3f, 1, 17);
+    fractional_clipped[1] = V(0.375f, -0.625f, 0.7f, 1, 29);
+    assert(R::SetupPointOrLine(fractional_clipped, 2, 0, vp, {}, false).status ==
+           F::RasterStatus::UnverifiedTopology);
     const auto a=V(-1,-1,0.5f,1,17),b=V(2,-1,0.5f,1,29);
     const auto c=V(2,1,0.5f,1,43),d=V(-1,1,0.5f,1,59);
     const std::array<R::VertexOutput,3> originals[]={{a,b,c},{a,c,d}};

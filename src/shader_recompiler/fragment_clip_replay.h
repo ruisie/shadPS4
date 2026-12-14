@@ -411,6 +411,11 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                                   Word provoking, const Viewport& viewport, ClipOptions options,
                                   bool last_pixel) {
     using Status = Fragment::RasterStatus;
+    const auto centered = [](const Fragment::Point point, double x, double y) {
+        return x == double(point.x) && y == double(point.y) &&
+               (point.x - Fragment::Subpixel / 2) % Fragment::Subpixel == 0 &&
+               (point.y - Fragment::Subpixel / 2) % Fragment::Subpixel == 0;
+    };
     if (corners < 1 || corners > 2 || provoking >= corners ||
         static_cast<unsigned>(options.depth) > 1 || static_cast<unsigned>(options.cull) > 3 ||
         options.user_clip_mask & ~0x3fu ||
@@ -481,10 +486,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
             return {Status::InvalidInput, {}};
         projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
-        const auto q = projected[i].position;
-        if (x != double(q.x) || y != double(q.y) ||
-            (q.x - Fragment::Subpixel / 2) % Fragment::Subpixel ||
-            (q.y - Fragment::Subpixel / 2) % Fragment::Subpixel)
+        if (!centered(projected[i].position, x, y))
             return {Status::UnverifiedTopology, {}};
     }
     if (corners == 2) {
@@ -522,6 +524,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
                 return {Status::InvalidInput, {}};
             projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
+            if (!centered(projected[i].position, x, y))
+                return {Status::UnverifiedTopology, {}};
             w[i] = p[3];
         }
     }
