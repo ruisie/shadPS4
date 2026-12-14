@@ -243,13 +243,13 @@ shader が見る mip/slice は view 相対。snapshot と alias 照合には bac
 
 | 実装単位 | 本体 | 回帰テスト |
 | --- | ---: | ---: |
-| Wave64、命令、native admission | 800–1,600 | 450–900 |
+| Wave64、命令、native admission | 650–1,450 | 450–900 |
 | LDS/GDS/GWS、atomics、SRT/alias | 900–1,800 | 450–950 |
 | Texture、storage image | 700–1,400 | 350–700 |
 | Tessellation、Geometry、stage I/O | 800–1,600 | 350–750 |
 | Fragment、EQAA、depth/color 出力 | 950–1,950 | 450–950 |
 | Renderer 選択、反映、失敗時の処理 | 350–750 | 150–350 |
-| 合計 | 4,500–9,100 | 2,200–4,600 |
+| 合計 | 4,350–8,950 | 2,200–4,600 |
 
 この仕様書の記述は実装計画と判定条件。実装済み範囲の一覧は
 [進捗資料](gpu_shader_implementation_status.md)に記録する。

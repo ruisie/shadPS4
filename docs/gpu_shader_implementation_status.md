@@ -69,7 +69,7 @@ GitHub Actions passed the Ubuntu, Windows and macOS C++ test jobs, the Windows S
 The [remaining implementation specification](gpu_remaining_implementation_spec.md) defines
 the implementation boundaries, missing guest observations, and acceptance tests for these items.
 
-The current feature-based planning estimate is approximately 4,500–9,100 production lines and
+The current feature-based planning estimate is approximately 4,350–8,950 production lines and
 2,200–4,600 test lines. This is not a subtraction of changed lines: it excludes the completed
 window-offset, viewport-index, point-size, image-unmap, FMASK invalidation, resolve-guard and
 native/virtual selection work, while retaining the unimplemented semantics and hardware-proof
