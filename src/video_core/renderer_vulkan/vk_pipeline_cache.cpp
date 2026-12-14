@@ -476,7 +476,8 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
     // discard either GS-cut/edge or render-target/kill state.
     if ((!output_control.vs_out_misc_enable && misc_outputs_requested) ||
         (output_control.use_vtx_edge_flag && output_control.use_vtx_gs_cut_flag) ||
-        (output_control.use_vtx_kill_flag && output_control.use_vtx_render_target_idx)) {
+        (output_control.use_vtx_kill_flag && output_control.use_vtx_render_target_idx) ||
+        (output_control.clip_distance_enable & output_control.cull_distance_enable)) {
         requires_virtual_execution = true;
         return false;
     }
