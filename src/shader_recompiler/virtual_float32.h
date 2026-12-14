@@ -308,7 +308,8 @@ constexpr bool ApproximationAdmissible(Function f, Word a, Word mode) {
         const Word exp = (a >> 23) & 255u;
         return exp >= 2 && exp <= 252;
     }
-    return !(a & ~Sign) || a == Infinity || (Finite(a) && !(a & Sign));
+    return !(a & ~Sign) || a == Infinity || a == (Sign | Infinity) ||
+           (Finite(a) && !(a & Sign));
 }
 constexpr Word EvalApproximation(Function f, Word a, Word mode) {
     a = FlushInput(a, mode);
@@ -317,6 +318,8 @@ constexpr Word EvalApproximation(Function f, Word a, Word mode) {
         if ((a & ~Sign) == Infinity) return a & Sign;
         return Divide(one, a, mode);
     }
+    if (a == (Sign | Infinity))
+        return QuietNan(Infinity);
     const Word root = Sqrt(a, mode);
     if (f == Function::Sqrt) return root;
     if (root == Infinity) return 0;
