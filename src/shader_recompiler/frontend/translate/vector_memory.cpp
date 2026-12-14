@@ -957,6 +957,7 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const u32 count = std::popcount(u32(mimg.dmask));
     if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc ||
         flags.test(MimgModifier::CoarseDerivative) || !count ||
+        (flags.test(MimgModifier::Pcf) && mimg.dmask != 1) ||
         inst.src[0].code > 256 - ImageSampleAddressCount(mimg, false) ||
         inst.dst[0].code > 256 - count ||
         inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) || inst.src[3].code * 4 > 252u) {
@@ -1001,6 +1002,7 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
     if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc || flags.test(MimgModifier::Lod) ||
         flags.test(MimgModifier::LodBias) ||
         flags.test(MimgModifier::LodClamp) || flags.test(MimgModifier::Level0) ||
+        flags.test(MimgModifier::Derivative) ||
         flags.test(MimgModifier::CoarseDerivative) ||
         inst.src[0].code > 256 - ImageSampleAddressCount(mimg, true) ||
         inst.dst[0].code > 252 || inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
