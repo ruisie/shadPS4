@@ -2061,6 +2061,79 @@ static void CheckGeometryMiscCutFlag() {
     assert(draw.vertices.size() == 3 && draw.primitives.size() == 1);
 }
 
+static void CheckGeometrySpecialInput() {
+    const T::PatchIdentity patch{};
+    std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {0, 0, 0, 0}, {}},
+        R::VertexOutput{patch, {1, 0, 0, 1}, {}},
+        R::VertexOutput{patch, {0, 1, 0, 1}, {}},
+    };
+    for (Word i = 0; i < vertices.size(); ++i) {
+        vertices[i].has_viewport_index = true;
+        vertices[i].viewport_index = 3 + i;
+        vertices[i].has_render_target_index = true;
+        vertices[i].render_target_index = 2 + i;
+        vertices[i].clip_distance_mask = 1;
+        vertices[i].clip_distances[0] = 0x100 + i;
+        vertices[i].parameters.push_back({32, 15, {0x200 + i, 0x300 + i, 0x400 + i,
+                                                   0x500 + i}});
+    }
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 2}}};
+    std::vector<Instruction> code;
+    for (Word corner = 0; corner < 3; ++corner) {
+        code.push_back({Op::VImm, 0, 0, 0, corner * 4});
+        code.insert(code.end(), {
+            {Op::GeometryRead, 4, 0, 4, 0},
+            {Op::GeometryRead, 5, 0, 4, 1},
+            {Op::GeometryRead, 6, 0, 4, 2},
+            {Op::GeometryRead, 7, 0, 4, 3},
+            {Op::GeometryRead, 8, 0, 4, 6},  // MISC.z: render-target index
+            {Op::GeometryRead, 9, 0, 4, 7},  // MISC.w: viewport index
+            {Op::GeometryRead, 10, 0, 4, 8}, // CCDIST0.x
+            {Op::GeometryRead, 11, 0, 4, 12}, // ordinary parameter x
+            {Op::GeometryRead, 12, 0, 4, 13},
+            {Op::GeometryRead, 13, 0, 4, 14},
+            {Op::GeometryRead, 14, 0, 4, 15},
+            {Op::Export, 12, 15, 0, 0x07060504u},
+            {Op::Export, 13, 12, 0, 0x09080000u},
+            {Op::Export, 14, 1, 0, 0x0000000au},
+            {Op::Export, 32, 15, 0, 0x0e0d0c0bu},
+            {Op::GeometryEmit, 0, 0, 8, 2},
+        });
+    }
+    code.push_back({Op::Halt});
+    const R::GeometryStage stage{
+        .code = code,
+        .input_targets = 1,
+        .input_corners = 3,
+        .output_targets = 1,
+        .input_special_targets = GeometrySpecialMisc | GeometrySpecialClipCull0,
+        .output_special_targets = GeometrySpecialMisc | GeometrySpecialClipCull0,
+        .input_special_components = 12 | (1u << 4),
+        .output_special_components = 12 | (1u << 4),
+        .input_slot = 4,
+        .output_slot = 8,
+        .max_vertices = 3,
+        .clip_distance_mask = 1,
+        .read_viewport_index = true,
+        .read_render_target_index = true,
+    };
+    R::CpuDrawBackend backend;
+    const auto draw = R::ExecuteGeometryStage(vertices, primitives, stage, backend, false);
+    assert(draw.status == R::DrawStatus::Success);
+    assert(draw.vertices.size() == 3 && draw.primitives.size() == 1);
+    for (Word i = 0; i < draw.vertices.size(); ++i) {
+        const auto& output = draw.vertices[i];
+        assert(output.position == vertices[i].position);
+        assert(output.render_target_index == vertices[i].render_target_index);
+        assert(output.viewport_index == vertices[i].viewport_index);
+        assert(output.clip_distance_mask == 1);
+        assert(output.clip_distances[0] == vertices[i].clip_distances[0]);
+        assert(output.parameters.size() == 1 && output.parameters[0].target == 32);
+        assert(output.parameters[0].values == vertices[i].parameters[0].values);
+    }
+}
+
 static void CheckScheduledTessellation() {
     T::ReplayPlan plan;
     const T::PatchIdentity patch{};
@@ -2121,6 +2194,7 @@ static void CheckPrivateStageRollback() {
 int main() {
     CheckScheduledGeometry();
     CheckGeometryMiscCutFlag();
+    CheckGeometrySpecialInput();
     CheckScheduledTessellation();
     CheckPrivateStageRollback();
     CheckCrossStageAccessDomains();

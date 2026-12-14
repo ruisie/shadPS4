@@ -3116,8 +3116,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     std::vector<V::GeometryCopyAttribute> copy_attributes;
     std::optional<V::GeometryRingLayout> es_ring, gs_ring;
-    u32 gs_input_mask = 0, gs_output_mask = 0, gs_output_special_targets = 0,
-        gs_output_special_components = 0;
+    u32 gs_input_mask = 0, gs_input_special_targets = 0, gs_input_special_components = 0,
+        gs_output_mask = 0, gs_output_special_targets = 0, gs_output_special_components = 0;
+    bool geometry_input_point_size = false;
+    bool geometry_input_viewport_index = false;
+    bool geometry_input_render_target_index = false;
     constexpr u32 gs_input_slot = 120, gs_output_slot = 124;
     if (geometry) {
         const u32 input_components = regs.vgt_esgs_ring_itemsize;
@@ -3160,8 +3163,39 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (written[t])
                 gs_output_mask |= 1u << (t - 32);
         }
-        const u32 count = input_components / 4 - 1;
+        // The ESGS ring is ordered as POSITION, MISC, CCDIST0, CCDIST1,
+        // then ordinary parameter exports.  Keep that order in the private
+        // replay ring instead of exposing the special vectors as fabricated
+        // generic parameters.  The copy shader and the virtual GeometryRead
+        // selector both address this canonical vector order.
+        const u32 misc_components =
+            (point_size_enabled ? 1u : 0u) |
+            (out.use_vtx_render_target_idx ? 4u : 0u) |
+            (viewport_indexed ? 8u : 0u);
+        const u32 special_components = (out.vs_out_misc_enable ? misc_components : 0u);
+        if (special_components)
+            gs_input_special_targets |= V::GeometrySpecialMisc;
+        if (distance_mask & 0x0fu)
+            gs_input_special_targets |= V::GeometrySpecialClipCull0;
+        if (distance_mask & 0xf0u)
+            gs_input_special_targets |= V::GeometrySpecialClipCull1;
+        gs_input_special_components = special_components |
+                                      ((distance_mask & 0x0fu) << 4) |
+                                      (((distance_mask >> 4) & 0x0fu) << 8);
+        const u32 special_vectors = std::popcount(gs_input_special_targets);
+        const u32 total_vectors = input_components / 4;
+        if (total_vectors < 1 + special_vectors)
+            return false;
+        const u32 count = total_vectors - 1 - special_vectors;
+        if (count > 32)
+            return false;
         gs_input_mask = count == 32 ? ~u32{0} : (1u << count) - 1;
+        geometry_input_point_size =
+            (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 1u);
+        geometry_input_render_target_index =
+            (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 4u);
+        geometry_input_viewport_index =
+            (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 8u);
         if (out.vs_out_misc_enable &&
             (point_size_enabled || viewport_indexed || out.use_vtx_render_target_idx ||
              out.use_vtx_gs_cut_flag))
@@ -3658,9 +3692,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vgt_instance_step_rate_1,
                           {},
                           nullptr,
-                          point_size_enabled && !tessellated && !geometry,
-                          viewport_indexed,
-                          out.use_vtx_render_target_idx,
+                          !tessellated &&
+                              (geometry ? geometry_input_point_size : point_size_enabled),
+                          !tessellated &&
+                              (geometry ? geometry_input_viewport_index : viewport_indexed),
+                          !tessellated &&
+                              (geometry ? geometry_input_render_target_index
+                                        : out.use_vtx_render_target_idx),
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable};
     std::vector<IndirectSubdraw> subdraws;
@@ -4516,9 +4554,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           gs_input_mask,
                           input_corners,
                           gs_output_mask,
-                          0,
+                          gs_input_special_targets,
                           gs_output_special_targets,
-                          0,
+                          gs_input_special_components,
                           gs_output_special_components,
                           gs_input_slot,
                           gs_output_slot,
