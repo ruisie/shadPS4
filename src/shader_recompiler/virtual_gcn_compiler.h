@@ -273,7 +273,10 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
             return std::nullopt;
         switch (inst.opcode) {
         case Opcode::S_NOP:
+            break;
         case Opcode::S_WAITCNT:
+            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm != 0)
+                return std::nullopt;
             break;
         case Opcode::S_ENDPGM:
             halted = true;
