@@ -12,8 +12,10 @@ u32 GcnInst::BranchTarget(u32 pc) const {
 }
 
 bool GcnInst::IsTerminateInstruction() const {
-    return IsUnconditionalBranch() || IsConditionalBranch() || IsFork() ||
-           opcode == Opcode::S_ENDPGM;
+    // Fork/join has no native CFG representation.  Leave it in the linear
+    // block so the translator can reject it explicitly and select the virtual
+    // compiler instead of making LinkBlocks invent a branch target.
+    return IsUnconditionalBranch() || IsConditionalBranch() || opcode == Opcode::S_ENDPGM;
 }
 
 bool GcnInst::IsUnconditionalBranch() const {

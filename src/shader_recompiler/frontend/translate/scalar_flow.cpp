@@ -78,7 +78,9 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // geometry emission has no equivalent termination state.
         return LogMissingOpcode(inst);
     default:
-        UNREACHABLE();
+        // Keep unknown/privileged flow opcodes on the explicit fallback path.
+        // They must not become a successful no-op or abort the emulator.
+        return LogMissingOpcode(inst);
     }
 }
 
