@@ -5331,7 +5331,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             // restoring-root routine. Reciprocal, reciprocal-sqrt, and the
             // extended SFU forms use an explicitly bounded candidate profile.
             // They must not be substituted with host SFU instructions.
-            return V::Float32::Approximation(fn) || V::Float32::ExtendedApproximation(fn);
+            return V::Float32::Approximation(fn) || V::Float32::ExtendedApproximation(fn) ||
+                   fn == V::Float32::Function::FrexpExponent ||
+                   fn == V::Float32::Function::FrexpMantissa;
         }
         if (inst.op == V::Op::Float32Divide)
             return true;
@@ -5354,6 +5356,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         // virtual-only candidate path until their guest approximation table
         // and exceptional-value behavior are captured.
         switch (fn) {
+        case Fn::FrexpExponent:
+        case Fn::FrexpMantissa:
         case Fn::Reciprocal:
         case Fn::ReciprocalSqrt:
         case Fn::ReciprocalClamp:

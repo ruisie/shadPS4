@@ -161,6 +161,21 @@ static bool IsUnverifiedNativeFpToInteger(Opcode opcode) {
     }
 }
 
+static bool IsUnverifiedNativeFpDecomposition(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_FREXP_EXP_I32_F32:
+    case Opcode::V_FREXP_MANT_F32:
+    case Opcode::V_FREXP_EXP_I32_F64:
+    case Opcode::V_FREXP_MANT_F64:
+        // SPIR-V frexp does not establish the guest handling of subnormals,
+        // signed zero, and non-finite mantissas. The virtual evaluator has
+        // an explicit GCN candidate for both halves of the result.
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool NativeFp16ArithmeticSupported(const Profile& profile,
                                           const RuntimeInfo& runtime_info) {
     if (!profile.support_float16) {
@@ -551,6 +566,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return LogMissingOpcode(inst);
     }
     if (IsUnverifiedNativeFpToInteger(inst.opcode)) {
+        return LogMissingOpcode(inst);
+    }
+    if (IsUnverifiedNativeFpDecomposition(inst.opcode)) {
         return LogMissingOpcode(inst);
     }
     if (IsNativeFp32Arithmetic(inst.opcode) &&
