@@ -5335,6 +5335,15 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         }
         if (inst.op == V::Op::Float32Divide)
             return true;
+        if (inst.op == V::Op::Float64Divide)
+            return true;
+        if (inst.op == V::Op::Half16Alu) {
+            const auto fn = V::DecodeHalf16Function(static_cast<V::Word>(inst.imm));
+            // Half reciprocal uses the software divide candidate, but its
+            // guest approximation table and exceptional-value rules are not
+            // established. Half sqrt is an integer restoring-root routine.
+            return fn == V::Half16Function::Reciprocal;
+        }
         if (inst.op != V::Op::Float64Alu) {
             return false;
         }
