@@ -323,10 +323,18 @@ constexpr void Normalize(Bits x,Bits& sig,int& exp) {
 }
 constexpr bool SqrtAdmissible(Bits input, Word mode) {
     input = Flush(input, mode);
-    return input == Sign || input == Infinity || (Finite(input) && !(input & Sign));
+    // Negative infinity is an invalid square-root operand, but unlike an
+    // arbitrary negative finite value it has a fixed IEEE invalid-result
+    // candidate. Keep ordinary negative values rejected until their guest
+    // exception/payload behavior is measured.
+    return input == Sign || input == Infinity || input == (Sign | Infinity) ||
+           (Finite(input) && !(input & Sign));
 }
 constexpr Bits Sqrt(Bits input, Word mode) {
-    if (!(input & ~Sign) || input == Infinity) return input;
+    if (!(input & ~Sign) || input == Infinity)
+        return input;
+    if (input == (Sign | Infinity))
+        return QuietNaN(input & ~Sign);
 
     Bits significand;
     int biased_exponent;
@@ -391,6 +399,8 @@ constexpr Bits ReciprocalSqrt(Bits input, Word mode) {
         return input | Infinity;
     if (input == Infinity)
         return 0;
+    if (input == (Sign | Infinity))
+        return QuietNaN(input & ~Sign);
     if (!SqrtAdmissible(input, mode))
         return Infinity | (Hidden >> 1); // guarded by AluAdmissible
 
