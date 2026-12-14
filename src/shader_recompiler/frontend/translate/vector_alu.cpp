@@ -137,6 +137,23 @@ static bool IsUnverifiedNativeFpApproximation(Opcode opcode) {
     }
 }
 
+static bool IsUnverifiedNativeFpToInteger(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_CVT_I32_F32:
+    case Opcode::V_CVT_U32_F32:
+    case Opcode::V_CVT_FLR_I32_F32:
+    case Opcode::V_CVT_RPI_I32_F32:
+    case Opcode::V_CVT_I32_F64:
+    case Opcode::V_CVT_U32_F64:
+        // SPIR-V conversion results are undefined for NaN and out-of-range
+        // inputs. The virtual evaluator carries the GCN saturation/sign
+        // rules explicitly, so native lowering cannot be admitted here.
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool NativeFp16ArithmeticSupported(const Profile& profile,
                                           const RuntimeInfo& runtime_info) {
     if (!profile.support_float16) {
@@ -524,6 +541,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         // Host reciprocal and square-root instructions do not establish the
         // guest approximation table or exceptional-value rules.  The virtual
         // evaluator is the only admitted path until those are captured.
+        return LogMissingOpcode(inst);
+    }
+    if (IsUnverifiedNativeFpToInteger(inst.opcode)) {
         return LogMissingOpcode(inst);
     }
     if (IsNativeFp32Arithmetic(inst.opcode) &&
