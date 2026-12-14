@@ -88,8 +88,9 @@ gates listed below.
 The remaining blank native entries in the opcode ledger are intentional fallback gates, not
 unhandled ordinary arithmetic: dynamic SGPR/REGRD and MOVREL/FED debug-register access,
 debug-conditional branches and `S_SETHALT` require guest wave state; `V_TRIG_PREOP_F64` needs
-the software π-table kernel; `DS_ORDERED_COUNT` is explicitly rejected until its dedicated
-GDS packer/release contract is modeled, while conditional 64-bit exchanges require GDS
+the software π-table kernel; `DS_ORDERED_COUNT` now has a bounded single-logical-wave
+increment profile, while multi-wave creation-order cases remain explicitly rejected until
+their dedicated GDS packer/release contract is modeled. Conditional 64-bit exchanges require GDS
 or a 64-bit compare/exchange contract that Vulkan shared memory does not provide; and the
 privileged `V_MOV_FED_B32`/RFE forms are rejected. Their virtual/compiler paths or explicit
 unsupported results remain the source of truth. This keeps the native path from silently

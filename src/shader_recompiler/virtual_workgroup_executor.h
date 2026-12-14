@@ -281,11 +281,14 @@ inline constexpr Word GdsCompareShift = 24;
 // ordered-counter index (offset0 in the guest encoding), while the high
 // extension preserves release/done/shader-type bits without conflating it
 // with the ordinary wave-popcount counter.
-inline constexpr Word GdsOrderedCount = 1u << 22;
-inline constexpr Word GdsOrderedRelease = 1u << 22;
-inline constexpr Word GdsOrderedDone = 1u << 23;
-inline constexpr Word GdsOrderedSwap = 1u << 24;
-inline constexpr Word GdsOrderedStageShift = 25;
+// Ordered-count controls live in the high extension word. Keeping the
+// admission bit out of the low word is important: bits 19..22 are the normal
+// data-share atomic selector and bit 23 is the wave-counter marker.
+inline constexpr Word GdsOrderedCount = 1u << 5;
+inline constexpr Word GdsOrderedRelease = 1u << 0;
+inline constexpr Word GdsOrderedDone = 1u << 1;
+inline constexpr Word GdsOrderedSwap = 1u << 2;
+inline constexpr Word GdsOrderedStageShift = 3;
 inline constexpr Word GdsOrderedStageMask = 3u << GdsOrderedStageShift;
 inline constexpr Word GdsOrderedControlMask = GdsOrderedRelease | GdsOrderedDone |
                                                GdsOrderedSwap | GdsOrderedStageMask;
@@ -1546,7 +1549,7 @@ public:
             }
             case Op::GdsAccess32:
             case Op::GdsAccess64: {
-                const auto status = StepGdsAccess(wave, inst, buffers, index);
+                const auto status = StepGdsAccess(wave, inst, buffers, index, waves.size());
                 if (status != Status::Advanced)
                     return status;
                 break;
@@ -3063,7 +3066,8 @@ private:
     }
 
     Status StepGdsAccess(WaveState& wave, const Instruction& inst,
-                         std::span<const RawBufferView> buffers, std::size_t wave_index) {
+                         std::span<const RawBufferView> buffers, std::size_t wave_index,
+                         std::size_t wave_count) {
         const bool wide = inst.op == Op::GdsAccess64;
         const Word extension = static_cast<Word>(inst.imm >> 32);
         const bool extended = (extension & GdsWideTransfer) != 0;
@@ -3087,19 +3091,30 @@ private:
         const Word second = (extension >> GdsPairSecondShift) & 255u;
         const Word transfers = pair || source2 ? 2u : 1u;
         const Word words_per_lane = transfers * width;
-        const auto fn = source2 ? static_cast<AtomicFunction>((extension >> GdsSource2FunctionShift) & 15u)
-                                : extended_conditional ? AtomicFunction::ConditionalExchange
-                                                        : DecodeDataShareAtomic(
-                                                              encoded, pair || extended || narrow ? 0u : extension);
+        const bool ordered = (extension & GdsOrderedCount) != 0;
+        const auto fn = ordered ? ((extension & GdsOrderedSwap) ? AtomicFunction::Swap
+                                                                : AtomicFunction::Add)
+                                : source2 ? static_cast<AtomicFunction>((extension >> GdsSource2FunctionShift) & 15u)
+                                          : extended_conditional ? AtomicFunction::ConditionalExchange
+                                                                  : DecodeDataShareAtomic(
+                                                                        encoded, pair || extended || narrow ? 0u : extension);
         const Word compare = (inst.imm >> GdsCompareShift) & 255u;
-        const bool ordered = (inst.imm & GdsOrderedCount) != 0;
         const bool counter = (inst.imm & GdsWaveCounter) != 0 || ordered;
         const bool cmp = atomic && AtomicTwoOperand(fn);
         if (ordered) {
-            // DS_ORDERED_COUNT needs a dedicated ordering domain and a
-            // wave-creation scheduler.  The ordinary GDS snapshot cannot
-            // provide its release/done and old-value handoff semantics.
-            return Status::InvalidProgram;
+            // A single logical wave has no competing creation-order slot.
+            // This admits the ordered append-counter operation without
+            // pretending that the ordinary snapshot can serialize multiple
+            // waves or workgroups. Multi-wave programs remain rejected by
+            // the explicit scheduler gate below.
+            const Word offset0 = inst.imm & 255u;
+            const Word controls = extension & GdsOrderedControlMask;
+            if (wave_count != 1 || wide || !store || !atomic || !rtn || pair || source2 ||
+                extended || narrow || inst.a || inst.b || offset0 > 252 || (offset0 & 3u) ||
+                (extension & ~(GdsOrderedCount | GdsOrderedControlMask)) ||
+                ((controls & GdsOrderedDone) && !(controls & GdsOrderedRelease)) ||
+                encoded != static_cast<Word>(fn))
+                return Status::InvalidProgram;
         }
         if (pair) {
             const Word flags = static_cast<Word>(inst.imm);
@@ -3493,7 +3508,7 @@ private:
                     continue;
                 }
                 Mask old = read_memory(index);
-                const Mask operand = Mask{values[lane][0]} |
+                const Mask operand = ordered ? Mask{1u} : Mask{values[lane][0]} |
                                      (wide ? Mask{values[lane][1]} << 32 : 0);
                 if (!counter) {
                     for (Word other = lane; other != 0;) {
@@ -3506,7 +3521,7 @@ private:
                 }
                 if (!AtomicInputsAdmissible(fn, old, operand, comparisons[lane], wide))
                     return Status::UndefinedInput;
-                const Mask result = counter ? AtomicValue(fn, Word(old), std::popcount(active), 0)
+                const Mask result = counter ? AtomicValue(fn, Word(old), ordered ? 1u : std::popcount(active), 0)
                                             : wide ? AtomicValue64(fn, old, operand, comparisons[lane])
                                                    : AtomicValue(fn, Word(old), Word(operand),
                                                                  Word(comparisons[lane]));

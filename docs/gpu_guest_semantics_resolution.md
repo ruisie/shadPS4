@@ -28,6 +28,9 @@ done && !release は LLVM が診断
 旧世代の canonical decode に含めない。index のアドレス空間、counter の初期化、
 実行可能な stage、M0 の PS4 固有の値、各 lane の入力と writeback、swap、wrap、
 release/done が及ぼす範囲はハードウェア確認が必要。
+現在の virtual 経路はこの不確定部分を勝手に埋めず、GDS・単一 logical wave・
+有効な 32-bit counter・旧世代の offset/control だけを受理する。複数 wave、複数
+workgroup、未確認の stage/slot 引き継ぎは引き続き拒否する。
 
 - **デコーダ**。raw offsets/M0/Value VGPR/VDST/exec/guest PC を失わずに保存する。
   旧世代 LLVM の形は候補 decoder で分離する。予約ビットや shader_type の違いは診断。

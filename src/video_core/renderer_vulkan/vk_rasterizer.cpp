@@ -3268,6 +3268,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     }
     const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
+    // The current replay ledger has no creation-order scheduler. Keep the
+    // single-wave ordered-count profile out of graphics until one exists;
+    // silently treating a draw as an ordinary GDS atomic is not equivalent.
+    if (std::ranges::any_of(gds_stages, [](const auto* p) {
+            return p->uses_ordered_gds;
+        })) {
+        return false;
+    }
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->writes_gds;
     });
@@ -5458,6 +5466,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             DebugState.IncDispatch();
             return true;
         }
+    }
+    if (compiled.uses_ordered_gds && dimensions != std::array<u32, 3>{1, 1, 1}) {
+        // DS_ORDERED_COUNT is admitted only for the single logical-wave
+        // profile. A dispatch-wide creation-order scheduler is not present.
+        return false;
     }
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};

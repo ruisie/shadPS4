@@ -92,7 +92,10 @@ dword ごとに検査し、1 なら当該語を置換、0 なら保持する。�
 `DS_APPEND/CONSUME` は既存の wave-counter の返却とゲスト順を独立に確認し、GDS に
 アクセスした lane の中に helper が含まれる形を既存の拒否条件で維持する。
 
-**DS_ORDERED_COUNT。** PS4 で解釈できた形を将来追加する場合の内部配置は次で固定する。
+**DS_ORDERED_COUNT。** 現在は、公開 Sea Islands の increment semantics と旧世代の
+offset/control 配置が閉じる単一 logical wave の profile を virtual 経路に実装している。
+複数 wave の creation-order scheduler は未実装なので、その入力は明示的に拒否する。
+将来 PS4 の順序・stage・slot 引き継ぎを確認できた場合の内部配置は次で固定する。
 ABI の GPU command に raw ISA の未解釈ビットを渡さない。上位 scheduler は、平坦な
 request array と wave 状態を既存 checkpoint と同じ寿命で保持する。
 

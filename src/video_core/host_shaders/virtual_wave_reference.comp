@@ -89,11 +89,13 @@ const uint GWS_DRAINS_GDS = 1u << 9u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
 const uint GDS_RETURN = 1u << 18u;
-const uint GDS_ORDERED_COUNT = 1u << 22u;
-const uint GDS_ORDERED_RELEASE = 1u << 22u;
-const uint GDS_ORDERED_DONE = 1u << 23u;
-const uint GDS_ORDERED_SWAP = 1u << 24u;
-const uint GDS_ORDERED_STAGE_SHIFT = 25u;
+// Ordered-count controls are carried in the high extension word. The low
+// word keeps the ordinary four-bit DS atomic selector and wave-counter bit.
+const uint GDS_ORDERED_COUNT = 1u << 5u;
+const uint GDS_ORDERED_RELEASE = 1u << 0u;
+const uint GDS_ORDERED_DONE = 1u << 1u;
+const uint GDS_ORDERED_SWAP = 1u << 2u;
+const uint GDS_ORDERED_STAGE_SHIFT = 3u;
 const uint GDS_ORDERED_STAGE_MASK = 3u << GDS_ORDERED_STAGE_SHIFT;
 const uint GDS_ORDERED_CONTROL_MASK = GDS_ORDERED_RELEASE | GDS_ORDERED_DONE |
                                       GDS_ORDERED_SWAP | GDS_ORDERED_STAGE_MASK;
@@ -6850,17 +6852,25 @@ uint step_wave(uint w) {
         uint second = (imm.y >> GDS_PAIR_SECOND_SHIFT) & 255u;
         uint transfers = pair || source2 ? 2u : 1u;
         uint words_per_lane = transfers * width;
-        uint fn = source2 ? (imm.y >> GDS_SOURCE2_FUNCTION_SHIFT) & 15u :
-                            extended_conditional ? ATOMIC_CONDITIONAL_EXCHANGE :
-                            decode_ds_atomic(encoded, pair || extended || narrow ? 0u : imm.y);
+        bool ordered = (imm.y & GDS_ORDERED_COUNT) != 0u;
+        uint fn = ordered ? (((imm.y & GDS_ORDERED_SWAP) != 0u) ? 0u : 2u) :
+                            source2 ? (imm.y >> GDS_SOURCE2_FUNCTION_SHIFT) & 15u :
+                                      extended_conditional ? ATOMIC_CONDITIONAL_EXCHANGE :
+                                      decode_ds_atomic(encoded, pair || extended || narrow ? 0u : imm.y);
         uint compare = imm.x >> 24u;
-        bool ordered = (imm.x & GDS_ORDERED_COUNT) != 0u;
         bool counter = (imm.x & (1u << 23u)) != 0u || ordered;
         bool cmp = atom && atomic_two_operand(fn);
         if (ordered) {
-            // DS_ORDERED_COUNT is not a wave-counter add.  Its ordered
-            // namespace and release/done scheduler are not in this ABI.
-            return INVALID;
+            // A single logical wave has no competing creation-order slot.
+            // Keep the multi-wave/workgroup scheduler boundary explicit.
+            uint controls = imm.y & GDS_ORDERED_CONTROL_MASK;
+            if (params.groups != 1u || wave_count != 1u || wide || !store || !atom || !rtn ||
+                pair || source2 || extended || narrow || a != 0u || b != 0u ||
+                (imm.x & 255u) > 252u || (imm.x & 3u) != 0u ||
+                (imm.y & ~(GDS_ORDERED_COUNT | GDS_ORDERED_CONTROL_MASK)) != 0u ||
+                ((controls & GDS_ORDERED_DONE) != 0u && (controls & GDS_ORDERED_RELEASE) == 0u) ||
+                encoded != fn)
+                return INVALID;
         }
         if (pair) {
             uint mode = imm.x & ~65535u;
@@ -7211,7 +7221,8 @@ uint step_wave(uint w) {
                 if (!lane_set(exec_mask, lane)) continue;
                 uint index = indices[lane][0];
                 uvec2 old = uvec2(words[index], wide ? words[index + 1u] : 0u);
-                uvec2 operand = uvec2(values[lane][0], wide ? values[lane][1] : 0u);
+                uvec2 operand = ordered ? uvec2(1u, 0u) :
+                                          uvec2(values[lane][0], wide ? values[lane][1] : 0u);
                 if (!counter) {
                     for (uint prior = lane; prior != 0u;) {
                         --prior;
@@ -7226,7 +7237,7 @@ uint step_wave(uint w) {
                 loaded[lane] = old;
                 if (counter) {
                     stored[lane] = uvec2(atomic_value(fn, old.x,
-                        uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)), 0u), 0u);
+                        ordered ? 1u : uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)), 0u), 0u);
                 } else if (wide) {
                     stored[lane] = atomic_pair(fn, old, operand, comparisons[lane]);
                 } else {

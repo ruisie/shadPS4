@@ -39,6 +39,7 @@ struct CompileResult {
     std::optional<Word> geometry_read_sgpr{}, geometry_write_sgpr{};
     bool uses_gds{};
     bool writes_gds{};
+    bool uses_ordered_gds{};
     std::optional<Word> fetch_base_vertex_sgpr;
     bool uses_gws{};
 
@@ -1063,11 +1064,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::DS_ORDERED_COUNT: {
-            // The guest ordering domain and wave-creation scheduler are not
-            // represented by the current GDS snapshot ABI.  A wave-counter
-            // add is not an equivalent implementation of DS_ORDERED_COUNT:
-            // release/done and the ordered old-value handoff are observable.
-            return bad();
+            // Sea Islands encodes the ordered-counter index as OFFSET0/4 and
+            // keeps release/done, shader stage, and swap in OFFSET1. The
+            // virtual ABI places those controls in the extension word; the
+            // executor admits only one logical wave, where creation order is
+            // unambiguous. Cross-wave ordering is still rejected there.
+            if (!inst.control.ds.gds || !Vector(dst) || inst.control.ds.offset0 > 252 ||
+                (inst.control.ds.offset0 & 3u) || (inst.control.ds.offset1 & 0xe0u) ||
+                ((inst.control.ds.offset1 & 2u) && !(inst.control.ds.offset1 & 1u)))
+                return bad();
+            const Word stage = (inst.control.ds.offset1 >> 2) & 3u;
+            const bool release = (inst.control.ds.offset1 & 1u) != 0;
+            const bool done = (inst.control.ds.offset1 & 2u) != 0;
+            const bool swap = (inst.control.ds.offset1 & 0x10u) != 0;
+            const auto fn = swap ? AtomicFunction::Swap : AtomicFunction::Add;
+            result.uses_gds = true;
+            result.writes_gds = true;
+            result.uses_ordered_gds = true;
+            op = {Op::GdsAccess32, dst.code, 0, 0,
+                  Mask{inst.control.ds.offset0 | GdsWrite | GdsAtomic | GdsReturn |
+                       (Word(fn) << GdsFunctionShift)} |
+                      (Mask{GdsOrderedCount | GdsOrderedControl(release, done, stage, swap)} << 32)};
+            break;
         }
         case Opcode::DS_APPEND:
         case Opcode::DS_CONSUME: {
