@@ -840,6 +840,12 @@ static u32 ImageSampleAddressCount(const InstControlMIMG& mimg, bool gather) {
     if (flags.test(MimgModifier::LodBias)) {
         ++count;
     }
+    if (flags.test(MimgModifier::Lod)) {
+        ++count;
+    }
+    if (flags.test(MimgModifier::LodClamp)) {
+        ++count;
+    }
     if (flags.test(MimgModifier::Pcf)) {
         ++count;
     }
