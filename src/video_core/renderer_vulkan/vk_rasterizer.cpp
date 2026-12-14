@@ -7382,8 +7382,19 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
-    ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
-               "FillBuffer address and size must be a multiple of 4 bytes");
+    const auto* gds_buffer = buffer_cache.GetGdsBuffer();
+    const bool valid_range = is_gds
+                                 ? u64{address} <= gds_buffer->SizeBytes() &&
+                                       u64{num_bytes} <= gds_buffer->SizeBytes() - address
+                                 : IsMapped(address, num_bytes) &&
+                                       Core::Memory::Instance() &&
+                                       Core::Memory::Instance()->IsValidMapping(address, num_bytes);
+    if ((!is_gds && !address) || !num_bytes || address % 4 != 0 || num_bytes % 4 != 0 ||
+        !valid_range) {
+        LOG_ERROR(Render_Vulkan, "Rejecting invalid {} buffer fill at {:#x} ({} bytes)",
+                  is_gds ? "GDS" : "guest", address, num_bytes);
+        return;
+    }
     if (!is_gds) {
         texture_cache.ClearMeta(address);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
@@ -7406,6 +7417,21 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    const auto* gds_buffer = buffer_cache.GetGdsBuffer();
+    const auto valid_range = [&](VAddr address, bool gds) {
+        if (gds) {
+            return u64{address} <= gds_buffer->SizeBytes() &&
+                   u64{num_bytes} <= gds_buffer->SizeBytes() - address;
+        }
+        return address && IsMapped(address, num_bytes) && Core::Memory::Instance() &&
+               Core::Memory::Instance()->IsValidMapping(address, num_bytes);
+    };
+    if (!num_bytes || !valid_range(dst, dst_gds) || !valid_range(src, src_gds)) {
+        LOG_ERROR(Render_Vulkan,
+                  "Rejecting invalid buffer copy: {}:{:#x} <- {}:{:#x} ({} bytes)",
+                  dst_gds ? "GDS" : "guest", dst, src_gds ? "GDS" : "guest", src, num_bytes);
+        return;
+    }
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {

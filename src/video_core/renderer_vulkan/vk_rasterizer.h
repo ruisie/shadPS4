@@ -82,6 +82,8 @@ public:
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     bool IsMapped(VAddr addr, u64 size);
     u64 MappedSize(VAddr addr, u64 size);
+    bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words,
+                                 const VideoCore::ImageInfo* tiled = nullptr);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
     void UnmapMemory(VAddr addr, u64 size);
@@ -125,8 +127,6 @@ private:
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
     bool FilterDraw();
-    bool ReadVirtualShaderMemory(VAddr address, std::span<u32> words,
-                                 const VideoCore::ImageInfo* tiled = nullptr);
     u64 SamplerBorderTableBytes();
     bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false);
     bool ExecuteVirtualCompute(std::array<u32, 3> dimensions,
