@@ -238,7 +238,10 @@ static bool CheckNativeWaveOperations(const IR::Program& program, const Profile&
             case IR::Opcode::GroupAny:
             case IR::Opcode::QuadBroadcast:
                 if (program.info.hw_stage != HwStage::Compute) {
-                    break;
+                    LOG_ERROR(Render_Recompiler,
+                              "{} shader {:#x}: {} requires guest Wave64 execution",
+                              program.info.hw_stage, program.info.pgm_hash, opcode);
+                    return false;
                 }
                 [[fallthrough]];
             case IR::Opcode::GetAttributeU32:
