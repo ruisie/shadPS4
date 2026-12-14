@@ -257,6 +257,7 @@ static bool CheckNativeWaveOperations(const IR::Program& program, const Profile&
             case IR::Opcode::ShuffleXor:
             case IR::Opcode::LaneId:
             case IR::Opcode::WaveId:
+            case IR::Opcode::SubgroupId:
             case IR::Opcode::MaskedBitCount32:
                 LOG_ERROR(Render_Recompiler, "{} shader {:#x}: {} requires guest Wave64 lowering",
                           program.info.hw_stage, program.info.pgm_hash, opcode);
