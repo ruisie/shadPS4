@@ -67,14 +67,11 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_SWIZZLE_B32(inst);
     case Opcode::DS_APPEND:
     case Opcode::DS_CONSUME:
-        if (!inst.control.ds.gds || inst.dst[0].field != OperandField::VectorGPR ||
-            inst.dst[0].code >= runtime_info.props.num_allocated_vgprs) {
-            // The native patcher lowers these operations to the GDS counter
-            // buffer ABI.  LDS forms and non-vector destinations have no
-            // equivalent in that ABI.
-            return LogMissingOpcode(inst);
-        }
-        return inst.opcode == Opcode::DS_APPEND ? DS_APPEND(inst) : DS_CONSUME(inst);
+        // A storage-buffer atomic preserves the final counter value but does
+        // not prove the guest reservation order or the old-value returned to
+        // each lane.  Keep append/consume on the virtual GDS wave-counter
+        // path, which can reject ambiguous cross-wave ownership explicitly.
+        return LogMissingOpcode(inst);
     default:
         break;
     }
