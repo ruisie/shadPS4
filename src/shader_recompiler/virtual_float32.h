@@ -77,6 +77,12 @@ static_assert(static_cast<Word>(Function::RoundEven) == 6);
 constexpr Word Sign = 0x80000000u;
 constexpr Word Fraction = 0x007fffffu;
 constexpr Word Infinity = 0x7f800000u;
+constexpr bool IsNan(Word value) {
+    return (value & ~Sign) > Infinity;
+}
+constexpr Word QuietNan(Word value) {
+    return value | 0x00400000u;
+}
 
 constexpr bool Finite(Word x) {
     return (x & Infinity) != Infinity;
@@ -339,6 +345,13 @@ constexpr std::optional<DivisionScaleResult> DivisionScale(Word input, Word deno
 }
 constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Word numerator) {
     const Word sign = (denominator ^ numerator) & Sign;
+    // FIXUP selects and quiets an input NaN before considering the ordinary
+    // zero/infinity cases. Preserve that source payload instead of relying on
+    // a host exception result.
+    if (IsNan(denominator))
+        return QuietNan(denominator);
+    if (IsNan(numerator))
+        return QuietNan(numerator);
     if (Normal(denominator) && Normal(numerator) && Normal(quotient)) {
         const int exp = Exponent(numerator)-Exponent(denominator)-
                         int((numerator & Fraction) < (denominator & Fraction));
@@ -346,8 +359,11 @@ constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Wor
             return (quotient & ~Sign) | sign;
     }
     const Word d = denominator & ~Sign, n = numerator & ~Sign, q = quotient & ~Sign;
+    if ((!d && !n) || (d == Infinity && n == Infinity))
+        return 0xffc00000u;
+    if (IsNan(quotient))
+        return QuietNan(quotient);
     if (d > Infinity || n > Infinity || q > Infinity ||
-        (!d && !n) || (d == Infinity && n == Infinity) ||
         (d && d < 0x00800000u) || (n && n < 0x00800000u))
         return std::nullopt;
     if (!d || n == Infinity) return sign | Infinity;
@@ -381,9 +397,6 @@ constexpr Word RoundIntegral(Function f, Word value) {
 // outside this candidate profile until the guest's IEEE mode is measured.
 constexpr Word OrderedKey(Word value) {
     return value & Sign ? ~value : value ^ Sign;
-}
-constexpr bool IsNan(Word value) {
-    return (value & ~Sign) > Infinity;
 }
 constexpr Word FlushOutput(Word value, Word mode) {
     return !(mode & 8u) && !(value & Infinity) ? value & Sign : value;

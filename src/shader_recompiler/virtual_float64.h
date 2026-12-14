@@ -40,6 +40,7 @@ constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
 constexpr bool Finite(Bits x) { return (x&Infinity)!=Infinity; }
 constexpr bool IsInfinity(Bits x) { return (x & ~Sign) == Infinity; }
 constexpr bool IsNaN(Bits x) { return !Finite(x) && !IsInfinity(x); }
+constexpr Bits QuietNaN(Bits x) { return x | (Bits{1} << 51); }
 constexpr bool IsZero(Bits x) { return !(x & ~Sign); }
 constexpr bool IsSubnormal(Bits x) { return !(x & Infinity) && !IsZero(x); }
 constexpr Bits Flush(Bits x,Word mode) {
@@ -501,13 +502,23 @@ constexpr bool DivisionProducesNormal(Bits denominator, Bits numerator) {
 
 constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bits numerator) {
     const Bits sign = (denominator ^ numerator) & Sign;
+    // Preserve the selected guest NaN payload and only set its quiet bit.
+    // Host floating-point exception results are not a stable substitute.
+    if (IsNaN(denominator))
+        return QuietNaN(denominator);
+    if (IsNaN(numerator))
+        return QuietNaN(numerator);
     if (DivisionProducesNormal(denominator, numerator) && Normal(quotient))
         return (quotient & ~Sign) | sign;
     const bool dz = IsZero(denominator), nz = IsZero(numerator);
     const bool di = IsInfinity(denominator), ni = IsInfinity(numerator);
-    // Denormal handling and NaN generation are outside the reference contract.
-    if (IsNaN(quotient) || IsNaN(denominator) || IsNaN(numerator) || (dz && nz) || (di && ni) ||
-        (Exponent(denominator) == 0 && !dz) || (Exponent(numerator) == 0 && !nz))
+    if ((dz && nz) || (di && ni))
+        return 0xfff8000000000000ull;
+    if (IsNaN(quotient))
+        return QuietNaN(quotient);
+    // Denormals still require the documented scaling path, which stays
+    // rejected until its guest denorm-mode behavior is measured.
+    if ((Exponent(denominator) == 0 && !dz) || (Exponent(numerator) == 0 && !nz))
         return std::nullopt;
     if (dz || ni)
         return sign | Infinity;
