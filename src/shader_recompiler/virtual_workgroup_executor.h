@@ -2252,9 +2252,10 @@ private:
         const bool has_mip = inst.imm & ImageMipOperand;
         const bool packed = inst.imm & ImagePacked;
         const bool globally_coherent = (inst.imm & ImageGloballyCoherent) != 0;
+        const bool system_coherent = (inst.imm & ImageSystemCoherent) != 0;
         const Mask payload = inst.imm &
                              ~Mask{ImageArrayView | ImageMipOperand | ImagePacked |
-                                   ImageGloballyCoherent};
+                                   ImageGloballyCoherent | ImageSystemCoherent};
         const auto fn = DecodeBufferImageAtomic(static_cast<Word>(payload & 15u));
         const bool cmp = atomic && AtomicTwoOperand(fn);
         const bool rtn = atomic && (payload & 16u);
@@ -2494,20 +2495,22 @@ private:
         const bool packed = (inst.imm & ImagePacked) != 0;
         const bool packed_signed = (inst.imm & ImagePackedSigned) != 0;
         const bool globally_coherent = (inst.imm & ImageGloballyCoherent) != 0;
+        const bool system_coherent = (inst.imm & ImageSystemCoherent) != 0;
         const bool tfe = (inst.imm & ImageTfe) != 0;
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= Mask{ImageGloballyCoherent} * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= Mask{ImageSystemCoherent} * 2u || (explicit_mip && sampled) ||
             (tfe && (sampled || packed || query)) ||
             (packed && (sampled || query)) || (packed_signed && !packed) ||
-            (globally_coherent && sampled) ||
+            ((globally_coherent || system_coherent) && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) |
                                       (query ? ImageQueryDimensions : 0u) |
                                       (array_view ? 262144u : 0u) | (packed ? ImagePacked : 0u) |
                                       (packed_signed ? ImagePackedSigned : 0u) |
                                       (tfe ? ImageTfe : 0u) |
-                                      (globally_coherent ? ImageGloballyCoherent : 0u))) ||
+                                      (globally_coherent ? ImageGloballyCoherent : 0u) |
+                                      (system_coherent ? ImageSystemCoherent : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||

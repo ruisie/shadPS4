@@ -1269,6 +1269,7 @@ inline constexpr Word ImagePackedSigned = 1u << 27;
 inline constexpr Word ImageCoarseGradients = 1u << 28;
 inline constexpr Word ImageTfe = 1u << 29;
 inline constexpr Word ImageGloballyCoherent = 1u << 30;
+inline constexpr Word ImageSystemCoherent = 1u << 31;
 inline constexpr Word GeometryEmitHalt = 1u << 8;
 
 struct Instruction {

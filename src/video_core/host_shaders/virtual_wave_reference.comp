@@ -163,6 +163,7 @@ const uint IMAGE_PACKED_SIGNED = 1u << 27u;
 const uint IMAGE_COARSE_GRADIENTS = 1u << 28u;
 const uint IMAGE_TFE = 1u << 29u;
 const uint IMAGE_GLOBALLY_COHERENT = 1u << 30u;
+const uint IMAGE_SYSTEM_COHERENT = 1u << 31u;
 const uint GEOMETRY_EMIT_HALT = 1u << 8u;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
@@ -4134,16 +4135,18 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool lod_query=(imm.x&IMAGE_QUERY_LOD)!=0u;
     bool packed=(imm.x&IMAGE_PACKED)!=0u,packed_signed=(imm.x&IMAGE_PACKED_SIGNED)!=0u;
     bool globally_coherent=(imm.x&IMAGE_GLOBALLY_COHERENT)!=0u;
+    bool system_coherent=(imm.x&IMAGE_SYSTEM_COHERENT)!=0u;
     uint output_mask=gather?15u:dmask;
     bool select_lod=explicit_lod||implicit_lod||explicit_gradients;
     bool tfe=(imm.x&IMAGE_TFE)!=0u;
-    if(imm.y!=0u||dmask==0u||imm.x>=IMAGE_GLOBALLY_COHERENT*2u||(explicit_mip&&sampled)||
+    if(imm.y!=0u||dmask==0u||(explicit_mip&&sampled)||
        (tfe&&(sampled||packed||query))||
        (packed&&(sampled||query))||(packed_signed&&!packed)||
-       (globally_coherent&&sampled)||
+       ((globally_coherent||system_coherent)&&sampled)||
        (!sampled&&imm.x!=(dmask|(explicit_mip?64u:0u)|(query?131072u:0u)|(array_view?262144u:0u)|(packed?IMAGE_PACKED:0u)|
                             (packed_signed?IMAGE_PACKED_SIGNED:0u)|(tfe?IMAGE_TFE:0u)|
-                            (globally_coherent?IMAGE_GLOBALLY_COHERENT:0u)))||
+                            (globally_coherent?IMAGE_GLOBALLY_COHERENT:0u)|
+                            (system_coherent?IMAGE_SYSTEM_COHERENT:0u)))||
        (query&&(sampled||explicit_mip))||(level_zero&&!sampled)||
        (select_lod&&(!sampled||level_zero||unnormalized))||(sample_bias&&!implicit_lod)||
        (coarse_gradients&&(!explicit_gradients||gather))||
@@ -4169,7 +4172,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         write_zero_vector_result(base, dst, uint(bitCount(dmask)), exec_mask);
         return ADVANCED;
     }
-    if (globally_coherent) memoryBarrierBuffer();
+    if (globally_coherent || system_coherent) memoryBarrierBuffer();
     uint first, count;
     uint binding_header;
     if (!find_image_storage(base, b, false, first, count, binding_header)) return missing_resource();
@@ -6760,8 +6763,9 @@ uint step_wave(uint w) {
         bool has_mip = (imm.x & IMAGE_MIP_OPERAND) != 0u;
         bool packed = (imm.x & IMAGE_PACKED) != 0u;
         bool globally_coherent = (imm.x & IMAGE_GLOBALLY_COHERENT) != 0u;
+        bool system_coherent = (imm.x & IMAGE_SYSTEM_COHERENT) != 0u;
         uint payload = imm.x & ~(IMAGE_ARRAY_VIEW | IMAGE_MIP_OPERAND | IMAGE_PACKED |
-                                 IMAGE_GLOBALLY_COHERENT);
+                                 IMAGE_GLOBALLY_COHERENT | IMAGE_SYSTEM_COHERENT);
         uint minimum_coords = 1u + uint(array_view);
         uint fn=decode_buffer_image_atomic(payload&15u);
         bool cmp=atom&&atomic_two_operand(fn),rtn=atom&&(payload&16u)!=0u;
@@ -6770,7 +6774,7 @@ uint step_wave(uint w) {
            (atom?(has_mip||packed||globally_coherent||payload>31u):(payload!=1u&&payload!=3u&&payload!=7u&&payload!=15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
-        if (globally_coherent) memoryBarrierBuffer();
+        if (globally_coherent || system_coherent) memoryBarrierBuffer();
         for (uint k = 0u; k < minimum_coords; ++k)
             if (!defined_mask(base, a + k, effect_mask)) return UNDEFINED_INPUT;
         for(uint k=0u;k<n;++k)if(!defined_mask(base,dst+k,effect_mask))return UNDEFINED_INPUT;
@@ -6886,7 +6890,7 @@ uint step_wave(uint w) {
         }
         if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, after, true))
             return MEMORY_FAULT;
-        if (globally_coherent) memoryBarrierBuffer();
+        if (globally_coherent || system_coherent) memoryBarrierBuffer();
         break;
     }
     case SCALAR_MEMORY_READ: {

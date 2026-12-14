@@ -3974,7 +3974,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (1 + Word(image.da) + Word(has_mip)) ||
                 dst.code > VectorRegisters - count ||
-                image.r128 || image.tfe || image.lwe || image.slc ||
+                image.r128 || image.tfe || image.lwe ||
                 (atomic ? image.dmask != (count == 2 ? 3u : 1u)
                         : (image.dmask != 1 && image.dmask != 3 && image.dmask != 7 && image.dmask != 15)))
                 return bad();
@@ -4040,7 +4040,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                         : Word(image.dmask) |
                                               (image.glc ? ImageGloballyCoherent : 0u);
             op = {atomic ? Op::ImageAtomic2D : Op::ImageStore2D, dst.code, a.code, sharp,
-                  payload | (image.da ? ImageArrayView : 0u) | (has_mip ? ImageMipOperand : 0u)};
+                  payload | (image.da ? ImageArrayView : 0u) | (has_mip ? ImageMipOperand : 0u) |
+                      (image.slc ? ImageSystemCoherent : 0u)};
             break;
         }
         case Opcode::IMAGE_GET_LOD: {
@@ -4335,7 +4336,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 dst.code > VectorRegisters - (gather ? 4u : std::popcount(Word(image.dmask))) -
                                Word(image.tfe) ||
                 image.r128 || (image.tfe && sampled) || image.lwe ||
-                (image.glc && !storage_load) || image.slc)
+                (image.glc && !storage_load) || (image.slc && !storage_load))
                 return bad();
             const Word sampler = sampled ? inst.src[3].code * 4 : 0;
             if (sampled && (!Scalar(inst.src[3]) || sampler > ScalarRegisters - 4))
@@ -4362,6 +4363,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (comparison ? ImageDepthCompare : 0u) |
                       (lod_clamp ? ImageShaderLodClamp : 0u) | (image.tfe ? ImageTfe : 0u) |
                       (image.glc && storage_load ? ImageGloballyCoherent : 0u) |
+                      (image.slc && storage_load ? ImageSystemCoherent : 0u) |
                       (Mask{sampler} << 8)};
             break;
         }
