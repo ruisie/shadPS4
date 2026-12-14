@@ -4300,31 +4300,29 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                         return fail(DrawStatus::InvalidInput);
                     const auto& vertex = vertices[slot];
                     storage.insert(storage.end(), vertex.position.begin(), vertex.position.end());
-                    for (Word t = 0; t < 32; ++t) {
-                        if (!(gs.input_targets & (1u << t)))
-                            continue;
+                    const auto append_special = [&](Word t) {
                         if (t == 14 || t == 15) {
                             const Word first = (t - 14) * 4;
                             const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
                             if (!mask)
-                                return fail(DrawStatus::InvalidInput);
+                                return false;
                             for (Word component = 0; component < 4; ++component) {
                                 if (!(mask & (1u << component)))
-                                    return fail(DrawStatus::UnsupportedStage);
+                                    return false;
                                 const Word index = first + component;
                                 storage.push_back(gs.clip_distance_mask & (1u << index)
                                                       ? vertex.clip_distances[index]
                                                       : vertex.cull_distances[index]);
                             }
-                            continue;
+                            return true;
                         }
                         if (t == 13) {
                             if (!gs.read_point_size && !gs.read_viewport_index &&
                                 !gs.read_render_target_index)
-                                return fail(DrawStatus::UnsupportedStage);
+                                return false;
                             if (gs.read_point_size) {
                                 if (!vertex.has_point_size)
-                                    return fail(DrawStatus::UnsupportedStage);
+                                    return false;
                                 storage.push_back(vertex.point_size);
                             } else {
                                 storage.push_back(0);
@@ -4332,20 +4330,34 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             storage.push_back(0);
                             if (gs.read_render_target_index) {
                                 if (!vertex.has_render_target_index)
-                                    return fail(DrawStatus::UnsupportedStage);
+                                    return false;
                                 storage.push_back(vertex.render_target_index);
                             } else {
                                 storage.push_back(0);
                             }
                             if (gs.read_viewport_index) {
                                 if (!vertex.has_viewport_index)
-                                    return fail(DrawStatus::UnsupportedStage);
+                                    return false;
                                 storage.push_back(vertex.viewport_index);
                             } else {
                                 storage.push_back(0);
                             }
-                            continue;
+                            return true;
                         }
+                        return false;
+                    };
+                    if (gs.input_special_targets & Virtual::GeometrySpecialMisc &&
+                        !append_special(13))
+                        return fail(DrawStatus::UnsupportedStage);
+                    if (gs.input_special_targets & Virtual::GeometrySpecialClipCull0 &&
+                        !append_special(14))
+                        return fail(DrawStatus::UnsupportedStage);
+                    if (gs.input_special_targets & Virtual::GeometrySpecialClipCull1 &&
+                        !append_special(15))
+                        return fail(DrawStatus::UnsupportedStage);
+                    for (Word t = 0; t < 32; ++t) {
+                        if (!(gs.input_targets & (1u << t)))
+                            continue;
                         const auto p = std::ranges::find_if(
                             vertex.parameters, [=](const auto& x) { return x.target == t + 32; });
                         if (p == vertex.parameters.end() || p->written != 15)
