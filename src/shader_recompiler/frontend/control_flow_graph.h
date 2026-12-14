@@ -4,12 +4,14 @@
 #pragma once
 
 #include <algorithm>
+#include <optional>
 #include <span>
 #include <string>
 #include <boost/container/small_vector.hpp>
 #include <boost/intrusive/set.hpp>
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/object_pool.h"
 #include "common/types.h"
 #include "shader_recompiler/frontend/instruction.h"
@@ -67,6 +69,9 @@ public:
     }
 
     [[nodiscard]] std::string Dot() const;
+    [[nodiscard]] bool Valid() const noexcept {
+        return valid;
+    }
 
 private:
     void EmitLabels();
@@ -82,12 +87,16 @@ private:
         }
     }
 
-    size_t GetIndex(Label label) {
+    std::optional<size_t> GetIndex(Label label) {
         if (label == 0) {
             return 0ULL;
         }
         const auto it_index = std::ranges::lower_bound(index_to_pc, label);
-        ASSERT(it_index != index_to_pc.end() || label > index_to_pc.back());
+        if (it_index == index_to_pc.end() || *it_index != label) {
+            LOG_ERROR(Render_Recompiler, "Invalid CFG label at PC {:#x}", label);
+            valid = false;
+            return std::nullopt;
+        }
         return std::distance(index_to_pc.begin(), it_index);
     }
 
@@ -97,6 +106,9 @@ public:
     std::vector<u32> index_to_pc;
     boost::container::small_vector<Label, 16> labels;
     BlockList blocks;
+
+private:
+    bool valid{true};
 };
 
 } // namespace Shader::Gcn

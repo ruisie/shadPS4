@@ -111,8 +111,17 @@ CFG::CFG(Common::ObjectPool<Block>& block_pool_, std::span<const GcnInst> inst_l
     index_to_pc.resize(inst_list.size() + 1);
     labels.reserve(LabelReserveSize);
     EmitLabels();
+    if (!valid) {
+        return;
+    }
     EmitBlocks();
+    if (!valid) {
+        return;
+    }
     LinkBlocks();
+    if (!valid) {
+        return;
+    }
     SplitDivergenceScopes();
     RemoveUnreachableBlocks();
 }
@@ -132,11 +141,13 @@ void CFG::EmitLabels() {
                 if (auto t = ResolveSetPcTarget(inst_list, i, index_to_pc)) {
                     target = *t;
                 } else {
-                    ASSERT_MSG(
-                        false,
-                        "S_SETPC_B64 without a resolvable offset at PC {:#x} (Index {}): Involved "
+                    LOG_ERROR(
+                        Render_Recompiler,
+                        "S_SETPC_B64 without a resolvable offset at PC {:#x} (Index {}): involved "
                         "instructions not recognized or invalid pattern",
                         pc, i);
+                    valid = false;
+                    return;
                 }
             }
             AddLabel(target);
@@ -160,6 +171,18 @@ void CFG::EmitLabels() {
 
     // Sort labels to make sure block insertion is correct.
     std::ranges::sort(labels);
+
+    // Every label must name an instruction boundary. A corrupt branch target must not reach
+    // EmitBlocks/LinkBlocks, where it would otherwise become an out-of-range access or assertion.
+    for (const Label label : labels) {
+        const auto it = std::ranges::lower_bound(index_to_pc, label);
+        if (it == index_to_pc.end() || *it != label) {
+            LOG_ERROR(Render_Recompiler, "Branch target is not an instruction boundary: {:#x}",
+                      label);
+            valid = false;
+            return;
+        }
+    }
 }
 
 void CFG::SplitDivergenceScopes() {
@@ -295,7 +318,14 @@ void CFG::EmitBlocks() {
         // The end label is the start instruction of next block.
         // The end instruction of this block is the previous one.
         const Label end = *next_it;
-        const size_t end_index = GetIndex(end) - 1;
+        const auto start_index = GetIndex(start);
+        const auto end_index_value = GetIndex(end);
+        if (!start_index || !end_index_value || *end_index_value <= *start_index ||
+            *end_index_value > inst_list.size()) {
+            valid = false;
+            return;
+        }
+        const size_t end_index = *end_index_value - 1;
         const auto& end_inst = inst_list[end_index];
 
         // Insert block between the labels using the last instruction
@@ -303,7 +333,7 @@ void CFG::EmitBlocks() {
         Block* block = block_pool.Create();
         block->begin = start;
         block->end = end;
-        block->begin_index = GetIndex(start);
+        block->begin_index = *start_index;
         block->end_index = end_index;
         block->end_inst = end_inst;
         block->cond = MakeCondition(end_inst);
@@ -314,7 +344,11 @@ void CFG::EmitBlocks() {
 void CFG::LinkBlocks() {
     const auto get_block = [this](u32 address) {
         auto it = blocks.find(address, Compare{});
-        ASSERT_MSG(it != blocks.cend() && it->begin == address);
+        if (it == blocks.cend() || it->begin != address) {
+            LOG_ERROR(Render_Recompiler, "CFG branch target has no block at PC {:#x}", address);
+            valid = false;
+            return static_cast<Block*>(nullptr);
+        }
         return &*it;
     };
 
@@ -326,6 +360,9 @@ void CFG::LinkBlocks() {
         // need to link with the next block.
         if (!end_inst.IsTerminateInstruction()) {
             auto* next_block = get_block(block.end);
+            if (!next_block) {
+                return;
+            }
             block.cond = IR::Condition::True;
             block.branch_true = next_block;
             block.end_class = EndClass::Branch;
@@ -339,10 +376,15 @@ void CFG::LinkBlocks() {
         u32 target_pc = 0;
         if (end_inst.opcode == Opcode::S_SETPC_B64) {
             auto tgt = ResolveSetPcTarget(inst_list, block.end_index, index_to_pc);
-            ASSERT_MSG(tgt,
-                       "S_SETPC_B64 without a resolvable offset at PC {:#x} (Index {}): Involved "
-                       "instructions not recognized or invalid pattern",
-                       branch_pc, block.end_index);
+            if (!tgt) {
+                LOG_ERROR(
+                    Render_Recompiler,
+                    "S_SETPC_B64 without a resolvable offset at PC {:#x} (Index {}): involved "
+                    "instructions not recognized or invalid pattern",
+                    branch_pc, block.end_index);
+                valid = false;
+                return;
+            }
             target_pc = *tgt;
         } else {
             target_pc = end_inst.BranchTarget(branch_pc);
@@ -350,14 +392,23 @@ void CFG::LinkBlocks() {
 
         if (end_inst.IsUnconditionalBranch()) {
             auto* target_block = get_block(target_pc);
+            if (!target_block) {
+                return;
+            }
             block.branch_true = target_block;
             block.end_class = EndClass::Branch;
             target_block->num_predecessors++;
         } else if (end_inst.IsConditionalBranch()) {
             auto* end_block = get_block(block.end);
+            if (!end_block) {
+                return;
+            }
             block.end_class = EndClass::Branch;
             if (target_pc != block.end) {
                 auto* target_block = get_block(target_pc);
+                if (!target_block) {
+                    return;
+                }
                 block.branch_true = target_block;
                 block.branch_false = end_block;
                 target_block->num_predecessors++;
@@ -369,7 +420,11 @@ void CFG::LinkBlocks() {
         } else if (end_inst.opcode == Opcode::S_ENDPGM) {
             block.end_class = EndClass::Exit;
         } else {
-            UNREACHABLE();
+            LOG_ERROR(Render_Recompiler,
+                      "Unsupported terminating instruction in CFG at PC {:#x} (opcode {})",
+                      branch_pc, end_inst.opcode);
+            valid = false;
+            return;
         }
     }
 }

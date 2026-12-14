@@ -272,6 +272,13 @@ static bool CheckNativeWaveOperations(const IR::Program& program, const Profile&
 
 IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
                              RuntimeInfo& runtime_info, const Profile& profile) {
+    if (code.empty()) {
+        LOG_ERROR(Render_Recompiler, "Cannot translate an empty shader program");
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return IR::Program{info};
+    }
+
     // Ensure first instruction is expected.
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] != token_mov_vcchi) {
@@ -294,6 +301,13 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     // Create control flow graph
     Common::ObjectPool<Gcn::Block> gcn_block_pool{64};
     Gcn::CFG cfg{gcn_block_pool, program.ins_list};
+    if (!cfg.Valid()) {
+        LOG_ERROR(Render_Recompiler,
+                  "Shader {:#x}: invalid control-flow graph; using virtual execution", info.pgm_hash);
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        return program;
+    }
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
     if (info.translation_failed) {
         return program;
