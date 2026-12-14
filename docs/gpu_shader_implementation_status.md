@@ -1,6 +1,6 @@
 # GPU shader implementation status
 
-Updated 2026-12-13 on `refactor/gpu-shader-architecture`.
+Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
@@ -56,6 +56,7 @@ Updated 2026-12-13 on `refactor/gpu-shader-architecture`.
 | Decode B128 conditional exchange from real DS words | `8f5c3b6b` | DS opcode 253 now has a DataShare format row and a 16-byte size contract, connecting real decoder output to the existing virtual LDS/GDS four-word conditional exchange. |
 | Route FP64 reciprocal operations through the bit-precise virtual path | `67331037` | `V_RCP/RSQ_{F64}` native host arithmetic is no longer admitted without approximation, denormal, signed-invalid and rounding proofs; all four forms use the existing virtual FP64 admission and evaluator. |
 | Record native FP64 square root in IR ledgers | `f25e54b3` | Added the FPSqrt64 operation to both ledgers; the opcode audit now passes with 459/459 IR declarations. |
+| Close native floating-point semantic fallbacks | `e93b9142`, `0418ef23`, `ab83e52f`, `0004ab2d`, `33d53fa9`, `be389847`, `968d1a70`, `228b7763`, `cf8ca1b8`, `9f5e4817`, `5ac9b75c` | Invalid translator operands now fail into virtual execution without `UNREACHABLE` or out-of-range register access. Native reciprocal, extended SFU, FP conversion, FREXP and packed-byte paths are withdrawn where the guest behavior is not proven; virtual compute prefers the corresponding candidate implementations. DIV FIXUP now handles source-NaN priority, zero/zero and infinity/infinity qNaN cases. FP16/32/64 virtual roots handle negative infinity explicitly. Diff check and opcode audit pass; build, SPIR-V, differential and hardware execution remain unrun. |
 
 The zero-bit tests cover scalar execution with empty EXEC, SCC updates for counts, preservation for scans and reversal, an all-ones input, bit 63, and a destination aliased to a source register pair.
 
