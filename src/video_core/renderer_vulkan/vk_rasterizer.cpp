@@ -2379,7 +2379,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (!out.vs_out_misc_enable &&
          (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
         (out.vs_out_misc_enable &&
-        (!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx ||
+        (!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx &&
+         !gs_cut_enabled ||
          out.use_vtx_edge_flag ||
          out.use_vtx_kill_flag || (out.use_vtx_gs_cut_flag && !gs_cut_enabled)));
     const bool indirect_base_registers =
