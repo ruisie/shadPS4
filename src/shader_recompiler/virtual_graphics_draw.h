@@ -4301,24 +4301,37 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                     const auto& vertex = vertices[slot];
                     storage.insert(storage.end(), vertex.position.begin(), vertex.position.end());
                     const auto append_special = [&](Word t) {
+                        const Word component_mask = t == 13
+                                                        ? gs.input_special_components & 0xfu
+                                                        : t == 14
+                                                              ? (gs.input_special_components >> 4) & 0xfu
+                                                              : (gs.input_special_components >> 8) & 0xfu;
+                        if (!component_mask)
+                            return false;
                         if (t == 14 || t == 15) {
                             const Word first = (t - 14) * 4;
                             const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-                            if (!mask)
+                            if (!mask || (component_mask & mask) != mask)
                                 return false;
                             for (Word component = 0; component < 4; ++component) {
-                                if (!(mask & (1u << component)))
-                                    return false;
                                 const Word index = first + component;
-                                storage.push_back(gs.clip_distance_mask & (1u << index)
+                                storage.push_back(!(component_mask & (1u << component)) ? 0
+                                      : gs.clip_distance_mask & (1u << index)
                                                       ? vertex.clip_distances[index]
                                                       : vertex.cull_distances[index]);
                             }
                             return true;
                         }
                         if (t == 13) {
+                            if (gs.read_gs_cut_flag)
+                                return false;
                             if (!gs.read_point_size && !gs.read_viewport_index &&
                                 !gs.read_render_target_index)
+                                return false;
+                            const Word required = (gs.read_point_size ? 1u : 0u) |
+                                                  (gs.read_render_target_index ? 4u : 0u) |
+                                                  (gs.read_viewport_index ? 8u : 0u);
+                            if ((component_mask & required) != required)
                                 return false;
                             if (gs.read_point_size) {
                                 if (!vertex.has_point_size)
