@@ -6925,7 +6925,8 @@ uint step_wave(uint w) {
             // creation order. Cross-workgroup ordering remains a renderer
             // boundary and is rejected by dispatch admission.
             uint controls = imm.y & GDS_ORDERED_CONTROL_MASK;
-            if (params.groups != 1u || wide || !store || !atom || !rtn ||
+            if (params.buffer_words == 0u || params.serial_group == 0xffffffffu ||
+                params.serial_group >= params.groups || wide || !store || !atom || !rtn ||
                 pair || source2 || extended || narrow || a != 0u || b != 0u ||
                 (imm.x & 255u) > 252u || (imm.x & 3u) != 0u ||
                 (imm.y & ~(GDS_ORDERED_COUNT | GDS_ORDERED_CONTROL_MASK)) != 0u ||

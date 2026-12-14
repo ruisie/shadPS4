@@ -5467,11 +5467,6 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             return true;
         }
     }
-    if (compiled.uses_ordered_gds && dimensions != std::array<u32, 3>{1, 1, 1}) {
-        // DS_ORDERED_COUNT is admitted only for the single logical-wave
-        // profile. A dispatch-wide creation-order scheduler is not present.
-        return false;
-    }
     const auto user_data = std::span{cs.user_data}.first(cs.settings.num_user_regs);
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     auto prologue = V::DiscoverComputeResources(
@@ -6177,6 +6172,9 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             const u32 absolute = batch.first + index;
             if (!replay_schedule->Live(absolute))
                 continue;
+            // DS_ORDERED_COUNT relies on the guest creation order. Resource
+            // backed Virtual Wave records one workgroup per dispatch, so the
+            // barrier below makes the order explicit before the next group.
             dispatch.serial_group = index;
             dispatch.gds_group = (dispatch_gds || compiled.uses_gws) ? absolute + 1 : 0;
             // Acyclic programs can execute their complete bounded slice
