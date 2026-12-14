@@ -3968,7 +3968,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
                 a.code > VectorRegisters - (1 + Word(image.da) + Word(has_mip)) ||
                 dst.code > VectorRegisters - count ||
-                image.r128 || image.tfe || image.lwe || image.slc || (!atomic && image.glc) ||
+                image.r128 || image.tfe || image.lwe || image.slc ||
                 (atomic ? image.dmask != (count == 2 ? 3u : 1u)
                         : (image.dmask != 1 && image.dmask != 3 && image.dmask != 7 && image.dmask != 15)))
                 return bad();
@@ -4031,7 +4031,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             }
             const Word payload = atomic ? (EncodeBufferImageAtomic(fn) | (image.glc ? 16u : 0u))
-                                        : Word(image.dmask);
+                                        : Word(image.dmask) |
+                                              (image.glc ? ImageGloballyCoherent : 0u);
             op = {atomic ? Op::ImageAtomic2D : Op::ImageStore2D, dst.code, a.code, sharp,
                   payload | (image.da ? ImageArrayView : 0u) | (has_mip ? ImageMipOperand : 0u)};
             break;
@@ -4312,6 +4313,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 opcode == Opcode::IMAGE_GATHER4_B_O || opcode == Opcode::IMAGE_GATHER4_C_O ||
                 opcode == Opcode::IMAGE_GATHER4_C_L_O || opcode == Opcode::IMAGE_GATHER4_C_B_O;
             const bool sampled = opcode != Opcode::IMAGE_LOAD && !explicit_mip;
+            const bool storage_load = !sampled;
             const auto& image = inst.control.mimg;
             const Word sharp = inst.src[2].code * 4;
             if (!Vector(dst) || !Vector(a) || !Scalar(inst.src[2]) || sharp > ScalarRegisters - 8 ||
@@ -4326,7 +4328,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 (sample_bias && (!allow_interpolation || image.unrm)) || !image.dmask ||
                 dst.code > VectorRegisters - (gather ? 4u : std::popcount(Word(image.dmask))) -
                                Word(image.tfe) ||
-                image.r128 || (image.tfe && sampled) || image.lwe || image.glc || image.slc)
+                image.r128 || (image.tfe && sampled) || image.lwe ||
+                (image.glc && !storage_load) || image.slc)
                 return bad();
             const Word sampler = sampled ? inst.src[3].code * 4 : 0;
             if (sampled && (!Scalar(inst.src[3]) || sampler > ScalarRegisters - 4))
@@ -4352,6 +4355,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                       (gather ? ImageGather : 0u) |
                       (comparison ? ImageDepthCompare : 0u) |
                       (lod_clamp ? ImageShaderLodClamp : 0u) | (image.tfe ? ImageTfe : 0u) |
+                      (image.glc && storage_load ? ImageGloballyCoherent : 0u) |
                       (Mask{sampler} << 8)};
             break;
         }

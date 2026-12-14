@@ -136,9 +136,10 @@ geometry/off-chip の専用 ring 契約は従来どおり拒否する。
 **MIMG GLC。** storage-image の通常 load/store と atomic は、TFE/LWE と SLC を除き、
 GLC を `TextureInstInfo` に保持する。native SPIR-V は image atomic の scope/semantics を
 Device + AcquireRelease | CrossWorkgroupMemory にし、load/store は前後の device barrier
-で先行・後続の image effect を順序付ける。SLC の CPU/system visibility、packed image と
-status ABI は virtual 経路に残す。sampled image の GLC、未知の alias、画像形式変換の
-可視性はこの限定 admission の対象外である。
+で先行・後続の image effect を順序付ける。Virtual Wave も storage load/store の GLC bit を
+保持し、CPU の同期実行と reference shader の storage-buffer barrier に接続する。SLC の
+CPU/system visibility、packed image と status ABI は virtual 経路に残す。sampled image の
+GLC、未知の alias、画像形式変換の可視性はこの限定 admission の対象外である。
 
 `S_WAITCNT 0` は native でも device memory barrier として受理する。SSA の値依存が
 ロード結果の完了を表し、barrier が先行する storage effect の順序を保持する範囲に

@@ -2233,7 +2233,10 @@ private:
         const bool array_view = inst.imm & ImageArrayView;
         const bool has_mip = inst.imm & ImageMipOperand;
         const bool packed = inst.imm & ImagePacked;
-        const Mask payload = inst.imm & ~Mask{ImageArrayView | ImageMipOperand | ImagePacked};
+        const bool globally_coherent = (inst.imm & ImageGloballyCoherent) != 0;
+        const Mask payload = inst.imm &
+                             ~Mask{ImageArrayView | ImageMipOperand | ImagePacked |
+                                   ImageGloballyCoherent};
         const auto fn = DecodeBufferImageAtomic(static_cast<Word>(payload & 15u));
         const bool cmp = atomic && AtomicTwoOperand(fn);
         const bool rtn = atomic && (payload & 16u);
@@ -2242,7 +2245,7 @@ private:
         if (inst.a > VectorRegisters - (minimum_coords + Word(has_mip)) ||
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
-            (atomic ? (has_mip || packed || payload > 31)
+            (atomic ? (has_mip || packed || globally_coherent || payload > 31)
                     : (payload != 1 && payload != 3 && payload != 7 && payload != 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
@@ -2472,18 +2475,21 @@ private:
         const bool lod_query = (inst.imm & ImageQueryLod) != 0;
         const bool packed = (inst.imm & ImagePacked) != 0;
         const bool packed_signed = (inst.imm & ImagePackedSigned) != 0;
+        const bool globally_coherent = (inst.imm & ImageGloballyCoherent) != 0;
         const bool tfe = (inst.imm & ImageTfe) != 0;
         const Word output_mask = gather ? 15u : dmask;
         const bool select_lod = explicit_lod || implicit_lod || explicit_gradients;
         const Word sampler = (inst.imm >> 8) & 127u;
-        if (!dmask || inst.imm >= Mask{ImageTfe} * 2u || (explicit_mip && sampled) ||
+        if (!dmask || inst.imm >= Mask{ImageGloballyCoherent} * 2u || (explicit_mip && sampled) ||
             (tfe && (sampled || packed || query)) ||
             (packed && (sampled || query)) || (packed_signed && !packed) ||
+            (globally_coherent && sampled) ||
             (!sampled && inst.imm != (dmask | (explicit_mip ? 64u : 0u) |
                                       (query ? ImageQueryDimensions : 0u) |
                                       (array_view ? 262144u : 0u) | (packed ? ImagePacked : 0u) |
                                       (packed_signed ? ImagePackedSigned : 0u) |
-                                      (tfe ? ImageTfe : 0u))) ||
+                                      (tfe ? ImageTfe : 0u) |
+                                      (globally_coherent ? ImageGloballyCoherent : 0u))) ||
             (query && (sampled || explicit_mip)) || (level_zero && !sampled) ||
             (select_lod && (!sampled || level_zero || unnormalized)) ||
             (sample_bias && !implicit_lod) ||
