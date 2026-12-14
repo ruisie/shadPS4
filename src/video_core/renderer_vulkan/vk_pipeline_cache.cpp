@@ -988,6 +988,16 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         LOG_ERROR(Render_Vulkan, "Cannot read guest shader descriptor data for {} shader {:#x}",
                   info.hw_stage, info.pgm_hash);
     }
+    if (info.requires_virtual_execution) {
+        // Translation can reject a native-only semantic while still producing a partial IR for
+        // diagnostics. Never turn that partial program into a usable Vulkan module: the caller
+        // must select the Wave64 virtual executor, which is the only path that owns the rejected
+        // guest semantics.
+        info.translation_failed = true;
+        LOG_INFO(Render_Vulkan,
+                 "Using virtual execution for {} shader {:#x} after native admission rejection",
+                 info.hw_stage, info.pgm_hash);
+    }
     if (info.translation_failed) {
         LOG_ERROR(Render_Vulkan, "Cannot compile {} shader {:#x}", info.hw_stage, info.pgm_hash);
         return {};
