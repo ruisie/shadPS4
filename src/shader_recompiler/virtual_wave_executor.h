@@ -338,6 +338,10 @@ constexpr bool IsGdsAccess(Op op) {
 inline constexpr Word BufferTransferStore = 1u << 15;
 inline constexpr Word BufferTransferSubword = 1u << 16;
 inline constexpr Word BufferTransferSigned = 1u << 17;
+// TFE reserves the VGPR immediately after a successful load for the guest
+// status result. The admitted profile validates in-range accesses and leaves
+// that status register untouched, matching the existing image-TFE contract.
+inline constexpr Word BufferTfe = 1u << 29;
 // Bits 30 and 31 are outside the encoded address/control fields. They carry
 // the MUBUF cache-coherence qualifiers through the virtual ABI.
 inline constexpr Word BufferGloballyCoherent = 1u << 30;

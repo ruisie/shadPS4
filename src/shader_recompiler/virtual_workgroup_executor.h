@@ -745,7 +745,8 @@ struct BufferAddress {
     static constexpr Word ControlLimit = 4u << 20;
 
     explicit BufferAddress(Mask encoding)
-        : control{static_cast<Word>(encoding) & ~(BufferGloballyCoherent | BufferSystemCoherent)},
+        : control{static_cast<Word>(encoding) &
+                  ~(BufferGloballyCoherent | BufferSystemCoherent | BufferTfe)},
           scalar{static_cast<Word>(encoding >> 32)} {}
 
     bool IsIndexed() const { return control & Indexed; }
@@ -3611,6 +3612,7 @@ private:
         const bool store = !scalar && (inst.imm & BufferTransferStore);
         const bool subword = !scalar && (inst.imm & BufferTransferSubword);
         const bool is_signed = !scalar && (inst.imm & BufferTransferSigned);
+        const bool tfe = !scalar && (inst.imm & BufferTfe);
         const Word count = scalar ? inst.imm & 31u : 1u + ((inst.imm >> 13) & 3u);
         const Word width = subword ? 1 : count;
         const bool reg_offset = scalar && (inst.imm & 32u);
@@ -3619,9 +3621,9 @@ private:
             (scalar ? inst.imm >= 64 || !width || width > 16 || (width & (width - 1)) ||
                           inst.dst > ScalarRegisters - width ||
                           (reg_offset && inst.a >= ScalarRegisters)
-                    : (is_signed && (!subword || store)) || (subword && count > 2) ||
+                    : (tfe && store) || (is_signed && (!subword || store)) || (subword && count > 2) ||
                           (formatted && subword) || !address.Valid(inst.a) ||
-                          inst.dst > VectorRegisters - width))
+                          inst.dst > VectorRegisters - width - Word(tfe)))
             return Status::InvalidProgram;
         const Mask active = store ? wave.exec & wave.export_lanes : wave.exec;
         if (!scalar && !active) {
@@ -3776,13 +3778,15 @@ private:
         const bool read = inst.op == Op::BufferRead32;
         const bool wide = inst.op == Op::BufferAtomic64;
         const bool atomic = inst.op == Op::BufferAtomic32 || wide;
+        const bool tfe = (inst.imm & BufferTfe) != 0;
         const auto fn = DecodeBufferImageAtomic(static_cast<Word>((inst.imm >> 13) & 15));
         const bool cmp = atomic && AtomicTwoOperand(fn);
         const bool rtn = atomic && (inst.imm & (1u << 17));
         const Word width = wide ? 2 : 1;
         const Word operands = width * (cmp ? 2 : 1);
         const BufferAddress address{inst.imm};
-        if (inst.dst > VectorRegisters - operands || !address.Valid(inst.a) ||
+        if (inst.dst > VectorRegisters - operands - Word(tfe) ||
+            (tfe && (!read || atomic)) || !address.Valid(inst.a) ||
             inst.b > ScalarRegisters - 4 || (!atomic && (address.control & (31u << 13)))) {
             return Status::InvalidProgram;
         }
