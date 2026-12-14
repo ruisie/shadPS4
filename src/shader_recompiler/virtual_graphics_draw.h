@@ -3617,21 +3617,31 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         }
         for (Word c = primitive.corners; c < 3; ++c)
             original[c] = original[0];
-        const bool render_target_indexed = std::ranges::any_of(
+        const auto layer_of = [](const VertexOutput& vertex) -> std::optional<Word> {
+            if (vertex.has_layer && vertex.has_render_target_index &&
+                vertex.layer != vertex.render_target_index)
+                return std::nullopt;
+            if (vertex.has_layer)
+                return vertex.layer;
+            if (vertex.has_render_target_index)
+                return vertex.render_target_index;
+            return std::nullopt;
+        };
+        const bool layer_indexed = std::ranges::any_of(
             std::span{original}.first(primitive.corners),
-            [](const auto& vertex) { return vertex.has_render_target_index; });
+            [](const auto& vertex) { return vertex.has_layer || vertex.has_render_target_index; });
         Word layer = 0;
-        if (render_target_indexed) {
-            const Word index = original[0].render_target_index;
-            if (index >= raster.layers || std::ranges::any_of(
+        if (layer_indexed) {
+            const auto index = layer_of(original[0]);
+            if (!index || *index >= raster.layers || std::ranges::any_of(
                                   std::span{original}.first(primitive.corners),
-                                  [index](const auto& vertex) {
-                                      return !vertex.has_render_target_index ||
-                                             vertex.render_target_index != index;
+                                  [&](const auto& vertex) {
+                                      const auto value = layer_of(vertex);
+                                      return !value || *value != *index;
                                   })) {
                 return {DrawStatus::UnsupportedStage};
             }
-            layer = index;
+            layer = *index;
         }
         Viewport viewport = raster.viewport;
         if (raster.viewport_indexed) {
@@ -3975,9 +3985,11 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                 out.has_viewport_index = true;
             }
             if (vs.read_render_target_index) {
-                const auto target = ReadRenderTargetIndex(result->groups[g], lanes, lane);
+                const auto target = ReadLayer(result->groups[g], lanes, lane);
                 if (!target)
                     return fail(DrawStatus::ShaderFailed);
+                out.layer = *target;
+                out.has_layer = true;
                 out.render_target_index = *target;
                 out.has_render_target_index = true;
             }
@@ -4074,9 +4086,11 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                     out.has_viewport_index = true;
                 }
                 if (vs.read_render_target_index) {
-                    const auto target = ReadRenderTargetIndex((*packed)[i], count, lane);
+                    const auto target = ReadLayer((*packed)[i], count, lane);
                     if (!target)
                         return fail(DrawStatus::ShaderFailed);
+                    out.layer = *target;
+                    out.has_layer = true;
                     out.render_target_index = *target;
                     out.has_render_target_index = true;
                 }
@@ -4349,7 +4363,11 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             if (gs.read_render_target_index) {
                                 if (!vertex.has_render_target_index)
                                     return false;
-                                storage.push_back(vertex.render_target_index);
+                                if (vertex.has_layer &&
+                                    vertex.layer != vertex.render_target_index)
+                                    return false;
+                                storage.push_back(vertex.has_layer ? vertex.layer
+                                                                   : vertex.render_target_index);
                             } else {
                                 storage.push_back(0);
                             }
@@ -4530,6 +4548,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 vertex.has_viewport_index = true;
                             }
                             if (gs.read_render_target_index) {
+                                vertex.layer = target.values[2];
+                                vertex.has_layer = true;
                                 vertex.render_target_index = target.values[2];
                                 vertex.has_render_target_index = true;
                             }
@@ -4806,9 +4826,11 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
                 output.has_viewport_index = true;
             }
             if (tes.read_render_target_index) {
-                const auto target = ReadRenderTargetIndex(result->groups[w], wave.count, lane, lds);
+                const auto target = ReadLayer(result->groups[w], wave.count, lane, lds);
                 if (!target)
                     return fail(DrawStatus::ShaderFailed);
+                output.layer = *target;
+                output.has_layer = true;
                 output.render_target_index = *target;
                 output.has_render_target_index = true;
             }
@@ -4977,9 +4999,11 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                     out.has_viewport_index = true;
                 }
                 if (tes.read_render_target_index) {
-                    const auto target = ReadRenderTargetIndex((*packed)[g], lanes, lane, lds_words);
+                    const auto target = ReadLayer((*packed)[g], lanes, lane, lds_words);
                     if (!target)
                         return {DrawStatus::ShaderFailed};
+                    out.layer = *target;
+                    out.has_layer = true;
                     out.render_target_index = *target;
                     out.has_render_target_index = true;
                 }

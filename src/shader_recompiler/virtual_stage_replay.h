@@ -95,6 +95,14 @@ struct VertexOutput {
     bool has_point_size{};
     Word viewport_index{};
     bool has_viewport_index{};
+    // MISC.z is the guest layer selector for the final graphics stage.  Keep
+    // it separate from the register-control name used by the decoder so the
+    // rasterizer cannot accidentally treat it as an MRT export.
+    Word layer{};
+    bool has_layer{};
+    // Kept as an input-ABI compatibility alias while callers migrate to the
+    // stage-independent layer field above.  Producers must write both fields
+    // together and the rasterizer rejects disagreement.
     Word render_target_index{};
     bool has_render_target_index{};
 };
@@ -136,6 +144,11 @@ inline std::optional<Word> ReadRenderTargetIndex(std::span<const Word> state, Wo
     if (!misc || !(misc->written & 4u))
         return std::nullopt;
     return misc->values[2];
+}
+
+inline std::optional<Word> ReadLayer(std::span<const Word> state, Word invocations,
+                                     Word invocation, Word lds_words = 0) {
+    return ReadRenderTargetIndex(state, invocations, invocation, lds_words);
 }
 
 inline std::optional<Word> ReadPointSize(std::span<const Word> state, Word invocations,

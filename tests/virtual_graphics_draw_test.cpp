@@ -2073,6 +2073,8 @@ static void CheckGeometrySpecialInput() {
         vertices[i].viewport_index = 3 + i;
         vertices[i].has_render_target_index = true;
         vertices[i].render_target_index = 2 + i;
+        vertices[i].has_layer = true;
+        vertices[i].layer = 2 + i;
         vertices[i].clip_distance_mask = 1;
         vertices[i].clip_distances[0] = 0x100 + i;
         vertices[i].parameters.push_back({32, 15, {0x200 + i, 0x300 + i, 0x400 + i,
@@ -2087,7 +2089,7 @@ static void CheckGeometrySpecialInput() {
             {Op::GeometryRead, 5, 0, 4, 1},
             {Op::GeometryRead, 6, 0, 4, 2},
             {Op::GeometryRead, 7, 0, 4, 3},
-            {Op::GeometryRead, 8, 0, 4, 6},  // MISC.z: render-target index
+            {Op::GeometryRead, 8, 0, 4, 6},  // MISC.z: layer
             {Op::GeometryRead, 9, 0, 4, 7},  // MISC.w: viewport index
             {Op::GeometryRead, 10, 0, 4, 8}, // CCDIST0.x
             {Op::GeometryRead, 11, 0, 4, 12}, // ordinary parameter x
@@ -2126,12 +2128,17 @@ static void CheckGeometrySpecialInput() {
         const auto& output = draw.vertices[i];
         assert(output.position == vertices[i].position);
         assert(output.render_target_index == vertices[i].render_target_index);
+        assert(output.has_layer && output.layer == vertices[i].layer);
         assert(output.viewport_index == vertices[i].viewport_index);
         assert(output.clip_distance_mask == 1);
         assert(output.clip_distances[0] == vertices[i].clip_distances[0]);
         assert(output.parameters.size() == 1 && output.parameters[0].target == 32);
         assert(output.parameters[0].values == vertices[i].parameters[0].values);
     }
+    auto inconsistent = vertices;
+    inconsistent[1].layer++;
+    const auto rejected = R::ExecuteGeometryStage(inconsistent, primitives, stage, backend, false);
+    assert(rejected.status == R::DrawStatus::UnsupportedStage);
 }
 
 static void CheckGeometryOutputTopology() {
