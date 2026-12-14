@@ -3,6 +3,7 @@
 
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/gcn_wave_registers.h"
 
 namespace Shader::Gcn {
 
@@ -89,19 +90,37 @@ void Translator::S_BARRIER() {
 }
 
 void Translator::S_GETREG_B32(const GcnInst& inst) {
-    const u32 selector = static_cast<u16>(inst.control.sopk.simm);
-    const u32 register_id = selector & 0x3f;
-    const u32 offset = (selector >> 6) & 0x1f;
-    const u32 width = ((selector >> 11) & 0x1f) + 1;
-    if (register_id != 4 || offset < 13 || offset + width > 15) {
-        // A guest register outside the admitted virtual HW_ID fields is
-        // an unsupported shader, not an emulator invariant violation.
-        // Leave the result untouched and let plan selection reject it or
-        // choose a virtual path with a matching register contract.
+    const auto field = DecodeHardwareRegisterField(static_cast<u16>(inst.control.sopk.simm));
+    if (inst.dst[0].field != OperandField::ScalarGPR || inst.dst[0].code > ScalarGPRMax) {
         return LogMissingOpcode(inst);
     }
-    // Vulkan exposes no shader-engine placement; use one virtual shader engine.
-    SetDst(inst.dst[0], ir.Imm32(0));
+
+    const u32 fp32_mode = static_cast<u32>(runtime_info.props.fp_round_mode32) |
+                          (static_cast<u32>(runtime_info.props.fp_denorm_mode32) << 2);
+    const u32 fp64_mode = static_cast<u32>(runtime_info.props.fp_round_mode16_64) |
+                          (static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) << 2);
+    if (const auto mode = ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
+        SetDst(inst.dst[0], ir.Imm32(*mode));
+        return;
+    }
+
+    if (!IsLogicalWaveStatusField(field)) {
+        // A hardware register outside the explicitly modeled initial modes and
+        // logical wave status has no Vulkan ABI. Keep it on the virtual path.
+        return LogMissingOpcode(inst);
+    }
+
+    IR::U32 status = ir.Imm32(StatusValid);
+    status = ir.BitwiseOr(status,
+                          IR::U32{ir.Select(ir.GetScc(), ir.Imm32(StatusScc), ir.Imm32(0u))});
+    status = ir.BitwiseOr(
+        status, IR::U32{ir.Select(ir.LogicalNot(ir.GetExec()), ir.Imm32(StatusExecZero),
+                                  ir.Imm32(0u))});
+    const IR::U1 vcc_zero = ir.IEqual(ir.BitwiseOr(ir.GetVccLo(), ir.GetVccHi()), ir.Imm32(0u));
+    status = ir.BitwiseOr(
+        status, IR::U32{ir.Select(vcc_zero, ir.Imm32(StatusVccZero), ir.Imm32(0u))});
+    SetDst(inst.dst[0],
+           IR::U32{ir.BitFieldExtract(status, ir.Imm32(field.offset), ir.Imm32(field.width))});
 }
 
 void Translator::S_GETPC_B64(const GcnInst& inst) {
