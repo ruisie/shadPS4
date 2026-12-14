@@ -5328,8 +5328,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             using Fn = V::Float32::Function;
             const auto fn = static_cast<Fn>(inst.imm & 255u);
             // The virtual kernel evaluates plain sqrt with its integer
-            // restoring-root routine.  Reciprocal, reciprocal-sqrt, and the
-            // extended SFU forms still depend on an unverified guest table.
+            // restoring-root routine. Reciprocal, reciprocal-sqrt, and the
+            // extended SFU forms use an explicitly bounded candidate profile.
+            // They must not be substituted with host SFU instructions.
             return (V::Float32::Approximation(fn) && fn != Fn::Sqrt) ||
                    V::Float32::ExtendedApproximation(fn);
         }
@@ -5339,9 +5340,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             return true;
         if (inst.op == V::Op::Half16Alu) {
             const auto fn = V::DecodeHalf16Function(static_cast<V::Word>(inst.imm));
-            // Half reciprocal uses the software divide candidate, but its
-            // guest approximation table and exceptional-value rules are not
-            // established. Half sqrt is an integer restoring-root routine.
+            // Half reciprocal uses the software divide candidate and is kept
+            // on the same virtual-only candidate path. Half sqrt is an
+            // integer restoring-root routine.
             return fn == V::Half16Function::Reciprocal;
         }
         if (inst.op != V::Op::Float64Alu) {
@@ -5350,10 +5351,9 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         using Fn = V::Float64::Function;
         const auto fn = V::Float64::DecodeFunction(inst.imm);
         // FP64 sqrt is evaluated by the integer-only reference routine in the
-        // virtual kernel.  RCP/RSQ (including their clamp forms) are guest
-        // approximation instructions; the approximation table and exceptional
-        // value behavior are not established, so keep those on the explicit
-        // rejection path.
+        // virtual kernel. RCP/RSQ (including their clamp forms) stay on the
+        // virtual-only candidate path until their guest approximation table
+        // and exceptional-value behavior are captured.
         switch (fn) {
         case Fn::Reciprocal:
         case Fn::ReciprocalSqrt:
@@ -5364,13 +5364,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             return false;
         }
     });
-    if (needs_guest_approximation) {
-        return false;
-    }
     // Do not route ordinary shaders through the slow reference interpreter.
     const bool needs_software_fp64 =
         !instance.IsShaderFloat64Supported() && !EmulatorSettings.IsFastShaderMath();
-    const bool needs_virtual_execution = std::ranges::any_of(compiled.code, [&](const auto& inst) {
+    const bool needs_virtual_execution =
+        needs_guest_approximation || std::ranges::any_of(compiled.code, [&](const auto& inst) {
         if (inst.op == V::Op::MaskAlu && inst.imm == static_cast<u32>(V::MaskFunction::Wqm)) {
             return inst.dst == 129 || inst.a == 128 || inst.a == 129;
         }
@@ -5399,10 +5397,11 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
                inst.op == V::Op::BufferAtomic32 ||
                inst.op == V::Op::BufferAtomic64 ||
                inst.op == V::Op::ImageAtomic2D || inst.op == V::Op::ImageStore2D;
-    });
+        });
     const bool prefer_virtual =
         needs_virtual_execution &&
-        (!native_wave64 || (needs_buffer_atomic64 && !native_buffer_atomic64));
+        (needs_guest_approximation || !native_wave64 ||
+         (needs_buffer_atomic64 && !native_buffer_atomic64));
     // A failed native module is the fallback trigger on subgroup-32 hosts;
     // it must not turn the already-proven virtual requirement into a second
     // rejection.  GWS remains admitted through its explicit synchronization
