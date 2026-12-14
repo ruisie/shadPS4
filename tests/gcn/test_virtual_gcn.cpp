@@ -731,6 +731,24 @@ TEST(VirtualGcn, GeometryCopyPreservesHighestParameterExportTarget) {
     EXPECT_EQ(attributes->front().component, 0u);
 }
 
+TEST(VirtualGcn, GeometryCopyAdmitsSpecialPositionExports) {
+    using namespace Shader::Gcn;
+    const u32 raw[] = {0xe0302008u, 0x80000100u, 0xf8000bf1u, 1u, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice),
+                       decoder.decodeInstruction(slice)};
+    for (const Word target : {13u, 14u, 15u}) {
+        auto copy = decoded;
+        copy[1].control.exp.target = target;
+        const auto attributes = ParseVirtualGeometryCopy(copy);
+        ASSERT_TRUE(attributes) << target;
+        ASSERT_EQ(attributes->size(), 1u);
+        EXPECT_EQ(attributes->front().target, target);
+        EXPECT_EQ(attributes->front().component, 0u);
+    }
+}
+
 TEST(VirtualGcn, LowersBitfieldExtractAndSad) {
     using namespace Shader::Gcn;
     using F = OperandField;

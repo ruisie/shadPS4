@@ -396,7 +396,8 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
         }
         case Opcode::EXP: {
             const auto& exp = inst.control.exp;
-            if (exp.compr || exp.vm || (exp.target != 12 && exp.target < 32))
+            if (exp.compr || exp.vm || (exp.target != 12 && (exp.target < 13 || exp.target > 15) &&
+                                        exp.target < 32))
                 return std::nullopt;
             for (Word component = 0; component < 4; ++component) {
                 if (!(exp.en & (1u << component)))

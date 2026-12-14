@@ -3178,6 +3178,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             gs_output_special_targets |= V::GeometrySpecialClipCull1;
         gs_output_special_components |= (distance_mask & 0x0fu) << 4;
         gs_output_special_components |= ((distance_mask >> 4) & 0x0fu) << 8;
+        const auto validate_special = [&](u32 target, u32 bit, u32 required) {
+            const bool expected = (gs_output_special_targets & bit) != 0;
+            const bool present = written[target] != 0;
+            return expected == present && (!expected || (written[target] & required) == required);
+        };
+        if (!validate_special(13, V::GeometrySpecialMisc,
+                              gs_output_special_components & 0xfu) ||
+            !validate_special(14, V::GeometrySpecialClipCull0,
+                              (gs_output_special_components >> 4) & 0xfu) ||
+            !validate_special(15, V::GeometrySpecialClipCull1,
+                              (gs_output_special_components >> 8) & 0xfu))
+            return false;
+        gs_output_special_components = written[13] | (written[14] << 4) | (written[15] << 8);
         es_ring = V::GeometryRingLayout{true, input_components, 0, 0, 0, 0, {}};
         gs_ring =
             V::GeometryRingLayout{false,        input_components,  gs_input_slot,  gs_output_slot,
