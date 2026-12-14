@@ -133,6 +133,11 @@ coherent SSBO は操作の前後で `memoryBarrierBuffer()` を発行する。GL
 であり、CPU/host との system scope を証明するものではない。`addr64`、`lds`、`tfe` と
 geometry/off-chip の専用 ring 契約は従来どおり拒否する。
 
+`S_WAITCNT 0` は native でも device memory barrier として受理する。SSA の値依存が
+ロード結果の完了を表し、barrier が先行する storage effect の順序を保持する範囲に
+限定したものなので、個別カウンタ閾値や export 完了を同じ意味とみなさない。それらは
+virtual executor の完了状態へ送る。
+
 **S_SLEEP/S_SETPRIO。** 仮想経路では wave ごとに sleep tick と優先度を保存し、
 `S_SLEEP` は `64 * SIMM16[2:0]` の論理 tick、`S_SETPRIO` は `SIMM16[1:0]` の
 0--3 優先度として実行する。workgroup scheduler は runnable wave を round-robin で

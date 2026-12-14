@@ -43,10 +43,14 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // computed jump as a no-op can execute the wrong guest instructions.
         return LogMissingOpcode(inst);
     case Opcode::S_WAITCNT:
-        // Memory operations are not exposed through the guest wait-counter
-        // ABI in native SSA.  Preserve the completion point in the virtual
-        // wave executor instead of assuming host scheduling is equivalent.
-        return LogMissingOpcode(inst);
+        // The all-zero form waits for every guest counter. SSA dependencies
+        // already carry returned values, while a device barrier preserves the
+        // ordering of preceding storage effects. Other counter thresholds
+        // need explicit completion state and stay on the virtual path.
+        if (inst.encoding != InstEncoding::SOPP || inst.control.sopp.simm != 0)
+            return LogMissingOpcode(inst);
+        ir.DeviceMemoryBarrier();
+        return;
     case Opcode::S_NOP:
     case Opcode::S_CBRANCH_EXECZ:
     case Opcode::S_CBRANCH_SCC0:
