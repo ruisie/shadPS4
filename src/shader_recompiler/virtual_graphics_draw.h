@@ -4158,6 +4158,10 @@ struct GeometryStage {
     Word input_slot{};
     Word output_slot{};
     Word max_vertices{};
+    // GCN stream 0 can emit points, lines or triangle strips.  The replay
+    // rasterizer already consumes 1/2/3-corner primitives; keep the GS
+    // topology explicit instead of manufacturing degenerate triangles.
+    Word output_corners = 3;
     ReadOnlyBufferSet resources{};
     bool last_provoking = true;
     const SynchronizedStageContract* synchronized{};
@@ -4182,7 +4186,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     const auto fail = [](DrawStatus status) { return GeometryResult{status, {}, {}}; };
     if (strict)
         return fail(DrawStatus::UnverifiedTopology);
-    if (!gs.max_vertices || gs.max_vertices > 256 || !gs.input_corners ||
+    if (!gs.max_vertices || gs.max_vertices > 256 || gs.output_corners < 1 ||
+        gs.output_corners > 3 || !gs.input_corners ||
         gs.input_corners == 5 || gs.input_corners > Tessellation::ReplayPrimitive::MaxCorners ||
         gs.input_slot == gs.output_slot ||
         gs.input_slot > Virtual::ScalarRegisters - 4 || gs.input_slot % 4 ||
@@ -4546,9 +4551,28 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                         return fail(DrawStatus::InvalidInput);
                     const Word slot = static_cast<Word>(result.vertices.size());
                     result.vertices.push_back(std::move(vertex));
-                    pending[length % 3] = slot;
-                    ++length;
-                    if (length >= 3) {
+                    if (gs.output_corners == 1) {
+                        if (result.primitives.size() >= limits.primitives)
+                            return fail(DrawStatus::CapacityExceeded);
+                        result.primitives.push_back(
+                            {identity, static_cast<Word>(result.primitives.size()), 1,
+                             {slot, Tessellation::InvalidSlot, Tessellation::InvalidSlot}, {}, 0});
+                    } else if (gs.output_corners == 2) {
+                        if (length) {
+                            if (result.primitives.size() >= limits.primitives)
+                                return fail(DrawStatus::CapacityExceeded);
+                            const Word provoking = gs.last_provoking ? 1u : 0u;
+                            result.primitives.push_back(
+                                {identity, static_cast<Word>(result.primitives.size()), 2,
+                                 {pending[0], slot, Tessellation::InvalidSlot}, {}, provoking});
+                        }
+                        pending[0] = slot;
+                        length = 1;
+                    } else {
+                        pending[length % 3] = slot;
+                        ++length;
+                    }
+                    if (gs.output_corners == 3 && length >= 3) {
                         if (result.primitives.size() >= limits.primitives)
                             return fail(DrawStatus::CapacityExceeded);
                         std::array<Word, 3> tri{pending[(length - 3) % 3], pending[(length - 2) % 3],

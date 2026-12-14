@@ -2357,10 +2357,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
+    const auto gs_output_type = regs.vgt_gs_out_prim_type.GetPrimitiveType(0);
+    const bool geometry_point_output =
+        geometry && gs_output_type == AmdGpu::GsOutputPrimitiveType::PointList;
+    const bool geometry_line_output =
+        geometry && gs_output_type == AmdGpu::GsOutputPrimitiveType::LineStrip;
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
-    const bool point_size_enabled = out.use_vtx_point_size && point_draw;
+    const bool point_size_enabled = out.use_vtx_point_size && (point_draw || geometry_point_output);
     const bool viewport_indexed = out.use_vtx_viewport_idx;
     // C/C distance exports occupy POS2/POS3 in the virtual export ring. The
     // register bits are part of the ABI as well as the per-component masks;
@@ -2931,8 +2936,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool polygon_draw = regs.primitive_type == AmdGpu::PrimitiveType::Polygon;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
-    const auto point_sprite = point_draw ? R::PointSpriteControl::Decode(interp_control)
-                                         : std::nullopt;
+    const bool point_raster = point_draw || geometry_point_output;
+    const bool line_raster = line_draw || geometry_line_output;
+    const auto point_sprite = point_raster ? R::PointSpriteControl::Decode(interp_control)
+                                           : std::nullopt;
     if ((point_draw || line_draw) && (tessellated || geometry))
         return false;
     if (rectangle_draw && (tessellated || geometry))
@@ -2943,11 +2950,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     if (polygon_draw && (tessellated || geometry))
         return false;
-    if (point_draw && (regs.reg_array[0xA280] != 0x00080008u ||
-                       ((interp_control & 2u) && !point_sprite)))
+    if (point_raster && (regs.reg_array[0xA280] != 0x00080008u ||
+                         ((interp_control & 2u) && !point_sprite)))
         return false;
-    if (line_draw && (regs.line_control.width_fixed_point != 8u ||
-                      (line_control & ~0x1400u)))
+    if (line_raster && (regs.line_control.width_fixed_point != 8u ||
+                        (line_control & ~0x1400u)))
         return false;
     switch (regs.primitive_type) {
     case AmdGpu::PrimitiveType::PointList:
@@ -3121,6 +3128,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     bool geometry_input_point_size = false;
     bool geometry_input_viewport_index = false;
     bool geometry_input_render_target_index = false;
+    u32 geometry_output_corners = 3;
     constexpr u32 gs_input_slot = 120, gs_output_slot = 124;
     if (geometry) {
         const u32 input_components = regs.vgt_esgs_ring_itemsize;
@@ -3128,13 +3136,24 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const u32 max_vertices = regs.vgt_gs_max_vert_out;
         if (regs.vgt_gs_mode.onchip || regs.vgt_gs_mode.es_passthru ||
             regs.vgt_gs_instance_cnt.IsEnabled() ||
-            regs.vgt_gs_out_prim_type.GetPrimitiveType(0) !=
-                AmdGpu::GsOutputPrimitiveType::TriangleStrip ||
             input_components < 4 || input_components > 132 || input_components % 4 ||
             !output_components || output_components > 132 || !max_vertices || max_vertices > 256 ||
             regs.vgt_gs_vert_itemsize[1] || regs.vgt_gs_vert_itemsize[2] ||
             regs.vgt_gs_vert_itemsize[3] || !regs.vs_program.Address<u32*>())
             return false;
+        switch (gs_output_type) {
+        case AmdGpu::GsOutputPrimitiveType::PointList:
+            geometry_output_corners = 1;
+            break;
+        case AmdGpu::GsOutputPrimitiveType::LineStrip:
+            geometry_output_corners = 2;
+            break;
+        case AmdGpu::GsOutputPrimitiveType::TriangleStrip:
+            geometry_output_corners = 3;
+            break;
+        default:
+            return false;
+        }
         const auto copy = AmdGpu::GetParams(regs.vs_program);
         if (copy.code.empty() || copy.code.size() > 4096)
             return false;
@@ -4561,6 +4580,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           gs_input_slot,
                           gs_output_slot,
                           regs.vgt_gs_max_vert_out,
+                          geometry_output_corners,
                           geometry_buffers.View(writes_resources(gs)),
                           draw.last_provoking,
                           nullptr,
@@ -4918,7 +4938,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         sample_rate,
         {alpha_coverage, {regs.alpha_to_mask.Offset(0), regs.alpha_to_mask.Offset(1),
                           regs.alpha_to_mask.Offset(2), regs.alpha_to_mask.Offset(3)}},
-        point_draw || line_draw,
+        point_raster || line_raster,
         bool(line_control & 0x400u),
         origin_x,
         origin_y,

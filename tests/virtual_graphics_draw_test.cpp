@@ -2134,6 +2134,42 @@ static void CheckGeometrySpecialInput() {
     }
 }
 
+static void CheckGeometryOutputTopology() {
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {0, 0, 0, 1}, {}},
+        R::VertexOutput{patch, {1, 0, 0, 1}, {}},
+        R::VertexOutput{patch, {0, 1, 0, 1}, {}},
+    };
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 2}}};
+    const std::vector<Instruction> code{
+        {Op::VImm, 0, 0, 0, 0}, {Op::VImm, 1, 0, 0, 0},
+        {Op::VImm, 2, 0, 0, 0}, {Op::VImm, 3, 0, 0, 0x3f800000u},
+        {Op::Export, 12, 15, 0, 0x03020100u}, {Op::GeometryEmit, 0, 0, 8, 2},
+        {Op::VImm, 0, 0, 0, 0}, {Op::VImm, 1, 0, 0, 0},
+        {Op::VImm, 2, 0, 0, 0}, {Op::VImm, 3, 0, 0, 0x3f800000u},
+        {Op::Export, 12, 15, 0, 0x03020100u}, {Op::GeometryEmit, 0, 0, 8, 2},
+        {Op::VImm, 0, 0, 0, 0}, {Op::VImm, 1, 0, 0, 0},
+        {Op::VImm, 2, 0, 0, 0}, {Op::VImm, 3, 0, 0, 0x3f800000u},
+        {Op::Export, 12, 15, 0, 0x03020100u}, {Op::GeometryEmit, 0, 0, 8, 2},
+        {Op::Halt},
+    };
+    R::CpuDrawBackend backend;
+    for (Word corners : {1u, 2u}) {
+        const R::GeometryStage stage{.code = code,
+                                     .input_corners = 3,
+                                     .input_slot = 4,
+                                     .output_slot = 8,
+                                     .max_vertices = 3,
+                                     .output_corners = corners};
+        const auto draw = R::ExecuteGeometryStage(vertices, primitives, stage, backend, false);
+        assert(draw.status == R::DrawStatus::Success && draw.vertices.size() == 3);
+        assert(draw.primitives.size() == (corners == 1 ? 3u : 2u));
+        for (const auto& primitive : draw.primitives)
+            assert(primitive.corners == corners);
+    }
+}
+
 static void CheckScheduledTessellation() {
     T::ReplayPlan plan;
     const T::PatchIdentity patch{};
@@ -2195,6 +2231,7 @@ int main() {
     CheckScheduledGeometry();
     CheckGeometryMiscCutFlag();
     CheckGeometrySpecialInput();
+    CheckGeometryOutputTopology();
     CheckScheduledTessellation();
     CheckPrivateStageRollback();
     CheckCrossStageAccessDomains();
