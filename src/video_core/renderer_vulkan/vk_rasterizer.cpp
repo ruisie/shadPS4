@@ -5323,7 +5323,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     }
     const bool needs_buffer_atomic64 = std::ranges::any_of(
         compiled.code, [](const auto& inst) { return inst.op == V::Op::BufferAtomic64; });
-    const bool needs_guest_approximation = std::ranges::any_of(compiled.code, [](const auto& inst) {
+    const bool needs_virtual_math = std::ranges::any_of(compiled.code, [](const auto& inst) {
         if (inst.op == V::Op::FloatAlu) {
             using Fn = V::Float32::Function;
             const auto fn = static_cast<Fn>(inst.imm & 255u);
@@ -5331,8 +5331,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             // restoring-root routine. Reciprocal, reciprocal-sqrt, and the
             // extended SFU forms use an explicitly bounded candidate profile.
             // They must not be substituted with host SFU instructions.
-            return (V::Float32::Approximation(fn) && fn != Fn::Sqrt) ||
-                   V::Float32::ExtendedApproximation(fn);
+            return V::Float32::Approximation(fn) || V::Float32::ExtendedApproximation(fn);
         }
         if (inst.op == V::Op::Float32Divide)
             return true;
@@ -5343,7 +5342,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
             // Half reciprocal uses the software divide candidate and is kept
             // on the same virtual-only candidate path. Half sqrt is an
             // integer restoring-root routine.
-            return fn == V::Half16Function::Reciprocal;
+            return fn == V::Half16Function::Reciprocal || fn == V::Half16Function::Sqrt;
         }
         if (inst.op != V::Op::Float64Alu) {
             return false;
@@ -5359,6 +5358,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         case Fn::ReciprocalSqrt:
         case Fn::ReciprocalClamp:
         case Fn::ReciprocalSqrtClamp:
+        case Fn::Sqrt:
             return true;
         default:
             return false;
@@ -5368,7 +5368,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     const bool needs_software_fp64 =
         !instance.IsShaderFloat64Supported() && !EmulatorSettings.IsFastShaderMath();
     const bool needs_virtual_execution =
-        needs_guest_approximation || std::ranges::any_of(compiled.code, [&](const auto& inst) {
+        needs_virtual_math || std::ranges::any_of(compiled.code, [&](const auto& inst) {
         if (inst.op == V::Op::MaskAlu && inst.imm == static_cast<u32>(V::MaskFunction::Wqm)) {
             return inst.dst == 129 || inst.a == 128 || inst.a == 129;
         }
@@ -5400,7 +5400,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
         });
     const bool prefer_virtual =
         needs_virtual_execution &&
-        (needs_guest_approximation || !native_wave64 ||
+        (needs_virtual_math || !native_wave64 ||
          (needs_buffer_atomic64 && !native_buffer_atomic64));
     // A failed native module is the fallback trigger on subgroup-32 hosts;
     // it must not turn the already-proven virtual requirement into a second
