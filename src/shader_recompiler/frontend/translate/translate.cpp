@@ -1332,7 +1332,12 @@ void Translator::TranslateInstruction(const GcnInst& inst) {
         LogMissingOpcode(inst);
         break;
     default:
-        UNREACHABLE();
+        // Undefined decoder formats and privileged instructions must take the
+        // same explicit fallback as known debug/profile operations.  A hard
+        // assertion here turns a shader that should be rejected into an
+        // emulator process failure.
+        LogMissingOpcode(inst);
+        break;
     }
 }
 

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/assert.h"
 #include "shader_recompiler/frontend/instruction.h"
 
 namespace Shader::Gcn {
@@ -39,8 +38,11 @@ bool GcnInst::IsConditionalBranch() const {
     case Opcode::S_CBRANCH_CDBGUSER:
     case Opcode::S_CBRANCH_CDBGSYS_OR_USER:
     case Opcode::S_CBRANCH_CDBGSYS_AND_USER:
-        UNIMPLEMENTED();
-        return true;
+        // Debug-condition branches have no guest debug-state ABI in either
+        // native SSA or the Wave64 replay.  They are unsupported instructions,
+        // not ordinary conditional branches; letting CFG construction invent
+        // a branch target would make the later rejection depend on layout.
+        return false;
     default:
         break;
     }
