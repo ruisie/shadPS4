@@ -31,6 +31,9 @@ constexpr bool Finite(Word half) {
 constexpr bool IsInfinity(Word value) {
     return (value & 0x7fffu) == Infinity;
 }
+constexpr Word QuietNan(Word value) {
+    return value | (Hidden >> 1);
+}
 
 constexpr Word Flush(Word half, bool keep_denormals) {
     return keep_denormals || (half & Infinity) ? half : half & Sign;
@@ -237,8 +240,8 @@ constexpr bool UnaryAdmissible(UnaryFunction fn, Word value, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
     if ((value & ~Sign) > Infinity)
         return false;
-    return fn == UnaryFunction::Reciprocal ||
-           !(value & Sign) || !(value & ~Sign);
+    return fn == UnaryFunction::Reciprocal || !(value & Sign) || !(value & ~Sign) ||
+           value == (Sign | Infinity);
 }
 
 // Exact binary16 division of one by a nonzero magnitude using a
@@ -278,6 +281,8 @@ constexpr Word Sqrt(Word value, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
     if (!(value & ~Sign) || value == Infinity)
         return value;
+    if (value == (Sign | Infinity))
+        return QuietNan(Infinity);
     const auto [significand, biased] = Normalize(value);
     const int exponent = biased - 15;
     const Word odd = static_cast<Word>(exponent) & 1u;
