@@ -624,10 +624,10 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     const u32 count = std::popcount(u32(mimg.dmask));
     if (!count || inst.src[0].code > 252 || inst.dst[0].code > 256 - count ||
         inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
-        mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
-        // TFE writes a status VGPR and the coherence bits have no equivalent
-        // in TextureInstInfo. Do not emit a load that silently drops either
-        // observable part of the MIMG instruction.
+        mimg.tfe || mimg.lwe || mimg.slc) {
+        // TFE writes a status VGPR and SLC would require a host/system scope
+        // that the native image ABI cannot provide. GLC is carried as a
+        // device-scoped ordering point below.
         return LogMissingOpcode(inst);
     }
     IR::VectorReg addr_reg{inst.src[0].code};
@@ -651,6 +651,10 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     info.has_lod.Assign(has_mip);
     info.is_array.Assign(mimg.da);
     info.is_r128.Assign(mimg.r128);
+    info.system_coherent.Assign(mimg.slc);
+    info.globally_coherent.Assign(mimg.glc);
+    if (mimg.glc)
+        ir.DeviceMemoryBarrier();
     const IR::Value texel =
         ir.ImageRead(ir.ImageHandle(tsharp_low, tsharp_high), body, {}, {}, info);
 
@@ -668,9 +672,9 @@ void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     const u32 count = std::popcount(u32(mimg.dmask));
     if (!count || inst.src[0].code > 252 || inst.dst[0].code > 256 - count ||
         inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
-        mimg.tfe || mimg.lwe || mimg.glc || mimg.slc) {
-        // Storage-image writes do not carry TFE or MIMG coherence state
-        // through the native image IR. The virtual path owns these variants.
+        mimg.tfe || mimg.lwe || mimg.slc) {
+        // TFE/LWE and system-scope SLC remain virtual-only. GLC is preserved
+        // as device ordering barriers around the storage-image write.
         return LogMissingOpcode(inst);
     }
     IR::VectorReg addr_reg{inst.src[0].code};
@@ -694,6 +698,10 @@ void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     info.has_lod.Assign(has_mip);
     info.is_array.Assign(mimg.da);
     info.is_r128.Assign(mimg.r128);
+    info.system_coherent.Assign(mimg.slc);
+    info.globally_coherent.Assign(mimg.glc);
+    if (mimg.glc)
+        ir.DeviceMemoryBarrier();
 
     boost::container::static_vector<IR::F32, 4> comps;
     for (u32 i = 0; i < 4; i++) {
@@ -705,6 +713,8 @@ void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     }
     const IR::Value value = ir.CompositeConstruct(comps[0], comps[1], comps[2], comps[3]);
     ir.ImageWrite(ir.ImageHandle(tsharp_low, tsharp_high), body, {}, {}, value, info);
+    if (mimg.glc)
+        ir.DeviceMemoryBarrier();
 }
 
 void Translator::IMAGE_GET_RESINFO(const GcnInst& inst) {
@@ -766,6 +776,10 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
     IR::TextureInstInfo info{};
     info.is_array.Assign(mimg.da);
     info.is_r128.Assign(mimg.r128);
+    info.system_coherent.Assign(mimg.slc);
+    info.globally_coherent.Assign(mimg.glc);
+    if (mimg.glc)
+        ir.DeviceMemoryBarrier();
 
     const IR::Value value = ir.GetVectorReg(val_reg);
     const IR::Value tsharp_low =
@@ -823,6 +837,8 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
             UNREACHABLE();
         }
     }();
+    if (mimg.glc)
+        ir.DeviceMemoryBarrier();
     if (mimg.glc) {
         const auto bits = prev.Type() == IR::Type::F32 ? ir.BitCast<IR::U32>(IR::F32{prev})
                                                         : IR::U32{prev};

@@ -38,6 +38,18 @@ static std::pair<Id, Id> BufferAtomicArgs(EmitContext& ctx, const IR::Inst* inst
     return {scope, ctx.ConstU32(static_cast<u32>(memory_semantics))};
 }
 
+static std::pair<Id, Id> ImageAtomicArgs(EmitContext& ctx, const IR::Inst* inst) {
+    const Id scope{ctx.ConstU32(static_cast<u32>(spv::Scope::Device))};
+    if (!inst)
+        return {scope, ctx.u32_zero_value};
+    const auto info = inst->Flags<IR::TextureInstInfo>();
+    if (!info.globally_coherent && !info.system_coherent)
+        return {scope, ctx.u32_zero_value};
+    constexpr auto memory_semantics = spv::MemorySemanticsMask::AcquireRelease |
+                                      spv::MemorySemanticsMask::CrossWorkgroupMemory;
+    return {scope, ctx.ConstU32(static_cast<u32>(memory_semantics))};
+}
+
 // Evaluate the replacement from an atomically observed old value and retry
 // if another invocation modifies the location. The successful CAS returns the
 // old value, including when the replacement is identical to it.
@@ -187,14 +199,14 @@ Id FixImageAtomicCoords(EmitContext& ctx, Id coords, AmdGpu::ImageType image_typ
 Id ImageAtomicB32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
                   AtomicFunc atomic_func, bool is_float = false) {
     const Id pointer{GetImageAtomicPointer(ctx, handle, coords, is_float)};
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const auto [scope, semantics]{ImageAtomicArgs(ctx, inst)};
     return (ctx.*atomic_func)(is_float ? ctx.F32[1] : ctx.U32[1], pointer, scope, semantics, value);
 }
 
 Id ImageAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
                          Id cmp_value, AtomicCmpSwpFunc atomic_func) {
     const Id pointer{GetImageAtomicPointer(ctx, handle, coords, false)};
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const auto [scope, semantics]{ImageAtomicArgs(ctx, inst)};
     return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, semantics, value, cmp_value);
 }
 } // Anonymous namespace
@@ -671,14 +683,14 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
 
 Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id limit) {
     const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const auto [scope, semantics]{ImageAtomicArgs(ctx, inst)};
     return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
                          ctx.ConstU32(1u), true);
 }
 
 Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id limit) {
     const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const auto [scope, semantics]{ImageAtomicArgs(ctx, inst)};
     return BoundedAtomic(ctx, ctx.U32[1], ptr, scope, semantics, limit, ctx.u32_zero_value,
                          ctx.ConstU32(1u), false);
 }
@@ -699,10 +711,10 @@ Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id co
     return ImageAtomicB32(ctx, inst, handle, coords, value, &Sirit::Module::OpAtomicExchange);
 }
 
-Id EmitImageAtomicFCmpSwapBits32(EmitContext& ctx, IR::Inst*, u32 handle, Id coords,
+Id EmitImageAtomicFCmpSwapBits32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                                   Id value, Id compare) {
     const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const auto [scope, semantics]{ImageAtomicArgs(ctx, inst)};
     return FloatCompareAtomicBits(ctx, ptr, scope, semantics, value, compare, false);
 }
 
@@ -765,7 +777,7 @@ static Id ImageAtomicFMinMax(EmitContext& ctx, IR::Inst* inst, u32 handle, Id co
     // Raw R32_UINT view and a same-width CAS loop. In particular, this
     // does not use integer atomics with a pointer into an R32_SFLOAT image.
     const Id ptr{GetImageAtomicPointer(ctx, handle, coords, false)};
-    const auto [scope, semantics]{BufferAtomicArgs(ctx)};
+    const auto [scope, semantics]{ImageAtomicArgs(ctx, inst)};
     const Id bits{ctx.OpBitcast(ctx.U32[1], value)};
     return ctx.OpBitcast(ctx.F32[1],
                         FloatMinMaxAtomicBits(ctx, ptr, scope, semantics, bits, is_min, false));

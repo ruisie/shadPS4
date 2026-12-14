@@ -133,6 +133,13 @@ coherent SSBO は操作の前後で `memoryBarrierBuffer()` を発行する。GL
 であり、CPU/host との system scope を証明するものではない。`addr64`、`lds`、`tfe` と
 geometry/off-chip の専用 ring 契約は従来どおり拒否する。
 
+**MIMG GLC。** storage-image の通常 load/store と atomic は、TFE/LWE と SLC を除き、
+GLC を `TextureInstInfo` に保持する。native SPIR-V は image atomic の scope/semantics を
+Device + AcquireRelease | CrossWorkgroupMemory にし、load/store は前後の device barrier
+で先行・後続の image effect を順序付ける。SLC の CPU/system visibility、packed image と
+status ABI は virtual 経路に残す。sampled image の GLC、未知の alias、画像形式変換の
+可視性はこの限定 admission の対象外である。
+
 `S_WAITCNT 0` は native でも device memory barrier として受理する。SSA の値依存が
 ロード結果の完了を表し、barrier が先行する storage effect の順序を保持する範囲に
 限定したものなので、個別カウンタ閾値や export 完了を同じ意味とみなさない。それらは
