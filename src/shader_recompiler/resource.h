@@ -129,6 +129,7 @@ struct BufferResource {
             buffer.base_address += info.pgm_base;
         }
         if (!buffer.Valid()) {
+            info.user_data_read_failed = true;
             return AmdGpu::Buffer::Null();
         }
         return buffer;
@@ -169,11 +170,13 @@ struct ImageResource {
         }
         if (!image.Valid() || image.base_level > image.last_level ||
             image.base_array > image.last_array) {
+            info.user_data_read_failed = true;
             image = AmdGpu::Image::Null(is_depth);
         } else if (is_depth) {
             const auto data_fmt = image.GetDataFmt();
             if (data_fmt != AmdGpu::DataFormat::Format16 &&
                 data_fmt != AmdGpu::DataFormat::Format32) {
+                info.user_data_read_failed = true;
                 image = AmdGpu::Image::Null(true);
             }
         }
