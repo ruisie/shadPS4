@@ -560,6 +560,8 @@ Status RecordDrawBufferTrace(std::span<RawBufferView> buffers,
     const auto trace = FindDrawTrace(buffers);
     if (!trace)
         return Status::InvalidProgram;
+    if (offsets.size() > Width || (active & ~ValidMask(static_cast<unsigned>(offsets.size()))))
+        return Status::InvalidProgram;
     if (trace->empty())
         return Status::Advanced;
     if (binding_index >= buffers.size())
@@ -639,6 +641,8 @@ inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word bind
                                    bool whole_view, Word access) {
     const auto trace = FindDrawTrace(resources);
     if (!trace)
+        return Status::InvalidProgram;
+    if (offsets.size() > Width || (active & ~ValidMask(static_cast<unsigned>(offsets.size()))))
         return Status::InvalidProgram;
     if (trace->empty())
         return Status::Advanced;
