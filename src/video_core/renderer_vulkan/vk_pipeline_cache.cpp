@@ -471,13 +471,17 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
                                         output_control.use_vtx_viewport_idx ||
                                         output_control.use_vtx_kill_flag ||
                                         output_control.use_vtx_gs_cut_flag;
+    const u32 distance_mask = output_control.clip_distance_enable |
+                              output_control.cull_distance_enable;
     // MISC.{y,z} each carry one guest export. MapOutputs cannot preserve two
     // meanings in the same component; its priority would otherwise silently
     // discard either GS-cut/edge or render-target/kill state.
     if ((!output_control.vs_out_misc_enable && misc_outputs_requested) ||
         (output_control.use_vtx_edge_flag && output_control.use_vtx_gs_cut_flag) ||
         (output_control.use_vtx_kill_flag && output_control.use_vtx_render_target_idx) ||
-        (output_control.clip_distance_enable & output_control.cull_distance_enable)) {
+        (output_control.clip_distance_enable & output_control.cull_distance_enable) ||
+        (bool(output_control.vs_out_ccdist0_enable) != bool(distance_mask & 0x0fu)) ||
+        (bool(output_control.vs_out_ccdist1_enable) != bool(distance_mask & 0xf0u))) {
         requires_virtual_execution = true;
         return false;
     }
