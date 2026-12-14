@@ -960,6 +960,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto stage_profile = EffectiveStageProfile(profile, info.sw_stage);
     const auto ir_program =
         Shader::TranslateProgram(code, pools, info, runtime_info, stage_profile);
+    if (info.user_data_read_failed) {
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        LOG_ERROR(Render_Vulkan, "Cannot read guest shader descriptor data for {} shader {:#x}",
+                  info.hw_stage, info.pgm_hash);
+    }
     if (info.translation_failed) {
         LOG_ERROR(Render_Vulkan, "Cannot compile {} shader {:#x}", info.hw_stage, info.pgm_hash);
         return {};

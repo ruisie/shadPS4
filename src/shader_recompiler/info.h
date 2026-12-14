@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include <limits>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
 #include "common/types.h"
+#include "core/memory/kernel.h"
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/frontend/copy_shader.h"
 #include "shader_recompiler/frontend/tessellation.h"
@@ -157,6 +159,7 @@ struct Info : InfoPersistent {
     bool translation_failed{};
     bool requires_virtual_execution{};
     bool has_movrel{};
+    mutable bool user_data_read_failed{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
@@ -172,13 +175,37 @@ struct Info : InfoPersistent {
 
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
-        T data;
-        const u32* base = user_data.data();
-        if (ptr_index != IR::NumScalarRegs) {
-            std::memcpy(&base, &user_data[ptr_index], sizeof(base));
-            base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
+        T data{};
+        constexpr u64 PointerMask = 0xFFFFFFFFFFFFULL;
+        constexpr u32 PointerWords = sizeof(VAddr) / sizeof(u32);
+        const auto fail = [&] {
+            user_data_read_failed = true;
+            return data;
+        };
+        if (ptr_index == IR::NumScalarRegs) {
+            if (dword_offset > user_data.size() ||
+                sizeof(T) > (user_data.size() - dword_offset) * sizeof(u32)) {
+                return fail();
+            }
+            std::memcpy(&data, user_data.data() + dword_offset, sizeof(T));
+            return data;
         }
-        std::memcpy(&data, base + dword_offset, sizeof(T));
+        if (ptr_index > user_data.size() || PointerWords > user_data.size() - ptr_index) {
+            return fail();
+        }
+        VAddr base{};
+        std::memcpy(&base, user_data.data() + ptr_index, sizeof(base));
+        base &= PointerMask;
+        const u64 byte_offset = u64{dword_offset} * sizeof(u32);
+        if (!base || byte_offset > std::numeric_limits<VAddr>::max() - base) {
+            return fail();
+        }
+        const VAddr address = base + byte_offset;
+        auto* memory = Core::Memory::Instance();
+        if (!memory || !memory->IsValidMapping(address, sizeof(T))) {
+            return fail();
+        }
+        std::memcpy(&data, reinterpret_cast<const void*>(address), sizeof(T));
         return data;
     }
 
@@ -196,14 +223,21 @@ struct Info : InfoPersistent {
         }
     }
 
-    void ReadTessConstantBuffer(TessellationDataConstantBuffer& tess_constants) const {
+    bool ReadTessConstantBuffer(TessellationDataConstantBuffer& tess_constants) const {
         ASSERT(tess_consts_dword_offset >= 0); // We've already tracked the V# UD
         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
                                              static_cast<u32>(tess_consts_dword_offset));
         VAddr tess_constants_addr = buf.base_address;
-        memcpy(&tess_constants,
-               reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
-               sizeof(tess_constants));
+        auto* memory = Core::Memory::Instance();
+        if (!tess_constants_addr || !memory ||
+            !memory->IsValidMapping(tess_constants_addr, sizeof(tess_constants))) {
+            user_data_read_failed = true;
+            tess_constants = {};
+            return false;
+        }
+        std::memcpy(&tess_constants, reinterpret_cast<const void*>(tess_constants_addr),
+                    sizeof(tess_constants));
+        return true;
     }
 
     void Serialize(Serialization::Archive& ar) const;
