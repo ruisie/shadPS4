@@ -2177,6 +2177,48 @@ static void CheckGeometryOutputTopology() {
     }
 }
 
+static void CheckRectangleDistanceAdmission() {
+    const auto bits = [](float value) { return std::bit_cast<Word>(value); };
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {bits(0.f), bits(0.f), bits(0.f), bits(1.f)}, {}},
+        R::VertexOutput{patch, {bits(1.f), bits(0.f), bits(0.f), bits(1.f)}, {}},
+        R::VertexOutput{patch, {bits(0.f), bits(1.f), bits(0.f), bits(1.f)}, {}},
+    };
+    const R::Viewport viewport{1, 1, 1, 0, 0, 0};
+    const auto accepted = R::SetupScreenRectangle(vertices, 2, viewport);
+    assert(accepted.status == F::RasterStatus::Success);
+
+    auto with_clip = vertices;
+    for (auto& vertex : with_clip) {
+        vertex.clip_distance_mask = 1;
+        vertex.clip_distances[0] = bits(1.f);
+    }
+    assert(R::SetupScreenRectangle(with_clip, 2, viewport).status == F::RasterStatus::Success);
+    with_clip[1].clip_distances[0] = bits(-1.f);
+    assert(R::SetupScreenRectangle(with_clip, 2, viewport).status ==
+           F::RasterStatus::UnverifiedTopology);
+
+    auto with_cull = vertices;
+    for (auto& vertex : with_cull) {
+        vertex.cull_distance_mask = 1;
+        vertex.cull_distances[0] = bits(-1.f);
+    }
+    assert(R::SetupScreenRectangle(with_cull, 2, viewport).status == F::RasterStatus::Empty);
+
+    std::array<std::array<double, 4>, 6> planes{};
+    planes[0] = {1, 0, 0, 1};
+    auto with_user_clip = vertices;
+    R::ClipOptions options;
+    options.user_clip_mask = 1;
+    options.user_clip_planes = planes;
+    assert(R::SetupScreenRectangle(with_user_clip, 2, viewport, options).status ==
+           F::RasterStatus::Success);
+    planes[0] = {1, 0, 0, -0.5};
+    assert(R::SetupScreenRectangle(with_user_clip, 2, viewport, options).status ==
+           F::RasterStatus::UnverifiedTopology);
+}
+
 static void CheckScheduledTessellation() {
     T::ReplayPlan plan;
     const T::PatchIdentity patch{};
@@ -2239,6 +2281,7 @@ int main() {
     CheckGeometryMiscCutFlag();
     CheckGeometrySpecialInput();
     CheckGeometryOutputTopology();
+    CheckRectangleDistanceAdmission();
     CheckScheduledTessellation();
     CheckPrivateStageRollback();
     CheckCrossStageAccessDomains();

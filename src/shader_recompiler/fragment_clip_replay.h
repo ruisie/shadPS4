@@ -255,10 +255,17 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
     using Status = Fragment::RasterStatus;
     if (provoking >= 3)
         return {Status::InvalidInput, {}};
-    if (options.user_clip_mask)
-        return {Status::UnverifiedTopology, {}};
-    if ((original[0].clip_distance_mask | original[0].cull_distance_mask) & 0xffu)
-        return {Status::UnverifiedTopology, {}};
+    if (static_cast<unsigned>(options.depth) > 1 ||
+        static_cast<unsigned>(options.cull) > 3 || options.user_clip_mask & ~0x3fu ||
+        (options.user_clip_mask && options.user_clip_planes.size() < 6))
+        return {Status::InvalidInput, {}};
+    const Word clip_mask = original[0].clip_distance_mask & 0xffu;
+    const Word cull_mask = original[0].cull_distance_mask & ~clip_mask & 0xffu;
+    for (Word i = 1; i < 3; ++i) {
+        if ((original[i].clip_distance_mask & 0xffu) != clip_mask ||
+            (original[i].cull_distance_mask & ~clip_mask & 0xffu) != cull_mask)
+            return {Status::InvalidInput, {}};
+    }
     std::array<ClipVertex, 3> basis{};
     std::array<Fragment::Vertex, 3> projected{};
     std::array<double, 3> original_w{1.0, 1.0, 1.0};
@@ -273,6 +280,31 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
             !std::isfinite(v.position[2]) || v.position[3] != 1.0 ||
             !(v.position[2] >= near && v.position[2] <= 1.0))
             return {Status::UnverifiedTopology, {}};
+        for (Word distance = 0; distance < 8; ++distance) {
+            if (clip_mask & (1u << distance)) {
+                v.clip_distances[distance] =
+                    std::bit_cast<float>(original[i].clip_distances[distance]);
+                if (!std::isfinite(v.clip_distances[distance]))
+                    return {Status::InvalidInput, {}};
+            }
+            if (cull_mask & (1u << distance)) {
+                v.cull_distances[distance] =
+                    std::bit_cast<float>(original[i].cull_distances[distance]);
+                if (!std::isfinite(v.cull_distances[distance]))
+                    return {Status::InvalidInput, {}};
+            }
+        }
+        for (Word plane = 0; plane < 6; ++plane) {
+            if (!(options.user_clip_mask & (1u << plane)))
+                continue;
+            const auto& equation = options.user_clip_planes[plane];
+            v.user_clip_distances[plane] = v.position[0] * equation[0] +
+                                           v.position[1] * equation[1] +
+                                           v.position[2] * equation[2] +
+                                           v.position[3] * equation[3];
+            if (!std::isfinite(v.user_clip_distances[plane]))
+                return {Status::InvalidInput, {}};
+        }
         const double x = (v.position[0] * viewport.scale_x + viewport.offset_x) *
                          Fragment::Subpixel;
         const double y = (v.position[1] * viewport.scale_y + viewport.offset_y) *
@@ -284,6 +316,49 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
             return {Status::UnverifiedTopology, {}};
         projected[i] = {{std::llround(x), std::llround(y)}, 1.0, z};
         v.basis[i] = 1.0;
+    }
+    // A rectangle remains a rectangle when an enabled distance plane keeps
+    // all of its corners.  If a plane cuts the primitive, preserving the
+    // rectangle coverage would overdraw the clipped part, so fail closed.
+    // A plane with all corners outside is a valid empty primitive.
+    const auto check_plane = [&](auto value) -> Status {
+        const auto corners = std::span{basis}.first(3);
+        const bool all_negative = std::ranges::all_of(corners, [&](const auto& vertex) {
+            return value(vertex) < 0.0;
+        });
+        if (all_negative)
+            return Status::Empty;
+        const bool any_negative = std::ranges::any_of(corners, [&](const auto& vertex) {
+            return value(vertex) < 0.0;
+        });
+        return any_negative ? Status::UnverifiedTopology : Status::Success;
+    };
+    for (Word distance = 0; distance < 8; ++distance) {
+        if (clip_mask & (1u << distance)) {
+            const auto status = check_plane([&](const auto& vertex) {
+                return vertex.clip_distances[distance];
+            });
+            if (status != Status::Success)
+                return {status, {}};
+        }
+        if (cull_mask & (1u << distance)) {
+            const auto status = check_plane([&](const auto& vertex) {
+                return vertex.cull_distances[distance];
+            });
+            if (status == Status::Empty)
+                return {Status::Empty, {}};
+            if (status == Status::UnverifiedTopology)
+                return {Status::UnverifiedTopology, {}};
+        }
+    }
+    for (Word plane = 0; plane < 6; ++plane) {
+        if (!(options.user_clip_mask & (1u << plane)))
+            continue;
+        const auto status = check_plane([&](const auto& vertex) {
+            return vertex.user_clip_distances[plane];
+        });
+        if (status != Status::Success)
+            return {status, {}};
     }
     std::optional<Word> right_angle;
     for (Word i = 0; i < 3; ++i) {
