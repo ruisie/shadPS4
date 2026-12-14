@@ -1033,6 +1033,12 @@ PipelineCache::ProgramResult PipelineCache::GetProgram(HwStage hw_stage, SwStage
             return {.requires_virtual_execution = requires_virtual_execution};
         }
         auto spec = Shader::StageSpecialization(program->info, runtime_info, stage_profile, start);
+        if (program->info.user_data_read_failed) {
+            program->info.translation_failed = true;
+            program->info.requires_virtual_execution = true;
+            program_cache.erase(it_pgm);
+            return {.requires_virtual_execution = true};
+        }
         const auto perm_hash = HashCombine(params.hash, 0);
 
         RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
@@ -1049,6 +1055,12 @@ PipelineCache::ProgramResult PipelineCache::GetProgram(HwStage hw_stage, SwStage
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
     auto spec = Shader::StageSpecialization(info, runtime_info, stage_profile, binding);
+    if (info.user_data_read_failed) {
+        info.translation_failed = true;
+        info.requires_virtual_execution = true;
+        program_cache.erase(it_pgm);
+        return {.requires_virtual_execution = true};
+    }
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash = HashCombine(params.hash, perm_idx);

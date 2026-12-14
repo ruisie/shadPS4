@@ -170,7 +170,15 @@ struct Info : InfoPersistent {
 
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {
-        return *reinterpret_cast<const T*>(&flattened_ud_buf[sharp_idx]);
+        constexpr size_t num_dwords = sizeof(T) / sizeof(u32);
+        if (sharp_idx > flattened_ud_buf.size() ||
+            num_dwords > flattened_ud_buf.size() - sharp_idx) {
+            user_data_read_failed = true;
+            return {};
+        }
+        T data{};
+        std::memcpy(&data, flattened_ud_buf.data() + sharp_idx, sizeof(T));
+        return data;
     }
 
     template <typename T>
@@ -215,6 +223,7 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
+        user_data_read_failed = false;
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());

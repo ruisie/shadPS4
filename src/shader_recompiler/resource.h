@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <limits>
+#include <span>
+
 #include "common/types.h"
 #include "shader_recompiler/ir/type.h"
 #include "video_core/amdgpu/resource.h"
@@ -41,9 +44,13 @@ struct SharpFetch {
 
     template <u32 num_dwords = N>
         requires(num_dwords <= N)
-    constexpr bool Fetch(const u32* flatbuf, T* out) const {
+    constexpr bool Fetch(std::span<const u32> flatbuf, T* out) const {
         if (summary == Summary::SingleLoad) [[likely]] {
-            std::memcpy(out, flatbuf + offsets[0], num_dwords * sizeof(u32));
+            const size_t offset = offsets[0];
+            if (offset > flatbuf.size() || num_dwords > flatbuf.size() - offset) {
+                return false;
+            }
+            std::memcpy(out, flatbuf.data() + offset, num_dwords * sizeof(u32));
             return true;
         } else if (summary == Summary::Invalid) [[unlikely]] {
             return false;
@@ -51,7 +58,15 @@ struct SharpFetch {
         u8 mask = load_mask;
         std::array<u32, num_dwords> out_dw;
         for (u32 i = 0; i < num_dwords; i++) {
-            out_dw[i] = (mask & 1) ? flatbuf[offsets[i]] : immediates[i];
+            if (mask & 1) {
+                const size_t offset = offsets[i];
+                if (offset >= flatbuf.size()) {
+                    return false;
+                }
+                out_dw[i] = flatbuf[offset];
+            } else {
+                out_dw[i] = immediates[i];
+            }
             mask >>= 1;
         }
         std::memcpy(out, out_dw.data(), sizeof(out_dw));
@@ -101,7 +116,8 @@ struct BufferResource {
 
     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
         AmdGpu::Buffer buffer;
-        if (!sharp_fetch.Fetch(info.flattened_ud_buf.data(), &buffer)) {
+        if (!sharp_fetch.Fetch(info.flattened_ud_buf, &buffer)) {
+            info.user_data_read_failed = true;
             return AmdGpu::Buffer::Null();
         }
         if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
@@ -141,7 +157,8 @@ struct ImageResource {
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
         AmdGpu::Image image{};
-        if (!Fetch(info.flattened_ud_buf.data(), &image)) {
+        if (!Fetch(info.flattened_ud_buf, &image)) {
+            info.user_data_read_failed = true;
             return AmdGpu::Image::Null(is_depth);
         }
         if (post_op == SharpFetchPostOp::ConvertCubeTo2DArray) {
@@ -162,7 +179,7 @@ struct ImageResource {
         return image;
     }
 
-    constexpr bool Fetch(const u32* flatbuf, AmdGpu::Image* out) const {
+    constexpr bool Fetch(std::span<const u32> flatbuf, AmdGpu::Image* out) const {
         if (!is_r128) {
             // Fetch full 8 byte T#
             return sharp_fetch.Fetch(flatbuf, out);
@@ -181,6 +198,9 @@ struct ImageResource {
 
     u32 NumBindings(const auto& info) const {
         const AmdGpu::Image tsharp = GetSharp(info);
+        if (!tsharp) {
+            return 0;
+        }
         return (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex)
                    ? (tsharp.last_level - tsharp.base_level + 1)
                    : 1;
@@ -196,8 +216,15 @@ struct SamplerResource {
 
     constexpr AmdGpu::Sampler GetSharp(const auto& info) const noexcept {
         AmdGpu::Sampler sampler{};
-        sharp_fetch.Fetch(info.flattened_ud_buf.data(), &sampler);
+        if (!sharp_fetch.Fetch(info.flattened_ud_buf, &sampler)) {
+            info.user_data_read_failed = true;
+            return {};
+        }
         if (post_op == SharpFetchPostOp::DisableAnisoIfSingleLod) {
+            if (post_op_tsharp_dw3_off >= info.flattened_ud_buf.size()) {
+                info.user_data_read_failed = true;
+                return {};
+            }
             const u32 tsharp_dw3 = info.flattened_ud_buf[post_op_tsharp_dw3_off];
             if (((tsharp_dw3 >> 12) & 0xff) == 0) {
                 sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
