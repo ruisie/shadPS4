@@ -1446,13 +1446,28 @@ public:
         if (!IsValid()) {
             return Status::InvalidProgram;
         }
+        for (auto& wave : waves) {
+            if (wave.sleep_ticks != 0)
+                --wave.sleep_ticks;
+        }
+        std::size_t index = waves.size();
+        Word highest_priority = 0;
         for (std::size_t attempt = 0; attempt < waves.size(); ++attempt) {
-            const std::size_t index = cursor;
+            const std::size_t candidate = cursor;
             cursor = (cursor + 1) % waves.size();
-            auto& wave = waves[index];
-            if (wave.halted || waiting[index]) {
+            const auto& candidate_wave = waves[candidate];
+            if (candidate_wave.halted || waiting[candidate] || candidate_wave.sleep_ticks != 0) {
                 continue;
             }
+            if (index == waves.size() || candidate_wave.priority > highest_priority) {
+                index = candidate;
+                highest_priority = candidate_wave.priority;
+            }
+        }
+        if (index == waves.size())
+            return ResolveBarrier(code, buffers);
+        auto& wave = waves[index];
+        {
             if (wave.pc >= code.size() || (wave.exec & ~wave.valid)) {
                 return Status::InvalidProgram;
             }
@@ -1613,7 +1628,6 @@ public:
             }
             return ResolveBarrier(code, buffers);
         }
-        return ResolveBarrier(code, buffers);
     }
 
     Status Run(std::span<const Instruction> code, std::size_t budget,

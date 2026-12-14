@@ -60,6 +60,8 @@ struct WaveState {
     bool killed{};
     Word csp{};
     std::uint16_t float_mode_override{};
+    Word sleep_ticks{};
+    Word priority{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};
@@ -204,6 +206,8 @@ enum class Op : std::uint8_t {
     ScalarReadFloatMode,
     ScalarWriteFloatMode,
     ScalarReadStatus,
+    Sleep,
+    SetPriority,
 };
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
@@ -1365,6 +1369,10 @@ enum class Status : std::uint8_t {
 };
 
 inline Status Step(WaveState& s, std::span<const Instruction> code) {
+    if (s.sleep_ticks != 0) {
+        --s.sleep_ticks;
+        return Status::Advanced;
+    }
     if (s.halted)
         return Status::Halted;
     if (!s.valid || (s.exec & ~s.valid) || s.pc >= code.size())
@@ -3336,6 +3344,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code) {
             s.halted = true;
             return Status::Halted;
         }
+        return next();
+    case Op::Sleep:
+        if (i.dst || i.a || i.b || i.imm > 7u)
+            return Status::InvalidProgram;
+        s.sleep_ticks = i.imm * 64u;
+        return next();
+    case Op::SetPriority:
+        if (i.dst || i.a || i.b || i.imm > 3u)
+            return Status::InvalidProgram;
+        s.priority = i.imm;
         return next();
     }
     return Status::InvalidProgram;

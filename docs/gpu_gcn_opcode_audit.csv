@@ -143,8 +143,8 @@ S_BARRIER,SOPP,10,FlowControl,,src/shader_recompiler/frontend/translate/scalar_f
 S_SETKILL,SOPP,11,,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_WAITCNT,SOPP,12,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 S_SETHALT,SOPP,13,Undefined,,,yes,
-S_SLEEP,SOPP,14,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
-S_SETPRIO,SOPP,15,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
+S_SLEEP,SOPP,14,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
+S_SETPRIO,SOPP,15,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_SENDMSG,SOPP,16,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_SENDMSGHALT,SOPP,17,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 S_TRAP,SOPP,18,FlowControl,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,tests/gcn/test_virtual_gcn.cpp

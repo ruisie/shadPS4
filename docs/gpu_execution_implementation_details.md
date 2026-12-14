@@ -133,6 +133,15 @@ coherent SSBO は操作の前後で `memoryBarrierBuffer()` を発行する。GL
 であり、CPU/host との system scope を証明するものではない。`addr64`、`lds`、`tfe` と
 geometry/off-chip の専用 ring 契約は従来どおり拒否する。
 
+**S_SLEEP/S_SETPRIO。** 仮想経路では wave ごとに sleep tick と優先度を保存し、
+`S_SLEEP` は `64 * SIMM16[2:0]` の論理 tick、`S_SETPRIO` は `SIMM16[1:0]` の
+0--3 優先度として実行する。workgroup scheduler は runnable wave を round-robin で
+走査し、優先度が高い wave を選ぶ。同順位は走査順を維持するため、単なるホスト thread
+順には依存しない。CPU executor と Vulkan reference shader の ABI は同じ状態・stride を
+持つ。native SSA には guest scheduler state がないため native は明示的に virtual へ
+fallback する。これは実機の物理 clock やハードウェア優先度を証明するものではなく、
+仮想実行で再開可能な論理 scheduler profile である。
+
 **GWS/off-chip LDS と SRT。** 既存 `SynchronizedStageContract` に、guest 側の
 参加者が確定する場合のみ GWS partition lease を与える。barrier/fence の世代、
 slot、owner を checkpoint ごとに保持する。off-chip は `base + patch_slot * stride +

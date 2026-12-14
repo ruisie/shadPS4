@@ -1117,6 +1117,20 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op = {Op::SetHalt, 0, 0, 0,
                   static_cast<Word>(inst.control.sopp.simm & 1u)};
             break;
+        case Opcode::S_SLEEP:
+            if (inst.encoding != Gcn::InstEncoding::SOPP ||
+                (inst.control.sopp.simm & ~7u))
+                return bad();
+            op = {Op::Sleep, 0, 0, 0,
+                  static_cast<Word>(inst.control.sopp.simm & 7u)};
+            break;
+        case Opcode::S_SETPRIO:
+            if (inst.encoding != Gcn::InstEncoding::SOPP ||
+                (inst.control.sopp.simm & ~3u))
+                return bad();
+            op = {Op::SetPriority, 0, 0, 0,
+                  static_cast<Word>(inst.control.sopp.simm & 3u)};
+            break;
         case Opcode::S_SETVSKIP:
             if (inst.encoding != Gcn::InstEncoding::SOPC || !Scalar(a) || !Scalar(b))
                 return bad();
