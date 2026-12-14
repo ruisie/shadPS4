@@ -152,6 +152,9 @@ constexpr Word WaveCount(Word invocations) {
     return (invocations + Width - 1) / Width;
 }
 
+inline constexpr Word OrderedWaveShift = 20;
+inline constexpr Word OrderedWaveMask = ((1u << 10) - 1u) << OrderedWaveShift;
+
 constexpr Word GroupWords(Word invocations, Word lds_words) {
     if (invocations == 0 || invocations > WorkgroupState::MaxInvocations ||
         lds_words > WorkgroupState::MaxLdsBytes / sizeof(Word)) {
@@ -272,7 +275,10 @@ inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& g
     }
     state[0] = static_cast<Word>(status);
     state[1] = static_cast<Word>(group.Cursor());
-    state[2] = static_cast<Word>(group.BarrierGeneration());
+    if (group.OrderedWave() >= (1u << 10))
+        return {};
+    state[2] = static_cast<Word>(group.BarrierGeneration()) |
+               (static_cast<Word>(group.OrderedWave()) << OrderedWaveShift);
     if (group.UsesGuestLdsBound())
         state[2] |= GuestLdsM0Bound;
     if (group.HasLanePrivateLds()) {

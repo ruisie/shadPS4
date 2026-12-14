@@ -99,6 +99,11 @@ const uint GDS_ORDERED_STAGE_SHIFT = 3u;
 const uint GDS_ORDERED_STAGE_MASK = 3u << GDS_ORDERED_STAGE_SHIFT;
 const uint GDS_ORDERED_CONTROL_MASK = GDS_ORDERED_RELEASE | GDS_ORDERED_DONE |
                                       GDS_ORDERED_SWAP | GDS_ORDERED_STAGE_MASK;
+// The group header stores the GDS phase in its low 20 bits and the
+// creation-order cursor above it. Guest LDS flags occupy the high two bits.
+const uint GDS_GENERATION_MASK = (1u << 20u) - 1u;
+const uint ORDERED_WAVE_SHIFT = 20u;
+const uint ORDERED_WAVE_MASK = ((1u << 10u) - 1u) << ORDERED_WAVE_SHIFT;
 const uint GDS_PAIR = 1u << 8u;
 const uint GDS_PAIR_STRIDE64 = 1u << 9u;
 const uint GDS_PAIR_SECOND_SHIFT = 16u;
@@ -308,6 +313,24 @@ uvec2 track_draw_gds(uint previous, uint last, uint group, uint access, uint red
 
 uint wave_base(uint w) {
     return group_base + 3u + w * WAVE_WORDS;
+}
+
+bool ordered_gds_instruction(uint w) {
+    uint base = wave_base(w);
+    uint pc = words[base + PC];
+    if (pc >= params.instructions) return false;
+    uint offset = pc * 6u;
+    return code[offset] == GDS_ACCESS && (code[offset + 5u] & GDS_ORDERED_COUNT) != 0u;
+}
+
+uint ordered_wave() {
+    return (words[group_base + 2u] & ORDERED_WAVE_MASK) >> ORDERED_WAVE_SHIFT;
+}
+
+void advance_ordered_wave() {
+    uint flags = words[group_base + 2u];
+    words[group_base + 2u] = (flags & ~ORDERED_WAVE_MASK) |
+                             (((ordered_wave() + 1u) % wave_count) << ORDERED_WAVE_SHIFT);
 }
 
 bool has_synchronized_gds() {
@@ -6898,10 +6921,11 @@ uint step_wave(uint w) {
         bool counter = (imm.x & (1u << 23u)) != 0u || ordered;
         bool cmp = atom && atomic_two_operand(fn);
         if (ordered) {
-            // A single logical wave has no competing creation-order slot.
-            // Keep the multi-wave/workgroup scheduler boundary explicit.
+            // The workgroup scheduler serializes this operation in guest wave
+            // creation order. Cross-workgroup ordering remains a renderer
+            // boundary and is rejected by dispatch admission.
             uint controls = imm.y & GDS_ORDERED_CONTROL_MASK;
-            if (params.groups != 1u || wave_count != 1u || wide || !store || !atom || !rtn ||
+            if (params.groups != 1u || wide || !store || !atom || !rtn ||
                 pair || source2 || extended || narrow || a != 0u || b != 0u ||
                 (imm.x & 255u) > 252u || (imm.x & 3u) != 0u ||
                 (imm.y & ~(GDS_ORDERED_COUNT | GDS_ORDERED_CONTROL_MASK)) != 0u ||
@@ -7025,7 +7049,7 @@ uint step_wave(uint w) {
             (dispatch_gds && (params.gds_group == 0u || params.gds_group > GDS_OWNER_MASK)) ||
             (draw_gds && params.gds_group > GDS_DRAW_GROUP_MASK))
             return INVALID;
-        uint generation = words[group_base + 2u] & (GUEST_LDS_M0_BOUND - 1u);
+        uint generation = words[group_base + 2u] & GDS_GENERATION_MASK;
         if (tracked && generation >= GDS_PHASE_LIMIT) return INVALID;
         uint phase = generation << GDS_PHASE_SHIFT;
         uint wave_bit = tracked ? 1u << ((base - (group_base + 3u)) / WAVE_WORDS) : 0u;
@@ -7424,6 +7448,7 @@ uint resolve_barrier() {
 // VCC, EXEC and PC after all lane writes are visible.
 shared uint cooperative_status;
 shared uint selected_wave;
+shared uint selected_ordered;
 shared uint lane_predicate[64];
 shared uint lane_address[64], lane_value[64], lane_error[64], lane_writer[64];
 shared uvec2 lane_lds_value[64], lane_lds_compare[64];
@@ -7960,16 +7985,21 @@ void main() {
                 uint base = wave_base(w);
                 if (words[base+DONE]!=0u || words[base+WAITING]!=0u ||
                     words[base+SLEEP_TICKS]!=0u) continue;
+                if (ordered_gds_instruction(w) && w != ordered_wave()) continue;
                 if (selected_wave == wave_count || words[base+PRIORITY] > selected_priority) {
                     selected_wave = w;
                     selected_priority = words[base+PRIORITY];
                 }
             }
+            selected_ordered = selected_wave < wave_count && ordered_gds_instruction(selected_wave)
+                                   ? 1u : 0u;
         }
         rendezvous();
         if (selected_wave < wave_count) cooperative_step(selected_wave);
         // Ensure all workers have consumed the old status before resolving it.
         rendezvous();
+        if (lane == 0u && cooperative_status == ADVANCED && selected_ordered != 0u)
+            advance_ordered_wave();
         if (lane == 0u && cooperative_status == ADVANCED) cooperative_status = resolve_barrier();
         rendezvous();
     }
@@ -7989,12 +8019,15 @@ void main() {
             uint base = wave_base(w);
             if (words[base + DONE] != 0u || words[base + WAITING] != 0u ||
                 words[base + SLEEP_TICKS] != 0u) continue;
+            if (ordered_gds_instruction(w) && w != ordered_wave()) continue;
             if (selected == wave_count || words[base + PRIORITY] > selected_priority) {
                 selected = w;
                 selected_priority = words[base + PRIORITY];
             }
         }
+        const bool selected_ordered = selected < wave_count && ordered_gds_instruction(selected);
         if (selected < wave_count) result = step_wave(selected);
+        if (result == ADVANCED && selected_ordered) advance_ordered_wave();
         if (result == ADVANCED) result = resolve_barrier();
     }
     words[group_base] = result == ADVANCED ? BUDGET : result;

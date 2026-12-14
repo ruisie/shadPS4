@@ -290,6 +290,10 @@ inline constexpr Word GdsOrderedDone = 1u << 1;
 inline constexpr Word GdsOrderedSwap = 1u << 2;
 inline constexpr Word GdsOrderedStageShift = 3;
 inline constexpr Word GdsOrderedStageMask = 3u << GdsOrderedStageShift;
+constexpr bool IsOrderedGdsInstruction(const Instruction& inst) {
+    return inst.op == Op::GdsAccess32 &&
+           (static_cast<Word>(inst.imm >> 32) & GdsOrderedCount) != 0;
+}
 inline constexpr Word GdsOrderedControlMask = GdsOrderedRelease | GdsOrderedDone |
                                                GdsOrderedSwap | GdsOrderedStageMask;
 constexpr Word GdsOrderedControl(bool release, bool done, Word stage, bool swap = false) {
@@ -1387,6 +1391,10 @@ public:
         return cursor;
     }
 
+    std::size_t OrderedWave() const {
+        return ordered_wave;
+    }
+
     bool IsWaiting(std::size_t wave) const {
         return waiting.at(wave);
     }
@@ -1457,6 +1465,13 @@ public:
             cursor = (cursor + 1) % waves.size();
             const auto& candidate_wave = waves[candidate];
             if (candidate_wave.halted || waiting[candidate] || candidate_wave.sleep_ticks != 0) {
+                continue;
+            }
+            // DS_ORDERED_COUNT is ordered by guest wave creation order. Do
+            // not let scheduler priority or host subgroup arbitration make a
+            // later wave consume the counter first.
+            if (candidate_wave.pc < code.size() &&
+                IsOrderedGdsInstruction(code[candidate_wave.pc]) && candidate != ordered_wave) {
                 continue;
             }
             if (index == waves.size() || candidate_wave.priority > highest_priority) {
@@ -1568,6 +1583,8 @@ public:
                 const auto status = StepGdsAccess(wave, inst, buffers, index, waves.size());
                 if (status != Status::Advanced)
                     return status;
+                if (IsOrderedGdsInstruction(inst))
+                    ordered_wave = (ordered_wave + 1) % waves.size();
                 break;
             }
             case Op::ScalarBufferRead:
@@ -3123,15 +3140,13 @@ private:
         const bool counter = (inst.imm & GdsWaveCounter) != 0 || ordered;
         const bool cmp = atomic && AtomicTwoOperand(fn);
         if (ordered) {
-            // A single logical wave has no competing creation-order slot.
-            // This admits the ordered append-counter operation without
-            // pretending that the ordinary snapshot can serialize multiple
-            // waves or workgroups. Multi-wave programs remain rejected by
-            // the explicit scheduler gate below.
+            // WorkgroupState serializes the operation in guest wave creation
+            // order. Cross-workgroup ordering remains outside this profile;
+            // the renderer keeps ordered GDS dispatches to one workgroup.
             const Word offset0 = inst.imm & 255u;
             const Word controls = extension & GdsOrderedControlMask;
-            if (wave_count != 1 || wide || !store || !atomic || !rtn || pair || source2 ||
-                extended || narrow || inst.a || inst.b || offset0 > 252 || (offset0 & 3u) ||
+            if (wide || !store || !atomic || !rtn || pair || source2 || extended || narrow ||
+                inst.a || inst.b || offset0 > 252 || (offset0 & 3u) ||
                 (extension & ~(GdsOrderedCount | GdsOrderedControlMask)) ||
                 ((controls & GdsOrderedDone) && !(controls & GdsOrderedRelease)) ||
                 encoded != static_cast<Word>(fn))
@@ -4461,6 +4476,7 @@ private:
     std::vector<Word> lds;
     std::vector<Word> defined;
     std::size_t cursor{};
+    std::size_t ordered_wave{};
     std::size_t generation{};
     LdsMode lds_mode;
 };
