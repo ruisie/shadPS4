@@ -1,6 +1,8 @@
 # GWS・FMASK・命令修飾子の実装仕様
 
 基準 `01d0a2ed`。本書は [Graphics の決定事項](gpu_remaining_graphics_decisions.md) §2/4 と [命令の決定事項](gpu_remaining_execution_decisions.md) §1/2 の残りを具体化する。推定した通常モデルは PS4 の測定値と分けて記録する。
+draw を越える仮想 semaphore、legacy CMASK の raw code、VOP3/VOP3P は
+[追加実装仕様](gpu_cross_draw_gws_fmask_encoding_design.md) が本書の初期範囲を拡張する。
 
 ## 1. Graphics GWS の割当元
 
