@@ -1,0 +1,55 @@
+# 通常ゲーム実行で採用する Graphics と Renderer の規則
+
+[残項目実装仕様](gpu_remaining_implementation_spec.md) §5–8 の具体化。最初の通常範囲は [通常ゲーム実行設計](gpu_normal_execution_design.md) を使い、その後に下記の機能を同じ draw path に接続する。PS4 で測定していない選択は実装で使う推定値として固定する。利用可能な raw register やメモリ形式を特定できない場合の診断条件も先に決める。
+
+## 1. Graphics stage の ID、レジスタ、出力
+
+draw record の識別子は `{submit,draw,subdraw,instance}`。patch・primitive・invocation・stream ID を別々に持ち、レーン番号はその identity の代用にしない。stage layout を VS/LS/HS/TES/GS/copy/FS ごとに pipeline key に保存する。layout の構築は `MapOutputs` の MISC→CCDIST0→CCDIST1 の有効 slot 圧縮則を共通化し、各 slot に mask と definedness を持たせる。parameter export は semantic index で接続し、POS の slot と混ぜない。Layer/Viewport/PointSize は最終頂点生成段から読む。copy shader がある場合は copy の出力を採用する。Layer と Viewport の mixed 値は clip 前の provoking corner から採り、layer は使用する各 attachment view の相対 index として検査する。
+
+- **予測 topology を使うゲーム内経路。** software TES mesh の列挙順は既存 generator、patch 順は入力 record 順、各 patch の境界で flush、16/32 lane host でも論理64 lane の低位から詰める。初期 EXEC=valid。reuse は patch-local FIFO14 で、同点 hit で時刻を更新しない。LS/HS の patch factor と off-chip LDS に patch identity を使い、異なる patch を同じ scalar context へ混ぜない。`READLANE` 等が値やアドレスを観測する場合も、通常の互換動作ではこのモデルの論理 lane topology を入力にする。共有メモリにアクセスするときは実アドレスの順序・同期を別途検査する。PS4 の topology 証明を要する比較では測定値と区別する。
+- **Topology の組立。** index restart を instance ごと・strip/loop ごとに処理し、loop は restart 前に閉じる。adjacency 付き primitive は shader 入力 ring に隣接 corner を保存し、通常 rasterization には中央 primitive の corner だけを渡す。rectangle は axis-aligned の投影後3点から `p3=p1+p2-p0` を採用し、元 primitive の flat/provoking を共有する。clip 後も近平面を跨ぐ 3D rectangle で正しい第四点が guest shader から得られない場合は対象外。point は半開矩形、line は既存 subpixel/terminal 規則を使う。対角線の初期モデルはサンプル中心の diamond に対する有向線分の交差を fixed-point で求め、開始側を含め終端だけ last-pixel bit で選ぶ。補間は clip 前 basis を維持する。
+- **Geometry と stream-out。** emit 時の凍結済み GS ring を stream ごとの cursor と cut epoch に紐付ける。strip は偶数 `ABC`、奇数 `CBD`、cut で履歴を消す。primitive linkage は rasterized stream だけを次段へ渡し、他 stream の stream-out は処理する。PM4 と stream-out buffer state から `{base,size,stride,cursor,write-mask}` を取得。値は emit 時に byte journal に記録、元 primitive/order→stream→emit の順で commit。ストライドを越える component、buffer overflow、同一 byte への異種資源 alias は公開前に診断する。overflow query の処理が必要な状態は既存 query 入力が得られる場合に限る。
+- **確認例。** TES の `0,1,0,2,0` と 65 miss、異なる patch identity の同座標、65頂点目の EXEC、clip を跨ぐ GS strip と再開後 cut、MISC なしの CCDIST、異 layer の二つの attachment、line diamond の境界、stream-out cursor の範囲末端。
+
+## 2. stage 間の同期と feedback
+
+- **GWS 拡張。** まず単一 stage の [既存設計](gpu_normal_execution_design.md#gws-を使う-graphics)を使う。LS/HS は patch cohort 一覧、FS は raster records と確定 geometric/sample coverage から wave を計画する。FS で early-Z により参加者の生成自体が変わる場合、producer が consumer の GWS で待つ循環を避けるため、全参加 set を先に作れない入力は拒否。early coverage が変化しても同一 invocation の EXEC mask が変わるだけなら記録した membership を保持する。
+- **stage 間の GWS。** PM4/実行状態に同じ allocation identifier と lifetime を示すデータがある場合のみ、同じ arena を使う。キーは `{virtual queue/context,allocation,draw interval}`。参加 set は依存する stage を合わせた事前計画、lease は最後の stage まで保持する。既存 scheduler に stage ordinal を足し、producer publication と consumer read の range を fence で結ぶ。先の stage の出力がなければ次段の参加 wave を作れない状態では、両段をまたぐ待機は循環として検出し transaction 不成立。明示 allocation のない shader に、異 stage の M0 が等しいだけで共有させない。現行 PM4 に allocation の供給元がない入力はこの条件で拒否し、単一 stage の通常範囲は受理する。
+- **attachment feedback。** 同一 draw の attachment と SRV/VMEM が可逆な同一 physical span の場合、最初の通常モデルは primitive ordinal ごとの image epoch。primitive は開始時点の確定スナップショットを読み、shader 書き込みと late merge を同じ epoch の journal に集めて次 primitive だけに公開する。shader の明示 fence/interlock が同一 primitive 内の可視性を要求する場合、このモデルから外す。Vulkan pipeline barrier と guest effect mask の両方を検査する。2 primitive の producer/consumer、自己依存、alias 別 view、途中 abort を確認する。
+
+## 3. Fragment、カバレッジ、深度と色
+
+- **Quad と補間。** 左上、右上、左下、右下の順。初期 EXEC は covered、WQM は一つでも covered がある valid quad を全て有効化し restore で元の EXEC を取り戻す。helper は微分と VGPR の値を生成し、外部 store/atomic/export には `EXEC & covered & ~killed` を使う。pixel-rate は pixel identity、sample-rate は sample ID ごとに区分する。center は pixel 中心、sample は register の位置、centroid は最小 covered sample ID を採る。flat は元 provoking の値、noperspective は元画面空間 basis、perspective は元 `1/w` basis。clip の作った境界で helper の隣接 quad を合成しない。
+- **スケジュール。** color と Z/S の順序は `{layer,pixel,sample,primitive ordinal}`。early-Z は register 設定が許し、shader が depth/stencil を export せず、discard や alpha-to-coverage で early write の結果が変化しないときのみ採用する。early test-only の場合は比較結果を起動 mask に用い、書き込みは既存 late 判定へ送る。その他は shader→kill/export mask→Z/S→color。ReZ は early test-only と late re-test の両方が register で指定された形に限定し、途中 write を許す形は別の明示 register 状態が必要。作業中の early write は scratch のみ。depth fail/pass、shader depth、sample mask と store の観測を差分で確認する。
+- **D16/D24/D32/S8、alpha-to-coverage。** depth format decode と比較前の quantization を共通化し、D24 は `roundEven(clamp(z,0,1)*0xffffff)`、D16/D32 は既存の規則。stencil は独立 field で read/write mask を適用。alpha-to-coverage は既存 register の sample priority 順、`floor(clamp(alpha,0,1)*N+0.5)` 個の sample を選んで coverage/export mask と AND。alpha NaN は0。signed zero と NaN は format の既存比較関数を通す。各形式の depth 0.5、stencil write mask、alpha 0/0.5/1 と priority の入替を試す。
+- **色・logic・blend。** 既存 format-specific read/write を利用し、decode→linear blend 又は raw logic op→write mask→format encode の順。論理演算は guest の raw field、blend は linear の型 domain、dual-source は同じ target の source1 のみ。整数 target で有効 blend を指定した無効な状態は拒否する。非対応 format は raw copy として成功扱いにしない。MSAA resolve は float/UNORM/SNORM/sRGB は linear 域で全有効論理 sample を等重み平均して一回 encode、整数は既存対応の special path、対応範囲外では診断する。
+
+## 4. EQAA の depth・metadata 拡張
+
+color-only の既存通常設計に、depth/stencil anchor map を独立に追加する。depth も staging するが、深度の物理 slice やアドレス計算は color と共有しない。初期モデルは有効 coverage 位置から有効 depth anchor 位置（同じ register の sample 位置列の先頭 A 個）への最小二乗距離、tie は小さい anchor ID。完全 coverage 有効で同一位置なら対応する anchor に一致する。draw 間も register profile と logical identity が同じ間は map を保持する。sample 位置を変える draw は旧・新 map を同時に snapshot して再構成し、単純な modulo や古い index の読み替えを行わない。
+
+1. coverage event を anchor へ写像し、同じ primitive で同じ anchor の Z/S を更新する複数 event は sample ID 昇順で評価する。全 event の各 pass mask を color 側に渡す。depth/stencil 参照は anchor 固有で、color の slot の再割当で変化しない。shader export の頻度は PS iteration register に従い、保存 fragment 数に合わせて起動数を変えない。
+2. FMASK の color map、depth anchor の backing、各 color fragment、解決結果を同じ transaction で検査する。sample-owner map は guest に明示 field があるものだけ物理 writeback し、anchor map の推定結果は内部 state に保持する。後続 native が同じ mapping を再現できない attachment は引き続き virtual に送る。明示 metadata のない場合に、想像した bitfield を guest に書かない。
+3. fast clear/圧縮は既存の renderer/cache が同じ範囲を可逆に materialize できる場合、その経路を前処理として使用し、更新範囲は既存の metadata invalidation に渡す。不可逆、未 decode、保留中の metadata は通常 virtual から拒否し既存 special resolve/decompress が使えるときだけそちらへ送る。slot 不足で異なる色を近似して保持する処理は行わない。
+4. 固定例は coverage 座標 `(-2,0),(0,0),(2,0),(4,0)`、anchor 先頭2個で `[0,1,1,1]`、anchor 片方だけ fail、stencil 増分で順序を検出、同じ color slot で異なる depth anchor、depth 更新後の color-only draw、sample 位置変更、metadata materialize の失敗で全 byte 保持。PS4 の raw 結果との差を map と event 順の双方から特定できるようログに残す。
+
+## 5. Renderer の開始・公開・回帰判定
+
+validate→snapshot→plan→execute→preflight writeback→publish の順。間接引数・index・GPU 生成 descriptor は先行 writer の完了後に取得し、先行書き込みによって変化する record を CPU cache の古い値から計算しない。通常の subgroup mismatch で virtual 選択を行い、各 stage の ABI と capability が共通なら既存 draw chain を使う。独立した resource と topology を証明できる境界だけ native と virtual を混ぜる。ABI version、推定 profile、stage layout を cache key に加える。
+
+- Predication は最初に既存 query の解決結果を参照し false なら shader、color/depth、GDS、stream-out を触らない。pipeline stats と occlusion は実際に採用した guest invocation/sample イベントから集計し transaction に含める。現行の query layout に同じ意味で公開できない種類はその query 付き draw を virtual 受理しない。描画の途中で partial query を出さない。
+- `BufferCache`/`TextureCache` には同じ plan から byte と subresource dirty を通知する。GPU 完了以前に公開した range を unmap/readback に使わず、同じ timeline 上で所有を引き渡す。別 queue は semaphore と memory barrier、CPU read は必要 range の completion 待ち。限度超過、shader budget、後段不成立では前段の GDS/VMEM/color/depth/query を公開しない。スライス処理を増やす場合も order と checkpoint が保持できる境界のみ。
+- 機能の実装完了は、通常 game entry の route の選択から結果書き戻しまでを通せた時点。ソース、フルビルド、SPIR-V、CPU対 Vulkan 直列／協調、GTX 1660 Ti、Wave64 ホスト、PS4 Base/Neo、タイトル回帰、性能は個別の列に記録する。初回は full build 省略の指定を維持し、検証記録で区別する。
+
+## 残件の実装への割り当て
+
+| 残件表の区分 | 実装単位と完了を判定する入口 |
+| --- | --- |
+| Wave64・命令・native admission | [実行規則 §1–2](gpu_remaining_execution_decisions.md)を virtual compile→CPU/GLSL→通常 dispatch/draw へつなぐ。ISA 台帳の行ごとの追加分類を別成果物として残す。 |
+| LDS/GDS/GWS・atomics・SRT/alias | [実行規則 §3](gpu_remaining_execution_decisions.md)、本書 §2、既存 B128 対応を組み合わせて dispatch/Graphics transaction で判定する。 |
+| Texture・storage image | [実行規則 §4](gpu_remaining_execution_decisions.md)の sampler/read/write を通常バインディングに接続し、後続の alias read まで確認する。 |
+| Tessellation・Geometry・stage I/O | 本書 §1–2 を stage layout→planner→各 ring→次 stage の順で接続する。 |
+| Fragment・EQAA・depth/color | 本書 §3–4 の quad、Z/S、color、FMASK、resolve を同一 draw snapshot/transaction で実行する。 |
+| Renderer・反映・失敗時の処理 | 本書 §5 と既存 snapshot、cache、query を通常 entry にまとめ、成功時の後続 read と失敗時の不変を確認する。 |
+
+入手した情報で個別 opcode エンコードの意味、PS4 の特権 GWS 割当、未知 metadata の可逆変換が定義できない場合は、表の該当入力を公開前に診断する。その入力を「通常経路まで実装済み」と集計するには、仕様または採用モデルとその入力の供給元を追加する。

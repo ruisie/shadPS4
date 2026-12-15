@@ -49,4 +49,4 @@ depth/stencil ありの unequal-AA、圧縮と fast clear、未知の FMASK tile
 - mixed Layer/Viewport は clip 前の `primitive.provoking_slot` を採用し、分割した primitive にも元の値を渡す。depth と color の physical slice はそれぞれの base slice に同じ相対 layer を加える。writeback の実 slice を確定できない draw は公開しない。GS stream-out の外部公開と stage を越える feedback は別途、宛先と順序を決める。
 - 実装着手は CD と B128 を独立に進める。GWS は stage planner の参加表から一つの契約を組み立てる adapter を先に作る。EQAA は可逆な FMASK writeback と再割当を独立に実装し、同時公開・後続 read・resolve の三つが揃ってから通常経路を開ける。
 
-既存の残件表には DIV/FP の拡張入力、残る opcode/修飾子、gather の modifier、cross-stage alias/feedback も引き続き含まれる。この文書で定めた範囲は設計済みとして扱い、各節の範囲外は opcode／入力形・stage・書き戻しの単位で追跡する。
+この文書の初期範囲より後の設計は [命令・メモリ・画像](gpu_remaining_execution_decisions.md) と [Graphics と Renderer](gpu_remaining_graphics_decisions.md) を使用する。両文書は拡張入力の DIV/FP・opcode/修飾子・gather/cube CD・cross-stage alias/feedback・depth 付き EQAA について通常ルートの規則と拒否条件を追加する。
