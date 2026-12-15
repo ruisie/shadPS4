@@ -21,6 +21,8 @@ Compute、VS、LS/HS/TES、GS/copy shader、FS と、subgroup 32 の Vulkan ホ�
 実装に渡す最終の選択は [命令・メモリ・画像の規則](gpu_remaining_execution_decisions.md) と
 [Graphics と Renderer の規則](gpu_remaining_graphics_decisions.md) に記載する。
 両文書で通常の互換経路に採用を明記した入力は、以下の旧検証専用条件に優先する。
+通常 draw 内の GWS 共有、FMASK の権威と書き戻し、修飾子の operand/ABI は
+[GWS・FMASK・命令修飾子の実装仕様](gpu_gws_fmask_modifier_design.md) を参照する。
 
 ## 1. 共通の実行と経路選択
 

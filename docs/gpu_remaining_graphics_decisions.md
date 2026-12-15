@@ -13,6 +13,9 @@ draw record の識別子は `{submit,draw,subdraw,instance}`。patch・primitive
 
 ## 2. stage 間の同期と feedback
 
+明示の物理割当が取得できない場合にも、初期化と参加順が証明できる draw 内の限定モデルを
+[GWS 割当元の追加仕様](gpu_gws_fmask_modifier_design.md#1-graphics-gws-の割当元)で定める。
+
 - **GWS 拡張。** まず単一 stage の [既存設計](gpu_normal_execution_design.md#gws-を使う-graphics)を使う。LS/HS は patch cohort 一覧、FS は raster records と確定 geometric/sample coverage から wave を計画する。FS で early-Z により参加者の生成自体が変わる場合、producer が consumer の GWS で待つ循環を避けるため、全参加 set を先に作れない入力は拒否。early coverage が変化しても同一 invocation の EXEC mask が変わるだけなら記録した membership を保持する。
 - **stage 間の GWS。** PM4/実行状態に同じ allocation identifier と lifetime を示すデータがある場合のみ、同じ arena を使う。キーは `{virtual queue/context,allocation,draw interval}`。参加 set は依存する stage を合わせた事前計画、lease は最後の stage まで保持する。既存 scheduler に stage ordinal を足し、producer publication と consumer read の range を fence で結ぶ。先の stage の出力がなければ次段の参加 wave を作れない状態では、両段をまたぐ待機は循環として検出し transaction 不成立。明示 allocation のない shader に、異 stage の M0 が等しいだけで共有させない。現行 PM4 に allocation の供給元がない入力はこの条件で拒否し、単一 stage の通常範囲は受理する。
 - **attachment feedback。** 同一 draw の attachment と SRV/VMEM が可逆な同一 physical span の場合、最初の通常モデルは primitive ordinal ごとの image epoch。primitive は開始時点の確定スナップショットを読み、shader 書き込みと late merge を同じ epoch の journal に集めて次 primitive だけに公開する。shader の明示 fence/interlock が同一 primitive 内の可視性を要求する場合、このモデルから外す。Vulkan pipeline barrier と guest effect mask の両方を検査する。2 primitive の producer/consumer、自己依存、alias 別 view、途中 abort を確認する。
@@ -25,6 +28,9 @@ draw record の識別子は `{submit,draw,subdraw,instance}`。patch・primitive
 - **色・logic・blend。** 既存 format-specific read/write を利用し、decode→linear blend 又は raw logic op→write mask→format encode の順。論理演算は guest の raw field、blend は linear の型 domain、dual-source は同じ target の source1 のみ。整数 target で有効 blend を指定した無効な状態は拒否する。非対応 format は raw copy として成功扱いにしない。MSAA resolve は float/UNORM/SNORM/sRGB は linear 域で全有効論理 sample を等重み平均して一回 encode、整数は既存対応の special path、対応範囲外では診断する。
 
 ## 4. EQAA の depth・metadata 拡張
+
+raw/clear/virtual のどれが最新かの判定と readback 条件は
+[FMASK の追加仕様](gpu_gws_fmask_modifier_design.md#2-fmaskcmask色の所有と圧縮処理)に従う。
 
 color-only の既存通常設計に、depth/stencil anchor map を独立に追加する。depth も staging するが、深度の物理 slice やアドレス計算は color と共有しない。初期モデルは有効 coverage 位置から有効 depth anchor 位置（同じ register の sample 位置列の先頭 A 個）への最小二乗距離、tie は小さい anchor ID。完全 coverage 有効で同一位置なら対応する anchor に一致する。draw 間も register profile と logical identity が同じ間は map を保持する。sample 位置を変える draw は旧・新 map を同時に snapshot して再構成し、単純な modulo や古い index の読み替えを行わない。
 
