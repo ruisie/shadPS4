@@ -25,6 +25,9 @@ Compute、VS、LS/HS/TES、GS/copy shader、FS と、subgroup 32 の Vulkan ホ�
 [GWS・FMASK・命令修飾子の実装仕様](gpu_gws_fmask_modifier_design.md) を参照する。
 直接・間接の PM4 入口、経路の選択と、GWS・添付面・メモリの公開順は
 [通常 draw・dispatch への統合設計](gpu_draw_dispatch_integration_design.md) を使用する。
+追加ケースは [Graphics の残ケース](gpu_remaining_graphics_cases.md) と
+[実行の残ケース](gpu_remaining_execution_cases.md) を使用する。全区分の実装先と
+未確定の入力は [設計・実装・検証の対応表](gpu_remaining_design_inventory.md) に記載する。
 
 ## 1. 共通の実行と経路選択
 
