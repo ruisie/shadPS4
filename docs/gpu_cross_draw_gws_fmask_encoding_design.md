@@ -2,6 +2,8 @@
 
 基準 `ac62e080`。通常経路の仮想 GWS は §1、FMASK の物理形式と処理の選択は §2、命令と修飾子の組は §3 を使う。旧 [GWS・FMASK・修飾子設計](gpu_gws_fmask_modifier_design.md)の draw 内モデルを拡張する。Mesa の Sea Islands/GFX7 記述は採用モデルの根拠として使い、PS4 dumps での確認とは区別する。
 
+[通常ゲーム経路の代替処理](gpu_fallback_input_design.md) で、旧圧縮値を読まずに通す描画、CMASK アドレス計算、Graphics queue 上の Compute、未分類エンコードでの bounded decode を定める。
+
 ## 1. Graphics queue の GWS 永続化
 
 通常の `Liverpool::SubmitGfx` は `mapped_queues[GfxQueueId]` に積む。親 draw と間接 buffer の `ProcessGraphics` は同じ queue 文脈を渡す。`SubmitDone()` は command-buffer の書き込み位置をリセットするので、これを GWS リセットの根拠にしない。`ClearState` も shader/context regs の初期化として扱う。GWS 内部 state は Liverpool の title GPU context 作成・破棄、またはエミュレータの明示 GPU reset で失効させる。
