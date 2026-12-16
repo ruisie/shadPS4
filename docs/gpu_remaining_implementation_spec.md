@@ -23,6 +23,8 @@ Compute、VS、LS/HS/TES、GS/copy shader、FS と、subgroup 32 の Vulkan ホ�
 両文書で通常の互換経路に採用を明記した入力は、以下の旧検証専用条件に優先する。
 通常 draw 内の GWS 共有、FMASK の権威と書き戻し、修飾子の operand/ABI は
 [GWS・FMASK・命令修飾子の実装仕様](gpu_gws_fmask_modifier_design.md) を参照する。
+直接・間接の PM4 入口、経路の選択と、GWS・添付面・メモリの公開順は
+[通常 draw・dispatch への統合設計](gpu_draw_dispatch_integration_design.md) を使用する。
 
 ## 1. 共通の実行と経路選択
 
