@@ -7,11 +7,15 @@
 
 namespace Shader::Fragment::GpuMerge {
 
-constexpr Raw AbiVersion = 6;
+constexpr Raw AbiVersion = 7;
 constexpr Raw ConfigWords = 137;
 constexpr Raw SampleWords = 36;
 constexpr Raw EventWords = 49;
 constexpr Raw OutputWords = 36;
+// Output words 28..35 are reserved for future per-target metadata. Word 28
+// carries the target-slot mask for the EQAA compactor; the remaining words
+// stay zero so older staging layouts cannot be mistaken for a valid mask.
+constexpr Raw OutputTargetMaskWord = 28;
 constexpr Raw LocalSize = 64;
 
 struct Dispatch {
@@ -172,13 +176,15 @@ inline Input Pack(const MergerState& state, std::span<const SampleState> samples
 // is only valid for late, effect-independent shader exports: it never retries
 // guest memory side effects or publishes a partial draw on an error.
 inline BatchResult Commit(const MergerState& state, const Dispatch& dispatch,
-                          std::span<const Raw> words, std::span<SampleState> samples) {
+                          std::span<const Raw> words, std::span<SampleState> samples,
+                          std::span<Raw> target_updates) {
     if (state.schedule != Schedule::Late) {
         return {MergeStatus::UnsupportedSchedule};
     }
     if (dispatch.version != AbiVersion || dispatch.samples != samples.size() ||
         dispatch.reserved0 || dispatch.reserved1 || dispatch.reserved2 ||
-        dispatch.samples > words.size() / OutputWords) {
+        dispatch.samples > words.size() / OutputWords ||
+        (!target_updates.empty() && target_updates.size() != samples.size())) {
         return {MergeStatus::InvalidState};
     }
     std::vector<SampleState> next(samples.size());
@@ -202,6 +208,11 @@ inline BatchResult Commit(const MergerState& state, const Dispatch& dispatch,
             for (Raw c = 0; c < 4; ++c)
                 dest.colors[t][c] = words[at + 4 + t * 4 + c];
         }
+        if (words[at + OutputTargetMaskWord] & ~((Raw{1} << TargetCount) - 1u)) {
+            return {MergeStatus::InvalidState};
+        }
+        if (!target_updates.empty())
+            target_updates[i] = words[at + OutputTargetMaskWord];
         if (!ValidSample(state, dest)) {
             return {MergeStatus::InvalidState};
         }
@@ -211,6 +222,11 @@ inline BatchResult Commit(const MergerState& state, const Dispatch& dispatch,
     }
     std::ranges::copy(next, samples.begin());
     return result;
+}
+
+inline BatchResult Commit(const MergerState& state, const Dispatch& dispatch,
+                          std::span<const Raw> words, std::span<SampleState> samples) {
+    return Commit(state, dispatch, words, samples, {});
 }
 
 } // namespace Shader::Fragment::GpuMerge

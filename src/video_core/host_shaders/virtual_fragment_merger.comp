@@ -18,6 +18,7 @@ layout(push_constant) uniform Dispatch {
 } params;
 
 const uint CONFIG_WORDS = 137u, SAMPLE_WORDS = 36u, EVENT_WORDS = 49u, OUTPUT_WORDS = 36u;
+const uint ABI_VERSION = 7u, OUTPUT_TARGET_MASK_WORD = 28u;
 const uint SUCCESS = 0u, INVALID_STATE = 1u, INVALID_EXPORT = 2u;
 const uint UFLOAT_11_11_10 = 15u;
 const uint UNORM_565 = 16u, UNORM_5551 = 17u, UNORM_4444 = 18u;
@@ -225,7 +226,8 @@ bool blend(uint target, uint c, vec4 src, vec4 dst, bool has_src1, vec4 src1, ou
 }
 
 uint apply_event(uint at, inout uint depth, inout uint stencil,
-                 inout uvec4 colors[8], inout uint passed) {
+                 inout uvec4 colors[8], inout uint passed,
+                 inout uint target_mask) {
     float original_depth = uintBitsToFloat(data[at]);
     if (!finite_value(original_depth)) return INVALID_STATE;
     uint flags = data[at + 1u];
@@ -285,6 +287,7 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
                            component_mask(color_format, c);
                 colors[t][c] = bits;
             }
+            target_mask |= 1u << t;
             continue;
         }
         vec4 src = read_color(export_at + 1u), dst;
@@ -305,6 +308,7 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
             }
             colors[t][c] = bits;
         }
+        target_mask |= 1u << t;
     }
     return SUCCESS;
 }
@@ -315,7 +319,7 @@ void main() {
     uint dest = index * OUTPUT_WORDS;
     output_words[dest] = INVALID_STATE;
     uint length = uint(data.length());
-    if (params.version != 6u || params.reserved0 != 0u || params.reserved1 != 0u ||
+    if (params.version != ABI_VERSION || params.reserved0 != 0u || params.reserved1 != 0u ||
         params.reserved2 != 0u || length < CONFIG_WORDS ||
         params.samples > (length - CONFIG_WORDS) / SAMPLE_WORDS) return;
     uint event_base = CONFIG_WORDS + params.samples * SAMPLE_WORDS;
@@ -324,6 +328,7 @@ void main() {
     uint start = data[sample_at + 34u], count = data[sample_at + 35u];
     if (start > params.events || count > params.events - start) return;
     uint depth = data[sample_at], stencil = data[sample_at + 1u], passed = 0u;
+    uint target_mask = 0u;
     uvec4 colors[8];
     for (uint t = 0u; t < 8u; ++t) {
         uint at = sample_at + 2u + t * 4u;
@@ -331,7 +336,7 @@ void main() {
     }
     for (uint i = 0u; i < count; ++i) {
         uint status = apply_event(event_base + (start + i) * EVENT_WORDS,
-                                  depth, stencil, colors, passed);
+                                  depth, stencil, colors, passed, target_mask);
         if (status != SUCCESS) {
             output_words[dest] = status;
             return;
@@ -343,5 +348,6 @@ void main() {
     for (uint t = 0u; t < 8u; ++t) {
         for (uint c = 0u; c < 4u; ++c) output_words[dest + 4u + t * 4u + c] = colors[t][c];
     }
+    output_words[dest + OUTPUT_TARGET_MASK_WORD] = target_mask;
     output_words[dest] = SUCCESS;
 }

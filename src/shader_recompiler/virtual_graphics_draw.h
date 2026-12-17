@@ -3449,6 +3449,13 @@ struct CpuDrawBackend {
                                 std::span<const Fragment::OrderedSampleEvent> events) {
         return Fragment::MergeLateBatch(merger, framebuffer, events);
     }
+
+    Fragment::BatchResult Merge(const Fragment::MergerState& merger,
+                                std::span<Fragment::SampleState> framebuffer,
+                                std::span<const Fragment::OrderedSampleEvent> events,
+                                std::span<Fragment::Raw> target_updates) {
+        return Fragment::MergeLateBatch(merger, framebuffer, events, target_updates);
+    }
 };
 
 template <typename Backend>
@@ -3906,8 +3913,8 @@ DrawResult ExecuteEqaaTriangleFragments(
     if (result.status != DrawStatus::Success)
         return result;
     const auto merged = Fragment::ReplayEqaa(merger, framebuffer, events, epochs,
-        [&](const auto& state, auto samples, auto ordered) {
-            return backend.Merge(state, samples, ordered);
+        [&](const auto& state, auto samples, auto ordered, auto updates) {
+            return backend.Merge(state, samples, ordered, updates);
         });
     if (merged.status != Fragment::EqaaReplayStatus::Success)
         return {merged.status == Fragment::EqaaReplayStatus::CapacityExceeded ?

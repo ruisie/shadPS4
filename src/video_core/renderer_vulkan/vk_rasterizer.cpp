@@ -2019,6 +2019,14 @@ struct VirtualGraphicsBackend {
         const Shader::Fragment::MergerState& state,
         std::span<Shader::Fragment::SampleState> samples,
         std::span<const Shader::Fragment::OrderedSampleEvent> events) {
+        return Merge(state, samples, events, {});
+    }
+
+    Shader::Fragment::BatchResult Merge(
+        const Shader::Fragment::MergerState& state,
+        std::span<Shader::Fragment::SampleState> samples,
+        std::span<const Shader::Fragment::OrderedSampleEvent> events,
+        std::span<Shader::Raw> target_updates) {
         namespace F = Shader::Fragment;
         namespace G = F::GpuMerge;
         const auto input = G::Pack(state, samples, events, max_bytes / sizeof(u32));
@@ -2029,7 +2037,7 @@ struct VirtualGraphicsBackend {
         if (!Run(merger, input.dispatch, input.words, output)) {
             return {F::MergeStatus::InvalidState};
         }
-        return G::Commit(state, input.dispatch, output, samples);
+        return G::Commit(state, input.dispatch, output, samples, target_updates);
     }
 };
 } // namespace
