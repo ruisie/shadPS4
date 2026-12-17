@@ -5923,11 +5923,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     }
     const u64 gws_offset = bytes;
     std::vector<u32> gws_initial;
+    std::vector<u32> committed_gws;
     if (compiled.uses_gws) {
-        // The experimental partition is private to this dispatch. The
-        // shader must initialize each resource before its first use.
-        // A partial barrier or semaphore never resets the GDS ledger;
-        // the VM checks every wave's actual drained barrier arrival.
         u32 groups = 1;
         for (u32 dimension : dimensions) {
             if (!dimension || dimension > V::GwsMaxGroups / groups)
@@ -5937,7 +5934,21 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto partition = ExperimentalGwsPartition();
         if (!partition)
             return false;
-        gws_initial = V::MakeGwsStorage(groups, G::WaveCount(invocations), *partition);
+        const u32 waves = G::WaveCount(invocations);
+        const bool reusable = !virtual_gws_storage.empty() &&
+                              virtual_gws_groups == groups && virtual_gws_waves == waves &&
+                              virtual_gws_base == partition->base &&
+                              virtual_gws_count == partition->count;
+        if (!virtual_gws_storage.empty() &&
+            !V::GwsQuiescent(virtual_gws_storage) && !reusable)
+            return false;
+        if (reusable) {
+            if (!V::GwsQuiescent(virtual_gws_storage))
+                return false;
+            gws_initial = virtual_gws_storage;
+        } else {
+            gws_initial = V::MakeGwsStorage(groups, waves, *partition);
+        }
         const u64 gws_bytes = u64{gws_initial.size()} * sizeof(u32);
         if (gws_initial.empty() || bytes > max_buffer_bytes || gws_bytes > max_buffer_bytes - bytes)
             return false;
@@ -6374,6 +6385,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto* sync = reinterpret_cast<const u32*>(state.mapped + resource_offset + gws_offset);
         if (!V::GwsQuiescent({sync, gws_initial.size()}))
             return false;
+        committed_gws.assign(sync, sync + gws_initial.size());
     }
     for (std::size_t i = 0; i < capture.memory.size(); ++i) {
         const auto& memory = capture.memory[i];
@@ -6437,6 +6449,13 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto copies = entry.Copies(upload.offset);
         runtime.UploadImage(&image, upload.buffer, copies);
         image.InvalidateSubrects();
+    }
+    if (compiled.uses_gws) {
+        virtual_gws_storage = std::move(committed_gws);
+        virtual_gws_groups = gws_initial[0];
+        virtual_gws_waves = gws_initial[1];
+        virtual_gws_base = gws_initial[4];
+        virtual_gws_count = gws_initial[2];
     }
     DebugState.IncDispatch();
     LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", virtual_compute_code->hash);

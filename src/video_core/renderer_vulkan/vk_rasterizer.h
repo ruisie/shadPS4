@@ -182,6 +182,13 @@ private:
     PipelineCache pipeline_cache;
     std::unique_ptr<VirtualWaveReference> virtual_compute;
     std::unique_ptr<VirtualComputeCache> virtual_compute_code;
+    // Queue-local virtual GWS state. It is committed only after a complete
+    // dispatch and reused only when the logical allocation shape is stable.
+    std::vector<u32> virtual_gws_storage;
+    u32 virtual_gws_groups{};
+    u32 virtual_gws_waves{};
+    u32 virtual_gws_base{};
+    u32 virtual_gws_count{};
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
     const u32 submit_draw_interval;
