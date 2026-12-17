@@ -723,6 +723,15 @@ struct VirtualFmaskImage {
         std::ranges::copy(std::span{header}.first(layout.HeaderWords()), out.begin());
         return true;
     }
+
+    bool PackKnownClear(std::span<u32> out) const {
+        if (out.size() != layout.words || !layout.words)
+            return false;
+        std::ranges::fill(out, 0u);
+        const auto header = layout.Header();
+        std::ranges::copy(std::span{header}.first(layout.HeaderWords()), out.begin());
+        return true;
+    }
 };
 
 // Image snapshots expose view-relative coordinates to the virtual Wave64
@@ -6096,11 +6105,21 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
             }))
             return false;
         std::vector<u32> raw(info.guest_size / sizeof(u32));
+        auto* dest = reinterpret_cast<u32*>(state.mapped + resource_offset) + snapshot.first;
+        bool known_clear = true;
+        for (u32 layer = 0; layer < snapshot.image.layout.slices; ++layer) {
+            known_clear &= texture_cache.IsMetaCleared(
+                info.guest_address, snapshot.image.base_layer + layer);
+        }
+        if (known_clear) {
+            if (!snapshot.image.PackKnownClear({dest, snapshot.image.layout.words}))
+                return false;
+            continue;
+        }
         if (!ReadVirtualShaderMemory(info.guest_address, raw, &info))
             return false;
         const std::span<const u8> texels{reinterpret_cast<const u8*>(raw.data()),
                                          info.guest_size};
-        auto* dest = reinterpret_cast<u32*>(state.mapped + resource_offset) + snapshot.first;
         if (!snapshot.image.Pack(texels, {dest, snapshot.image.layout.words}))
             return false;
     }

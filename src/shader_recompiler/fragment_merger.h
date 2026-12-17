@@ -995,10 +995,11 @@ struct BatchResult {
 // primitive order is supplied by the caller. Never replay early shader effects
 // or retry an already committed draw. Failures leave the attachment unchanged.
 inline BatchResult MergeLateBatch(const MergerState& state, std::span<SampleState> samples,
-                                  std::span<const OrderedSampleEvent> events) {
+                                  std::span<const OrderedSampleEvent> events,
+                                  std::span<Raw> target_updates) {
     if (state.schedule != Schedule::Late)
         return {MergeStatus::UnsupportedSchedule};
-    if (!ValidState(state))
+    if (!ValidState(state) || (!target_updates.empty() && target_updates.size() != samples.size()))
         return {MergeStatus::InvalidState};
     std::vector<SampleState> next(samples.begin(), samples.end());
     BatchResult result;
@@ -1016,9 +1017,16 @@ inline BatchResult MergeLateBatch(const MergerState& state, std::span<SampleStat
         if (merged.status != MergeStatus::Success)
             return {merged.status};
         result.passed += merged.query_pass;
+        if (!target_updates.empty())
+            target_updates[event.sample] |= merged.targets_written;
     }
     std::ranges::copy(next, samples.begin());
     return result;
+}
+
+inline BatchResult MergeLateBatch(const MergerState& state, std::span<SampleState> samples,
+                                  std::span<const OrderedSampleEvent> events) {
+    return MergeLateBatch(state, samples, events, {});
 }
 
 } // namespace Shader::Fragment
