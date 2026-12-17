@@ -3391,13 +3391,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     }
     // The first normal Graphics GWS profile is a single, non-tessellated
-    // vertex stage with an explicit participant list. Fragment, geometry and
-    // tessellation stages need their own producer/consumer and raster-order
-    // contracts; do not accidentally execute those independently.
+    // vertex or geometry stage with an explicit participant list. Fragment
+    // and tessellation stages need their own producer/consumer and raster-
+    // order contracts; do not accidentally execute those independently.
     const bool vertex_gws = vs.uses_gws;
+    const bool geometry_gws = geometry && gs.uses_gws;
     if (std::ranges::any_of(gds_stages, [&](const auto* p) {
-            return p != &vs && p->uses_gws;
-        }) || (vertex_gws && (tessellated || geometry || indirect_batch || vs.uses_gds))) {
+            return p->uses_gws && p != &vs && p != &gs;
+        }) || (vertex_gws && (tessellated || geometry || indirect_batch || vs.uses_gds)) ||
+        (geometry_gws && (tessellated || indirect || indirect_batch || gs.uses_gds))) {
         return false;
     }
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
@@ -3728,6 +3730,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     std::optional<R::SynchronizedStageContract> vertex_contract;
     std::vector<u32> vertex_wave_lanes;
+    std::optional<R::SynchronizedStageContract> geometry_contract;
+    std::vector<u32> geometry_wave_lanes;
     const auto vertex_user =
         std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs);
     R::VertexStage vertex{vs.code,
@@ -4643,6 +4647,37 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           viewport_indexed,
                           out.use_vtx_render_target_idx,
                           out.use_vtx_gs_cut_flag};
+        if (geometry_gws) {
+            // Geometry GWS uses the exact primitive grouping consumed by
+            // ExecuteGeometryStage. Keep this first adapter read-only and
+            // reject GDS or guest writes until a cross-stage journal exists.
+            if (writes_resources(gs) || plan.primitives.empty())
+                return false;
+            const Word stride = 1 + 4 * (1 + std::popcount(gs_output_mask) +
+                                         std::popcount(gs_output_special_targets));
+            for (std::size_t first = 0; first < plan.primitives.size();) {
+                Word lanes = 1;
+                while (lanes < V::Width && first + lanes < plan.primitives.size() &&
+                       plan.primitives[first + lanes].patch == plan.primitives[first].patch) {
+                    ++lanes;
+                }
+                while (lanes > 1 &&
+                       u64{lanes} * gs.max_vertices * stride > 500000u) {
+                    --lanes;
+                }
+                geometry_wave_lanes.push_back(lanes);
+                first += lanes;
+            }
+            const auto partition = ExperimentalGwsPartition().value_or(V::GwsPartition{});
+            if (geometry_wave_lanes.empty() || geometry_wave_lanes.size() > V::GwsMaxGroups ||
+                !partition.Valid())
+                return false;
+            geometry_contract.emplace(
+                partition, std::span<const V::Word>{geometry_wave_lanes}, std::span<V::Word>{},
+                std::span<const R::DrawSynchronizedBatch::MemoryFence>{}, 256, nullptr);
+            geometry_stage.resources = geometry_stage.resources.ForSynchronizedReplay();
+            geometry_stage.synchronized = &*geometry_contract;
+        }
     }
     std::vector<std::vector<R::PatchRegister>> local_inputs, hull_inputs;
     std::vector<R::PatchWork> patch_work;
