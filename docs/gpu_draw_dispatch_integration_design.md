@@ -20,6 +20,8 @@
 
 ## 2. GWS、シェーダー、attachment の役割分担
 
+通常の互換ルールの版は pipeline/virtual program cache と再現記録に含める。EQAA の slot 割当で色の喪失が生じた draw、PM4 同期から inferred allocation を選んだ packet、近縁世代の互換行を採用した shader は、それぞれ `pixel/sample mask`、`sync event generation`、`raw encoding/PC` を記録する。trace の有無で実行経路や計算結果を変更しない。採用規則は [Graphics](gpu_remaining_graphics_cases.md) と [実行の残ケース](gpu_remaining_execution_cases.md) に従う。
+
 - **GWS**。Renderer が queue ledger の世代と初期値を snapshot に入れ、`SynchronizedStageContract` と Compute の `GwsSnapshot` に渡す。stage またぎは semaphore の mode/counter を引き継ぎ、待機者と barrier の membership は stage 内で閉じる。同一 packet の indirect records は guest 順で実行し、前 record の成功した更新を作業用 ledger に渡す。次 packet が読む ledger は公開後のものだけ。GWS の使用を pipeline cache key の静的情報に入れ、counter 値と queue identity は実行入力にする。
 - **シェーダー**。共通 bounded decoder を graphics/compute/fetch/copy の入口から利用する。`{stage,guest pc,raw words}` と長さが確定した命令から CFG を作る。直分岐は target が確定した区間だけを decode。既知の長さで未対応の命令を含む場合は CFG 解析で到達しないと確定したブロックだけ実行対象から外す。到達する命令に必要な modifier lowering が native にないときは virtual 必須にする。CPU と GLSL で同じ decoded operands、MODE、Wave64 マスク、ABI を利用する。
 - **FMASK/CMASK**。既存 `ExecuteVirtualGraphics` が添付面ごとに作る snapshot を color slot、FMASK、CMASK の三面に広げる。block ごとに `RawReadable`・`KnownClear`・`Canonical`・`Opaque` と世代を取得する。旧値が不要な全上書きでは coverage を実行結果から検証し、対象 block の全 sample/field が揃った時点で置換を確定する。blend・部分更新・旧値参照は snapshot の map と色を使い、同じ block に対する後続 record に作業中の結果を渡す。書き出しの逆変換、二つの nibble のマージ、slice 間の physical alias は Renderer の writeback preflight に含める。

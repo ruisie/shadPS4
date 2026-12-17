@@ -21,7 +21,12 @@ queue-local ledger を通常の既定とする。graphics と ASC が同じセ�
 - **割当レコードがある場合**。対象 `{context, allocation identity, base, count, scope queues, effective sequence, end}` をそのまま使う。上書き前に古い lease が完了していることを確認。物理 counter の capture から取り込めるのは waiters のいない初期化済み entry。raw の HEAD/INDEX だけから range 所有者を作らない。
 - **仮想割当の推定**。同一 title context 内で、producer `INIT` から consumer までの順序が既存 PM4 `WAIT_REG_MEM`/semaphore とその実際の書き込み先・世代から確定する場合に限る。その区間内の両 queue の完全な GWS 参照 ID 集合が静的に得られ、同一 ID に競合 INIT がなく、consumer の依存 INIT が一つだけの場合に、その ID を共有する互換モデルを採用する。予約する範囲は single ID、共有キーは `{context, canonical sync physical span, sync event generation, relative id}`。同じ数字の ID だけ、同じ shader hash だけ、時刻の近さだけでは束ねない。consumer の先行条件が未確定の場合は submission を保留し、既存 PM4 wait の予算と停止状態を使う。
 
-登録は producer の ledger publish 前に確定する。producer の送信より後に consumer が判明する場合に備え、queue-local ledger の公開済み INIT と合致する sync event provenance を queue context が保持する。共有 registry の解放は当該 epoch の末尾を示す free/reset、または両 queue が退役して参照が切れた同期区間のみ。保留中の waiters を持つ allocation を使い回さない。GWS の counter に加えて VMEM/GDS の可視性が必要な場合は、元の PM4 sync と range fence を使う。登録中に host が一方の queue をブロックして producer の実行自体を妨げない。
+### 通常起動での共有選択と公開
+
+1. PM4 の signal は `{context epoch, backing range, bit/mask と値または semaphore token, signal generation, producer queue/sequence}` を残す。wait は実際に条件を満たした signal と結び付ける。同一 address の別世代、初期値だけで成立した wait、writer を一つに絞れない wait は自動共有の根拠に使わない。producer には、signal より前に同じ queue で公開した GWS `INIT` の `{relative id, init PC, allocation generation, ledger slot}` を記録する。
+2. consumer の最初の GWS 操作前に候補を求める。明示 allocation を優先し、次に、対応する signal と一意の producer `INIT` による共有を採用する。consumer に独立した初期化済み entry がある場合や候補が複数ある場合は queue-local を使用する。未初期化なら通常の GWS の初期化要件に従い失敗する。推定共有に物理 VMID の割当を要求しない。
+3. registry entry は producer がすでに持つ同じ ledger slot を参照する。後から consumer が判明した場合も、counter をコピーして二つに分岐させない。両方の queue/ID を同じ entry へ結び付ける際は、先行 operator が未公開の結果を持っていないことと、`INIT` の generation が変わっていないことを調べる。該当 slot を取得した packet は version 付きで snapshot し、既存の GDS/VMEM/renderer の公開条件を満たしたときだけ更新する。成功前に失敗した操作は counter を消費しない。
+4. 共有は同じ割当世代の両 queue が参照を続ける間維持する。`INIT` による再利用、free/reset、queue mapping の失効は、保留中の操作が退役後に binding を破棄する。別世代の signal が自動で旧 allocation を再利用しない。待機中に producer queue を進行できるよう scheduler は host lock を保持しない。VMEM/GDS への可視性は元の PM4 同期と range fence に従う。
 
 ### 公開 GFX7 資料から復元できる割当
 
@@ -43,4 +48,8 @@ queue-local ledger を通常の既定とする。graphics と ASC が同じセ�
 | SDWA/DPP の known width・known selector | decoder が normalized operands を生成し、[修飾子仕様](gpu_gws_fmask_modifier_design.md#3-sdwadpp-の命令別実装表)の実装順を選択。比較・carry、VCC/EXEC、SGPR pair の side effect がある形は、ベクタ値と副宛先を同時更新。非対応 native operand はそのまま virtual へ引き渡す。 |
 | `S_GETREG_REGRD_B32`・`S_MOV_REGRD_B32` | 通常の非 debug shader で REGRD backing が供給されない形は起動時の `UnsupportedGuestState`。debug context を導入する場合の operand と read timing は context の入力仕様に依存する。通常の SGPR へ alias しない。 |
 
-これで台帳の format 欄なし8宣言について追加方針を指定した。raw opcode が未知、または同じ raw bits が別の guest 世代で異なる意味を持つ箇所では、既存 decoder の trusted profile の範囲を超えて推定しない。追加するには対象 PS4 世代の encoding/width/operand の対応と、値、mask、例外、メモリのどれを変更するかを示す一例が必要。未知形を含むタイトルの通常実行は、到達しないことを確定したブロックまでを既存設計で扱う。
+### 近縁世代で一致する既知命令を採用する
+
+1. 共通 decoder のキーを `{guest variant, raw family, raw opcode, extension kind}` とし、target の format 行があればそれを優先する。format 行が不足している場合、現行の enum/format、公開の近縁世代資料から互換行を**事前に**作る。opcode 番号だけの一致は採用条件から外す。両側で命令長、op/selector の位置、入力幅と型、副宛先、EXEC/VCC/SCC、例外、メモリ効果が一致し、target table の別命令・予約値と衝突しない組だけ登録する。参照資料と対象 guest variant を行に記録する。実行中に別世代の decode を順番に試さない。
+2. 互換行は正規化した operands を既存 virtual evaluator へ渡す。`V_CMP_LT_U16` は VOPC op `169` の unsigned 16-bit の比較として比較群に接続する。サイズや宛先を命令群から確認できる既知の half、legacy FP、SETKILL は上表の計算規則へ接続する。SDWA/DPP の追加は [修飾子表](gpu_gws_fmask_modifier_design.md#3-sdwadpp-の命令別実装表) の operand/ABI と同じ判定を通す。互換行ごとに plain、有効 modifier、予約 selector、長さ不足、CPU/GLSL の raw bits と状態を比較する fixture を追加する。fixture を合成できる既知行に PS4 capture は必須としない。
+3. 既知の演算で副作用の候補が割れる行、命令群を特定できない token、target の予約領域は互換行を作らない。到達時は shader/stage、PC、raw words、`UnsupportedOperand`／`UnknownEncoding`／`ReservedEncoding` を返す。到達不能ブロックを許容する条件は [bounded decode の CFG 判定](gpu_fallback_input_design.md#3-未分類エンコードで実行経路が止まる条件) を使う。失敗時は他命令の副作用を公開しない。

@@ -36,7 +36,7 @@ color-only の既存通常設計に、depth/stencil anchor map を独立に追�
 
 1. coverage event を anchor へ写像し、同じ primitive で同じ anchor の Z/S を更新する複数 event は sample ID 昇順で評価する。全 event の各 pass mask を color 側に渡す。depth/stencil 参照は anchor 固有で、color の slot の再割当で変化しない。shader export の頻度は PS iteration register に従い、保存 fragment 数に合わせて起動数を変えない。
 2. FMASK の color map、depth anchor の backing、各 color fragment、解決結果を同じ transaction で検査する。sample-owner map は guest に明示 field があるものだけ物理 writeback し、anchor map の推定結果は内部 state に保持する。後続 native が同じ mapping を再現できない attachment は引き続き virtual に送る。明示 metadata のない場合に、想像した bitfield を guest に書かない。
-3. fast clear/圧縮は既存の renderer/cache が同じ範囲を可逆に materialize できる場合、その経路を前処理として使用し、更新範囲は既存の metadata invalidation に渡す。不可逆、未 decode、保留中の metadata は通常 virtual から拒否し既存 special resolve/decompress が使えるときだけそちらへ送る。slot 不足で異なる色を近似して保持する処理は行わない。
+3. fast clear/圧縮は既存の renderer/cache が同じ範囲を可逆に materialize できる場合、その経路を前処理として使用し、更新範囲は既存の metadata invalidation に渡す。不可逆、未 decode、保留中の metadata は [圧縮の入力境界](gpu_fallback_input_design.md#1-圧縮-attachment-を読む必要のない描画を通す) に従う。色の slot 不足では [後続の互換ルール](gpu_remaining_graphics_cases.md#eqaa-で色の数が物理スロット数を超える場合) を適用する。
 4. 固定例は coverage 座標 `(-2,0),(0,0),(2,0),(4,0)`、anchor 先頭2個で `[0,1,1,1]`、anchor 片方だけ fail、stencil 増分で順序を検出、同じ color slot で異なる depth anchor、depth 更新後の color-only draw、sample 位置変更、metadata materialize の失敗で全 byte 保持。PS4 の raw 結果との差を map と event 順の双方から特定できるようログに残す。
 
 ## 5. Renderer の開始・公開・回帰判定

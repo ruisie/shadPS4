@@ -4,24 +4,26 @@
 
 ## EQAA で色の数が物理スロット数を超える場合
 
-色の物理表現と、シェーダーおよび resolve が参照する論理サンプルを分ける。従来の `EqaaFrame` の map/slot 転送は、表現可能な pixel に保持する。表現不能になった pixel だけ、`EqaaPixel` の内部状態を coverage ID 順の raw color 配列と defined mask に切り替える。深度とステンシルは従来の anchor map のまま維持する。値の近い色への置換は行わない。
+通常描画では、primitive ごとにスロット数へ収まる一つの対応表を決め、すべての consumer がその結果を使う。PS4 の退避規則が未測定のため、以下の決定的な色の保持順を通常互換モデルとして採用する。比較用 replay は全論理色を保持してよい。深度・ステンシルの anchor map は色の再割当と独立。
 
-1. `ReplayEqaa` は元の map を論理 sample に展開して、既存の merger で一つの primitive の更新を適用する。live sample の raw color を同値クラスに分け、クラス数が枠内なら既存の最小空き slot 割当を使う。枠を超えた場合、全クラスを保持する。初期の storage は sparse pixel index と sample 配列を cache の添付画像キー・世代に結び付け、draw scratch 開始時に必要な領域を予約する。失敗時は元の frame を保持する。
-2. 後続の virtual color load、blend、copy、resolve は `coverage_sample` で論理配列にアクセスし、旧 raw map の slot へ巻き戻らない。既存 format と色空間で値を解釈し、resolve は defined で選択された論理 sample を集計する。全 clear や後続 blend でクラス数が枠内に戻った時点で通常 map へ戻し、既知形式の raw metadata を生成する。
-3. shader の FMASK image load、raw DMA、CPU map/unmap、native attachment は物理表現の観測として扱う。raw が必要な pixel が物理枠内に戻っていれば、従来の export を使う。枠を超えた状態を読む場合、同じ論理色と raw map を同時に満たす符号化は存在しない。PS4 の退避・再割当または色の喪失ルールが必要。この観測を受ける物理実装の残件とする。renderer の adapter は logical load と raw FMASK の問い合わせを別 op として扱う。
-4. 最初の producer が物理表現を保持できなくなるとき、TextureCache 管理下で consumer が virtual resolve/attachment/load に限定されることを確認してから内部状態を公開する。後から物理表現を要求し得る公開 raw 範囲では、書き戻せることを producer 側の publish 条件にする。consumer の変更・画像 alias は世代の同期を要求する。
+1. `ReplayEqaa` は元の map と物理色を展開し、一つの primitive の depth/stencil、blend、logic、write mask を既存 merger で適用する。色を書いた sample を、比較結果の raw bits が旧色と同じ場合も含めて update mask に記録する。結果の raw color が一致する defined samples を色クラスにまとめる。undefined sample は枠の選択に参加せず、undefined のまま保持する。
+2. 全クラスが枠内なら、従来の損失のない割当を使う。超過時はクラスを「未更新 sample を一つでも含むか」の降順、クラス内の sample 数の降順、最小 coverage ID の昇順で並べ、先頭 `slot_count` クラスを保持する。保持クラスの割当は二段で行う。まず同じ raw color を持っていた最小番号の旧 slot を各クラスに予約し、その後、未割当の保持クラスを順位順に最小の空き slot へ入れる。未使用 slot の byte は保存する。色クラスは raw bits で比較し、色空間変換や色間距離を順位に使わない。
+3. 落としたクラスの各 sample は、元の slot が保持クラスの予約または割当先なら、その slot を参照する。元の slot が undefined または今回使われなければ、最優先クラスの slot を参照する。新 map と slot を一緒に確定した時点で、落とした値を次 primitive の入力から消す。物理 slot へ収める処理は draw 末尾や raw read まで延期しない。これにより後続の blend、texel load、FMASK、resolve が同じ snapshot を読む。
+4. `EqaaFrame` と既存 writeback plan に map/slot を載せ、format が許す raw 表現へ encode する。shader FMASK read は同じ map を pack。resolve は新 map に従って各 coverage sample の実色を取得し既存 resolve と同じ色空間で集計。raw DMA/CPU read は公開済み同一世代の bytes を使う。native attachment はその対応を保持できる形式だけで使用する。slot 超過の draw/pixel/sample mask を診断に記録し、この互換モデルによる色の喪失を PS4 と照合できるようにする。
 
-期待値は 4 coverage/2 slots、開始 map `[0,1,1,0]` と slots `[10,20]` で sample 1 のみ 30 にするケース。論理配列は `[10,30,20,10]`、resolve の線形平均は `17.5`。後続で sample 2 を30にすると二つのクラスに戻り、map `[0,1,1,0]` と slots `[10,30]` を materialize できる。同じテストで depth anchor を共有する二サンプルと、物理 raw read の失敗条件を確認する。
+固定例は 4 coverage/2 slots、開始 map `[0,1,1,0]`、slots `[10,20]`。sample 1 のみ 30 を書くと、未更新の 10 と 20 が残り、sample 1 は旧 slot 1 を読む。map `[0,1,1,0]`、raw の 2-bit/entry は `0x14`、shader の nibble 表現は `0x0110`、resolve は 15。比較用の全色保持では 17.5。別 fixture で新クラスが旧 slot 1 を再利用する場合は、落ちた sample もその新しい色を読む。初期 map の異なる slice、全 sample 更新での同順位、undefined sample、後段 abort、anchor 共有も比較する。
 
 ## レガシー圧縮を実際のゲームで回避できる範囲
 
-CPU/GPU による範囲書き込みを `TextureCache` の世代境界とする。エミュレータ自身の clear・draw が産出する allocation では、raw の圧縮メタデータが必要な場合でも、既知の expanded code と展開済み backing を出力できる profile なら、その組を初回から正本とする。host Vulkan ドライバ内部の圧縮は host image の実装詳細なので、guest の CMASK へ転記しない。
+CPU/GPU による範囲書き込みを `TextureCache` の世代境界とする。エミュレータ自身の clear・draw が産出する allocation では、展開済み色、map、defined mask の組を初回から正本にする。FMASK/CMASK の raw bytes も必要であれば、既知の expanded code と展開済み backing をその世代に対応させる。host Vulkan ドライバ内部の圧縮は host image 内部にとどめる。
 
 1. `FmaskDecompress` の入力解決は `Canonical → KnownClear → RawReadable → Opaque` の順で、各々の有効性を generation で確認する。既知の clear/expanded code と raw 映像の両方が存在する block は code で選んだ方だけを読む。書き出しは [CMASK のアドレスと bit 配置](gpu_fallback_input_design.md#レガシー-cmask-のアドレス計算) を使い、color/FMASK/CMASK の更新を同じ writeback plan に載せる。
 2. 第三者が作った圧縮 raw allocation を読み込む場合、`Opaque` source の元 byte を保存する。GPU による任意の raw store、DMA コピー、CPU write で一部が変わった場合、重複する block の `Canonical` を無効化する。コピー元にも正本がある場合は、同じ layout と block 境界を持つ完全な block をコピーする場合だけ logical state を複製できる。部分重なりは copy の byte を保存し、次の参照で必要な state を再 acquire する。
 3. 真の `Opaque` source が出力に必要な場合の software decoder は `{guest variant, block class, tiling profile, tile raw payload, CMASK code, clear words}` を入力にし、`{physical colors, per-pixel map, undefined mask}` を返す。decode 済みの全 field があれば既知 expanded へ encode し直せる。元の圧縮 bit pattern をそのまま返す読み出しには raw payload を使用する。少なくとも constant clear・raw expanded・圧縮差分を区別する profile が要る。同梱 Mesa の `ac_descriptors.h` は中間の non-TC 圧縮を proprietary と記し、`CB_FMASK_DECOMPRESS` でハードウェアに処理させる。入力と展開結果の組がない圧縮 block に、固定色や別形式の decoder を割り当てない。
 
-受け入れ例は native/virtual の producer が生成した block を次 draw の blend、shader load、resolve で読むケース、同じ範囲の CPU 書き込み後に古い map が読めないケース、展開済みの輸入 block と本当に圧縮された輸入 block の混在。旧色情報の必要な最後のケースは圧縮 block の復号規則が残る。
+4. `Draw` の native 適用判定に「出力世代の guest 色と map を取得可能」を加える。通常の 1:1 MSAA や map を持たない color は従来の native backing を使用する。native で map を保持できない unequal EQAA の producer、または guest が同じ FMASK を参照する描画は、最初の producer から virtual を選ぶ。clear は full block のとき `KnownClear`、draw の結果は `Canonical`。未知の外部圧縮から開始する block でも、全上書きの証明がある場合は旧値を読む必要がない。
+
+受け入れ例は producer が生成した block を次 draw の blend、shader load、resolve で読むケース、同じ範囲の CPU 書き込み後に古い map が読めないケース、展開済みの輸入 block と本当に圧縮された輸入 block の混在。旧値必須で `Opaque` だけが権威を持つ block では `NeedsColorMetadataDecode` として、コマンド開始前の結果を保持する。
 
 ## 近平面または user clip plane をまたぐ RectList
 

@@ -1,6 +1,8 @@
 # 残項目の設計・実装・検証の対応表
 
-基準 `95621078`。残りの設計を、[残項目実装仕様](gpu_remaining_implementation_spec.md) §1–8 と後続文書の通常動作を照合して追跡する。設計が実装に渡る条件は、入力の取得元、採用する動作、通常の起動経路、外部から観測する値、失敗時に公開する範囲が決まっていること。拒否条件のみ決まった入力は未完に置く。
+基準 `41e96614`。残りの設計を、[残項目実装仕様](gpu_remaining_implementation_spec.md) §1–8 と後続文書の通常動作を照合して追跡する。設計が実装に渡る条件は、入力の取得元、採用する動作、通常の起動経路、外部から観測する値、失敗時に公開する範囲が決まっていること。拒否条件のみ決まった入力は未完に置く。
+
+通常起動では、EQAA の枠不足に決定的な色保持と FMASK 再割当、別キュー間 GWS に一意な同期と初期化元による共有、エミュレータが生成する添付面に展開済み状態の保持、識別できる既知命令に近縁世代と一致する互換行を採用する。これらの実行仕様は、実機データなしで実装へ渡す。PS4 相当の完全な再現を要する場合の観測項目は下記に残す。
 
 | 既存の残件区分 | 実装に渡す仕様 | 受理を妨げている残りの判断または外部入力 |
 | --- | --- | --- |
@@ -8,7 +10,7 @@
 | LDS、GDS、GWS、atomics、SRT/alias | [実行の残ケース](gpu_remaining_execution_cases.md)。B128 と GDS は論理 lane 順、ordered count は packet/stage/wave の順、GWS は実 allocation snapshot または通常の queue ledger、同期と副作用は既存 journal。 | 同じ物理割当で同期する PS4 の VMID/queue の対応と寿命、複数 queue が並行に到達する ordered GDS の実際の winner、不可逆 alias と system/host visibility の未表現 scope。 |
 | Texture、storage image | [Texture 規則](gpu_remaining_execution_decisions.md#4-texturegatherstorage-image)。CD 源と LOD、gather の tap/mip、partial view、border、可逆 raw alias を指定。 | decoder/encoder のない typed formats と、同一 field へ写せない writable alias、同時 format reinterpretation が必要な操作。PS4 とモデルの LOD/compare/half-border 差は検証で評価する。 |
 | Tessellation、Geometry、Graphics I/O | [Graphics 規則](gpu_remaining_graphics_decisions.md#1-graphics-stage-の-idレジスタ出力) と [残ケース](gpu_remaining_graphics_cases.md#近平面または-user-clip-plane-をまたぐ-rectlist)。virtual FIFO14、出力スロット、各 stream、可視矩形の clip と補間。 | 透視投影が定義できない元頂点からの矩形生成、未定義な GS-cut/edge の組、外部で観測される実機 wave/patch packing を一致させる場合の PS4 trace。 |
-| Fragment、EQAA、depth/color、feedback | [Graphics の残ケース](gpu_remaining_graphics_cases.md)。EQAA overflow の論理サンプル、展開済み backing、同一プリミティブ内の既知の順序付きアクセス、early/retest と writeback を指定。 | 旧値必須の未知圧縮ブロックの復号、EQAA overflow 中の raw FMASK 観測、未知の interlock trigger/範囲、depth override と early-write/export の優先。 |
+| Fragment、EQAA、depth/color、feedback | [Graphics の残ケース](gpu_remaining_graphics_cases.md)。EQAA overflow の色保持と raw map、展開済み backing、同一プリミティブ内の既知の順序付きアクセス、early/retest と writeback を指定。 | 旧値必須の未知圧縮ブロックの復号、未知の interlock trigger/範囲、depth override と early-write/export の優先。EQAA overflow の互換ルールと PS4 の差は検証で確認する。 |
 | Renderer、結果反映、失敗 | [統合設計](gpu_draw_dispatch_integration_design.md)。PM4・direct/indirect、route 選択、preflight、queue timeline での公開。 | 未対応 query の PS4-visible 計数と特殊 metadata 操作、raw 情報を必要とする consumer を既存 route へ転送する可逆性。 |
 
 ## 外部入力が必要な範囲と閉じ方

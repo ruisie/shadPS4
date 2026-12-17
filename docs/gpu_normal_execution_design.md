@@ -37,11 +37,11 @@
 
 1. `ExecuteVirtualGraphics` の attachment 事前検査で、color と FMASK の slice・pitch・アドレス範囲を同じ register snapshot から求める。`FmaskFormat::EntryBits` と `EqaaMapEncoding` を使う。読み出し format のみから書き戻しを許可せず、`VirtualFmaskImage::Describe` 相当の tile/pitch を color register の backing と突き合わせる。`FmaskSizeBytes()` と各 slice 範囲を検査し、既知の可逆タイル変換で import/export できるものに限る。undefined code は実形式で明示できる場合だけ認識し、それ以外の範囲外 entry は import を拒否。未初期化マップを identity で補わない。
 2. `EqaaFrame` に物理色と per-pixel map を取り込み、logical coverage sample へ展開する。primitive ordinal の順で既存 RGBA merger を適用する。物理 slot が同じでもサンプル別に blend し、色の raw bits を求める。更新のない sample と未使用の物理 slot は保持する。
-3. 各 primitive の pixel 更新で、同じ raw bits を必要とする論理 sample をまとめる。まず未更新 sample の元 slot を予約する。次に更新値と同じ raw bits の slot が既にあれば最小番号を再利用する。残りは最小 sample ID のグループから、予約されていない最小 slot を割り当てる。更新値が slot 数を超えたら draw 全体を失敗にする。`CompactEqaaFrame` の再利用はこの選択を適用した map を作った後に行う。これは PS4 未測定の割当方式で、保存精度を落とす合成は行わない。
+3. 各 primitive の pixel 更新で、同じ raw bits を必要とする論理 sample をまとめる。枠内なら未更新 sample の元 slot を確保し、同じ raw bits の slot を再利用、残りは最小 sample ID のグループから最小空き slot へ割り当てる。枠を超えたときは [後続の互換ルール](gpu_remaining_graphics_cases.md#eqaa-で色の数が物理スロット数を超える場合) で保持する色と map を決める。`CompactEqaaFrame` の再利用は最終の map と論理色を揃えた後に行う。
 4. 変更した pixel の map と色の slot を同じ writeback plan に登録する。FMASK entry は元の raw texel に対して変更ビットだけを書き、他 pixel、slice、padding を保持する。CPU 側で両面の更新と範囲を確定し、Renderer の既存 batch で色・FMASK の両面を staging した後に公開する。読み側には更新された slice の cache invalidation を同時に通知する。resolve は更新後の同じ map 経由で論理 sample を取り出し、既存形式の resolve と同じ数値領域で等重み平均する。色空間 encode は最後に一回行う。
-5. 4:2 で map `[0,0,0,0]`、slot0 が 10 のとき sample1 だけ 30 にすると `[0,1,0,0]`、slot は `[10,30]`、整数で表せる平均は 15。更新後の shader FMASK read と resolve の両方で比較する。map `[0,1,1,0]`、slots `[10,20]` から sample1 だけ 30 にすると三つの異なる色が必要なので範囲外。色・FMASK・他 slice に変更がないことを検査する。
+5. 4:2 で map `[0,0,0,0]`、slot0 が 10 のとき sample1 だけ 30 にすると `[0,1,0,0]`、slot は `[10,30]`、整数で表せる平均は 15。更新後の shader FMASK read と resolve の両方で比較する。map `[0,1,1,0]`、slots `[10,20]` から sample1 だけ 30 にすると枠を超える。この形は後続の [EQAA の通常互換ルール](gpu_remaining_graphics_cases.md#eqaa-で色の数が物理スロット数を超える場合) へ送り、同じ map を shader と resolve に提供する。
 
-depth/stencil ありの unequal-AA、圧縮と fast clear、未知の FMASK tile/entry、slot 数を超える色の退避・上書きには追加設計が必要。depth anchor の番号を coverage ID から推定して初期範囲に含めない。
+depth/stencil ありの unequal-AA、圧縮と fast clear、slot 数を超える色は後続の拡張仕様を使用する。未知の FMASK tile/entry を旧値の読取りに使うケースは実データの decode を要する。depth anchor の番号を coverage ID から推定して初期範囲に含めない。
 
 ## 他の Graphics 残件と依存順
 
