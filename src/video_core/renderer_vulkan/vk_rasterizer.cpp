@@ -2026,7 +2026,7 @@ struct VirtualGraphicsBackend {
         const Shader::Fragment::MergerState& state,
         std::span<Shader::Fragment::SampleState> samples,
         std::span<const Shader::Fragment::OrderedSampleEvent> events,
-        std::span<Shader::Raw> target_updates) {
+        std::span<Shader::Fragment::Raw> target_updates) {
         namespace F = Shader::Fragment;
         namespace G = F::GpuMerge;
         const auto input = G::Pack(state, samples, events, max_bytes / sizeof(u32));
