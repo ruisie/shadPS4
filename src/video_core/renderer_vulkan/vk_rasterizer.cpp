@@ -3088,8 +3088,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             auto compiled = V::CompileVirtualProgram(decoded, fp32, fragment,
                                                      fragment ? packed_targets : 0, factor, {},
                                                      ring, {}, fp64, limits, fetch, pgm.Address<VAddr>());
-            if (compiled.uses_gws)
-                return V::CompileResult{V::CompileStatus::UnsupportedOperand, 0, {}};
             return compiled;
         };
         using namespace Shader::Gcn;
@@ -3390,6 +3388,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (std::ranges::any_of(gds_stages, [](const auto* p) {
             return p->uses_ordered_gds;
         })) {
+        return false;
+    }
+    // The first normal Graphics GWS profile is a single, non-tessellated
+    // vertex stage with an explicit participant list. Fragment, geometry and
+    // tessellation stages need their own producer/consumer and raster-order
+    // contracts; do not accidentally execute those independently.
+    const bool vertex_gws = vs.uses_gws;
+    if (std::ranges::any_of(gds_stages, [&](const auto* p) {
+            return p != &vs && p->uses_gws;
+        }) || (vertex_gws && (tessellated || geometry || indirect_batch || vs.uses_gds))) {
         return false;
     }
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
@@ -3718,6 +3726,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         AmdGpu::UserData user_data;
         Snapshot buffers;
     };
+    std::optional<R::SynchronizedStageContract> vertex_contract;
+    std::vector<u32> vertex_wave_lanes;
     const auto vertex_user =
         std::span{vertex_program.user_data}.first(vertex_program.settings.num_user_regs);
     R::VertexStage vertex{vs.code,
@@ -4575,6 +4585,31 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                       tessellated ? nullptr : &vertex, plan.vertices))
             return false;
         vertex.resources = vertex_buffers.View(writes_resources(vs));
+        if (vertex_gws) {
+            // GWS is admitted only for a complete, read-only vertex
+            // participant set in this first renderer adapter. Mutable
+            // resources need a draw-wide trace and publication policy in
+            // addition to the GWS lease.
+            if (writes_resources(vs) || plan.vertices.empty())
+                return false;
+            auto remaining = std::span<const R::VertexInvocation>{plan.vertices};
+            while (!remaining.empty()) {
+                const auto wave = R::NextVertexWave(remaining);
+                if (wave.empty())
+                    return false;
+                vertex_wave_lanes.push_back(static_cast<u32>(wave.size()));
+                remaining = remaining.subspan(wave.size());
+            }
+            const auto partition = ExperimentalGwsPartition().value_or(V::GwsPartition{});
+            if (vertex_wave_lanes.empty() || vertex_wave_lanes.size() > V::GwsMaxGroups ||
+                !partition.Valid())
+                return false;
+            vertex_contract.emplace(
+                partition, std::span<const V::Word>{vertex_wave_lanes}, std::span<V::Word>{},
+                std::span<const R::DrawSynchronizedBatch::MemoryFence>{}, 256, nullptr);
+            vertex.resources = vertex.resources.ForSynchronizedReplay();
+            vertex.synchronized = &*vertex_contract;
+        }
     }
     fragment.resources =
         fragment_buffers.View(writes_resources(fs));

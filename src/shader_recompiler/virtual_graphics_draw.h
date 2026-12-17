@@ -1629,6 +1629,13 @@ struct ReadOnlyBufferSet {
                 nullptr, nullptr, gds_group_domain ? gds_group_domain : exact_coherence};
     }
 
+    // Synchronized replay owns its own checkpoint/coherence journal. Keep the
+    // same immutable snapshot and bindings, but do not let the ordinary draw
+    // domains publish a stage slice while the shared GWS schedule is active.
+    ReadOnlyBufferSet ForSynchronizedReplay() const {
+        return {bindings, storage, resource_updates, {}, nullptr, nullptr, nullptr};
+    }
+
     bool PublishScratch(std::span<const Word> scratch) const {
         if (!Valid() || scratch.size() < storage.size())
             return false;
