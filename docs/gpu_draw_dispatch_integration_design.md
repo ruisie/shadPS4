@@ -2,6 +2,8 @@
 
 基準 `5b662969`。各命令や描画の数値規則は既存の [通常ゲーム実行設計](gpu_normal_execution_design.md) と [代替処理と入力境界](gpu_fallback_input_design.md) を使う。本書は PS4 の PM4 を受け取ってから、ゲームに結果が見えるまでの接続仕様を定める。
 
+GWS と ordered GDS の stage 参加表、checkpoint ABI、公開順は [Graphics 同期の実装仕様](gpu_graphics_sync_implementation_design.md) を参照する。
+
 ## 1. PM4 入口と実行経路
 
 `Liverpool::ProcessGraphics` と `ProcessCompute` から Renderer に `{queue_kind, queue_id, context_epoch, packet_sequence, packet_address}` を値で渡す。`ProcessGraphics` 内の dispatch は Graphics queue の ID を持つ。間接 buffer は親の queue・epoch を継承し、実行した packet ごとに sequence を進める。独立 ASC は virtual queue と mapping 世代を持つ。GPU reset と queue 再割当により該当する世代を無効化する。Renderer はグローバルな「最後に処理した queue」から ID を推定しない。
