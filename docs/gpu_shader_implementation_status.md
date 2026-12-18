@@ -69,7 +69,8 @@ Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
 | Replay point size through tessellation and geometry | `13083dae` | Final-stage MISC13 point-size reads are now enabled for point primitives in TES/GS replay, while non-point primitives and non-final vertex stages remain rejected. |
 | Decode B128 conditional exchange from real DS words | `8f5c3b6b` | DS opcode 253 now has a DataShare format row and a 16-byte size contract, connecting real decoder output to the existing virtual LDS/GDS four-word conditional exchange. |
 | Route FP64 reciprocal operations through the bit-precise virtual path | `67331037` | `V_RCP/RSQ_{F64}` native host arithmetic is no longer admitted without approximation, denormal, signed-invalid and rounding proofs; all four forms use the existing virtual FP64 admission and evaluator. |
-| Cover the FP64 TRIG_PREOP exponent range | pending | Extended the shared CPU/Vulkan 2/pi ROM from 1,184 to 2,688 bits. The table now covers the full 0..31 selector and 11-bit exponent range used by the evaluator; numerical build, SPIR-V and guest differential checks were not run. |
+| Cover the FP64 TRIG_PREOP exponent range | `c26c4765` | Extended the shared CPU/Vulkan 2/pi ROM from 1,184 to 2,688 bits. The table now covers the full 0..31 selector and 11-bit exponent range used by the evaluator; numerical reference, shader compilation/SPIR-V, and guest differential checks were not run. |
+| Persist virtual GWS state per queue across dispatch shapes | `a221d38c` | Compute imports and exports the shape-independent 64-slot GWS ledger; Graphics synchronized stages share the Graphics queue ledger, ASC queues remain isolated, and ASC map/unmap resets the reused slot after GPU idle. PM4-based cross-queue inference, ledger versions/leases, physical GWS allocation and validation remain outstanding. No build or runtime checks were run. |
 | Record native FP64 square root in IR ledgers | `f25e54b3` | Added the FPSqrt64 operation to both ledgers; the opcode audit now passes with 459/459 IR declarations. |
 | Close native floating-point semantic fallbacks | `e93b9142`, `0418ef23`, `ab83e52f`, `0004ab2d`, `33d53fa9`, `be389847`, `968d1a70`, `228b7763`, `cf8ca1b8`, `9f5e4817`, `5ac9b75c` | Invalid translator operands now fail into virtual execution without `UNREACHABLE` or out-of-range register access. Native reciprocal, extended SFU, FP conversion, FREXP and packed-byte paths are withdrawn where the guest behavior is not proven; virtual compute prefers the corresponding candidate implementations. DIV FIXUP now handles source-NaN priority, zero/zero and infinity/infinity qNaN cases. FP16/32/64 virtual roots handle negative infinity explicitly. Diff check and opcode audit pass; build, SPIR-V, differential and hardware execution remain unrun. |
 
@@ -879,9 +880,12 @@ The graphics admission remains experimental.
 - Renderer integration keeps virtual graphics experimental and
   capability-gated. Ordinary Graphics GWS is not inferred from raster order
   or M0; the renderer rejects a GWS shader unless an explicit
-  certified/experimental contract is supplied. The standalone compute GWS
-  experiment and the graphics contract are not evidence of PS4 VMID
-  allocation or physical GWS persistence.
+  certified/experimental contract is supplied. The virtual Graphics queue
+  and dispatches submitted on its ring share a persistent 64-slot ledger;
+  each ASC has its own ledger, reset on map/unmap. This remains a virtual
+  compatibility model, not evidence of PS4 VMID allocation or physical GWS
+  persistence. PM4-derived cross-queue binding and versioned leases remain
+  unimplemented.
 - Regression sources cover independent stage scheduling, synchronized vertex,
   tessellation, geometry and fragment participants, GDS/GWS lease lifetime,
   writable VMEM rollback, image aliases, and rejected topology. The focused
