@@ -3386,6 +3386,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     }
     const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
+    const bool uses_gws = std::ranges::any_of(gds_stages, [](const auto* p) {
+        return p->uses_gws;
+    });
+    const bool uses_gds = std::ranges::any_of(gds_stages, [](const auto* p) {
+        return p->uses_gds;
+    });
+    if (uses_gws && uses_gds)
+        return false;
     // The current replay ledger has no creation-order scheduler. Keep the
     // single-wave ordered-count profile out of graphics until one exists;
     // silently treating a draw as an ordinary GDS atomic is not equivalent.
@@ -3396,20 +3404,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     // Each enabled stage must use its own complete participant set. Fragment
     // waves are collected before their synchronized execution begins.
-    const bool vertex_gws = vs.uses_gws;
+    const bool tes_gws = tessellated && vs.uses_gws;
+    const bool vertex_gws = !tessellated && vs.uses_gws;
     const bool geometry_gws = geometry && gs.uses_gws;
     const bool fragment_gws = fs.uses_gws;
     if (std::ranges::any_of(gds_stages, [&](const auto* p) {
             return p->uses_gws && p != &vs && p != &gs && p != &fs;
-        }) || (vertex_gws && (tessellated || geometry || indirect_batch || vs.uses_gds ||
-                             fragment_gws)) ||
-        (geometry_gws && (tessellated || indirect || indirect_batch || gs.uses_gds ||
-                          fragment_gws)) ||
+        }) || (vertex_gws && (tessellated || indirect_batch || vs.uses_gds)) ||
+        (geometry_gws && (indirect || indirect_batch || gs.uses_gds)) ||
         (fragment_gws && (indirect_batch || fs.uses_gds))) {
         return false;
     }
     std::vector<u32> graphics_gws_candidate;
-    if (vertex_gws || geometry_gws || fragment_gws) {
+    if (tes_gws || vertex_gws || geometry_gws || fragment_gws) {
         if (virtual_graphics_gws_state.empty())
             virtual_graphics_gws_state.resize(V::GwsPersistentStateWords);
         if (virtual_graphics_gws_state.size() != V::GwsPersistentStateWords)
@@ -3417,7 +3424,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         graphics_gws_candidate = virtual_graphics_gws_state;
     }
     const auto bind_persistent_gws = [&](R::SynchronizedStageContract& contract) {
-        contract.gws_initial = std::span<const u32>{virtual_graphics_gws_state};
+        contract.gws_initial = std::span<const u32>{graphics_gws_candidate};
         contract.gws_final = std::span<u32>{graphics_gws_candidate};
     };
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
@@ -3577,6 +3584,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!R::RedirectPointSpriteInterpolants(fs.code, sprite_interpolated, *point_sprite,
                                                 barycentrics, *sprite_inputs))
             return false;
+    }
+    std::optional<R::SynchronizedStageContract> tes_contract;
+    std::optional<R::SynchronizedPatchStages> synchronized_patch_stages;
+    if (tes_gws) {
+        const auto partition = ExperimentalGwsPartition();
+        if (!partition)
+            return false;
+        tes_contract.emplace(*partition, std::span<const u32>{}, std::span<u32>{},
+                             std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
+                             256, nullptr, true);
+        bind_persistent_gws(*tes_contract);
+        synchronized_patch_stages.emplace(
+            R::SynchronizedPatchStages{nullptr, nullptr, &*tes_contract});
     }
     std::optional<R::SynchronizedStageContract> fragment_contract;
     R::FragmentStage fragment{
@@ -4618,6 +4638,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                       tessellated ? nullptr : &vertex, plan.vertices))
             return false;
         vertex.resources = vertex_buffers.View(writes_resources(vs));
+        if (tes_gws)
+            vertex.resources = vertex.resources.ForSynchronizedReplay();
         if (vertex_gws) {
             // Mutable VMEM is published only after the synchronized replay
             // proves that each participant's accesses are independent.
@@ -4679,30 +4701,33 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (geometry_gws) {
             // Geometry uses the same primitive grouping for GWS scheduling
             // and the draw-wide VMEM ownership trace.
-            if (plan.primitives.empty())
+            if (!tessellated && plan.primitives.empty())
                 return false;
-            const Word stride = 1 + 4 * (1 + std::popcount(gs_output_mask) +
-                                         std::popcount(gs_output_special_targets));
-            for (std::size_t first = 0; first < plan.primitives.size();) {
-                Word lanes = 1;
-                while (lanes < V::Width && first + lanes < plan.primitives.size() &&
-                       plan.primitives[first + lanes].patch == plan.primitives[first].patch) {
-                    ++lanes;
+            if (!tessellated) {
+                const Word stride = 1 + 4 * (1 + std::popcount(gs_output_mask) +
+                                             std::popcount(gs_output_special_targets));
+                for (std::size_t first = 0; first < plan.primitives.size();) {
+                    Word lanes = 1;
+                    while (lanes < V::Width && first + lanes < plan.primitives.size() &&
+                           plan.primitives[first + lanes].patch == plan.primitives[first].patch) {
+                        ++lanes;
+                    }
+                    while (lanes > 1 &&
+                           u64{lanes} * gs.max_vertices * stride > 500000u) {
+                        --lanes;
+                    }
+                    geometry_wave_lanes.push_back(lanes);
+                    first += lanes;
                 }
-                while (lanes > 1 &&
-                       u64{lanes} * gs.max_vertices * stride > 500000u) {
-                    --lanes;
-                }
-                geometry_wave_lanes.push_back(lanes);
-                first += lanes;
             }
-            const auto partition = ExperimentalGwsPartition().value_or(V::GwsPartition{});
-            if (geometry_wave_lanes.empty() || geometry_wave_lanes.size() > V::GwsMaxGroups ||
-                !partition.Valid())
+            const auto partition = ExperimentalGwsPartition();
+            if (!partition || geometry_wave_lanes.size() > V::GwsMaxGroups ||
+                (!tessellated && geometry_wave_lanes.empty()))
                 return false;
-            geometry_contract.emplace(
-                partition, std::span<const V::Word>{geometry_wave_lanes}, std::span<V::Word>{},
-                std::span<const R::DrawSynchronizedBatch::MemoryFence>{}, 256, nullptr);
+            geometry_contract.emplace(*partition, std::span<const V::Word>{geometry_wave_lanes},
+                                      std::span<V::Word>{},
+                                      std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
+                                      256, nullptr, tessellated);
             bind_persistent_gws(*geometry_contract);
             geometry_stage.resources = geometry_stage.resources.ForSynchronizedReplay();
             geometry_stage.synchronized = &*geometry_contract;
@@ -5270,7 +5295,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             ? R::ExecutePatchTriangleDraw(patch_work, vs.code, vertex.parameters, vertex.resources,
                                           fragment, raster, merge, framebuffer, backend, false,
                                           bounds, geometry ? &geometry_stage : nullptr,
-                                          regs.ls_hs_config.num_patches, nullptr,
+                                          regs.ls_hs_config.num_patches,
+                                          synchronized_patch_stages
+                                              ? &*synchronized_patch_stages
+                                              : nullptr,
                                           regs.vs_output_control.clip_distance_enable,
                                           regs.vs_output_control.cull_distance_enable,
                                           point_size_enabled, viewport_indexed,

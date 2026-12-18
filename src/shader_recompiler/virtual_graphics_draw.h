@@ -4338,10 +4338,16 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
         requires(std::span<const DrawPrivateStageGroup> groups) {
             backend.ExecutePrivateStageBatch(groups, gs.code, limits.instructions);
         };
-    const Word batch_limit = gs.synchronized ? static_cast<Word>(gs.synchronized->wave_lanes.size()) :
-        supports_private_batch && gs.resources.ParallelReadOnly() ? 16u : 1u;
-    if (gs.synchronized && primitives.empty())
+    const Word batch_limit = gs.synchronized
+                                 ? gs.synchronized->deferred_participants
+                                       ? Virtual::GwsMaxGroups
+                                       : static_cast<Word>(gs.synchronized->wave_lanes.size())
+                                 : supports_private_batch && gs.resources.ParallelReadOnly() ? 16u : 1u;
+    if (gs.synchronized && primitives.empty() &&
+        !gs.synchronized->deferred_participants)
         return fail(DrawStatus::InvalidInput);
+    if (primitives.empty())
+        return result;
     for (std::size_t first = 0; first < primitives.size();) {
         std::vector<GeometryWorkgroup> jobs;
         std::uint64_t snapshot_words = 0;
@@ -4359,7 +4365,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             if (words > Gpu::MaxGraphicsSnapshotWords)
                 return fail(DrawStatus::CapacityExceeded);
             if (gs.synchronized) {
-                if (gs.synchronized->wave_lanes[jobs.size()] != lanes)
+                if (!gs.synchronized->deferred_participants &&
+                    gs.synchronized->wave_lanes[jobs.size()] != lanes)
                     return fail(DrawStatus::InvalidInput);
                 const auto retained = required + Gpu::GroupWords(lanes, 0) +
                                       std::uint64_t{2 + lanes + lanes * gs.max_vertices * stride};
@@ -4528,7 +4535,8 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
         std::optional<DrawSynchronizedBatch::Output> synchronized;
         if (gs.synchronized) {
             // Never split a certified synchronization participant set.
-            if (first != primitives.size() || jobs.size() != batch_limit)
+            if (first != primitives.size() || jobs.empty() ||
+                (!gs.synchronized->deferred_participants && jobs.size() != batch_limit))
                 return fail(DrawStatus::InvalidInput);
             std::vector<WorkgroupState> groups;
             std::vector<ReadOnlyBufferSet> scratch;
@@ -4824,7 +4832,10 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
                                               Backend& backend, DrawLimits limits) {
     const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
     const auto& contract = *tes.synchronized;
-    if (!contract.Valid(tes.resources) || contract.wave_lanes.size() != plan.waves.size())
+    if (contract.deferred_participants && plan.waves.empty())
+        return {DrawStatus::Success, {}, 0};
+    if (!contract.Valid(tes.resources) ||
+        (!contract.deferred_participants && contract.wave_lanes.size() != plan.waves.size()))
         return fail(DrawStatus::InvalidInput);
     struct PrivatePatch {
         std::vector<Gpu::RawBinding> bindings;
@@ -4838,7 +4849,8 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
     std::uint64_t retained = 0;
     for (Word w = 0; w < plan.waves.size(); ++w) {
         const auto& context = tes.wave_contexts[w];
-        if (contract.wave_lanes[w] != plan.waves[w].count)
+        if (!contract.deferred_participants &&
+            contract.wave_lanes[w] != plan.waves[w].count)
             return fail(DrawStatus::InvalidInput);
         // Check aggregate storage before allocating a private copy.
         retained += std::uint64_t{context.lds.size()} * 2 * sizeof(Word);
@@ -5899,7 +5911,13 @@ DrawResult ExecutePatchTriangleDraw(
             views.push_back(mesh.View());
     }
     if (views.empty()) {
-        if (tes_contract || fragment.synchronized || (geometry && geometry->synchronized))
+        const auto has_fixed_participants = [](const SynchronizedStageContract* stage) {
+            return stage && !stage->deferred_participants;
+        };
+        if (has_fixed_participants(tes_contract) ||
+            (fragment.synchronized && !fragment.synchronized->deferred_participants) ||
+            (geometry && geometry->synchronized &&
+             !geometry->synchronized->deferred_participants))
             return {DrawStatus::InvalidInput};
         transaction.Commit();
         return {};
