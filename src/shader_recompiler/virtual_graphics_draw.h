@@ -3135,6 +3135,16 @@ public:
         return Register(stage.resources, stage.synchronized);
     }
 
+    template <typename Stage>
+    bool RegisterIfSynchronized(const Stage& stage) {
+        return !stage.synchronized || Register(stage);
+    }
+
+    bool RegisterIfSynchronized(ReadOnlyBufferSet resources,
+                                const SynchronizedStageContract* contract) {
+        return !contract || Register(resources, contract);
+    }
+
     void Commit() { committed = true; }
 
 private:
@@ -4202,7 +4212,8 @@ DrawResult ExecuteEqaaTriangleDraw(
         return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
-    if ((vs.synchronized || fs.synchronized) && (!transaction.Register(vs) || !transaction.Register(fs)))
+    if ((vs.synchronized || fs.synchronized) &&
+        (!transaction.RegisterIfSynchronized(vs) || !transaction.RegisterIfSynchronized(fs)))
         return {DrawStatus::InvalidInput};
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
@@ -4223,7 +4234,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
                                DrawLimits limits = {}) {
 
     CertifiedDrawTransaction transaction;
-    if ((vs.synchronized || fs.synchronized) && (!transaction.Register(vs) || !transaction.Register(fs)))
+    if ((vs.synchronized || fs.synchronized) &&
+        (!transaction.RegisterIfSynchronized(vs) || !transaction.RegisterIfSynchronized(fs)))
         return {DrawStatus::InvalidInput};
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
@@ -4720,7 +4732,8 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
                                        Backend& backend, bool strict, DrawLimits limits = {}) {
 
     CertifiedDrawTransaction transaction;
-    if (!strict && (gs.synchronized || fs.synchronized) && (!transaction.Register(gs) || !transaction.Register(fs)))
+    if (!strict && (gs.synchronized || fs.synchronized) &&
+        (!transaction.RegisterIfSynchronized(gs) || !transaction.RegisterIfSynchronized(fs)))
         return {DrawStatus::InvalidInput};
     const auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
     if (geometry.status != DrawStatus::Success)
@@ -4741,7 +4754,9 @@ DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexS
                                      DrawLimits limits = {}) {
 
     CertifiedDrawTransaction transaction;
-    if ((vs.synchronized || gs.synchronized || fs.synchronized) && (!transaction.Register(vs) || !transaction.Register(gs) || !transaction.Register(fs)))
+    if ((vs.synchronized || gs.synchronized || fs.synchronized) &&
+        (!transaction.RegisterIfSynchronized(vs) || !transaction.RegisterIfSynchronized(gs) ||
+         !transaction.RegisterIfSynchronized(fs)))
         return {DrawStatus::InvalidInput};
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
@@ -4765,7 +4780,10 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
     if (certified && draws.size() != 1)
         return {DrawStatus::UnsupportedStage};
     CertifiedDrawTransaction transaction;
-    if (certified && (!transaction.Register(draws.front().vertex) || !transaction.Register(fs) || (gs && !transaction.Register(*gs))))
+    if (certified &&
+        (!transaction.RegisterIfSynchronized(draws.front().vertex) ||
+         !transaction.RegisterIfSynchronized(fs) ||
+         (gs && !transaction.RegisterIfSynchronized(*gs))))
         return {DrawStatus::InvalidInput};
     Word quad_count = 0;
     DrawResult result;
@@ -4960,7 +4978,9 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         return {DrawStatus::InvalidInput};
 
     CertifiedDrawTransaction transaction;
-    if ((tes.synchronized || fs.synchronized || (geometry && geometry->synchronized)) && (!transaction.Register(tes) || !transaction.Register(fs) || (geometry && !transaction.Register(*geometry))))
+    if ((tes.synchronized || fs.synchronized || (geometry && geometry->synchronized)) &&
+        (!transaction.RegisterIfSynchronized(tes) || !transaction.RegisterIfSynchronized(fs) ||
+         (geometry && !transaction.RegisterIfSynchronized(*geometry))))
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(tes.code, false, {}, true, LocalMemoryAccess::Read, false,
                                 false, tes.resources.MayWrite() ||
@@ -5796,12 +5816,15 @@ DrawResult ExecutePatchTriangleDraw(
     const auto* tes_contract = synchronized ? synchronized->tes : nullptr;
     CertifiedDrawTransaction transaction;
     if (synchronized || fragment.synchronized || (geometry && geometry->synchronized)) {
-        if (!transaction.Register(tes_resources, tes_contract) || !transaction.Register(fragment) ||
-            (geometry && !transaction.Register(*geometry)))
+        if (!transaction.RegisterIfSynchronized(tes_resources, tes_contract) ||
+            !transaction.RegisterIfSynchronized(fragment) ||
+            (geometry && !transaction.RegisterIfSynchronized(*geometry)))
             return {DrawStatus::InvalidInput};
         for (const auto& patch : patches)
-            if (!transaction.Register(patch.local.resources, synchronized ? synchronized->local : nullptr) ||
-                !transaction.Register(patch.hull.resources, synchronized ? synchronized->hull : nullptr))
+            if (!transaction.RegisterIfSynchronized(
+                    patch.local.resources, synchronized ? synchronized->local : nullptr) ||
+                !transaction.RegisterIfSynchronized(
+                    patch.hull.resources, synchronized ? synchronized->hull : nullptr))
                 return {DrawStatus::InvalidInput};
     }
     if (!ReplayShaderAdmissible(tes_code, false, {}, true, LocalMemoryAccess::Read, false,
