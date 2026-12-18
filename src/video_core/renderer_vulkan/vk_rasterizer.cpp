@@ -3326,7 +3326,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         gs = compile(regs.gs_program, false, {}, gs_ring);
         if (!gs || !gs.geometry_read_sgpr || !gs.geometry_write_sgpr || !vs.geometry_write_sgpr ||
             !R::ReplayShaderAdmissible(gs.code, false, {}, true, R::LocalMemoryAccess::None, false,
-                                       true, true) ||
+                                       true, true, gs.uses_gws) ||
             ((gs.buffer_mask | gs.image_mask | (gs.image_mask << 1)) & 0xc0000000u))
             return false;
     }
@@ -3374,7 +3374,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         !R::ReplayShaderAdmissible(vs.code, false, {}, true,
                                    tessellated ? R::LocalMemoryAccess::Read
                                                : R::LocalMemoryAccess::None,
-                                   false, false, true) ||
+                                   false, false, true, vs.uses_gws) ||
         !R::ReplayShaderAdmissible(fs.code, true, exports, true,
                                    fragment_lds ? R::LocalMemoryAccess::LanePrivate
                                                 : R::LocalMemoryAccess::None,
