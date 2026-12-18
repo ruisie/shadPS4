@@ -2289,13 +2289,15 @@ public:
         std::vector<Word> gds;
         std::vector<std::vector<Word>> stage_outputs;
         std::vector<Word> shared_resources;
+        std::vector<Word> gws_state;
     };
 
     static std::optional<DrawSynchronizedBatch> Create(
         std::span<const WorkgroupState> participants, Virtual::GwsPartition partition,
         std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes,
         ReadOnlyBufferSet immutable = {}, std::span<const ReadOnlyBufferSet> stage_scratch = {},
-        SharedMemoryOrder order = SharedMemoryOrder::ReadOnly) {
+        SharedMemoryOrder order = SharedMemoryOrder::ReadOnly,
+        std::span<const Word> gws_initial = {}) {
         using namespace Virtual;
         if (participants.empty() || participants.size() > GwsMaxGroups ||
             gds.size() > MaxGdsWords || !partition.Valid() ||
@@ -2308,7 +2310,8 @@ public:
         const Word waves = static_cast<Word>(participants.front().Waves().size());
         const Word count = static_cast<Word>(participants.size());
         auto sync = MakeGwsStorage(count, waves, partition);
-        if (sync.empty())
+        if (sync.empty() || (!gws_initial.empty() &&
+                             !ImportGwsPersistentState(gws_initial, sync)))
             return std::nullopt;
         // The backing is stored only once, not duplicated into each
         // checkpoint. Its synchronization metadata is never returned
@@ -2494,6 +2497,12 @@ public:
         output.gds.assign(storage.begin(), storage.begin() + gds_words);
         const auto resources = std::span{storage}.subspan(immutable_first, immutable_words);
         output.shared_resources.assign(resources.begin(), resources.end());
+        if (!gws_initial.empty()) {
+            output.gws_state.assign(gws_initial.begin(), gws_initial.end());
+            if (!ExportGwsPersistentState(std::span{storage}.subspan(sync_first),
+                                          output.gws_state))
+                return std::nullopt;
+        }
         return output;
     }
 
@@ -2977,12 +2986,21 @@ struct SynchronizedStageContract {
     // retains the isolated, dispatch-private experimental allocation.
     Virtual::GwsPartitionAllocator* allocator{};
     bool deferred_participants{};
+    std::span<const Word> gws_initial{};
+    std::span<Word> gws_final{};
 
     bool Valid(ReadOnlyBufferSet resources) const {
         return partition.Valid() && quantum && (deferred_participants || !wave_lanes.empty()) &&
                wave_lanes.size() <= Virtual::GwsMaxGroups &&
                gds.size() <= Virtual::MaxGdsWords &&
+               (gws_initial.empty() == gws_final.empty()) &&
+               (gws_initial.empty() ||
+                (gws_initial.size() == Virtual::GwsPersistentStateWords &&
+                 gws_final.size() == Virtual::GwsPersistentStateWords)) &&
                (gds.empty() || resources.storage.empty() || !DrawHostOverlap(gds, resources.storage)) &&
+               (gws_final.empty() || resources.storage.empty() ||
+                !DrawHostOverlap(gws_final, resources.storage)) &&
+               (gds.empty() || gws_final.empty() || !DrawHostOverlap(gds, gws_final)) &&
                resources.Valid() && !resources.capture_context && !resources.coherence &&
                !resources.exact_coherence && !resources.gds_group_domain;
     }
@@ -3006,10 +3024,15 @@ struct SynchronizedStageContract {
     }
 
     bool Publish(ReadOnlyBufferSet resources, const DrawSynchronizedBatch::Output& output) const {
-        if (output.gds.size() != gds.size() || output.shared_resources.size() != resources.storage.size() ||
+        if (output.gds.size() != gds.size() ||
+            output.shared_resources.size() != resources.storage.size() ||
+            (gws_final.empty() ? !output.gws_state.empty()
+                               : output.gws_state.size() != gws_final.size()) ||
             !resources.AcceptOutput(output.shared_resources))
             return false;
         std::ranges::copy(output.gds, gds.begin());
+        if (!gws_final.empty())
+            std::ranges::copy(output.gws_state, gws_final.begin());
         return true;
     }
 };
@@ -3039,6 +3062,8 @@ public:
             (contract ? !contract->Valid(resources) : !resources.ParallelReadOnly()))
             return false;
         if (contract && !RegisterGds(contract->gds))
+            return false;
+        if (contract && !contract->gws_final.empty() && !Save(contract->gws_final))
             return false;
         if (resources.storage.empty())
             return true;
@@ -3219,13 +3244,32 @@ std::optional<DrawSynchronizedBatch::Output> ExecuteCertifiedStage(
     if constexpr (requires {
                       backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
                           contract.gds, resources, contract.quantum, scratch,
-                          contract.Order(resources), contract.fences);
+                          contract.Order(resources), contract.fences, contract.gws_initial);
                   }) {
         auto result = backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
-            contract.gds, resources, contract.quantum, scratch, contract.Order(resources), contract.fences);
+            contract.gds, resources, contract.quantum, scratch, contract.Order(resources),
+            contract.fences, contract.gws_initial);
         if (!result || result->groups.size() != groups.size() ||
             result->stage_outputs.size() != groups.size() || result->gds.size() != contract.gds.size() ||
-            result->shared_resources.size() != resources.storage.size())
+            result->shared_resources.size() != resources.storage.size() ||
+            (contract.gws_initial.empty() ? !result->gws_state.empty()
+                                          : result->gws_state.size() !=
+                                                contract.gws_initial.size()))
+            return std::nullopt;
+        return result;
+    } else if constexpr (requires {
+                             backend.ExecuteSynchronizedBatch(groups, code, budget,
+                                 contract.partition, contract.gds, resources, contract.quantum,
+                                 scratch, contract.Order(resources), contract.fences);
+                         }) {
+        if (!contract.gws_initial.empty())
+            return std::nullopt;
+        auto result = backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
+            contract.gds, resources, contract.quantum, scratch, contract.Order(resources),
+            contract.fences);
+        if (!result || result->groups.size() != groups.size() ||
+            result->stage_outputs.size() != groups.size() || result->gds.size() != contract.gds.size() ||
+            result->shared_resources.size() != resources.storage.size() || !result->gws_state.empty())
             return std::nullopt;
         return result;
     }

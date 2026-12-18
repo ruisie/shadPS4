@@ -1890,9 +1890,11 @@ struct VirtualGraphicsBackend {
         std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {},
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
             Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
-        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {}) {
+        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {},
+        std::span<const u32> gws_initial = {}) {
         return ExecuteSynchronizedPrograms(groups, std::span{&code, 1}, budget, partition,
-                                           gds, immutable, quantum, stage_scratch, memory_order, fences);
+                                           gds, immutable, quantum, stage_scratch, memory_order,
+                                           fences, gws_initial);
     }
 
     std::optional<Shader::Replay::DrawSynchronizedBatch::Output> ExecuteSynchronizedPrograms(
@@ -1903,9 +1905,11 @@ struct VirtualGraphicsBackend {
         std::span<const Shader::Replay::ReadOnlyBufferSet> stage_scratch = {},
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
             Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
-        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {}) {
+        std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {},
+        std::span<const u32> gws_initial = {}) {
         auto batch = Shader::Replay::DrawSynchronizedBatch::Create(
-            groups, partition, gds, max_bytes, immutable, stage_scratch, memory_order);
+            groups, partition, gds, max_bytes, immutable, stage_scratch, memory_order,
+            gws_initial);
         if (!batch)
             return std::nullopt;
         return batch->ExecutePrograms(programs, budget, quantum,
@@ -3404,6 +3408,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (fragment_gws && (indirect_batch || fs.uses_gds))) {
         return false;
     }
+    std::vector<u32> graphics_gws_candidate;
+    if (vertex_gws || geometry_gws || fragment_gws) {
+        if (virtual_graphics_gws_state.empty())
+            virtual_graphics_gws_state.resize(V::GwsPersistentStateWords);
+        if (virtual_graphics_gws_state.size() != V::GwsPersistentStateWords)
+            return false;
+        graphics_gws_candidate = virtual_graphics_gws_state;
+    }
+    const auto bind_persistent_gws = [&](R::SynchronizedStageContract& contract) {
+        contract.gws_initial = std::span<const u32>{virtual_graphics_gws_state};
+        contract.gws_final = std::span<u32>{graphics_gws_candidate};
+    };
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->writes_gds;
     });
@@ -3582,6 +3598,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         fragment_contract.emplace(*partition, std::span<const u32>{}, std::span<u32>{},
                                   std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
                                   256, nullptr, true);
+        bind_persistent_gws(*fragment_contract);
         fragment.synchronized = &*fragment_contract;
     }
 
@@ -4621,6 +4638,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             vertex_contract.emplace(
                 partition, std::span<const V::Word>{vertex_wave_lanes}, std::span<V::Word>{},
                 std::span<const R::DrawSynchronizedBatch::MemoryFence>{}, 256, nullptr);
+            bind_persistent_gws(*vertex_contract);
             vertex.resources = vertex.resources.ForSynchronizedReplay();
             vertex.synchronized = &*vertex_contract;
         }
@@ -4685,6 +4703,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             geometry_contract.emplace(
                 partition, std::span<const V::Word>{geometry_wave_lanes}, std::span<V::Word>{},
                 std::span<const R::DrawSynchronizedBatch::MemoryFence>{}, 256, nullptr);
+            bind_persistent_gws(*geometry_contract);
             geometry_stage.resources = geometry_stage.resources.ForSynchronizedReplay();
             geometry_stage.synchronized = &*geometry_contract;
         }
@@ -5462,6 +5481,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         image.InvalidateSubrects();
     }
     scheduler.Finish();
+    if (!graphics_gws_candidate.empty())
+        virtual_graphics_gws_state = std::move(graphics_gws_candidate);
     DebugState.IncDrawCall();
     LOG_DEBUG(Render_Vulkan, "Experimental graphics draw: {} VS waves, {} PS waves, {} samples",
               result.vertex_waves, result.fragment_waves, result.passed);

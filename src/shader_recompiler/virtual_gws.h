@@ -183,6 +183,8 @@ constexpr Word GwsStorageWords(Word groups, Word waves) {
     return GwsScopeBitsBase(groups, waves) + GwsScopeBitWords;
 }
 
+constexpr Word GwsPersistentStateWords = GwsMaxResources * 2;
+
 inline std::vector<Word> MakeGwsStorage(Word groups, Word waves, GwsPartition partition) {
     const Word words = GwsStorageWords(groups, waves);
     if (!words || !partition.Valid())
@@ -555,6 +557,59 @@ inline bool GwsQuiescent(std::span<const Word> storage) {
     for (Word i = GwsWaitBase; i < GwsMembersBase(storage[0], storage[1]); i += GwsWaitWords)
         if (storage[i])
             return false;
+    return true;
+}
+
+inline bool ImportGwsPersistentState(std::span<const Word> state,
+                                     std::span<Word> storage) {
+    if (state.size() != GwsPersistentStateWords || !GwsStorageHeaderValid(storage) ||
+        storage.size() != GwsStorageWords(storage[0], storage[1]))
+        return false;
+    for (Word rid = 0; rid < GwsMaxResources; ++rid) {
+        const Word mode = state[rid * 2];
+        const Word counter = state[rid * 2 + 1];
+        if (mode > Word(GwsResourceMode::Semaphore) || counter > GwsMaxCounter ||
+            (mode == Word(GwsResourceMode::Uninitialized) && counter))
+            return false;
+    }
+    const Word first = storage[4];
+    const Word end = first + storage[2];
+    if (end > GwsMaxResources)
+        return false;
+    for (Word rid = first; rid < end; ++rid) {
+        const Word source = rid * 2;
+        const Word target = GwsResourceBase + rid * GwsResourceWords;
+        storage[target] = state[source];
+        storage[target + 1] = state[source + 1];
+        std::ranges::fill(storage.subspan(target + 2, GwsResourceWords - 2), 0u);
+    }
+    return true;
+}
+
+inline bool ExportGwsPersistentState(std::span<const Word> storage,
+                                     std::span<Word> state) {
+    if (state.size() != GwsPersistentStateWords || !GwsQuiescent(storage))
+        return false;
+    const Word first = storage[4];
+    const Word end = first + storage[2];
+    if (end > GwsMaxResources)
+        return false;
+    for (Word rid = first; rid < end; ++rid) {
+        const Word source = GwsResourceBase + rid * GwsResourceWords;
+        const Word target = rid * 2;
+        const Word mode = storage[source];
+        const Word counter = storage[source + 1];
+        if (mode > Word(GwsResourceMode::Barrier) || counter > GwsMaxCounter ||
+            (mode == Word(GwsResourceMode::Uninitialized) && counter))
+            return false;
+        if (mode == Word(GwsResourceMode::Barrier)) {
+            state[target] = Word(GwsResourceMode::Uninitialized);
+            state[target + 1] = 0;
+        } else {
+            state[target] = mode;
+            state[target + 1] = counter;
+        }
+    }
     return true;
 }
 

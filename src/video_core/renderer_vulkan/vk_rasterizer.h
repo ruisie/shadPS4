@@ -189,6 +189,7 @@ private:
     u32 virtual_gws_waves{};
     u32 virtual_gws_base{};
     u32 virtual_gws_count{};
+    std::vector<u32> virtual_graphics_gws_state;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
     const u32 submit_draw_interval;
