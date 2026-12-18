@@ -4590,11 +4590,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         vertex.resources = vertex_buffers.View(writes_resources(vs));
         if (vertex_gws) {
-            // GWS is admitted only for a complete, read-only vertex
-            // participant set in this first renderer adapter. Mutable
-            // resources need a draw-wide trace and publication policy in
-            // addition to the GWS lease.
-            if (writes_resources(vs) || plan.vertices.empty())
+            // Mutable VMEM is published only after the synchronized replay
+            // proves that each participant's accesses are independent.
+            if (plan.vertices.empty())
                 return false;
             auto remaining = std::span<const R::VertexInvocation>{plan.vertices};
             while (!remaining.empty()) {
@@ -4648,10 +4646,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           out.use_vtx_render_target_idx,
                           out.use_vtx_gs_cut_flag};
         if (geometry_gws) {
-            // Geometry GWS uses the exact primitive grouping consumed by
-            // ExecuteGeometryStage. Keep this first adapter read-only and
-            // reject GDS or guest writes until a cross-stage journal exists.
-            if (writes_resources(gs) || plan.primitives.empty())
+            // Geometry uses the same primitive grouping for GWS scheduling
+            // and the draw-wide VMEM ownership trace.
+            if (plan.primitives.empty())
                 return false;
             const Word stride = 1 + 4 * (1 + std::popcount(gs_output_mask) +
                                          std::popcount(gs_output_special_targets));
