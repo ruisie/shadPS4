@@ -1068,12 +1068,10 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::DS_ORDERED_COUNT: {
-            // Sea Islands encodes the ordered-counter index as OFFSET0/4 and
-            // keeps release/done, shader stage, and swap in OFFSET1. The
-            // virtual ABI places those controls in the extension word; the
-            // executor admits only one logical wave, where creation order is
-            // unambiguous. Cross-wave ordering is still rejected there.
-            if (!inst.control.ds.gds || !Vector(dst) || inst.control.ds.offset0 > 252 ||
+            // The first DS source field supplies the add/swap value; M0 and
+            // OFFSET0 select the counter. Preserve it in the virtual op.
+            if (!inst.control.ds.gds || !Vector(inst.src[0]) || !Vector(dst) ||
+                inst.control.ds.offset0 > 252 ||
                 (inst.control.ds.offset0 & 3u) || (inst.control.ds.offset1 & 0xe0u) ||
                 ((inst.control.ds.offset1 & 2u) && !(inst.control.ds.offset1 & 1u)))
                 return bad();
@@ -1085,7 +1083,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             result.uses_gds = true;
             result.writes_gds = true;
             result.uses_ordered_gds = true;
-            op = {Op::GdsAccess32, dst.code, 0, 0,
+            op = {Op::GdsAccess32, dst.code, inst.src[0].code, 0,
                   Mask{inst.control.ds.offset0 | GdsWrite | GdsAtomic | GdsReturn |
                        (Word(fn) << GdsFunctionShift)} |
                       (Mask{GdsOrderedCount | GdsOrderedControl(release, done, stage, swap)} << 32)};

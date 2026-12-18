@@ -92,12 +92,14 @@ dword ごとに検査し、1 なら当該語を置換、0 なら保持する。�
 `DS_APPEND/CONSUME` は既存の wave-counter の返却とゲスト順を独立に確認し、GDS に
 アクセスした lane の中に helper が含まれる形を既存の拒否条件で維持する。
 
-**DS_ORDERED_COUNT。** 現在は、公開 Sea Islands の increment semantics と旧世代の
-offset/control 配置が閉じる単一 logical wave の profile を virtual 経路に実装している。
-複数 wave の creation-order scheduler は未実装なので、その入力は明示的に拒否する。
-将来 PS4 の順序・stage・slot 引き継ぎを確認できた場合の内部配置は次で固定する。
-ABI の GPU command に raw ISA の未解釈ビットを渡さない。上位 scheduler は、平坦な
-request array と wave 状態を既存 checkpoint と同じ寿命で保持する。
+**DS_ORDERED_COUNT。** virtual 経路は OFFSET0 で選ぶ 32-bit GDS word に対し、選択した
+最下位 active/export lane の VGPR 値で add または swap し、old を同じ lane に返す。
+Workgroup 内の wave は生成順で進み、release だけでは次 wave に移らず、done または wave
+終了で進む。Graphics は planner が作った participant を順番に完了してから次へ進み、
+private GDS を stage 成功後に公開する。offset1 の stage 値は CS=0、PS=1、VS/LS/HS/TES=2、
+GS=3 の候補表と照合し、不一致は拒否する。現在の互換モデルは counter ごとの独立 queue
+ではなく stage 全体に一つの順序を適用する。GWS 併用、複数 ordered-GDS stage、間接 cohort、
+別 packet/queue への scheduler 状態の継承は未対応で、その形は明示的に拒否する。
 
 | レコード | メモリ上の U32 順 |
 | --- | --- |
