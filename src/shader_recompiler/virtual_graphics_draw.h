@@ -5532,9 +5532,9 @@ std::optional<std::vector<PatchEvaluation>> EvaluateIndependentPatches(
 }
 
 // LS and HS use separate certified participant sets. The stage boundary
-// transfers completed LDS/offchip snapshots; it is not an implicit GWS
-// semaphore handoff. GWS allocations are fresh per stage. Canonical
-// VMEM and GDS remain journaled until both phases and factors validate.
+// transfers completed LDS/offchip snapshots and the explicitly persisted
+// GWS mode/counter state. Canonical VMEM and GDS remain journaled until
+// both phases and factors validate.
 struct SynchronizedPatchStages {
     const SynchronizedStageContract* local{};
     const SynchronizedStageContract* hull{};
@@ -5573,7 +5573,10 @@ std::optional<std::vector<PatchEvaluation>> EvaluateCertifiedPatches(
     std::uint64_t retained = 0;
     for (std::size_t i = 0; i < patches.size(); ++i) {
         const auto& patch = patches[i];
-        if (patch.relative_patch || !same_stage(patch.local, first.local) ||
+        // Relative patch numbers are already materialized in each group's
+        // SGPR inputs. They may differ while the code and resource ABI stay
+        // identical, so they do not make the synchronized cohort ambiguous.
+        if (!same_stage(patch.local, first.local) ||
             !same_stage(patch.hull, first.hull) ||
             patch.local.invocations != ls_contract.wave_lanes[i] ||
             patch.hull.invocations != hs_contract.wave_lanes[i])

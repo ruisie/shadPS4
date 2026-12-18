@@ -3362,9 +3362,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         hs = compile(regs.hs_program, false, V::TessFactorTarget{factor_surface->sgpr, user_count});
         if (!ls || !hs || !hs.tess_factor_sgpr ||
             !R::ReplayShaderAdmissible(ls.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
-                                       false, false, true) ||
+                                       false, false, true, ls.uses_gws) ||
             !R::ReplayShaderAdmissible(hs.code, false, {}, true, R::LocalMemoryAccess::ReadWrite,
-                                       true, false, true))
+                                       true, false, true, hs.uses_gws))
             return false;
     }
     const bool nonfragment_writes = writes_resources(vs) || writes_resources(gs) ||
@@ -3406,17 +3406,20 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // waves are collected before their synchronized execution begins.
     const bool tes_gws = tessellated && vs.uses_gws;
     const bool vertex_gws = !tessellated && vs.uses_gws;
+    const bool local_gws = tessellated && ls.uses_gws;
+    const bool hull_gws = tessellated && hs.uses_gws;
     const bool geometry_gws = geometry && gs.uses_gws;
     const bool fragment_gws = fs.uses_gws;
     if (std::ranges::any_of(gds_stages, [&](const auto* p) {
-            return p->uses_gws && p != &vs && p != &gs && p != &fs;
+            return p->uses_gws && p != &vs && p != &gs && p != &fs && p != &ls && p != &hs;
         }) || (vertex_gws && (tessellated || indirect_batch || vs.uses_gds)) ||
+        ((local_gws || hull_gws) && (indirect_batch || indirect_local_data)) ||
         (geometry_gws && (indirect || indirect_batch || gs.uses_gds)) ||
         (fragment_gws && (indirect_batch || fs.uses_gds))) {
         return false;
     }
     std::vector<u32> graphics_gws_candidate;
-    if (tes_gws || vertex_gws || geometry_gws || fragment_gws) {
+    if (tes_gws || vertex_gws || local_gws || hull_gws || geometry_gws || fragment_gws) {
         if (virtual_graphics_gws_state.empty())
             virtual_graphics_gws_state.resize(V::GwsPersistentStateWords);
         if (virtual_graphics_gws_state.size() != V::GwsPersistentStateWords)
@@ -3586,6 +3589,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
     }
     std::optional<R::SynchronizedStageContract> tes_contract;
+    std::optional<R::SynchronizedStageContract> local_contract, hull_contract;
+    std::vector<u32> local_patch_wave_lanes, hull_patch_wave_lanes;
     std::optional<R::SynchronizedPatchStages> synchronized_patch_stages;
     if (tes_gws) {
         const auto partition = ExperimentalGwsPartition();
@@ -4805,6 +4810,38 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             work.relative_patch = relative;
             work.tes_user_data = vertex.user_data;
             patch_work.push_back(std::move(work));
+        }
+        if (local_gws || hull_gws) {
+            const auto partition = ExperimentalGwsPartition();
+            if (!partition || patch_work.empty() || patch_work.size() > V::GwsMaxGroups)
+                return false;
+            local_patch_wave_lanes.reserve(patch_work.size());
+            hull_patch_wave_lanes.reserve(patch_work.size());
+            for (auto& patch : patch_work) {
+                if (!patch.local.invocations || patch.local.invocations > V::Width ||
+                    !patch.hull.invocations || patch.hull.invocations > V::Width)
+                    return false;
+                local_patch_wave_lanes.push_back(patch.local.invocations);
+                hull_patch_wave_lanes.push_back(patch.hull.invocations);
+                patch.local.resources = patch.local.resources.ForSynchronizedReplay();
+                patch.hull.resources = patch.hull.resources.ForSynchronizedReplay();
+            }
+            local_contract.emplace(*partition,
+                                   std::span<const V::Word>{local_patch_wave_lanes},
+                                   std::span<V::Word>{},
+                                   std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
+                                   256, nullptr);
+            hull_contract.emplace(*partition,
+                                  std::span<const V::Word>{hull_patch_wave_lanes},
+                                  std::span<V::Word>{},
+                                  std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
+                                  256, nullptr);
+            bind_persistent_gws(*local_contract);
+            bind_persistent_gws(*hull_contract);
+            if (!synchronized_patch_stages)
+                synchronized_patch_stages.emplace();
+            synchronized_patch_stages->local = &*local_contract;
+            synchronized_patch_stages->hull = &*hull_contract;
         }
     }
 
