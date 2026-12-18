@@ -133,11 +133,11 @@ bool Rasterizer::FilterDraw() {
         if (can_promote) {
             LOG_TRACE(Render_Vulkan, "Promoting compatible FMask decompression to resolve");
             Resolve();
+            EliminateFastClear();
         } else {
-            LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped: incompatible MRT1");
+            LOG_WARNING(Render_Vulkan,
+                        "FMask decompression is not implemented for this render-target layout");
         }
-        texture_cache.InvalidateFmaskBytes(color.FmaskAddress(), color.FmaskSizeBytes());
-        EliminateFastClear();
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
