@@ -240,9 +240,10 @@ shader が見る mip/slice は view 相対。snapshot と alias 照合には bac
   送る。native の旧近似を修正する作業は重複させず、呼び出し元が virtual に再選択
   する条件と virtual operand の制約を追う。同ファイルの FP64 sqrt は
   `ir.FPSqrt` に接続済みで、IR 到達後の型、SPIR-V、実行結果を比較する。
-- `scalar_flow.cpp` の SETKILL immediate 1 は native Fragment discard を発行する。
-  SETKILL 1 の後に clear、状態読出し、export、buffer store が来るゲスト列を別々に
-  比較する。一つでも副作用または観測結果が異なる条件では native 受理を止める。
+- `scalar_flow.cpp` は `S_SETKILL` の全形を native で拒否し、virtual に送る。
+  virtual CPU と GLSL は mutable な wave kill bit を保持し、後続命令を止めず、fragment
+  export の組み立て時に消費する。`SETKILL 1 → SETKILL 0 → EXP` と
+  `SETKILL 1 → buffer store → END` は実行差分でまだ確認していない。
 - `virtual_gcn_compiler.h` の CD decoder は既に `coarse_gradients` を区別する。
   そのフラグが CPU と Vulkan で実際の quad 共有に使われるかを追い、native の
   `Grad` との差を記録する。Gather の CL/B/O と比較付き variant も同じ手順で追う。
