@@ -82,6 +82,16 @@ static bool OrderedGdsStageMatches(const Shader::Virtual::CompileResult& program
     });
 }
 
+static bool HasOrdinaryGdsAccess(const Shader::Virtual::CompileResult& program) {
+    using namespace Shader::Virtual;
+    return std::ranges::any_of(program.code, [](const auto& inst) {
+        if (inst.op != Op::GdsAccess32 && inst.op != Op::GdsAccess64)
+            return false;
+        return inst.op != Op::GdsAccess32 ||
+               !(static_cast<u32>(inst.imm >> 32) & GdsOrderedCount);
+    });
+}
+
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // Draws that export ViewportIndex are routed through virtual graphics before
     // native push data is built.  Native clip-space conversion therefore only
@@ -3417,7 +3427,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // Ordinary and ordered operations do not yet share one cross-stage
     // ownership journal. Ordered-only stages carry one private GDS payload
     // through the Graphics pipeline in its planned stage order.
-    if (ordered_gds_stages != active_gds_stages)
+    if (ordered_gds_stages != active_gds_stages ||
+        (ordered_gds_stages && std::ranges::any_of(gds_stages, [](const auto* program) {
+            return HasOrdinaryGdsAccess(*program);
+        })))
         return false;
     // Each enabled stage must use its own complete participant set. Fragment
     // waves are collected before their synchronized execution begins.
