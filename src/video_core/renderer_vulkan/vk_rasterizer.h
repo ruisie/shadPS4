@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include "common/recursive_lock.h"
 #include "common/sx_lock.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -56,8 +57,9 @@ public:
     void DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 size, u32 max_count,
                       VAddr count_address, u16 vertex_sgpr_offset, u16 instance_sgpr_offset);
 
-    void DispatchDirect();
-    void DispatchIndirect(VAddr address, u32 offset, u32 size);
+    void DispatchDirect(u32 queue_id = 0);
+    void DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue_id = 0);
+    void ResetVirtualGwsQueue(u32 queue_id);
 
     void ScopeMarker(fmt::string_view fmt, fmt::format_args args, auto&& func) {
         if (host_markers_enabled) {
@@ -128,10 +130,11 @@ private:
 
     bool FilterDraw();
     u64 SamplerBorderTableBytes();
-    bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false);
+    bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false,
+                           u32 queue_id = 0);
     bool ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                Shader::Virtual::ResourcePrologue& capture, bool& capture_changed,
-                               u64& dispatch_budget);
+                               u64& dispatch_budget, u32 queue_id);
     struct VirtualIndirectDraw {
         VAddr address;
         VAddr count_address;
@@ -182,14 +185,12 @@ private:
     PipelineCache pipeline_cache;
     std::unique_ptr<VirtualWaveReference> virtual_compute;
     std::unique_ptr<VirtualComputeCache> virtual_compute_code;
-    // Queue-local virtual GWS state. It is committed only after a complete
-    // dispatch and reused only when the logical allocation shape is stable.
-    std::vector<u32> virtual_gws_storage;
-    u32 virtual_gws_groups{};
-    u32 virtual_gws_waves{};
-    u32 virtual_gws_base{};
-    u32 virtual_gws_count{};
-    std::vector<u32> virtual_graphics_gws_state;
+    struct VirtualGwsQueueState {
+        std::vector<u32> persistent_state;
+    };
+    // The ledger outlives a dispatch shape. Graphics uses slot zero for its
+    // ring's draws and dispatches; ASC slots are independent virtual queues.
+    std::array<VirtualGwsQueueState, 64> virtual_gws_queues;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
     const u32 submit_draw_interval;

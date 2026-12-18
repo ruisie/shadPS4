@@ -3460,11 +3460,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     std::vector<u32> graphics_gws_candidate;
     if (tes_gws || vertex_gws || local_gws || hull_gws || geometry_gws || fragment_gws) {
-        if (virtual_graphics_gws_state.empty())
-            virtual_graphics_gws_state.resize(V::GwsPersistentStateWords);
-        if (virtual_graphics_gws_state.size() != V::GwsPersistentStateWords)
+        auto& graphics_queue = virtual_gws_queues[AmdGpu::Liverpool::GfxQueueId];
+        if (graphics_queue.persistent_state.empty())
+            graphics_queue.persistent_state.resize(V::GwsPersistentStateWords);
+        if (graphics_queue.persistent_state.size() != V::GwsPersistentStateWords)
             return false;
-        graphics_gws_candidate = virtual_graphics_gws_state;
+        graphics_gws_candidate = graphics_queue.persistent_state;
     }
     struct OrderedGdsReplay {
         std::vector<V::Gpu::RawBinding> bindings;
@@ -5678,14 +5679,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     scheduler.Finish();
     if (!graphics_gws_candidate.empty())
-        virtual_graphics_gws_state = std::move(graphics_gws_candidate);
+        virtual_gws_queues[AmdGpu::Liverpool::GfxQueueId].persistent_state =
+            std::move(graphics_gws_candidate);
     DebugState.IncDrawCall();
     LOG_DEBUG(Render_Vulkan, "Experimental graphics draw: {} VS waves, {} PS waves, {} samples",
               result.vertex_waves, result.fragment_waves, result.passed);
     return true;
 }
 
-bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected) {
+bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected, u32 queue_id) {
     namespace V = Shader::Virtual;
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
@@ -5903,7 +5905,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
     u64 dispatch_budget = 16384;
     for (u32 retry = 0; retry <= G::MaxRawBuffers * 2 && dispatch_budget; ++retry) {
         bool discovered = false;
-        if (ExecuteVirtualCompute(dimensions, capture, discovered, dispatch_budget))
+        if (ExecuteVirtualCompute(dimensions, capture, discovered, dispatch_budget, queue_id))
             return true;
         if (discovered)
             continue;
@@ -5917,7 +5919,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected)
 
 bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                       Shader::Virtual::ResourcePrologue& capture,
-                                      bool& capture_changed, u64& dispatch_budget) {
+                                      bool& capture_changed, u64& dispatch_budget,
+                                      u32 queue_id) {
     namespace V = Shader::Virtual;
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
@@ -6230,7 +6233,16 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     const u64 gws_offset = bytes;
     std::vector<u32> gws_initial;
     std::vector<u32> committed_gws;
+    std::vector<u32> committed_gws_ledger;
+    VirtualGwsQueueState* gws_queue_state = nullptr;
     if (compiled.uses_gws) {
+        if (queue_id >= virtual_gws_queues.size())
+            return false;
+        gws_queue_state = &virtual_gws_queues[queue_id];
+        if (gws_queue_state->persistent_state.empty())
+            gws_queue_state->persistent_state.resize(V::GwsPersistentStateWords);
+        if (gws_queue_state->persistent_state.size() != V::GwsPersistentStateWords)
+            return false;
         u32 groups = 1;
         for (u32 dimension : dimensions) {
             if (!dimension || dimension > V::GwsMaxGroups / groups)
@@ -6241,20 +6253,10 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!partition)
             return false;
         const u32 waves = G::WaveCount(invocations);
-        const bool reusable = !virtual_gws_storage.empty() &&
-                              virtual_gws_groups == groups && virtual_gws_waves == waves &&
-                              virtual_gws_base == partition->base &&
-                              virtual_gws_count == partition->count;
-        if (!virtual_gws_storage.empty() &&
-            !V::GwsQuiescent(virtual_gws_storage) && !reusable)
+        gws_initial = V::MakeGwsStorage(groups, waves, *partition);
+        if (gws_initial.empty() ||
+            !V::ImportGwsPersistentState(gws_queue_state->persistent_state, gws_initial))
             return false;
-        if (reusable) {
-            if (!V::GwsQuiescent(virtual_gws_storage))
-                return false;
-            gws_initial = virtual_gws_storage;
-        } else {
-            gws_initial = V::MakeGwsStorage(groups, waves, *partition);
-        }
         const u64 gws_bytes = u64{gws_initial.size()} * sizeof(u32);
         if (gws_initial.empty() || bytes > max_buffer_bytes || gws_bytes > max_buffer_bytes - bytes)
             return false;
@@ -6692,6 +6694,9 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!V::GwsQuiescent({sync, gws_initial.size()}))
             return false;
         committed_gws.assign(sync, sync + gws_initial.size());
+        committed_gws_ledger = gws_queue_state->persistent_state;
+        if (!V::ExportGwsPersistentState(committed_gws, committed_gws_ledger))
+            return false;
     }
     for (std::size_t i = 0; i < capture.memory.size(); ++i) {
         const auto& memory = capture.memory[i];
@@ -6757,30 +6762,26 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         image.InvalidateSubrects();
     }
     if (compiled.uses_gws) {
-        virtual_gws_storage = std::move(committed_gws);
-        virtual_gws_groups = gws_initial[0];
-        virtual_gws_waves = gws_initial[1];
-        virtual_gws_base = gws_initial[4];
-        virtual_gws_count = gws_initial[2];
+        gws_queue_state->persistent_state = std::move(committed_gws_ledger);
     }
     DebugState.IncDispatch();
     LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", virtual_compute_code->hash);
     return true;
 }
 
-void Rasterizer::DispatchDirect() {
+void Rasterizer::DispatchDirect(u32 queue_id) {
     RENDERER_TRACE;
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
-    if (TryVirtualCompute()) {
+    if (TryVirtualCompute(0, false, queue_id)) {
         return;
     }
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
-        TryVirtualCompute(0, true);
+        TryVirtualCompute(0, true, queue_id);
         return;
     }
 
@@ -6793,7 +6794,7 @@ void Rasterizer::DispatchDirect() {
         // A compiled native shader is not sufficient when its descriptors
         // cannot be bound.  Retry through the virtual Wave64 executor before
         // abandoning the dispatch.
-        TryVirtualCompute(0, true);
+        TryVirtualCompute(0, true, queue_id);
         return;
     }
 
@@ -6812,7 +6813,7 @@ void Rasterizer::DispatchDirect() {
     ResetBindings(true);
 }
 
-void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue_id) {
     RENDERER_TRACE;
 
     FlushPeriodically();
@@ -6826,23 +6827,23 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     const VAddr indirect_address = address + offset;
     if (MappedSize(indirect_address, size) < size) {
-        TryVirtualCompute(indirect_address, true);
+        TryVirtualCompute(indirect_address, true, queue_id);
         return;
     }
-    if (TryVirtualCompute(indirect_address)) {
+    if (TryVirtualCompute(indirect_address, false, queue_id)) {
         return;
     }
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
-        TryVirtualCompute(indirect_address, true);
+        TryVirtualCompute(indirect_address, true, queue_id);
         return;
     }
 
     if (!BindResources(pipeline)) {
         // The indirect argument contract is already validated above, so let
         // the virtual executor handle a native descriptor rejection.
-        TryVirtualCompute(indirect_address, true);
+        TryVirtualCompute(indirect_address, true, queue_id);
         return;
     }
 
@@ -6863,6 +6864,11 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+}
+
+void Rasterizer::ResetVirtualGwsQueue(u32 queue_id) {
+    if (queue_id < virtual_gws_queues.size())
+        virtual_gws_queues[queue_id].persistent_state.clear();
 }
 
 void Rasterizer::FlushPeriodically() {

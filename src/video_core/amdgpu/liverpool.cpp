@@ -653,7 +653,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker("gfx:{}:DispatchDirect", fmt::make_format_args(cmd_address),
-                                        [&] { rasterizer->DispatchDirect(); });
+                                        [&] { rasterizer->DispatchDirect(GfxQueueId); });
                 break;
             }
             case PM4ItOpcode::DispatchIndirect: {
@@ -672,7 +672,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DispatchIndirect", fmt::make_format_args(cmd_address),
-                    [&] { rasterizer->DispatchIndirect(indirect_args_addr, offset, size); });
+                    [&] { rasterizer->DispatchIndirect(indirect_args_addr, offset, size,
+                                                       GfxQueueId); });
                 break;
             }
             case PM4ItOpcode::NumInstances: {
@@ -1139,7 +1140,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
+                rasterizer->DispatchIndirect(it->indirect_addr, 0, size, vqid + 1);
                 break;
             }
             auto& cs_program = GetCsRegs();
@@ -1157,7 +1158,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto cmd_address = reinterpret_cast<const void*>(header);
             rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect",
                                     fmt::make_format_args(vqid, cmd_address),
-                                    [&] { rasterizer->DispatchDirect(); });
+                                    [&] { rasterizer->DispatchDirect(vqid + 1); });
             break;
         }
         case PM4ItOpcode::DispatchIndirect: {
@@ -1176,7 +1177,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto cmd_address = reinterpret_cast<const void*>(header);
             rasterizer->ScopeMarker("asc[{}]:{}:DispatchIndirect",
                                     fmt::make_format_args(vqid, cmd_address),
-                                    [&] { rasterizer->DispatchIndirect(ib_address, 0, size); });
+                                    [&] { rasterizer->DispatchIndirect(ib_address, 0, size,
+                                                                       vqid + 1); });
             break;
         }
         case PM4ItOpcode::WriteData: {
@@ -1325,6 +1327,11 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
     ++num_submits;
     submit_cv.notify_one();
+}
+
+void Liverpool::ResetVirtualGwsQueue(u32 queue_id) {
+    if (rasterizer)
+        rasterizer->ResetVirtualGwsQueue(queue_id);
 }
 
 } // namespace AmdGpu
