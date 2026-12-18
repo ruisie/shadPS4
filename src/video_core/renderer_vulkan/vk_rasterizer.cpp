@@ -3378,7 +3378,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         !R::ReplayShaderAdmissible(fs.code, true, exports, true,
                                    fragment_lds ? R::LocalMemoryAccess::LanePrivate
                                                 : R::LocalMemoryAccess::None,
-                                   false, false, true)) {
+                                   false, false, true, fs.uses_gws)) {
         return false;
     }
     const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
@@ -3390,16 +3390,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         })) {
         return false;
     }
-    // The first normal Graphics GWS profile is a single, non-tessellated
-    // vertex or geometry stage with an explicit participant list. Fragment
-    // and tessellation stages need their own producer/consumer and raster-
-    // order contracts; do not accidentally execute those independently.
+    // Each enabled stage must use its own complete participant set. Fragment
+    // waves are collected before their synchronized execution begins.
     const bool vertex_gws = vs.uses_gws;
     const bool geometry_gws = geometry && gs.uses_gws;
+    const bool fragment_gws = fs.uses_gws;
     if (std::ranges::any_of(gds_stages, [&](const auto* p) {
-            return p->uses_gws && p != &vs && p != &gs;
-        }) || (vertex_gws && (tessellated || geometry || indirect_batch || vs.uses_gds)) ||
-        (geometry_gws && (tessellated || indirect || indirect_batch || gs.uses_gds))) {
+            return p->uses_gws && p != &vs && p != &gs && p != &fs;
+        }) || (vertex_gws && (tessellated || geometry || indirect_batch || vs.uses_gds ||
+                             fragment_gws)) ||
+        (geometry_gws && (tessellated || indirect || indirect_batch || gs.uses_gds ||
+                          fragment_gws)) ||
+        (fragment_gws && (indirect_batch || fs.uses_gds))) {
         return false;
     }
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
@@ -3560,6 +3562,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                                 barycentrics, *sprite_inputs))
             return false;
     }
+    std::optional<R::SynchronizedStageContract> fragment_contract;
     R::FragmentStage fragment{
         fs.code,
         std::span{regs.ps_program.user_data}.first(regs.ps_program.settings.num_user_regs),
@@ -3572,6 +3575,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         fragment_lds_bytes,
         sprite_inputs,
         nullptr};
+    if (fragment_gws) {
+        const auto partition = ExperimentalGwsPartition();
+        if (!partition || fragment_lds_bytes)
+            return false;
+        fragment_contract.emplace(*partition, std::span<const u32>{}, std::span<u32>{},
+                                  std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
+                                  256, nullptr, true);
+        fragment.synchronized = &*fragment_contract;
+    }
 
     auto& pool = runtime.GetStagingPool();
     const auto host_read = [&](vk::PipelineStageFlags2 stage = vk::PipelineStageFlagBits2::eCopy,
@@ -4613,8 +4625,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             vertex.synchronized = &*vertex_contract;
         }
     }
-    fragment.resources =
-        fragment_buffers.View(writes_resources(fs));
+    fragment.resources = fragment_buffers.View(writes_resources(fs));
+    if (fragment.synchronized)
+        fragment.resources = fragment.resources.ForSynchronizedReplay();
     R::GeometryStage geometry_stage{};
     if (geometry) {
         const auto user =

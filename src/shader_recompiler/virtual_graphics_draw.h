@@ -2976,9 +2976,10 @@ struct SynchronizedStageContract {
     // Optional renderer-owned allocation domain. An omitted allocator
     // retains the isolated, dispatch-private experimental allocation.
     Virtual::GwsPartitionAllocator* allocator{};
+    bool deferred_participants{};
 
     bool Valid(ReadOnlyBufferSet resources) const {
-        return partition.Valid() && quantum && !wave_lanes.empty() &&
+        return partition.Valid() && quantum && (deferred_participants || !wave_lanes.empty()) &&
                wave_lanes.size() <= Virtual::GwsMaxGroups &&
                gds.size() <= Virtual::MaxGdsWords &&
                (gds.empty() || resources.storage.empty() || !DrawHostOverlap(gds, resources.storage)) &&
@@ -2987,10 +2988,13 @@ struct SynchronizedStageContract {
     }
 
     bool Matches(std::span<const WorkgroupState> groups) const {
-        if (groups.size() != wave_lanes.size())
+        if (groups.size() > Virtual::GwsMaxGroups ||
+            (!deferred_participants && groups.size() != wave_lanes.size()))
             return false;
         for (std::size_t i = 0; i < groups.size(); ++i)
-            if (!wave_lanes[i] || groups[i].InvocationCount() != wave_lanes[i] ||
+            if (!groups[i].InvocationCount() || groups[i].InvocationCount() > Virtual::Width ||
+                (!deferred_participants &&
+                 (!wave_lanes[i] || groups[i].InvocationCount() != wave_lanes[i])) ||
                 groups[i].HasLanePrivateLds())
                 return false;
         return true;
@@ -3537,7 +3541,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         std::min(static_cast<int>(right_edge), raster.scissor.right),
         std::min(static_cast<int>(bottom_edge), raster.scissor.bottom)};
     if (scissor.left >= scissor.right || scissor.top >= scissor.bottom)
-        return fs.synchronized ? DrawResult{DrawStatus::InvalidInput} : DrawResult{};
+        return fs.synchronized && !fs.synchronized->deferred_participants
+                   ? DrawResult{DrawStatus::InvalidInput}
+                   : DrawResult{};
     DrawResult result;
     struct DeferredFragment {
         Fragment::FragmentWave wave;
@@ -3790,8 +3796,11 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         for (std::size_t j = 0; j < states.size(); ++j) {
                             const auto& wave = waves.waves[first + j];
                             const auto index = participants.size();
-                            if (index >= fs.synchronized->wave_lanes.size() ||
-                                fs.synchronized->wave_lanes[index] != states[j].InvocationCount())
+                            if (index >= Virtual::GwsMaxGroups ||
+                                (!fs.synchronized->deferred_participants &&
+                                 (index >= fs.synchronized->wave_lanes.size() ||
+                                  fs.synchronized->wave_lanes[index] !=
+                                      states[j].InvocationCount())))
                                 return {DrawStatus::InvalidInput};
                             const auto words = Gpu::GroupWords(states[j].InvocationCount(), 0);
                             retained_bytes += std::uint64_t{words} * sizeof(Word) +
@@ -3823,6 +3832,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         }
     }
     if (fs.synchronized) {
+        if (participants.empty())
+            return result;
         if (!fs.synchronized->Matches(participants))
             return {DrawStatus::InvalidInput};
         auto batch = ExecuteCertifiedStage(*fs.synchronized, participants, fs.code,
