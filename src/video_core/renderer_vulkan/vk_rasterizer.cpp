@@ -3414,9 +3414,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto active_gds_stages = std::ranges::count_if(gds_stages, [](const auto* p) {
         return p->uses_gds;
     });
-    // Cross-stage GDS state is still stage-local. Admit the ordered profile
-    // only when one stage owns all GDS accesses in the draw.
-    if (ordered_gds_stages && (ordered_gds_stages != 1 || active_gds_stages != 1))
+    // Ordinary and ordered operations do not yet share one cross-stage
+    // ownership journal. Ordered-only stages carry one private GDS payload
+    // through the Graphics pipeline in its planned stage order.
+    if (ordered_gds_stages != active_gds_stages)
         return false;
     // Each enabled stage must use its own complete participant set. Fragment
     // waves are collected before their synchronized execution begins.
@@ -3452,16 +3453,27 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         graphics_gws_candidate = virtual_graphics_gws_state;
     }
-    std::vector<V::Gpu::RawBinding> ordered_gds_replay_bindings;
-    std::vector<u32> ordered_gds_replay_storage, ordered_gds_words;
+    struct OrderedGdsReplay {
+        std::vector<V::Gpu::RawBinding> bindings;
+        std::vector<u32> storage;
+    };
+    std::vector<OrderedGdsReplay> ordered_gds_replays;
+    std::vector<u32> ordered_gds_words;
     const auto prepare_ordered_gds = [&](R::ReadOnlyBufferSet& resources) {
-        if (!ordered_gds_replay_bindings.empty() || !ordered_gds_words.empty())
-            return false;
+        ordered_gds_replays.emplace_back();
+        auto& replay_storage = ordered_gds_replays.back();
+        std::vector<u32> stage_gds;
         R::ReadOnlyBufferSet replay;
-        if (!resources.ForOrderedGdsReplay(ordered_gds_replay_bindings,
-                                           ordered_gds_replay_storage,
-                                           ordered_gds_words, replay))
+        if (!resources.ForOrderedGdsReplay(replay_storage.bindings, replay_storage.storage,
+                                           stage_gds, replay) || stage_gds.empty() ||
+            (!ordered_gds_words.empty() &&
+             (stage_gds.size() != ordered_gds_words.size() ||
+              !std::ranges::equal(stage_gds, ordered_gds_words)))) {
+            ordered_gds_replays.pop_back();
             return false;
+        }
+        if (ordered_gds_words.empty())
+            ordered_gds_words = std::move(stage_gds);
         resources = replay;
         return true;
     };
@@ -4891,7 +4903,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     return false;
                 for (auto& patch : patch_work)
                     patch.local.resources = replay;
-            } else if (hull_ordered_gds) {
+            }
+            if (hull_ordered_gds) {
                 auto replay = patch_work.front().hull.resources;
                 if (!prepare_ordered_gds(replay))
                     return false;
@@ -4923,7 +4936,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             hull_contract->ordered_gds = hull_ordered_gds;
             if (local_ordered_gds)
                 local_contract->gds = std::span<u32>{ordered_gds_words};
-            else if (hull_ordered_gds)
+            if (hull_ordered_gds)
                 hull_contract->gds = std::span<u32>{ordered_gds_words};
             if (local_gws || hull_gws) {
                 bind_persistent_gws(*local_contract);
