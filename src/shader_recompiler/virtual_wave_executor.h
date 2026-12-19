@@ -63,6 +63,9 @@ struct WaveState {
     std::uint16_t float_mode_override{};
     Word sleep_ticks{};
     Word priority{};
+    // Fragment replay may carry helper lanes for quad operations while only
+    // exported lanes are eligible to affect wave synchronization.
+    bool gws_export_mask{};
     std::size_t pc{};
     bool halted{};
     std::array<Word, ScalarRegisters> sgpr{};

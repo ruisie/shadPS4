@@ -33,7 +33,7 @@ inline constexpr Word GwsHeaderWords = 5;
 inline constexpr Word GwsScopedGdsWords = 16384;
 inline constexpr Word GwsScopeBitWords = GwsScopedGdsWords / 32;
 inline constexpr Word GwsResourceWords = 6;
-inline constexpr Word GwsWaitWords = 4;
+inline constexpr Word GwsWaitWords = 6;
 inline constexpr Word GwsResourceBase = GwsHeaderWords;
 inline constexpr Word GwsWaitBase = GwsResourceBase + GwsMaxResources * GwsResourceWords;
 
@@ -213,7 +213,8 @@ struct GwsStep {
 
 // Memory layout is shared by the scalar CPU oracle and the Vulkan VM:
 // resource = {mode, counter, barrier epoch or semaphore producer, outstanding, head, tail}
-// waiter = {kind, resource, epoch-or-ticket, guest instruction index}.
+// waiter = {kind, resource, epoch-or-ticket, guest instruction index,
+//           eligible mask low, eligible mask high}.
 // A drained barrier arrival carries its certificate in the waiter kind.
 // Merely finishing a GWS operation does not order GDS accesses of waves
 // that did not participate. We recognize a full-dispatch rendezvous only
@@ -393,15 +394,25 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
                                   GwsWaitWords);
     const auto wait_mode = static_cast<GwsWaitMode>(waiter[0]);
     if (wait_mode > GwsWaitMode::DrainedBarrier ||
-        (wait_mode != GwsWaitMode::None && waiter[3] != state.pc))
+        (wait_mode != GwsWaitMode::None && waiter[3] != state.pc) ||
+        (wait_mode == GwsWaitMode::None &&
+         std::ranges::any_of(waiter.subspan(1), [](Word value) { return value != 0; })))
         return {};
     if (!state.exec) {
         if (wait_mode != GwsWaitMode::None)
             return {};
         return {Status::Advanced, true};
     }
-    // Helper lanes and unknown allocation state are not certified.
-    if (!state.m0_defined || (state.exec & ~state.export_lanes))
+    const Mask eligible = state.gws_export_mask ? state.exec & state.export_lanes : state.exec;
+    // Non-fragment callers retain the prior fail-closed helper-lane rule.
+    if (!state.gws_export_mask && (state.exec & ~state.export_lanes))
+        return {Status::UndefinedInput, false};
+    if (!eligible)
+        return wait_mode == GwsWaitMode::None ? GwsStep{Status::Advanced, true} : GwsStep{};
+    if (!state.m0_defined ||
+        (wait_mode != GwsWaitMode::None &&
+         (waiter[4] != static_cast<Word>(eligible) ||
+          waiter[5] != static_cast<Word>(eligible >> 32))))
         return {Status::UndefinedInput, false};
     const Word relative = GwsRelativeResource(state.m0, Word(inst.imm & 63u));
     if (relative >= storage[2])
@@ -460,7 +471,7 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
     }
     Word value = 0;
     if (GwsHasValue(fn)) {
-        const auto lane = static_cast<Word>(std::countr_zero(state.exec));
+        const auto lane = static_cast<Word>(std::countr_zero(eligible));
         if (!(state.vector_defined[inst.a] & LaneBit(lane)))
             return {Status::UndefinedInput, false};
         value = state.vgpr[inst.a][lane];
@@ -504,6 +515,8 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         waiter[1] = rid;
         waiter[2] = epoch;
         waiter[3] = static_cast<Word>(state.pc);
+        waiter[4] = static_cast<Word>(eligible);
+        waiter[5] = static_cast<Word>(eligible >> 32);
         return block();
     }
     if (mode != GwsResourceMode::Neutral && mode != GwsResourceMode::Semaphore)
@@ -538,6 +551,8 @@ inline GwsStep ExecuteGws(std::span<Word> storage, Word group, Word wave,
         waiter[1] = rid;
         waiter[2] = tail++;
         waiter[3] = static_cast<Word>(state.pc);
+        waiter[4] = static_cast<Word>(eligible);
+        waiter[5] = static_cast<Word>(eligible >> 32);
         ++outstanding;
         return block();
     default:

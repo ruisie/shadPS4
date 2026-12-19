@@ -400,6 +400,7 @@ inline std::optional<WorkgroupState> PrepareFragmentState(
     auto& state = result.Waves()[0];
     state.exec = wave.coverage;
     state.export_lanes = wave.coverage;
+    state.gws_export_mask = true;
     for (Word reg = 0; reg < user_data.size(); ++reg) {
         state.SetScalar(reg, user_data[reg]);
     }

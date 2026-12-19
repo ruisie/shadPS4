@@ -947,6 +947,18 @@ This section records the code and admission boundaries; it does not claim
 physical Wave64 scheduling, GWS register semantics, or guest topology
 equivalence.
 
+## Fragment GWS eligibility mask (virtual wave ABI 184)
+
+- Fragment replay marks its wave state for the FS-only GWS rule. CPU and Vulkan
+  reference execution select synchronization effects from `EXEC & export_lanes`;
+  other stages retain the existing helper-lane rejection and Compute behavior.
+- GWS wait records now carry the eligible 64-bit lane mask alongside mode,
+  resource, generation/ticket, and PC. A resumed wait with a changed mask is
+  rejected; empty eligible masks retire without changing GWS state. The serialized
+  ABI and kernel version advance together.
+- This implements the declared compatibility model. No build, SPIR-V validation,
+  CPU/Vulkan differential run, physical PS4 check, or game run was performed.
+
 ## Unequal depth-anchor staging candidate (`2e76fd25`)
 
 - The virtual Graphics draw now keeps logical raster coverage at the AA coverage count while

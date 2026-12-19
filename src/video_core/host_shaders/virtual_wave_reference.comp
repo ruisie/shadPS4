@@ -84,7 +84,7 @@ const uint GWS_RESOURCE_BASE = 5u;
 const uint GWS_SCOPE_BIT_WORDS = 512u;
 const uint GWS_RESOURCE_WORDS = 6u;
 const uint GWS_WAIT_BASE = GWS_RESOURCE_BASE + 64u * GWS_RESOURCE_WORDS;
-const uint GWS_WAIT_WORDS = 4u;
+const uint GWS_WAIT_WORDS = 6u;
 const uint GWS_DRAINS_GDS = 1u << 9u;
 const uint GDS_STORE = 1u << 16u;
 const uint GDS_ATOMIC = 1u << 17u;
@@ -184,9 +184,9 @@ const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
 const uint EXPORT_LANES = 34575u, EXPORT_VALID = 34577u;
 const uint MEMTIME = 34579u, MEMTIME_DEFINED = 34581u, VSKIP = 34582u, KILLED = 34583u;
 const uint CSP = 34584u, FLOAT_MODE_OVERRIDE = 34585u, SLEEP_TICKS = 34586u,
-           PRIORITY = 34587u;
+           PRIORITY = 34587u, GWS_EXPORT_MASK = 34588u;
 const uint EXPORT_DONE_BIT = 1u, EXPORT_VALID_MASK_BIT = 2u;
-const uint WAVE_WORDS = 34588u;
+const uint WAVE_WORDS = 34589u;
 const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
@@ -5537,14 +5537,28 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         ((params.gds_group - 1u) * waves + w) * GWS_WAIT_WORDS;
     uint wait_mode = words[waiter];
     uint pc = words[base + PC];
-    if (wait_mode > 3u || (wait_mode != 0u && words[waiter + 3u] != pc)) return INVALID;
+    if (wait_mode > 3u || (wait_mode != 0u && words[waiter + 3u] != pc) ||
+        (wait_mode == 0u && (words[waiter + 1u] | words[waiter + 2u] |
+                             words[waiter + 3u] | words[waiter + 4u] |
+                             words[waiter + 5u]) != 0u)) return INVALID;
     if (empty_mask(mask)) {
         if (wait_mode != 0u) return INVALID;
         retired = true;
         return ADVANCED;
     }
+    bool use_export_mask = words[base + GWS_EXPORT_MASK] != 0u;
+    if (words[base + GWS_EXPORT_MASK] > 1u ||
+        (!use_export_mask && !empty_mask(mask & ~get_mask(base + EXPORT_LANES))))
+        return UNDEFINED_INPUT;
+    uvec2 eligible = use_export_mask ? mask & get_mask(base + EXPORT_LANES) : mask;
+    if (empty_mask(eligible)) {
+        if (wait_mode != 0u) return INVALID;
+        retired = true;
+        return ADVANCED;
+    }
     if (words[base + M0_DEFINED] == 0u ||
-        !empty_mask(mask & ~get_mask(base + EXPORT_LANES)))
+        (wait_mode != 0u &&
+         (words[waiter + 4u] != eligible.x || words[waiter + 5u] != eligible.y)))
         return UNDEFINED_INPUT;
     uint relative = ((words[base + M0] >> 16u) + (imm.x & 63u)) & 63u;
     if (relative >= resources) return MEMORY_FAULT;
@@ -5588,7 +5602,8 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
     }
     uint value = 0u;
     if (has_value) {
-        uint lane = mask.x != 0u ? uint(findLSB(mask.x)) : 32u + uint(findLSB(mask.y));
+        uint lane = eligible.x != 0u ? uint(findLSB(eligible.x)) :
+                                      32u + uint(findLSB(eligible.y));
         uvec2 first_lane = uvec2(0u);
         first_lane[lane >> 5u] = 1u << (lane & 31u);
         if (!defined_mask(base, a, first_lane)) return UNDEFINED_INPUT;
@@ -5638,6 +5653,8 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
         words[waiter + 1u] = rid;
         words[waiter + 2u] = epoch;
         words[waiter + 3u] = pc;
+        words[waiter + 4u] = eligible.x;
+        words[waiter + 5u] = eligible.y;
         return ADVANCED;
     }
     if (mode != 1u && mode != 2u) return BARRIER_MISMATCH;
@@ -5663,6 +5680,8 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
             words[waiter + 1u] = rid;
             words[waiter + 2u] = tail;
             words[waiter + 3u] = pc;
+            words[waiter + 4u] = eligible.x;
+            words[waiter + 5u] = eligible.y;
             words[resource_at + 5u] = tail + 1u;
             words[resource_at + 3u] = outstanding + 1u;
             return ADVANCED;
@@ -8286,7 +8305,7 @@ void main() {
     for (uint slot = 0u; slot < ORDERED_COUNTER_SLOTS; ++slot)
         ordered_cursors_valid = ordered_cursors_valid &&
             words[group_base + ORDERED_COUNTER_HEADER + slot] < wave_count;
-    if (params.version != 183u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 184u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||
