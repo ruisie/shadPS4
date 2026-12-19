@@ -335,23 +335,30 @@ enum class DivisionFunction : Word { Scale, Fmas, Fixup };
 struct DivisionScaleResult { Word value; bool flag; };
 constexpr bool Normal(Word x) { return (x & Infinity) != 0 && Finite(x); }
 constexpr int Exponent(Word x) { return int((x >> 23) & 255u); }
+constexpr Word FlushOutput(Word value, Word mode);
 constexpr std::optional<Word> DivisionScaleInput(Word input, int amount, Word mode) {
-    if (!Normal(input))
+    input = FlushInput(input, mode);
+    if (!Finite(input))
         return std::nullopt;
+    if (!(input & ~Sign))
+        return input;
     const auto normalized = Normalize(input);
     const Word result = RoundPack(input & Sign, normalized.exp + amount,
                                   normalized.sig << 3, mode);
-    // The source-derived candidate does not yet cover the DIV_SCALE
-    // denormal/overflow cases. Keep those inputs on the virtual rejection path.
-    return Normal(result) ? std::optional<Word>{result} : std::nullopt;
+    return result;
 }
 constexpr std::optional<DivisionScaleResult> DivisionScale(Word input, Word denominator,
                                                             Word numerator, Word mode) {
-    // The exponent branches mirror public GCN reference semantics. PS4-specific
-    // denormal and exception behavior is not asserted by this finite profile.
-    if (!Normal(input) || !Normal(denominator) || !Normal(numerator))
-        return std::nullopt;
-    const int d = Exponent(denominator), n = Exponent(numerator), delta = n - d;
+    input = FlushInput(input, mode);
+    denominator = FlushInput(denominator, mode);
+    numerator = FlushInput(numerator, mode);
+    if (!Finite(input))
+        return DivisionScaleResult{IsNan(input) ? QuietNan(input) : input, false};
+    if (!Finite(denominator) || !Finite(numerator) || !(denominator & ~Sign) ||
+        !(numerator & ~Sign))
+        return DivisionScaleResult{input, false};
+    // Normalize first so subnormal operands use their effective exponent.
+    const int d = Normalize(denominator).exp, n = Normalize(numerator).exp, delta = n - d;
     int scale = 0;
     if (delta >= 96) {
         scale = input == denominator ? 64 : 0;
@@ -369,34 +376,35 @@ constexpr std::optional<DivisionScaleResult> DivisionScale(Word input, Word deno
             return std::nullopt;
         value = *scaled;
     }
-    return DivisionScaleResult{value, delta >= 96 || delta <= -96};
+    return DivisionScaleResult{value, scale != 0};
 }
-constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Word numerator) {
+constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Word numerator,
+                                             Word mode) {
+    quotient = FlushInput(quotient, mode);
+    denominator = FlushInput(denominator, mode);
+    numerator = FlushInput(numerator, mode);
     const Word sign = (denominator ^ numerator) & Sign;
     // FIXUP selects and quiets an input NaN before considering the ordinary
     // zero/infinity cases. Preserve that source payload instead of relying on
     // a host exception result.
     if (IsNan(denominator))
-        return QuietNan(denominator);
+        return FlushOutput(QuietNan(denominator), mode);
     if (IsNan(numerator))
-        return QuietNan(numerator);
-    const Word d = denominator & ~Sign, n = numerator & ~Sign, q = quotient & ~Sign;
+        return FlushOutput(QuietNan(numerator), mode);
+    const Word d = denominator & ~Sign, n = numerator & ~Sign;
     if ((!d && !n) || (d == Infinity && n == Infinity))
         return 0xffc00000u;
-    if (IsNan(quotient))
-        return QuietNan(quotient);
-    // For finite normal operands the preceding DIV_FMAS result already
-    // carries the selected precision/rounding result. FIXUP supplies the
-    // quotient sign; do not discard valid underflowed or overflowed results
-    // merely because their exponent is outside the normal range.
-    if (Normal(denominator) && Normal(numerator))
-        return (quotient & ~Sign) | sign;
-    if (d > Infinity || n > Infinity || q > Infinity ||
-        (d && d < 0x00800000u) || (n && n < 0x00800000u))
-        return std::nullopt;
-    if (!d || n == Infinity) return sign | Infinity;
-    if (d == Infinity || !n) return sign;
-    return std::nullopt;
+    if (!d || n == Infinity)
+        return sign | Infinity;
+    if (d == Infinity || !n)
+        return sign;
+    // For finite nonzero operands DIV_FMAS supplies the rounded magnitude,
+    // including subnormal inputs. If that candidate is NaN, repair it with
+    // the same integer-only divider used by the virtual arithmetic profile.
+    const Word magnitude = IsNan(quotient)
+                               ? Divide(numerator, denominator, mode)
+                               : (quotient & ~Sign);
+    return FlushOutput(magnitude | sign, mode);
 }
 
 constexpr Word RoundIntegral(Function f, Word value) {

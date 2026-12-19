@@ -1868,7 +1868,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 values[lane]=result->value;
                 if(result->flag) predicate|=LaneBit(lane);
             } else if (fn == Fn::Fixup) {
-                const auto result=Float32::DivisionFixup(a,b,z);
+                const auto result=Float32::DivisionFixup(a,b,z,mode);
                 if (!result) return Status::UndefinedInput;
                 values[lane]=*result;
             } else {
@@ -2646,7 +2646,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 continue;
             }
             if (division && fn == Fn::Fixup) {
-                const auto result = Float64::DivisionFixup(x, y, z);
+                const auto result = Float64::DivisionFixup(x, y, z, mode);
                 if (!result)
                     return Status::UndefinedInput;
                 values[lane] = *result;

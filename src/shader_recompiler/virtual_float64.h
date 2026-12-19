@@ -46,6 +46,9 @@ constexpr bool IsSubnormal(Bits x) { return !(x & Infinity) && !IsZero(x); }
 constexpr Bits Flush(Bits x,Word mode) {
     return !(mode&4u) && !(x&Infinity) ? x&Sign : x;
 }
+constexpr Bits FlushOutput(Bits value, Word mode) {
+    return !(mode & 8u) && !(value & Infinity) ? value & Sign : value;
+}
 constexpr Bits Jam(Bits x,unsigned n) {
     if(!n) return x;
     if(n>=64) return Bits{x!=0};
@@ -495,9 +498,19 @@ struct DivisionScaleResult {
 
 constexpr std::optional<DivisionScaleResult> DivisionScale(Bits input, Bits denominator,
                                                             Bits numerator, Word mode) {
-    if (!Normal(input) || !Normal(denominator) || !Normal(numerator))
-        return std::nullopt;
-    const int d = Exponent(denominator), n = Exponent(numerator), delta = n - d;
+    input = Flush(input, mode);
+    denominator = Flush(denominator, mode);
+    numerator = Flush(numerator, mode);
+    if (!Finite(input))
+        return DivisionScaleResult{IsNaN(input) ? QuietNaN(input) : input, false};
+    if (!Finite(denominator) || !Finite(numerator) || IsZero(denominator) ||
+        IsZero(numerator))
+        return DivisionScaleResult{input, false};
+    Bits denominator_significand, numerator_significand;
+    int d, n;
+    Normalize(denominator, denominator_significand, d);
+    Normalize(numerator, numerator_significand, n);
+    const int delta = n - d;
     int scale = 0;
     if (delta >= 768) {
         scale = input == denominator ? 128 : 0;
@@ -511,41 +524,36 @@ constexpr std::optional<DivisionScaleResult> DivisionScale(Bits input, Bits deno
     Bits value = input;
     if (scale) {
         value = Scale(input, Word(scale), mode);
-        if (!Normal(value))
-            return std::nullopt;
     }
-    return DivisionScaleResult{value, delta >= 768 || delta <= -768};
+    return DivisionScaleResult{value, scale != 0};
 }
 
-constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bits numerator) {
+constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bits numerator,
+                                             Word mode) {
+    quotient = Flush(quotient, mode);
+    denominator = Flush(denominator, mode);
+    numerator = Flush(numerator, mode);
     const Bits sign = (denominator ^ numerator) & Sign;
     // Preserve the selected guest NaN payload and only set its quiet bit.
     // Host floating-point exception results are not a stable substitute.
     if (IsNaN(denominator))
-        return QuietNaN(denominator);
+        return FlushOutput(QuietNaN(denominator), mode);
     if (IsNaN(numerator))
-        return QuietNaN(numerator);
+        return FlushOutput(QuietNaN(numerator), mode);
     const bool dz = IsZero(denominator), nz = IsZero(numerator);
     const bool di = IsInfinity(denominator), ni = IsInfinity(numerator);
     if ((dz && nz) || (di && ni))
         return 0xfff8000000000000ull;
-    if (IsNaN(quotient))
-        return QuietNaN(quotient);
-    // DIV_FMAS provides the rounded magnitude for finite normal operands.
-    // FIXUP restores the quotient sign for normal, subnormal, zero, and
-    // overflow results alike; the denormal input cases below remain gated
-    // because their MODE-dependent treatment is not established here.
-    if (Normal(denominator) && Normal(numerator))
-        return (quotient & ~Sign) | sign;
-    // Denormals still require the documented scaling path, which stays
-    // rejected until its guest denorm-mode behavior is measured.
-    if ((Exponent(denominator) == 0 && !dz) || (Exponent(numerator) == 0 && !nz))
-        return std::nullopt;
     if (dz || ni)
         return sign | Infinity;
     if (di || nz)
         return sign;
-    return std::nullopt;
+    // DIV_FMAS supplies the rounded magnitude for finite nonzero operands,
+    // including subnormals retained by MODE. Repair a NaN candidate with the
+    // integer-only divider so every defined finite ratio has a result.
+    const Bits magnitude = IsNaN(quotient) ? Divide(numerator, denominator, mode)
+                                            : quotient & ~Sign;
+    return FlushOutput(magnitude | sign, mode);
 }
 constexpr bool FmaAdmissible(Bits a, Bits b, Bits c, Word mode) {
     a = Flush(a, mode);
