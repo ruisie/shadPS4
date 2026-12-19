@@ -545,6 +545,11 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_RNDNE_F32:return F::RoundEvenF32;
     case Opcode::V_MIN_F32:return F::MinF32;
     case Opcode::V_MAX_F32:return F::MaxF32;
+    case Opcode::V_MUL_LEGACY_F32:return F::LegacyMulF32;
+    case Opcode::V_MIN_LEGACY_F32:return F::LegacyMinF32;
+    case Opcode::V_MAX_LEGACY_F32:return F::LegacyMaxF32;
+    case Opcode::V_FREXP_EXP_I32_F32:return F::FrexpExponentF32;
+    case Opcode::V_FREXP_MANT_F32:return F::FrexpMantissaF32;
     default:return std::nullopt;
     }
 }
@@ -862,12 +867,6 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto output = floating && !conversion && !half_conversion
                                     ? TakeFloatOutputModifier(z)
                                                         : std::optional<Word>{0};
-            if (!output || !Plain(z) ||
-                ((!floating || conversion || half_conversion) &&
-                 (z.output_modifier.clamp || z.output_modifier.multiplier != 0.f)))
-                return bad();
-            if (!ModifierOutputValid(*fn, *output))
-                return bad();
             const auto clear=[](Gcn::InstOperand& src){
                 src.sdwa=false;
                 src.sdwa_sel=Gcn::SdwaSelector::Invalid;
@@ -875,6 +874,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 src.input_modifier.sext=false;
             };
             clear(x);clear(y);clear(z);
+            if (!output || !Plain(z) ||
+                ((!floating || conversion || half_conversion) &&
+                 (z.output_modifier.clamp || z.output_modifier.multiplier != 0.f)))
+                return bad();
+            if (!ModifierOutputValid(*fn, *output) || !ModifierInputValid(*fn, mod0, mod1))
+                return bad();
             const auto lhs=EncodeOperand(x,true);
             const auto rhs=unary?std::optional{EncodedOperand{OperandKind::Immediate,0}}:
                                  EncodeOperand(y,true);
@@ -913,6 +918,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                  y.op_sel.op_sel||y.op_sel.op_sel_hi))return bad();
             const Word m0 = TakeFloatSignModifier(x),
                        m1 = ModifierUnary(*fn) ? 0 : TakeFloatSignModifier(y);
+            if(!ModifierInputValid(*fn,m0,m1))return bad();
             if(*fn==ModifierFunction::LdexpF32&&m1)return bad();
             if(half_arithmetic&&(!Plain(x)||!Plain(y)))return bad();
             if(!Vector(x)||(!ModifierUnary(*fn)&&!Vector(y))||(!floating&&(m0||m1)))return bad();

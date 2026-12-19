@@ -3824,7 +3824,9 @@ const uint MODIFIER_SUB_BORROW_IN = 48u, MODIFIER_SUBREV_BORROW_IN = 49u;
 const uint MODIFIER_TRUNC_F32 = 50u, MODIFIER_CEIL_F32 = 51u, MODIFIER_FLOOR_F32 = 52u;
 const uint MODIFIER_FRACT_F32 = 53u, MODIFIER_LDEXP_F32 = 54u;
 const uint MODIFIER_RNDNE_F32 = 55u, MODIFIER_MIN_F32 = 56u, MODIFIER_MAX_F32 = 57u;
-const uint MODIFIER_MAX = MODIFIER_MAX_F32;
+const uint MODIFIER_LEGACY_MUL_F32 = 58u, MODIFIER_LEGACY_MIN_F32 = 59u;
+const uint MODIFIER_LEGACY_MAX_F32 = 60u, MODIFIER_FREXP_EXP_F32 = 61u;
+const uint MODIFIER_FREXP_MANT_F32 = 62u, MODIFIER_MAX = MODIFIER_FREXP_MANT_F32;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool modifier_half_arithmetic(uint f){return f>=MODIFIER_HALF_ADD&&f<=MODIFIER_HALF_MAX;}
 bool modifier_writes_vcc(uint f){return f>=MODIFIER_ADD_CARRY_OUT&&f<=MODIFIER_SUBREV_BORROW_IN;}
@@ -3844,9 +3846,10 @@ bool valid_sdwa_float_selection(uint f,uint src,uint dst){
 }
 bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||
     (f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FRACT_F32)||f==MODIFIER_RNDNE_F32||
+    f==MODIFIER_FREXP_EXP_F32||f==MODIFIER_FREXP_MANT_F32||
     modifier_int_to_float(f)||modifier_half_conversion(f);}
 bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f)||
-    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_MAX_F32);}
+    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FREXP_MANT_F32);}
 uint modifier_float_function(uint f){
     if(f==31u)return 7u;
     if(f==32u)return 8u;
@@ -3860,6 +3863,11 @@ uint modifier_float_function(uint f){
     if(f==MODIFIER_RNDNE_F32)return 6u;
     if(f==MODIFIER_MIN_F32)return FP_MIN;
     if(f==MODIFIER_MAX_F32)return FP_MAX;
+    if(f==MODIFIER_LEGACY_MUL_F32)return FP_LEGACY_MUL;
+    if(f==MODIFIER_LEGACY_MIN_F32)return FP_LEGACY_MIN;
+    if(f==MODIFIER_LEGACY_MAX_F32)return FP_LEGACY_MAX;
+    if(f==MODIFIER_FREXP_EXP_F32)return 21u;
+    if(f==MODIFIER_FREXP_MANT_F32)return FP_FREXP_MANT;
     if(f==13u)return 0u;
     if(f==14u||f==15u)return 1u;
     if(f==16u)return 2u;
@@ -3868,6 +3876,17 @@ uint modifier_float_function(uint f){
 bool modifier_output_valid(uint f,uint output){
     if(!modifier_float(f)&&f!=28u)return output==0u;
     return fp_valid_modifiers(f==28u?2u:modifier_float_function(f),output);
+}
+bool modifier_input_valid(uint f,uint m0,uint m1){
+    if(modifier_half_arithmetic(f))return true;
+    if(!modifier_float(f)&&f!=28u)return m0==0u&&m1==0u;
+    return fp_valid_modifiers(f==28u?2u:modifier_float_function(f),m0|(m1<<2u));
+}
+bool modifier_operands_valid(uint f,uint x,uint y,uint mode){
+    if(!modifier_float(f))return true;
+    if((f==MODIFIER_LEGACY_MIN_F32||f==MODIFIER_LEGACY_MAX_F32)&&
+       (!fp_finite(x)||!fp_finite(y)))return false;
+    return fp_valid_operands(modifier_float_function(f),x,y,mode);
 }
 bool valid_dpp(uint c){
     return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
@@ -3964,6 +3983,11 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     case MODIFIER_RNDNE_F32:return fp_eval(6u,x,0u,mode);
     case MODIFIER_MIN_F32:return fp_eval(FP_MIN,x,y,mode);
     case MODIFIER_MAX_F32:return fp_eval(FP_MAX,x,y,mode);
+    case MODIFIER_LEGACY_MUL_F32:return fp_eval(FP_LEGACY_MUL,x,y,mode);
+    case MODIFIER_LEGACY_MIN_F32:return fp_eval(FP_LEGACY_MIN,x,y,mode);
+    case MODIFIER_LEGACY_MAX_F32:return fp_eval(FP_LEGACY_MAX,x,y,mode);
+    case MODIFIER_FREXP_EXP_F32:return fp_eval(21u,x,0u,mode);
+    case MODIFIER_FREXP_MANT_F32:return fp_eval(FP_FREXP_MANT,x,0u,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -6420,7 +6444,7 @@ uint step_wave(uint w) {
            (modifier_half_arithmetic(f)||
             (floating ? bad_float_selection :
                         mode != 0u || m0 != 0u || m1 != 0u || output != 0u))||
-           !modifier_output_valid(f,output)||
+           !modifier_output_valid(f,output)||!modifier_input_valid(f,m0,m1)||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
         if((conditional_select||reads_vcc)&&!vcc_defined_for_lanes(base,exec_mask))
@@ -6442,7 +6466,7 @@ uint step_wave(uint w) {
                 values[lane]=fp_modify_output(fp_ternary(1u,x,y,old_value,mode),output,mode);
                 continue;
             }
-            if (floating && !fp_valid_operands(modifier_float_function(f), x, y, mode))
+            if (floating && !modifier_operands_valid(f,x,y,mode))
                 return UNDEFINED_INPUT;
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
             uvec3 result=modifier_eval_result(f,x,y,mode,lane,
@@ -6469,7 +6493,8 @@ uint step_wave(uint w) {
         if((imm.y&~15u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (writes_vcc&&(!bound||rows!=15u||banks!=15u))||
-           !modifier_output_valid(f,output)||(half_arithmetic&&output!=0u)||
+           !modifier_output_valid(f,output)||!modifier_input_valid(f,m0,m1)||
+           (half_arithmetic&&output!=0u)||
            (f==MODIFIER_LDEXP_F32&&m1!=0u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         if(empty_mask(exec_mask))break;
@@ -6502,8 +6527,7 @@ uint step_wave(uint w) {
                 values[lane]=(read_v(base,dst,lane)&0xffff0000u)|
                              fp16_eval(half_fn,x,y,0u,mode);
             } else {
-                if(modifier_float(f)&&(!fp_finite(x)||
-                   (f!=MODIFIER_LDEXP_F32&&!modifier_unary(f)&&!fp_finite(y))))
+                if(modifier_float(f)&&!modifier_operands_valid(f,x,y,mode))
                     return UNDEFINED_INPUT;
                 uvec3 result=modifier_eval_result(f,x,y,mode,lane,
                     lane_set(get_mask(base+VCC),lane));
