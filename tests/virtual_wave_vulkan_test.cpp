@@ -1269,6 +1269,49 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
     const auto expanded=R::ExecuteGeometryStage(*vertices,plan.primitives,geometry,backend,false);
     assert(expanded.status==R::DrawStatus::Success&&expanded.vertices.size()==6&&
            expanded.primitives.size()==2);
+    auto vertices_with_clip = *vertices;
+    for (auto& vertex : vertices_with_clip) {
+        vertex.clip_distance_mask = 1;
+        vertex.clip_distances[0] = 0x3e800000u;
+    }
+    std::vector<Instruction> packed_special_gs;
+    for (Word corner = 0; corner < 3; ++corner) {
+        const Word address = corner == 2 ? 3 : corner;
+        for (Word component = 0; component < 4; ++component)
+            packed_special_gs.push_back({Op::GeometryRead, 4 + component, address, 0,
+                                         component});
+        packed_special_gs.push_back({Op::GeometryRead, 8, address, 0, 8});
+        packed_special_gs.push_back({Op::Export, 12, 15, 0, 0x07060504u});
+        packed_special_gs.push_back({Op::Export, 14, 1, 0, 8u});
+        packed_special_gs.push_back({Op::GeometryEmit, 0, 0, 4, 2});
+    }
+    packed_special_gs.push_back({Op::Halt});
+    R::GeometryStage packed_special_stage{
+        .code = packed_special_gs,
+        .input_corners = 3,
+        .input_special_targets = GeometrySpecialMisc | GeometrySpecialClipCull0,
+        .output_special_targets = GeometrySpecialClipCull0,
+        .input_special_components = 1u << 4,
+        .output_special_components = 1u << 4,
+        .input_slot = 0,
+        .output_slot = 4,
+        .max_vertices = 3,
+        .clip_distance_mask = 1,
+    };
+    packed_special_stage.output_layout = Shader::GraphicsOutputLayout::Create(false, true, false);
+    assert(vertices_with_clip.size() >= 3);
+    const auto special_patch = vertices_with_clip[0].patch;
+    const std::array<R::VertexOutput, 3> special_inputs{
+        vertices_with_clip[0], vertices_with_clip[1], vertices_with_clip[2]};
+    const std::array<T::ReplayPrimitive, 1> special_primitives{{
+        {special_patch, 0, 3, {0, 1, 2}, 2},
+    }};
+    const auto packed_special = R::ExecuteGeometryStage(
+        special_inputs, special_primitives, packed_special_stage, backend, false);
+    assert(packed_special.status == R::DrawStatus::Success &&
+           packed_special.vertices.size() == 3);
+    for (const auto& vertex : packed_special.vertices)
+        assert(vertex.clip_distance_mask == 1 && vertex.clip_distances[0] == 0x3e800000u);
     auto geometry_fb=initial_fb;
     assert(R::ExecuteGeometryTriangleDraw(*vertices,plan.primitives,geometry,fragment,draw_raster,
                                           merger,geometry_fb,backend,false).status==
