@@ -525,8 +525,10 @@ before line edges or point vertices are emitted. When
 `use_vtx_edge_flag` is enabled, VS-to-GS and final-stage MISC.y must be canonical float 0 or 1;
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
 candidate rejects culling, triangles that create synthetic clip vertices, flat fragment inputs,
-viewport indexing, front-face shader reads, synchronization and tessellation. A common layer index
-is retained. The GS strip flag-to-edge association is inferred.
+mixed/undefined/out-of-range viewport indices, front-face shader reads, synchronization and
+tessellation. A primitive with one common viewport index selects that entry for face classification
+and later rasterization. A common layer index is retained. The GS strip flag-to-edge association is
+inferred.
 Point-size units, rounding and clamp order, point-sprite
 orientation, exact line tie handling, subpixel snapping, wide-line caps, MSAA tie behavior, and
 GS-produced points/lines remain unverified or unsupported. Tessellation routes the existing

@@ -3131,8 +3131,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         (line_control & ~0x1400u)))
         return false;
     if (polygon_mode_replay &&
-        (pc.CullingMode() != AmdGpu::CullMode::None || viewport_indexed ||
-         out.use_vtx_gs_cut_flag))
+        (pc.CullingMode() != AmdGpu::CullMode::None || out.use_vtx_gs_cut_flag))
         return false;
     switch (regs.primitive_type) {
     case AmdGpu::PrimitiveType::PointList:

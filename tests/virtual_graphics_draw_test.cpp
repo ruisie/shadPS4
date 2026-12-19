@@ -534,6 +534,35 @@ static void CheckFaceSelectedPolygonMode() {
     const auto clipped_outline = R::PrepareReplayPrimitives(
         clipped_vertices, std::span{primitives}.first(1), vertex, fragment, raster);
     assert(clipped_outline.status == R::DrawStatus::UnsupportedStage);
+
+    auto indexed_vertices = vertices;
+    for (auto& output : indexed_vertices) {
+        output.has_viewport_index = true;
+        output.viewport_index = 1;
+    }
+    const std::array<R::Viewport, 2> indexed_viewports{{
+        {4, 4, 1, 4, 4, 0}, {-4, 4, 1, 4, 4, 0}}};
+    raster.viewport_indexed = true;
+    raster.viewports = indexed_viewports;
+    raster.polygon_line_front = true;
+    raster.polygon_line_back = false;
+    const auto indexed_back_fill = R::PrepareReplayPrimitives(
+        indexed_vertices, std::span{primitives}.first(1), vertex, fragment, raster);
+    assert(indexed_back_fill.status == R::DrawStatus::Success &&
+           indexed_back_fill.primitives.size() == 1 &&
+           indexed_back_fill.primitives[0].corners == 3);
+    raster.polygon_line_front = false;
+    raster.polygon_line_back = true;
+    const auto indexed_back_lines = R::PrepareReplayPrimitives(
+        indexed_vertices, std::span{primitives}.first(1), vertex, fragment, raster);
+    assert(indexed_back_lines.status == R::DrawStatus::Success &&
+           indexed_back_lines.primitives.size() == 3);
+    auto mixed_viewports = indexed_vertices;
+    mixed_viewports[0].viewport_index = 0;
+    const auto mixed_indexed = R::PrepareReplayPrimitives(
+        mixed_viewports, std::span{primitives}.first(1), vertex, fragment, raster);
+    assert(mixed_indexed.status == R::DrawStatus::UnsupportedStage &&
+           mixed_indexed.primitives.empty());
 }
 
 static void CheckStencilExportsAndDepthBounds() {

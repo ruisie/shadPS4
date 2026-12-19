@@ -4649,7 +4649,6 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 std::vector<Tessellation::ReplayPrimitive>(primitives.begin(),
                                                            primitives.end())};
     if (!raster.unit_point_line || raster.clip.cull != CullMode::None ||
-        raster.viewport_indexed ||
         std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }) ||
         std::ranges::any_of(fs.builtins, [](const auto& input) {
             return input.kind == FragmentBuiltin::FrontFaceInteger ||
@@ -4663,18 +4662,30 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
     for (const auto& primitive : primitives) {
         if (primitive.corners != 3)
             return {DrawStatus::UnsupportedStage, {}};
+        std::array<VertexOutput, 3> original{};
+        for (Word corner = 0; corner < 3; ++corner) {
+            const Word slot = primitive.output_slots[corner];
+            if (slot >= outputs.size())
+                return {DrawStatus::InvalidInput, {}};
+            original[corner] = outputs[slot];
+        }
+        Viewport primitive_viewport = raster.viewport;
+        if (raster.viewport_indexed) {
+            const Word index = original[0].viewport_index;
+            if (!original[0].has_viewport_index || index >= raster.viewports.size())
+                return {DrawStatus::UnsupportedStage, {}};
+            for (Word corner = 1; corner < 3; ++corner) {
+                if (!original[corner].has_viewport_index ||
+                    original[corner].viewport_index != index)
+                    return {DrawStatus::UnsupportedStage, {}};
+            }
+            primitive_viewport = raster.viewports[index];
+        }
         bool expand_edges = raster.edge_flag_lines;
         bool expand_points = false;
         if (face_selected) {
-            std::array<VertexOutput, 3> original{};
-            for (Word corner = 0; corner < 3; ++corner) {
-                const Word slot = primitive.output_slots[corner];
-                if (slot >= outputs.size())
-                    return {DrawStatus::InvalidInput, {}};
-                original[corner] = outputs[slot];
-            }
             const auto clipped = ClipPrimitive(original, primitive.provoking_slot,
-                                               raster.viewport, raster.clip);
+                                               primitive_viewport, raster.clip);
             if (clipped.status == Fragment::RasterStatus::Empty)
                 continue;
             if (clipped.status != Fragment::RasterStatus::Success || clipped.triangles.empty())
