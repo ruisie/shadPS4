@@ -4736,8 +4736,20 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
     const bool face_selected = raster.polygon_line_front || raster.polygon_line_back ||
                                raster.polygon_point_front || raster.polygon_point_back;
     for (const auto& primitive : primitives) {
-        if (primitive.corners != 3 || primitive.provoking_slot >= primitive.corners)
+        if (!primitive.corners || primitive.corners > 3 ||
+            primitive.provoking_slot >= primitive.corners)
             return {DrawStatus::UnsupportedStage, {}};
+        // Polygon mode transforms polygon primitives. Tessellation and
+        // geometry output may also contain line/point primitives, which keep
+        // their topology and pass through the existing raster coverage path.
+        if (primitive.corners != 3) {
+            if (!raster.unit_point_line)
+                return {DrawStatus::UnsupportedStage, {}};
+            if (lines.size() >= limits.primitives)
+                return {DrawStatus::CapacityExceeded, {}};
+            lines.push_back(primitive);
+            continue;
+        }
         std::array<VertexOutput, 3> original{};
         for (Word corner = 0; corner < 3; ++corner) {
             const Word slot = primitive.output_slots[corner];
@@ -5843,6 +5855,10 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (!tes.output_layout.Valid() || !plan ||
         tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
+    if ((!geometry && raster.vertex_kill) ||
+        ((raster.vertex_kill || raster.PolygonModeReplay()) &&
+         (tes.synchronized || fs.synchronized || (geometry && geometry->synchronized))))
+        return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
     if ((tes.synchronized || fs.synchronized || (geometry && geometry->synchronized)) &&
@@ -6008,11 +6024,31 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         }
         first += static_cast<Word>(groups.size());
     }
-    auto result = geometry
-                      ? ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs, raster,
-                                                    merger, framebuffer, backend, false, limits)
-                      : ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
-                                                 framebuffer, backend, limits);
+    std::vector<Tessellation::ReplayPrimitive> replay_primitives;
+    std::vector<VertexOutput> replay_outputs;
+    DrawResult result;
+    if (geometry) {
+        result = ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs, raster,
+                                            merger, framebuffer, backend, false, limits);
+    } else if (raster.PolygonModeReplay()) {
+        auto prepared = PrepareReplayPrimitives(outputs, plan.primitives, VertexStage{}, fs,
+                                               raster, limits);
+        if (prepared.status != DrawStatus::Success)
+            return {prepared.status};
+        std::span<const VertexOutput> draw_outputs = outputs;
+        if (!prepared.generated_vertices.empty()) {
+            replay_outputs = outputs;
+            replay_outputs.insert(replay_outputs.end(), prepared.generated_vertices.begin(),
+                                  prepared.generated_vertices.end());
+            draw_outputs = replay_outputs;
+        }
+        replay_primitives = std::move(prepared.primitives);
+        result = ExecuteTriangleFragments(draw_outputs, replay_primitives, fs, raster, merger,
+                                          framebuffer, backend, limits);
+    } else {
+        result = ExecuteTriangleFragments(outputs, plan.primitives, fs, raster, merger,
+                                          framebuffer, backend, limits);
+    }
     result.vertex_waves = static_cast<Word>(plan.waves.size());
     if (result.status == DrawStatus::Success)
         transaction.Commit();

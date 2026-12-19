@@ -2446,6 +2446,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                  regs.tess_config.topology == AmdGpu::TessellationTopology::Line;
     const bool tess_point_output = tess_point_input && !geometry;
     const bool tess_line_output = tess_line_input && !geometry;
+    const bool tess_triangle_output = tessellated && !geometry &&
+        (regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCw ||
+         regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCcw);
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const auto gs_output_type = regs.vgt_gs_out_prim_type.GetPrimitiveType(0);
     const bool geometry_point_output =
@@ -2463,7 +2466,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool geometry_kill_topology =
         geometry_point_output || geometry_line_output || geometry_triangle_output;
     const bool polygon_triangle_topology =
-        !tessellated && (geometry ? geometry_triangle_output : triangle_input);
+        geometry ? geometry_triangle_output : tessellated ? tess_triangle_output : triangle_input;
     const bool polygon_mode_enabled = pc.enable_polygon_mode != 0;
     const bool polygon_line_front =
         polygon_triangle_topology && polygon_mode_enabled &&
@@ -2510,6 +2513,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                         !polygon_line_front && !polygon_line_back;
     const bool unsupported_misc =
         (out.use_vtx_edge_flag && out.use_vtx_gs_cut_flag) ||
+        (tessellated && !geometry && out.use_vtx_edge_flag && edge_flag_lines) ||
         (!out.vs_out_misc_enable &&
          (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
         (out.vs_out_misc_enable &&
