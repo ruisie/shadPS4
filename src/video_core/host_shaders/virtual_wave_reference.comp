@@ -358,11 +358,11 @@ bool ordered_gds_instruction(uint w) {
     return code[offset] == GDS_ACCESS && (code[offset + 5u] & GDS_ORDERED_COUNT) != 0u;
 }
 
-bool ordered_gds_done_instruction(uint w) {
+bool ordered_gds_release_instruction(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
     if (pc >= params.instructions || !ordered_gds_instruction(w)) return false;
-    return (code[pc * 6u + 5u] & GDS_ORDERED_DONE) != 0u;
+    return (code[pc * 6u + 5u] & GDS_ORDERED_RELEASE) != 0u;
 }
 
 uint ordered_wave() {
@@ -7652,7 +7652,9 @@ uint step_wave(uint w) {
                                       32u + uint(findLSB(exec_mask.y));
                     if (!counter || lane == first_lane)
                         words[index] = stored[lane][slot];
-                    if (rtn && (!ordered || lane == ordered_lane))
+                    // One ordered transaction returns the same prior counter
+                    // value to every active lane in this guest wave.
+                    if (rtn)
                         write_v(base, dst + slot, lane, loaded[lane][slot]);
                 } else if (store) {
                     uint mask = write_masks[lane][slot];
@@ -8310,7 +8312,7 @@ void main() {
                     selected_priority = words[base+PRIORITY];
                 }
             }
-            selected_ordered = selected_wave < wave_count && ordered_gds_done_instruction(selected_wave)
+            selected_ordered = selected_wave < wave_count && ordered_gds_release_instruction(selected_wave)
                                    ? 1u : 0u;
         }
         rendezvous();
@@ -8348,7 +8350,7 @@ void main() {
                 selected_priority = words[base + PRIORITY];
             }
         }
-        const bool selected_ordered = selected < wave_count && ordered_gds_done_instruction(selected);
+        const bool selected_ordered = selected < wave_count && ordered_gds_release_instruction(selected);
         if (selected < wave_count) result = step_wave(selected);
         if (result == ADVANCED && selected < wave_count &&
             (selected_ordered ||

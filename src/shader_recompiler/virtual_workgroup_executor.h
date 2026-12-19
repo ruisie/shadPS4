@@ -1638,7 +1638,7 @@ public:
                 if (status != Status::Advanced)
                     return status;
                 if (IsOrderedGdsInstruction(inst) &&
-                    (static_cast<Word>(inst.imm >> 32) & GdsOrderedDone))
+                    (static_cast<Word>(inst.imm >> 32) & GdsOrderedRelease))
                     ordered_wave = (ordered_wave + 1) % waves.size();
                 break;
             }
@@ -3834,7 +3834,9 @@ private:
                 } else if (atomic) {
                     if (!counter || lane == static_cast<Word>(std::countr_zero(active)))
                         snapshot[index] = stored[lane][slot];
-                    if (rtn && (!ordered || lane == ordered_lane))
+                    // DS_ORDERED_COUNT issues one operation for the wave and
+                    // broadcasts its pre-operation counter value to EXEC.
+                    if (rtn)
                         wave.SetVector(inst.dst + slot, lane,
                                        loaded[lane][slot]);
                 } else if (store) {

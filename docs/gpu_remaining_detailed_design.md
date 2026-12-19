@@ -843,6 +843,13 @@ reject the dispatch. Admission uses a full workgroup barrier immediately
 following `S_WAITCNT lgkmcnt(0)`, with no branch that enters the barrier
 directly. GDS atomics, cross-workgroup writes and queue operations still
 require their own guest ordering contracts.
+`DS_ORDERED_COUNT` performs one add or swap per active guest wave using the
+first active lane's value and broadcasts the pre-operation counter value to
+all active lanes. `wave_release` advances the software wave-order cursor;
+`wave_done` is only accepted together with release. The current software
+profile orders workgroup waves/graphics participants by construction order.
+The relationship between M0's ordered wave ID and the GDS counter address,
+and ordering across independent workgroups or queues, remain PS4-unconfirmed.
 Image and metadata aliases are excluded from the scalar buffer-cache provider.
 Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
 bindings fall back when the transaction cannot satisfy a lookup.
