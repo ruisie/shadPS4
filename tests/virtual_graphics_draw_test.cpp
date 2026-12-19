@@ -63,7 +63,7 @@ static void CheckPostShaderDepthOrderAdmission() {
     assert(!SupportsPostShaderDepthTestCandidate(ZOrder::EarlyZReZ));
 }
 
-static void CheckProvokingLayerAndViewport() {
+static void CheckPrimitiveLayerAndViewport() {
     const T::PatchIdentity patch{};
     const auto bits = [](float value) { return std::bit_cast<Word>(value); };
     std::array<R::VertexOutput, 3> outputs{
@@ -71,8 +71,8 @@ static void CheckProvokingLayerAndViewport() {
         R::VertexOutput{patch, {bits(0.75f), bits(-0.75f), bits(0.5f), bits(1.f)}, {}},
         R::VertexOutput{patch, {bits(-0.75f), bits(0.75f), bits(0.5f), bits(1.f)}, {}},
     };
-    const std::array<Word, 3> layers{0, 1, 2};
-    const std::array<Word, 3> viewports{0, 1, 0};
+    const std::array<Word, 3> layers{1, 1, 1};
+    const std::array<Word, 3> viewports{1, 1, 1};
     for (Word i = 0; i < outputs.size(); ++i) {
         outputs[i].has_layer = true;
         outputs[i].layer = layers[i];
@@ -105,6 +105,22 @@ static void CheckProvokingLayerAndViewport() {
     assert(collected.status == R::DrawStatus::Success && !events.empty());
     for (const auto& event : events)
         assert(event.sample >= 8 * 8 && event.sample < 2 * 8 * 8);
+
+    auto mixed_layer = outputs;
+    mixed_layer[0].layer = 0;
+    std::vector<F::OrderedSampleEvent> rejected_events;
+    Word rejected_quads = 0;
+    const auto rejected_layer = R::CollectTriangleFragments(
+        mixed_layer, primitives, fs, raster, merger, 8 * 8 * 3, backend,
+        rejected_events, rejected_quads, {});
+    assert(rejected_layer.status == R::DrawStatus::UnsupportedStage && rejected_events.empty());
+
+    auto mixed_viewport = outputs;
+    mixed_viewport[0].viewport_index = 0;
+    const auto rejected_viewport = R::CollectTriangleFragments(
+        mixed_viewport, primitives, fs, raster, merger, 8 * 8 * 3, backend,
+        rejected_events, rejected_quads, {});
+    assert(rejected_viewport.status == R::DrawStatus::UnsupportedStage && rejected_events.empty());
 }
 
 static void CheckDrawWaveSlicePublication() {
@@ -2805,7 +2821,7 @@ int main() {
     CheckStencilExportsAndDepthBounds();
     CheckDrawWaveSchedule();
     CheckPostShaderDepthOrderAdmission();
-    CheckProvokingLayerAndViewport();
+    CheckPrimitiveLayerAndViewport();
     CheckDrawWaveSlicePublication();
     CheckCertifiedVertexSynchronization();
     CheckCertifiedDrawTransaction();

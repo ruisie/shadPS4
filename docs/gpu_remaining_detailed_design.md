@@ -406,6 +406,16 @@ the native path. Invalid/nonfinite geometry or parameters reject virtual replay 
 The scale conversion follows the existing native Vulkan setup; the symmetric clamp and timing
 are software candidates and still need CPU/Vulkan and PS4 game validation.
 
+### Layer and viewport selection
+
+The final pre-raster stage supplies RenderTargetIndex/Layer and ViewportIndex. A primitive is
+admitted only when every corner supplies the same defined index, and that index lies within the
+active attachment or viewport range. Layer selects the private sample plane; viewport selection
+happens before clipping and screen transformation. A missing value, mixed per-corner values,
+layer mismatch between color/depth attachments, or out-of-range index rejects the draw before
+fragment events are generated. This bounded rule avoids choosing one corner's value as a guest
+primitive rule; PS4 behavior for inconsistent exports remains unverified.
+
 For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
 unchanged samples. Validate backing usage, the writable depth view, the pipeline and descriptor

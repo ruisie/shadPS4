@@ -3990,20 +3990,29 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
             [](const auto& vertex) { return vertex.has_layer || vertex.has_render_target_index; });
         Word layer = 0;
         if (layer_indexed) {
-            const auto index = layer_of(original[primitive.provoking_slot]);
-            if (!index || *index >= raster.layers) {
-                return {DrawStatus::UnsupportedStage};
+            std::optional<Word> primitive_layer;
+            for (const auto& vertex : std::span{original}.first(primitive.corners)) {
+                const auto index = layer_of(vertex);
+                if (!index || *index >= raster.layers ||
+                    (primitive_layer && *primitive_layer != *index)) {
+                    return {DrawStatus::UnsupportedStage};
+                }
+                primitive_layer = *index;
             }
-            layer = *index;
+            layer = *primitive_layer;
         }
         Viewport viewport = raster.viewport;
         if (raster.viewport_indexed) {
-            const auto& provoking = original[primitive.provoking_slot];
-            const auto index = provoking.viewport_index;
-            if (!provoking.has_viewport_index || index >= raster.viewports.size()) {
-                return {DrawStatus::UnsupportedStage};
+            std::optional<Word> primitive_viewport;
+            for (const auto& vertex : std::span{original}.first(primitive.corners)) {
+                const auto index = vertex.viewport_index;
+                if (!vertex.has_viewport_index || index >= raster.viewports.size() ||
+                    (primitive_viewport && *primitive_viewport != index)) {
+                    return {DrawStatus::UnsupportedStage};
+                }
+                primitive_viewport = index;
             }
-            viewport = raster.viewports[index];
+            viewport = raster.viewports[*primitive_viewport];
         }
         const auto clipped = raster.screen_rectangles
             ? SetupScreenRectangle(original, primitive.provoking_slot, viewport, raster.clip)
