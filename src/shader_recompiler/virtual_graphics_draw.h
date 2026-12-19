@@ -3683,7 +3683,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
          })))
         return {DrawStatus::InvalidInput};
     if ((raster.sample_rate && samples == 1) ||
-        (raster.alpha_coverage.enabled && (samples == 1 || raster.sample_rate)))
+        (raster.alpha_coverage.enabled && samples == 1))
         return {DrawStatus::InvalidInput};
     const Word sample_iterations = raster.SampleIterations();
     if (!sample_iterations || sample_iterations > samples ||

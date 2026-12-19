@@ -2397,7 +2397,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool alpha_coverage = regs.alpha_to_mask.enable && !ds.alpha_to_mask_disable;
     const bool color_disabled =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
-    if (alpha_coverage && (!multisampled || sample_rate ||
+    if (alpha_coverage && (!multisampled ||
                            regs.depth_eqaa.alpha_to_mask_num_samples != sample_log2))
         return false;
     auto sample_masks = F::AllQuadSamples;

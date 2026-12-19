@@ -2616,6 +2616,21 @@ int main() {
         assert(alpha_frame[i].colors[0] ==
                (i % 2 ? expected : F::RawColor{255, 255, 255, 128}));
     }
+    auto sample_alpha_raster = alpha_raster;
+    sample_alpha_raster.sample_rate = true;
+    sample_alpha_raster.sample_iterations = 4;
+    auto sample_alpha_frame = framebuffer;
+    for (auto& sample : sample_alpha_frame)
+        sample.depth = bits(1.f);
+    const auto sample_alpha = R::ExecuteTriangleDraw(
+        plan, vertex, alpha_fragment, sample_alpha_raster, merger, sample_alpha_frame, backend);
+    assert(sample_alpha.status == R::DrawStatus::Success && sample_alpha.passed == 128);
+    for (Word i = 0; i < sample_alpha_frame.size(); ++i) {
+        const bool covered = (i % 4) % 2 == 0;
+        assert(sample_alpha_frame[i].depth == bits(covered ? 0.5f : 1.f));
+        assert(sample_alpha_frame[i].colors[0] ==
+               (covered ? F::RawColor{255, 255, 255, 128} : expected));
+    }
 
     auto next_vs = std::to_array(vs);
     next_vs[9] = {Op::VMove, 8, 0, 1};

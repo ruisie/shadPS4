@@ -438,8 +438,10 @@ sample-frequency iteration, sample-coverage input receives the lane's group-inte
 mask. Shader mask export is evaluated against each stored sample bit during the ordered late merge,
 before that sample's depth/stencil and color updates. The replay transaction only admits the late
 merger schedule, so a masked sample cannot leave an early depth/stencil write behind. Mask width
-must match the exposed sample count. Alpha-to-coverage remains rejected with sample-frequency
-execution because its coverage order is not established. Also reject ancillary input and unsupported
+must match the exposed sample count. Sample-frequency alpha-to-coverage is admitted under the
+candidate rule below: each invocation derives the alpha mask from its own MRT0 alpha, then its
+group coverage limits the emitted events. This rule is inferred and not PS4-verified. Also reject
+ancillary input and unsupported
 sample-position selection in pixel-rate MSAA. Exact guest
 group packing, derivative behavior, full-coverage centroid selection and helper values are
 not certified. The current implementation remains opt-in. See the CIK 3D register reference,
@@ -456,7 +458,10 @@ renderer uses the existing native-lowering candidate: `level=floor(clamp(alpha,0
 the 3-bit pixel-parity offset before dividing by eight, and expands the covered count through
 the EQAA sample-bit hierarchy unless `alpha_to_mask_eqaa_disable` selects low contiguous bits.
 NaN produces an empty mask. Explicit threshold profiles remain available as a verification hook.
-This reproduces the repository's native shader lowering but is not confirmed PS4 behavior.
+This reproduces the repository's native shader lowering but is not confirmed PS4 behavior. In
+sample-frequency mode, each invocation's alpha derives a full candidate mask and the iteration's
+group coverage intersects it before merger events are created. This extension is now admitted as
+a candidate; compare it against PS4 exports before calling it equivalent.
 Capture coverage bits and alpha around every threshold for 2/4/8x, all offsets and round
 settings, mask export and partial coverage. Missing MRT0 alpha and mismatched sample counts still
 reject the draw.
