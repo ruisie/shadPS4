@@ -2513,7 +2513,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                         !polygon_line_front && !polygon_line_back;
     const bool unsupported_misc =
         (out.use_vtx_edge_flag && out.use_vtx_gs_cut_flag) ||
-        (tessellated && !geometry && out.use_vtx_edge_flag && edge_flag_lines) ||
         (!out.vs_out_misc_enable &&
          (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
         (out.vs_out_misc_enable &&
@@ -4074,7 +4073,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                         : out.use_vtx_render_target_idx),
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable,
-                          out.use_vtx_edge_flag &&
+                          !tessellated && out.use_vtx_edge_flag &&
                               (geometry ? geometry_input_edge_flag : edge_flag_lines),
                           vertex_kill_flag && !geometry};
     vertex.output_layout = geometry ? pre_raster_output_layout : final_output_layout;
@@ -5858,7 +5857,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           regs.vs_output_control.cull_distance_enable,
                                           point_size_enabled, viewport_indexed,
                                           out.use_vtx_render_target_idx,
-                                          final_output_layout)
+                                          final_output_layout,
+                                          out.use_vtx_edge_flag &&
+                                              (geometry ? geometry_input_edge_flag
+                                                        : edge_flag_lines))
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
