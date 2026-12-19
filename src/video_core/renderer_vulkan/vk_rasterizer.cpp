@@ -6480,9 +6480,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     return true;
 }
 
-bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected, u32 queue_id) {
+bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected, u32 queue_id,
+                                  bool* execution_required) {
     namespace V = Shader::Virtual;
     namespace G = Shader::Virtual::Gpu;
+    if (execution_required)
+        *execution_required = false;
     const auto& cs = liverpool->GetCsRegs();
     // Keep the native fast path, patched shader behavior, and collection mode.
     // The admitted resource contract is bounded: ordinary workgroups and
@@ -6646,6 +6649,8 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected,
                             [](const auto& inst) { return inst.op == V::Op::Export; })) {
         return false;
     }
+    if (execution_required)
+        *execution_required = compiled.uses_gws || prefer_virtual || native_rejected;
     if (indirect_address) {
         // Fetch GPU-visible arguments only after static admission. Never
         // infer the dimensions from stale CPU memory or modify guest registers.
@@ -7586,7 +7591,13 @@ void Rasterizer::DispatchDirect(u32 queue_id) {
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
-    if (TryVirtualCompute(0, false, queue_id)) {
+    bool virtual_execution_required{};
+    if (TryVirtualCompute(0, false, queue_id, &virtual_execution_required)) {
+        return;
+    }
+    if (virtual_execution_required) {
+        LOG_ERROR(Render_Vulkan,
+                  "Required virtual Wave64 compute execution was rejected; native dispatch skipped");
         return;
     }
     const auto& cs_program = liverpool->GetCsRegs();
@@ -7641,7 +7652,13 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue
         TryVirtualCompute(indirect_address, true, queue_id);
         return;
     }
-    if (TryVirtualCompute(indirect_address, false, queue_id)) {
+    bool virtual_execution_required{};
+    if (TryVirtualCompute(indirect_address, false, queue_id, &virtual_execution_required)) {
+        return;
+    }
+    if (virtual_execution_required) {
+        LOG_ERROR(Render_Vulkan,
+                  "Required virtual Wave64 indirect compute execution was rejected; native dispatch skipped");
         return;
     }
     const auto& cs_program = liverpool->GetCsRegs();
@@ -7690,34 +7707,24 @@ bool Rasterizer::ResolveVirtualGdsAllocation(u32 queue_id, u32& base_words, u32&
     if (queue_id >= virtual_gws_queues.size())
         return false;
     const auto& state = virtual_gws_queues[queue_id];
-    std::optional<std::array<u32, 2>> allocation;
-    for (u32 vmid = 0; vmid < 16; ++vmid) {
-        const u32 base_index = 2 * vmid;
-        const u32 size_index = base_index + 1;
-        const u64 base_bit = u64{1} << base_index;
-        const u64 size_bit = u64{1} << size_index;
-        const bool base_seen = (state.gds_switch_registers_seen & base_bit) != 0;
-        const bool size_seen = (state.gds_switch_registers_seen & size_bit) != 0;
-        if (!base_seen && !size_seen)
-            continue;
-        register_state_seen = true;
-        if (base_seen != size_seen)
-            return false;
-        const u32 base = state.gds_switch_registers[base_index];
-        const u32 size = state.gds_switch_registers[size_index];
-        if (!size)
-            continue;
-        const std::array<u32, 2> candidate{base, size};
-        if (allocation && *allocation != candidate)
-            return false;
-        allocation = candidate;
-    }
+    constexpr u64 gds_registers = (u64{1} << 32) - 1;
+    register_state_seen = (state.gds_switch_registers_seen & gds_registers) != 0;
     if (!register_state_seen)
         return true;
-    if (!allocation)
+    if (state.active_vmid >= 16)
         return false;
-    base_words = (*allocation)[0];
-    size_words = (*allocation)[1];
+    const u32 base_index = 2 * state.active_vmid;
+    const u32 size_index = base_index + 1;
+    const u64 base_bit = u64{1} << base_index;
+    const u64 size_bit = u64{1} << size_index;
+    const bool base_seen = (state.gds_switch_registers_seen & base_bit) != 0;
+    const bool size_seen = (state.gds_switch_registers_seen & size_bit) != 0;
+    if (!base_seen || !size_seen)
+        return false;
+    base_words = state.gds_switch_registers[base_index];
+    size_words = state.gds_switch_registers[size_index];
+    if (!size_words)
+        return false;
     return true;
 }
 
@@ -7734,6 +7741,13 @@ bool Rasterizer::RecordVirtualGdsSwitchRegister(u32 queue_id, u32 register_addre
     auto& state = virtual_gws_queues[queue_id];
     state.gds_switch_registers[offset] = value;
     state.gds_switch_registers_seen |= u64{1} << offset;
+    if (offset < 32) {
+        state.active_vmid = offset / 2;
+    } else if (offset < 48) {
+        state.active_vmid = offset - 32;
+    } else {
+        state.active_vmid = offset - 48;
+    }
     return true;
 }
 
@@ -7749,27 +7763,18 @@ bool Rasterizer::ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count
     register_state_seen = (state.gds_switch_registers_seen & gws_registers) != 0;
     if (!register_state_seen)
         return true;
-    std::optional<Shader::Virtual::GwsPartition> allocation;
-    for (u32 vmid = 0; vmid < 16; ++vmid) {
-        const u32 register_index = 32 + vmid;
-        if (!(state.gds_switch_registers_seen & (u64{1} << register_index)))
-            continue;
-        const u32 raw = state.gds_switch_registers[register_index];
-        if (raw & ~0x007f003fu)
-            return false;
-        const u32 candidate_base = raw & 0x3fu;
-        const u32 candidate_count = (raw >> 16) & 0x7fu;
-        if (!candidate_count)
-            continue;
-        if (candidate_count > 64 - candidate_base || allocation)
-            return false;
-        allocation = Shader::Virtual::GwsPartition{candidate_base, candidate_count};
-    }
-    if (!allocation)
+    if (state.active_vmid >= 16)
         return false;
-    base = allocation->base;
-    count = allocation->count;
-    return allocation->Valid();
+    const u32 register_index = 32 + state.active_vmid;
+    if (!(state.gds_switch_registers_seen & (u64{1} << register_index)))
+        return false;
+    const u32 raw = state.gds_switch_registers[register_index];
+    if (raw & ~0x007f003fu)
+        return false;
+    base = raw & 0x3fu;
+    count = (raw >> 16) & 0x7fu;
+    const Shader::Virtual::GwsPartition partition{base, count};
+    return count && count <= 64 - base && partition.Valid();
 }
 
 void Rasterizer::FlushPeriodically() {

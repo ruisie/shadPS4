@@ -136,7 +136,7 @@ private:
     bool FilterDraw();
     u64 SamplerBorderTableBytes();
     bool TryVirtualCompute(VAddr indirect_address = 0, bool native_rejected = false,
-                           u32 queue_id = 0);
+                           u32 queue_id = 0, bool* execution_required = nullptr);
     bool ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                Shader::Virtual::ResourcePrologue& capture, bool& capture_changed,
                                u64& dispatch_budget, u32 queue_id);
@@ -194,6 +194,10 @@ private:
         std::vector<u32> persistent_state;
         std::array<u32, 64> gds_switch_registers{};
         u64 gds_switch_registers_seen{};
+        // A GFX7 ring's GDS switch writes all resources for the selected
+        // VMID as a base/size, GWS, and OA sequence. The last VMID-addressed
+        // switch register identifies the queue's current assignment.
+        u32 active_vmid{16};
     };
     // The ledger outlives a dispatch shape. Graphics uses slot zero for its
     // ring's draws and dispatches; ASC slots are independent virtual queues.
