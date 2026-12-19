@@ -338,11 +338,12 @@ the guest quad LOD for those operands. With
 seamless filtering enabled, color taps crossing one face edge map to the adjacent face; a footprint tap
 crossing two edges has no unique face in this candidate and rejects the instruction. Cube gather
 applies the signed offset before building the 2x2 footprint and rejects an adjusted coordinate
-outside its selected face. Cube depth comparisons admit only with cube wrap disabled, so each
-selected-face tap is compared before gather or PCF interpolation. Cube comparison gather further
-requires level zero or explicit LOD.
-Seamless cube comparison gather, trilinear mip selection, and ambiguous cube-corner gathers remain
-rejected pending separate work.
+outside its selected face. Cube depth comparisons apply the comparison to each selected-face or
+seamless edge-mapped depth tap before gather or PCF interpolation. Seamless edge filtering follows
+the same one-edge mapping as color sampling; a bilinear tap crossing two edges uses the existing
+deterministic three-face corner average, with each comparison evaluated before that average. Cube
+comparison gather further requires level zero or explicit LOD. Trilinear mip selection and ambiguous
+cube-corner gathers remain rejected.
 [Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
 
 Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference

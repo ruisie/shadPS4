@@ -2895,8 +2895,6 @@ private:
             linear_min = min == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
         }
-        if (comparison && cube && seamless_cube)
-            return Status::InvalidProgram;
         if (comparison && cube && gather && !level_zero && !explicit_lod)
             return Status::InvalidProgram;
         const bool select_texel_filter = linear_mag != linear_min && !min_lod && max_lod != 0;
@@ -3075,11 +3073,20 @@ private:
                     fz = linear_z ? static_cast<Word>(*qz - 128 - iz * 256) : 0;
                 }
                 if (seamless_cube) {
+                    bool comparison_valid = true;
                     const auto fetch = [&](CubeTexture::TexelTap tap) {
                         const Word at = static_cast<Word>(mip_offsets[level] +
                                     ((Mask{tap.layer} * h + tap.y) * w + tap.x) * 4);
                         sample_trace.Tap(at);
-                        return data[at + component];
+                        const Word raw = data[at + component];
+                        if (!comparison)
+                            return raw;
+                        const auto compared = CompareDepth(reference, raw, compare_function);
+                        if (!compared) {
+                            comparison_valid = false;
+                            return Word{0};
+                        }
+                        return *compared;
                     };
                     const auto average = [](Word a, Word b, Word c) -> std::optional<Word> {
                         if (!Float32::Finite(a) || !Float32::Finite(b) || !Float32::Finite(c))
@@ -3095,13 +3102,12 @@ private:
                             12);
                         return Float32::Finite(v) ? std::optional<Word>{v} : std::nullopt;
                     };
-                    if (gather)
-                        return CubeTexture::GatherSeamlessOffset(
+                    const auto result = gather ? CubeTexture::GatherSeamlessOffset(
                             layer0, w, face_qx, face_qy, offset_q8(0), offset_q8(1), output,
-                            fetch);
-                    return CubeTexture::SampleSeamlessOffset(
+                            fetch) : CubeTexture::SampleSeamlessOffset(
                         layer0, w, face_qx, face_qy, offset_q8(0), offset_q8(1), linear,
                         fetch, TextureLerp, average);
+                    return comparison_valid ? result : std::nullopt;
                 }
                 const Word border = border_color[component];
                 const auto sample_layer = [&](Word layer) -> std::optional<Word> {

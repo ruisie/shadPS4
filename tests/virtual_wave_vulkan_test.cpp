@@ -2940,6 +2940,80 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                     assert(sample_wave.vgpr[4+component][lane]==expected[component]);
             }
         }
+
+        // Seamless cube comparison maps each crossing depth tap to its
+        // adjacent face before evaluating gather or PCF results.
+        auto seamless_depth=depth_pixels;
+        for(Word mip=0;mip<depth_layout->levels;++mip) {
+            const Word dim=depth_layout->Width(mip);
+            for(Word face=1;face<depth_layout->slices;++face)
+                for(Word y=0;y<dim;++y)
+                    for(Word x=0;x<dim;++x)
+                        seamless_depth[*depth_layout->Texel(mip,x,y,face)]=0x3dcccccd;
+        }
+        auto seamless_user=compare_user;
+        seamless_user[8]&=~(1u<<28u);
+        WorkgroupState seamless_gather_group(4,0);
+        auto& seamless_gather_wave=seamless_gather_group.Waves()[0];
+        for(Word i=0;i<seamless_user.size();++i)
+            seamless_gather_wave.SetScalar(i,seamless_user[i]);
+        for(Word lane=0;lane<4;++lane) {
+            seamless_gather_wave.SetVector(0,lane,0x3e800000u);
+            seamless_gather_wave.SetVector(1,lane,0x3fe00000u); // face-local u = 0.75
+            seamless_gather_wave.SetVector(2,lane,0x3fa00000u); // face-local v = 0.25
+            seamless_gather_wave.SetVector(3,lane,0);
+            seamless_gather_wave.SetVector(4,lane,0);
+        }
+        const auto seamless_gather_result=backend.Execute(
+            seamless_gather_group,compare_code,32,{depth_bindings,seamless_depth});
+        assert(seamless_gather_result);
+        RawBufferView seamless_gather_views[]={
+            {{1,2,3,4},seamless_depth,0,ResourceKind::ImageLow},
+            {{5,6,7,8},seamless_depth,4,ResourceKind::ImageHigh}};
+        assert(seamless_gather_group.Run(compare_code,32,
+            std::span{seamless_gather_views})==Status::Halted);
+        const std::array<Word,4> seamless_gather_expected{one,0,0,0};
+        for(Word lane=0;lane<4;++lane) {
+            assert(R::ReadTarget(*seamless_gather_result,4,lane,0)->values==
+                   seamless_gather_expected);
+            for(Word component=0;component<4;++component)
+                assert(seamless_gather_wave.vgpr[4+component][lane]==
+                       seamless_gather_expected[component]);
+        }
+
+        WorkgroupState seamless_pcf_group(4,0);
+        auto& seamless_pcf_wave=seamless_pcf_group.Waves()[0];
+        auto seamless_pcf_user=seamless_user;
+        seamless_pcf_user[10]=(1u<<20u)|(1u<<22u);
+        for(Word i=0;i<seamless_pcf_user.size();++i)
+            seamless_pcf_wave.SetScalar(i,seamless_pcf_user[i]);
+        for(Word lane=0;lane<4;++lane) {
+            seamless_pcf_wave.SetVector(0,lane,0x3e800000u);
+            seamless_pcf_wave.SetVector(1,lane,0x3ff00000u); // face-local u = 0.875
+            seamless_pcf_wave.SetVector(2,lane,0x3fe00000u); // face-local v = 0.75
+            seamless_pcf_wave.SetVector(3,lane,0);
+            seamless_pcf_wave.SetVector(4,lane,0);
+        }
+        const Instruction seamless_pcf_code[]={
+            {Op::ImageLoad2D,4,0,0,15u|16u|32768u|ImageDepthCompare|(8u<<8)},
+            {Op::Export,0,15,0,0x07060504u},{Op::Halt}};
+        const auto seamless_pcf_result=backend.Execute(
+            seamless_pcf_group,seamless_pcf_code,32,{depth_bindings,seamless_depth});
+        assert(seamless_pcf_result);
+        RawBufferView seamless_pcf_views[]={
+            {{1,2,3,4},seamless_depth,0,ResourceKind::ImageLow},
+            {{5,6,7,8},seamless_depth,4,ResourceKind::ImageHigh}};
+        assert(seamless_pcf_group.Run(seamless_pcf_code,32,
+            std::span{seamless_pcf_views})==Status::Halted);
+        const Word pcf_edge=0x3f400000u; // 3/4 of the bilinear weight passes.
+        const std::array<Word,4> seamless_pcf_expected{pcf_edge,pcf_edge,pcf_edge,one};
+        for(Word lane=0;lane<4;++lane) {
+            assert(R::ReadTarget(*seamless_pcf_result,4,lane,0)->values==
+                   seamless_pcf_expected);
+            for(Word component=0;component<4;++component)
+                assert(seamless_pcf_wave.vgpr[4+component][lane]==
+                       seamless_pcf_expected[component]);
+        }
     }
     // Candidate seamless edges: +X left meets +Z, top meets +Y.
     // Nearest and disable_cube_wrap retain the selected face.

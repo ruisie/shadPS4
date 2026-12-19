@@ -2725,7 +2725,8 @@ uint cube_read(uint start,uint size,uvec3 tap,uint component) {
     sample_trace_tap(at);
     return words[at+component];
 }
-bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uint value) {
+bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,
+              bool comparison,uint reference,uint compare_fn,out uint value) {
     if(x< -1||y< -1||x>int(size)||y>int(size))return false;
     bool ox=x<0||x==int(size),oy=y<0||y==int(size);
     uint sx=uint(clamp(x,0,int(size)-1)),sy=uint(clamp(y,0,int(size)-1));
@@ -2733,7 +2734,9 @@ bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uin
     if(!ox||!oy) {
         if(ox)tap=cube_across(layer,true,x>=0,sy,size);
         if(oy)tap=cube_across(layer,false,y>=0,sx,size);
-        value=cube_read(start,size,tap,component);return true;
+        uint raw=cube_read(start,size,tap,component);
+        if(comparison)return compare_depth(reference,raw,compare_fn,value);
+        value=raw;return true;
     }
     uvec3 taps[3]=uvec3[3](tap,cube_across(layer,true,x>=0,sy,size),
                               cube_across(layer,false,y>=0,sx,size));
@@ -2743,13 +2746,21 @@ bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uin
     uint a=cube_read(start,size,taps[0],component);
     uint b=cube_read(start,size,taps[1],component);
     uint c=cube_read(start,size,taps[2],component);
+    if(comparison) {
+        uint ca,cb,cc;
+        if(!compare_depth(reference,a,compare_fn,ca)||
+           !compare_depth(reference,b,compare_fn,cb)||
+           !compare_depth(reference,c,compare_fn,cc))return false;
+        a=ca;b=cb;c=cc;
+    }
     if(!fp_finite(a)||!fp_finite(b)||!fp_finite(c))return false;
     if(a==b&&b==c){value=a;return true;}
     const uint third=0x3eaaaaabu;
     value=fp_fma(c,third,fp_fma(b,third,fp_eval(2u,a,third,12u),12u),12u);
     return fp_finite(value);
 }
-bool cube_gather_tap(uint start,uint size,uint layer,int x,int y,uint component,out uint value) {
+bool cube_gather_tap(uint start,uint size,uint layer,int x,int y,uint component,
+                     bool comparison,uint reference,uint compare_fn,out uint value) {
     if(x< -1||y< -1||x>int(size)||y>int(size))return false;
     bool ox=x<0||x==int(size),oy=y<0||y==int(size);
     if(ox&&oy)return false;
@@ -2757,17 +2768,22 @@ bool cube_gather_tap(uint start,uint size,uint layer,int x,int y,uint component,
     uvec3 tap=uvec3(layer,sx,sy);
     if(ox)tap=cube_across(layer,true,x>=0,sy,size);
     if(oy)tap=cube_across(layer,false,y>=0,sx,size);
-    value=cube_read(start,size,tap,component);
+    uint raw=cube_read(start,size,tap,component);
+    if(comparison)return compare_depth(reference,raw,compare_fn,value);
+    value=raw;
     return true;
 }
-bool cube_row(uint start,uint size,uint layer,int ix,int iy,uint fx,uint component,out uint value) {
+bool cube_row(uint start,uint size,uint layer,int ix,int iy,uint fx,uint component,
+              bool comparison,uint reference,uint compare_fn,out uint value) {
     uint a,b;
-    if(!cube_tap(start,size,layer,ix,iy,component,a))return false;
+    if(!cube_tap(start,size,layer,ix,iy,component,comparison,reference,compare_fn,a))return false;
     if(fx==0u){value=a;return true;}
-    return cube_tap(start,size,layer,ix+1,iy,component,b)&&texture_lerp(a,b,fx,value);
+    return cube_tap(start,size,layer,ix+1,iy,component,comparison,reference,compare_fn,b)&&
+           texture_lerp(a,b,fx,value);
 }
 bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,ivec2 offset_q8,
-                          bool linear,uint component,uint gather_tap,out uint value) {
+                          bool linear,uint component,uint gather_tap,bool comparison,
+                          uint reference,uint compare_fn,out uint value) {
     int qx,qy;
     if(size==0u||size>16384u||!texture_coordinate(x,size,qx)||!texture_coordinate(y,size,qy))
         return false;
@@ -2778,19 +2794,23 @@ bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,ivec2 of
         int ix=floor_q8(qx-128),iy=floor_q8(qy-128);
         return cube_gather_tap(start,size,layer,
             ix+int(gather_tap==1u||gather_tap==2u),
-            iy+int(gather_tap<2u),component,value);
+            iy+int(gather_tap<2u),component,comparison,reference,compare_fn,value);
     }
     if(!linear) {
-        value=cube_read(start,size,uvec3(layer,min(uint(qx/256),size-1u),
-                                             min(uint(qy/256),size-1u)),component);
+        uint raw=cube_read(start,size,uvec3(layer,min(uint(qx/256),size-1u),
+                                                min(uint(qy/256),size-1u)),component);
+        if(comparison)return compare_depth(reference,raw,compare_fn,value);
+        value=raw;
         return true;
     }
     int ix=floor_q8(qx-128),iy=floor_q8(qy-128);
     uint fx=uint(qx-128-ix*256),fy=uint(qy-128-iy*256);
     uint top,bottom;
-    if(!cube_row(start,size,layer,ix,iy,fx,component,top))return false;
+    if(!cube_row(start,size,layer,ix,iy,fx,component,comparison,reference,compare_fn,top))
+        return false;
     if(fy==0u){value=top;return true;}
-    return cube_row(start,size,layer,ix,iy+1,fx,component,bottom)&&texture_lerp(top,bottom,fy,value);
+    return cube_row(start,size,layer,ix,iy+1,fx,component,comparison,reference,compare_fn,bottom)&&
+           texture_lerp(top,bottom,fy,value);
 }
 // A 1D image uses only X. Its array layer is selected independently
 // and is never filtered or included in derivative length.
@@ -2838,7 +2858,7 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
         return sample_line(start+layer0*w*4u,w,x,cx,offset_q8.x,unnormalized,
                            linear,component,border,reduction,value);
     if(seamless_cube)return sample_seamless_cube(start,w,layer0,x,y,offset_q8.xy,
-                                                  linear,component,gather_tap,value);
+        linear,component,gather_tap,comparison,reference,compare_fn,value);
     uint v0,v1;
     if(!sample_level(start+layer0*w*h*4u,w,h,x,y,cx,cy,offset_q8.xy,
                      unnormalized,linear,component,border,gather_tap,comparison,
@@ -4419,7 +4439,6 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         linear_min=min_filter==1u;
         seamless_cube=cube&&(s0&(1u<<28u))==0u;
     }
-    if(comparison&&cube&&seamless_cube)return INVALID;
     if(comparison&&cube&&gather&&!level_zero&&!explicit_lod)return INVALID;
     bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
     bool needs_implicit_lod=implicit_lod&&(lod_query||(levels>1u&&mip_filter!=0u)||select_texel_filter);
