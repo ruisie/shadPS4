@@ -3470,6 +3470,8 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
         {5,0,2,{0x3eaaaaabu,0x40000000u,0,0}},
         {10,0,4,{0x3f000000u,0x3e800000u,0x40000000u,0xbf800000u}},
         {12,0,4,{0x3f000000u,0x3eaaaaabu,0x3f800000u,0x3dcccccd}},
+        {14,0,4,{0x3f000000u,0x3e800000u,0x40000000u,0xbf800000u}},
+        {14,1,4,{0x3f000000u,0x3e800000u,0x40000000u,0xbf800000u}},
         {2,7,1,{0x3f801000u,0,0,0}},
         {5,7,2,{0xbf803000u,0x00000001u,0,0}},
         {12,7,4,{0x3f803000u,0x3dcccccd,0x80000000u,0x3f000000u}},
@@ -3509,6 +3511,9 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
         for (auto scenario:{Scenario::Store,Scenario::Shared,Scenario::CollisionSame,
                             Scenario::CollisionDifferent,Scenario::NaN,Scenario::Infinity,
                             Scenario::WrongMask,Scenario::WrongCoordinate}) {
+            if (test.data == 14 && test.number <= 1 &&
+                (scenario == Scenario::NaN || scenario == Scenario::Infinity))
+                continue;
             if (scenario==Scenario::WrongMask && test.components==1)
                 continue;
             const bool shared=scenario!=Scenario::Store;

@@ -829,10 +829,11 @@ static void TestCoherentImageTexelCodecs() {
              {1,1},{2,2},{3,2},{5,4},{9,4},{10,4},{12,8}}})
         for (Word number : {0u,4u,5u})
             cases.push_back({data,number,bytes});
-    for (const auto [data, bytes] : std::array<std::array<Word,2>,3>{{
-             {4,4},{11,8},{14,16}}})
+    for (const auto [data, bytes] : std::array<std::array<Word,2>,2>{{{4,4},{11,8}}})
         for (Word number : {4u,5u,7u})
             cases.push_back({data,number,bytes});
+    for (Word number : {0u,1u,4u,5u,7u})
+        cases.push_back({14u,number,16u});
     const auto word = [](FormatCase f) { return (f.data << 20u) | (f.number << 26u); };
     const auto descriptor = [&](FormatCase f) {
         return Flat::Descriptor{0x100u,word(f),3u|(3u<<14u),

@@ -170,14 +170,15 @@ LDS ordering and preserves both dwords at width 64. Tests check wraparound, retu
 two active lanes targeting the same address. Storage fallback execution and PS4 arbitration still
 need separate comparisons.
 
-### Typed 32-bit RGBA storage-image stores
+### Coherent 32-bit RGBA storage-image views
 
-The virtual CPU and Vulkan paths accept the existing typed-store dmask profile for GCN data format
-14 (`32_32_32_32`) with the four 32-bit component fields. Conversion and snapshot writeback retain
-the component bits in the canonical four-dword texel. The same shared storage-format decoder gates
-both execution paths. This extends typed stores only; it does not certify descriptor reinterpret
-aliases or host-visible ordering. Source-level round-trip cases cover numeric fields 0, 1, 4 and 5;
-no build, test execution, Vulkan validation or game comparison was run.
+The virtual CPU and Vulkan paths now recognize GCN data format 14 (`32_32_32_32`) with numeric
+fields 0 and 1 in the shared storage-image codec. Four 32-bit components retain their physical bits
+in the canonical four-dword texel, so the existing coherent transfer can compare and project those
+views. Integer/raw32 formats retain their previous path. This adds format recognition to existing
+alias and ordering logic; it does not establish host-visible ordering. Source-level tests enumerate
+physical bytes and cross-format transfers. No build, test execution, Vulkan validation or game
+comparison was run.
 
 ### Storage-image atomic subtraction
 
