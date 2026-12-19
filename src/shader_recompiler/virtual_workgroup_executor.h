@@ -2888,9 +2888,10 @@ private:
                  ((clamp_x >= 4 && clamp_x != 6) || (!one_d && clamp_y >= 4 && clamp_y != 6))))
                 return Status::InvalidProgram;
             if (border == 3 && border_addressing && !lod_query) {
-                const Word format = (format_word >> 20u) & 63u;
-                if (integer_snapshot || (selection_word & 4095u) != 0xfacu ||
-                    (format != 10u && format != 12u && format != 14u))
+                const auto border_format = StorageImageFormat::Decode(format_word);
+                if (integer_snapshot || !border_format ||
+                    !FlatImageSnapshot::IdentityPhysicalSelection(format_word, selection_word) ||
+                    (dmask >> border_format->format.components))
                     return Status::InvalidProgram;
                 const auto table = std::ranges::find(resources, ResourceKind::SamplerBorderTable,
                                                      &RawBufferView::kind);
