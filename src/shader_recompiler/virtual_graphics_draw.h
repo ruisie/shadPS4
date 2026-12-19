@@ -2223,7 +2223,8 @@ inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::Qu
 inline std::optional<WorkgroupState> PrepareDrawFragment(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
     const std::array<VertexOutput, 3>& vertices, const ClippedTriangle& triangle,
-    const FragmentStage& stage, const DrawRasterState& raster, bool front_face) {
+    const FragmentStage& stage, const DrawRasterState& raster, bool front_face,
+    const VertexOutput* flat_override) {
     auto group = PrepareFragmentState(quads, wave, stage.user_data, false, stage.lds_bytes);
     if (!group)
         return std::nullopt;
@@ -2266,7 +2267,8 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                           raster.per_lane_samples,
                           raster.SampleIterations() > 1
                               ? std::optional<Word>{wave.context.sample_group}
-                              : std::nullopt))
+                              : std::nullopt,
+                          flat_override))
         return std::nullopt;
     if (stage.sprite &&
         !BindPointSpriteInputs(state, quads, wave, triangle, *stage.sprite, used,
@@ -3986,6 +3988,13 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         }
         for (Word c = primitive.corners; c < 3; ++c)
             original[c] = original[0];
+        const VertexOutput* flat_override = nullptr;
+        if (primitive.has_flat_provoking_output) {
+            if (primitive.flat_provoking_output >= outputs.size() ||
+                outputs[primitive.flat_provoking_output].patch != primitive.patch)
+                return {DrawStatus::InvalidInput};
+            flat_override = &outputs[primitive.flat_provoking_output];
+        }
         const auto layer_of = [](const VertexOutput& vertex) -> std::optional<Word> {
             if (vertex.has_layer && vertex.has_render_target_index &&
                 vertex.layer != vertex.render_target_index)
@@ -4176,7 +4185,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         if (candidate.quad_count != initial.quad_count)
                             break;
                         auto state = PrepareDrawFragment(active_quads, candidate, original,
-                                                         triangle, fs, raster, front_face);
+                                                         triangle, fs, raster, front_face,
+                                                         flat_override);
                         if (!state)
                             return {DrawStatus::ShaderFailed};
                         states.push_back(std::move(*state));
@@ -4725,8 +4735,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         return {DrawStatus::Success,
                 std::vector<Tessellation::ReplayPrimitive>(primitives.begin(),
                                                            primitives.end())};
-    if (!raster.unit_point_line ||
-        std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }))
+    if (!raster.unit_point_line)
         return {DrawStatus::UnsupportedStage, {}};
     std::vector<Tessellation::ReplayPrimitive> lines;
     std::vector<VertexOutput> generated_vertices;
@@ -4770,6 +4779,9 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 return vertex.has_layer || vertex.has_render_target_index;
             });
         auto replay_primitive = primitive;
+        replay_primitive.flat_provoking_output =
+            primitive.output_slots[primitive.provoking_slot];
+        replay_primitive.has_flat_provoking_output = true;
         if (layer_indexed) {
             for (const auto& vertex : original) {
                 if (vertex.has_layer && vertex.has_render_target_index &&

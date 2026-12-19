@@ -105,6 +105,10 @@ struct ReplayPrimitive {
     bool has_raster_viewport_index{};
     bool raster_front_face{};
     bool has_raster_front_face{};
+    // Polygon-to-line/point expansion keeps the source vertex needed for flat
+    // fragment attributes even when that vertex is not an emitted corner.
+    Word flat_provoking_output{};
+    bool has_flat_provoking_output{};
 
     Word Slot(Word corner) const {
         return corner < 3 ? output_slots[corner] : adjacency_slots[corner - 3];

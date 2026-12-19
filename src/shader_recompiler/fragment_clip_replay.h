@@ -1070,7 +1070,8 @@ inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment
                              std::span<const Fragment::Point> samples, Word m0_context,
                              std::array<bool, Virtual::VectorRegisters>& used,
                              std::span<const Fragment::Point> per_lane_samples = {},
-                             std::optional<Word> active_sample = std::nullopt) {
+                             std::optional<Word> active_sample = std::nullopt,
+                             const VertexOutput* flat_override = nullptr) {
     if (wave.context.subprimitive != triangle.subprimitive || samples.empty() ||
         samples.size() > 16 || triangle.provoking >= 3 ||
         (!per_lane_samples.empty() && per_lane_samples.size() != 4 * samples.size()))
@@ -1101,7 +1102,9 @@ inline bool BindVintrpInputs(Virtual::WaveState& state, std::span<const Fragment
             }
             bool present = true;
             for (Word v = 0; v < 3; ++v) {
-                const auto& out = original[attr.flat ? triangle.provoking : v];
+                const auto& out = attr.flat && flat_override
+                                      ? *flat_override
+                                      : original[attr.flat ? triangle.provoking : v];
                 const auto found =
                     std::ranges::find(out.parameters, attr.target, &RawTarget::target);
                 if (found == out.parameters.end() || !(found->written & (1u << c))) {

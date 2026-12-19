@@ -529,10 +529,11 @@ position, enabled distances, point size and common written parameters, under the
 Face orientation is classified before line edges or point vertices are emitted. When
 `use_vtx_edge_flag` is enabled, VS-to-GS and final-stage MISC.y must be canonical float 0 or 1;
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
-Face culling uses the clipped original triangle's winding before face mode expansion. The
-candidate rejects flat fragment inputs, missing/out-of-range provoking-corner viewport indices,
-and synchronized stages. The original face classification is carried to generated line/point
-fragments for `FrontFace`, stencil-face selection and ordered merger events. Direct TES triangle
+Face culling uses the clipped original triangle's winding before face mode expansion. Flat
+fragment inputs read the original provoking output even when expansion omits that vertex.
+Missing/out-of-range provoking-corner viewport indices and synchronized stages reject. The original
+face classification is carried to generated line/point fragments for `FrontFace`, stencil-face
+selection and ordered merger events. Direct TES triangle
 output uses the same face-selected replay after tessellation; TES line/point primitives pass
 through unchanged. TES edge-flag-only polygon mode remains rejected because that stage's MISC.y
 input is not captured.
