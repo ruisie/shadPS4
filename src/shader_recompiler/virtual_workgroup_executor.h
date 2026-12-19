@@ -291,9 +291,13 @@ inline constexpr Word GdsOrderedDone = 1u << 1;
 inline constexpr Word GdsOrderedSwap = 1u << 2;
 inline constexpr Word GdsOrderedStageShift = 3;
 inline constexpr Word GdsOrderedStageMask = 3u << GdsOrderedStageShift;
+inline constexpr Word GdsOrderedCounterSlots = 64;
 constexpr bool IsOrderedGdsInstruction(const Instruction& inst) {
     return inst.op == Op::GdsAccess32 &&
            (static_cast<Word>(inst.imm >> 32) & GdsOrderedCount) != 0;
+}
+constexpr Word GdsOrderedCounterSlot(const Instruction& inst) {
+    return (static_cast<Word>(inst.imm) & 255u) >> 2;
 }
 inline constexpr Word GdsOrderedControlMask = GdsOrderedRelease | GdsOrderedDone |
                                                GdsOrderedSwap | GdsOrderedStageMask;
@@ -1437,8 +1441,8 @@ public:
         return cursor;
     }
 
-    std::size_t OrderedWave() const {
-        return ordered_wave;
+    std::size_t OrderedWave(Word slot) const {
+        return ordered_waves.at(slot);
     }
 
     bool IsWaiting(std::size_t wave) const {
@@ -1509,9 +1513,6 @@ public:
             if (wave.sleep_ticks != 0)
                 --wave.sleep_ticks;
         }
-        for (std::size_t skipped = 0;
-             skipped < waves.size() && waves[ordered_wave].halted; ++skipped)
-            ordered_wave = (ordered_wave + 1) % waves.size();
         std::size_t index = waves.size();
         Word highest_priority = 0;
         for (std::size_t attempt = 0; attempt < waves.size(); ++attempt) {
@@ -1521,20 +1522,37 @@ public:
             if (candidate_wave.halted || waiting[candidate] || candidate_wave.sleep_ticks != 0) {
                 continue;
             }
-            // DS_ORDERED_COUNT is ordered by guest wave creation order. Do
-            // not let scheduler priority or host subgroup arbitration make a
-            // later wave consume the counter first.
+            // DS_ORDERED_COUNT is ordered by guest wave creation order for
+            // each OFFSET0 word. A later wave cannot consume this counter
+            // before its slot reaches that wave, regardless of priority.
             if (candidate_wave.pc < code.size() &&
-                IsOrderedGdsInstruction(code[candidate_wave.pc]) && candidate != ordered_wave) {
-                continue;
+                IsOrderedGdsInstruction(code[candidate_wave.pc])) {
+                const Word slot = GdsOrderedCounterSlot(code[candidate_wave.pc]);
+                auto& next = ordered_waves[slot];
+                for (std::size_t skipped = 0;
+                     skipped < waves.size() && waves[next].halted; ++skipped)
+                    next = (next + 1) % waves.size();
+                if (candidate != next)
+                    continue;
             }
             if (index == waves.size() || candidate_wave.priority > highest_priority) {
                 index = candidate;
                 highest_priority = candidate_wave.priority;
             }
         }
-        if (index == waves.size())
-            return ResolveBarrier(code, buffers);
+        if (index == waves.size()) {
+            const auto prior_generation = generation;
+            const auto status = ResolveBarrier(code, buffers);
+            if (status != Status::Advanced || generation != prior_generation)
+                return status;
+            if (std::ranges::any_of(waves, [](const WaveState& wave) {
+                    return !wave.halted && wave.sleep_ticks != 0;
+                }))
+                return Status::Advanced;
+            return std::ranges::any_of(waiting, [](bool value) { return value; })
+                       ? Status::BarrierMismatch
+                       : Status::InvalidProgram;
+        }
         auto& wave = waves[index];
         {
             if (wave.pc >= code.size() || (wave.exec & ~wave.valid)) {
@@ -1639,7 +1657,7 @@ public:
                     return status;
                 if (IsOrderedGdsInstruction(inst) &&
                     (static_cast<Word>(inst.imm >> 32) & GdsOrderedDone))
-                    ordered_wave = (ordered_wave + 1) % waves.size();
+                    AdvanceOrderedWave(GdsOrderedCounterSlot(inst));
                 break;
             }
             case Op::ScalarBufferRead:
@@ -1695,8 +1713,6 @@ public:
                 if (result != Status::Advanced && result != Status::Halted) {
                     return result;
                 }
-                if (result == Status::Halted && index == ordered_wave)
-                    ordered_wave = (ordered_wave + 1) % waves.size();
                 break;
             }
             }
@@ -4739,9 +4755,14 @@ private:
     std::vector<Word> lds;
     std::vector<Word> defined;
     std::size_t cursor{};
-    std::size_t ordered_wave{};
+    std::array<std::size_t, GdsOrderedCounterSlots> ordered_waves{};
     std::size_t generation{};
     LdsMode lds_mode;
+
+    void AdvanceOrderedWave(Word slot) {
+        auto& wave = ordered_waves.at(slot);
+        wave = (wave + 1) % waves.size();
+    }
 };
 
 } // namespace Shader::Virtual

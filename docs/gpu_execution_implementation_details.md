@@ -93,12 +93,13 @@ dword ごとに検査し、1 なら当該語を置換、0 なら保持する。�
 アクセスした lane の中に helper が含まれる形を既存の拒否条件で維持する。
 
 **DS_ORDERED_COUNT。** virtual 経路は OFFSET0 で選ぶ 32-bit GDS word に対し、選択した
-最下位 active/export lane の VGPR 値で add または swap し、old を同じ lane に返す。
-Workgroup 内の wave は生成順で進み、release だけでは次 wave に移らず、done または wave
-終了で進む。Graphics は GDS 操作がすべて ordered count の複数 stage を planner 順に実行し、
+最下位 active/export lane の VGPR 値で add または swap し、old を EXEC の全 lane に返す。
+通常 Compute は OFFSET0 の各 aligned U32 word に独立した workgroup wave cursor を持ち、
+生成順で進む。release だけでは同じ wave を保持し、done で次 wave に進む。終了 wave は
+その slot の次回参照時に飛ばす。Graphics は GDS 操作がすべて ordered count の複数 stage を planner 順に実行し、
 stage 間で private GDS payload を引き継いで draw 成功後に公開する。offset1 の stage 値は CS=0、PS=1、
 VS/LS/HS/TES=2、GS=3 の候補表と照合し、不一致は拒否する。現在の互換モデルは counter ごと
-の独立 queue ではなく各 stage 全体に一つの順序を適用する。通常 GDS との stage 混在、GWS
+の独立 queue を replay cohort 間では共有しない。通常 GDS との stage 混在、GWS
 併用、間接 cohort、別 queue の scheduler 状態共有は未対応で、その形は明示的に拒否する。
 
 | レコード | メモリ上の U32 順 |

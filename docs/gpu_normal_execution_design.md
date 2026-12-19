@@ -19,7 +19,7 @@
 
 - B128 の更新述語、operand、16-byte alignment、旧 4 dword と extension の定義は[既存の実装仕様](gpu_remaining_implementation_spec.md#3-メモリldsgdsgws)を使う。実行する全 lane のアドレス・入力・旧メモリの定義済み状態・所有範囲を事前に検査し、置換入力を宛先 VGPR に触る前に保存する。CPU、通常 GLSL、協調 GLSL で同じ 4 dword を一操作として扱う。
 - 同一 wave の同址競合は通常の virtual 経路で論理 lane 昇順を採用する。lane 31 と 32 の場合、32 が読む旧値には 31 の更新が含まれる。wave をまたぐ競合は既存順序付き scheduler が参加 wave と backing を管理できる形に限定し、既存 scheduler が実行を許可した順に公開する。参加者・依存関係が判明しない形は共通の順序を仮定しない。異常な最終 lane を含む場合、全 lane のメモリと旧値 VGPR を維持する。
-- `DS_ORDERED_COUNT` は既存の dispatch-serialized creation-order を通常 Compute の初期モデルとして維持する。同一 allocation の要求にだけ順序を付け、`APPEND/CONSUME` の状態と共有しない。[候補実行設計の状態遷移表](gpu_candidate_execution_design.md#gds-ordered-counter-と同期)を使う拡張は、group linear index → group 内 wave index の順で列挙する。release のみでは次 wave に進めず、done で進める。空 EXEC の要求は作らない。graphics ordered count と dispatch 間で存続する counter は、順序の入力・所有根拠が得られるまで範囲外。
+- `DS_ORDERED_COUNT` は通常 Compute で OFFSET0 の 64 個の aligned U32 counter slot ごとに独立した group-local wave cursor を持つ。各 slot は wave creation order で進み、release のみでは同じ wave を保持し、done で次 waveへ進む。halt 済み wave はその slot の次回参照時に飛ばす。`APPEND/CONSUME` の状態と共有しない。空 EXEC の要求は作らない。Graphics の replay cohort 間の slot 独立化、および dispatch を越える counter 状態は別の scope として未接続。
 
 ## GWS を使う Graphics
 

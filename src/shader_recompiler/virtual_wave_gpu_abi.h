@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 182;
+constexpr Word AbiVersion = 183;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -21,7 +21,8 @@ constexpr Word MaxRawBuffers = 128;
 static_assert(MaxRawBuffers == DrawTracePolicyWords * 32);
 constexpr Word MaxGraphicsSnapshotWords = 8 * 1024 * 1024;
 constexpr Word ParallelReadOnlyGroups = std::numeric_limits<Word>::max();
-constexpr Word HeaderWords = 3;
+constexpr Word OrderedCounterHeader = 3;
+constexpr Word HeaderWords = OrderedCounterHeader + GdsOrderedCounterSlots;
 constexpr Word Pc = 0;
 constexpr Word Halted = 1;
 constexpr Word Waiting = 2;
@@ -152,8 +153,6 @@ constexpr Word WaveCount(Word invocations) {
     return (invocations + Width - 1) / Width;
 }
 
-inline constexpr Word OrderedWaveShift = 20;
-inline constexpr Word OrderedWaveMask = ((1u << 10) - 1u) << OrderedWaveShift;
 
 constexpr Word GroupWords(Word invocations, Word lds_words) {
     if (invocations == 0 || invocations > WorkgroupState::MaxInvocations ||
@@ -270,15 +269,19 @@ inline std::vector<Word> PackWorkgroup(Word invocations, const WorkgroupState& g
         lds[i] = {group.LdsValue(i), group.LdsDefinedBytes(i)};
     }
     auto state = PackInitialGroup(invocations, group.Waves(), lds);
-    if (state.empty() || group.BarrierGeneration() >= GuestLdsM0Bound) {
+    if (state.empty() || group.BarrierGeneration() >= GuestLdsM0Bound ||
+        group.Waves().empty() || group.Cursor() >= group.Waves().size()) {
         return {};
     }
     state[0] = static_cast<Word>(status);
     state[1] = static_cast<Word>(group.Cursor());
-    if (group.OrderedWave() >= (1u << 10))
-        return {};
-    state[2] = static_cast<Word>(group.BarrierGeneration()) |
-               (static_cast<Word>(group.OrderedWave()) << OrderedWaveShift);
+    state[2] = static_cast<Word>(group.BarrierGeneration());
+    for (Word slot = 0; slot < GdsOrderedCounterSlots; ++slot) {
+        const auto wave = group.OrderedWave(slot);
+        if (wave >= group.Waves().size())
+            return {};
+        state[OrderedCounterHeader + slot] = static_cast<Word>(wave);
+    }
     if (group.UsesGuestLdsBound())
         state[2] |= GuestLdsM0Bound;
     if (group.HasLanePrivateLds()) {

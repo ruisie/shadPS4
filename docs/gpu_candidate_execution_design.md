@@ -100,6 +100,10 @@ counter は候補では U32、M0 は allocation lookup で既に解決した sna
 未知の wave 順を M0 値から生成しない。generation sequence は guest 入力を列挙した順に
 dispatch なら group linear index と group-local wave index、graphics なら stage が
 組んだ cohort の順から付ける。候補結果を PS4 の実際の生成順と同一視しない。
+現行の Compute scheduler は OFFSET0 の aligned counter word ごとに 64-slot header 内の
+cursor を保持する。これにより異なる GDS counter の待ち wave は互いを塞がず、同じ counter
+の反復要求は各 wave の `done` ごとに creation-order で一巡する。Graphics replay cohort
+間の counter 別 cursor と record を越える backing はまだこの実装範囲に含めない。
 
 | イベント | 候補状態遷移 |
 | --- | --- |
