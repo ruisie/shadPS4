@@ -2834,7 +2834,7 @@ bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,ivec2 of
 // and is never filtered or included in derivative length.
 bool sample_line(uint start,uint width,uint x,uint cx,int offset_q8,
                  bool unnormalized,bool linear,uint component,uint border,uint reduction,
-                 out uint value) {
+                 bool comparison,uint reference,uint compare_fn,out uint value) {
     int qx;
     if(mirrored_border_mode(cx)) x &= 0x7fffffffu;
     if(!texture_coordinate(x,unnormalized?1u:width,qx))return false;
@@ -2842,13 +2842,19 @@ bool sample_line(uint start,uint width,uint x,uint cx,int offset_q8,
     int ix=floor_q8(qx-(linear?128:0));
     uint x0=address_texel(ix,width,cx);
     if (x0 != width) sample_trace_tap(start+x0*4u);
-    uint p0=x0==width?border:words[start+x0*4u+component];
+    uint raw0=x0==width?border:words[start+x0*4u+component],p0;
+    if(comparison) {
+        if(!compare_depth(reference,raw0,compare_fn,p0))return false;
+    } else p0=raw0;
     if(!linear){value=p0;return reduction==0u||fp_finite(value);}
     uint fx=uint(qx-128-ix*256);
     if (reduction != 0u && fx == 0u) { value=p0; return fp_finite(value); }
     uint x1=address_texel(ix+1,width,cx);
     if (x1 != width) sample_trace_tap(start+x1*4u);
-    uint p1=x1==width?border:words[start+x1*4u+component];
+    uint raw1=x1==width?border:words[start+x1*4u+component],p1;
+    if(comparison) {
+        if(!compare_depth(reference,raw1,compare_fn,p1))return false;
+    } else p1=raw1;
     return texture_filter(p0,p1,fx,reduction,value);
 }
 
@@ -2874,7 +2880,8 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
     }
     if(kind==4u||kind==5u)
         return sample_line(start+layer0*w*4u,w,x,cx,offset_q8.x,unnormalized,
-                           linear,component,border,reduction,value);
+                           linear,component,border,reduction,comparison,reference,
+                           compare_fn,value);
     if(seamless_cube)return sample_seamless_cube(start,w,layer0,x,y,offset_q8.xy,
         linear,component,gather_tap,comparison,reference,compare_fn,value);
     uint v0,v1;
@@ -4353,7 +4360,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     // face dimensions for LOD. Unnormalized coordinates remain gated; normalized
     // offsets are checked after conversion to face-local Q8 coordinates.
     if(cube&&unnormalized)return INVALID;
-    if((comparison&&(volume||one_d))||(gather&&(volume||one_d)))return INVALID;
+    if((comparison&&volume)||(gather&&(volume||one_d)))return INVALID;
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;

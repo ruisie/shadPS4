@@ -2799,7 +2799,7 @@ private:
         // the selected face before seamless filtering.
         if (cube && unnormalized)
             return Status::InvalidProgram;
-        if ((comparison && (volume || one_d)) || (gather && (volume || one_d)))
+        if ((comparison && volume) || (gather && (volume || one_d)))
             return Status::InvalidProgram;
         const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
         const bool integer_snapshot = (data[0] & ImageSnapshotInteger) != 0;
