@@ -2483,12 +2483,17 @@ private:
         bool image_alias = false;
         Word binding_index = 0;
         auto data = FindImageStorage(resources, wave, inst.b, true, &image_alias, &binding_index);
-        const auto format = StorageImageFormat::Decode(wave.sgpr[inst.b + 1]);
+        const Word format_word = wave.sgpr[inst.b + 1];
+        const auto format = StorageImageFormat::Decode(format_word);
+        const auto channel_codec = CoherentImageCodec::Decode(format_word);
         const auto packed_transfer = packed ?
-            PackedImageTransfer::Describe(wave.sgpr[inst.b + 1], wave.sgpr[inst.b + 3]) :
+            PackedImageTransfer::Describe(format_word, wave.sgpr[inst.b + 3]) :
             std::nullopt;
         if ((packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
-            (format && atomic) || (!packed && !format && !atomic && payload == 7u))
+            (format && atomic) ||
+            (!packed && !format && !channel_codec && !atomic && payload == 7u) ||
+            (!packed && !format && channel_codec &&
+             (payload >> channel_codec->codec.format.components)))
             return Status::InvalidProgram;
         if (!atomic && !packed &&
             !FlatImageSnapshot::IdentityPhysicalSelection(wave.sgpr[inst.b + 1],
@@ -2553,14 +2558,15 @@ private:
         }
         const Word word1 = wave.sgpr[inst.b + 1], word3 = wave.sgpr[inst.b + 3];
         // Only a complete physical store earns the whole-texel certificate.
-        // Identity-selected typed partial stores can instead name the exact
-        // canonical channels they update, but only without physical aliases.
+        // Identity-selected codec-backed partial stores can instead name
+        // exact canonical channels, but only without physical aliases.
         const Word physical_components = FlatImageSnapshot::CoherentComponents(word1);
         const bool identity_selection = FlatImageSnapshot::IdentityPhysicalSelection(word1, word3);
         const bool full_store = packed || (identity_selection &&
             payload == ((1u << physical_components) - 1u));
-        const bool channel_store = !atomic && !packed && !image_alias && format &&
-            identity_selection && physical_components == format->format.components &&
+        const bool channel_store = !atomic && !packed && !image_alias && channel_codec &&
+            identity_selection &&
+            physical_components == channel_codec->codec.format.components &&
             payload != ((1u << physical_components) - 1u);
         const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, word1, word3)
                                    : full_store ? DrawTraceStore

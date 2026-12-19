@@ -180,17 +180,17 @@ alias and ordering logic; it does not establish host-visible ordering. Source-le
 physical bytes and cross-format transfers. No build, test execution, Vulkan validation or game
 comparison was run.
 
-### Masked typed storage-image writes
+### Masked codec-backed storage-image writes
 
-Typed image stores compact selected-channel operands into consecutive VGPRs; the dmask bit order
-maps those operands to destination texel channels. Virtual CPU and Vulkan execution now accept
-sparse masks, quantize each operand using its destination channel format, and merge only selected
-channels with the prior texel. Virtual typed stores require identity component selection;
-non-identity selection remains rejected because guest store swizzling is not modeled. Multiple
-lanes in one workgroup can merge disjoint channels at the same texel; conflicting
-values for a shared selected channel reject. Partial stores keep the exclusive image-trace class,
-so graphics replay rejects cross-invocation overlap without an ordering proof. Native translation
-sends every non-`0xf` store to virtual execution because
+Image stores compact selected-channel operands into consecutive VGPRs; the dmask bit order maps
+those operands to destination texel channels. Virtual CPU and Vulkan execution accept sparse masks,
+quantize fixed-format operands, retain raw 32-bit fields, and merge only selected channels with the
+prior texel. The selected channel representation must be identity-mapped; non-identity selection
+remains rejected because guest store swizzling is not modeled. Multiple lanes in one workgroup can
+merge disjoint channels at the same texel; conflicting values for a shared selected channel reject.
+Graphics replay tracks selected canonical channel words for codec-backed, non-aliased stores, so
+cross-invocation writes to different channels can coexist. Aliased views and unsupported codecs
+retain whole-texel exclusive tracking. Native translation sends every non-`0xf` store to virtual execution because
 SPIR-V `OpImageWrite` cannot preserve masked-off channels. No build, runtime or PS4 comparison was
 run.
 

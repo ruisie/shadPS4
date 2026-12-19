@@ -614,14 +614,14 @@ public:
             const auto key = Image(low, high);
             std::optional<Word> component_mask;
             if (channel_store) {
-                const auto format = StorageImageFormat::Decode(key.descriptor[1]);
-                if (!writes || low.image_alias || !format ||
+                const auto codec = CoherentImageCodec::Decode(key.descriptor[1]);
+                if (!writes || low.image_alias || !codec ||
                     !FlatImageSnapshot::IdentityPhysicalSelection(key.descriptor[1],
                                                                   key.descriptor[3]) ||
                     FlatImageSnapshot::CoherentComponents(key.descriptor[1]) !=
-                        format->format.components ||
-                    (channel_mask >> format->format.components) ||
-                    channel_mask == ((1u << format->format.components) - 1u))
+                        codec->codec.format.components ||
+                    (channel_mask >> codec->codec.format.components) ||
+                    channel_mask == ((1u << codec->codec.format.components) - 1u))
                     return std::nullopt;
                 component_mask = channel_mask;
             }

@@ -7027,10 +7027,20 @@ uint step_wave(uint w) {
             component_bytes, components, number, packed_format);
         uint packed_word = words[base+SGPR+b+1u];
         uint selection_word = words[base+SGPR+b+3u];
+        uint word1 = packed_word, word3 = selection_word;
+        uint coherent_bytes = 0u, physical_components = 0u;
+        uint physical_number = 0u, coherent_packed_format = 0u;
+        bool coherent_raw32 = false;
+        bool coherent_format = coherent_image_format(word1, coherent_bytes,
+            physical_components, physical_number, coherent_packed_format, coherent_raw32);
+        bool identity_selection = coherent_identity_selection(word1, word3);
         if ((!atom && !packed &&
-             !coherent_identity_selection(packed_word, selection_word)) ||
+             !identity_selection) ||
             (packed && !packed_image_mask(packed_word,selection_word,payload,true)) ||
-            (converted_format && atom) || (!packed && !converted_format && !atom && payload == 7u))
+            (converted_format && atom) ||
+            (!packed && !converted_format && !coherent_format && !atom && payload == 7u) ||
+            (!packed && !converted_format && coherent_format && !atom &&
+             (payload >> physical_components)))
             return INVALID;
         uint start = buffer_data + first;
         ImageSnapshotLayout image_layout;
@@ -7075,19 +7085,14 @@ uint step_wave(uint w) {
                         if((packed||(payload&(1u<<channel))!=0u)&&
                            values[lane][channel]!=values[other][channel])return CONFLICTING_WRITES;
         }
-        uint word1 = words[base + SGPR + b + 1u], word3 = words[base + SGPR + b + 3u];
         bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
         uint atomic_number = (word1 >> 26u) & 15u;
         bool raw_r32 = ((word1 >> 20u) & 63u) == 4u &&
                        (atomic_number == 4u || atomic_number == 5u) && (word3 & 7u) == 4u;
-        uint cb = 0u, physical_components = 0u, physical_number = 0u, pf = 0u;
-        bool raw32 = false;
-        bool identity_selection = coherent_identity_selection(word1, word3);
-        bool full_store = packed || (coherent_image_format(word1, cb, physical_components,
-            physical_number, pf, raw32) && identity_selection &&
+        bool full_store = packed || (coherent_format && identity_selection &&
             payload == ((1u << physical_components) - 1u));
-        bool channel_store = !atom && !packed && !alias && converted_format &&
-            identity_selection && physical_components == components &&
+        bool channel_store = !atom && !packed && !alias &&
+            identity_selection && coherent_format && !(payload >> physical_components) &&
             payload != ((1u << physical_components) - 1u);
         uint access = atom ? (raw_r32 ? draw_trace_atomic_class(fn, 1u, rtn) : 2u) :
                       full_store ? 19u :
