@@ -3826,7 +3826,18 @@ const uint MODIFIER_FRACT_F32 = 53u, MODIFIER_LDEXP_F32 = 54u;
 const uint MODIFIER_RNDNE_F32 = 55u, MODIFIER_MIN_F32 = 56u, MODIFIER_MAX_F32 = 57u;
 const uint MODIFIER_LEGACY_MUL_F32 = 58u, MODIFIER_LEGACY_MIN_F32 = 59u;
 const uint MODIFIER_LEGACY_MAX_F32 = 60u, MODIFIER_FREXP_EXP_F32 = 61u;
-const uint MODIFIER_FREXP_MANT_F32 = 62u, MODIFIER_MAX = MODIFIER_FREXP_MANT_F32;
+const uint MODIFIER_FREXP_MANT_F32 = 62u, MODIFIER_RCP_F32 = 63u;
+const uint MODIFIER_RCP_CLAMP_F32 = 64u, MODIFIER_RCP_LEGACY_F32 = 65u;
+const uint MODIFIER_RSQ_F32 = 66u, MODIFIER_RSQ_CLAMP_F32 = 67u;
+const uint MODIFIER_RSQ_LEGACY_F32 = 68u, MODIFIER_SQRT_F32 = 69u;
+const uint MODIFIER_EXP_F32 = 70u, MODIFIER_LOG_F32 = 71u;
+const uint MODIFIER_LOG_CLAMP_F32 = 72u, MODIFIER_SIN_F32 = 73u;
+const uint MODIFIER_COS_F32 = 74u, MODIFIER_FLOOR_I32_F32 = 75u;
+const uint MODIFIER_RPI_I32_F32 = 76u, MODIFIER_F32_TO_I32 = 77u;
+const uint MODIFIER_F32_TO_U32 = 78u, MODIFIER_BYTE0_TO_F32 = 79u;
+const uint MODIFIER_BYTE1_TO_F32 = 80u, MODIFIER_BYTE2_TO_F32 = 81u;
+const uint MODIFIER_BYTE3_TO_F32 = 82u, MODIFIER_OFFSET_I4_TO_F32 = 83u;
+const uint MODIFIER_MAX = MODIFIER_OFFSET_I4_TO_F32;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool modifier_half_arithmetic(uint f){return f>=MODIFIER_HALF_ADD&&f<=MODIFIER_HALF_MAX;}
 bool modifier_writes_vcc(uint f){return f>=MODIFIER_ADD_CARRY_OUT&&f<=MODIFIER_SUBREV_BORROW_IN;}
@@ -3847,9 +3858,10 @@ bool valid_sdwa_float_selection(uint f,uint src,uint dst){
 bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||
     (f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FRACT_F32)||f==MODIFIER_RNDNE_F32||
     f==MODIFIER_FREXP_EXP_F32||f==MODIFIER_FREXP_MANT_F32||
+    (f>=MODIFIER_RCP_F32&&f<=MODIFIER_OFFSET_I4_TO_F32)||
     modifier_int_to_float(f)||modifier_half_conversion(f);}
 bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f)||
-    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FREXP_MANT_F32);}
+    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_OFFSET_I4_TO_F32);}
 uint modifier_float_function(uint f){
     if(f==31u)return 7u;
     if(f==32u)return 8u;
@@ -3868,6 +3880,27 @@ uint modifier_float_function(uint f){
     if(f==MODIFIER_LEGACY_MAX_F32)return FP_LEGACY_MAX;
     if(f==MODIFIER_FREXP_EXP_F32)return 21u;
     if(f==MODIFIER_FREXP_MANT_F32)return FP_FREXP_MANT;
+    if(f==MODIFIER_RCP_F32)return FP_RCP;
+    if(f==MODIFIER_RCP_CLAMP_F32)return FP_RCP_CLAMP;
+    if(f==MODIFIER_RCP_LEGACY_F32)return FP_RCP_LEGACY;
+    if(f==MODIFIER_RSQ_F32)return FP_RSQ;
+    if(f==MODIFIER_RSQ_CLAMP_F32)return FP_RSQ_CLAMP;
+    if(f==MODIFIER_RSQ_LEGACY_F32)return FP_RSQ_LEGACY;
+    if(f==MODIFIER_SQRT_F32)return FP_SQRT;
+    if(f==MODIFIER_EXP_F32)return FP_EXP2;
+    if(f==MODIFIER_LOG_F32)return FP_LOG2;
+    if(f==MODIFIER_LOG_CLAMP_F32)return FP_LOG2_CLAMP;
+    if(f==MODIFIER_SIN_F32)return FP_SIN_TURNS;
+    if(f==MODIFIER_COS_F32)return FP_COS_TURNS;
+    if(f==MODIFIER_FLOOR_I32_F32)return FP_FLOOR_I32;
+    if(f==MODIFIER_RPI_I32_F32)return FP_RPI_I32;
+    if(f==MODIFIER_F32_TO_I32)return 9u;
+    if(f==MODIFIER_F32_TO_U32)return 10u;
+    if(f==MODIFIER_BYTE0_TO_F32)return 11u;
+    if(f==MODIFIER_BYTE1_TO_F32)return 12u;
+    if(f==MODIFIER_BYTE2_TO_F32)return 13u;
+    if(f==MODIFIER_BYTE3_TO_F32)return 14u;
+    if(f==MODIFIER_OFFSET_I4_TO_F32)return 26u;
     if(f==13u)return 0u;
     if(f==14u||f==15u)return 1u;
     if(f==16u)return 2u;
@@ -3988,6 +4021,27 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     case MODIFIER_LEGACY_MAX_F32:return fp_eval(FP_LEGACY_MAX,x,y,mode);
     case MODIFIER_FREXP_EXP_F32:return fp_eval(21u,x,0u,mode);
     case MODIFIER_FREXP_MANT_F32:return fp_eval(FP_FREXP_MANT,x,0u,mode);
+    case MODIFIER_RCP_F32:return fp_eval(FP_RCP,x,0u,mode);
+    case MODIFIER_RCP_CLAMP_F32:return fp_eval(FP_RCP_CLAMP,x,0u,mode);
+    case MODIFIER_RCP_LEGACY_F32:return fp_eval(FP_RCP_LEGACY,x,0u,mode);
+    case MODIFIER_RSQ_F32:return fp_eval(FP_RSQ,x,0u,mode);
+    case MODIFIER_RSQ_CLAMP_F32:return fp_eval(FP_RSQ_CLAMP,x,0u,mode);
+    case MODIFIER_RSQ_LEGACY_F32:return fp_eval(FP_RSQ_LEGACY,x,0u,mode);
+    case MODIFIER_SQRT_F32:return fp_eval(FP_SQRT,x,0u,mode);
+    case MODIFIER_EXP_F32:return fp_eval(FP_EXP2,x,0u,mode);
+    case MODIFIER_LOG_F32:return fp_eval(FP_LOG2,x,0u,mode);
+    case MODIFIER_LOG_CLAMP_F32:return fp_eval(FP_LOG2_CLAMP,x,0u,mode);
+    case MODIFIER_SIN_F32:return fp_eval(FP_SIN_TURNS,x,0u,mode);
+    case MODIFIER_COS_F32:return fp_eval(FP_COS_TURNS,x,0u,mode);
+    case MODIFIER_FLOOR_I32_F32:return fp_eval(FP_FLOOR_I32,x,0u,mode);
+    case MODIFIER_RPI_I32_F32:return fp_eval(FP_RPI_I32,x,0u,mode);
+    case MODIFIER_F32_TO_I32:return fp_eval(9u,x,0u,mode);
+    case MODIFIER_F32_TO_U32:return fp_eval(10u,x,0u,mode);
+    case MODIFIER_BYTE0_TO_F32:return fp_eval(11u,x,0u,mode);
+    case MODIFIER_BYTE1_TO_F32:return fp_eval(12u,x,0u,mode);
+    case MODIFIER_BYTE2_TO_F32:return fp_eval(13u,x,0u,mode);
+    case MODIFIER_BYTE3_TO_F32:return fp_eval(14u,x,0u,mode);
+    case MODIFIER_OFFSET_I4_TO_F32:return fp_eval(26u,x,0u,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -5887,13 +5941,13 @@ uint apply_float_mode(uint op, uint value, uint override_bits, uint extension) {
     case FLOAT64_ALU: shift = 5u; wide = true; break;
     case FLOAT64_FMA: case FLOAT64_DIVIDE: shift = 35u; wide = true; break;
     case SDWA_ALU: {
-        uint fn = (value & 31u) | ((value >> 25u) & 32u);
+        uint fn = (value & 31u) | ((value >> 25u) & 96u);
         if (!modifier_float(fn) && fn != 28u) return value;
         shift = 22u; wide = false;
         break;
     }
     case DPP_ALU: {
-        uint fn = ((value >> 18u) & 31u) | ((extension & 1u) << 5u);
+        uint fn = ((value >> 18u) & 31u) | ((extension & 3u) << 5u);
         if (!modifier_float(fn) && fn != 28u) return value;
         shift = 23u; wide = false;
         break;
@@ -6421,7 +6475,7 @@ uint step_wave(uint w) {
         break;
     }
     case SDWA_ALU: {
-        uint f=(imm.x&31u)|((imm.x>>25u)&32u),ka=(imm.x>>5u)&3u,kb=(imm.x>>7u)&3u,
+        uint f=(imm.x&31u)|((imm.x>>25u)&96u),ka=(imm.x>>5u)&3u,kb=(imm.x>>7u)&3u,
              s0=(imm.x>>9u)&7u,s1=(imm.x>>12u)&7u,ds=(imm.x>>15u)&7u,
              unused=(imm.x>>20u)&3u;
         uint mode = (imm.x >> 22u) & 15u, m0 = (imm.x >> 26u) & 3u,
@@ -6438,7 +6492,7 @@ uint step_wave(uint w) {
             : !valid_sdwa_float_selection(f,s0,ds)||
                   (ldexp?(s1>6u||sx||m1!=0u):(s1!=6u||sx||sy))||
                   (modifier_half_conversion(f)&&imm.y!=0u);
-        if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>MODIFIER_MAX||dst>=256u||
+        if(imm.y>7u||f>MODIFIER_MAX||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
            (modifier_half_arithmetic(f)||
@@ -6482,15 +6536,15 @@ uint step_wave(uint w) {
     }
     case DPP_ALU: {
         uint ctrl=imm.x&511u,rows=(imm.x>>10u)&15u,banks=(imm.x>>14u)&15u,
-             mode=(imm.x>>23u)&15u,f=((imm.x>>18u)&31u)|((imm.y&1u)<<5u),
-             m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u,output=(imm.y>>1u)&7u;
+             mode=(imm.x>>23u)&15u,f=((imm.x>>18u)&31u)|((imm.y&3u)<<5u),
+             m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u,output=(imm.y>>2u)&7u;
         bool bound=(imm.x&512u)!=0u,fetch_inactive=(imm.x&0x80000000u)!=0u,
              unary=modifier_unary(f),accumulate=f==28u,
              half_arithmetic=modifier_half_arithmetic(f),
              floating=modifier_float(f)||half_arithmetic;
         bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
         bool reads_vcc=modifier_reads_vcc(f),writes_vcc=modifier_writes_vcc(f);
-        if((imm.y&~15u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
+        if((imm.y&~31u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (writes_vcc&&(!bound||rows!=15u||banks!=15u))||
            !modifier_output_valid(f,output)||!modifier_input_valid(f,m0,m1)||

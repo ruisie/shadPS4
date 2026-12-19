@@ -550,6 +550,29 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_MAX_LEGACY_F32:return F::LegacyMaxF32;
     case Opcode::V_FREXP_EXP_I32_F32:return F::FrexpExponentF32;
     case Opcode::V_FREXP_MANT_F32:return F::FrexpMantissaF32;
+    case Opcode::V_RCP_F32:return F::RcpF32;
+    case Opcode::V_RCP_CLAMP_F32:return F::RcpClampF32;
+    case Opcode::V_RCP_LEGACY_F32:return F::RcpLegacyF32;
+    case Opcode::V_RSQ_F32:return F::RsqF32;
+    case Opcode::V_RSQ_CLAMP_F32:return F::RsqClampF32;
+    case Opcode::V_RSQ_LEGACY_F32:return F::RsqLegacyF32;
+    case Opcode::V_SQRT_F32:return F::SqrtF32;
+    case Opcode::V_EXP_F32:
+    case Opcode::V_EXP_LEGACY_F32:return F::ExpF32;
+    case Opcode::V_LOG_F32:
+    case Opcode::V_LOG_LEGACY_F32:return F::LogF32;
+    case Opcode::V_LOG_CLAMP_F32:return F::LogClampF32;
+    case Opcode::V_SIN_F32:return F::SinF32;
+    case Opcode::V_COS_F32:return F::CosF32;
+    case Opcode::V_CVT_FLR_I32_F32:return F::FloorToI32F32;
+    case Opcode::V_CVT_RPI_I32_F32:return F::RoundPlusHalfToI32F32;
+    case Opcode::V_CVT_I32_F32:return F::F32ToI32;
+    case Opcode::V_CVT_U32_F32:return F::F32ToU32;
+    case Opcode::V_CVT_F32_UBYTE0:return F::Byte0ToF32;
+    case Opcode::V_CVT_F32_UBYTE1:return F::Byte1ToF32;
+    case Opcode::V_CVT_F32_UBYTE2:return F::Byte2ToF32;
+    case Opcode::V_CVT_F32_UBYTE3:return F::Byte3ToF32;
+    case Opcode::V_CVT_OFF_F32_I4:return F::OffsetI4ToF32;
     default:return std::nullopt;
     }
 }
@@ -885,7 +908,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                  EncodeOperand(y,true);
             if(!Vector(z)||!lhs||!rhs)return bad();
             op={Op::SdwaAlu,z.code,lhs->value,rhs->value,
-                (static_cast<Mask>(*fn)&31u)|(Mask{static_cast<Word>(*fn)&32u}<<25)|
+                (static_cast<Mask>(*fn)&31u)|(Mask{static_cast<Word>(*fn)&96u}<<25)|
                 (static_cast<Mask>(lhs->kind)<<5)|
                 (static_cast<Mask>(rhs->kind)<<7)|(Mask{s0}<<9)|(Mask{s1}<<12)|
                 (Mask{ds}<<15)|(Mask{sx}<<18)|(Mask{sy}<<19)|(Mask{unused}<<20)|
@@ -926,8 +949,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|
                 (Mask{dp.bank_mask}<<14)|(Mask{static_cast<Word>(*fn)&31u}<<18)|
                 (Mask{floating?*arithmetic_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)|
-                (Mask{dp.fetch_inactive}<<31)|(Mask{static_cast<Word>(*fn)>>5}<<32)|
-                (Mask{*output}<<33)};
+                (Mask{dp.fetch_inactive}<<31)|
+                (Mask{(static_cast<Word>(*fn)>>5)&3u}<<32)|(Mask{*output}<<34)};
             result.code.push_back(op);
             continue;
         }

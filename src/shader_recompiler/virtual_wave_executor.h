@@ -1035,9 +1035,15 @@ enum class ModifierFunction : Word {
     RoundEvenF32, MinF32, MaxF32,
     LegacyMulF32, LegacyMinF32, LegacyMaxF32,
     FrexpExponentF32, FrexpMantissaF32,
+    RcpF32, RcpClampF32, RcpLegacyF32, RsqF32, RsqClampF32, RsqLegacyF32,
+    SqrtF32, ExpF32, LogF32, LogClampF32, SinF32, CosF32,
+    FloorToI32F32, RoundPlusHalfToI32F32,
+    F32ToI32, F32ToU32,
+    Byte0ToF32, Byte1ToF32, Byte2ToF32, Byte3ToF32,
+    OffsetI4ToF32,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
-static_assert(static_cast<Word>(ModifierFunction::FrexpMantissaF32) < 64);
+static_assert(static_cast<Word>(ModifierFunction::OffsetI4ToF32) < 128);
 constexpr bool ModifierIntToFloat(ModifierFunction f) {
     return f == ModifierFunction::SignedToF32 || f == ModifierFunction::UnsignedToF32;
 }
@@ -1078,17 +1084,18 @@ constexpr bool ModifierUnary(ModifierFunction f) {
            ((f >= ModifierFunction::TruncF32 && f <= ModifierFunction::FractF32) ||
             f == ModifierFunction::RoundEvenF32 ||
             f == ModifierFunction::FrexpExponentF32 ||
-            f == ModifierFunction::FrexpMantissaF32) ||
+            f == ModifierFunction::FrexpMantissaF32 ||
+            (f >= ModifierFunction::RcpF32 && f <= ModifierFunction::OffsetI4ToF32)) ||
            (f >= ModifierFunction::FindLow && f <= ModifierFunction::FindHighS) ||
            ModifierIntToFloat(f) || ModifierHalfConversion(f);
 }
 constexpr bool ModifierFloat(ModifierFunction f) {
     return (f >= ModifierFunction::AddF32 && f <= ModifierFunction::MulF32) ||
            ModifierIntToFloat(f) || ModifierHalfConversion(f) ||
-           (f >= ModifierFunction::TruncF32 && f <= ModifierFunction::FrexpMantissaF32);
+           (f >= ModifierFunction::TruncF32 && f <= ModifierFunction::OffsetI4ToF32);
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::FrexpMantissaF32;
+    return f <= ModifierFunction::OffsetI4ToF32;
 }
 constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
     using F = ModifierFunction;
@@ -1115,6 +1122,27 @@ constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
     case F::LegacyMaxF32: return Fn::LegacyMax;
     case F::FrexpExponentF32: return Fn::FrexpExponent;
     case F::FrexpMantissaF32: return Fn::FrexpMantissa;
+    case F::RcpF32: return Fn::Reciprocal;
+    case F::RcpClampF32: return Fn::ReciprocalClamp;
+    case F::RcpLegacyF32: return Fn::ReciprocalLegacy;
+    case F::RsqF32: return Fn::ReciprocalSqrt;
+    case F::RsqClampF32: return Fn::ReciprocalSqrtClamp;
+    case F::RsqLegacyF32: return Fn::ReciprocalSqrtLegacy;
+    case F::SqrtF32: return Fn::Sqrt;
+    case F::ExpF32: return Fn::Exp2;
+    case F::LogF32: return Fn::Log2;
+    case F::LogClampF32: return Fn::Log2Clamp;
+    case F::SinF32: return Fn::SinTurns;
+    case F::CosF32: return Fn::CosTurns;
+    case F::FloorToI32F32: return Fn::FloorToI32;
+    case F::RoundPlusHalfToI32F32: return Fn::RoundPlusHalfToI32;
+    case F::F32ToI32: return Fn::F32ToI32;
+    case F::F32ToU32: return Fn::F32ToU32;
+    case F::Byte0ToF32: return Fn::Byte0ToF32;
+    case F::Byte1ToF32: return Fn::Byte1ToF32;
+    case F::Byte2ToF32: return Fn::Byte2ToF32;
+    case F::Byte3ToF32: return Fn::Byte3ToF32;
+    case F::OffsetI4ToF32: return Fn::OffsetI4ToF32;
     default: return Fn::Add;
     }
 }
@@ -1186,14 +1214,14 @@ inline Mask ApplyInstructionFloatMode(Op op, Mask imm, Word override_bits) {
     case Op::Float64Divide:
         return patch(imm, 35u, true);
     case Op::SdwaAlu: {
-        const auto fn = static_cast<ModifierFunction>((imm & 31u) | ((imm >> 25u) & 32u));
+        const auto fn = static_cast<ModifierFunction>((imm & 31u) | ((imm >> 25u) & 96u));
         return (ModifierFloat(fn) || fn == ModifierFunction::MultiplyAccumulate)
                    ? patch(imm, 22u, false)
                    : imm;
     }
     case Op::DppAlu: {
         const auto fn = static_cast<ModifierFunction>(((imm >> 18u) & 31u) |
-                                                       (((imm >> 32u) & 1u) << 5u));
+                                                       (((imm >> 32u) & 3u) << 5u));
         return (ModifierFloat(fn) || ModifierHalfArithmetic(fn) ||
                 fn == ModifierFunction::MultiplyAccumulate)
                    ? patch(imm, 23u, ModifierHalfArithmetic(fn))
@@ -1288,6 +1316,27 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
     case F::LegacyMaxF32:
     case F::FrexpExponentF32:
     case F::FrexpMantissaF32:
+    case F::RcpF32:
+    case F::RcpClampF32:
+    case F::RcpLegacyF32:
+    case F::RsqF32:
+    case F::RsqClampF32:
+    case F::RsqLegacyF32:
+    case F::SqrtF32:
+    case F::ExpF32:
+    case F::LogF32:
+    case F::LogClampF32:
+    case F::SinF32:
+    case F::CosF32:
+    case F::FloorToI32F32:
+    case F::RoundPlusHalfToI32F32:
+    case F::F32ToI32:
+    case F::F32ToU32:
+    case F::Byte0ToF32:
+    case F::Byte1ToF32:
+    case F::Byte2ToF32:
+    case F::Byte3ToF32:
+    case F::OffsetI4ToF32:
         return Float32::Evaluate(ModifierFloatFunction(f), x, y, mode);
     case F::AddCarryOut:return EvalAlu(AluFunction::AddU,x,y,false,true).value;
     case F::SubBorrowOut:return EvalAlu(AluFunction::SubU,x,y,false,true).value;
@@ -2669,7 +2718,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         return next();
     }
     case Op::SdwaAlu: {
-        const auto fn=static_cast<ModifierFunction>((i.imm&31u)|((i.imm>>25u)&32u));
+        const auto fn=static_cast<ModifierFunction>((i.imm&31u)|((i.imm>>25u)&96u));
         const auto ka=static_cast<OperandKind>((i.imm>>5)&3u),
                    kb=static_cast<OperandKind>((i.imm>>7)&3u);
         const Word s0=(i.imm>>9)&7u,s1=(i.imm>>12)&7u,
@@ -2692,7 +2741,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             : !ValidSdwaFloatSelection(fn, s0, ds) ||
               (ldexp ? (s1 > 6 || sx || mod1 != 0) : (s1 != 6 || sx || sy)) ||
               (ModifierHalfConversion(fn) && output);
-        if((i.imm & (Mask{1} << 31)) || output > 7 || !ValidModifier(fn)||!vr(i.dst)||
+        if(output > 7 || !ValidModifier(fn)||!vr(i.dst)||
            s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
            ModifierHalfArithmetic(fn) ||
            (floating ? bad_float_selection : mode || mod0 || mod1 || output) ||
@@ -2750,15 +2799,15 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         const bool bound=(i.imm&512u)!=0;
         const bool fetch_inactive=(i.imm&(Mask{1}<<31))!=0;
         const auto fn=static_cast<ModifierFunction>(((i.imm>>18)&31u)|
-                                                     (((i.imm>>32)&1u)<<5));
+                                                     (((i.imm>>32)&3u)<<5));
         const Word mod0=Word(i.imm>>27)&3u,mod1=Word(i.imm>>29)&3u;
-        const Word output=Word(i.imm>>33)&7u;
+        const Word output=Word(i.imm>>34)&7u;
         const bool unary=ModifierUnary(fn),accumulate=fn==ModifierFunction::MultiplyAccumulate,
                        half_arithmetic=ModifierHalfArithmetic(fn),
                        floating=ModifierFloat(fn)||half_arithmetic||accumulate;
         const bool conditional_select=fn==ModifierFunction::ConditionalSelect;
         const bool reads_vcc=ModifierReadsVcc(fn),writes_vcc=ModifierWritesVcc(fn);
-        if((i.imm>>36)!=0||!ValidDppControl(ctrl)||!ValidModifier(fn)||
+        if((i.imm>>37)!=0||!ValidDppControl(ctrl)||!ValidModifier(fn)||
            !vr(i.dst)||!vr(i.a)||(unary?i.b!=0:!vr(i.b))||
            (writes_vcc&&(!bound||rows!=15u||banks!=15u))||
            !ModifierOutputValid(fn,output)||!ModifierInputValid(fn,mod0,mod1)||
