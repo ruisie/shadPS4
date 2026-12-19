@@ -535,8 +535,11 @@ Missing/out-of-range provoking-corner viewport indices and synchronized stages r
 face classification is carried to generated line/point fragments for `FrontFace`, stencil-face
 selection and ordered merger events. Direct TES triangle
 output uses the same face-selected replay after tessellation; TES line/point primitives pass
-through unchanged. TES edge-flag-only polygon mode remains rejected because that stage's MISC.y
-input is not captured.
+through unchanged. TES MISC.y is captured as a canonical 0/1 edge flag and can feed both
+TES-only clipped polygon-line replay and the input edge flag of a following geometry stage.
+Synthetic clip-plane boundaries have no source edge flag and are omitted; clipped segments on
+original edges inherit their source TES flag. This remains a candidate until PS4 comparison
+confirms the TES export encoding and GS strip edge association.
 For clipped polygon line mode,
 an edge segment inherits the flag of its original outgoing edge when both clip-basis endpoints lie
 on that edge; a synthetic clip-plane boundary has no original outgoing edge and is omitted. The
