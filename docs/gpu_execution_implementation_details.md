@@ -100,11 +100,10 @@ dword ごとに検査し、1 なら当該語を置換、0 なら保持する。�
 stage 間で private GDS payload を引き継いで draw 成功後に公開する。offset1 の stage 値は CS=0、PS=1、
 VS/LS/HS/TES=2、GS=3 の候補表と照合し、不一致は拒否する。現在の互換モデルは counter ごと
 の独立 queue を replay cohort 間では共有しない。通常 GDS との stage 混在、間接 cohort、別 queue の
-scheduler 状態共有は未対応で、その形は明示的に拒否する。Graphics の GWS は通常の
-非 tessellation VS と FS の間で一方の stage が GWS、もう一方が ordered GDS の場合に限り、
-別々の stage scheduler と private state を使って併用する。同じ stage、TES/LS/HS/GS を
-含む draw、または ordered 以外の GDS との併用は未対応で拒否する。この範囲は stage 順に
-基づく候補で、PS4 の実 wave 発行順との一致は未確認。
+scheduler 状態共有は未対応で、その形は明示的に拒否する。GWS と ordered GDS は、異なる shader stage で
+使い、それぞれ別の同期 contract と private state を使う場合に併用する。LS と HS は順番に実行し、
+GWS を使わない側へ GWS ledger を import/export しない。同一 stage での併用、通常 GDS、間接 cohort、
+別 queue は引き続き拒否する。stage 間の順序は候補モデルで、PS4 の wave 発行順との一致は未確認。
 
 | レコード | メモリ上の U32 順 |
 | --- | --- |

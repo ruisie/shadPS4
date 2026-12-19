@@ -3726,25 +3726,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     }
     const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
-    const bool uses_gws = std::ranges::any_of(gds_stages, [](const auto* p) {
-        return p->uses_gws;
-    });
-    const bool uses_gds = std::ranges::any_of(gds_stages, [](const auto* p) {
-        return p->uses_gds;
-    });
-    // A GWS stage and an ordered-GDS stage can share one draw transaction
-    // when their execution order is the ordinary vertex-then-fragment order.
-    // The two ledgers have separate private backing and are published only
-    // after the draw commits. Keep same-stage and patch/geometry combinations
-    // out: those need an interleaved participant scheduler, not stage order.
-    const bool vertex_fragment_split_sync =
-        !tessellated && !geometry &&
-        ((vs.uses_gws && !vs.uses_gds && fs.uses_ordered_gds && !fs.uses_gws) ||
-         (vs.uses_ordered_gds && !vs.uses_gws && fs.uses_gws && !fs.uses_gds));
+    // Distinct shader stages execute in pipeline order, so their GWS ledger
+    // and ordered-GDS payload can advance in separate private stage contracts.
+    // A single stage mixing both protocols needs one interleaved scheduler and
+    // remains unsupported.
     const bool same_stage_gws_gds = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->uses_gws && p->uses_gds;
     });
-    if (same_stage_gws_gds || (uses_gws && uses_gds && !vertex_fragment_split_sync))
+    if (same_stage_gws_gds)
         return false;
     const auto ordered_gds_stages = std::ranges::count_if(gds_stages, [](const auto* p) {
         return p->uses_ordered_gds;
@@ -5453,10 +5442,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 local_contract->gds = std::span<u32>{ordered_gds_words};
             if (hull_ordered_gds)
                 hull_contract->gds = std::span<u32>{ordered_gds_words};
-            if (local_gws || hull_gws) {
+            if (local_gws)
                 bind_persistent_gws(*local_contract);
+            if (hull_gws)
                 bind_persistent_gws(*hull_contract);
-            }
             if (!synchronized_patch_stages)
                 synchronized_patch_stages.emplace();
             synchronized_patch_stages->local = &*local_contract;
