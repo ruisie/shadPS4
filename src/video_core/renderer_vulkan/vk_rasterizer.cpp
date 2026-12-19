@@ -294,6 +294,22 @@ static bool UsesPointSprites(const AmdGpu::Regs& regs) {
                          [](const auto& input) { return input.point_sprite; });
 }
 
+static bool NativePrimitiveRestartSupported(AmdGpu::PrimitiveType type,
+                                             bool list_restart_supported,
+                                             bool patch_restart_supported) {
+    const auto topology = LiverpoolToVK::PrimitiveType(type);
+    const bool list_topology = topology == vk::PrimitiveTopology::ePointList ||
+                               topology == vk::PrimitiveTopology::eLineList ||
+                               topology == vk::PrimitiveTopology::eTriangleList ||
+                               topology == vk::PrimitiveTopology::eLineListWithAdjacency ||
+                               topology == vk::PrimitiveTopology::eTriangleListWithAdjacency;
+    const bool patch_topology = type == AmdGpu::PrimitiveType::PatchPrimitive ||
+                                type == AmdGpu::PrimitiveType::QuadList ||
+                                type == AmdGpu::PrimitiveType::RectList;
+    return (list_restart_supported || !list_topology) &&
+           (patch_restart_supported || !patch_topology);
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
 
@@ -321,6 +337,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         // removes the marker before building strips, fans, and adjacency
         // primitives, so do not let the native path reinterpret it as a
         // vertex index (or hit the native assertion below).
+        TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
+        return;
+    }
+    if (is_indexed && (regs.enable_primitive_restart & 1) &&
+        !NativePrimitiveRestartSupported(regs.primitive_type,
+                                         instance.IsListRestartSupported(),
+                                         instance.IsPatchListRestartSupported())) {
+        // Standard fixed restart values still need the Vulkan list/patch
+        // feature. The virtual assembler handles both marker classes.
         TryVirtualGraphics(is_indexed, index_offset, nullptr, true);
         return;
     }
@@ -435,6 +460,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         // virtual restart handling as direct draws. Keep the native Vulkan
         // path out of this case because its fixed restart value is not the
         // guest register value.
+        try_virtual(true);
+        return;
+    }
+    if (is_indexed && (regs.enable_primitive_restart & 1) &&
+        !NativePrimitiveRestartSupported(regs.primitive_type,
+                                         instance.IsListRestartSupported(),
+                                         instance.IsPatchListRestartSupported())) {
         try_virtual(true);
         return;
     }
@@ -8800,24 +8832,11 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
     const auto& regs = liverpool->regs;
     auto& dynamic_state = scheduler.GetDynamicState();
 
-    const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
-        const auto topology = LiverpoolToVK::PrimitiveType(type);
-        return topology == vk::PrimitiveTopology::ePointList ||
-               topology == vk::PrimitiveTopology::eLineList ||
-               topology == vk::PrimitiveTopology::eTriangleList ||
-               topology == vk::PrimitiveTopology::eLineListWithAdjacency ||
-               topology == vk::PrimitiveTopology::eTriangleListWithAdjacency;
-    };
-    const auto is_patch_list_topology = [](const AmdGpu::PrimitiveType type) {
-        // Quad and rect lists are emulated using tessellation.
-        return type == AmdGpu::PrimitiveType::PatchPrimitive ||
-               type == AmdGpu::PrimitiveType::QuadList || type == AmdGpu::PrimitiveType::RectList;
-    };
-
     const auto prim_restart =
         (regs.enable_primitive_restart & 1) != 0 &&
-        (instance.IsListRestartSupported() || !is_list_topology(regs.primitive_type)) &&
-        (instance.IsPatchListRestartSupported() || !is_patch_list_topology(regs.primitive_type));
+        NativePrimitiveRestartSupported(regs.primitive_type,
+                                        instance.IsListRestartSupported(),
+                                        instance.IsPatchListRestartSupported());
     ASSERT_MSG(!is_indexed || !prim_restart || regs.primitive_restart_index == 0xFFFF ||
                    regs.primitive_restart_index == 0xFFFFFFFF,
                "Primitive restart index other than -1 is not supported yet");
