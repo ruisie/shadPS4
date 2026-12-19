@@ -97,6 +97,14 @@ struct WaveState {
         memtime = value;
         memtime_defined = true;
     }
+
+    void AdvanceMemtime() {
+        if (memtime_defined) {
+            ++memtime;
+        } else {
+            SetMemtime(0);
+        }
+    }
 };
 
 enum class Op : std::uint8_t {
@@ -1377,7 +1385,10 @@ enum class Status : std::uint8_t {
     ResourceUnavailable,
 };
 
-inline Status Step(WaveState& s, std::span<const Instruction> code) {
+inline Status Step(WaveState& s, std::span<const Instruction> code,
+                   bool advance_memtime = true) {
+    if (advance_memtime)
+        s.AdvanceMemtime();
     if (s.sleep_ticks != 0) {
         --s.sleep_ticks;
         return Status::Advanced;

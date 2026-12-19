@@ -327,6 +327,21 @@ uint wave_base(uint w) {
     return group_base + 3u + w * WAVE_WORDS;
 }
 
+void advance_group_memtime() {
+    for (uint w = 0u; w < wave_count; ++w) {
+        uint base = wave_base(w);
+        if (words[base + MEMTIME_DEFINED] == 0u) {
+            words[base + MEMTIME] = 0u;
+            words[base + MEMTIME + 1u] = 0u;
+            words[base + MEMTIME_DEFINED] = 1u;
+            continue;
+        }
+        uint low = words[base + MEMTIME] + 1u;
+        words[base + MEMTIME] = low;
+        if (low == 0u) ++words[base + MEMTIME + 1u];
+    }
+}
+
 bool ordered_gds_instruction(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
@@ -8138,6 +8153,7 @@ void main() {
     rendezvous();
     for (uint i=0u; i<params.budget && cooperative_status==ADVANCED; ++i) {
         if (lane == 0u) {
+            advance_group_memtime();
             skip_halted_ordered_waves();
             for (uint w = 0u; w < wave_count; ++w) {
                 uint sleep_base = wave_base(w);
@@ -8176,6 +8192,7 @@ void main() {
 #else
     result = resolve_barrier();
     for (uint i = 0u; i < params.budget && result == ADVANCED; ++i) {
+        advance_group_memtime();
         skip_halted_ordered_waves();
         for (uint w = 0u; w < wave_count; ++w) {
             uint sleep_base = wave_base(w);

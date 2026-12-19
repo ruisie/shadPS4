@@ -85,6 +85,11 @@ VGPR 値が未定義なら状態を失敗として返す。特殊 SGPR や特権
   status bit 番号への mapping と分離。未確定の trap injection は候補でも拒否する。
   SENDMSGHALT は既存で扱えるメッセージを一度送った後に停止状態へ移る。resume 対応時も
   その PC のメッセージを再送しない。
+- **S_MEMTIME**。実機クロック周波数がない virtual 経路は、Workgroup の scheduler slot を
+  1 tick とする共有 64-bit カウンターを候補にする。各 slot の開始に全 wave の backing を
+  同じ値へ進め、最初の値を 0 とする。sleep 中の slot も進み、budget checkpoint をまたいで
+  値を保持する。独立 Wave 実行ではその Wave の各 `Step` を 1 tick とする。これは実時間や
+  PS4 cycle との一致を主張せず、未定義入力で shader を停止させないための仮想時計である。
 
 ### GDS ordered counter と同期
 

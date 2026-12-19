@@ -1475,6 +1475,11 @@ public:
         if (!IsValid()) {
             return Status::InvalidProgram;
         }
+        // Candidate virtual MEMTIME is a group-wide issue clock. Increment it
+        // once per scheduler slot so every wave observes the same timebase,
+        // including when another wave is selected or sleeping.
+        for (auto& wave : waves)
+            wave.AdvanceMemtime();
         for (auto& wave : waves) {
             if (wave.sleep_ticks != 0)
                 --wave.sleep_ticks;
@@ -1661,7 +1666,7 @@ public:
                 break;
             }
             default: {
-                const auto result = Step(wave, code);
+                const auto result = Step(wave, code, false);
                 if (result != Status::Advanced && result != Status::Halted) {
                     return result;
                 }
