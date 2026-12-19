@@ -148,6 +148,10 @@ inline ClipVertex ClipIntersection(const ClipVertex& a, const ClipVertex& b, dou
 inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Word provoking,
                                 const Viewport& viewport, ClipOptions options = {}) {
     using Status = Fragment::RasterStatus;
+    // A convex triangle clipped by the six fixed planes, eight guest clip
+    // distances, and six user planes can gain at most one vertex per plane.
+    constexpr std::size_t MaxClipPlanes = 6 + 8 + 6;
+    constexpr std::size_t MaxPolygonVertices = 3 + MaxClipPlanes;
     if (provoking >= 3 || static_cast<unsigned>(options.depth) > 1 ||
         static_cast<unsigned>(options.cull) > 3 || options.user_clip_mask & ~0x3fu ||
         (options.user_clip_mask && options.user_clip_planes.size() < 6)) {
@@ -237,7 +241,7 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
         if (next.size() > 1 && next.front().position == next.back().position &&
             next.front().basis == next.back().basis)
             next.pop_back();
-        if (next.size() > 12)
+        if (next.size() > MaxPolygonVertices)
             return {Status::CapacityExceeded, {}};
         polygon = std::move(next);
     }

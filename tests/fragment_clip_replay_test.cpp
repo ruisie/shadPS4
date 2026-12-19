@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
+#include <numbers>
 #include <iostream>
 #include "shader_recompiler/fragment_clip_replay.h"
 
@@ -138,5 +139,33 @@ int main() {
     assert(R::ClipPrimitive(out,0,vp).status==F::RasterStatus::Empty);
     assert(R::ClipPrimitive(out,0,vp,{R::ClipDepth::NegativeOneToOne}).status==
            F::RasterStatus::Success);
+
+    // Six fixed planes plus 14 enabled guest/user planes can produce a
+    // convex polygon with more than 12 vertices. Every guest plane here is
+    // one side of the same regular 14-gon, fully inside the clip frustum.
+    constexpr double radius = 0.75;
+    std::array<R::VertexOutput,3> many_planes{
+        V(-2,-2,0.5f,1,1), V(8,-2,0.5f,1,2), V(-2,8,0.5f,1,3)};
+    R::ClipOptions many_options;
+    many_options.user_clip_mask = 0x3fu;
+    for (Word vertex = 0; vertex < many_planes.size(); ++vertex) {
+        many_planes[vertex].clip_distance_mask = 0xffu;
+        const double x = std::bit_cast<float>(many_planes[vertex].position[0]);
+        const double y = std::bit_cast<float>(many_planes[vertex].position[1]);
+        for (Word plane = 0; plane < 8; ++plane) {
+            const double angle = 2.0 * std::numbers::pi * plane / 14.0;
+            many_planes[vertex].clip_distances[plane] = std::bit_cast<Word>(static_cast<float>(
+                radius - x * std::cos(angle) - y * std::sin(angle)));
+        }
+    }
+    for (Word plane = 0; plane < 6; ++plane) {
+        const double angle = 2.0 * std::numbers::pi * (8 + plane) / 14.0;
+        many_options.user_clip_planes[plane] =
+            {-std::cos(angle), -std::sin(angle), 0.0, radius};
+    }
+    const auto many_clipped = R::ClipPrimitive(many_planes, 1, vp, many_options);
+    assert(many_clipped.status == F::RasterStatus::Success);
+    assert(many_clipped.triangles.size() == 12);
+
     std::cout<<"Clipped primitive coverage/interpolation checks: "<<checks<<'\n';
 }
