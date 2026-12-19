@@ -940,3 +940,13 @@ equivalence.
   rejected. Synthetic map/anchor assertions are in
   `fragment_merger_test.cpp`; no test, build, SPIR-V check, GPU comparison, PS4 capture, or game run
   was performed.
+
+## SPIR-V coherent atomic compare-exchange orders
+
+The coherent buffer and storage-image atomic paths use AcquireRelease semantics for a successful
+read-modify-write. Compare-exchange failure paths and the initial loads in retry loops now use
+Acquire semantics, retaining the CrossWorkgroup memory domain while omitting Release, which is
+invalid for `OpAtomicLoad` and the unequal semantics operand of
+`OpAtomicCompareExchange`. Relaxed atomics keep Relaxed semantics. This covers direct buffer/image
+compare-exchange and the CAS loops used by bounded, reverse-subtract, masked, and floating-point
+atomics. No build or SPIR-V validation was run for this change.
