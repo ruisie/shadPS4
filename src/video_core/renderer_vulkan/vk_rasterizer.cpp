@@ -2604,7 +2604,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!cb || cb.NumSamples() > sample_count ||
             (multisampled && cb.NumSamples() < sample_count &&
              (!cb.FmaskAddress() || cb.info.compression)) ||
-            (multisampled && cb.NumSamples() == sample_count && cb.FmaskAddress()) ||
+            (multisampled && cb.FmaskAddress() && cb.info.compression) ||
             (multisampled && cb.attrib.num_samples_log2 != sample_log2) ||
             !set_attachment_layers(cb.BaseSlice(), cb.NumSlices()) || cb.info.fast_clear ||
             cb.info.dcc_enable || cb.CmaskAddress() || cb.info.compression ||
@@ -3827,7 +3827,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto plane_overlaps = [&](VAddr address, u64 size, const Plane& p) {
         return overlaps(address, size, p.expected.guest_address, p.expected.guest_size) ||
                (p.expected.stencil_addr && p.expected.stencil_size &&
-                overlaps(address, size, p.expected.stencil_addr, p.expected.stencil_size));
+                overlaps(address, size, p.expected.stencil_addr, p.expected.stencil_size)) ||
+               (p.fmask_address && p.fmask_info.guest_size &&
+                overlaps(address, size, p.fmask_address, p.fmask_info.guest_size));
     };
     const auto indirect_buffer_is_readable = [&](VAddr address, u64 size) {
         if (!IsMapped(address, size) || texture_cache.IsMeta(address) ||
@@ -4160,25 +4162,39 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                     AmdGpu::FmaskFormat format)
         -> std::optional<VideoCore::ImageInfo> {
         const auto tile_mode = static_cast<AmdGpu::TileMode>(cb.attrib.fmask_tile_mode_index);
-        if (tile_mode != AmdGpu::TileMode::Thin2DThin || cb.NumSlices() > 0xffffu)
+        if ((tile_mode != AmdGpu::TileMode::Thin1DThin &&
+             tile_mode != AmdGpu::TileMode::Thin2DThin) ||
+            cb.NumSlices() > 0xffffu)
             return std::nullopt;
         const u32 bpp = format.TexelBytes() * 8;
-        const auto [pitch, height, slice_bytes] = VideoCore::ImageSizeMacroTiled(
-            cb.Pitch(), cb.Height(), bpp, 1, tile_mode, false);
+        u16 pitch{}, height{};
+        std::size_t slice_bytes{};
+        AmdGpu::ArrayMode array_mode{};
+        u32 alignment{};
+        if (tile_mode == AmdGpu::TileMode::Thin2DThin) {
+            std::tie(pitch, height, slice_bytes) = VideoCore::ImageSizeMacroTiled(
+                cb.Pitch(), cb.Height(), bpp, 1, tile_mode, false);
+            array_mode = AmdGpu::ArrayMode::Array2DTiledThin1;
+            const auto macro = AmdGpu::CalculateMacrotileMode(tile_mode, bpp, 1);
+            alignment = VideoCore::hw_pipe_interleave * AmdGpu::GetNumBanks(macro) *
+                        AmdGpu::GetPipeCount(AmdGpu::GetPipeConfig(tile_mode));
+        } else {
+            std::tie(pitch, height, slice_bytes) =
+                VideoCore::ImageSizeMicroTiled(cb.Pitch(), cb.Height(), 1, bpp, 1);
+            array_mode = AmdGpu::ArrayMode::Array1DTiledThin1;
+            alignment = 256;
+        }
         const u64 size = cb.FmaskSizeBytes();
         if (pitch != cb.Pitch() || !height || !slice_bytes ||
             size != u64{slice_bytes} * cb.NumSlices() || size > 32 * 1024 * 1024 ||
             size > std::numeric_limits<u32>::max() || (size & 3u))
             return std::nullopt;
-        const auto macro = AmdGpu::CalculateMacrotileMode(tile_mode, bpp, 1);
-        const u32 alignment = VideoCore::hw_pipe_interleave * AmdGpu::GetNumBanks(macro) *
-                              AmdGpu::GetPipeCount(AmdGpu::GetPipeConfig(tile_mode));
         if (!alignment || cb.FmaskAddress() % alignment)
             return std::nullopt;
         VideoCore::ImageInfo info{};
         info.props.is_tiled = true;
         info.tile_mode = tile_mode;
-        info.array_mode = AmdGpu::ArrayMode::Array2DTiledThin1;
+        info.array_mode = array_mode;
         info.type = AmdGpu::ImageType::Color2D;
         info.resources = {1, static_cast<u16>(cb.NumSlices())};
         info.size = {cb.Pitch(), cb.Height(), 1};
@@ -4191,14 +4207,22 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return info;
     };
     for (auto& plane : planes) {
-        if (plane.aspect != vk::ImageAspectFlagBits::eColor ||
-            plane.sample_count == sample_count)
+        if (plane.aspect != vk::ImageAspectFlagBits::eColor)
             continue;
         const auto& cb = regs.color_buffers[plane.target];
+        if (plane.sample_count == sample_count && !cb.FmaskAddress())
+            continue;
         const AmdGpu::FmaskFormat format{sample_count, plane.sample_count};
         const auto info = describe_fmask(cb, format);
         if (!info || !texture_cache.CanReadFmaskBytes(info->guest_address, info->guest_size) ||
-            !IsMapped(info->guest_address, info->guest_size))
+            !IsMapped(info->guest_address, info->guest_size) ||
+            std::ranges::any_of(planes, [&](const Plane& other) {
+                return (&other != &plane &&
+                        (plane_overlaps(info->guest_address, info->guest_size, other) ||
+                         (other.fmask_address &&
+                          overlaps(info->guest_address, info->guest_size, other.fmask_address,
+                                   other.fmask_info.guest_size))));
+            }))
             return false;
         plane.fmask_words.resize(info->guest_size / sizeof(u32));
         if (!ReadVirtualShaderMemory(info->guest_address, plane.fmask_words, &*info))

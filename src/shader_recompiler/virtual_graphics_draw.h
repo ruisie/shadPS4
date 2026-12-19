@@ -4267,6 +4267,11 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
     const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
     if (plan.status != DrawStatus::Success)
         return fail(plan.status);
+    // MISC.z is decoded as the layer selector for this output contract and as
+    // the vertex-kill boolean for the older kill contract. A single export
+    // component cannot satisfy both interpretations in the same stage.
+    if (vs.read_render_target_index && vs.read_vertex_kill_flag)
+        return fail(DrawStatus::UnsupportedStage);
     if (vs.synchronized)
         return EvaluateSynchronizedVertexStage(plan, vs, backend, limits);
     const bool resource_writes =

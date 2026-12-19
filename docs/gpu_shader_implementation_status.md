@@ -927,9 +927,10 @@ equivalence.
   at a time and propagate the result to all aliases before the next event tests depth/stencil. A
   one-anchor plane uses image-copy staging, while 2/4/8-anchor planes use the existing multisample
   transfer kernels.
-- Unequal color fragments read the explicit raw FMASK map, stage physical slots,
-  expand logical coverage, compact resulting color classes with the candidate allocator, and retile
-  the updated metadata through `TileManager::TileBuffer`. Undefined map codes, unsupported tiling,
-  compression, CMASK and DCC remain rejected. Synthetic map/anchor assertions are in
+- Color planes with raw FMASK, including equal and unequal fragment counts, import the map, stage
+  physical slots, expand logical coverage, compact resulting color classes with the candidate
+  allocator, and retile the metadata through `TileManager::TileBuffer`. 1D-thin and 2D-thin FMASK
+  layouts are admitted; undefined map codes, other tiling, compression, CMASK and DCC remain
+  rejected. Synthetic map/anchor assertions are in
   `fragment_merger_test.cpp`; no test, build, SPIR-V check, GPU comparison, PS4 capture, or game run
   was performed.

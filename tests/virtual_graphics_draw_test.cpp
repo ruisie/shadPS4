@@ -2259,6 +2259,39 @@ static void CheckRectangleDistanceAdmission() {
            F::RasterStatus::InvalidInput);
 }
 
+static void CheckVertexLayerKillConflict() {
+    R::TriangleDrawPlan plan;
+    R::VertexStage stage{};
+    stage.read_render_target_index = true;
+    stage.read_vertex_kill_flag = true;
+    R::CpuDrawBackend backend;
+    assert(R::EvaluateVertexStage(plan, stage, backend).status == R::DrawStatus::UnsupportedStage);
+
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {0, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x3f800000u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0, 0x3f800000u, 0, 0x3f800000u}, {}},
+    };
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 2}}};
+    const std::vector<Instruction> code{{Op::Halt}};
+    R::GeometryStage geometry{
+        .code = code,
+        .input_corners = 3,
+        .input_special_targets = GeometrySpecialMisc,
+        .output_special_targets = GeometrySpecialMisc,
+        .input_special_components = 4,
+        .output_special_components = 4,
+        .input_slot = 4,
+        .output_slot = 8,
+        .max_vertices = 3,
+        .read_render_target_index = true,
+        .read_vertex_kill_flag = true,
+    };
+    assert(R::ExecuteGeometryStage(vertices, primitives, geometry, backend, false).status ==
+           R::DrawStatus::UnsupportedStage);
+}
+
 static void CheckScheduledTessellation() {
     T::ReplayPlan plan;
     const T::PatchIdentity patch{};
@@ -2322,6 +2355,7 @@ int main() {
     CheckGeometrySpecialInput();
     CheckGeometryOutputTopology();
     CheckRectangleDistanceAdmission();
+    CheckVertexLayerKillConflict();
     CheckScheduledTessellation();
     CheckPrivateStageRollback();
     CheckCrossStageAccessDomains();

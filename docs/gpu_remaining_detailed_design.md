@@ -526,12 +526,13 @@ depth surface uses image copy instead of the multisample transfer kernel. After 
 ordered fragment events update one logical sample and immediately propagate its depth/stencil to
 other coverage IDs sharing that anchor. Later events therefore test against the earlier physical
 anchor update. A final consistency check rejects any aliased values that disagree before writeback.
-Unequal color-fragment planes now import the packed per-pixel FMASK map, stage the color image at
-the physical fragment count, expand coverage through that map, and compact color classes back to
-physical slots after merging. The existing candidate allocator preserves slots where possible,
-keeps the most frequent resulting colors when slots are insufficient, and breaks ties by first
+Color planes with a raw FMASK address, including unequal fragment counts, now import the packed
+per-pixel map, stage the image at the physical fragment count, expand coverage through that map,
+and compact color classes back to physical slots after merging. The existing candidate allocator
+preserves slots where possible, keeps the most frequent resulting colors when slots are
+insufficient, and breaks ties by first
 coverage ID. It rewrites the updated map and tiles the full FMASK range back through the new buffer
-tiler. This path requires readable FMASK bytes and the supported 2D-thin metadata layout; undefined
+tiler. This path requires readable FMASK bytes and the supported 1D-thin or 2D-thin metadata layout; undefined
 FMASK entries, compressed color metadata, CMASK, DCC, depth HTILE and unequal exposed-color counts
 still reject. These allocation, tile-layout and writeback choices remain candidate policies pending
 PS4 evidence.
