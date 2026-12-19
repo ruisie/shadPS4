@@ -3253,6 +3253,9 @@ struct SynchronizedStageContract {
     // The software profile for DS_ORDERED_COUNT completes each participant
     // in creation order before advancing to the next one.
     bool ordered_gds{};
+    // Ordered GDS may share that schedule with immediate GWS state updates.
+    // GWS acquire/barrier operations can suspend and need peers to progress.
+    bool gws_may_suspend{};
 
     bool Valid(ReadOnlyBufferSet resources) const {
         return partition.Valid() && quantum && (deferred_participants || !wave_lanes.empty()) &&
@@ -3260,7 +3263,8 @@ struct SynchronizedStageContract {
                gds.size() <= Virtual::MaxGdsWords &&
                Virtual::ValidGdsRangeDescriptor(gds_descriptor,
                                                 static_cast<Word>(gds.size())) &&
-               (!ordered_gds || (!gds.empty() && gws_initial.empty())) &&
+               (!ordered_gds || (!gds.empty() &&
+                                  (gws_initial.empty() || !gws_may_suspend))) &&
                (gws_initial.empty() == gws_final.empty()) &&
                (gws_initial.empty() ||
                 (gws_initial.size() == Virtual::GwsPersistentStateWords &&

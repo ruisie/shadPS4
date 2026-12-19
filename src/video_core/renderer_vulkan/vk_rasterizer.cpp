@@ -93,6 +93,13 @@ static bool HasOrdinaryGdsAccess(const Shader::Virtual::CompileResult& program) 
     });
 }
 
+static bool HasSuspendingGws(const Shader::Virtual::CompileResult& program) {
+    using namespace Shader::Virtual;
+    return std::ranges::any_of(program.code, [](const auto& inst) {
+        return inst.op == Op::Gws && GwsMaySuspend(DecodeGwsFunction(inst.imm));
+    });
+}
+
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // Draws that export ViewportIndex are routed through virtual graphics before
     // native push data is built.  Native clip-space conversion therefore only
@@ -3771,10 +3778,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     const std::array<const V::CompileResult*, 5> gds_stages{&vs, &fs, &gs, &ls, &hs};
     // Distinct shader stages execute in pipeline order, so their GWS ledger
-    // and GDS payload can advance in separate private stage contracts. A
-    // single stage may combine GWS with one ordinary GDS payload through the
-    // synchronized batch's dispatch-local access ledger. Ordered GDS still
-    // requires a different scheduler and remains disallowed in that stage.
+    // and GDS payload can advance in separate private stage contracts. One
+    // stage may combine GWS with GDS when its complete participant set is
+    // known. Ordered GDS may share that schedule only if GWS cannot suspend;
+    // otherwise advancing participants serially could strand a waiter.
     const bool same_stage_gws_gds = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->uses_gws && p->uses_gds;
     });
@@ -3784,7 +3791,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto active_gds_stages = std::ranges::count_if(gds_stages, [](const auto* p) {
         return p->uses_gds;
     });
-    if (same_stage_gws_gds && (ordered_gds_stages || active_gds_stages != 1))
+    const bool suspending_ordered_gws = std::ranges::any_of(
+        gds_stages, [](const auto* program) {
+            return program->uses_gws && program->uses_ordered_gds &&
+                   HasSuspendingGws(*program);
+        });
+    if (same_stage_gws_gds &&
+        (active_gds_stages != 1 || ordered_gds_stages > 1 || suspending_ordered_gws))
         return false;
     // Ordered GDS participants carry one VMID-mapped payload through the
     // deterministic stage schedule. A single stage may interleave ordinary
@@ -4059,6 +4072,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                              std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
                              256, nullptr, true);
         tes_contract->ordered_gds = tes_ordered_gds;
+        tes_contract->gws_may_suspend = HasSuspendingGws(vs);
         if (tes_gws)
             bind_persistent_gws(*tes_contract);
         synchronized_patch_stages.emplace(
@@ -4107,6 +4121,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                   std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
                                   256, nullptr, true);
         fragment_contract->ordered_gds = fragment_ordered_gds;
+        fragment_contract->gws_may_suspend = HasSuspendingGws(fs);
         if (fragment_gws)
             bind_persistent_gws(*fragment_contract);
         fragment.synchronized = &*fragment_contract;
@@ -5316,6 +5331,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 partition, std::span<const V::Word>{vertex_wave_lanes}, std::span<V::Word>{},
                 std::span<const R::DrawSynchronizedBatch::MemoryFence>{}, 256, nullptr);
             vertex_contract->ordered_gds = vertex_ordered_gds;
+            vertex_contract->gws_may_suspend = HasSuspendingGws(vs);
             if (vertex_ordered_gds) {
                 if (!prepare_ordered_gds(vertex.resources))
                     return false;
@@ -5418,6 +5434,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                       std::span<const R::DrawSynchronizedBatch::MemoryFence>{},
                                       256, nullptr, tessellated);
             geometry_contract->ordered_gds = geometry_ordered_gds;
+            geometry_contract->gws_may_suspend = HasSuspendingGws(gs);
             if (geometry_ordered_gds) {
                 if (!prepare_ordered_gds(geometry_stage.resources))
                     return false;
@@ -5565,6 +5582,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                   256, nullptr);
             local_contract->ordered_gds = local_ordered_gds;
             hull_contract->ordered_gds = hull_ordered_gds;
+            local_contract->gws_may_suspend = HasSuspendingGws(ls);
+            hull_contract->gws_may_suspend = HasSuspendingGws(hs);
             if (local_ordered_gds)
                 local_contract->gds = std::span<u32>{ordered_gds_words};
             if (hull_ordered_gds)
@@ -7178,14 +7197,21 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     if (u64{group_count} * slices > dispatch_budget) {
         return false;
     }
+    const bool blocking_gws = HasSuspendingGws(compiled);
+    // Ordered GDS needs complete workgroups in creation order. Immediate GWS
+    // updates do not suspend and can use that same schedule. Acquire/barrier
+    // can wait for peer workgroups, so the mixed case remains interleaved and
+    // is rejected below rather than deadlocking a serialized dispatch.
+    const bool ordered_serial = compiled.uses_ordered_gds &&
+                                (!compiled.uses_gws || !blocking_gws);
     auto replay_schedule = V::ComputeReplaySchedule::Create(
         *batches, slices, has_backedge, V::ComputeReplaySchedule::MaxCheckpointBytes,
-        compiled.uses_gws, compiled.uses_ordered_gds && !compiled.uses_gws);
+        compiled.uses_gws, ordered_serial);
     if (!replay_schedule)
         return false;
     // Ordered GDS forces creation-order workgroups even when the shader has
-    // backedges. GWS still needs peers interleaved and cannot share that
-    // serial schedule, so keep rejecting that combined multi-group case.
+    // backedges. Suspending GWS requires peer progress and therefore stays on
+    // the interleaved path, which is rejected for ordered multi-group GDS.
     if (compiled.uses_ordered_gds && group_count > 1 && replay_schedule->Interleaved()) {
         LOG_DEBUG(Render_Vulkan,
                   "Virtual compute shader {:#x}: ordered GDS cannot use interleaved workgroups",

@@ -149,6 +149,15 @@ constexpr bool GwsHasValue(GwsFunction fn) {
            fn == GwsFunction::Barrier;
 }
 
+// These operations can leave a workgroup suspended until another guest
+// participant changes the semaphore/barrier state. A host scheduler that
+// serializes complete workgroups must keep them interleaved; immediate GWS
+// updates can safely share a creation-order schedule with ordered GDS.
+constexpr bool GwsMaySuspend(GwsFunction fn) {
+    return fn == GwsFunction::Acquire || fn == GwsFunction::Barrier ||
+           fn > GwsFunction::Barrier;
+}
+
 // Set only when lowering proves that every path to the synchronization
 // instruction has drained LGKM. This is a VM certificate, not a guest encoding.
 constexpr bool GwsCanDrain(GwsFunction fn) {
