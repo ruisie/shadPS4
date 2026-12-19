@@ -66,8 +66,8 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     return span.subspan(offset);
 }
 
-static bool RecordVirtualGwsRegisterWrite(Vulkan::Rasterizer& rasterizer, u32 queue_id,
-                                          const PM4CmdWriteData& write_data) {
+static bool RecordVirtualGdsSwitchRegisterWrite(Vulkan::Rasterizer& rasterizer, u32 queue_id,
+                                                const PM4CmdWriteData& write_data) {
     if (write_data.dst_sel.Value() != 0 || write_data.dst_addr_hi != 0 ||
         write_data.header.count.Value() < 2)
         return false;
@@ -77,14 +77,22 @@ static bool RecordVirtualGwsRegisterWrite(Vulkan::Rasterizer& rasterizer, u32 qu
     for (u32 i = 0; i < data_words; ++i) {
         const u64 register_address = u64{write_data.dst_addr_lo} +
                                      (write_data.wr_one_addr.Value() ? 0u : i);
-        if (register_address < 0x3320u || register_address > 0x332fu)
+        if (register_address < 0x3300u || register_address > 0x333fu)
+            return false;
+        const u32 offset = static_cast<u32>(register_address - 0x3300u);
+        const u32 allowed_bits = offset < 32 ? ((offset & 1u) ? 0x0001ffffu : 0x0000ffffu)
+                                 : offset < 48 ? 0x007f003fu
+                                               : 0x0000ffffu;
+        if (write_data.data[i] & ~allowed_bits)
             return false;
     }
     for (u32 i = 0; i < data_words; ++i) {
         const u64 register_address = u64{write_data.dst_addr_lo} +
                                      (write_data.wr_one_addr.Value() ? 0u : i);
-        rasterizer.RecordVirtualGwsRegister(
-            queue_id, static_cast<u32>(register_address - 0x3320u), write_data.data[i]);
+        if (!rasterizer.RecordVirtualGdsSwitchRegister(queue_id,
+                                                      static_cast<u32>(register_address),
+                                                      write_data.data[i]))
+            return false;
     }
     return true;
 }
@@ -815,7 +823,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             case PM4ItOpcode::WriteData: {
                 const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
                 if (write_data->dst_sel.Value() == 0) {
-                    if (rasterizer && RecordVirtualGwsRegisterWrite(
+                    if (rasterizer && RecordVirtualGdsSwitchRegisterWrite(
                                           *rasterizer, Liverpool::GfxQueueId, *write_data))
                         break;
                     UNREACHABLE_MSG("Unsupported register WRITE_DATA at {:#x}",
@@ -1214,8 +1222,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WriteData: {
             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
             if (write_data->dst_sel.Value() == 0) {
-                if (rasterizer && RecordVirtualGwsRegisterWrite(*rasterizer, vqid + 1,
-                                                                 *write_data))
+                if (rasterizer && RecordVirtualGdsSwitchRegisterWrite(*rasterizer, vqid + 1,
+                                                                       *write_data))
                     break;
                 UNREACHABLE_MSG("Unsupported ASC register WRITE_DATA at {:#x}",
                                 write_data->dst_addr_lo);

@@ -1006,6 +1006,6 @@ atomics. No build or SPIR-V validation was run for this change.
 
 ## Queue-local GWS assignment capture
 
-- Graphics and ASC `WRITE_DATA` register writes are admitted only for `GWS_VMIDn` dword registers `0x3320..0x332f`. The queue state keeps the raw values; virtual GWS preflight decodes `base=raw&0x3f`, `count=(raw>>16)&0x7f` and uses a single valid assignment as the physical partition.
-- Reserved bits, out-of-range allocation, zero-count allocation, and multiple active VMID assignments fail GWS admission. The environment-selected full partition remains the fallback when no assignment register was written. GDS base/size registers and cross-queue shared state are still unsupported.
+- Graphics and ASC `WRITE_DATA` record the known GFX7 GDS switch register window `0x3300..0x333f`: GDS base/size, GWS assignment, and OA mask. Reserved bits are rejected. Virtual GWS preflight decodes `GWS_VMIDn` as `base=raw&0x3f`, `count=(raw>>16)&0x7f` and uses a single valid assignment as the physical partition.
+- Out-of-range GWS allocations, zero-count allocations after programming, and multiple active VMID assignments fail GWS admission. The environment-selected partition remains the fallback when no GWS assignment register was written. GDS base/size and OA values are captured but do not yet remap or constrain the GDS snapshot; cross-queue shared state is still unsupported.
 - No build, test, PS4/GPU comparison, or game run was performed.

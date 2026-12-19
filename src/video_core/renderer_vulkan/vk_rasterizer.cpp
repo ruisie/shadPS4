@@ -7649,12 +7649,20 @@ void Rasterizer::ResetVirtualGwsQueue(u32 queue_id) {
         virtual_gws_queues[queue_id] = {};
 }
 
-void Rasterizer::RecordVirtualGwsRegister(u32 queue_id, u32 vmid, u32 value) {
-    if (queue_id >= virtual_gws_queues.size() || vmid >= 16)
-        return;
+bool Rasterizer::RecordVirtualGdsSwitchRegister(u32 queue_id, u32 register_address, u32 value) {
+    if (queue_id >= virtual_gws_queues.size() || register_address < 0x3300u ||
+        register_address > 0x333fu)
+        return false;
+    const u32 offset = register_address - 0x3300u;
+    const u32 allowed_bits = offset < 32 ? ((offset & 1u) ? 0x0001ffffu : 0x0000ffffu)
+                             : offset < 48 ? 0x007f003fu
+                                           : 0x0000ffffu;
+    if (value & ~allowed_bits)
+        return false;
     auto& state = virtual_gws_queues[queue_id];
-    state.vmid_registers[vmid] = value;
-    state.vmid_registers_seen |= static_cast<u16>(u16{1} << vmid);
+    state.gds_switch_registers[offset] = value;
+    state.gds_switch_registers_seen |= u64{1} << offset;
+    return true;
 }
 
 bool Rasterizer::ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count,
@@ -7665,14 +7673,16 @@ bool Rasterizer::ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count
     if (queue_id >= virtual_gws_queues.size())
         return false;
     const auto& state = virtual_gws_queues[queue_id];
-    register_state_seen = state.vmid_registers_seen != 0;
+    constexpr u64 gws_registers = ((u64{1} << 16) - 1) << 32;
+    register_state_seen = (state.gds_switch_registers_seen & gws_registers) != 0;
     if (!register_state_seen)
         return true;
     std::optional<Shader::Virtual::GwsPartition> allocation;
-    for (u32 vmid = 0; vmid < state.vmid_registers.size(); ++vmid) {
-        if (!(state.vmid_registers_seen & static_cast<u16>(u16{1} << vmid)))
+    for (u32 vmid = 0; vmid < 16; ++vmid) {
+        const u32 register_index = 32 + vmid;
+        if (!(state.gds_switch_registers_seen & (u64{1} << register_index)))
             continue;
-        const u32 raw = state.vmid_registers[vmid];
+        const u32 raw = state.gds_switch_registers[register_index];
         if (raw & ~0x007f003fu)
             return false;
         const u32 candidate_base = raw & 0x3fu;
