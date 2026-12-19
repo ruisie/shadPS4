@@ -2223,7 +2223,7 @@ inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::Qu
 inline std::optional<WorkgroupState> PrepareDrawFragment(
     std::span<const Fragment::QuadRecord> quads, const Fragment::FragmentWave& wave,
     const std::array<VertexOutput, 3>& vertices, const ClippedTriangle& triangle,
-    const FragmentStage& stage, const DrawRasterState& raster) {
+    const FragmentStage& stage, const DrawRasterState& raster, bool front_face) {
     auto group = PrepareFragmentState(quads, wave, stage.user_data, false, stage.lds_bytes);
     if (!group)
         return std::nullopt;
@@ -2254,8 +2254,7 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                     }
                 }
                 const auto value = BuiltinValue(
-                    input.kind, record, triangle,
-                    triangle.raster.positive_winding == raster.clip.front_positive, position);
+                    input.kind, record, triangle, front_face, position);
                 if (!value)
                     return std::nullopt;
                 state.SetVector(input.vgpr, q * 4 + lane, *value);
@@ -3821,6 +3820,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         std::vector<Fragment::QuadRecord> quads;
         ClippedTriangle triangle;
         Word layer{};
+        bool front_face{};
     };
     std::vector<DeferredFragment> deferred;
     std::vector<WorkgroupState> participants;
@@ -3835,6 +3835,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                              std::span<const Fragment::QuadRecord> active_quads,
                              const ClippedTriangle& triangle,
                              Word layer,
+                             bool front_face,
                              double depth_bias,
                              const WorkgroupState& group,
                              std::span<const Word> checkpoint) -> DrawResult {
@@ -3902,8 +3903,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 events.push_back(
                     {events.size(),
                      index,
-                     {static_cast<float>(biased_z), true,
-                      triangle.raster.positive_winding == raster.clip.front_positive},
+                     {static_cast<float>(biased_z), true, front_face},
                      *shader});
             }
         }
@@ -3911,7 +3911,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     };
     const auto try_skip_depth_failed_wave = [&](
         const Fragment::FragmentWave& wave, std::span<const Fragment::QuadRecord> active_quads,
-        const ClippedTriangle& triangle, Word layer, double depth_bias,
+        const ClippedTriangle& triangle, Word layer, bool front_face, double depth_bias,
         bool& skipped) -> DrawResult {
         skipped = false;
         if (!can_skip_depth_failed_wave)
@@ -3957,7 +3957,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 rejected.push_back(
                     {events.size() + rejected.size(), static_cast<Word>(index),
                      {static_cast<float>(biased_z), true,
-                      triangle.raster.positive_winding == raster.clip.front_positive},
+                      front_face},
                      {}});
             }
         }
@@ -4033,8 +4033,10 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         if (clipped.status != Fragment::RasterStatus::Success)
             return {DrawStatus::RasterFailed};
         for (const auto& triangle : clipped.triangles) {
-            const bool front_face = triangle.raster.positive_winding ==
-                                    raster.clip.front_positive;
+            const bool front_face = primitive.has_raster_front_face
+                                        ? primitive.raster_front_face
+                                        : triangle.raster.positive_winding ==
+                                              raster.clip.front_positive;
             const auto depth_bias = PolygonDepthBiasOffset(
                 triangle.raster, front_face, raster.depth_bias);
             if (!depth_bias)
@@ -4157,7 +4159,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         depth_skip_attempted = true;
                         bool skipped = false;
                         const auto skip = try_skip_depth_failed_wave(
-                            initial, active_quads, triangle, layer, *depth_bias, skipped);
+                            initial, active_quads, triangle, layer, front_face, *depth_bias,
+                            skipped);
                         if (skip.status != DrawStatus::Success)
                             return skip;
                         if (skipped) {
@@ -4173,7 +4176,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         if (candidate.quad_count != initial.quad_count)
                             break;
                         auto state = PrepareDrawFragment(active_quads, candidate, original,
-                                                         triangle, fs, raster);
+                                                         triangle, fs, raster, front_face);
                         if (!state)
                             return {DrawStatus::ShaderFailed};
                         states.push_back(std::move(*state));
@@ -4196,7 +4199,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                 return {DrawStatus::CapacityExceeded};
                             const auto records = active_quads.subspan(wave.first_quad, wave.quad_count);
                             deferred.push_back({wave, {records.begin(), records.end()}, triangle,
-                                                 layer});
+                                                 layer, front_face});
                             deferred.back().wave.first_quad = 0;
                             participants.push_back(std::move(states[j]));
                         }
@@ -4207,7 +4210,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             return {DrawStatus::ShaderFailed};
                         for (std::size_t j = 0; j < states.size(); ++j) {
                             const auto consumed = consume(waves.waves[first + j], active_quads,
-                                                          triangle, layer, *depth_bias,
+                                                          triangle, layer, front_face, *depth_bias,
                                                           states[j], (*batch)[j]);
                             if (consumed.status != DrawStatus::Success)
                                 return consumed;
@@ -4230,14 +4233,13 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         const auto initial_events = events.size();
         for (std::size_t i = 0; i < deferred.size(); ++i) {
             const auto& job = deferred[i];
-            const bool front_face = job.triangle.raster.positive_winding ==
-                                    raster.clip.front_positive;
+            const bool front_face = job.front_face;
             const auto depth_bias = PolygonDepthBiasOffset(
                 job.triangle.raster, front_face, raster.depth_bias);
             if (!depth_bias)
                 return {DrawStatus::RasterFailed};
             const auto consumed = consume(job.wave, job.quads, job.triangle, job.layer,
-                                          *depth_bias,
+                                          front_face, *depth_bias,
                                           participants[i], batch->groups[i]);
             if (consumed.status != DrawStatus::Success) {
                 events.resize(initial_events);
@@ -4724,11 +4726,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 std::vector<Tessellation::ReplayPrimitive>(primitives.begin(),
                                                            primitives.end())};
     if (!raster.unit_point_line ||
-        std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }) ||
-        std::ranges::any_of(fs.builtins, [](const auto& input) {
-            return input.kind == FragmentBuiltin::FrontFaceInteger ||
-                   input.kind == FragmentBuiltin::FrontFaceFloat;
-        }))
+        std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }))
         return {DrawStatus::UnsupportedStage, {}};
     std::vector<Tessellation::ReplayPrimitive> lines;
     std::vector<VertexOutput> generated_vertices;
@@ -4797,24 +4795,27 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         bool expand_edges = raster.edge_flag_lines;
         bool expand_points = false;
         std::optional<ClipResult> clipped;
-        if (!face_selected && raster.clip.cull != CullMode::None) {
+        const bool front_face_input = std::ranges::any_of(
+            fs.builtins, [](const auto& input) {
+                return input.kind == FragmentBuiltin::FrontFaceInteger ||
+                       input.kind == FragmentBuiltin::FrontFaceFloat;
+            });
+        if (face_selected || raster.clip.cull != CullMode::None || front_face_input) {
             clipped = ClipPrimitive(original, primitive.provoking_slot, primitive_viewport,
                                     raster.clip);
             if (clipped->status == Fragment::RasterStatus::Empty)
                 continue;
-            if (clipped->status != Fragment::RasterStatus::Success)
+            if (clipped->status != Fragment::RasterStatus::Success ||
+                clipped->triangles.empty())
                 return {DrawStatus::RasterFailed, {}};
+            replay_primitive.raster_front_face =
+                clipped->triangles.front().raster.positive_winding == raster.clip.front_positive;
+            replay_primitive.has_raster_front_face = true;
         }
         if (face_selected) {
-            clipped = ClipPrimitive(original, primitive.provoking_slot,
-                                    primitive_viewport, raster.clip);
-            if (clipped->status == Fragment::RasterStatus::Empty)
-                continue;
-            if (clipped->status != Fragment::RasterStatus::Success ||
-                clipped->triangles.empty() || clipped->boundary.size() < 3)
+            if (clipped->boundary.size() < 3)
                 return {DrawStatus::RasterFailed, {}};
-            const bool front = clipped->triangles.front().raster.positive_winding ==
-                               raster.clip.front_positive;
+            const bool front = replay_primitive.raster_front_face;
             expand_edges = front ? raster.polygon_line_front : raster.polygon_line_back;
             expand_points = front ? raster.polygon_point_front : raster.polygon_point_back;
             if (!expand_edges && !expand_points) {

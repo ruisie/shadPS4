@@ -531,9 +531,11 @@ Face orientation is classified before line edges or point vertices are emitted. 
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
 Face culling uses the clipped original triangle's winding before face mode expansion. The
 candidate rejects flat fragment inputs, missing/out-of-range provoking-corner viewport indices,
-front-face shader reads and synchronized stages. Direct TES triangle output uses the same
-face-selected replay after tessellation; TES line/point primitives pass through unchanged. TES
-edge-flag-only polygon mode remains rejected because that stage's MISC.y input is not captured.
+and synchronized stages. The original face classification is carried to generated line/point
+fragments for `FrontFace`, stencil-face selection and ordered merger events. Direct TES triangle
+output uses the same face-selected replay after tessellation; TES line/point primitives pass
+through unchanged. TES edge-flag-only polygon mode remains rejected because that stage's MISC.y
+input is not captured.
 For clipped polygon line mode,
 an edge segment inherits the flag of its original outgoing edge when both clip-basis endpoints lie
 on that edge; a synthetic clip-plane boundary has no original outgoing edge and is omitted. The

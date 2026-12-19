@@ -103,6 +103,8 @@ struct ReplayPrimitive {
     bool has_raster_layer_index{};
     Word raster_viewport_index{};
     bool has_raster_viewport_index{};
+    bool raster_front_face{};
+    bool has_raster_front_face{};
 
     Word Slot(Word corner) const {
         return corner < 3 ? output_slots[corner] : adjacency_slots[corner - 3];
