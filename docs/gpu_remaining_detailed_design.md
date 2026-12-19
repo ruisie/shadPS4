@@ -470,9 +470,13 @@ Diagonal lines test each sample against the transformed diamond with fixed-point
 comparisons; a strict interior intersection counts, and the last-pixel bit selects a terminal-only
 boundary hit. The separate interpolation basis retains clipped endpoint attributes and allows
 extrapolated helper values. Both use the same ordered late merger and transactional fallback. This
-is a candidate until captured on PS4; point-size units, rounding and clamp order, point-sprite
-orientation, exact line tie handling, subpixel snapping, wide lines, MSAA points/lines, polygon
-modes, and GS-produced points/lines remain unverified or unsupported.
+is a candidate until captured on PS4. Direct VS triangle polygon-line mode now expands each source
+triangle into up to three line segments; when `use_vtx_edge_flag` is enabled, MISC.y must be the
+canonical float 0 or 1 and the starting vertex flag decides whether its outgoing edge is emitted.
+The candidate rejects culling, front/back mode differences, flat fragment inputs, viewport/layer
+selection, and geometry/tessellation. Point-size units, rounding and clamp order, point-sprite
+orientation, exact line tie handling, subpixel snapping, wide lines, MSAA tie behavior, and
+GS-produced points/lines remain unverified or unsupported.
 Capture coverage, winding, flat/linear/perspective attributes, depth, endpoint behavior, primitive
 restart and wave membership for these cases. CIK register reference: PA_SU_POINT_SIZE,
 PA_SU_LINE_CNTL, PA_SC_LINE_CNTL, SPI_INTERP_CONTROL_0.

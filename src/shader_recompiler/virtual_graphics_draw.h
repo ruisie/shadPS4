@@ -1716,6 +1716,7 @@ struct VertexStage {
     bool read_render_target_index{};
     Word clip_distance_mask{};
     Word cull_distance_mask{};
+    bool read_edge_flag{};
 };
 enum class FragmentBuiltin {
     Zero,
@@ -1825,6 +1826,7 @@ struct DrawRasterState {
     bool viewport_indexed{};
     Word layers{1};
     PointSizeRange point_size_range{};
+    bool edge_flag_lines{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -4211,6 +4213,13 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                 out.render_target_index = *target;
                 out.has_render_target_index = true;
             }
+            if (vs.read_edge_flag) {
+                const auto edge_flag = ReadEdgeFlag(result->groups[g], lanes, lane);
+                if (!edge_flag)
+                    return fail(DrawStatus::ShaderFailed);
+                out.edge_flag = *edge_flag;
+                out.has_edge_flag = true;
+            }
             for (Word target : vs.parameters) {
                 const auto p = ReadTarget(result->groups[g], lanes, lane, target);
                 if (!p)
@@ -4312,6 +4321,13 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                     out.render_target_index = *target;
                     out.has_render_target_index = true;
                 }
+                if (vs.read_edge_flag) {
+                    const auto edge_flag = ReadEdgeFlag((*packed)[i], count, lane);
+                    if (!edge_flag)
+                        return fail(DrawStatus::ShaderFailed);
+                    out.edge_flag = *edge_flag;
+                    out.has_edge_flag = true;
+                }
                 for (Word target : vs.parameters) {
                     const auto p = ReadTarget((*packed)[i], count, lane, target);
                     if (!p)
@@ -4364,7 +4380,46 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
-    auto result = ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster, merger,
+    std::vector<Tessellation::ReplayPrimitive> edge_lines;
+    std::span<const Tessellation::ReplayPrimitive> primitives = plan.primitives;
+    if (raster.edge_flag_lines) {
+        if (!raster.unit_point_line || raster.clip.cull != CullMode::None ||
+            raster.viewport_indexed ||
+            std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }) ||
+            std::ranges::any_of(fs.builtins, [](const auto& input) {
+                return input.kind == FragmentBuiltin::FrontFaceInteger ||
+                       input.kind == FragmentBuiltin::FrontFaceFloat;
+            }))
+            return {DrawStatus::UnsupportedStage};
+        edge_lines.reserve(std::min<std::size_t>(plan.primitives.size() * 3,
+                                                 limits.primitives));
+        for (const auto& primitive : plan.primitives) {
+            if (primitive.corners != 3)
+                return {DrawStatus::UnsupportedStage};
+            for (Word edge = 0; edge < 3; ++edge) {
+                const Word first = primitive.output_slots[edge];
+                const Word second = primitive.output_slots[(edge + 1) % 3];
+                if (first >= evaluated.outputs.size() || second >= evaluated.outputs.size())
+                    return {DrawStatus::InvalidInput};
+                if (vs.read_edge_flag &&
+                    (!evaluated.outputs[first].has_edge_flag ||
+                     !evaluated.outputs[second].has_edge_flag))
+                    return {DrawStatus::InvalidInput};
+                if (vs.read_edge_flag && !evaluated.outputs[first].edge_flag)
+                    continue;
+                if (edge_lines.size() >= limits.primitives)
+                    return {DrawStatus::CapacityExceeded};
+                auto line = primitive;
+                line.corners = 2;
+                line.output_slots = {first, second, Tessellation::InvalidSlot};
+                line.adjacency_slots.fill(Tessellation::InvalidSlot);
+                line.provoking_slot = 0;
+                edge_lines.push_back(line);
+            }
+        }
+        primitives = edge_lines;
+    }
+    auto result = ExecuteTriangleFragments(evaluated.outputs, primitives, fs, raster, merger,
                                            framebuffer, backend, limits);
     result.vertex_waves = evaluated.waves;
     if (result.status == DrawStatus::Success)

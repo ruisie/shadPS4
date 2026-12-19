@@ -105,6 +105,8 @@ struct VertexOutput {
     // together and the rasterizer rejects disagreement.
     Word render_target_index{};
     bool has_render_target_index{};
+    bool edge_flag{};
+    bool has_edge_flag{};
 };
 
 inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word invocations,
@@ -157,6 +159,20 @@ inline std::optional<Word> ReadPointSize(std::span<const Word> state, Word invoc
     if (!misc || !(misc->written & 1u))
         return std::nullopt;
     return misc->values[0];
+}
+
+inline std::optional<bool> ReadEdgeFlag(std::span<const Word> state, Word invocations,
+                                        Word invocation, Word lds_words = 0) {
+    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+    if (!misc || !(misc->written & 2u))
+        return std::nullopt;
+    // The guest exports MISC.y as a float. Admit the boolean encodings only;
+    // a noncanonical value must not silently decide polygon edge coverage.
+    if (misc->values[1] == 0u)
+        return false;
+    if (misc->values[1] == 0x3f800000u)
+        return true;
+    return std::nullopt;
 }
 
 inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, Word invocation,
