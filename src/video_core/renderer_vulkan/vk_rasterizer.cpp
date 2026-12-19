@@ -2516,7 +2516,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (pc.PolyMode() != AmdGpu::PolygonMode::Fill && !edge_flag_lines) ||
         (pc.enable_polygon_mode &&
          (pc.enable_polygon_mode != 3 || pc.polygon_mode_front != pc.polygon_mode_back)) ||
-        pc.NeedsBias() || pc.persp_corr_dis || pc.multi_prim_ib_ena ||
+        // Polygon bias has a separate bounded Float32 slope-only admission
+        // after the fragment ABI is known; unsupported bias profiles still
+        // reject there instead of routing into this candidate.
+        pc.persp_corr_dis || pc.multi_prim_ib_ena ||
         unsupported_misc ||
         bool(out.vs_out_ccdist0_enable) != ccdist0_used ||
         bool(out.vs_out_ccdist1_enable) != ccdist1_used ||
