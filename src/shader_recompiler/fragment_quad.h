@@ -79,6 +79,18 @@ inline bool ValidSamplePositions(std::span<const Point> shared, std::span<const 
     });
 }
 
+// An all-one stipple pattern cannot mask a fragment. The two control bits
+// below change line coverage independently of the pattern and are excluded.
+constexpr bool SolidLineStipple(std::uint32_t pa_sc_line_stipple,
+                                std::uint32_t pa_su_line_stipple_cntl) {
+    constexpr std::uint32_t pattern_mask = 0xffffu;
+    constexpr std::uint32_t coverage_modifiers = (1u << 2) | (1u << 4);
+    return (pa_sc_line_stipple & 0x8f000000u) == 0 &&
+           (pa_su_line_stipple_cntl & ~0x1fu) == 0 &&
+           (pa_sc_line_stipple & pattern_mask) == pattern_mask &&
+           (pa_su_line_stipple_cntl & coverage_modifiers) == 0;
+}
+
 struct Vertex {
     Point position;
     double reciprocal_w = 1.0;

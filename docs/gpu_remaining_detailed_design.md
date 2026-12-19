@@ -525,7 +525,9 @@ The input planner supports point lists, line lists and line strips, including in
 restart and provoking vertex selection. The experimental direct VS renderer admits a restricted
 single-sample profile: point sizes use the `PA_SU_POINT_SIZE` minimum/maximum fields in candidate
 eighth-pixel units, line width uses the `PA_SU_LINE_CNTL` eighth-pixel value up to 64 pixels,
-subpixel point and line endpoints, and no unsupported line control/stipple. Wide-line coverage
+subpixel point and line endpoints. Enabled line stipple is admitted only when its 16-bit pattern
+is all ones and the independent diamond-adjust and expand-full-length modifiers are clear; all
+other stipple patterns remain rejected until phase and clipping behavior are modeled. Wide-line coverage
 expands the existing line-diamond interval by half the decoded width; endpoint and MSAA tie rules
 remain candidate behavior. Shader point size is clamped to the decoded range before coverage and sprite
 coordinates are built. Point-sprite components use the selected S/T/constant mapping and the

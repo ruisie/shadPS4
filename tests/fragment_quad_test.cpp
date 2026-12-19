@@ -11,6 +11,13 @@ static Vertex V(int x, int y, double rw = 1.0) {
 
 int main() {
     std::size_t checks = 0;
+    assert(SolidLineStipple(0x5a03ffffu, 0));
+    assert(SolidLineStipple(0x1000ffffu, 1u << 3));
+    assert(!SolidLineStipple(0x5a03fffeu, 0));
+    assert(!SolidLineStipple(0x0000ffffu, 1u << 2));
+    assert(!SolidLineStipple(0x0000ffffu, 1u << 4));
+    assert(!SolidLineStipple(0x1000ffffu | (1u << 24), 0));
+    assert(!SolidLineStipple(0x0000ffffu, 1u << 5));
     std::array<std::array<Word, 4>, 4> packed{};
     for (auto& pixel : packed)
         pixel[0] = 0x7f0834f1u;

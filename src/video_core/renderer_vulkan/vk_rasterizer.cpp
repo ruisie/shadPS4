@@ -2589,7 +2589,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         ds.coverage_to_mask_enable || (db.depth_write_enable && !db.depth_enable) ||
         (ds.z_export_enable && !db.depth_enable) ||
         bool(regs.mode_control.msaa_enable) != multisampled ||
-        regs.mode_control.line_stripple_enable || cc.clip_disable || (user_clip_mask & ~0x3fu) ||
+        cc.clip_disable || (user_clip_mask & ~0x3fu) ||
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable ||
         !polygon_mode_candidate ||
@@ -3222,6 +3222,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool point_raster =
         point_draw || geometry_point_output || tess_point_output || polygon_point_mode;
     const bool line_raster = line_draw || geometry_line_output || tess_line_output || edge_flag_lines;
+    const u32 line_stipple = regs.reg_array[0xA283]; // PA_SC_LINE_STIPPLE
+    const u32 line_stipple_control = regs.reg_array[0xA209]; // PA_SU_LINE_STIPPLE_CNTL
+    const bool solid_line_stipple =
+        !regs.mode_control.line_stripple_enable ||
+        F::SolidLineStipple(line_stipple, line_stipple_control);
     const auto point_size_range = R::PointSizeRange::Decode(regs.reg_array[0xA280]);
     const auto point_sprite = point_raster ? R::PointSpriteControl::Decode(interp_control)
                                            : std::nullopt;
@@ -3239,7 +3244,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     // The private rasterizer uses a bounded software width profile. Wider
     // lines remain rejected instead of being clamped to a different width.
-    if (line_raster && (regs.mode_control.line_stripple_enable ||
+    if (line_raster && (!solid_line_stipple ||
                         !regs.line_control.width_fixed_point ||
                         regs.line_control.width_fixed_point > 512u ||
                         (line_control & ~0x1400u)))
