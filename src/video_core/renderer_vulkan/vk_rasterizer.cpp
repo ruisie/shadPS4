@@ -3741,13 +3741,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto active_gds_stages = std::ranges::count_if(gds_stages, [](const auto* p) {
         return p->uses_gds;
     });
-    // Ordinary and ordered operations do not yet share one cross-stage
-    // ownership journal. Ordered-only stages carry one private GDS payload
-    // through the Graphics pipeline in its planned stage order.
-    if (ordered_gds_stages != active_gds_stages ||
-        (ordered_gds_stages && std::ranges::any_of(gds_stages, [](const auto* program) {
-            return HasOrdinaryGdsAccess(*program);
-        })))
+    // Ordered count owns a separate stage-ordered payload and cannot mix with
+    // ordinary GDS accesses. A single ordinary-GDS stage can use the existing
+    // draw reduction/ownership path; multiple ordinary stages would need one
+    // cross-stage owner journal, so retain the admission gate for that shape.
+    if ((ordered_gds_stages &&
+         (ordered_gds_stages != active_gds_stages ||
+          std::ranges::any_of(gds_stages, [](const auto* program) {
+              return HasOrdinaryGdsAccess(*program);
+          }))) ||
+        (!ordered_gds_stages && active_gds_stages > 1))
         return false;
     // Each enabled stage must use its own complete participant set. Fragment
     // waves are collected before their synchronized execution begins.

@@ -49,7 +49,8 @@
 Renderer が持つ stage 順に各 stage contract を一つずつ実行し、GWS ledger と ordered GDS payload は
 それぞれの private state に保持する。LS/HS は同一 patch の LDS 引き継ぎ順で実行するため、
 GWS を使わない側には GWS state を import/export しない。どちらの state も draw transaction の
-commit までゲストから見えない。同一 stage 内で両方を使う形、通常 GDS と ordered GDS の混在、
+commit までゲストから見えない。通常 GDS は draw 内の一 stage だけに限り、既存の reduction/ownership
+判定へ接続する。ordered と通常 GDS の混在、複数の通常 GDS stage、同一 stage 内の GWS/GDS 併用、
 間接同期 cohort は引き続き拒否する。stage の実 wave 発行順は互換候補で、PS4 実機では未確認。
 
 1. `ExecuteVirtualGraphics` の snapshot 取得を packet の private GDS payload と stage の mutable metadata に分ける。payload の初期値は `BufferCache::GetGdsBuffer()` から先行コマンドの可視化後に一度読む。通常 draw の GDS 追跡を使う stage と同期 stage の両方が、同じ private payload の最新値から開始する。同期 stage の GDS は `SynchronizedStageContract::gds` に渡し、同じ GDS を VMEM bindings に挿入しない。
