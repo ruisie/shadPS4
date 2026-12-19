@@ -2411,8 +2411,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool triangle_input = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::TriangleFan;
+    const bool line_input = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
+                            regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
+    const bool vertex_kill_topology = point_draw || line_input || triangle_input;
     const bool edge_flag_lines = !tessellated && !geometry && triangle_input &&
                                  pc.PolyMode() == AmdGpu::PolygonMode::Line;
+    const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated && !geometry &&
+                                  vertex_kill_topology;
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
@@ -2433,9 +2438,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
          (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
         (out.vs_out_misc_enable &&
          ((!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx &&
-           !gs_cut_enabled && !edge_flag_fill_ignored && !edge_flag_lines) ||
+           !gs_cut_enabled && !edge_flag_fill_ignored && !edge_flag_lines &&
+           !vertex_kill_flag) ||
           (out.use_vtx_edge_flag && !edge_flag_fill_ignored && !edge_flag_lines) ||
-          out.use_vtx_kill_flag ||
+          (out.use_vtx_kill_flag && !vertex_kill_flag) ||
+          (out.use_vtx_kill_flag && out.use_vtx_render_target_idx) ||
           (out.use_vtx_gs_cut_flag && !gs_cut_enabled)));
     const bool indirect_base_registers =
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
@@ -2464,7 +2471,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         bool(out.vs_out_ccdist1_enable) != ccdist1_used ||
         (out.use_vtx_point_size && !point_size_enabled) ||
         (out.use_vtx_edge_flag && !edge_flag_fill_ignored && !edge_flag_lines) ||
-        out.use_vtx_kill_flag || (out.use_vtx_gs_cut_flag && !gs_cut_enabled) ||
+        (out.use_vtx_kill_flag && !vertex_kill_flag) ||
+        (out.use_vtx_gs_cut_flag && !gs_cut_enabled) ||
         vp.xy_transformed ||
         vp.z_transformed ||
         vp.w_transformed || regs.viewports[0].xscale == 0) {
@@ -3019,7 +3027,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         (line_control & ~0x1400u)))
         return false;
     if (edge_flag_lines && (pc.CullingMode() != AmdGpu::CullMode::None || viewport_indexed ||
-                            out.use_vtx_render_target_idx || out.use_vtx_kill_flag ||
+                            out.use_vtx_render_target_idx ||
                             out.use_vtx_gs_cut_flag))
         return false;
     switch (regs.primitive_type) {
@@ -3901,7 +3909,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                         : out.use_vtx_render_target_idx),
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable,
-                          edge_flag_lines && out.use_vtx_edge_flag};
+                          edge_flag_lines && out.use_vtx_edge_flag,
+                          vertex_kill_flag};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
@@ -5271,7 +5280,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         layer_count,
         point_size_range.value_or(R::PointSizeRange{}),
         edge_flag_lines,
-        sample_iterations};
+        sample_iterations,
+        vertex_kill_flag};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

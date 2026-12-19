@@ -1717,6 +1717,7 @@ struct VertexStage {
     Word clip_distance_mask{};
     Word cull_distance_mask{};
     bool read_edge_flag{};
+    bool read_vertex_kill_flag{};
 };
 enum class FragmentBuiltin {
     Zero,
@@ -1830,6 +1831,7 @@ struct DrawRasterState {
     // Number of fragment shader iterations per pixel. Zero preserves the
     // legacy sample_rate-derived behavior for existing reference callers.
     Word sample_iterations{};
+    bool vertex_kill{};
 
     Word SampleIterations() const {
         return sample_iterations ? sample_iterations
@@ -4235,6 +4237,13 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                 out.edge_flag = *edge_flag;
                 out.has_edge_flag = true;
             }
+            if (vs.read_vertex_kill_flag) {
+                const auto kill = ReadVertexKillFlag(result->groups[g], lanes, lane);
+                if (!kill)
+                    return fail(DrawStatus::ShaderFailed);
+                out.vertex_killed = *kill;
+                out.has_vertex_kill_flag = true;
+            }
             for (Word target : vs.parameters) {
                 const auto p = ReadTarget(result->groups[g], lanes, lane, target);
                 if (!p)
@@ -4343,6 +4352,13 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                     out.edge_flag = *edge_flag;
                     out.has_edge_flag = true;
                 }
+                if (vs.read_vertex_kill_flag) {
+                    const auto kill = ReadVertexKillFlag((*packed)[i], count, lane);
+                    if (!kill)
+                        return fail(DrawStatus::ShaderFailed);
+                    out.vertex_killed = *kill;
+                    out.has_vertex_kill_flag = true;
+                }
                 for (Word target : vs.parameters) {
                     const auto p = ReadTarget((*packed)[i], count, lane, target);
                     if (!p)
@@ -4381,12 +4397,84 @@ DrawResult ExecuteEqaaTriangleDraw(
     return result;
 }
 
+struct PrimitiveReplayPlan {
+    DrawStatus status = DrawStatus::Success;
+    std::vector<Tessellation::ReplayPrimitive> primitives;
+};
+
+inline PrimitiveReplayPlan PrepareReplayPrimitives(
+    std::span<const VertexOutput> outputs,
+    std::span<const Tessellation::ReplayPrimitive> source_primitives, const VertexStage& vs,
+    const FragmentStage& fs, const DrawRasterState& raster, DrawLimits limits = {}) {
+    std::vector<Tessellation::ReplayPrimitive> visible;
+    auto primitives = source_primitives;
+    if (raster.vertex_kill) {
+        if (!vs.read_vertex_kill_flag)
+            return {DrawStatus::UnsupportedStage, {}};
+        visible.reserve(source_primitives.size());
+        for (const auto& primitive : source_primitives) {
+            if (!primitive.corners || primitive.corners > 3)
+                return {DrawStatus::InvalidInput, {}};
+            bool killed = false;
+            for (Word corner = 0; corner < primitive.corners; ++corner) {
+                const Word slot = primitive.output_slots[corner];
+                if (slot >= outputs.size() || !outputs[slot].has_vertex_kill_flag)
+                    return {DrawStatus::InvalidInput, {}};
+                killed |= outputs[slot].vertex_killed;
+            }
+            if (!killed)
+                visible.push_back(primitive);
+        }
+        primitives = visible;
+    }
+    if (!raster.edge_flag_lines)
+        return {DrawStatus::Success,
+                std::vector<Tessellation::ReplayPrimitive>(primitives.begin(),
+                                                           primitives.end())};
+    if (!raster.unit_point_line || raster.clip.cull != CullMode::None ||
+        raster.viewport_indexed ||
+        std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }) ||
+        std::ranges::any_of(fs.builtins, [](const auto& input) {
+            return input.kind == FragmentBuiltin::FrontFaceInteger ||
+                   input.kind == FragmentBuiltin::FrontFaceFloat;
+        }))
+        return {DrawStatus::UnsupportedStage, {}};
+    std::vector<Tessellation::ReplayPrimitive> lines;
+    lines.reserve(std::min<std::size_t>(primitives.size(), limits.primitives));
+    for (const auto& primitive : primitives) {
+        if (primitive.corners != 3)
+            return {DrawStatus::UnsupportedStage, {}};
+        for (Word edge = 0; edge < 3; ++edge) {
+            const Word first = primitive.output_slots[edge];
+            const Word second = primitive.output_slots[(edge + 1) % 3];
+            if (first >= outputs.size() || second >= outputs.size())
+                return {DrawStatus::InvalidInput, {}};
+            if (vs.read_edge_flag &&
+                (!outputs[first].has_edge_flag || !outputs[second].has_edge_flag))
+                return {DrawStatus::InvalidInput, {}};
+            if (vs.read_edge_flag && !outputs[first].edge_flag)
+                continue;
+            if (lines.size() >= limits.primitives)
+                return {DrawStatus::CapacityExceeded, {}};
+            auto line = primitive;
+            line.corners = 2;
+            line.output_slots = {first, second, Tessellation::InvalidSlot};
+            line.adjacency_slots.fill(Tessellation::InvalidSlot);
+            line.provoking_slot = 0;
+            lines.push_back(line);
+        }
+    }
+    return {DrawStatus::Success, std::move(lines)};
+}
+
 template <typename Backend>
 DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& vs,
                                const FragmentStage& fs, const DrawRasterState& raster,
                                const Fragment::MergerState& merger,
                                std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                DrawLimits limits = {}) {
+    if ((raster.vertex_kill || raster.edge_flag_lines) && (vs.synchronized || fs.synchronized))
+        return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
     if ((vs.synchronized || fs.synchronized) &&
@@ -4395,44 +4483,15 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
-    std::vector<Tessellation::ReplayPrimitive> edge_lines;
-    std::span<const Tessellation::ReplayPrimitive> primitives = plan.primitives;
-    if (raster.edge_flag_lines) {
-        if (!raster.unit_point_line || raster.clip.cull != CullMode::None ||
-            raster.viewport_indexed ||
-            std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }) ||
-            std::ranges::any_of(fs.builtins, [](const auto& input) {
-                return input.kind == FragmentBuiltin::FrontFaceInteger ||
-                       input.kind == FragmentBuiltin::FrontFaceFloat;
-            }))
-            return {DrawStatus::UnsupportedStage};
-        edge_lines.reserve(std::min<std::size_t>(plan.primitives.size() * 3,
-                                                 limits.primitives));
-        for (const auto& primitive : plan.primitives) {
-            if (primitive.corners != 3)
-                return {DrawStatus::UnsupportedStage};
-            for (Word edge = 0; edge < 3; ++edge) {
-                const Word first = primitive.output_slots[edge];
-                const Word second = primitive.output_slots[(edge + 1) % 3];
-                if (first >= evaluated.outputs.size() || second >= evaluated.outputs.size())
-                    return {DrawStatus::InvalidInput};
-                if (vs.read_edge_flag &&
-                    (!evaluated.outputs[first].has_edge_flag ||
-                     !evaluated.outputs[second].has_edge_flag))
-                    return {DrawStatus::InvalidInput};
-                if (vs.read_edge_flag && !evaluated.outputs[first].edge_flag)
-                    continue;
-                if (edge_lines.size() >= limits.primitives)
-                    return {DrawStatus::CapacityExceeded};
-                auto line = primitive;
-                line.corners = 2;
-                line.output_slots = {first, second, Tessellation::InvalidSlot};
-                line.adjacency_slots.fill(Tessellation::InvalidSlot);
-                line.provoking_slot = 0;
-                edge_lines.push_back(line);
-            }
-        }
-        primitives = edge_lines;
+    std::vector<Tessellation::ReplayPrimitive> replay_primitives;
+    auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
+    if (raster.vertex_kill || raster.edge_flag_lines) {
+        auto replay = PrepareReplayPrimitives(evaluated.outputs, primitives, vs, fs, raster,
+                                             limits);
+        if (replay.status != DrawStatus::Success)
+            return {replay.status};
+        replay_primitives = std::move(replay.primitives);
+        primitives = replay_primitives;
     }
     auto result = ExecuteTriangleFragments(evaluated.outputs, primitives, fs, raster, merger,
                                            framebuffer, backend, limits);
@@ -4971,6 +5030,8 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                     DrawLimits limits = {}, const GeometryStage* gs = nullptr) {
     const bool certified = fs.synchronized || (gs && gs->synchronized) ||
         std::ranges::any_of(draws, [](const auto& draw) { return draw.vertex.synchronized; });
+    if (certified && (raster.vertex_kill || raster.edge_flag_lines))
+        return {DrawStatus::UnsupportedStage};
     if (certified && draws.size() != 1)
         return {DrawStatus::UnsupportedStage};
     CertifiedDrawTransaction transaction;
@@ -4989,6 +5050,18 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
             return {evaluated.status};
         auto vertices = std::span<const VertexOutput>{evaluated.outputs};
         auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
+        if (gs && (raster.vertex_kill || raster.edge_flag_lines))
+            return {DrawStatus::UnsupportedStage};
+        const bool prepared_primitives = !gs && (raster.vertex_kill || raster.edge_flag_lines);
+        std::vector<Tessellation::ReplayPrimitive> replay_primitives;
+        if (prepared_primitives) {
+            auto replay = PrepareReplayPrimitives(vertices, primitives, vertex, fs, raster,
+                                                 limits);
+            if (replay.status != DrawStatus::Success)
+                return {replay.status};
+            replay_primitives = std::move(replay.primitives);
+            primitives = replay_primitives;
+        }
         GeometryResult geometry;
         if (gs) {
             geometry = ExecuteGeometryStage(vertices, primitives, *gs, backend, false,
@@ -5010,7 +5083,8 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
         result.vertex_waves += evaluated.waves;
         result.fragment_waves += draw.fragment_waves;
         limits.vertices -= plan.vertices.size();
-        limits.primitives -= plan.primitives.size();
+        limits.primitives -= prepared_primitives ? replay_primitives.size()
+                                                  : plan.primitives.size();
     }
     result = CommitTriangleFragments(merger, framebuffer, backend, events, result);
     if (result.status == DrawStatus::Success)

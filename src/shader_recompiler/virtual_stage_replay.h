@@ -107,6 +107,8 @@ struct VertexOutput {
     bool has_render_target_index{};
     bool edge_flag{};
     bool has_edge_flag{};
+    bool vertex_killed{};
+    bool has_vertex_kill_flag{};
 };
 
 inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word invocations,
@@ -171,6 +173,20 @@ inline std::optional<bool> ReadEdgeFlag(std::span<const Word> state, Word invoca
     if (misc->values[1] == 0u)
         return false;
     if (misc->values[1] == 0x3f800000u)
+        return true;
+    return std::nullopt;
+}
+
+inline std::optional<bool> ReadVertexKillFlag(std::span<const Word> state, Word invocations,
+                                              Word invocation, Word lds_words = 0) {
+    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+    if (!misc || !(misc->written & 4u))
+        return std::nullopt;
+    // Candidate interpretation: MISC.z is a canonical float boolean and 1
+    // discards every assembled primitive that references this vertex.
+    if (misc->values[2] == 0u)
+        return false;
+    if (misc->values[2] == 0x3f800000u)
         return true;
     return std::nullopt;
 }

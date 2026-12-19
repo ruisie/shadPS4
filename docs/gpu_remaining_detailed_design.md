@@ -479,6 +479,13 @@ The candidate rejects culling, front/back mode differences, flat fragment inputs
 selection, and geometry/tessellation. Point-size units, rounding and clamp order, point-sprite
 orientation, exact line tie handling, subpixel snapping, wide lines, MSAA tie behavior, and
 GS-produced points/lines remain unverified or unsupported.
+Direct-VS point, line-list/strip and triangle-list/strip/fan replay also consumes MISC.z as a
+candidate vertex-kill flag: canonical float 1 removes each assembled primitive that references
+that vertex, while 0 keeps it. Shader execution and its already recorded side effects still occur.
+The candidate rejects noncanonical flag values, tessellation, geometry and topologies outside
+those lists; MISC.z cannot simultaneously select a render-target layer, and synchronized VS/FS
+draws remain gated because filtering changes the participant set. The flag polarity and primitive
+removal granularity remain inferred rather than PS4-captured.
 Capture coverage, winding, flat/linear/perspective attributes, depth, endpoint behavior, primitive
 restart and wave membership for these cases. CIK register reference: PA_SU_POINT_SIZE,
 PA_SU_LINE_CNTL, PA_SC_LINE_CNTL, SPI_INTERP_CONTROL_0.
