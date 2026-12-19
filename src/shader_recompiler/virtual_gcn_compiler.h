@@ -531,6 +531,12 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_MUL_F16:return F::HalfMul;
     case Opcode::V_MIN_F16:return F::HalfMin;
     case Opcode::V_MAX_F16:return F::HalfMax;
+    case Opcode::V_ADD_I32:return F::AddCarryOut;
+    case Opcode::V_SUB_I32:return F::SubBorrowOut;
+    case Opcode::V_SUBREV_I32:return F::SubRevBorrowOut;
+    case Opcode::V_ADDC_U32:return F::AddCarryIn;
+    case Opcode::V_SUBB_U32:return F::SubBorrowIn;
+    case Opcode::V_SUBBREV_U32:return F::SubRevBorrowIn;
     default:return std::nullopt;
     }
 }
@@ -871,9 +877,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const auto fn=DecodeModifierFunction(inst.opcode);
             const auto& dp=*a.dpp;
             const bool half_arithmetic=fn&&ModifierHalfArithmetic(*fn);
+            const bool writes_vcc=fn&&ModifierWritesVcc(*fn);
             if(!fn||!Vector(dst)||!ValidDppControl(dp.raw_control)||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
-                                  inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
+                                  inst.encoding!=Gcn::InstEncoding::VOP2)||
+               (writes_vcc&&(!Plain(dst)||!dp.bc||dp.row_mask!=15||dp.bank_mask!=15)))
+                return bad();
             const bool floating=ModifierFloat(*fn) || half_arithmetic ||
                                 *fn == ModifierFunction::MultiplyAccumulate;
             const auto arithmetic_mode=half_arithmetic?fp64_mode:fp32_mode;

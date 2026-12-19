@@ -3818,9 +3818,14 @@ const uint MODIFIER_CONDITIONAL_SELECT = 37u;
 const uint MODIFIER_HALF_ADD = 38u, MODIFIER_HALF_SUB = 39u;
 const uint MODIFIER_HALF_SUBREV = 40u, MODIFIER_HALF_MUL = 41u;
 const uint MODIFIER_HALF_MIN = 42u, MODIFIER_HALF_MAX = 43u;
-const uint MODIFIER_MAX = MODIFIER_HALF_MAX;
+const uint MODIFIER_ADD_CARRY_OUT = 44u, MODIFIER_SUB_BORROW_OUT = 45u;
+const uint MODIFIER_SUBREV_BORROW_OUT = 46u, MODIFIER_ADD_CARRY_IN = 47u;
+const uint MODIFIER_SUB_BORROW_IN = 48u, MODIFIER_SUBREV_BORROW_IN = 49u;
+const uint MODIFIER_MAX = MODIFIER_SUBREV_BORROW_IN;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool modifier_half_arithmetic(uint f){return f>=MODIFIER_HALF_ADD&&f<=MODIFIER_HALF_MAX;}
+bool modifier_writes_vcc(uint f){return f>=MODIFIER_ADD_CARRY_OUT&&f<=MODIFIER_SUBREV_BORROW_IN;}
+bool modifier_reads_vcc(uint f){return f>=MODIFIER_ADD_CARRY_IN&&f<=MODIFIER_SUBREV_BORROW_IN;}
 uint modifier_half_function(uint f){
     if(f==MODIFIER_HALF_ADD)return 0u;
     if(f==MODIFIER_HALF_SUB)return 1u;
@@ -3941,6 +3946,15 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     }
     }
     return 0u;
+}
+uvec3 modifier_eval_result(uint f,uint x,uint y,uint mode,uint lane,bool condition){
+    if(f==MODIFIER_ADD_CARRY_OUT)return eval_alu(0u,x,y,false,true,lane);
+    if(f==MODIFIER_SUB_BORROW_OUT)return eval_alu(1u,x,y,false,true,lane);
+    if(f==MODIFIER_SUBREV_BORROW_OUT)return eval_alu(1u,y,x,false,true,lane);
+    if(f==MODIFIER_ADD_CARRY_IN)return eval_alu(4u,x,y,condition,true,lane);
+    if(f==MODIFIER_SUB_BORROW_IN)return eval_alu(5u,x,y,condition,true,lane);
+    if(f==MODIFIER_SUBREV_BORROW_IN)return eval_alu(5u,y,x,condition,true,lane);
+    return uvec3(modifier_eval(f,x,y,mode,lane,condition),0u,0u);
 }
 uint sdwa_width(uint sel){return sel<4u?8u:sel<6u?16u:32u;}
 uint sdwa_offset(uint sel){return sel<4u?sel*8u:sel<6u?(sel-4u)*16u:0u;}
@@ -6366,6 +6380,7 @@ uint step_wave(uint w) {
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
         bool accumulate=f==28u,floating=modifier_float(f);
         bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
+        bool reads_vcc=modifier_reads_vcc(f),writes_vcc=modifier_writes_vcc(f);
         bool conversion=modifier_int_to_float(f);
         bool bad_float_selection=conversion
             ? s0==6u||ds!=6u||m0!=0u||imm.y!=0u||(f==32u&&sx)
@@ -6379,11 +6394,12 @@ uint step_wave(uint w) {
                         mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u))||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
-        if(conditional_select&&!vcc_defined_for_lanes(base,exec_mask))return UNDEFINED_INPUT;
+        if((conditional_select||reads_vcc)&&!vcc_defined_for_lanes(base,exec_mask))
+            return UNDEFINED_INPUT;
         if(!defined_operand(base,ka,a,exec_mask)||
            (!unary&&!defined_operand(base,kb,b,exec_mask))||
            ((preserve||accumulate)&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
-        uint values[64];
+        uint values[64];uvec2 predicate=uvec2(0u);
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
             uint selected = sdwa_read(read_operand(base, ka, a, lane, exec_mask), s0, sx);
@@ -6400,11 +6416,14 @@ uint step_wave(uint w) {
             if (floating && !fp_valid_operands(modifier_float_function(f), x, y, mode))
                 return UNDEFINED_INPUT;
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
-            values[lane] = sdwa_write(old_value,
-                modifier_eval(f,x,y,mode,lane,lane_set(get_mask(base+VCC),lane)),ds,unused);
+            uvec3 result=modifier_eval_result(f,x,y,mode,lane,
+                lane_set(get_mask(base+VCC),lane));
+            values[lane]=sdwa_write(old_value,result.x,ds,unused);
+            if(writes_vcc&&result.y!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
         }
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(exec_mask, lane)) write_v(base, dst, lane, values[lane]);
+        if(writes_vcc){put_mask(base+VCC,predicate);words[base+VCC_DEFINED]=3u;}
         break;
     }
     case DPP_ALU: {
@@ -6416,10 +6435,13 @@ uint step_wave(uint w) {
              half_arithmetic=modifier_half_arithmetic(f),
              floating=modifier_float(f)||half_arithmetic;
         bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
+        bool reads_vcc=modifier_reads_vcc(f),writes_vcc=modifier_writes_vcc(f);
         if((imm.y&~1u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
+           (writes_vcc&&(!bound||rows!=15u||banks!=15u))||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
-        uint values[64];uvec2 writes=uvec2(0u);
+        if(empty_mask(exec_mask))break;
+        uint values[64];uvec2 writes=uvec2(0u),predicate=uvec2(0u);
         for(uint lane=0u;lane<64u;++lane){
             if(!lane_set(exec_mask,lane)||(rows&(1u<<(lane/16u)))==0u||
                (banks&(1u<<((lane%16u)/4u)))==0u)continue;
@@ -6428,7 +6450,7 @@ uint step_wave(uint w) {
             bool available=source_valid&&(fetch_inactive||lane_set(exec_mask,src));
             if(!available&&!bound)continue;
             uvec2 lane_mask=lane<32u?uvec2(1u<<lane,0u):uvec2(0u,1u<<(lane-32u));
-            if(conditional_select&&!vcc_defined_for_lanes(base,lane_mask))
+            if((conditional_select||reads_vcc)&&!vcc_defined_for_lanes(base,lane_mask))
                 return UNDEFINED_INPUT;
             if((available&&!lane_set(get_mask(base+VGPR_DEFINED+a*2u),src))||
                (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane))||
@@ -6450,13 +6472,16 @@ uint step_wave(uint w) {
             } else {
                 if(modifier_float(f)&&(!fp_finite(x)||!fp_finite(y)))
                     return UNDEFINED_INPUT;
-                values[lane]=modifier_eval(f,x,y,mode,lane,
+                uvec3 result=modifier_eval_result(f,x,y,mode,lane,
                     lane_set(get_mask(base+VCC),lane));
+                values[lane]=result.x;
+                if(writes_vcc&&result.y!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
             }
             writes[lane>>5u]|=1u<<(lane&31u);
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(writes,lane))
             write_v(base,dst,lane,values[lane]);
+        if(writes_vcc){put_mask(base+VCC,predicate);words[base+VCC_DEFINED]=3u;}
         break;
     }
     case FLOAT64_TRIG_PREOP: {
