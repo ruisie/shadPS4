@@ -736,7 +736,7 @@ struct ColorAttachmentLayout {
     static constexpr std::optional<ColorAttachmentLayout> Describe(ColorFormat format,
                                                                     Raw channels) {
         if (!ValidColorFormat(format) || format == ColorFormat::None ||
-            (channels != 1 && channels != 2 && channels != 4))
+            (channels != 1 && channels != 2 && channels != 3 && channels != 4))
             return std::nullopt;
         Raw bytes = 0;
         if (format == ColorFormat::Ufloat111110) {

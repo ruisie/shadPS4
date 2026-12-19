@@ -327,7 +327,10 @@ other formats, and simultaneous logic and blending use the existing native draw 
 #### Additional color formats and dual source
 
 The resident, uncompressed single-sample attachment adapter also admits RGBA8 SNORM,
-RGBA16 UNORM/SNORM/FLOAT, and A2B10G10R10 UNORM. The private merger stores raw components
+RGBA16 UNORM/SNORM/FLOAT, A2B10G10R10 UNORM, and three-component R8/R16/R32 color formats
+with UNORM, SNORM, sRGB, integer or floating-point channels where Vulkan exposes them. These
+three-component formats are single-sample only; the current multisample transfer uses incompatible
+single-channel storage views. The private merger stores raw components
 in U32 slots; 16-bit attachments transfer four U16 values, and packed 10:10:10:2 splits
 and reassembles the original bit fields without overwriting unwritten components. The CPU
 and Vulkan merger use the same per-component masks, UNORM/SNORM quantization and explicit

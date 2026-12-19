@@ -2753,6 +2753,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             target.format = F::ColorFormat::Uint8;
             channels = 2;
             break;
+        case vk::Format::eR8G8B8Uint:
+            target.format = F::ColorFormat::Uint8;
+            channels = 3;
+            break;
         case vk::Format::eR8G8B8A8Uint:
             target.format = F::ColorFormat::Uint8;
             channels = 4;
@@ -2764,6 +2768,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR8G8Sint:
             target.format = F::ColorFormat::Sint8;
             channels = 2;
+            break;
+        case vk::Format::eR8G8B8Sint:
+            target.format = F::ColorFormat::Sint8;
+            channels = 3;
             break;
         case vk::Format::eR8G8B8A8Sint:
             target.format = F::ColorFormat::Sint8;
@@ -2777,6 +2785,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             target.format = F::ColorFormat::Uint16;
             channels = 2;
             break;
+        case vk::Format::eR16G16B16Uint:
+            target.format = F::ColorFormat::Uint16;
+            channels = 3;
+            break;
         case vk::Format::eR16G16B16A16Uint:
             target.format = F::ColorFormat::Uint16;
             channels = 4;
@@ -2788,6 +2800,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR16G16Sint:
             target.format = F::ColorFormat::Sint16;
             channels = 2;
+            break;
+        case vk::Format::eR16G16B16Sint:
+            target.format = F::ColorFormat::Sint16;
+            channels = 3;
             break;
         case vk::Format::eR16G16B16A16Sint:
             target.format = F::ColorFormat::Sint16;
@@ -2801,6 +2817,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             target.format = F::ColorFormat::Uint32;
             channels = 2;
             break;
+        case vk::Format::eR32G32B32Uint:
+            target.format = F::ColorFormat::Uint32;
+            channels = 3;
+            break;
         case vk::Format::eR32G32B32A32Uint:
             target.format = F::ColorFormat::Uint32;
             channels = 4;
@@ -2812,6 +2832,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR32G32Sint:
             target.format = F::ColorFormat::Sint32;
             channels = 2;
+            break;
+        case vk::Format::eR32G32B32Sint:
+            target.format = F::ColorFormat::Sint32;
+            channels = 3;
             break;
         case vk::Format::eR32G32B32A32Sint:
             target.format = F::ColorFormat::Sint32;
@@ -2825,6 +2849,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             target.format = F::ColorFormat::Unorm8;
             channels = 2;
             break;
+        case vk::Format::eR8G8B8Unorm:
+            target.format = F::ColorFormat::Unorm8;
+            channels = 3;
+            break;
         case vk::Format::eR8Snorm:
             target.format = F::ColorFormat::Snorm8;
             channels = 1;
@@ -2832,6 +2860,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR8G8Snorm:
             target.format = F::ColorFormat::Snorm8;
             channels = 2;
+            break;
+        case vk::Format::eR8G8B8Snorm:
+            target.format = F::ColorFormat::Snorm8;
+            channels = 3;
             break;
         case vk::Format::eR16Unorm:
             target.format = F::ColorFormat::Unorm16;
@@ -2841,6 +2873,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             target.format = F::ColorFormat::Unorm16;
             channels = 2;
             break;
+        case vk::Format::eR16G16B16Unorm:
+            target.format = F::ColorFormat::Unorm16;
+            channels = 3;
+            break;
         case vk::Format::eR16Snorm:
             target.format = F::ColorFormat::Snorm16;
             channels = 1;
@@ -2848,6 +2884,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR16G16Snorm:
             target.format = F::ColorFormat::Snorm16;
             channels = 2;
+            break;
+        case vk::Format::eR16G16B16Snorm:
+            target.format = F::ColorFormat::Snorm16;
+            channels = 3;
             break;
         case vk::Format::eR16Sfloat:
             target.format = F::ColorFormat::Float16;
@@ -2857,6 +2897,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             target.format = F::ColorFormat::Float16;
             channels = 2;
             break;
+        case vk::Format::eR16G16B16Sfloat:
+            target.format = F::ColorFormat::Float16;
+            channels = 3;
+            break;
         case vk::Format::eR32Sfloat:
             target.format = F::ColorFormat::Float32;
             channels = 1;
@@ -2864,6 +2908,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eR32G32Sfloat:
             target.format = F::ColorFormat::Float32;
             channels = 2;
+            break;
+        case vk::Format::eR32G32B32Sfloat:
+            target.format = F::ColorFormat::Float32;
+            channels = 3;
+            break;
+        case vk::Format::eR8G8B8Srgb:
+            target.format = F::ColorFormat::Srgb8;
+            channels = 3;
             break;
         case vk::Format::eR8G8B8A8Unorm:
             target.format = F::ColorFormat::Unorm8;
@@ -2944,7 +2996,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const u32 bytes_per_pixel = color_multisampled ? std::max(4u, texel_bytes) : texel_bytes;
         auto sample_view_format = desc.info.pixel_format;
         if (color_multisampled) {
-            if (!instance.IsMultisampleStorageImageSupported())
+            // Three-component formats have no compatible single-channel
+            // storage view for the integer sample transfer path.
+            if (channels == 3 || !instance.IsMultisampleStorageImageSupported())
                 return false;
             if ((texel_bytes < 4 || texel_bytes == 8) &&
                 !instance.IsStorageImageExtendedFormatsSupported())
