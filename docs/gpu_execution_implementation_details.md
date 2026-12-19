@@ -95,7 +95,9 @@ dword ごとに検査し、1 なら当該語を置換、0 なら保持する。�
 **DS_ORDERED_COUNT。** virtual 経路は OFFSET0 で選ぶ 32-bit GDS word に対し、選択した
 最下位 active/export lane の VGPR 値で add または swap し、old を EXEC の全 lane に返す。
 通常 Compute は OFFSET0 の各 aligned U32 word に独立した workgroup wave cursor を持ち、
-生成順で進む。release だけでは同じ wave を保持し、done で次 wave に進む。終了 wave は
+生成順で進む。複数 workgroup の資源付き dispatch は、再開可能な slice が group を交互に進める
+形で ordered GDS の順序が崩れる場合は拒否する。単一 group と、各 group を完了してから次へ進む
+acyclic な複数 group は受理する。release だけでは同じ wave を保持し、done で次 wave に進む。終了 wave は
 その slot の次回参照時に飛ばす。Graphics は GDS 操作がすべて ordered count の複数 stage を planner 順に実行し、
 stage 間で private GDS payload を引き継いで draw 成功後に公開する。offset1 の stage 値は CS=0、PS=1、
 VS/LS/HS/TES=2、GS=3 の候補表と照合し、不一致は拒否する。現在の互換モデルは counter ごと
