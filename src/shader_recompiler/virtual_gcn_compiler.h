@@ -762,8 +762,28 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         if (const auto cmp = Gcn::DecodeIntegerCompare16(inst.opcode); cmp) {
             const auto& mask_dst = inst.dst[1];
             auto x=a,y=b;
-            const Word sx=x.op_sel.op_sel?5u:4u, sy=y.op_sel.op_sel?5u:4u;
+            const bool sdwa=x.sdwa;
+            const auto word_select=[](Gcn::SdwaSelector selector){
+                return selector==Gcn::SdwaSelector::Word0||
+                       selector==Gcn::SdwaSelector::Word1;
+            };
+            if(sdwa&&(!word_select(x.sdwa_sel)||!word_select(y.sdwa_sel)||
+                      x.op_sel.op_sel||x.op_sel.op_sel_hi||
+                      y.op_sel.op_sel||y.op_sel.op_sel_hi||
+                      x.input_modifier.sext||y.input_modifier.sext||
+                      x.input_modifier.abs||x.input_modifier.neg||x.input_modifier.neg_hi||
+                      y.input_modifier.abs||y.input_modifier.neg||y.input_modifier.neg_hi))
+                return bad();
+            const Word sx=sdwa?(x.sdwa_sel==Gcn::SdwaSelector::Word1?5u:4u):
+                                    x.op_sel.op_sel?5u:4u;
+            const Word sy=sdwa?(y.sdwa_sel==Gcn::SdwaSelector::Word1?5u:4u):
+                                    y.op_sel.op_sel?5u:4u;
             x.op_sel.op_sel=false;y.op_sel.op_sel=false;
+            if(sdwa){
+                x.sdwa=false;y.sdwa=false;
+                x.sdwa_sel=Gcn::SdwaSelector::Invalid;
+                y.sdwa_sel=Gcn::SdwaSelector::Invalid;
+            }
             const auto lhs=EncodeOperand(x,true),rhs=EncodeOperand(y,true);
             if(!lhs||!rhs||!Plain(mask_dst)||
                (inst.encoding!=Gcn::InstEncoding::VOPC&&inst.encoding!=Gcn::InstEncoding::VOP3))
