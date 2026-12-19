@@ -106,7 +106,7 @@ gates listed below.
 | Virtual texture sampling | `virtual_texture_decode.h`, `virtual_cube_texture.h`, `virtual_graphics_draw.h` | Verify cube derivative LOD and the minification boundary on PS4. Extend gather beyond the admitted level-zero variants, comparison, custom and half-border modes, partial views, and cube gradients and offsets. Storage-image write and atomic mapping still require review. |
 | Memory and synchronization | `virtual_workgroup_executor.h`, `virtual_compute_inputs.h`, `emit_spirv_atomic.cpp` | Generic MUBUF GLC/SLC now reaches native volatile accesses, coherent atomic semantics, and the virtual Vulkan barrier path; storage-image GLC/SLC load/store/atomic now carries device/system ordering and coherent atomic semantics in both native and Virtual Wave admission. Virtual MUBUF/MTBUF TFE loads now admit in-range raw, subword, vector and formatted forms with a reserved untouched status VGPR; address-width/LDS, sampled/packed/status image forms, and system/host visibility outside the admitted storage-image profile remain gated. Native and Virtual `S_WAITCNT 0` are admitted as device memory barriers; other counter thresholds remain explicit fallback. Virtual `S_SLEEP`/`S_SETPRIO` now carry logical sleep ticks and wave priority through the CPU and Vulkan workgroup schedulers; native SSA still falls back because it has no guest scheduler state. Extend dynamic SRT, address resolution, GDS, alias and ordering rules, workgroup communication, 64-bit atomic fallbacks and off-chip LDS. Check each atomic against its guest operand and result contract. |
 | Graphics replay and wave construction | `tessellation_geometry.cpp`, `virtual_stage_replay.h`, `virtual_graphics_draw.h` | Compare patch traversal, reuse, CU/wave assignment and lane packing with PS4 traces. ViewportIndex, point-size, clip/cull exports, fixed-function user clip planes, screen-space RectList clipping, clipped diagonal lines, tessellated isoline/point/line routing and direct-VS polygon-line candidates are implemented in bounded paths; vertex kill, remaining layer/effects and synchronization remain open. |
-| Fragment coverage and output | `fragment_quad.h`, `fragment_merger.h`, `virtual_fragment_raster.comp`, `virtual_fragment_merger.comp` | Verify helper lanes, WQM, discard and output ordering. D24S8 is a candidate multisample depth path. Full/intermediate sample-frequency iterations now pass group coverage and per-sample shader masks; alpha-to-coverage with sample-frequency remains gated. EQAA, remaining target formats and feedback remain open. |
+| Fragment coverage and output | `fragment_quad.h`, `fragment_merger.h`, `virtual_fragment_raster.comp`, `virtual_fragment_merger.comp` | Verify helper lanes, WQM, discard and output ordering. D24S8, unequal depth anchors and readable uncompressed FMASK color mapping now have candidate paths. Full/intermediate sample-frequency iterations pass group coverage and per-sample shader masks; alpha-to-coverage with sample-frequency remains gated. Compressed EQAA metadata, remaining target formats and feedback remain open. |
 | Draw and dispatch selection | `vk_rasterizer.cpp`, `vk_pipeline_cache.cpp` | Extend exact native and virtual plan selection. Indirect tessellation and geometry replay can batch records with zero base offsets. Virtual graphics is selected automatically for subgroup-size mismatch, vertex viewport-index replay, or explicit pipeline rejection; the environment variable remains available to opt in on other hosts. |
 | Build, hardware and performance | [Build and Release](https://github.com/ruisie/shadPS4/actions/runs/47501037477), [Virtual Wave Reference](https://github.com/ruisie/shadPS4/actions/runs/47501037448) | Compare on GTX 1660 Ti and a Wave64 GPU, compare against PS4 captures, replay in-game PM4 command streams, run game regression and measure performance. |
 
@@ -914,3 +914,22 @@ profiling no-ops, `V_TRIG_PREOP_F64`, and `DS_CONDXCHG32_RTN_B64` remain include
 This section records the code and admission boundaries; it does not claim
 physical Wave64 scheduling, GWS register semantics, or guest topology
 equivalence.
+
+## Unequal depth-anchor staging candidate (`2e76fd25`)
+
+- The virtual Graphics draw now keeps logical raster coverage at the AA coverage count while
+  staging depth and stencil with the physical `DB_EQAA.MAX_ANCHOR_SAMPLES` count. Coverage IDs
+  map to the nearest of the first A sample positions for the pixel's sample-location parity;
+  equal distances select the lower anchor ID.
+- Depth/stencil readback expands physical values to every logical coverage sample that shares an
+  anchor. Writeback compacts them only when all aliased logical values agree; conflicting depth or
+  stencil results abort before guest attachment writes. Ordered late-Z events update one sample
+  at a time and propagate the result to all aliases before the next event tests depth/stencil. A
+  one-anchor plane uses image-copy staging, while 2/4/8-anchor planes use the existing multisample
+  transfer kernels.
+- Unequal color fragments read the explicit raw FMASK map, stage physical slots,
+  expand logical coverage, compact resulting color classes with the candidate allocator, and retile
+  the updated metadata through `TileManager::TileBuffer`. Undefined map codes, unsupported tiling,
+  compression, CMASK and DCC remain rejected. Synthetic map/anchor assertions are in
+  `fragment_merger_test.cpp`; no test, build, SPIR-V check, GPU comparison, PS4 capture, or game run
+  was performed.

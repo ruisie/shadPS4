@@ -1028,6 +1028,18 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
     return result;
 }
 
+// Apply one already ordered late-Z event to a single logical sample. This is
+// also used by candidate physical-anchor replay, where multiple logical
+// coverage IDs share one depth/stencil value and therefore cannot be merged
+// independently as a batch.
+inline MergeResult MergeLateSample(const MergerState& state, const SampleInput& input,
+                                   const ShaderResult& shader, SampleState& sample) {
+    if (state.schedule != Schedule::Late)
+        return {MergeStatus::UnsupportedSchedule};
+    const auto admission = Admit(state, input, sample);
+    return Finish(state, input, admission, shader, sample);
+}
+
 struct OrderedSampleEvent {
     std::uint64_t ordinal{};
     Raw sample{};
@@ -1061,8 +1073,7 @@ inline BatchResult MergeLateBatch(const MergerState& state, std::span<SampleStat
         first = false;
         last = event.ordinal;
         auto& dest = next[event.sample];
-        const auto admission = Admit(state, event.input, dest);
-        const auto merged = Finish(state, event.input, admission, event.shader, dest);
+        const auto merged = MergeLateSample(state, event.input, event.shader, dest);
         if (merged.status != MergeStatus::Success)
             return {merged.status};
         result.passed += merged.query_pass;

@@ -1782,6 +1782,8 @@ struct VirtualGraphicsBackend {
     u64& wave_budget;
     std::function<void(u32, std::span<const Shader::Virtual::Instruction>, std::span<const u32>)>
         capture_fault;
+    std::span<const Shader::Fragment::EqaaMap> depth_anchor_maps{};
+    u32 logical_coverage{};
 
     template <typename Kernel, typename Dispatch>
     bool Run(Kernel& kernel, const Dispatch& dispatch, std::span<const u32> input,
@@ -2054,6 +2056,33 @@ struct VirtualGraphicsBackend {
         std::span<Shader::Fragment::Raw> target_updates) {
         namespace F = Shader::Fragment;
         namespace G = F::GpuMerge;
+        if (!depth_anchor_maps.empty()) {
+            if (!logical_coverage || samples.size() % logical_coverage ||
+                depth_anchor_maps.size() != samples.size() / logical_coverage ||
+                (!target_updates.empty() && target_updates.size() != samples.size()))
+                return {F::MergeStatus::InvalidState};
+            F::BatchResult result;
+            u64 last_ordinal = 0;
+            bool first = true;
+            for (const auto& event : events) {
+                if (event.sample >= samples.size() ||
+                    (!first && event.ordinal <= last_ordinal))
+                    return {F::MergeStatus::InvalidOrder};
+                first = false;
+                last_ordinal = event.ordinal;
+                auto& sample = samples[event.sample];
+                const auto merged = F::MergeLateSample(state, event.input, event.shader, sample);
+                if (merged.status != F::MergeStatus::Success)
+                    return {merged.status};
+                result.passed += merged.query_pass;
+                if (!target_updates.empty())
+                    target_updates[event.sample] |= merged.targets_written;
+                if (!F::PropagateEqaaDepthAnchor(samples, depth_anchor_maps, logical_coverage,
+                                                 event.sample))
+                    return {F::MergeStatus::InvalidState};
+            }
+            return result;
+        }
         const auto input = G::Pack(state, samples, events, max_bytes / sizeof(u32));
         if (input.status != F::MergeStatus::Success) {
             return {input.status};
@@ -2356,6 +2385,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (sample_log2 > 3)
         return false;
     const u32 sample_count = 1u << sample_log2;
+    const u32 depth_anchor_count = 1u << regs.depth_eqaa.max_anchor_samples;
     const u32 full_sample_mask = (1u << sample_count) - 1;
     const bool multisampled = sample_count != 1;
     if (regs.depth_eqaa.ps_iter_samples > sample_log2)
@@ -2382,8 +2412,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         sample_masks = *masks;
     }
     if (multisampled &&
-        ((db.depth_write_enable && !instance.IsSampleRateShadingSupported()) ||
-         regs.depth_eqaa.max_anchor_samples != sample_log2 ||
+        ((db.depth_write_enable && depth_anchor_count > 1 &&
+          !instance.IsSampleRateShadingSupported()) ||
+         regs.depth_eqaa.max_anchor_samples > sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
          regs.depth_eqaa.overrasterization_amount ||
          regs.depth_eqaa.enable_postz_overrasterization)) {
@@ -2505,6 +2536,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         F::ColorAttachmentLayout color_layout{};
         u32 base_layer{};
         u32 layers{1};
+        u32 sample_count{1};
+        std::vector<F::EqaaMap> color_maps;
+        std::vector<F::RawColor> color_storage;
+        std::vector<u32> fmask_words;
+        VideoCore::ImageInfo fmask_info{};
+        VAddr fmask_address{};
+        u32 fmask_entry_bytes{};
+        u32 fmask_entry_bits{};
     };
     std::vector<Plane> planes;
     F::MergerState merge;
@@ -2559,14 +2598,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 ds.mask_export_enable ? regs.depth_eqaa.mask_export_num_samples : 0u,
                 alpha_coverage ? regs.depth_eqaa.alpha_to_mask_num_samples : 0u);
             if (!layout || cb.attrib.num_samples_log2 != sample_log2 ||
-                layout->anchors != layout->coverage || layout->fragments != layout->coverage ||
                 layout->exposed != layout->coverage)
-                return false; // Unequal mappings need validated FMASK/anchor transport.
+                return false;
         }
-        if (!cb || cb.NumSamples() != sample_count ||
+        if (!cb || cb.NumSamples() > sample_count ||
+            (multisampled && cb.NumSamples() < sample_count &&
+             (!cb.FmaskAddress() || cb.info.compression)) ||
+            (multisampled && cb.NumSamples() == sample_count && cb.FmaskAddress()) ||
             (multisampled && cb.attrib.num_samples_log2 != sample_log2) ||
             !set_attachment_layers(cb.BaseSlice(), cb.NumSlices()) || cb.info.fast_clear ||
-            cb.info.dcc_enable || cb.CmaskAddress() || cb.FmaskAddress() ||
+            cb.info.dcc_enable || cb.CmaskAddress() || cb.info.compression ||
             cb.attrib.force_dst_alpha_1 ||
             cb.GetNumberConversion() != AmdGpu::NumberConversion::None ||
             cb.info.endian != AmdGpu::ColorBuffer::EndianSwap::None ||
@@ -2815,9 +2856,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const u32 texel_bytes = color_layout->bytes_per_pixel;
         // Use a dword per narrow multisample texel to avoid sharing SSBO
         // words across invocations. Single-sample copies stay tightly packed.
-        const u32 bytes_per_pixel = multisampled ? std::max(4u, texel_bytes) : texel_bytes;
+        const bool color_multisampled = cb.NumSamples() > 1;
+        const u32 bytes_per_pixel = color_multisampled ? std::max(4u, texel_bytes) : texel_bytes;
         auto sample_view_format = desc.info.pixel_format;
-        if (multisampled) {
+        if (color_multisampled) {
             if (!instance.IsMultisampleStorageImageSupported())
                 return false;
             if ((texel_bytes < 4 || texel_bytes == 8) &&
@@ -2869,6 +2911,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         planes.push_back(
             {desc, desc.info, {}, t, bytes_per_pixel, vk::ImageAspectFlagBits::eColor, true, 0,
              sample_view_format, *color_layout});
+        planes.back().sample_count = cb.NumSamples();
         planes.back().base_layer = attachment_base_layer;
         planes.back().layers = attachment_layers;
     }
@@ -2880,7 +2923,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!depth.DepthValid() || (db.stencil_enable && !depth.StencilValid()) ||
             (depth.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid &&
              !depth.StencilValid()) ||
-            depth.NumSamples() != sample_count || depth.z_info.tile_surface_enable ||
+            depth.NumSamples() != depth_anchor_count || depth.NumSamples() > sample_count ||
+            depth.z_info.tile_surface_enable ||
             !set_attachment_layers(view.slice_start, view.NumSlices()) || render.depth_clear_enable ||
             render.stencil_clear_enable || render.depth_copy || render.stencil_copy ||
             render.resummarize_enable || render.decompress_enable ||
@@ -2893,7 +2937,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         }
         ImageDesc desc(depth, view, db, 0, liverpool->last_db_extent);
-        if (multisampled &&
+        if (depth.NumSamples() > 1 &&
             !instance.IsFormatSupported(desc.info.pixel_format,
                                         vk::FormatFeatureFlagBits2::eSampledImage))
             return false;
@@ -2902,7 +2946,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eD16Unorm:
         case vk::Format::eD16UnormS8Uint:
             merge.depth_format = F::DepthFormat::Unorm16;
-            bytes_per_pixel = multisampled ? 4u : 2u;
+            bytes_per_pixel = depth.NumSamples() > 1 ? 4u : 2u;
             break;
         case vk::Format::eD32Sfloat:
         case vk::Format::eD32SfloatS8Uint:
@@ -2936,6 +2980,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           bytes_per_pixel,
                           vk::ImageAspectFlagBits::eDepth,
                           merge.depth_write});
+        planes.back().sample_count = depth.NumSamples();
         planes.back().base_layer = attachment_base_layer;
         planes.back().layers = attachment_layers;
         if (db.stencil_enable) {
@@ -2965,7 +3010,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             };
             const bool write =
                 modifies(merge.front) || (merge.backface_stencil && modifies(merge.back));
-            if (multisampled && write && !instance.IsSampleRateShadingSupported())
+            if (depth.NumSamples() > 1 && write && !instance.IsSampleRateShadingSupported())
                 return false;
             if (write && (view.stencil_read_only || !depth.StencilWriteValid() ||
                           depth.StencilWriteAddress() != depth.StencilAddress()))
@@ -2974,9 +3019,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                               desc.info,
                               {},
                               F::TargetCount + 1,
-                              multisampled ? 4u : 1u,
+                              depth.NumSamples() > 1 ? 4u : 1u,
                               vk::ImageAspectFlagBits::eStencil,
                               write});
+            planes.back().sample_count = depth.NumSamples();
             planes.back().base_layer = attachment_base_layer;
             planes.back().layers = attachment_layers;
         }
@@ -4107,9 +4153,111 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (!pixels || pixels > bounds.samples / (sample_count * layer_count))
         return false;
     const u64 sample_slots = pixels * layer_count * sample_count;
+    const auto plane_sample_slots = [&](const Plane& plane) {
+        return pixels * layer_count * plane.sample_count;
+    };
+    const auto describe_fmask = [&](const AmdGpu::ColorBuffer& cb,
+                                    AmdGpu::FmaskFormat format)
+        -> std::optional<VideoCore::ImageInfo> {
+        const auto tile_mode = static_cast<AmdGpu::TileMode>(cb.attrib.fmask_tile_mode_index);
+        if (tile_mode != AmdGpu::TileMode::Thin2DThin || cb.NumSlices() > 0xffffu)
+            return std::nullopt;
+        const u32 bpp = format.TexelBytes() * 8;
+        const auto [pitch, height, slice_bytes] = VideoCore::ImageSizeMacroTiled(
+            cb.Pitch(), cb.Height(), bpp, 1, tile_mode, false);
+        const u64 size = cb.FmaskSizeBytes();
+        if (pitch != cb.Pitch() || !height || !slice_bytes ||
+            size != u64{slice_bytes} * cb.NumSlices() || size > 32 * 1024 * 1024 ||
+            size > std::numeric_limits<u32>::max() || (size & 3u))
+            return std::nullopt;
+        const auto macro = AmdGpu::CalculateMacrotileMode(tile_mode, bpp, 1);
+        const u32 alignment = VideoCore::hw_pipe_interleave * AmdGpu::GetNumBanks(macro) *
+                              AmdGpu::GetPipeCount(AmdGpu::GetPipeConfig(tile_mode));
+        if (!alignment || cb.FmaskAddress() % alignment)
+            return std::nullopt;
+        VideoCore::ImageInfo info{};
+        info.props.is_tiled = true;
+        info.tile_mode = tile_mode;
+        info.array_mode = AmdGpu::ArrayMode::Array2DTiledThin1;
+        info.type = AmdGpu::ImageType::Color2D;
+        info.resources = {1, static_cast<u16>(cb.NumSlices())};
+        info.size = {cb.Pitch(), cb.Height(), 1};
+        info.num_bits = bpp;
+        info.num_samples = 1;
+        info.pitch = pitch;
+        info.guest_address = cb.FmaskAddress();
+        info.guest_size = static_cast<u32>(size);
+        info.mips_layout[0] = VideoCore::MipInfo(info.guest_size, pitch, height, 0);
+        return info;
+    };
+    for (auto& plane : planes) {
+        if (plane.aspect != vk::ImageAspectFlagBits::eColor ||
+            plane.sample_count == sample_count)
+            continue;
+        const auto& cb = regs.color_buffers[plane.target];
+        const AmdGpu::FmaskFormat format{sample_count, plane.sample_count};
+        const auto info = describe_fmask(cb, format);
+        if (!info || !texture_cache.CanReadFmaskBytes(info->guest_address, info->guest_size) ||
+            !IsMapped(info->guest_address, info->guest_size))
+            return false;
+        plane.fmask_words.resize(info->guest_size / sizeof(u32));
+        if (!ReadVirtualShaderMemory(info->guest_address, plane.fmask_words, &*info))
+            return false;
+        plane.fmask_info = *info;
+        plane.fmask_address = info->guest_address;
+        plane.fmask_entry_bytes = format.TexelBytes();
+        plane.fmask_entry_bits = format.EntryBits();
+        const u64 logical_pixels = pixels * layer_count;
+        if (logical_pixels > 4 * 1024 * 1024 ||
+            logical_pixels * plane.sample_count * sizeof(F::RawColor) > 64 * 1024 * 1024)
+            return false;
+        plane.color_maps.resize(logical_pixels);
+        plane.color_storage.resize(logical_pixels * plane.sample_count);
+        const auto* raw = reinterpret_cast<const u8*>(plane.fmask_words.data());
+        const auto& mip = plane.fmask_info.mips_layout[0];
+        for (u64 pixel = 0; pixel < logical_pixels; ++pixel) {
+            const u32 layer = static_cast<u32>(pixel / pixels);
+            const u32 local_pixel = static_cast<u32>(pixel % pixels);
+            const u32 x = origin_x + local_pixel % width;
+            const u32 y = origin_y + local_pixel / width;
+            const u64 slice = u64{cb.BaseSlice()} + layer;
+            if (slice >= cb.NumSlices() || x >= mip.pitch || y >= mip.height)
+                return false;
+            const u64 offset = ((slice * mip.height + y) * mip.pitch + x) *
+                               plane.fmask_entry_bytes;
+            if (offset > info->guest_size ||
+                plane.fmask_entry_bytes > info->guest_size - offset)
+                return false;
+            u64 packed{};
+            for (u32 byte = 0; byte < plane.fmask_entry_bytes; ++byte)
+                packed |= u64{raw[offset + byte]} << (byte * 8);
+            const auto map = F::DecodeEqaaMap(packed, sample_count, plane.sample_count,
+                                               plane.fmask_entry_bits);
+            if (!map)
+                return false;
+            plane.color_maps[pixel] = *map;
+        }
+    }
+    std::vector<F::EqaaMap> depth_anchor_maps;
+    const bool needs_depth_anchor_map = multisampled && depth_anchor_count < sample_count &&
+        std::ranges::any_of(planes, [](const Plane& plane) {
+            return plane.aspect == vk::ImageAspectFlagBits::eDepth ||
+                   plane.aspect == vk::ImageAspectFlagBits::eStencil;
+        });
+    if (needs_depth_anchor_map) {
+        auto mappings = F::CandidateDepthAnchorMaps(
+            std::span{samples}.first(sample_count * 4), sample_count, depth_anchor_count,
+            origin_x, origin_y, width, height, layer_count);
+        if (!mappings)
+            return false;
+        depth_anchor_maps = std::move(*mappings);
+    }
     const auto limits =
         static_cast<VkPhysicalDeviceLimits>(instance.GetPhysicalDevice().getProperties().limits);
-    if (multisampled && !(limits.storageImageSampleCounts & sample_count))
+    if (std::ranges::any_of(planes, [&](const Plane& plane) {
+            return plane.aspect == vk::ImageAspectFlagBits::eColor && plane.sample_count > 1 &&
+                   !(limits.storageImageSampleCounts & plane.sample_count);
+        }))
         return false;
     const u64 alignment =
         multisampled ? std::max<u64>(16, limits.minStorageBufferOffsetAlignment) : 16;
@@ -4117,18 +4265,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     for (u32 i = 0; i < planes.size(); ++i) {
         auto& plane = planes[i];
         const auto& info = plane.expected;
-        if (multisampled &&
+        if (plane.sample_count > 1 &&
             ((plane.aspect == vk::ImageAspectFlagBits::eDepth &&
-              !(limits.sampledImageDepthSampleCounts & sample_count)) ||
+              !(limits.sampledImageDepthSampleCounts & plane.sample_count)) ||
              (plane.aspect == vk::ImageAspectFlagBits::eStencil &&
-              !(limits.sampledImageStencilSampleCounts & sample_count))))
+              !(limits.sampledImageStencilSampleCounts & plane.sample_count))))
             return false;
         if (!plane_address(plane) || !plane_size(plane) ||
             !IsMapped(plane_address(plane), plane_size(plane)) || info.size.width != image_width ||
             info.size.height != image_height || info.size.depth != 1 ||
             plane.base_layer > info.resources.layers ||
             plane.layers > info.resources.layers - plane.base_layer ||
-            info.resources.levels != 1 || info.num_samples != sample_count ||
+            info.resources.levels != 1 || info.num_samples != plane.sample_count ||
             info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr)
             return false;
         if (info.props.has_stencil &&
@@ -4147,7 +4295,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
         }
         plane.offset = (attachment_bytes + alignment - 1) & ~(alignment - 1);
-        attachment_bytes = plane.offset + sample_slots * plane.bytes_per_pixel;
+        const u64 slots = plane_sample_slots(plane);
+        if (slots > std::numeric_limits<u64>::max() / plane.bytes_per_pixel ||
+            plane.offset > std::numeric_limits<u64>::max() - slots * plane.bytes_per_pixel)
+            return false;
+        attachment_bytes = plane.offset + slots * plane.bytes_per_pixel;
     }
     if (attachment_bytes > 64 * 1024 * 1024)
         return false;
@@ -5218,18 +5370,20 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             texture_cache.UpdateImage(plane.id);
         }
     }
-    const auto writes_ms_depth = [multisampled](const Plane& plane) {
-        return multisampled && plane.write && plane.aspect == vk::ImageAspectFlagBits::eDepth;
+    const auto writes_ms_depth = [](const Plane& plane) {
+        return plane.sample_count > 1 && plane.write &&
+               plane.aspect == vk::ImageAspectFlagBits::eDepth;
     };
-    const auto writes_ms_stencil = [multisampled](const Plane& plane) {
-        return multisampled && plane.write && plane.aspect == vk::ImageAspectFlagBits::eStencil;
+    const auto writes_ms_stencil = [](const Plane& plane) {
+        return plane.sample_count > 1 && plane.write &&
+               plane.aspect == vk::ImageAspectFlagBits::eStencil;
     };
     for (const auto& plane : planes) {
         const auto& image = texture_cache.GetImage(plane.id);
         const auto& expected = plane.expected;
         const bool raw_color_samples = plane.aspect == vk::ImageAspectFlagBits::eColor &&
                                        plane.sample_view_format != expected.pixel_format &&
-                                       multisampled;
+                                       plane.sample_count > 1;
         const auto sample_image_usage = plane.aspect != vk::ImageAspectFlagBits::eColor
                                             ? vk::ImageUsageFlagBits::eSampled
                                             : vk::ImageUsageFlagBits::eStorage;
@@ -5238,8 +5392,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             image.info.type != AmdGpu::ImageType::Color2D ||
             plane.base_layer > image.info.resources.layers ||
             plane.layers > image.info.resources.layers - plane.base_layer ||
-            image.info.resources.levels != 1 || image.info.num_samples != sample_count ||
-            !image.backing || image.backing->num_samples != sample_count ||
+            image.info.resources.levels != 1 || image.info.num_samples != plane.sample_count ||
+            !image.backing || image.backing->num_samples != plane.sample_count ||
             image.backing->image.image_ci.format != expected.pixel_format ||
             image.info.pixel_format != expected.pixel_format || image.info.meta_info.cmask_addr ||
             image.info.meta_info.fmask_addr || image.info.meta_info.htile_addr ||
@@ -5247,7 +5401,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             image.info.stencil_addr != expected.stencil_addr ||
             image.info.stencil_size != expected.stencil_size ||
             ((expected.props.has_stencil || multisampled) && !image.HasGpuValidData()) ||
-            (multisampled && !(image.backing->image.image_ci.usage & sample_image_usage)) ||
+            (plane.sample_count > 1 &&
+             !(image.backing->image.image_ci.usage & sample_image_usage)) ||
             (raw_color_samples && !(image.backing->image.image_ci.flags &
                                     vk::ImageCreateFlagBits::eMutableFormat)) ||
             ((writes_ms_depth(plane) || writes_ms_stencil(plane)) &&
@@ -5334,6 +5489,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             capture.changed |= V::CaptureResourceFault(capture.stages[context], code, fault,
                                                        read_memory);
         }};
+    backend.depth_anchor_maps = depth_anchor_maps;
+    backend.logical_coverage = depth_anchor_maps.empty() ? 0u : sample_count;
 
     // Snapshot every attachment into disjoint, aligned planes. Commit only
     // after all shaders and the ordered merger have successfully completed.
@@ -5358,11 +5515,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<SampleTransfer> transfers;
     vk::UniqueImageView depth_target, stencil_target;
     VirtualDepthWriteback depth_writeback, stencil_writeback;
-    if (multisampled) {
+    if (std::ranges::any_of(planes, [](const Plane& plane) { return plane.sample_count > 1; })) {
         if ((pixels * layer_count + 63) / 64 > limits.maxComputeWorkGroupCount[0])
             return false;
-        transfers.reserve(planes.size());
-        for (const auto& plane : planes) {
+        transfers.resize(planes.size());
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            const auto& plane = planes[i];
+            if (plane.sample_count == 1)
+                continue;
             const bool depth = plane.aspect == vk::ImageAspectFlagBits::eDepth;
             const bool stencil = plane.aspect == vk::ImageAspectFlagBits::eStencil;
             const bool depth16 = depth && merge.depth_format == F::DepthFormat::Unorm16;
@@ -5417,9 +5577,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 !kernel->BindImage(static_cast<VkImageView>(*view),
                                    {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
                                     attachment.ref.offset + plane.offset,
-                                    sample_slots * plane.bytes_per_pixel}))
+                                    plane_sample_slots(plane) * plane.bytes_per_pixel}))
                 return false;
-            transfers.push_back({std::move(view), std::move(kernel)});
+            transfers[i] = {std::move(view), std::move(kernel)};
             if (writes_ms_depth(plane) || writes_ms_stencil(plane)) {
                 auto& writeback = stencil ? stencil_writeback : depth_writeback;
                 const auto write_module = stencil ? std::span<const u32>{VIRTUAL_STENCIL_WRITE_FRAG}
@@ -5438,13 +5598,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         layer_count == 1 ? std::span<const u32>{FS_TRI_VERT}
                                          : std::span<const u32>{FS_TRI_LAYER_VERT},
                         write_module, {width, height},
-                        static_cast<VkSampleCountFlagBits>(sample_count),
+                        static_cast<VkSampleCountFlagBits>(plane.sample_count),
                         static_cast<VkFormat>(plane.expected.pixel_format), stencil,
                         {left, top}, layer_count) != VK_SUCCESS ||
                     !writeback.BindBuffer(
                         {static_cast<VkBuffer>(attachment.ref.buffer->Handle()),
                          attachment.ref.offset + plane.offset,
-                         sample_slots * plane.bytes_per_pixel}))
+                         plane_sample_slots(plane) * plane.bytes_per_pixel}))
                     return false;
                 (stencil ? stencil_target : depth_target) = std::move(target);
             }
@@ -5454,7 +5614,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const auto& plane = planes[index];
         auto& image = texture_cache.GetImage(plane.id);
         const u64 offset = attachment.ref.offset + plane.offset;
-        const u64 bytes = sample_slots * plane.bytes_per_pixel;
+        const u64 bytes = plane_sample_slots(plane) * plane.bytes_per_pixel;
         constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
         const auto read = vk::AccessFlagBits2::eShaderRead;
         const auto write = vk::AccessFlagBits2::eShaderWrite;
@@ -5465,23 +5625,25 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             runtime.FlushBarriers();
         ASSERT(
             transfers[index].kernel->Record(static_cast<VkCommandBuffer>(scheduler.CommandBuffer()),
-                                            {width, height, layer_count, sample_count,
+                                            {width, height, layer_count, plane.sample_count,
                                              u32{upload}, origin_x, origin_y}));
         runtime.AccessBuffer(attachment.ref.buffer, offset, bytes, compute, upload ? read : write);
     };
     scheduler.EndRendering();
     for (std::size_t i = 0; i < planes.size(); ++i) {
-        if (multisampled) {
+        const auto& plane = planes[i];
+        if (plane.sample_count > 1) {
             transfer_samples(i, false);
         } else {
-            const auto& plane = planes[i];
             auto& image = texture_cache.GetImage(plane.id);
             const auto copy = copy_for(plane);
             runtime.DownloadImage(&image, attachment.ref.buffer, std::span{&copy, 1});
         }
     }
     if (!attachmentless) {
-        if (multisampled)
+        if (std::ranges::any_of(planes, [](const Plane& plane) {
+                return plane.sample_count > 1;
+            }))
             host_read(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
         else
             host_read();
@@ -5490,32 +5652,68 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<F::SampleState> framebuffer(attachmentless ? 0 : sample_slots);
     for (const auto& plane : planes) {
         const auto* data = attachment.ref.mapped + plane.offset;
-        for (u64 i = 0; i < sample_slots; ++i) {
+        const u64 slots = plane_sample_slots(plane);
+        for (u64 i = 0; i < slots; ++i) {
             const auto* src = data + i * plane.bytes_per_pixel;
-            auto& sample = framebuffer[i];
-            if (plane.target == F::TargetCount + 1) {
-                if (multisampled) {
-                    u32 value;
-                    std::memcpy(&value, src, sizeof(value));
-                    if (value > 0xffu)
-                        return false;
-                    sample.stencil = static_cast<u8>(value);
-                } else {
-                    sample.stencil = src[0];
-                }
-            } else if (plane.target == F::TargetCount) {
-                if (plane.bytes_per_pixel == 2) {
-                    u16 value;
-                    std::memcpy(&value, src, sizeof(value));
-                    sample.depth = value;
-                } else {
-                    std::memcpy(&sample.depth, src, sizeof(u32));
-                }
-            } else {
-                const auto color = plane.color_layout.Decode({src, plane.color_layout.bytes_per_pixel});
+            const u64 pixel = i / plane.sample_count;
+            const u32 physical_sample = i % plane.sample_count;
+            if (!plane.color_maps.empty()) {
+                const auto color = plane.color_layout.Decode(
+                    {src, plane.color_layout.bytes_per_pixel});
                 if (!color)
                     return false;
-                sample.colors[plane.target] = *color;
+                plane.color_storage[pixel * plane.sample_count + physical_sample] = *color;
+                const auto& map = plane.color_maps[pixel];
+                for (u32 coverage_sample = 0; coverage_sample < sample_count; ++coverage_sample) {
+                    if (map[coverage_sample] == physical_sample)
+                        framebuffer[pixel * sample_count + coverage_sample]
+                            .colors[plane.target] = *color;
+                }
+                continue;
+            }
+            const auto load = [&](F::SampleState& sample) {
+                if (plane.target == F::TargetCount + 1) {
+                    if (plane.sample_count > 1) {
+                        u32 value;
+                        std::memcpy(&value, src, sizeof(value));
+                        if (value > 0xffu)
+                            return false;
+                        sample.stencil = static_cast<u8>(value);
+                    } else {
+                        sample.stencil = src[0];
+                    }
+                } else if (plane.target == F::TargetCount) {
+                    if (plane.bytes_per_pixel == 2) {
+                        u16 value;
+                        std::memcpy(&value, src, sizeof(value));
+                        sample.depth = value;
+                    } else {
+                        std::memcpy(&sample.depth, src, sizeof(u32));
+                    }
+                } else {
+                    const auto color = plane.color_layout.Decode(
+                        {src, plane.color_layout.bytes_per_pixel});
+                    if (!color)
+                        return false;
+                    sample.colors[plane.target] = *color;
+                }
+                return true;
+            };
+            if ((plane.aspect == vk::ImageAspectFlagBits::eDepth ||
+                 plane.aspect == vk::ImageAspectFlagBits::eStencil) &&
+                plane.sample_count < sample_count) {
+                const auto& mapping = depth_anchor_maps[pixel];
+                for (u32 coverage_sample = 0; coverage_sample < sample_count; ++coverage_sample) {
+                    if (mapping[coverage_sample] != physical_sample)
+                        continue;
+                    auto& sample = framebuffer[pixel * sample_count + coverage_sample];
+                    if (!load(sample))
+                        return false;
+                }
+            } else {
+                auto& sample = framebuffer[pixel * sample_count + physical_sample];
+                if (!load(sample))
+                    return false;
             }
         }
     }
@@ -5541,6 +5739,37 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (result.status != R::DrawStatus::Success) {
         LOG_DEBUG(Render_Vulkan, "Experimental graphics rejected draw: {}", int(result.status));
         return false;
+    }
+    for (auto& plane : planes) {
+        if (plane.color_maps.empty())
+            continue;
+        F::EqaaColorPlane color_plane{plane.sample_count, std::move(plane.color_maps),
+                                      std::move(plane.color_storage)};
+        const auto& cb = regs.color_buffers[plane.target];
+        const auto& mip = plane.fmask_info.mips_layout[0];
+        auto* raw = reinterpret_cast<u8*>(plane.fmask_words.data());
+        for (u64 pixel = 0; pixel < color_plane.maps.size(); ++pixel) {
+            if (!F::CompactEqaaColorPlane(color_plane, color_plane.maps[pixel], framebuffer,
+                                          pixel * sample_count, sample_count, plane.target, {}))
+                return false;
+            const u32 layer = static_cast<u32>(pixel / pixels);
+            const u32 local_pixel = static_cast<u32>(pixel % pixels);
+            const u32 x = origin_x + local_pixel % width;
+            const u32 y = origin_y + local_pixel / width;
+            const u64 offset =
+                ((u64{cb.BaseSlice() + layer} * mip.height + y) * mip.pitch + x) *
+                plane.fmask_entry_bytes;
+            const auto packed = F::EncodeEqaaMap(color_plane.maps[pixel], sample_count,
+                                                 plane.sample_count,
+                                                 plane.fmask_entry_bits);
+            if (!packed || offset > plane.fmask_info.guest_size ||
+                plane.fmask_entry_bytes > plane.fmask_info.guest_size - offset)
+                return false;
+            for (u32 byte = 0; byte < plane.fmask_entry_bytes; ++byte)
+                raw[offset + byte] = static_cast<u8>(*packed >> (byte * 8));
+        }
+        plane.color_maps = std::move(color_plane.maps);
+        plane.color_storage = std::move(color_plane.storage);
     }
     const auto writeback = buffer_coherence.PlanWriteback();
     if (!writeback)
@@ -5619,15 +5848,83 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         upload.Flush();
     }
+    std::vector<std::unique_ptr<GraphicsStaging>> fmask_uploads;
+    struct FmaskDestination {
+        std::size_t plane_index{};
+        const VideoCore::Buffer* buffer{};
+        u64 offset{};
+    };
+    std::vector<FmaskDestination> fmask_destinations;
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+        const auto& plane = planes[i];
+        if (plane.color_maps.empty())
+            continue;
+        const u64 bytes = u64{plane.fmask_words.size()} * sizeof(u32);
+        if (!bytes || bytes != plane.fmask_info.guest_size ||
+            bytes > limits.maxStorageBufferRange)
+            return false;
+        fmask_uploads.emplace_back(new GraphicsStaging{
+            pool, pool.Request(bytes, VideoCore::MemoryType::HostUncached, 4, true)});
+        auto& upload = fmask_uploads.back()->ref;
+        if (!upload.mapped)
+            return false;
+        std::memcpy(upload.mapped, plane.fmask_words.data(), bytes);
+        upload.Flush();
+        const auto [destination, offset] = buffer_cache.ObtainBuffer(
+            plane.fmask_address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IsWritten);
+        if (!destination || offset > destination->SizeBytes() ||
+            bytes > destination->SizeBytes() - offset ||
+            offset % instance.StorageMinAlignment() ||
+            bytes % (u64{plane.fmask_info.num_bits / 8} * 64) ||
+            bytes / (u64{plane.fmask_info.num_bits / 8} * 64) >
+                limits.maxComputeWorkGroupCount[0])
+            return false;
+        fmask_destinations.push_back({i, destination, offset});
+    }
     bool changed_ms_depth = false;
     u32 changed_ms_stencil = 0;
     for (const auto& plane : planes) {
         if (!plane.write)
             continue;
         auto* data = attachment.ref.mapped + plane.offset;
-        for (u64 i = 0; i < sample_slots; ++i) {
+        const u64 slots = plane_sample_slots(plane);
+        if (!plane.color_maps.empty()) {
+            for (u64 i = 0; i < slots; ++i) {
+                auto* dst = data + i * plane.bytes_per_pixel;
+                const u64 pixel = i / plane.sample_count;
+                const u32 physical_sample = i % plane.sample_count;
+                const auto& color = plane.color_storage[pixel * plane.sample_count + physical_sample];
+                if (!plane.color_layout.Encode(
+                        color, {dst, plane.color_layout.bytes_per_pixel}))
+                    return false;
+            }
+            continue;
+        }
+        for (u64 i = 0; i < slots; ++i) {
             auto* dst = data + i * plane.bytes_per_pixel;
-            const auto& sample = framebuffer[i];
+            const u64 pixel = i / plane.sample_count;
+            const u32 physical_sample = i % plane.sample_count;
+            const F::SampleState* sample_ptr = nullptr;
+            if ((plane.aspect == vk::ImageAspectFlagBits::eDepth ||
+                 plane.aspect == vk::ImageAspectFlagBits::eStencil) &&
+                plane.sample_count < sample_count) {
+                for (u32 coverage_sample = 0; coverage_sample < sample_count; ++coverage_sample) {
+                    if (depth_anchor_maps[pixel][coverage_sample] != physical_sample)
+                        continue;
+                    const auto& candidate = framebuffer[pixel * sample_count + coverage_sample];
+                    if (sample_ptr &&
+                        (plane.aspect == vk::ImageAspectFlagBits::eDepth
+                             ? sample_ptr->depth != candidate.depth
+                             : sample_ptr->stencil != candidate.stencil))
+                        return false;
+                    sample_ptr = &candidate;
+                }
+                if (!sample_ptr)
+                    continue; // Preserve a physical anchor unused by this candidate map.
+            } else {
+                sample_ptr = &framebuffer[pixel * sample_count + physical_sample];
+            }
+            const auto& sample = *sample_ptr;
             if (writes_ms_depth(plane)) {
                 u32 previous;
                 std::memcpy(&previous, dst, sizeof(previous));
@@ -5662,11 +5959,21 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // All resources and depth values have been validated before recording guest writes.
     if (!attachmentless)
         attachment.ref.Flush();
-    vk::PipelineStageFlags2 upload_stage = multisampled ? vk::PipelineStageFlagBits2::eComputeShader
-                                                        : vk::PipelineStageFlagBits2::eCopy;
-    vk::AccessFlags2 upload_access = multisampled ? vk::AccessFlagBits2::eShaderRead
-                                                 : vk::AccessFlagBits2::eTransferRead;
-    if (buffer_upload_bytes || !storage_uploads.empty()) {
+    const bool has_sample_transfers = std::ranges::any_of(planes, [](const Plane& plane) {
+        return plane.sample_count > 1;
+    });
+    vk::PipelineStageFlags2 upload_stage = has_sample_transfers
+                                               ? vk::PipelineStageFlagBits2::eComputeShader
+                                               : vk::PipelineStageFlagBits2::eCopy;
+    vk::AccessFlags2 upload_access = has_sample_transfers ? vk::AccessFlagBits2::eShaderRead
+                                                          : vk::AccessFlagBits2::eTransferRead;
+    if (has_sample_transfers && std::ranges::any_of(planes, [](const Plane& plane) {
+            return plane.sample_count == 1;
+        })) {
+        upload_stage |= vk::PipelineStageFlagBits2::eCopy;
+        upload_access |= vk::AccessFlagBits2::eTransferRead;
+    }
+    if (buffer_upload_bytes || !storage_uploads.empty() || !fmask_uploads.empty()) {
         upload_stage |= vk::PipelineStageFlagBits2::eCopy;
         upload_access |= vk::AccessFlagBits2::eTransferRead;
     }
@@ -5688,7 +5995,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 continue;
             auto& image = texture_cache.GetImage(plane.id);
             const u64 offset = attachment.ref.offset + plane.offset;
-            const u64 bytes = sample_slots * plane.bytes_per_pixel;
+            const u64 bytes = plane_sample_slots(plane) * plane.bytes_per_pixel;
             const auto depth_stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                       vk::PipelineStageFlagBits2::eLateFragmentTests;
             const auto depth_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
@@ -5715,13 +6022,25 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         else
             (void)texture_cache.FindRenderTarget(plane.id, plane.desc);
         auto& image = texture_cache.GetImage(plane.id);
-        if (multisampled) {
+        if (plane.sample_count > 1) {
             transfer_samples(i, true);
         } else {
             const auto copy = copy_for(plane);
             runtime.UploadImage(&image, attachment.ref.buffer, std::span{&copy, 1});
         }
         image.InvalidateSubrects();
+    }
+    for (std::size_t upload_index = 0; upload_index < fmask_destinations.size(); ++upload_index) {
+        const auto& destination = fmask_destinations[upload_index];
+        const auto& plane = planes[destination.plane_index];
+        const u64 bytes = plane.fmask_info.guest_size;
+        const auto& source = fmask_uploads[upload_index]->ref;
+        if (!source.buffer || !texture_cache.GetTileManager().TileBuffer(
+                                  plane.fmask_info, source.buffer, source.offset,
+                                  destination.buffer, destination.offset))
+            return false;
+        texture_cache.InvalidateMemoryFromGPU(plane.fmask_address, bytes);
+        texture_cache.RecordFmaskFill(plane.fmask_address, static_cast<u32>(bytes));
     }
     u64 buffer_offset = 0;
     for (const auto& buffer : *writeback) {

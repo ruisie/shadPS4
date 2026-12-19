@@ -370,4 +370,113 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
                          vk::AccessFlagBits2::eShaderWrite);
 }
 
+bool TileManager::TileBuffer(const ImageInfo& info, const Buffer* linear_buffer,
+                             u64 linear_offset, const Buffer* tiled_buffer, u64 tiled_offset) {
+    const u32 bytes_per_pixel = info.num_bits / 8;
+    if (!linear_buffer || !tiled_buffer || !info.guest_size || !info.num_bits ||
+        info.num_bits % 8 || info.guest_size % 4 || linear_offset % 4 || tiled_offset % 4 ||
+        linear_offset > linear_buffer->SizeBytes() ||
+        tiled_offset > tiled_buffer->SizeBytes() ||
+        info.guest_size > linear_buffer->SizeBytes() - linear_offset ||
+        info.guest_size > tiled_buffer->SizeBytes() - tiled_offset)
+        return false;
+    if (!info.props.is_tiled) {
+        const vk::BufferCopy copy{.srcOffset = linear_offset,
+                                  .dstOffset = tiled_offset,
+                                  .size = info.guest_size};
+        scheduler.EndRendering();
+        runtime.CopyBuffer(linear_buffer, tiled_buffer, std::span{&copy, 1});
+        return true;
+    }
+    switch (info.num_bits) {
+    case 8:
+    case 16:
+    case 32:
+    case 64:
+    case 96:
+    case 128:
+        break;
+    default:
+        return false;
+    }
+    const auto limits = instance.GetPhysicalDevice().getProperties().limits;
+    const u64 texels_per_group = u64{bytes_per_pixel} * 64;
+    if (info.resources.levels != 1 || !info.mips_layout[0].pitch ||
+        !info.mips_layout[0].height || info.mips_layout[0].size != info.guest_size ||
+        info.guest_size > limits.maxStorageBufferRange ||
+        tiled_offset % instance.StorageMinAlignment() || info.guest_size % texels_per_group ||
+        info.guest_size / texels_per_group > limits.maxComputeWorkGroupCount[0])
+        return false;
+
+    TilingInfo params{};
+    params.bank_swizzle = info.bank_swizzle;
+    params.micro_tiled_mips = info.micro_tiled_mips;
+    params.num_mips = info.resources.levels;
+    for (u32 mip = 0; mip < params.num_mips; ++mip) {
+        params.mips[mip] = info.mips_layout[mip];
+        if (info.props.is_block) {
+            params.mips[mip].pitch = std::max<u16>((params.mips[mip].pitch + 3) / 4, 1U);
+            params.mips[mip].height = std::max<u16>((params.mips[mip].height + 3) / 4, 1U);
+        }
+    }
+    const auto params_offset = stream_buffer.Copy(&params, sizeof(params),
+                                                   instance.UniformMinAlignment());
+    const vk::DescriptorBufferInfo params_buffer_info{
+        .buffer = stream_buffer.Handle(),
+        .offset = params_offset,
+        .range = sizeof(params),
+    };
+    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal,
+                                                          256, false, true);
+    const vk::BufferCopy copy{.srcOffset = linear_offset,
+                              .dstOffset = staging.offset,
+                              .size = info.guest_size};
+    scheduler.EndRendering();
+    runtime.CopyBuffer(linear_buffer, staging.buffer, std::span{&copy, 1});
+    runtime.FlushBarriers();
+
+    const auto cmdbuf = scheduler.CommandBuffer();
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, true));
+    const vk::DescriptorBufferInfo tiled_buffer_info{
+        .buffer = tiled_buffer->Handle(),
+        .offset = tiled_offset,
+        .range = info.guest_size,
+    };
+    const vk::DescriptorBufferInfo linear_buffer_info{
+        .buffer = staging.buffer->Handle(),
+        .offset = staging.offset,
+        .range = info.guest_size,
+    };
+    const std::array<vk::WriteDescriptorSet, 3> writes{{
+        {.dstSet = VK_NULL_HANDLE,
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = vk::DescriptorType::eStorageBuffer,
+         .pBufferInfo = &tiled_buffer_info},
+        {.dstSet = VK_NULL_HANDLE,
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = vk::DescriptorType::eStorageBuffer,
+         .pBufferInfo = &linear_buffer_info},
+        {.dstSet = VK_NULL_HANDLE,
+         .dstBinding = 2,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = vk::DescriptorType::eUniformBuffer,
+         .pBufferInfo = &params_buffer_info},
+    }};
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, writes);
+    const auto workgroups = static_cast<u32>((info.guest_size / bytes_per_pixel) / 64);
+    cmdbuf.dispatch(workgroups, 1, 1);
+    runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderRead);
+    runtime.AccessBuffer(tiled_buffer, tiled_offset, info.guest_size,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderWrite);
+    return true;
+}
+
 } // namespace VideoCore

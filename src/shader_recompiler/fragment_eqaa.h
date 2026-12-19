@@ -5,6 +5,7 @@
 #include <numeric>
 #include <utility>
 #include <limits>
+#include <vector>
 #include "shader_recompiler/fragment_merger.h"
 #include "shader_recompiler/fragment_quad.h"
 
@@ -71,6 +72,60 @@ inline std::optional<EqaaMap> CandidateDepthAnchorMap(std::span<const Point> pos
         result[sample] = best;
     }
     return result;
+}
+
+inline std::optional<std::vector<EqaaMap>> CandidateDepthAnchorMaps(
+    std::span<const Point> phase_positions, Raw coverage, Raw anchors, Raw origin_x, Raw origin_y,
+    Raw width, Raw height, Raw layers) {
+    if (!coverage || coverage > 16 || (coverage & (coverage - 1)) ||
+        !anchors || anchors > coverage || (anchors & (anchors - 1)) ||
+        phase_positions.size() != std::size_t{coverage} * 4 || !width || !height || !layers ||
+        std::uint64_t{origin_x} + width > std::numeric_limits<Raw>::max() ||
+        std::uint64_t{origin_y} + height > std::numeric_limits<Raw>::max())
+        return std::nullopt;
+    const std::uint64_t pixels = std::uint64_t{width} * height;
+    if (!pixels || pixels > std::numeric_limits<std::size_t>::max() / layers)
+        return std::nullopt;
+    std::vector<EqaaMap> result(static_cast<std::size_t>(pixels * layers));
+    for (std::size_t pixel = 0; pixel < result.size(); ++pixel) {
+        const Raw local_pixel = static_cast<Raw>(pixel % pixels);
+        const Raw x = origin_x + local_pixel % width;
+        const Raw y = origin_y + local_pixel / width;
+        const Raw phase = (x & 1u) | ((y & 1u) << 1);
+        const auto positions = phase_positions.subspan(std::size_t{phase} * coverage, coverage);
+        const auto mapping = CandidateDepthAnchorMap(positions, anchors);
+        if (!mapping)
+            return std::nullopt;
+        result[pixel] = *mapping;
+    }
+    return result;
+}
+
+// Publish one ordered logical depth/stencil update to all coverage IDs that
+// share its physical anchor. Color and shader state remain sample-local.
+inline bool PropagateEqaaDepthAnchor(std::span<SampleState> logical,
+                                     std::span<const EqaaMap> maps, Raw coverage,
+                                     Raw updated_sample) {
+    if (!coverage || coverage > 16 || (coverage & (coverage - 1)) ||
+        logical.size() % coverage || maps.size() != logical.size() / coverage ||
+        updated_sample >= logical.size())
+        return false;
+    const Raw pixel = updated_sample / coverage;
+    const Raw sample = updated_sample % coverage;
+    const auto& map = maps[pixel];
+    const Raw anchor = map[sample];
+    if (anchor >= coverage)
+        return false;
+    const auto depth = logical[updated_sample].depth;
+    const auto stencil = logical[updated_sample].stencil;
+    const Raw base = pixel * coverage;
+    for (Raw alias = 0; alias < coverage; ++alias) {
+        if (map[alias] == anchor) {
+            logical[base + alias].depth = depth;
+            logical[base + alias].stencil = stencil;
+        }
+    }
+    return true;
 }
 
 // The entry width and optional undefined code are format/profile inputs;

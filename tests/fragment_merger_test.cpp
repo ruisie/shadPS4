@@ -20,6 +20,31 @@ static void TestEqaaMapping() {
     assert(!DecodeEqaaMap(0x4u, 1, 4, 3));
     const auto undefined = DecodeEqaaMap(0x7u, 1, 4, 3, 7u);
     assert(undefined && (*undefined)[0] == UndefinedEqaaSlot);
+    const std::array<Point, 8> positions{{
+        {16, 16}, {240, 16}, {16, 240}, {240, 240},
+        {128, 128}, {20, 128}, {236, 128}, {128, 20},
+    }};
+    const auto candidate_anchors = CandidateDepthAnchorMap(positions, 4);
+    assert(candidate_anchors && (*candidate_anchors)[0] == 0 && (*candidate_anchors)[1] == 1 &&
+           (*candidate_anchors)[2] == 2 && (*candidate_anchors)[3] == 3 &&
+           (*candidate_anchors)[4] == 0); // Equal-distance ties choose the lowest anchor ID.
+    const auto one_anchor = CandidateDepthAnchorMap(positions, 1);
+    assert(one_anchor && std::ranges::all_of(*one_anchor, [](Raw id) { return id == 0; }));
+    assert(!CandidateDepthAnchorMap(positions, 3));
+    auto invalid_positions = positions;
+    invalid_positions[0].x = Subpixel;
+    assert(!CandidateDepthAnchorMap(invalid_positions, 4));
+    const std::array<Point, 16> phase_positions{{
+        {16, 16},   {240, 16},  {16, 16},   {240, 16},
+        {240, 16},  {16, 16},   {16, 16},   {240, 16},
+        {16, 240},  {240, 240}, {16, 240},  {240, 240},
+        {240, 240}, {16, 240},  {16, 240},  {240, 240},
+    }};
+    const auto layer_maps = CandidateDepthAnchorMaps(phase_positions, 4, 2, 0, 0, 2, 1, 2);
+    assert(layer_maps && layer_maps->size() == 4);
+    assert((*layer_maps)[0][2] == 0 && (*layer_maps)[1][2] == 1);
+    assert((*layer_maps)[2] == (*layer_maps)[0] && (*layer_maps)[3] == (*layer_maps)[1]);
+    assert(!CandidateDepthAnchorMaps(phase_positions, 4, 2, 0, 0, 2, 1, 0));
     EqaaPixel pixel;
     pixel.layout = *layout;
     pixel.color_map = *colors;
@@ -56,6 +81,55 @@ static void TestEqaaMapping() {
     auto invalid = pixel;
     invalid.color_map[7] = UndefinedEqaaSlot;
     assert(invalid.Valid() && !invalid.ColorAt(7) && !invalid.Resolve(ColorFormat::Unorm8));
+}
+
+static void TestSharedDepthAnchorOrder() {
+    MergerState state;
+    state.schedule = Schedule::Late;
+    state.depth_format = DepthFormat::Unorm16;
+    state.depth_test = true;
+    state.depth_write = true;
+    state.depth_compare = Compare::Less;
+    SampleState samples[2]{};
+    const Raw initial = EncodeDepth(state.depth_format, 0.8f);
+    samples[0].depth = initial;
+    samples[1].depth = initial;
+    ShaderResult shader;
+    SampleInput input{0.6f, true, true};
+    auto first = MergeLateSample(state, input, shader, samples[0]);
+    assert(first.status == MergeStatus::Success && first.query_pass);
+    samples[1].depth = samples[0].depth;
+
+    input.depth = 0.7f;
+    auto second = MergeLateSample(state, input, shader, samples[1]);
+    assert(second.status == MergeStatus::Success && !second.query_pass);
+    samples[0].depth = samples[1].depth;
+    assert(samples[0].depth == EncodeDepth(state.depth_format, 0.6f) &&
+           samples[1].depth == samples[0].depth);
+}
+
+static void TestDepthAnchorPropagation() {
+    EqaaMap map;
+    map.fill(UndefinedEqaaSlot);
+    map[0] = map[1] = 0;
+    map[2] = map[3] = 1;
+    const std::array maps{map};
+    std::array<SampleState, 4> logical{};
+    logical[0].colors[0][0] = 11;
+    logical[1].depth = 77;
+    logical[1].stencil = 9;
+    assert(PropagateEqaaDepthAnchor(logical, maps, 4, 1));
+    assert(logical[0].depth == 77 && logical[1].depth == 77 &&
+           logical[0].stencil == 9 && logical[1].stencil == 9);
+    assert(logical[0].colors[0][0] == 11 && logical[1].colors[0][0] == 0 &&
+           logical[2].depth == 0 && logical[3].depth == 0);
+
+    const auto saved_depth = logical[2].depth;
+    map[2] = UndefinedEqaaSlot;
+    const std::array invalid_maps{map};
+    assert(!PropagateEqaaDepthAnchor(logical, invalid_maps, 4, 2));
+    assert(logical[2].depth == saved_depth);
+    assert(!PropagateEqaaDepthAnchor(logical, maps, 3, 0));
 }
 
 static void TestColorAttachmentLayouts() {
@@ -500,6 +574,8 @@ int main() {
     TestIntegerAttachments();
     TestColorAttachmentLayouts();
     TestEqaaMapping();
+    TestSharedDepthAnchorOrder();
+    TestDepthAnchorPropagation();
     AlphaCoverageProfile profile;
     profile.samples = 4;
     profile.dither = {0, 2, 4, 6};

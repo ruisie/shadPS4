@@ -517,15 +517,33 @@ independent physical color fragments and depth/stencil anchors. Coverage-weighte
 the explicit color mapping and rejects undefined slots. Atomic reassignment accepts an explicit
 next mapping plus logical writes, checks aliased slots for conflicting values, preserves unused
 physical bytes, and publishes neither aspect if either fails. These operations do not infer the
-hardware allocation/eviction policy or FMASK tiling. The renderer uses the count decoder for
-admission but still rejects unequal storage/coverage/exposed counts and compressed metadata.
+hardware allocation/eviction policy or FMASK tiling. The renderer now stages physical depth and
+stencil using their own anchor count, expands each coverage sample through a candidate
+nearest-position anchor map, and feeds the expanded logical samples to the existing ordered
+merger. The candidate uses the first A sample locations as anchor positions, chooses the nearest
+squared-distance anchor per pixel parity, and breaks ties toward the lower anchor ID. A one-anchor
+depth surface uses image copy instead of the multisample transfer kernel. After merging, all
+ordered fragment events update one logical sample and immediately propagate its depth/stencil to
+other coverage IDs sharing that anchor. Later events therefore test against the earlier physical
+anchor update. A final consistency check rejects any aliased values that disagree before writeback.
+Unequal color-fragment planes now import the packed per-pixel FMASK map, stage the color image at
+the physical fragment count, expand coverage through that map, and compact color classes back to
+physical slots after merging. The existing candidate allocator preserves slots where possible,
+keeps the most frequent resulting colors when slots are insufficient, and breaks ties by first
+coverage ID. It rewrites the updated map and tiles the full FMASK range back through the new buffer
+tiler. This path requires readable FMASK bytes and the supported 2D-thin metadata layout; undefined
+FMASK entries, compressed color metadata, CMASK, DCC, depth HTILE and unequal exposed-color counts
+still reject. These allocation, tile-layout and writeback choices remain candidate policies pending
+PS4 evidence.
 
 The first PS4 comparison needs identical overlapping triangle draws with 8 coverage samples,
 4 depth anchors and 4 stored color fragments. Capture the AA registers, per-sample coverage exported
 by the shader, color, FMASK and resolved output before and after each draw. Repeat with sample
 locations permuted, depth enabled and partially covered pixels that previously shared a color
 fragment. Those results determine reassignment order, undefined-sample behavior and depth-anchor
-selection. The adapter requires a verified profile before admitting unequal sample counts. [Mesa GCN EQAA register and FMASK notes](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/heads/upstream/main/src/gallium/drivers/radeonsi/si_state.c)
+selection. The virtual renderer now admits only the bounded candidate profiles above; PS4
+comparison is still required before treating them as verified behavior. [Mesa GCN EQAA register
+and FMASK notes](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/refs/heads/upstream/main/src/gallium/drivers/radeonsi/si_state.c)
 
 #### PS4 Base and Neo capture matrix
 
