@@ -417,7 +417,7 @@ static void CheckPolygonDepthBias() {
     assert(replay.status == R::DrawStatus::Success && replay.passed == 1);
 }
 
-static void CheckFaceSelectedPolygonLineMode() {
+static void CheckFaceSelectedPolygonMode() {
     const T::PatchIdentity patch{};
     const auto bits = [](float value) { return std::bit_cast<Word>(value); };
     const R::VertexOutput a{patch, {bits(-0.5f), bits(-0.5f), bits(0.5f), bits(1.f)}, {}};
@@ -470,6 +470,64 @@ static void CheckFaceSelectedPolygonLineMode() {
         }
     }
     assert(back_segments == 3 && front_fills == 1);
+
+    raster.edge_flag_lines = false;
+    raster.polygon_line_back = false;
+    raster.polygon_point_front = true;
+    const auto front_points = R::PrepareReplayPrimitives(vertices, primitives, vertex,
+                                                        fragment, raster);
+    assert(front_points.status == R::DrawStatus::Success && front_points.primitives.size() == 4);
+    Word front_vertices = 0;
+    Word back_triangles = 0;
+    for (const auto& primitive : front_points.primitives) {
+        if (primitive.corners == 1) {
+            ++front_vertices;
+            assert(primitive.output_slots[0] < 3);
+        } else {
+            ++back_triangles;
+            assert(primitive.corners == 3 && primitive.output_slots[0] >= 3);
+        }
+    }
+    assert(front_vertices == 3 && back_triangles == 1);
+
+    raster.polygon_point_front = false;
+    raster.polygon_point_back = true;
+    const auto back_points = R::PrepareReplayPrimitives(vertices, primitives, vertex,
+                                                       fragment, raster);
+    assert(back_points.status == R::DrawStatus::Success && back_points.primitives.size() == 4);
+    Word back_vertices = 0;
+    Word front_triangles = 0;
+    for (const auto& primitive : back_points.primitives) {
+        if (primitive.corners == 1) {
+            ++back_vertices;
+            assert(primitive.output_slots[0] >= 3);
+        } else {
+            ++front_triangles;
+            assert(primitive.corners == 3 && primitive.output_slots[0] < 3);
+        }
+    }
+    assert(back_vertices == 3 && front_triangles == 1);
+
+    raster.polygon_point_front = true;
+    raster.polygon_point_back = false;
+    raster.polygon_line_back = true;
+    raster.edge_flag_lines = true;
+    const auto mixed_modes = R::PrepareReplayPrimitives(vertices, primitives, vertex,
+                                                        fragment, raster);
+    assert(mixed_modes.status == R::DrawStatus::Success && mixed_modes.primitives.size() == 6);
+    Word points = 0;
+    Word segments = 0;
+    for (const auto& primitive : mixed_modes.primitives) {
+        if (primitive.corners == 1) {
+            ++points;
+            assert(primitive.output_slots[0] < 3);
+        } else {
+            ++segments;
+            assert(primitive.corners == 2 && primitive.output_slots[0] >= 3 &&
+                   primitive.output_slots[1] >= 3);
+        }
+    }
+    assert(points == 3 && segments == 3);
 }
 
 static void CheckStencilExportsAndDepthBounds() {
@@ -2884,7 +2942,7 @@ int main() {
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     CheckPolygonDepthBias();
-    CheckFaceSelectedPolygonLineMode();
+    CheckFaceSelectedPolygonMode();
     namespace Tex = Shader::Virtual::Texture;
     Tex::Block decoded{};
     // Red endpoint, green endpoint, and all four color selectors.

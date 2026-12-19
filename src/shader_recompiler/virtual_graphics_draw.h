@@ -1889,10 +1889,17 @@ struct DrawRasterState {
     // point_size_range and are unaffected by this value.
     double line_width = 1.0;
     PolygonDepthBias depth_bias{};
-    // Face-selected polygon-line candidate. When both are false,
+    // Face-selected polygon-mode candidate. When both line flags are false,
     // edge_flag_lines retains its legacy all-triangle expansion behavior.
     bool polygon_line_front{};
     bool polygon_line_back{};
+    bool polygon_point_front{};
+    bool polygon_point_back{};
+
+    constexpr bool PolygonModeReplay() const {
+        return edge_flag_lines || polygon_line_front || polygon_line_back ||
+               polygon_point_front || polygon_point_back;
+    }
 
     Word SampleIterations() const {
         return sample_iterations ? sample_iterations
@@ -4637,7 +4644,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         }
         primitives = visible;
     }
-    if (!raster.edge_flag_lines)
+    if (!raster.PolygonModeReplay())
         return {DrawStatus::Success,
                 std::vector<Tessellation::ReplayPrimitive>(primitives.begin(),
                                                            primitives.end())};
@@ -4651,11 +4658,13 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         return {DrawStatus::UnsupportedStage, {}};
     std::vector<Tessellation::ReplayPrimitive> lines;
     lines.reserve(std::min<std::size_t>(primitives.size(), limits.primitives));
-    const bool face_selected = raster.polygon_line_front || raster.polygon_line_back;
+    const bool face_selected = raster.polygon_line_front || raster.polygon_line_back ||
+                               raster.polygon_point_front || raster.polygon_point_back;
     for (const auto& primitive : primitives) {
         if (primitive.corners != 3)
             return {DrawStatus::UnsupportedStage, {}};
-        bool expand_edges = true;
+        bool expand_edges = raster.edge_flag_lines;
+        bool expand_points = false;
         if (face_selected) {
             std::array<VertexOutput, 3> original{};
             for (Word corner = 0; corner < 3; ++corner) {
@@ -4673,12 +4682,30 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             const bool front = clipped.triangles.front().raster.positive_winding ==
                                raster.clip.front_positive;
             expand_edges = front ? raster.polygon_line_front : raster.polygon_line_back;
-            if (!expand_edges) {
+            expand_points = front ? raster.polygon_point_front : raster.polygon_point_back;
+            if (!expand_edges && !expand_points) {
                 if (lines.size() >= limits.primitives)
                     return {DrawStatus::CapacityExceeded, {}};
                 lines.push_back(primitive);
                 continue;
             }
+        }
+        if (expand_points) {
+            for (Word corner = 0; corner < 3; ++corner) {
+                if (lines.size() >= limits.primitives)
+                    return {DrawStatus::CapacityExceeded, {}};
+                const Word slot = primitive.output_slots[corner];
+                if (slot >= outputs.size())
+                    return {DrawStatus::InvalidInput, {}};
+                auto point = primitive;
+                point.corners = 1;
+                point.output_slots = {slot, Tessellation::InvalidSlot,
+                                      Tessellation::InvalidSlot};
+                point.adjacency_slots.fill(Tessellation::InvalidSlot);
+                point.provoking_slot = 0;
+                lines.push_back(point);
+            }
+            continue;
         }
         for (Word edge = 0; edge < 3; ++edge) {
             const Word first = primitive.output_slots[edge];
@@ -4709,7 +4736,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
                                const Fragment::MergerState& merger,
                                std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                DrawLimits limits = {}) {
-    if ((raster.vertex_kill || raster.edge_flag_lines) && (vs.synchronized || fs.synchronized))
+    if ((raster.vertex_kill || raster.PolygonModeReplay()) &&
+        (vs.synchronized || fs.synchronized))
         return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
@@ -4721,7 +4749,7 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         return {evaluated.status};
     std::vector<Tessellation::ReplayPrimitive> replay_primitives;
     auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
-    if (raster.vertex_kill || raster.edge_flag_lines) {
+    if (raster.vertex_kill || raster.PolygonModeReplay()) {
         auto replay = PrepareReplayPrimitives(evaluated.outputs, primitives, vs, fs, raster,
                                              limits);
         if (replay.status != DrawStatus::Success)
@@ -5284,7 +5312,7 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
                                        const Fragment::MergerState& merger,
                                        std::span<Fragment::SampleState> framebuffer,
                                        Backend& backend, bool strict, DrawLimits limits = {}) {
-    if ((raster.vertex_kill || raster.edge_flag_lines) &&
+    if ((raster.vertex_kill || raster.PolygonModeReplay()) &&
         (gs.synchronized || fs.synchronized))
         return {DrawStatus::UnsupportedStage};
 
@@ -5297,7 +5325,7 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
         return {geometry.status};
     std::vector<Tessellation::ReplayPrimitive> replay_primitives;
     auto replay = std::span<const Tessellation::ReplayPrimitive>{geometry.primitives};
-    if (raster.vertex_kill || raster.edge_flag_lines) {
+    if (raster.vertex_kill || raster.PolygonModeReplay()) {
         VertexStage edge_reader{};
         edge_reader.read_edge_flag = gs.read_edge_flag;
         edge_reader.read_vertex_kill_flag = gs.read_vertex_kill_flag;
@@ -5322,7 +5350,7 @@ DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexS
                                      const Fragment::MergerState& merger,
                                      std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                      DrawLimits limits = {}) {
-    if ((raster.vertex_kill || raster.edge_flag_lines) &&
+    if ((raster.vertex_kill || raster.PolygonModeReplay()) &&
         (vs.synchronized || gs.synchronized || fs.synchronized))
         return {DrawStatus::UnsupportedStage};
 
@@ -5350,7 +5378,7 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                     DrawLimits limits = {}, const GeometryStage* gs = nullptr) {
     const bool certified = fs.synchronized || (gs && gs->synchronized) ||
         std::ranges::any_of(draws, [](const auto& draw) { return draw.vertex.synchronized; });
-    if (certified && (raster.vertex_kill || raster.edge_flag_lines))
+    if (certified && (raster.vertex_kill || raster.PolygonModeReplay()))
         return {DrawStatus::UnsupportedStage};
     if (certified && draws.size() != 1)
         return {DrawStatus::UnsupportedStage};
@@ -5370,7 +5398,8 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
             return {evaluated.status};
         auto vertices = std::span<const VertexOutput>{evaluated.outputs};
         auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
-        const bool prepared_primitives = !gs && (raster.vertex_kill || raster.edge_flag_lines);
+        const bool prepared_primitives =
+            !gs && (raster.vertex_kill || raster.PolygonModeReplay());
         std::vector<Tessellation::ReplayPrimitive> replay_primitives;
         if (prepared_primitives) {
             auto replay = PrepareReplayPrimitives(vertices, primitives, vertex, fs, raster,
@@ -5388,7 +5417,7 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                 return {geometry.status};
             vertices = geometry.vertices;
             primitives = geometry.primitives;
-            if (raster.vertex_kill || raster.edge_flag_lines) {
+            if (raster.vertex_kill || raster.PolygonModeReplay()) {
                 VertexStage edge_reader{};
                 edge_reader.read_edge_flag = gs->read_edge_flag;
                 edge_reader.read_vertex_kill_flag = gs->read_vertex_kill_flag;

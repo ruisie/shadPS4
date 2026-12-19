@@ -2462,28 +2462,41 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool vertex_kill_topology = point_draw || line_input || triangle_input;
     const bool geometry_kill_topology =
         geometry_point_output || geometry_line_output || geometry_triangle_output;
+    const bool polygon_triangle_topology =
+        !tessellated && (geometry ? geometry_triangle_output : triangle_input);
     const bool polygon_mode_enabled = pc.enable_polygon_mode != 0;
     const bool polygon_line_front =
-        polygon_mode_enabled && pc.polygon_mode_front == AmdGpu::PolygonMode::Line;
+        polygon_triangle_topology && polygon_mode_enabled &&
+        pc.polygon_mode_front == AmdGpu::PolygonMode::Line;
     const bool polygon_line_back =
-        polygon_mode_enabled && pc.polygon_mode_back == AmdGpu::PolygonMode::Line;
+        polygon_triangle_topology && polygon_mode_enabled &&
+        pc.polygon_mode_back == AmdGpu::PolygonMode::Line;
+    const bool polygon_point_front =
+        polygon_triangle_topology && polygon_mode_enabled &&
+        pc.polygon_mode_front == AmdGpu::PolygonMode::Point;
+    const bool polygon_point_back =
+        polygon_triangle_topology && polygon_mode_enabled &&
+        pc.polygon_mode_back == AmdGpu::PolygonMode::Point;
     const auto supported_polygon_mode = [](AmdGpu::PolygonMode mode) {
-        return mode == AmdGpu::PolygonMode::Fill || mode == AmdGpu::PolygonMode::Line;
+        return mode == AmdGpu::PolygonMode::Point || mode == AmdGpu::PolygonMode::Line ||
+               mode == AmdGpu::PolygonMode::Fill;
     };
     const bool polygon_mode_candidate =
         !polygon_mode_enabled ||
         (pc.enable_polygon_mode == 3 && supported_polygon_mode(pc.polygon_mode_front) &&
          supported_polygon_mode(pc.polygon_mode_back));
-    const bool edge_flag_lines = !tessellated && (geometry ? geometry_triangle_output
-                                                            : triangle_input) &&
+    const bool edge_flag_lines = polygon_triangle_topology &&
                                  (polygon_line_front || polygon_line_back);
     const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated &&
                                   (geometry ? geometry_kill_topology : vertex_kill_topology);
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
-    const bool point_size_enabled = out.use_vtx_point_size &&
-                                    (point_draw || geometry_point_output || tess_point_output);
+    const bool polygon_point_mode = polygon_point_front || polygon_point_back;
+    const bool polygon_mode_replay = edge_flag_lines || polygon_point_mode;
+    const bool point_size_enabled =
+        out.use_vtx_point_size &&
+        (point_draw || geometry_point_output || tess_point_output || polygon_point_mode);
     const bool viewport_indexed = out.use_vtx_viewport_idx;
     // C/C distance exports occupy POS2/POS3 in the virtual export ring. The
     // register bits are part of the ABI as well as the per-component masks;
@@ -3092,7 +3105,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool polygon_draw = regs.primitive_type == AmdGpu::PrimitiveType::Polygon;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
-    const bool point_raster = point_draw || geometry_point_output || tess_point_output;
+    const bool point_raster =
+        point_draw || geometry_point_output || tess_point_output || polygon_point_mode;
     const bool line_raster = line_draw || geometry_line_output || tess_line_output || edge_flag_lines;
     const auto point_size_range = R::PointSizeRange::Decode(regs.reg_array[0xA280]);
     const auto point_sprite = point_raster ? R::PointSpriteControl::Decode(interp_control)
@@ -3116,9 +3130,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         regs.line_control.width_fixed_point > 512u ||
                         (line_control & ~0x1400u)))
         return false;
-    if (edge_flag_lines && (pc.CullingMode() != AmdGpu::CullMode::None || viewport_indexed ||
-                            out.use_vtx_render_target_idx ||
-                            out.use_vtx_gs_cut_flag))
+    if (polygon_mode_replay &&
+        (pc.CullingMode() != AmdGpu::CullMode::None || viewport_indexed ||
+         out.use_vtx_gs_cut_flag))
         return false;
     switch (regs.primitive_type) {
     case AmdGpu::PrimitiveType::PointList:
@@ -5579,7 +5593,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         regs.line_control.Width(),
         replay_depth_bias,
         polygon_line_front,
-        polygon_line_back};
+        polygon_line_back,
+        polygon_point_front,
+        polygon_point_back};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
