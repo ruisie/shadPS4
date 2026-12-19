@@ -3878,16 +3878,56 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     if (quad_count == limits.quads)
                         return {DrawStatus::CapacityExceeded};
                     ++quad_count;
-                    const auto q = Fragment::RasterizeQuad(
+                    auto q = Fragment::RasterizeQuad(
                         triangle.raster, context, x, y, scissor, raster.samples, raster.sample_mask,
                         raster.per_lane_samples, raster.per_lane_masks,
                         raster.centroid_priority ? &*raster.centroid_priority : nullptr,
                         raster.centroid_before_mask,
                         triangle.rectangle ? &*triangle.rectangle : nullptr);
-                    if (q.status == Fragment::RasterStatus::Success)
-                        quads.push_back(q.quad);
-                    else if (q.status != Fragment::RasterStatus::Empty)
+                    if (q.status == Fragment::RasterStatus::Success &&
+                        triangle.screen_space_basis) {
+                        q.quad.covered = 0;
+                        for (Word lane = 0; lane < 4; ++lane) {
+                            auto& record = q.quad.lanes[lane];
+                            const auto positions = Fragment::SamplePositionsForLane(
+                                raster.samples, raster.per_lane_samples, lane);
+                            for (Word sample = 0; sample < positions.size(); ++sample) {
+                                if (!(record.coverage & (1u << sample)))
+                                    continue;
+                                const Fragment::Point point{
+                                    std::int64_t{record.x} * Fragment::Subpixel + positions[sample].x,
+                                    std::int64_t{record.y} * Fragment::Subpixel + positions[sample].y};
+                                if (!OriginalWeights(triangle, point,
+                                                     Fragment::Interpolation::Perspective))
+                                    record.coverage &= ~(1u << sample);
+                            }
+                            if (record.coverage)
+                                q.quad.covered |= 1u << lane;
+                            if (record.centroid_sample && *record.centroid_sample != 16u &&
+                                !(record.coverage & (1u << *record.centroid_sample))) {
+                                Word selected = 16u;
+                                if (raster.centroid_priority) {
+                                    for (Word sample = 0; sample < raster.samples.size(); ++sample) {
+                                        const Word candidate = (*raster.centroid_priority)[sample];
+                                        if (record.coverage & (1u << candidate)) {
+                                            selected = candidate;
+                                            break;
+                                        }
+                                    }
+                                } else if (record.coverage) {
+                                    selected = static_cast<Word>(std::countr_zero(record.coverage));
+                                }
+                                record.centroid_sample = selected;
+                            }
+                        }
+                        q.quad.helpers = 0xfu & ~q.quad.covered;
+                    }
+                    if (q.status == Fragment::RasterStatus::Success) {
+                        if (q.quad.covered)
+                            quads.push_back(q.quad);
+                    } else if (q.status != Fragment::RasterStatus::Empty) {
                         return {DrawStatus::RasterFailed};
+                    }
                 }
             }
             const Word iterations = raster.sample_rate ? static_cast<Word>(samples) : 1u;

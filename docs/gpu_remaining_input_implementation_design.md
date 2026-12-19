@@ -28,11 +28,11 @@
 
 ## 4. RectList、edge と GS 出力
 
-`fragment_clip_replay.h::SetupScreenRectangle` を、角の選択、homogeneous clipping、raster setup に分ける。正の W で既存の軸整列を復元できる形は [既存の screen-space 仕様](gpu_remaining_graphics_cases.md#近平面または-user-clip-plane-をまたぐ-rectlist) を使用する。元位置が有限で W<=0 の角を含む場合には、次の clip-space 互換モデルを通常経路で使う。
+`fragment_clip_replay.h::SetupScreenRectangle` は画面空間の角選択、plane clipping、raster setup に分ける。候補は [既存の screen-space 仕様](gpu_remaining_graphics_cases.md#近平面または-user-clip-plane-をまたぐ-rectlist) とし、元の W が正負にまたがる入力も `1/W > 0` の領域を描画する。
 
-1. 3 頂点の `{position, clip_distances, cull_distances, basis}` を float から double へ変換し、basis は元頂点の単位ベクトルで開始する。重みの比較に使う画面位置の代わりに `(x,y)/max_i(abs(w_i),abs(x_i),abs(y_i),abs(z_i))` の共通 scale を使う。6 通りの A/B/C（A が共有角、B が x 方向、C が y 方向）から、異なる長さの二辺が成立し、`abs(By-Ay)+abs(Cx-Ax)` が最小の組を選ぶ。同点は元の index 順。scale が 0 または xy の有効な組を作れなければ empty。
-2. `D=B+C-A` を homogeneous position・clip/cull 距離・basis に適用する。順序は A-B-D-C。非有限な入力は `InvalidInput`。user clip distance は四頂点の clip position から計算し、cull は四頂点が同じ面の外にある場合だけ実行する。既存の homogeneous clipper を候補 polygon に適用し、`W>=0`、clip x/y、near/far、user plane と clip distance の順で切る。同じ頂点を除去し、全成分が0の W=0 apex は射影範囲を持たないため除去する。有効投影可能な頂点が3未満なら empty。
-3. 補間は生成点の basis を保持し、perspective は clip 後の W とともに既存三角形補間器へ渡す。noperspective の元頂点重みは生成点ごとに `basis[i]*original_w[i]/generated_w` で計算し、screen barycentric で補間する。flat は元の provoking vertex。三角形分割は同じ primitive ordinal を保持し、内部辺は top-left、元矩形外周は既存 half-open、生成した clip 辺は top-left を適用する。同一 sample は同一 primitive の中で最大1イベント。片方の角だけ W が負、W が0で clip される角、近平面を跨ぐ第四角、全て背面、元の W=1 を確認する。
+1. 3 頂点の `{position, clip_distances, cull_distances}` を float から double へ変換し、`(x,y,z,w)` を全入力共通の最大絶対値で正規化してから NDC を求める。有限かつ非ゼロの W が必要。6 通りの A/B/C（A が共有角、B が同じ y の x 方向、C が同じ x の y 方向）から、非ゼロの二辺が成立し、`abs(By-Ay)+abs(Cx-Ax)` が最小の組を選ぶ。同点は元 index 順。scale が 0 または xy の有効な組を作れなければ empty。軸の一致は float 入力の丸めを許す相対 tolerance で判定する。
+2. 第四点 `D=B+C-A` を NDC position、`1/W`、clip/cull distance を `W` で割った値、basis に適用する。順序は A-B-D-C。basis は3元頂点の画面 barycentric 係数。非有限値は `InvalidInput`、元 W=0 は `UnverifiedTopology`。cull は第四点を含む四隅全てが同じ enabled cull plane の外にある場合だけ empty にする。候補 polygon を NDC x/y、near/far、`1/W>=0`、user plane、clip distance で切る。plane 交差は screen space の線形補間で求める。3点未満なら empty とし、`1/W=0` 上の sample は描画から除く。
+3. flat は元の provoking vertex、linear は生成点 basis の screen barycentric 補間、perspective はその重みを元の `W` で割って正規化する。z は NDC screen-affine 値を viewport 変換する。clip polygon を fan 分割し、内部辺と生成 clip 辺に top-left coverage を使い、全 fan piece は同じ primitive/subprimitive identity を保つ。各 sample は perspective denominator が正のときだけ残す。同一 sample は同一 primitive の中で最大1イベント。確認入力は片方の角だけ W が負、W=0 で clip される角、近平面を跨ぐ第四角、user plane の切断、全て背面、元の W=1。
 4. GS cut は stream ごとに emit/cut の時点で履歴を捨てる。edge flag はその頂点から出る元 primitive の辺に付け、polygon line の coverage に使用する。三角形化の内部辺には edge を立てず、clip により新しくできた外周は表示側に含める。fill の coverage と face/cull は edge flag で変更しない。GS cut と edge が同じ raw bit に割り当てられる入力は register で出力 intent が一意なら片方へ振る。両方有効で bit の意味が区別できない入力は `UnsupportedStageOutput`。実機 packing が外部結果に影響する命令では、通常 replay の primitive/patch/cohort 順を使い、物理順入力があるときは置換できる。
 
 ## 5. FMASK、圧縮、fragment 順序

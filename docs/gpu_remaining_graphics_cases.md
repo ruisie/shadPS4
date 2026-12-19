@@ -29,10 +29,10 @@ CPU/GPU による範囲書き込みを `TextureCache` の世代境界とする�
 
 `fragment_clip_replay.h::SetupScreenRectangle` を、矩形の決定、平面での切り取り、coverage 生成に分ける。元3頂点の float と ID を保存する。NDC で同じ x・y を別々の頂点と共有する角を A、同じ y の角を B、同じ x の角を C とし、D の位置を `(Bx,Cy)` とする。順序は A-B-D-C。既存の可視・`W=1` の矩形は従来の half-open box をそのまま使う。
 
-1. 元の `W>0` と有限投影を検証する。矩形の coverage 用座標は、viewport 変換後に既存 subpixel rounding を使う。補間用には丸め前の元3頂点と元の `1/W` を持つ。第四点のために `W=1` を置いたり、透視補正の基準を変更したりしない。
+1. 元の W は有限かつ非ゼロを要求し、有限の NDC 投影を求める。矩形の coverage 用座標は viewport 変換後に既存 subpixel rounding を使う。補間用には丸め前の元3頂点の画面 basis と元の `1/W` を持つ。第四点のために `W=1` を置かず、`1/W<=0` の領域は切って sample ごとに `1/W>0` を確認する。元の W=0 は `UnverifiedTopology`。
 2. `z_ndc=z/W`、各 clip/user plane の符号付き値 `d/W`、`1/W` は、元の投影3点を使う画面空間のアフィン式として評価する。D では各式が `f(B)+f(C)-f(A)`。スカラ clip distance は shader の raw export を W で割り、ユーザー平面は元の clip position に行列を適用してから割る。近平面は `z_ndc>=0` または `>=-1`、遠平面は `<=1`。view の x/y 境界と user plane も同じ座標系に正規化する。cull distance は第四点を含む元矩形全体で判断する。
 3. 各 half-plane で凸四角形を Sutherland–Hodgman clip する。D で `1/W<=0` なら `1/W=0` も切断面として追加し、サンプルが厳密に `1/W>0` の側にあるときだけ採用する。境界頂点の `t=d0/(d0-d1)` は screen space で求め、境界そのものでは W を再構成しない。四角形の元の外辺は従来の half-open coverage、生成された clip 辺は既存 raster の top-left 規則で扱う。分割が必要な場合に内部対角線を二重 coverage にしない。空 polygon は正常なゼロ coverage、無効な元投影は失敗。fragment の flat は元の provoking corner、linear は元3点への画面 barycentric、perspective はその重み×元 `1/W` を再正規化する。helper の補間分母がゼロの場合は既存の未定義値扱いを使う。新頂点や分割数で shader invocation identity を変更しない。
-4. 固定入力は NDC 角 `(0,0),(2,0),(0,2)` を矩形単位で扱い、手前の境界を `x+y>=1` と置く。右上側の第四点 `(2,2)` は残り、切断端は `(1,0),(0,1)`。clip 前の深度や varying を適用した期待値、非一様 W、反転 viewport、片側だけに当たる sample を確認する。実際の NDC frustum と独立に plane clipping を試験し、統合 fixture は clip volume 内にスケールする。元入力が W=0 または背面にあり、finite projected rectangle を一意に復元できない場合の組立は別のゲスト規則が必要。
+4. 固定入力は NDC 角 `(0,0),(2,0),(0,2)` を矩形単位で扱い、手前の境界を `x+y>=1` と置く。右上側の第四点 `(2,2)` は残り、切断端は `(1,0),(0,1)`。clip 前の深度や varying を適用した期待値、非一様 W、反転 viewport、片側だけに当たる sample を確認する。実際の NDC frustum と独立に plane clipping を試験し、統合 fixture は clip volume 内にスケールする。W=0 の元頂点、軸整列を復元できない input、helper の perspective denominator が非正になるケースは別途評価する。
 
 ## 同一プリミティブ内の feedback と排他区間
 

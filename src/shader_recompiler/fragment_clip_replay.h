@@ -4,6 +4,8 @@
 
 #include "shader_recompiler/virtual_stage_replay.h"
 
+#include <limits>
+
 namespace Shader::Replay {
 
 // Homogeneous clipping candidate. Each generated vertex retains its basis
@@ -36,6 +38,7 @@ struct ClippedTriangle {
     Word subprimitive{};
     std::optional<Fragment::SampleRectangle> rectangle{};
     bool point{};
+    bool screen_space_basis{};
 };
 
 struct ClipResult {
@@ -249,10 +252,8 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
 }
 
 // RectList emits three clip-space vertices for a screen-aligned rectangle.
-// The guest primitive is still represented by a triangle for interpolation,
-// but coverage is taken from the integer bounding box below.  This keeps the
-// rectangle path independent of host polygon edge rules and therefore works
-// identically on subgroup-32 and subgroup-64 devices.
+// Recover its fourth corner, clip the screen-space polygon and triangulate it
+// for the shared virtual raster path.
 inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& original,
                                        Word provoking, const Viewport& viewport,
                                        ClipOptions options = {}) {
@@ -274,132 +275,271 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
             original[i].cull_distance_mask != cull_mask)
             return {Status::InvalidInput, {}};
     }
-    std::array<ClipVertex, 3> basis{};
-    std::array<Fragment::Vertex, 3> projected{};
-    std::array<double, 3> original_w{1.0, 1.0, 1.0};
-    const double near = options.depth == ClipDepth::NegativeOneToOne ? -1.0 : 0.0;
+    struct ScreenVertex {
+        double x{}, y{}, z{}, inverse_w{};
+        std::array<double, 3> basis{};
+        std::array<double, 8> clip{};
+        std::array<double, 8> cull{};
+        std::array<double, 6> user{};
+    };
+    const auto add = [](ScreenVertex a, const ScreenVertex& b, double scale) {
+        a.x += b.x * scale;
+        a.y += b.y * scale;
+        a.z += b.z * scale;
+        a.inverse_w += b.inverse_w * scale;
+        for (Word i = 0; i < 3; ++i)
+            a.basis[i] += b.basis[i] * scale;
+        for (Word i = 0; i < 8; ++i) {
+            a.clip[i] += b.clip[i] * scale;
+            a.cull[i] += b.cull[i] * scale;
+        }
+        for (Word i = 0; i < 6; ++i)
+            a.user[i] += b.user[i] * scale;
+        return a;
+    };
+    const auto subtract = [&](ScreenVertex a, const ScreenVertex& b) {
+        return add(a, b, -1.0);
+    };
+    std::array<std::array<double, 4>, 3> position{};
+    std::array<double, 3> original_w{};
+    double common_scale = 0.0;
     for (Word i = 0; i < 3; ++i) {
         if (original[i].patch != original[0].patch)
             return {Status::InvalidInput, {}};
-        auto& v = basis[i];
-        for (Word c = 0; c < 4; ++c)
-            v.position[c] = std::bit_cast<float>(original[i].position[c]);
-        if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
-            !std::isfinite(v.position[2]) || v.position[3] != 1.0 ||
-            !(v.position[2] >= near && v.position[2] <= 1.0))
+        for (Word c = 0; c < 4; ++c) {
+            position[i][c] = std::bit_cast<float>(original[i].position[c]);
+            if (!std::isfinite(position[i][c]))
+                return {Status::InvalidInput, {}};
+            common_scale = std::max(common_scale, std::abs(position[i][c]));
+        }
+        original_w[i] = position[i][3];
+        if (original_w[i] == 0.0)
             return {Status::UnverifiedTopology, {}};
+    }
+    if (common_scale == 0.0)
+        return {Status::Empty, {}};
+    std::array<std::array<double, 3>, 3> ndc{};
+    for (Word i = 0; i < 3; ++i) {
+        const double w = position[i][3] / common_scale;
+        for (Word c = 0; c < 3; ++c)
+            ndc[i][c] = (position[i][c] / common_scale) / w;
+        if (!std::ranges::all_of(ndc[i], [](double value) { return std::isfinite(value); }))
+            return {Status::InvalidInput, {}};
+    }
+    struct CornerChoice {
+        Word a{}, b{}, c{};
+        double error = std::numeric_limits<double>::infinity();
+    };
+    CornerChoice choice;
+    const double axis_tolerance = std::numeric_limits<float>::epsilon() * 4.0;
+    for (Word a = 0; a < 3; ++a) {
+        for (Word b = 0; b < 3; ++b) {
+            if (b == a)
+                continue;
+            for (Word c = 0; c < 3; ++c) {
+                if (c == a || c == b)
+                    continue;
+                const double scale = std::max({1.0, std::abs(ndc[a][0]), std::abs(ndc[a][1]),
+                                               std::abs(ndc[b][0]), std::abs(ndc[b][1]),
+                                               std::abs(ndc[c][0]), std::abs(ndc[c][1])});
+                const double dy = std::abs(ndc[b][1] - ndc[a][1]);
+                const double dx = std::abs(ndc[c][0] - ndc[a][0]);
+                const double error = dy + dx;
+                if (dy <= axis_tolerance * scale && dx <= axis_tolerance * scale &&
+                    std::abs(ndc[b][0] - ndc[a][0]) > axis_tolerance * scale &&
+                    std::abs(ndc[c][1] - ndc[a][1]) > axis_tolerance * scale &&
+                    error < choice.error)
+                    choice = {a, b, c, error};
+            }
+        }
+    }
+    if (!std::isfinite(choice.error))
+        return {Status::UnverifiedTopology, {}};
+    const double near = options.depth == ClipDepth::NegativeOneToOne ? -1.0 : 0.0;
+    std::array<ScreenVertex, 3> corners{};
+    for (Word i = 0; i < 3; ++i) {
+        auto& vertex = corners[i];
+        vertex.x = ndc[i][0];
+        vertex.y = ndc[i][1];
+        vertex.z = ndc[i][2];
+        vertex.inverse_w = 1.0 / original_w[i];
+        if (!std::isfinite(vertex.inverse_w))
+            return {Status::InvalidInput, {}};
+        vertex.basis[i] = 1.0;
         for (Word distance = 0; distance < 8; ++distance) {
             if (clip_mask & (1u << distance)) {
-                v.clip_distances[distance] =
-                    std::bit_cast<float>(original[i].clip_distances[distance]);
-                if (!std::isfinite(v.clip_distances[distance]))
+                const double value = std::bit_cast<float>(original[i].clip_distances[distance]);
+                if (!std::isfinite(value))
                     return {Status::InvalidInput, {}};
+                vertex.clip[distance] = value / original_w[i];
             }
             if (cull_mask & (1u << distance)) {
-                v.cull_distances[distance] =
-                    std::bit_cast<float>(original[i].cull_distances[distance]);
-                if (!std::isfinite(v.cull_distances[distance]))
+                const double value = std::bit_cast<float>(original[i].cull_distances[distance]);
+                if (!std::isfinite(value))
                     return {Status::InvalidInput, {}};
+                vertex.cull[distance] = value / original_w[i];
             }
         }
         for (Word plane = 0; plane < 6; ++plane) {
             if (!(options.user_clip_mask & (1u << plane)))
                 continue;
             const auto& equation = options.user_clip_planes[plane];
-            v.user_clip_distances[plane] = v.position[0] * equation[0] +
-                                           v.position[1] * equation[1] +
-                                           v.position[2] * equation[2] +
-                                           v.position[3] * equation[3];
-            if (!std::isfinite(v.user_clip_distances[plane]))
+            vertex.user[plane] = ndc[i][0] * equation[0] + ndc[i][1] * equation[1] +
+                                 ndc[i][2] * equation[2] + equation[3];
+            if (!std::isfinite(vertex.user[plane]))
                 return {Status::InvalidInput, {}};
         }
-        const double x = (v.position[0] * viewport.scale_x + viewport.offset_x) *
-                         Fragment::Subpixel;
-        const double y = (v.position[1] * viewport.scale_y + viewport.offset_y) *
-                         Fragment::Subpixel;
-        const double z = v.position[2] * viewport.scale_z + viewport.offset_z;
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-            std::abs(x) > Fragment::CoordLimit || std::abs(y) > Fragment::CoordLimit ||
-            !(z >= 0.0 && z <= 1.0))
-            return {Status::UnverifiedTopology, {}};
-        projected[i] = {{std::llround(x), std::llround(y)}, 1.0, z};
-        v.basis[i] = 1.0;
     }
-    // A rectangle remains a rectangle when an enabled distance plane keeps
-    // all of its corners.  If a plane cuts the primitive, preserving the
-    // rectangle coverage would overdraw the clipped part, so fail closed.
-    // A plane with all corners outside is a valid empty primitive.
-    const auto check_plane = [&](auto value) -> Status {
-        const auto corners = std::span{basis}.first(3);
-        const bool all_negative = std::ranges::all_of(corners, [&](const auto& vertex) {
-            return value(vertex) < 0.0;
-        });
-        if (all_negative)
-            return Status::Empty;
-        const bool any_negative = std::ranges::any_of(corners, [&](const auto& vertex) {
-            return value(vertex) < 0.0;
-        });
-        return any_negative ? Status::UnverifiedTopology : Status::Success;
-    };
+    ScreenVertex fourth = subtract(add(corners[choice.b], corners[choice.c], 1.0),
+                                   corners[choice.a]);
+    std::vector<ScreenVertex> polygon{corners[choice.a], corners[choice.b], fourth,
+                                      corners[choice.c]};
     for (Word distance = 0; distance < 8; ++distance) {
-        if (clip_mask & (1u << distance)) {
-            const auto status = check_plane([&](const auto& vertex) {
-                return vertex.clip_distances[distance];
-            });
-            if (status != Status::Success)
-                return {status, {}};
-        }
-        if (cull_mask & (1u << distance)) {
-            const auto status = check_plane([&](const auto& vertex) {
-                return vertex.cull_distances[distance];
-            });
-            if (status == Status::Empty)
-                return {Status::Empty, {}};
-            if (status == Status::UnverifiedTopology)
-                return {Status::UnverifiedTopology, {}};
-        }
-    }
-    for (Word plane = 0; plane < 6; ++plane) {
-        if (!(options.user_clip_mask & (1u << plane)))
+        if (!(cull_mask & (1u << distance)))
             continue;
-        const auto status = check_plane([&](const auto& vertex) {
-            return vertex.user_clip_distances[plane];
-        });
-        if (status != Status::Success)
-            return {status, {}};
+        bool all_outside = true;
+        for (const auto& vertex : polygon) {
+            if (vertex.inverse_w == 0.0)
+                return {Status::UnverifiedTopology, {}};
+            const double distance_value = vertex.cull[distance] / vertex.inverse_w;
+            if (!std::isfinite(distance_value))
+                return {Status::InvalidInput, {}};
+            all_outside &= distance_value < 0.0;
+        }
+        if (all_outside)
+            return {Status::Empty, {}};
     }
-    std::optional<Word> right_angle;
-    for (Word i = 0; i < 3; ++i) {
-        const auto& a = projected[i].position;
-        const auto& b = projected[(i + 1) % 3].position;
-        const auto& c = projected[(i + 2) % 3].position;
-        if ((a.x == b.x && a.y == c.y) || (a.y == b.y && a.x == c.x))
-            right_angle = i;
+    const auto plane_value = [&](const ScreenVertex& vertex, Word plane) {
+        switch (plane) {
+        case 0: return vertex.x + 1.0;
+        case 1: return 1.0 - vertex.x;
+        case 2: return vertex.y + 1.0;
+        case 3: return 1.0 - vertex.y;
+        case 4: return vertex.z - near;
+        case 5: return 1.0 - vertex.z;
+        case 6: return vertex.inverse_w;
+        default:
+            if (plane < 15)
+                return vertex.clip[plane - 7];
+            return vertex.user[plane - 15];
+        }
+    };
+    std::vector<Word> planes{0, 1, 2, 3, 4, 5, 6};
+    for (Word i = 0; i < 8; ++i)
+        if (clip_mask & (1u << i))
+            planes.push_back(7 + i);
+    for (Word i = 0; i < 6; ++i)
+        if (options.user_clip_mask & (1u << i))
+            planes.push_back(15 + i);
+    for (const Word plane : planes) {
+        if (polygon.empty())
+            return {Status::Empty, {}};
+        std::vector<ScreenVertex> next;
+        next.reserve(polygon.size() + 1);
+        const auto same_vertex = [](const ScreenVertex& a, const ScreenVertex& b) {
+            return a.x == b.x && a.y == b.y && a.z == b.z &&
+                   a.inverse_w == b.inverse_w && a.basis == b.basis && a.clip == b.clip &&
+                   a.cull == b.cull && a.user == b.user;
+        };
+        const auto append = [&](const ScreenVertex& vertex) {
+            if (next.empty() || !same_vertex(next.back(), vertex))
+                next.push_back(vertex);
+        };
+        ScreenVertex previous = polygon.back();
+        double previous_distance = plane_value(previous, plane);
+        if (!std::isfinite(previous_distance))
+            return {Status::InvalidInput, {}};
+        for (const auto& current : polygon) {
+            const double current_distance = plane_value(current, plane);
+            if (!std::isfinite(current_distance))
+                return {Status::InvalidInput, {}};
+            if ((previous_distance < 0.0) != (current_distance < 0.0)) {
+                const double denominator = previous_distance - current_distance;
+                if (denominator == 0.0 || !std::isfinite(denominator))
+                    return {Status::InvalidInput, {}};
+                const double t = std::clamp(previous_distance / denominator, 0.0, 1.0);
+                ScreenVertex intersection;
+                const auto interpolate = [t](double a, double b) { return a + (b - a) * t; };
+                intersection.x = interpolate(previous.x, current.x);
+                intersection.y = interpolate(previous.y, current.y);
+                intersection.z = interpolate(previous.z, current.z);
+                intersection.inverse_w = interpolate(previous.inverse_w, current.inverse_w);
+                for (Word i = 0; i < 3; ++i)
+                    intersection.basis[i] = interpolate(previous.basis[i], current.basis[i]);
+                for (Word i = 0; i < 8; ++i) {
+                    intersection.clip[i] = interpolate(previous.clip[i], current.clip[i]);
+                    intersection.cull[i] = interpolate(previous.cull[i], current.cull[i]);
+                }
+                for (Word i = 0; i < 6; ++i)
+                    intersection.user[i] = interpolate(previous.user[i], current.user[i]);
+                switch (plane) {
+                case 0: intersection.x = -1.0; break;
+                case 1: intersection.x = 1.0; break;
+                case 2: intersection.y = -1.0; break;
+                case 3: intersection.y = 1.0; break;
+                case 4: intersection.z = near; break;
+                case 5: intersection.z = 1.0; break;
+                case 6: intersection.inverse_w = 0.0; break;
+                default:
+                    if (plane < 15)
+                        intersection.clip[plane - 7] = 0.0;
+                    else
+                        intersection.user[plane - 15] = 0.0;
+                    break;
+                }
+                append(intersection);
+            }
+            if (current_distance >= 0.0)
+                append(current);
+            previous = current;
+            previous_distance = current_distance;
+        }
+        if (next.size() > 32)
+            return {Status::CapacityExceeded, {}};
+        if (next.size() > 1 && same_vertex(next.front(), next.back()))
+            next.pop_back();
+        polygon = std::move(next);
     }
-    if (!right_angle)
-        return {Status::UnverifiedTopology, {}};
-    auto raster = Fragment::SetupTriangle(projected, provoking);
-    if (!raster)
+    if (polygon.size() < 3 || options.cull == CullMode::Both)
         return {Status::Empty, {}};
-    const bool front = raster->positive_winding == options.front_positive;
-    if ((front && options.cull == CullMode::Front) ||
-        (!front && options.cull == CullMode::Back) || options.cull == CullMode::Both)
-        return {Status::Empty, {}};
-    const double z = projected[0].depth + projected[1].depth + projected[2].depth -
-                     2.0 * projected[*right_angle].depth;
-    const double clip_z = basis[0].position[2] + basis[1].position[2] + basis[2].position[2] -
-                          2.0 * basis[*right_angle].position[2];
-    if (!(z >= 0.0 && z <= 1.0) || !(clip_z >= near && clip_z <= 1.0))
-        return {Status::UnverifiedTopology, {}};
-    Fragment::SampleRectangle rectangle{projected[0].position, projected[0].position};
-    for (const auto& v : projected) {
-        rectangle.min.x = std::min(rectangle.min.x, v.position.x);
-        rectangle.min.y = std::min(rectangle.min.y, v.position.y);
-        rectangle.max.x = std::max(rectangle.max.x, v.position.x);
-        rectangle.max.y = std::max(rectangle.max.y, v.position.y);
+    std::vector<Fragment::Vertex> projected;
+    std::vector<ClipVertex> interpolation_vertices;
+    projected.reserve(polygon.size());
+    interpolation_vertices.reserve(polygon.size());
+    for (const auto& vertex : polygon) {
+        if (!std::ranges::all_of(vertex.basis, [](double value) { return std::isfinite(value); }) ||
+            !std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z) ||
+            !std::isfinite(vertex.inverse_w))
+            return {Status::InvalidInput, {}};
+        const double x = (vertex.x * viewport.scale_x + viewport.offset_x) * Fragment::Subpixel;
+        const double y = (vertex.y * viewport.scale_y + viewport.offset_y) * Fragment::Subpixel;
+        const double depth = vertex.z * viewport.scale_z + viewport.offset_z;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(depth) ||
+            std::abs(x) > Fragment::CoordLimit || std::abs(y) > Fragment::CoordLimit)
+            return {Status::InvalidInput, {}};
+        projected.push_back({{std::llround(x), std::llround(y)},
+                             std::max(vertex.inverse_w, 0.0), depth});
+        ClipVertex clipped;
+        clipped.basis = vertex.basis;
+        interpolation_vertices.push_back(clipped);
     }
-    raster->positive_winding = options.front_positive;
-    return {Status::Success, {{*raster, basis, original_w, provoking, 0, rectangle, false}}};
+    ClipResult result;
+    for (Word i = 1; i + 1 < polygon.size(); ++i) {
+        auto triangle = Fragment::SetupTriangle({projected[0], projected[i], projected[i + 1]}, 0);
+        if (!triangle)
+            continue;
+        const bool front = triangle->positive_winding == options.front_positive;
+        if ((front && options.cull == CullMode::Front) ||
+            (!front && options.cull == CullMode::Back))
+            continue;
+        result.triangles.push_back({*triangle,
+                                    {interpolation_vertices[0], interpolation_vertices[i],
+                                     interpolation_vertices[i + 1]},
+                                    original_w, provoking, 0, std::nullopt, false, true});
+    }
+    if (result.triangles.empty())
+        result.status = Status::Empty;
+    return result;
 }
 
 // Restricted reference profile: fully inside clip volume, centered points or
@@ -621,6 +761,29 @@ inline std::optional<std::array<double, 3>> OriginalWeights(const ClippedTriangl
     const auto bary = Fragment::Barycentric(triangle.raster, p);
     if (!bary)
         return std::nullopt;
+    if (triangle.screen_space_basis) {
+        double denominator = 0.0;
+        for (Word vertex = 0; vertex < 3; ++vertex) {
+            const auto& basis = triangle.vertices[vertex].basis;
+            for (Word corner = 0; corner < 3; ++corner)
+                result[corner] += (*bary)[vertex] * basis[corner];
+        }
+        if (mode == Fragment::Interpolation::Perspective) {
+            for (Word corner = 0; corner < 3; ++corner) {
+                if (triangle.original_w[corner] == 0.0)
+                    return std::nullopt;
+                result[corner] /= triangle.original_w[corner];
+                denominator += result[corner];
+            }
+            if (!std::isfinite(denominator) || denominator <= 0.0)
+                return std::nullopt;
+            for (auto& value : result)
+                value /= denominator;
+        }
+        if (!std::ranges::all_of(result, [](double value) { return std::isfinite(value); }))
+            return std::nullopt;
+        return result;
+    }
     double denominator = 0.0;
     for (Word v = 0; v < 3; ++v) {
         const auto& cv = triangle.vertices[v];
