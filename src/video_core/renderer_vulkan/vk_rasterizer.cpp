@@ -632,6 +632,20 @@ std::optional<Shader::Virtual::GwsPartition> ExperimentalGwsPartition() {
     return partition;
 }
 
+std::optional<Shader::Virtual::GwsPartition> QueueGwsPartition(Rasterizer& rasterizer,
+                                                               u32 queue_id,
+                                                               bool guest_gws_used) {
+    using Partition = Shader::Virtual::GwsPartition;
+    if (!guest_gws_used)
+        return ExperimentalGwsPartition();
+    u32 base{}, count{};
+    bool register_state_seen{};
+    if (!rasterizer.ResolveVirtualGwsAllocation(queue_id, base, count, register_state_seen))
+        return std::nullopt;
+    return register_state_seen ? std::optional<Partition>{Partition{base, count}}
+                              : ExperimentalGwsPartition();
+}
+
 struct GraphicsStaging {
     StagingBufferPool& pool;
     StagingBufferRef ref;
@@ -3998,7 +4012,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     std::vector<u32> local_patch_wave_lanes, hull_patch_wave_lanes;
     std::optional<R::SynchronizedPatchStages> synchronized_patch_stages;
     if (tes_gws || tes_ordered_gds) {
-        const auto partition = ExperimentalGwsPartition();
+        const auto partition = QueueGwsPartition(*this, AmdGpu::Liverpool::GfxQueueId, tes_gws);
         if (!partition)
             return false;
         tes_contract.emplace(*partition, std::span<const u32>{}, std::span<u32>{},
@@ -4045,7 +4059,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             0.0, 0.0, regs.poly_offset.depth_bias};
     }
     if (fragment_synchronized) {
-        const auto partition = ExperimentalGwsPartition();
+        const auto partition = QueueGwsPartition(*this, AmdGpu::Liverpool::GfxQueueId,
+                                                 fragment_gws);
         if (!partition)
             return false;
         fragment_contract.emplace(*partition, std::span<const u32>{}, std::span<u32>{},
@@ -5238,7 +5253,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 vertex_wave_lanes.push_back(static_cast<u32>(wave.size()));
                 remaining = remaining.subspan(wave.size());
             }
-            const auto partition = ExperimentalGwsPartition().value_or(V::GwsPartition{});
+            const auto partition = QueueGwsPartition(*this, AmdGpu::Liverpool::GfxQueueId,
+                                                      vertex_gws)
+                                       .value_or(V::GwsPartition{});
             if (vertex_wave_lanes.empty() || vertex_wave_lanes.size() > V::GwsMaxGroups ||
                 !partition.Valid())
                 return false;
@@ -5334,7 +5351,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                     first += lanes;
                 }
             }
-            const auto partition = ExperimentalGwsPartition();
+            const auto partition = QueueGwsPartition(*this, AmdGpu::Liverpool::GfxQueueId,
+                                                      geometry_gws);
             if (!partition || geometry_wave_lanes.size() > V::GwsMaxGroups ||
                 (!tessellated && geometry_wave_lanes.empty()))
                 return false;
@@ -5435,7 +5453,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             patch_work.push_back(std::move(work));
         }
         if (local_gws || hull_gws || local_ordered_gds || hull_ordered_gds) {
-            const auto partition = ExperimentalGwsPartition();
+            const auto partition = QueueGwsPartition(*this, AmdGpu::Liverpool::GfxQueueId,
+                                                      local_gws || hull_gws);
             if (!partition || patch_work.empty() || patch_work.size() > V::GwsMaxGroups)
                 return false;
             if (local_ordered_gds) {
@@ -6997,7 +7016,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                 return false;
             groups *= dimension;
         }
-        const auto partition = ExperimentalGwsPartition();
+        const auto partition = QueueGwsPartition(*this, queue_id, compiled.uses_gws);
         if (!partition)
             return false;
         const u32 waves = G::WaveCount(invocations);
@@ -7627,7 +7646,48 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue
 
 void Rasterizer::ResetVirtualGwsQueue(u32 queue_id) {
     if (queue_id < virtual_gws_queues.size())
-        virtual_gws_queues[queue_id].persistent_state.clear();
+        virtual_gws_queues[queue_id] = {};
+}
+
+void Rasterizer::RecordVirtualGwsRegister(u32 queue_id, u32 vmid, u32 value) {
+    if (queue_id >= virtual_gws_queues.size() || vmid >= 16)
+        return;
+    auto& state = virtual_gws_queues[queue_id];
+    state.vmid_registers[vmid] = value;
+    state.vmid_registers_seen |= static_cast<u16>(u16{1} << vmid);
+}
+
+bool Rasterizer::ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count,
+                                             bool& register_state_seen) const {
+    base = 0;
+    count = 0;
+    register_state_seen = false;
+    if (queue_id >= virtual_gws_queues.size())
+        return false;
+    const auto& state = virtual_gws_queues[queue_id];
+    register_state_seen = state.vmid_registers_seen != 0;
+    if (!register_state_seen)
+        return true;
+    std::optional<Shader::Virtual::GwsPartition> allocation;
+    for (u32 vmid = 0; vmid < state.vmid_registers.size(); ++vmid) {
+        if (!(state.vmid_registers_seen & static_cast<u16>(u16{1} << vmid)))
+            continue;
+        const u32 raw = state.vmid_registers[vmid];
+        if (raw & ~0x007f003fu)
+            return false;
+        const u32 candidate_base = raw & 0x3fu;
+        const u32 candidate_count = (raw >> 16) & 0x7fu;
+        if (!candidate_count)
+            continue;
+        if (candidate_count > 64 - candidate_base || allocation)
+            return false;
+        allocation = Shader::Virtual::GwsPartition{candidate_base, candidate_count};
+    }
+    if (!allocation)
+        return false;
+    base = allocation->base;
+    count = allocation->count;
+    return allocation->Valid();
 }
 
 void Rasterizer::FlushPeriodically() {

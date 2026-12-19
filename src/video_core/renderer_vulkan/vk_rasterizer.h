@@ -59,6 +59,9 @@ public:
 
     void DispatchDirect(u32 queue_id = 0);
     void DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue_id = 0);
+    void RecordVirtualGwsRegister(u32 queue_id, u32 vmid, u32 value);
+    bool ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count,
+                                     bool& register_state_seen) const;
     void ResetVirtualGwsQueue(u32 queue_id);
 
     void ScopeMarker(fmt::string_view fmt, fmt::format_args args, auto&& func) {
@@ -187,6 +190,8 @@ private:
     std::unique_ptr<VirtualComputeCache> virtual_compute_code;
     struct VirtualGwsQueueState {
         std::vector<u32> persistent_state;
+        std::array<u32, 16> vmid_registers{};
+        u16 vmid_registers_seen{};
     };
     // The ledger outlives a dispatch shape. Graphics uses slot zero for its
     // ring's draws and dispatches; ASC slots are independent virtual queues.

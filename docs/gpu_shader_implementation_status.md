@@ -1003,3 +1003,9 @@ atomics. No build or SPIR-V validation was run for this change.
 - CPU and GLSL paths flush the operands before classification, quiet a NaN `S0`, and pass `S0` through with a clear flag when the scale evaluator has no finite nonzero denominator/numerator pair.
 - Effective exponents are derived after normalization so retained subnormal operands use their leading-bit exponent. The scale flag now reflects an actual nonzero shift, independent of the exponent-delta predicate.
 - Scaling retains rounded overflow/underflow results under MODE. This is a source-derived candidate; no build, test, SPIR-V validation, PS4 comparison, or game run was performed.
+
+## Queue-local GWS assignment capture
+
+- Graphics and ASC `WRITE_DATA` register writes are admitted only for `GWS_VMIDn` dword registers `0x3320..0x332f`. The queue state keeps the raw values; virtual GWS preflight decodes `base=raw&0x3f`, `count=(raw>>16)&0x7f` and uses a single valid assignment as the physical partition.
+- Reserved bits, out-of-range allocation, zero-count allocation, and multiple active VMID assignments fail GWS admission. The environment-selected full partition remains the fallback when no assignment register was written. GDS base/size registers and cross-queue shared state are still unsupported.
+- No build, test, PS4/GPU comparison, or game run was performed.
