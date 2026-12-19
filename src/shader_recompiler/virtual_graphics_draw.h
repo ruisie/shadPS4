@@ -3745,7 +3745,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     using Op = Virtual::Op;
     const auto depth_failure_skip_safe = [&] {
         if (framebuffer.empty() || framebuffer.size() != framebuffer_size ||
-            !events.empty() || raster.attachmentless || !merger.depth_test ||
+            raster.attachmentless || !merger.depth_test ||
             merger.depth_format == Fragment::DepthFormat::None ||
             merger.color_on_depth_fail || raster.alpha_coverage.enabled ||
             !raster.allow_depth_failure_skip ||
@@ -3787,7 +3787,11 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         return true;
     };
     const bool can_skip_depth_failed_wave = depth_failure_skip_safe();
-    bool depth_skip_attempted = false;
+    // The input attachment snapshot remains a valid depth reference while all
+    // preceding events are proven depth failures: those events may affect
+    // stencil, but cannot update depth. Once a shader wave executes, it may
+    // write depth and the snapshot is no longer sufficient for another proof.
+    bool depth_skip_snapshot_valid = can_skip_depth_failed_wave && events.empty();
     const bool resource_writes =
         fs.resources.MayWrite() || (fs.synchronized && !fs.synchronized->gds.empty());
     if (fs.synchronized && (!fs.synchronized->Valid(fs.resources) || fs.lds_bytes))
@@ -4187,8 +4191,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 // shader waves execute concurrently. Never batch mutable resources.
                 for (std::size_t first = 0; first < waves.waves.size();) {
                     const auto& initial = waves.waves[first];
-                    if (!depth_skip_attempted) {
-                        depth_skip_attempted = true;
+                    if (depth_skip_snapshot_valid) {
                         bool skipped = false;
                         const auto skip = try_skip_depth_failed_wave(
                             initial, active_quads, triangle, layer, front_face, *depth_bias,
@@ -4199,6 +4202,10 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             ++first;
                             continue;
                         }
+                        // A non-rejected sample needs shader output. Keep all
+                        // later waves on the ordinary route because their
+                        // exact depth state now depends on the shader result.
+                        depth_skip_snapshot_valid = false;
                     }
                     std::vector<Virtual::WorkgroupState> states;
                     const auto batch_limit = fs.resources.ParallelReadOnly() ? 16u : 1u;
