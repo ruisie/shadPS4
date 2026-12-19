@@ -3821,7 +3821,9 @@ const uint MODIFIER_HALF_MIN = 42u, MODIFIER_HALF_MAX = 43u;
 const uint MODIFIER_ADD_CARRY_OUT = 44u, MODIFIER_SUB_BORROW_OUT = 45u;
 const uint MODIFIER_SUBREV_BORROW_OUT = 46u, MODIFIER_ADD_CARRY_IN = 47u;
 const uint MODIFIER_SUB_BORROW_IN = 48u, MODIFIER_SUBREV_BORROW_IN = 49u;
-const uint MODIFIER_MAX = MODIFIER_SUBREV_BORROW_IN;
+const uint MODIFIER_TRUNC_F32 = 50u, MODIFIER_CEIL_F32 = 51u, MODIFIER_FLOOR_F32 = 52u;
+const uint MODIFIER_FRACT_F32 = 53u, MODIFIER_LDEXP_F32 = 54u;
+const uint MODIFIER_MAX = MODIFIER_LDEXP_F32;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool modifier_half_arithmetic(uint f){return f>=MODIFIER_HALF_ADD&&f<=MODIFIER_HALF_MAX;}
 bool modifier_writes_vcc(uint f){return f>=MODIFIER_ADD_CARRY_OUT&&f<=MODIFIER_SUBREV_BORROW_IN;}
@@ -3839,17 +3841,28 @@ bool valid_sdwa_float_selection(uint f,uint src,uint dst){
     if(f==MODIFIER_F32_TO_HALF)return src==6u&&(dst==4u||dst==5u);
     return src==6u&&(f!=28u||dst==6u);
 }
-bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||modifier_int_to_float(f)||modifier_half_conversion(f);}
-bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f)||modifier_half_conversion(f);}
+bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||
+    (f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FRACT_F32)||modifier_int_to_float(f)||modifier_half_conversion(f);}
+bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f)||
+    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_LDEXP_F32);}
 uint modifier_float_function(uint f){
     if(f==31u)return 7u;
     if(f==32u)return 8u;
     if(f==33u)return F16_TO_F32;
     if(f==34u)return F32_TO_F16;
+    if(f==MODIFIER_TRUNC_F32)return 3u;
+    if(f==MODIFIER_CEIL_F32)return 4u;
+    if(f==MODIFIER_FLOOR_F32)return 5u;
+    if(f==MODIFIER_FRACT_F32)return FP_FRACT;
+    if(f==MODIFIER_LDEXP_F32)return FP_LDEXP;
     if(f==13u)return 0u;
     if(f==14u||f==15u)return 1u;
     if(f==16u)return 2u;
     return 0u;
+}
+bool modifier_output_valid(uint f,uint output){
+    if(!modifier_float(f)&&f!=28u)return output==0u;
+    return fp_valid_modifiers(f==28u?2u:modifier_float_function(f),output);
 }
 bool valid_dpp(uint c){
     return c<256u||(c>=0x101u&&c<=0x10fu)||(c>=0x111u&&c<=0x11fu)||
@@ -3938,6 +3951,11 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     case MODIFIER_HALF_MIN:
     case MODIFIER_HALF_MAX:
         return fp16_eval(modifier_half_function(f),x&0xffffu,y&0xffffu,0u,mode);
+    case MODIFIER_TRUNC_F32:return fp_eval(3u,x,0u,mode);
+    case MODIFIER_CEIL_F32:return fp_eval(4u,x,0u,mode);
+    case MODIFIER_FLOOR_F32:return fp_eval(5u,x,0u,mode);
+    case MODIFIER_FRACT_F32:return fp_eval(FP_FRACT,x,0u,mode);
+    case MODIFIER_LDEXP_F32:return fp_eval(FP_LDEXP,x,y,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -6376,22 +6394,25 @@ uint step_wave(uint w) {
              unused=(imm.x>>20u)&3u;
         uint mode = (imm.x >> 22u) & 15u, m0 = (imm.x >> 26u) & 3u,
              m1 = (imm.x >> 28u) & 3u;
+        uint output=imm.y&7u;
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
         bool accumulate=f==28u,floating=modifier_float(f);
-        bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
+        bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT,ldexp=f==MODIFIER_LDEXP_F32;
         bool reads_vcc=modifier_reads_vcc(f),writes_vcc=modifier_writes_vcc(f);
         bool conversion=modifier_int_to_float(f);
         bool bad_float_selection=conversion
             ? s0==6u||ds!=6u||m0!=0u||imm.y!=0u||(f==32u&&sx)
-            : !valid_sdwa_float_selection(f,s0,ds)||s1!=6u||sx||sy||
+            : !valid_sdwa_float_selection(f,s0,ds)||
+                  (ldexp?(s1>6u||sx||m1!=0u):(s1!=6u||sx||sy))||
                   (modifier_half_conversion(f)&&imm.y!=0u);
         if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>MODIFIER_MAX||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
            (modifier_half_arithmetic(f)||
             (floating ? bad_float_selection :
-                        mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u))||
+                        mode != 0u || m0 != 0u || m1 != 0u || output != 0u))||
+           !modifier_output_valid(f,output)||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
         if((conditional_select||reads_vcc)&&!vcc_defined_for_lanes(base,exec_mask))
@@ -6410,7 +6431,7 @@ uint step_wave(uint w) {
             if (accumulate) {
                 uint old_value=read_v(base,dst,lane);
                 if(!fp_valid_ternary(1u,x,y,old_value,mode))return UNDEFINED_INPUT;
-                values[lane]=fp_ternary(1u,x,y,old_value,mode);
+                values[lane]=fp_modify_output(fp_ternary(1u,x,y,old_value,mode),output,mode);
                 continue;
             }
             if (floating && !fp_valid_operands(modifier_float_function(f), x, y, mode))
@@ -6418,7 +6439,8 @@ uint step_wave(uint w) {
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
             uvec3 result=modifier_eval_result(f,x,y,mode,lane,
                 lane_set(get_mask(base+VCC),lane));
-            values[lane]=sdwa_write(old_value,result.x,ds,unused);
+            uint value=floating?fp_modify_output(result.x,output,mode):result.x;
+            values[lane]=sdwa_write(old_value,value,ds,unused);
             if(writes_vcc&&result.y!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
         }
         for (uint lane = 0u; lane < 64u; ++lane)
@@ -6429,16 +6451,18 @@ uint step_wave(uint w) {
     case DPP_ALU: {
         uint ctrl=imm.x&511u,rows=(imm.x>>10u)&15u,banks=(imm.x>>14u)&15u,
              mode=(imm.x>>23u)&15u,f=((imm.x>>18u)&31u)|((imm.y&1u)<<5u),
-             m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
+             m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u,output=(imm.y>>1u)&7u;
         bool bound=(imm.x&512u)!=0u,fetch_inactive=(imm.x&0x80000000u)!=0u,
              unary=modifier_unary(f),accumulate=f==28u,
              half_arithmetic=modifier_half_arithmetic(f),
              floating=modifier_float(f)||half_arithmetic;
         bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
         bool reads_vcc=modifier_reads_vcc(f),writes_vcc=modifier_writes_vcc(f);
-        if((imm.y&~1u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
+        if((imm.y&~15u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (writes_vcc&&(!bound||rows!=15u||banks!=15u))||
+           !modifier_output_valid(f,output)||(half_arithmetic&&output!=0u)||
+           (f==MODIFIER_LDEXP_F32&&m1!=0u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         if(empty_mask(exec_mask))break;
         uint values[64];uvec2 writes=uvec2(0u),predicate=uvec2(0u);
@@ -6463,18 +6487,19 @@ uint step_wave(uint w) {
             if(accumulate){
                 uint old_value=read_v(base,dst,lane);
                 if(!fp_valid_ternary(1u,x,y,old_value,mode))return UNDEFINED_INPUT;
-                values[lane]=fp_ternary(1u,x,y,old_value,mode);
+                values[lane]=fp_modify_output(fp_ternary(1u,x,y,old_value,mode),output,mode);
             } else if(half_arithmetic){
                 uint half_fn=modifier_half_function(f);
                 if(!fp16_admissible(half_fn,x,y,0u,mode))return UNDEFINED_INPUT;
                 values[lane]=(read_v(base,dst,lane)&0xffff0000u)|
                              fp16_eval(half_fn,x,y,0u,mode);
             } else {
-                if(modifier_float(f)&&(!fp_finite(x)||!fp_finite(y)))
+                if(modifier_float(f)&&(!fp_finite(x)||
+                   (f!=MODIFIER_LDEXP_F32&&!modifier_unary(f)&&!fp_finite(y))))
                     return UNDEFINED_INPUT;
                 uvec3 result=modifier_eval_result(f,x,y,mode,lane,
                     lane_set(get_mask(base+VCC),lane));
-                values[lane]=result.x;
+                values[lane]=floating?fp_modify_output(result.x,output,mode):result.x;
                 if(writes_vcc&&result.y!=0u)predicate[lane>>5u]|=1u<<(lane&31u);
             }
             writes[lane>>5u]|=1u<<(lane&31u);

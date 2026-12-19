@@ -537,6 +537,11 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_ADDC_U32:return F::AddCarryIn;
     case Opcode::V_SUBB_U32:return F::SubBorrowIn;
     case Opcode::V_SUBBREV_U32:return F::SubRevBorrowIn;
+    case Opcode::V_TRUNC_F32:return F::TruncF32;
+    case Opcode::V_CEIL_F32:return F::CeilF32;
+    case Opcode::V_FLOOR_F32:return F::FloorF32;
+    case Opcode::V_FRACT_F32:return F::FractF32;
+    case Opcode::V_LDEXP_F32:return F::LdexpF32;
     default:return std::nullopt;
     }
 }
@@ -828,6 +833,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
             const bool unary=ModifierUnary(*fn);
             const bool floating = ModifierFloat(*fn) || *fn == ModifierFunction::MultiplyAccumulate;
+            const bool ldexp = *fn == ModifierFunction::LdexpF32;
             const bool conversion = ModifierIntToFloat(*fn);
             const bool half_conversion = ModifierHalfConversion(*fn);
             auto x=a,y=b,z=dst;
@@ -842,15 +848,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (half_conversion && (x.field != F::ScalarGPR && x.field != F::VectorGPR))
                 return bad();
             if (floating && (!fp32_mode || *fp32_mode > 15 ||
-                             (!conversion && (!ValidSdwaFloatSelection(*fn, s0, ds) ||
-                                              s1 != 6 || sx || sy))))
+                             (!conversion &&
+                              (!ValidSdwaFloatSelection(*fn, s0, ds) ||
+                               (ldexp ? (s1 > 6 || sx) : (s1 != 6 || sx || sy))))))
                 return bad();
             const Word mod0 = floating && !conversion ? TakeFloatSignModifier(x) : 0;
             const Word mod1 = floating && !conversion ? TakeFloatSignModifier(y) : 0;
+            if (ldexp && mod1)
+                return bad();
             const auto output = floating && !conversion && !half_conversion
                                     ? TakeFloatOutputModifier(z)
                                                         : std::optional<Word>{0};
-            if (!output)
+            if (!output || !Plain(z) ||
+                ((!floating || conversion || half_conversion) &&
+                 (z.output_modifier.clamp || z.output_modifier.multiplier != 0.f)))
+                return bad();
+            if (!ModifierOutputValid(*fn, *output))
                 return bad();
             const auto clear=[](Gcn::InstOperand& src){
                 src.sdwa=false;
@@ -885,6 +898,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             const bool floating=ModifierFloat(*fn) || half_arithmetic ||
                                 *fn == ModifierFunction::MultiplyAccumulate;
+            auto target=dst;
+            const auto output=floating?TakeFloatOutputModifier(target):
+                                       std::optional<Word>{0};
+            if(!output||!Plain(target)||!ModifierOutputValid(*fn,*output)||
+               (half_arithmetic&&*output!=0))return bad();
             const auto arithmetic_mode=half_arithmetic?fp64_mode:fp32_mode;
             if(floating&&(!arithmetic_mode||*arithmetic_mode>15))return bad();
             auto x=a,y=b;x.dpp.reset();
@@ -892,13 +910,15 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                  y.op_sel.op_sel||y.op_sel.op_sel_hi))return bad();
             const Word m0 = TakeFloatSignModifier(x),
                        m1 = ModifierUnary(*fn) ? 0 : TakeFloatSignModifier(y);
+            if(*fn==ModifierFunction::LdexpF32&&m1)return bad();
             if(half_arithmetic&&(!Plain(x)||!Plain(y)))return bad();
             if(!Vector(x)||(!ModifierUnary(*fn)&&!Vector(y))||(!floating&&(m0||m1)))return bad();
             op={Op::DppAlu,dst.code,x.code,ModifierUnary(*fn)?0u:y.code,
                 Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|
                 (Mask{dp.bank_mask}<<14)|(Mask{static_cast<Word>(*fn)&31u}<<18)|
                 (Mask{floating?*arithmetic_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)|
-                (Mask{dp.fetch_inactive}<<31)|(Mask{static_cast<Word>(*fn)>>5}<<32)};
+                (Mask{dp.fetch_inactive}<<31)|(Mask{static_cast<Word>(*fn)>>5}<<32)|
+                (Mask{*output}<<33)};
             result.code.push_back(op);
             continue;
         }
