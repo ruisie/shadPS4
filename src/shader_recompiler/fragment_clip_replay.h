@@ -567,7 +567,7 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
     return result;
 }
 
-// Restricted reference profile: centered input endpoints and a bounded
+// Restricted reference profile: subpixel input positions and a bounded
 // fixed-function point-size range. Homogeneous clipping may move line
 // endpoints. A line's final pixel is selected explicitly. The
 // interpolation triangle is a mathematical basis only; its edges never
@@ -576,11 +576,6 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                                   Word provoking, const Viewport& viewport, ClipOptions options,
                                   bool last_pixel, PointSizeRange point_size_range = {}) {
     using Status = Fragment::RasterStatus;
-    const auto centered = [](const Fragment::Point point, double x, double y) {
-        return x == double(point.x) && y == double(point.y) &&
-               (point.x - Fragment::Subpixel / 2) % Fragment::Subpixel == 0 &&
-               (point.y - Fragment::Subpixel / 2) % Fragment::Subpixel == 0;
-    };
     if (corners < 1 || corners > 2 || provoking >= corners ||
         static_cast<unsigned>(options.depth) > 1 || static_cast<unsigned>(options.cull) > 3 ||
         (corners == 1 && (point_size_range.min_eighths > point_size_range.max_eighths ||
@@ -637,9 +632,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 return {Status::InvalidInput, {}};
         }
         const auto& p = cv[i].position;
-        if (p[3] <= 0.0)
-            return corners == 1 ? ClipResult{Status::Empty, {}}
-                                : ClipResult{Status::UnverifiedTopology, {}};
+        if (corners == 1 && p[3] <= 0.0)
+            return {Status::Empty, {}};
         for (Word plane = 0; plane < 6; ++plane)
             if (corners == 1 && PlaneDistance(cv[i], plane, options.depth) < 0)
                 return {Status::Empty, {}};
@@ -648,17 +642,29 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 cv[i].user_clip_distances[plane] < 0)
                 return {Status::Empty, {}};
         original_w[i] = p[3];
-        const double iw = 1.0 / p[3];
-        const double x = (p[0] * iw * viewport.scale_x + viewport.offset_x) * Fragment::Subpixel;
-        const double y = (p[1] * iw * viewport.scale_y + viewport.offset_y) * Fragment::Subpixel;
-        const double z = p[2] * iw * viewport.scale_z + viewport.offset_z;
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-            std::abs(x) >= Fragment::CoordLimit - Fragment::Subpixel ||
-            std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
-            return {Status::InvalidInput, {}};
-        projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
-        if (corners == 2 && !centered(projected[i].position, x, y))
-            return {Status::UnverifiedTopology, {}};
+        if (corners == 1) {
+            const double iw = 1.0 / p[3];
+            const double x = (p[0] * iw * viewport.scale_x + viewport.offset_x) *
+                             Fragment::Subpixel;
+            const double y = (p[1] * iw * viewport.scale_y + viewport.offset_y) *
+                             Fragment::Subpixel;
+            const double z = p[2] * iw * viewport.scale_z + viewport.offset_z;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                std::abs(x) >= Fragment::CoordLimit - Fragment::Subpixel ||
+                std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
+                return {Status::InvalidInput, {}};
+            projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
+        }
+    }
+    // Cull distance removes a primitive only when every original vertex is
+    // outside that cull plane. Do this before line clipping, which may discard
+    // the original endpoint values used by the cull decision.
+    for (Word distance = 0; distance < 8; ++distance) {
+        if (cull_mask & (1u << distance) &&
+            std::ranges::all_of(std::span{cv}.first(corners), [distance](const auto& vertex) {
+                return vertex.cull_distances[distance] < 0.0;
+            }))
+            return {Status::Empty, {}};
     }
     if (corners == 2) {
         // A line is clipped as a homogeneous segment.  Reusing the polygon
@@ -698,11 +704,6 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         }
     }
     for (Word distance = 0; distance < 8; ++distance) {
-        if (cull_mask & (1u << distance) &&
-            std::ranges::all_of(std::span{cv}.first(corners), [distance](const auto& vertex) {
-                return vertex.cull_distances[distance] < 0.0;
-            }))
-            return {Status::Empty, {}};
         if (!(clip_mask & (1u << distance)))
             continue;
         const bool outside = std::ranges::any_of(
