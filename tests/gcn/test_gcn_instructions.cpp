@@ -1918,3 +1918,27 @@ TEST(NativeShaderAdmission, UnknownHardwareRegisterDoesNotAbortTranslation) {
         EXPECT_EQ(info.requires_virtual_execution, !valid);
     }
 }
+
+TEST(NativeShaderAdmission, CoarseTextureGradientSamplesUseVirtualExecution) {
+    using namespace Shader;
+    for (u32 encoding = 104; encoding <= 111; ++encoding) {
+        SCOPED_TRACE(encoding);
+        Info info{};
+        info.hw_stage = HwStage::Fragment;
+        info.sw_stage = SwStage::Fragment;
+        RuntimeInfo runtime{};
+        runtime.Initialize(HwStage::Fragment, SwStage::Fragment);
+        runtime.props.num_allocated_vgprs = 16;
+        Profile profile{};
+        Pools pools{};
+        auto* block = pools.block_pool.Create(pools.inst_pool);
+        Gcn::Translator translator(info, runtime, profile);
+        translator.EmitPrologue(block);
+        const u32 raw[] = {0xf0000100u | (encoding << 18), 0x00400800u, 0xbf810000u};
+        Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
+        Gcn::GcnDecodeContext decoder;
+        translator.TranslateInstruction(decoder.decodeInstruction(slice));
+        EXPECT_TRUE(info.translation_failed);
+        EXPECT_TRUE(info.requires_virtual_execution);
+    }
+}

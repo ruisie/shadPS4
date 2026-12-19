@@ -28,7 +28,7 @@
 | DS ordered 生成枠・返り値 | 発行元の連番、更新前の counter、最下位有効 lane、done で次 wave | 返り値と選択 lane を個別に比較。release 後の ownership を比較 |
 | 競合する返り値付き atomic | 同じ wave 内の lane 昇順、wave 間は生成順 | lane 降順、異なる wave 順 |
 | 浮動小数点の境界 | 既存 software 演算、F32 FIXUP の ISA 表、後述の SCALE 拡張 | payload・符号・丸めの切替は演算単位 |
-| Texture CD | 固定 quad lane 0 の勾配と clamp | first-active、clamp を lane ごとに適用 |
+| Texture CD | 固定 upper-left lane の勾配、shader clamp は lane ごとに適用 | first-active 勾配、quad 共通 clamp |
 | Tessellation | 既存 mesh 生成と primitive 順、patch-local FIFO14、境界で flush | reuse 無効、LRU、容量変更、trace 順 |
 | Layer / viewport | 元 primitive の provoking corner | corner 0、全 corner が等しい場合だけ |
 | Fragment | 2×2 quad、初期 EXEC は covered、WQM で valid quad へ拡張 | helper 有効範囲、centroid priority、sample-rate packing |
@@ -125,19 +125,23 @@ off-chip LDS は patch-slot × stride の checked index。dynamic SRT は guest 
 `StepImageLoad` の sampling 分岐まで保存する。CPU/Vulkan は snapshot の
 logically identical な texel と sampler を使う。D と CD で座標や dref の register
 選択を共用してよいが、LOD の決定単位は分ける。
+CD の全 compare/clamp/offset encoding は native explicit-gradient lowering と値が
+一致する根拠がないため Virtual Wave を選択する。
 
 1. quad を論理 lane `lane & ~3` でそろえ、入力の raw gradients を PC の read-set
    に保存。固定 lane 0 は quad の最初の論理 lane を選ぶ。first-active は
    `ctz(active & quad_mask)`。fixed source が未定義または valid 外なら
-   `UndefinedInput`。どちらでも quad の各 lane は自分の座標・dref を保持する。
+   `UndefinedInput`。どちらでも quad の各 lane は自分の座標・dref・trailing shader
+   LOD clamp を保持する。
 2. 候補 2D の rho は `max(length(dx*size),length(dy*size))`。
    `rho==0` は negative LOD、その他は `log2(rho)`。
    既存 virtual の入出力精度と sampler の選択を共用し、候補のために CPU/GPU で
    異なる組み込み近似を導入しない。cube は選んだ lane の face とその勾配を
    face 空間に投影して rho を計算。各 lane の face と texel address は自分の値。
    cube 角や `rho` 非有限は既存 evaluator の入力制約を満たさなければ拒否する。
-3. 候補の順序は raw LOD、shader/sampler bias、shader の上限 clamp、sampler と
-   view の range。clamp は初期候補では選択 lane、比較では各 lane の値。
+3. 候補の順序は raw LOD、shader/sampler bias、shader の LOD clamp、sampler と
+   view の range。CD の raw gradient LOD は選択 lane で quad 内共有し、trailing shader
+   clamp と compare reference は各 lane の値を使う。
    min/mag は bias と clamp の合成結果から既存の virtual 判定に渡す。
    LZ は mip 0、explicit LOD は TA 推定値を置き換える。fractional mip blend は既存
    filter evaluator。gather は整数 mip を選び、通常 sample の weighted color を合成しない。
@@ -152,6 +156,8 @@ logically identical な texel と sampler を使う。D と CD で座標や dref
    この候補で `{30,40,20,10}`。4 mip を色 10,20,30,40 にして CD の左上勾配を
    mip 0、次 lane を mip 2、左上 EXEC を無効にする。候補 fixed は他 lane に 10、
    first-active は 30。valid だが helper の左上 lane と、undefined な左上 lane を別 fixture にする。
+   左上 lane と他 lane の gradient を異ならせて共有 mip 選択を確認し、同じ quad で
+   trailing clamp が lane ごとに LOD を上げることも比較する。
 6. storage image は既存 `ImageStore2D`/`ImageAtomic2D` の raw field から
    format と byte interval を選択。dmask の対象外を保持し、atomic の read/modify/
    return を field 一つにつき一回。R32 ADD の fixture は `old=7,value=2 → return=7,

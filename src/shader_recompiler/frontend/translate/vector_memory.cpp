@@ -213,6 +213,20 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_ATOMIC_DEC:
         return IMAGE_ATOMIC(AtomicOp::Dec, inst);
 
+    // The native image lowering passes each invocation's explicit gradients
+    // through independently. IMAGE_SAMPLE_CD has quad-shared coarse LOD
+    // semantics, so keep the whole family on the virtual path until native
+    // lowering can reproduce that selection rule.
+    case Opcode::IMAGE_SAMPLE_CD:
+    case Opcode::IMAGE_SAMPLE_CD_CL:
+    case Opcode::IMAGE_SAMPLE_C_CD:
+    case Opcode::IMAGE_SAMPLE_C_CD_CL:
+    case Opcode::IMAGE_SAMPLE_CD_O:
+    case Opcode::IMAGE_SAMPLE_CD_CL_O:
+    case Opcode::IMAGE_SAMPLE_C_CD_O:
+    case Opcode::IMAGE_SAMPLE_C_CD_CL_O:
+        return LogMissingOpcode(inst);
+
     case Opcode::IMAGE_SAMPLE:
     case Opcode::IMAGE_SAMPLE_D:
     case Opcode::IMAGE_SAMPLE_D_CL:
@@ -245,14 +259,6 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_SAMPLE_C_L_O:
     case Opcode::IMAGE_SAMPLE_C_B_O:
     case Opcode::IMAGE_SAMPLE_C_B_CL_O:
-    case Opcode::IMAGE_SAMPLE_CD:
-    case Opcode::IMAGE_SAMPLE_CD_CL:
-    case Opcode::IMAGE_SAMPLE_C_CD:
-    case Opcode::IMAGE_SAMPLE_C_CD_CL:
-    case Opcode::IMAGE_SAMPLE_CD_O:
-    case Opcode::IMAGE_SAMPLE_CD_CL_O:
-    case Opcode::IMAGE_SAMPLE_C_CD_O:
-    case Opcode::IMAGE_SAMPLE_C_CD_CL_O:
         return IMAGE_SAMPLE(inst);
 
         // Image gather operations

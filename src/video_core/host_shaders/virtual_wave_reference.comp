@@ -2426,13 +2426,6 @@ bool explicit_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uint de
     lod=max(lods[0],lods[1]);
     return true;
 }
-bool quad_register_agrees(uint base, uint reg, uint first, uvec2 quad) {
-    if (!defined_mask(base, reg, quad)) return false;
-    const uint first_value = read_v(base, reg, first);
-    for (uint k = 1u; k < 4u; ++k)
-        if (read_v(base, reg, first + k) != first_value) return false;
-    return true;
-}
 bool quad_lod_q8(uint base,uint reg,uint lane,uint width,uint height,uint depth,uvec2 valid,out int lod) {
     uint first=lane&~3u;
     uvec2 mask=first<32u?uvec2(15u<<first,0u):uvec2(0u,15u<<(first-32u));
@@ -4242,11 +4235,13 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                                          : uvec2(0u, 15u << (first_lane - 32u));
             if (empty_mask(exec_mask & quad)) continue;
             if (!empty_mask(quad & ~valid)) return UNDEFINED_INPUT;
+            uvec2 selected = first_lane < 32u ? uvec2(1u << first_lane, 0u)
+                                             : uvec2(0u, 1u << (first_lane - 32u));
+            // CD shares the upper-left lane's explicit gradient tuple; the
+            // trailing shader LOD clamp remains a per-lane operand below.
             for (uint k = 0u; k < derivative_count; ++k)
-                if (!quad_register_agrees(base, derivative_reg + k, first_lane, quad))
+                if (!defined_mask(base, derivative_reg + k, selected))
                     return UNDEFINED_INPUT;
-            if (lod_clamp && !quad_register_agrees(base, coordinate_reg + coords, first_lane, quad))
-                return UNDEFINED_INPUT;
         }
     }
     uint levels = image_layout.levels;
@@ -4399,7 +4394,9 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             if(explicit_lod) {
                 if(!texture_coordinate(read_v(base,coordinate_reg+coords,lane),1u,lod))return UNDEFINED_INPUT;
             } else if(explicit_gradients) {
-                if(!explicit_lod_q8(base,derivative_reg,lane,bw,one_d?0u:bh,volume?slices:0u,lod))
+                if(!explicit_lod_q8(base,derivative_reg,
+                                    coarse_gradients?lane&~3u:lane,bw,
+                                    one_d?0u:bh,volume?slices:0u,lod))
                     return UNDEFINED_INPUT;
             } else if(needs_implicit_lod) {
                 if(!quad_lod_q8(base,coordinate_reg,lane,bw,one_d?0u:bh,volume?slices:0u,valid,lod))

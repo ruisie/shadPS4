@@ -2734,8 +2734,9 @@ private:
         for (Word k = 0; k < operands; ++k)
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
-        // CD shares the gradient-derived LOD within a quad. Equal operands
-        // make the result independent of which lane the texture unit selects.
+        // CD takes its explicit gradient tuple from the upper-left quad lane
+        // and shares the resulting gradient LOD. Coordinates and optional
+        // per-lane LOD bias/clamp operands remain lane-local.
         if (coarse_gradients) {
             for (Word first = 0; first < Width; first += 4) {
                 const Mask quad = Mask{15} << first;
@@ -2743,18 +2744,10 @@ private:
                     continue;
                 if ((wave.valid & quad) != quad)
                     return Status::UndefinedInput;
-                const auto agrees = [&](Word reg) {
-                    if ((wave.vector_defined[reg] & quad) != quad)
-                        return false;
-                    const auto& lanes = wave.vgpr[reg];
-                    return lanes[first] == lanes[first + 1] && lanes[first] == lanes[first + 2] &&
-                           lanes[first] == lanes[first + 3];
-                };
+                const Mask selected = LaneBit(first);
                 for (Word k = 0; k < derivative_count; ++k)
-                    if (!agrees(derivative_reg + k))
+                    if (!(wave.vector_defined[derivative_reg + k] & selected))
                         return Status::UndefinedInput;
-                if (lod_clamp && !agrees(coordinate_reg + coords))
-                    return Status::UndefinedInput;
             }
         }
         const auto depth_at = [&](Word level) { return layout->Slices(level); };
@@ -2944,7 +2937,8 @@ private:
                 if (explicit_lod)
                     lod = TextureCoordinate(wave.vgpr[coordinate_reg + coords][lane], 1);
                 else if (explicit_gradients)
-                    lod = ExplicitLodQ8(wave, derivative_reg, lane, base_width,
+                    lod = ExplicitLodQ8(wave, derivative_reg,
+                                        coarse_gradients ? lane & ~3u : lane, base_width,
                                         one_d ? 0u : base_height, volume ? slices : 0);
                 else if (needs_implicit_lod)
                     lod = QuadLodQ8(wave, coordinate_reg, lane, base_width,

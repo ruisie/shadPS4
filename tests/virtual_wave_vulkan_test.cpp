@@ -1783,6 +1783,90 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
         assert(R::ReadTarget(*gradient_result,4,lane,1)->values==
                (std::array<Word,4>{2,2,0,3}));
     }
+    // CD selects the upper-left lane's explicit gradient tuple and shares
+    // that gradient LOD. Other lanes may carry different explicit gradients.
+    const auto check_coarse_gradient = [&](float upper_left_gradient, float other_gradient,
+                                           const std::array<Word, 4>& expected) {
+        WorkgroupState group(4, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < sampled_user.size(); ++sgpr)
+            wave.SetScalar(sgpr, sampled_user[sgpr]);
+        for (Word lane = 0; lane < 4; ++lane) {
+            const Word gradient = std::bit_cast<Word>(lane ? other_gradient : upper_left_gradient);
+            wave.SetVector(0, lane, gradient);
+            wave.SetVector(1, lane, 0);
+            wave.SetVector(2, lane, 0);
+            wave.SetVector(3, lane, gradient);
+            wave.SetVector(4, lane, std::bit_cast<Word>(0.5f));
+            wave.SetVector(5, lane, std::bit_cast<Word>(0.5f));
+        }
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 8, 0, 0,
+             15u | 16u | ImageExplicitGradients | ImageCoarseGradients |
+                 (8u << 8)},
+            {Op::Export, 0, 15, 1, 0x0b0a0908u},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {gradient_bindings, gradient_texels});
+        assert(result);
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, gradient_texels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, gradient_texels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) == Status::Halted);
+        for (Word lane = 0; lane < 4; ++lane) {
+            const auto target = R::ReadTarget(*result, 4, lane, 0);
+            assert(target && target->values == expected);
+            for (Word component = 0; component < 4; ++component)
+                assert(wave.vgpr[8 + component][lane] == expected[component]);
+        }
+    };
+    check_coarse_gradient(0.5f, 0.125f, std::array<Word, 4>{0, one, 0, one});
+    check_coarse_gradient(0.125f, 0.5f, std::array<Word, 4>{one, 0, 0, one});
+    const std::array<Word, 4> per_lane_clamp{
+        std::bit_cast<Word>(0.f), std::bit_cast<Word>(2.f),
+        std::bit_cast<Word>(2.f), std::bit_cast<Word>(2.f)};
+    // The shared gradient LOD is 1; the trailing shader clamp independently
+    // raises the other lanes to mip 2.
+    {
+        WorkgroupState group(4, 0);
+        auto& wave = group.Waves()[0];
+        for (Word sgpr = 0; sgpr < sampled_user.size(); ++sgpr)
+            wave.SetScalar(sgpr, sampled_user[sgpr]);
+        for (Word lane = 0; lane < 4; ++lane) {
+            const Word gradient = std::bit_cast<Word>(lane ? 0.125f : 0.5f);
+            wave.SetVector(0, lane, gradient);
+            wave.SetVector(1, lane, 0);
+            wave.SetVector(2, lane, 0);
+            wave.SetVector(3, lane, gradient);
+            wave.SetVector(4, lane, std::bit_cast<Word>(0.5f));
+            wave.SetVector(5, lane, std::bit_cast<Word>(0.5f));
+            wave.SetVector(6, lane, per_lane_clamp[lane]);
+        }
+        const Instruction code[] = {
+            {Op::ImageLoad2D, 8, 0, 0,
+             15u | 16u | ImageExplicitGradients | ImageCoarseGradients |
+                 ImageShaderLodClamp | (8u << 8)},
+            {Op::Export, 0, 15, 1, 0x0b0a0908u},
+            {Op::Halt},
+        };
+        const auto result = backend.Execute(group, code, 32, {gradient_bindings, gradient_texels});
+        assert(result);
+        RawBufferView views[] = {
+            {{1, 2, 3, 4}, gradient_texels, 0, ResourceKind::ImageLow},
+            {{5, 6, 7, 8}, gradient_texels, 4, ResourceKind::ImageHigh},
+        };
+        assert(group.Run(code, 32, std::span{views}) == Status::Halted);
+        for (Word lane = 0; lane < 4; ++lane) {
+            const std::array<Word, 4> expected = lane == 0
+                                                    ? std::array<Word, 4>{0, one, 0, one}
+                                                    : std::array<Word, 4>{0, 0, one, one};
+            const auto target = R::ReadTarget(*result, 4, lane, 0);
+            assert(target && target->values == expected);
+            for (Word component = 0; component < 4; ++component)
+                assert(wave.vgpr[8 + component][lane] == expected[component]);
+        }
+    }
     const auto check_explicit_gradient = [&](std::span<const Word> data, Word kind,
                                              std::span<const Word> vaddr,
                                              std::optional<std::array<Word, 4>> expected) {

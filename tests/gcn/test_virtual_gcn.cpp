@@ -2698,6 +2698,28 @@ TEST(VirtualGcn, DecodesBinary64LdsSourceTwoMinMax) {
     }
 }
 
+TEST(VirtualGcn, DecodesCoarseTextureGradientProfile) {
+    using namespace Shader::Gcn;
+    for (u32 encoding = 104; encoding <= 111; ++encoding) {
+        SCOPED_TRACE(encoding);
+        const u32 raw[] = {0xf0000100u | (encoding << 18), 0x00400800u, 0xbf810000u};
+        GcnCodeSlice slice(raw, raw + std::size(raw));
+        GcnDecodeContext decoder;
+        std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+        ASSERT_EQ(static_cast<u32>(decoded[0].opcode), encoding);
+        const auto program = CompileVirtualProgram(decoded, 12, true);
+        ASSERT_TRUE(program);
+        ASSERT_EQ(program.code[0].op, Op::ImageLoad2D);
+        const Word options = (encoding & 1u ? ImageShaderLodClamp : 0u) |
+                             (encoding & 2u ? ImageDepthCompare : 0u) |
+                             (encoding & 4u ? ImageTexelOffset : 0u);
+        EXPECT_EQ(program.code[0].imm,
+                  15u | 16u | ImageExplicitGradients | ImageCoarseGradients | options |
+                      (8u << 8));
+        EXPECT_FALSE(CompileVirtualProgram(decoded, 12, false));
+    }
+}
+
 TEST(VirtualGcn, DecodesTrailingShaderLodClampVariants) {
     using namespace Shader::Gcn;
     struct Variant {
