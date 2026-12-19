@@ -254,6 +254,10 @@ bool lane_set(uvec2 mask, uint lane) {
 bool defined_mask(uint base, uint reg, uvec2 exec_mask) {
     return all(equal(get_mask(base + VGPR_DEFINED + reg * 2u) & exec_mask, exec_mask));
 }
+bool vcc_defined_for_lanes(uint base,uvec2 lanes) {
+    uint defined=words[base+VCC_DEFINED];
+    return ((lanes.x==0u)||(defined&1u)!=0u)&&((lanes.y==0u)||(defined&2u)!=0u);
+}
 uint read_v(uint base, uint reg, uint lane) {
     return words[base + VGPR + reg * 64u + lane];
 }
@@ -6347,7 +6351,7 @@ uint step_wave(uint w) {
                        mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u) ||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
-        if(conditional_select&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
+        if(conditional_select&&!vcc_defined_for_lanes(base,exec_mask))return UNDEFINED_INPUT;
         if(!defined_operand(base,ka,a,exec_mask)||
            (!unary&&!defined_operand(base,kb,b,exec_mask))||
            ((preserve||accumulate)&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
@@ -6394,7 +6398,9 @@ uint step_wave(uint w) {
             bool source_valid=src<64u&&lane_set(valid,src);
             bool available=source_valid&&(fetch_inactive||lane_set(exec_mask,src));
             if(!available&&!bound)continue;
-            if(conditional_select&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
+            uvec2 lane_mask=lane<32u?uvec2(1u<<lane,0u):uvec2(0u,1u<<(lane-32u));
+            if(conditional_select&&!vcc_defined_for_lanes(base,lane_mask))
+                return UNDEFINED_INPUT;
             if((available&&!lane_set(get_mask(base+VGPR_DEFINED+a*2u),src))||
                (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane)))return UNDEFINED_INPUT;
             uint x=modifier_input(available?read_v(base,a,src):0u,m0);

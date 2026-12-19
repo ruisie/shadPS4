@@ -905,6 +905,10 @@ inline bool SpecialDefined(const WaveState& s, Word operand) {
         return false;
     }
 }
+constexpr bool VccDefinedForLanes(const WaveState& s, Mask lanes) {
+    return (!(lanes & 0xffffffffu) || (s.vcc_defined & 1u)) &&
+           (!(lanes >> 32) || (s.vcc_defined & 2u));
+}
 inline Word ReadSpecial(const WaveState& s, Word operand) {
     if (operand < 4)
         return static_cast<Word>((operand < 2 ? s.vcc : s.exec) >> ((operand & 1) * 32));
@@ -2562,7 +2566,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
            (floating ? bad_float_selection : mode || mod0 || mod1 || output) ||
            (unary&&(i.b||kb!=OperandKind::Immediate||s1!=6||sy)))return Status::InvalidProgram;
         if(!active)return next();
-        if(conditional_select&&s.vcc_defined!=3)return Status::UndefinedInput;
+        if(conditional_select&&!VccDefinedForLanes(s,active))return Status::UndefinedInput;
         if(!OperandDefined(s,ka,i.a,active)||
            (!unary&&!OperandDefined(s,kb,i.b,active))||
            ((preserve || accumulate)&&!vd(i.dst,active)))return Status::UndefinedInput;
@@ -2619,7 +2623,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             const bool source_valid=source<Width&&(s.valid&LaneBit(source));
             const bool available=source_valid&&(fetch_inactive||(active&LaneBit(source)));
             if(!available&&!bound)continue;
-            if(conditional_select&&s.vcc_defined!=3)return Status::UndefinedInput;
+            if(conditional_select&&!VccDefinedForLanes(s,LaneBit(lane)))
+                return Status::UndefinedInput;
             if((available&&!vd(i.a,LaneBit(source)))||
                (!unary&&!vd(i.b,LaneBit(lane)))||
                (accumulate&&!vd(i.dst,LaneBit(lane))))return Status::UndefinedInput;
