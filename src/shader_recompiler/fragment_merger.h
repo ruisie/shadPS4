@@ -138,7 +138,7 @@ constexpr std::uint8_t ApplyStencil(StencilOp op, std::uint8_t old, const Stenci
     return static_cast<std::uint8_t>((old & ~face.write_mask) | (value & face.write_mask));
 }
 
-enum class DepthFormat : std::uint8_t { None, Unorm16, Float32 };
+enum class DepthFormat : std::uint8_t { None = 0, Unorm16 = 1, Float32 = 2, Unorm24 = 3 };
 enum class ColorFormat : std::uint8_t {
     None, Unorm8, Srgb8, Float32, Unorm16, Float16, Unorm1010102, Snorm8, Snorm16,
     Uint8, Sint8, Uint16, Sint16, Uint32, Sint32, Ufloat111110, Unorm565, Unorm5551,
@@ -483,7 +483,7 @@ constexpr bool ValidEquation(const BlendEquation& e) {
 
 inline bool ValidState(const MergerState& s) {
     if (static_cast<unsigned>(s.schedule) > static_cast<unsigned>(Schedule::EarlyTestLateCommit) ||
-        static_cast<unsigned>(s.depth_format) > static_cast<unsigned>(DepthFormat::Float32) ||
+        static_cast<unsigned>(s.depth_format) > static_cast<unsigned>(DepthFormat::Unorm24) ||
         !ValidCompare(s.depth_compare) || !ValidFace(s.front) || !ValidFace(s.back) ||
         ((s.depth_test || s.depth_write || s.depth_bounds) &&
          s.depth_format == DepthFormat::None) ||
@@ -508,16 +508,30 @@ inline Raw EncodeDepth(DepthFormat format, float v) {
     if (format == DepthFormat::Unorm16) {
         return static_cast<Raw>(std::floor(std::clamp(v, 0.f, 1.f) * 65535.f + 0.5f));
     }
+    if (format == DepthFormat::Unorm24) {
+        const double scaled = static_cast<double>(std::clamp(v, 0.f, 1.f)) * 16777215.0;
+        const double lower_value = std::floor(scaled);
+        const auto lower = static_cast<Raw>(lower_value);
+        const double fraction = scaled - lower_value;
+        return lower + static_cast<Raw>(fraction > 0.5 ||
+                                        (fraction == 0.5 && (lower & 1u) != 0));
+    }
     return std::bit_cast<Raw>(v);
 }
 
 inline float DecodeDepth(DepthFormat format, Raw v) {
-    return format == DepthFormat::Unorm16 ? static_cast<float>(v) / 65535.f
-                                          : std::bit_cast<float>(v);
+    if (format == DepthFormat::Unorm16)
+        return static_cast<float>(v) / 65535.f;
+    if (format == DepthFormat::Unorm24)
+        return static_cast<float>(v) / 16777215.f;
+    return std::bit_cast<float>(v);
 }
 
 inline bool ValidSample(const MergerState& s, const SampleState& sample) {
     if (s.depth_format == DepthFormat::Unorm16 && sample.depth > 65535) {
+        return false;
+    }
+    if (s.depth_format == DepthFormat::Unorm24 && sample.depth > 0xffffffu) {
         return false;
     }
     if (s.depth_format == DepthFormat::Float32 &&

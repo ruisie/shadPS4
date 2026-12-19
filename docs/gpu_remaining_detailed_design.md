@@ -368,7 +368,7 @@ copy. [AMD CIK 3D register reference](https://www.amd.com/content/dam/amd/en/doc
 `SHADPS4_EXPERIMENTAL_VIRTUAL_GRAPHICS=1` opts into bounded triangle draw replay. It executes the
 admitted shader stages and late merger on Vulkan compute, with CPU primitive assembly, clipping
 and raster coverage. The adapter accepts 16- and 32-bit index streams, the eligible multisample
-color and D16/D32 depth/stencil profiles, and single-sample color and depth/stencil attachments. It
+color and D16/D24S8/D32 depth/stencil profiles, and single-sample color and depth/stencil attachments. It
 snapshots attachment contents before execution and uploads results after every private stage
 succeeds. Rejected draws use the native path. PS4
 topology and performance still require hardware comparisons.
@@ -387,24 +387,28 @@ For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the 
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
 unchanged samples. Validate backing usage, the writable depth view, the pipeline and descriptor
 before merging. After merging, reject changed depth values other than positive zero or normal
-numbers in [0, 1] before recording any color or depth updates. Combined D32S8 is admitted by the same resident-image contract. Sample the depth and stencil
+numbers in [0, 1] before recording any color or depth updates. Combined D24S8 and D32S8 are admitted by the same resident-image contract. Sample the depth and stencil
 aspects separately (the stencil fetch is unsigned integer), retain one U32 per sample for each
 aspect, and reject unsupported sample counts or usages before issuing guest writes. A stencil
 writeback uses old XOR new as the per-sample change mask. For each changed bit, a sample-rate
 fullscreen pass discards samples without that bit and applies INVERT with a one-bit dynamic
 stencil write mask. This takes at most eight passes, does not require shader stencil export, and
 preserves untouched samples. Depth-only and stencil-only rendering bind their respective aspect
-and load existing contents. Combined D32S8 depth writes use the actual attachment format.
-The implementation and differential tests are present; compilation, Vulkan validation, actual
-renderer capture replay, and performance are not yet verified on these revisions. D16 and
-D16S8 use a separate UNORM16 depth sample variant: reconstruct the integer with rounded
-normalized value times 65535, retain the raw 16-bit value in a U32 staging slot, validate its
-range, and write it as value divided by 65535. The same stencil bit-mask writeback applies to
+and load existing contents. Combined D24S8 and D32S8 depth writes use the actual attachment format.
+The D16/D32 implementation and prior differential tests are present; this D24S8 addition has no
+new differential test. Compilation, Vulkan validation, actual renderer capture replay, and
+performance are not verified. D16/D16S8 use
+a separate UNORM16 depth sample variant. D24S8 uses a separate UNORM24 variant: quantize with
+round-to-nearest-even at `0xffffff`, retain the raw value in a U32 staging slot, validate its
+range, and write it as value divided by `0xffffff`. D16 reconstructs the integer with rounded
+normalized value times 65535 and writes it as value divided by 65535. The same stencil bit-mask writeback applies to
 D16S8 where the format and sample count are supported. The D16 differential test enumerates all
 65536 stored values at 4x MSAA and checks a selective update; the combined-format test checks
 preservation of the other aspect. The arithmetic roundtrip and stencil XOR identity passed
 independent CPU calculations, but Vulkan execution and the guest quantization rule are still
-unverified. Compression, HTILE, unequal sample counts and unverified guest behavior remain
+unverified. D24 multisample reads convert depth to float before reconstruction, so exact recovery
+of every 24-bit stored value is not established; untouched-sample preservation may lose low bits.
+Compression, HTILE, unequal sample counts and unverified guest behavior remain
 outside admission.
 [Vulkan SampleId](https://docs.vulkan.org/refpages/latest/refpages/source/SampleId.html)
 

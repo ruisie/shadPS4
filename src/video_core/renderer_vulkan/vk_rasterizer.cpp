@@ -2875,6 +2875,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             merge.depth_format = F::DepthFormat::Float32;
             bytes_per_pixel = 4;
             break;
+        case vk::Format::eD24UnormS8Uint:
+            merge.depth_format = F::DepthFormat::Unorm24;
+            bytes_per_pixel = 4;
+            break;
         default:
             return false;
         }
@@ -5296,6 +5300,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             const bool depth = plane.aspect == vk::ImageAspectFlagBits::eDepth;
             const bool stencil = plane.aspect == vk::ImageAspectFlagBits::eStencil;
             const bool depth16 = depth && merge.depth_format == F::DepthFormat::Unorm16;
+            const bool depth24 = depth && merge.depth_format == F::DepthFormat::Unorm24;
             const auto sample_view_format = depth || stencil ? plane.expected.pixel_format
                                                              : plane.sample_view_format;
             const vk::ImageViewUsageCreateInfo usage{.usage =
@@ -5318,7 +5323,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 module = VIRTUAL_STENCIL_SAMPLES_COMP;
             } else if (depth) {
                 module = depth16 ? std::span<const u32>{VIRTUAL_DEPTH16_SAMPLES_COMP}
-                                 : std::span<const u32>{VIRTUAL_DEPTH_SAMPLES_COMP};
+                         : depth24 ? std::span<const u32>{VIRTUAL_DEPTH24_SAMPLES_COMP}
+                                   : std::span<const u32>{VIRTUAL_DEPTH_SAMPLES_COMP};
             } else {
                 switch (sample_view_format) {
                 case vk::Format::eR16G16B16A16Uint:
@@ -5352,6 +5358,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 auto& writeback = stencil ? stencil_writeback : depth_writeback;
                 const auto write_module = stencil ? std::span<const u32>{VIRTUAL_STENCIL_WRITE_FRAG}
                                           : depth16 ? std::span<const u32>{VIRTUAL_DEPTH16_WRITE_FRAG}
+                                          : depth24 ? std::span<const u32>{VIRTUAL_DEPTH24_WRITE_FRAG}
                                                     : std::span<const u32>{VIRTUAL_DEPTH_WRITE_FRAG};
                 const vk::ImageViewUsageCreateInfo depth_usage{
                     .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment};
@@ -5559,7 +5566,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 u32 previous;
                 std::memcpy(&previous, dst, sizeof(previous));
                 const auto depth = VirtualDepthWriteback::EncodeSample(
-                    previous, sample.depth, merge.depth_format == F::DepthFormat::Unorm16);
+                    previous, sample.depth, merge.depth_format == F::DepthFormat::Unorm16,
+                    merge.depth_format == F::DepthFormat::Unorm24);
                 if (!depth)
                     return false;
                 changed_ms_depth |= *depth != VirtualDepthWriteback::PreserveSample;

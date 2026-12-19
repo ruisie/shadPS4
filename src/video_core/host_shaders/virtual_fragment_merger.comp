@@ -66,10 +66,14 @@ uint stencil_op(uint op, uint old, uint test_ref, uint op_ref, uint mask) {
     return ((old & ~mask) | (value & mask)) & 255u;
 }
 uint encode_depth(uint format, float z) {
-    return format == 1u ? uint(floor(clamp(z, 0.0, 1.0) * 65535.0 + 0.5)) : floatBitsToUint(z);
+    if (format == 1u) return uint(floor(clamp(z, 0.0, 1.0) * 65535.0 + 0.5));
+    if (format == 3u) return uint(roundEven(clamp(z, 0.0, 1.0) * 16777215.0));
+    return floatBitsToUint(z);
 }
 float decode_depth(uint format, uint z) {
-    return format == 1u ? float(z) / 65535.0 : uintBitsToFloat(z);
+    if (format == 1u) return float(z) / 65535.0;
+    if (format == 3u) return float(z) / 16777215.0;
+    return uintBitsToFloat(z);
 }
 uint component_mask(uint format, uint c) {
     if (format == 3u || format == 13u || format == 14u) return 0xffffffffu;

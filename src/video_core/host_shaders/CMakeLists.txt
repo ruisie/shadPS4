@@ -59,9 +59,11 @@ add_host_shader(virtual_color_samples.comp virtual_color16_samples_comp RAW_COLO
 add_host_shader(virtual_color_samples.comp virtual_color32_samples_comp RAW_COLOR_BITS=32)
 add_host_shader(virtual_depth_samples.comp virtual_depth_samples_comp)
 add_host_shader(virtual_depth_samples.comp virtual_depth16_samples_comp DEPTH_UNORM16=1)
+add_host_shader(virtual_depth_samples.comp virtual_depth24_samples_comp DEPTH_UNORM24=1)
 add_host_shader(virtual_depth_samples.comp virtual_stencil_samples_comp STENCIL_SAMPLES=1)
 add_host_shader(virtual_depth_write.frag virtual_depth_write_frag)
 add_host_shader(virtual_depth_write.frag virtual_depth16_write_frag DEPTH_UNORM16=1)
+add_host_shader(virtual_depth_write.frag virtual_depth24_write_frag DEPTH_UNORM24=1)
 add_host_shader(virtual_depth_write.frag virtual_stencil_write_frag STENCIL_WRITEBACK=1)
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)

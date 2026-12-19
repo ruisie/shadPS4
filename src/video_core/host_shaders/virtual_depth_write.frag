@@ -36,6 +36,8 @@ void main() {
         discard;
 #ifdef DEPTH_UNORM16
     gl_FragDepth = float(depth) / 65535.0;
+#elif defined(DEPTH_UNORM24)
+    gl_FragDepth = float(depth) / 16777215.0;
 #else
     gl_FragDepth = uintBitsToFloat(depth);
 #endif

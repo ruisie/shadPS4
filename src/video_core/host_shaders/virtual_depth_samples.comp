@@ -41,6 +41,9 @@ void main() {
 #ifdef DEPTH_UNORM16
         values[linear * params.samples + sample_index] =
             uint(round(clamp(value, 0.0, 1.0) * 65535.0));
+#elif defined(DEPTH_UNORM24)
+        values[linear * params.samples + sample_index] =
+            uint(roundEven(clamp(value, 0.0, 1.0) * 16777215.0));
 #else
         values[linear * params.samples + sample_index] = floatBitsToUint(value);
 #endif
