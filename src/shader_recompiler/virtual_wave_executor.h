@@ -1307,7 +1307,8 @@ struct Instruction {
 };
 
 constexpr bool IsDppCompare(const Instruction& inst) {
-    return (inst.op == Op::FloatCompare || inst.op == Op::VectorCompare) &&
+    return (inst.op == Op::FloatCompare || inst.op == Op::VectorCompare ||
+            inst.op == Op::FloatClass) &&
            ((inst.imm >> 32) & DppCompareFlag);
 }
 
@@ -2311,12 +2312,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 (floating ? 65536u : 4096u) ||
             (i.op == Op::FloatAlu &&
              !Float32::ValidModifiers(static_cast<Float32::Function>(i.imm & 255u), selectors)) ||
-            (dpp_compare && (fp16_compare || (dpp_compare16 && fp_compare) || i.dst != 0 ||
+            (dpp_compare && ((fp16_compare && !dpp_compare16) ||
+                             (dpp_compare16 && fp_compare && !fp16_compare) || i.dst != 0 ||
                              !ValidDppControl(dpp_control) ||
                              ka != OperandKind::Vector || kb != OperandKind::Vector ||
                              (selectors & ~dpp_compare_selectors) != 0u ||
-                             (dpp_compare16 ? compare_modifiers != 0u
-                                            : compare_modifiers > (fp_compare ? 15u : 0u)) ||
+                             (dpp_compare16 && !fp_compare ? compare_modifiers != 0u
+                                                           : compare_modifiers >
+                                                                 (fp_compare ? 15u : 0u)) ||
                              (!dpp_compare16 &&
                               (selectors & (DppCompare16Src0High | DppCompare16Src1High)) != 0u))) ||
             (sdwa_compare && (invalid_selectors ||
@@ -2420,7 +2423,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             const Word mode = (i.imm >> 12) & 15u;
             const auto input = [&](Word bits, Word modifier, Word high_flag) {
                 if (fp16_compare) {
-                    const Word shift = (selectors & high_flag) ? 16u : 0u;
+                    const bool high = dpp_compare && dpp_compare16
+                        ? (selectors & (high_flag == Float16CompareSrc0High
+                                             ? DppCompare16Src0High
+                                             : DppCompare16Src1High)) != 0
+                        : (selectors & high_flag) != 0;
+                    const Word shift = high ? 16u : 0u;
                     return ModifierInput(
                         Float16::ToFloatBits(Float16::Flush((bits >> shift) & 65535u, mode & 4u)),
                         modifier);
@@ -2804,18 +2812,42 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         return next();
     }
     case Op::FloatClass: {
-        const bool wide=(i.imm&1u)!=0,update=(i.imm&2u)!=0,av=(i.imm&4u)!=0;
-        const auto ka=static_cast<OperandKind>((i.imm>>2)&3u),
-                   kb=static_cast<OperandKind>((i.imm>>4)&3u);
-        if(i.dst||i.imm>=64u||(wide&&(i.imm&8u))||
+        const Word control=static_cast<Word>(i.imm),selectors=static_cast<Word>(i.imm>>32);
+        const bool wide=(control&1u)!=0,update=(control&2u)!=0,av=(control&4u)!=0;
+        const auto ka=static_cast<OperandKind>((control>>2)&3u),
+                   kb=static_cast<OperandKind>((control>>4)&3u);
+        const bool dpp=(selectors&DppCompareFlag)!=0;
+        const Word dpp_control=selectors&DppCompareControlMask;
+        const bool fetch_inactive=(selectors&DppCompareFetchInactive)!=0;
+        const Word valid_dpp_selectors=DppCompareFlag|DppCompareControlMask|
+                                       DppCompareFetchInactive;
+        if(i.dst||control>=64u||(!dpp&&selectors!=0u)||
+           (dpp&&((selectors&~valid_dpp_selectors)!=0u||!ValidDppControl(dpp_control)||
+                  (wide&&!av)||(!wide&&ka!=OperandKind::Vector)||
+                  kb!=OperandKind::Vector))||
+           (wide&&(control&8u))||
            (wide?!WideOperandValid(i.a,av,false):!OperandValid(ka,i.a))||
            !OperandValid(kb,i.b))return Status::InvalidProgram;
-        if(active&&((wide?!WideOperandDefined(s,i.a,av,active):!OperandDefined(s,ka,i.a,active))||
+        if(active&&((!dpp&&(wide?!WideOperandDefined(s,i.a,av,active):
+                                    !OperandDefined(s,ka,i.a,active)))||
                     !OperandDefined(s,kb,i.b,active)))return Status::UndefinedInput;
         Mask predicate=0;
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
-            const Mask x=wide?ReadWideOperand(s,i.a,av,lane):
-                              Mask{ReadOperand(s,ka,i.a,lane)};
+            Mask x=wide?ReadWideOperand(s,i.a,av,lane):Mask{ReadOperand(s,ka,i.a,lane)};
+            if(dpp){
+                const Word source=DppSource(dpp_control,lane);
+                if(source>=Width||!(s.valid&LaneBit(source))||
+                   (!fetch_inactive&&!(active&LaneBit(source))))x=0;
+                else if(wide){
+                    if(!WideOperandDefined(s,i.a,av,LaneBit(source)))
+                        return Status::UndefinedInput;
+                    x=ReadWideOperand(s,i.a,av,source);
+                }else{
+                    if(!OperandDefined(s,OperandKind::Vector,i.a,LaneBit(source)))
+                        return Status::UndefinedInput;
+                    x=s.vgpr[i.a][source];
+                }
+            }
             const unsigned frac_bits=wide?52u:23u;
             const Mask exp_mask=wide?0x7ffu:0xffu;
             const bool neg=(x>>(wide?63u:31u))!=0;

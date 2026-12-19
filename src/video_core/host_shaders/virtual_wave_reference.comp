@@ -2977,9 +2977,11 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
                                     (15u << DPP_COMPARE_MODIFIERS_SHIFT) |
                                     DPP_COMPARE_FETCH_INACTIVE | DPP_COMPARE_16 |
                                     DPP_COMPARE_16_SRC0_HIGH | DPP_COMPARE_16_SRC1_HIGH)) != 0u ||
-                         (dpp_compare16 && fp_compare) ||
-                         (dpp_compare16 ? compare_modifiers != 0u
-                                        : compare_modifiers > (fp_compare ? 15u : 0u)) ||
+                         (fp16_compare && !dpp_compare16) ||
+                         (dpp_compare16 && fp_compare && !fp16_compare) ||
+                         (dpp_compare16 && !fp_compare ? compare_modifiers != 0u
+                                                       : compare_modifiers >
+                                                             (fp_compare ? 15u : 0u)) ||
                          (!dpp_compare16 &&
                           (imm.y & (DPP_COMPARE_16_SRC0_HIGH | DPP_COMPARE_16_SRC1_HIGH)) != 0u))) ||
         (sdwa_compare && (invalid_selectors ||
@@ -3033,12 +3035,16 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
             }
             uint y = read_operand(base, kb, b, lane, mask);
             if (fp16_compare) {
-                uint shift_x = (imm.y & FLOAT16_COMPARE_SRC0_HIGH) != 0u ? 16u : 0u;
-                uint shift_y = (imm.y & FLOAT16_COMPARE_SRC1_HIGH) != 0u ? 16u : 0u;
+                uint shift_x = dpp_compare && dpp_compare16
+                    ? ((imm.y & DPP_COMPARE_16_SRC0_HIGH) != 0u ? 16u : 0u)
+                    : ((imm.y & FLOAT16_COMPARE_SRC0_HIGH) != 0u ? 16u : 0u);
+                uint shift_y = dpp_compare && dpp_compare16
+                    ? ((imm.y & DPP_COMPARE_16_SRC1_HIGH) != 0u ? 16u : 0u)
+                    : ((imm.y & FLOAT16_COMPARE_SRC1_HIGH) != 0u ? 16u : 0u);
                 x = fp16_to_fp32(fp16_flush((x >> shift_x) & 65535u, (mode & 4u) != 0u));
                 y = fp16_to_fp32(fp16_flush((y >> shift_y) & 65535u, (mode & 4u) != 0u));
-                x = modifier_input(x, imm.y & 3u);
-                y = modifier_input(y, (imm.y >> 2u) & 3u);
+                x = modifier_input(x, compare_modifiers & 3u);
+                y = modifier_input(y, (compare_modifiers >> 2u) & 3u);
             } else {
                 x = fp_flush(modifier_input(x, compare_modifiers & 3u), mode);
                 y = fp_flush(modifier_input(y, (compare_modifiers >> 2u) & 3u), mode);
@@ -6522,15 +6528,38 @@ uint step_wave(uint w) {
     case FLOAT_CLASS: {
         bool wide=(imm.x&1u)!=0u,update=(imm.x&2u)!=0u,av=(imm.x&4u)!=0u;
         uint ka=(imm.x>>2u)&3u,kb=(imm.x>>4u)&3u;
-        if(dst!=0u||imm.y!=0u||imm.x>=64u||(wide&&(imm.x&8u)!=0u)||
-           (wide?(a>=256u||!wide_valid(a,av)):!valid_operand(ka,a,true))||
+        bool dpp=(imm.y&DPP_COMPARE)!=0u;
+        uint dpp_control=imm.y&DPP_COMPARE_CONTROL_MASK;
+        bool fetch_inactive=(imm.y&DPP_COMPARE_FETCH_INACTIVE)!=0u;
+        uint valid_dpp_selectors=DPP_COMPARE|DPP_COMPARE_CONTROL_MASK|DPP_COMPARE_FETCH_INACTIVE;
+        if(dst!=0u||imm.x>=64u||(!dpp&&imm.y!=0u)||
+           (dpp&&((imm.y&~valid_dpp_selectors)!=0u||!valid_dpp(dpp_control)||
+                  (wide&&!av)||(!wide&&ka!=2u)||kb!=2u))||(wide&&(imm.x&8u)!=0u)||
+           (wide?!wide_valid(a,av):(a>=256u||!valid_operand(ka,a,true)))||
            !valid_operand(kb,b,true))return INVALID;
         if(!empty_mask(exec_mask)&&
-           ((wide?!wide_defined(base,a,av,exec_mask):!defined_operand(base,ka,a,exec_mask))||
+           ((!dpp&&(wide?!wide_defined(base,a,av,exec_mask):
+                              !defined_operand(base,ka,a,exec_mask)))||
             !defined_operand(base,kb,b,exec_mask)))return UNDEFINED_INPUT;
         uvec2 predicate=uvec2(0u);
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             uvec2 x=wide?wide_read(base,a,av,lane):uvec2(0u,read_operand(base,ka,a,lane,exec_mask));
+            if(dpp){
+                uint source=dpp_source(dpp_control,lane);
+                if(source>=64u||!lane_set(valid,source)||
+                   (!fetch_inactive&&!lane_set(exec_mask,source)))x=uvec2(0u);
+                else if(wide){
+                    uvec2 source_lane=source<32u?uvec2(1u<<source,0u):
+                                                   uvec2(0u,1u<<(source-32u));
+                    if(!wide_defined(base,a,av,source_lane))
+                        return UNDEFINED_INPUT;
+                    x=wide_read(base,a,av,source);
+                }else{
+                    if(!lane_set(get_mask(base+VGPR_DEFINED+a*2u),source))
+                        return UNDEFINED_INPUT;
+                    x=uvec2(0u,read_v(base,a,source));
+                }
+            }
             uint frac_bits=wide?20u:23u,exp_mask=wide?0x7ffu:0xffu;
             bool neg=(x.y>>31u)!=0u;
             uint exp=(x.y>>frac_bits)&exp_mask,frac=x.y&((1u<<frac_bits)-1u);
