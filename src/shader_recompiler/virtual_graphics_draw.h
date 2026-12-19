@@ -1716,6 +1716,44 @@ struct ReadOnlyBufferSet {
         return replay.Valid();
     }
 
+    // Move the ordinary GDS payload out of a synchronized stage's resource
+    // table. DrawSynchronizedBatch supplies its dispatch-local ownership
+    // planes and can pair them with the GWS ledger; the original snapshot
+    // still owns the eventual guest writeback.
+    bool ForSynchronizedGdsReplay(std::vector<Gpu::RawBinding>& replay_bindings,
+                                  std::vector<Word>& replay_storage, std::vector<Word>& gds,
+                                  ReadOnlyBufferSet& replay) const {
+        using Kind = Virtual::ResourceKind;
+        if (!Valid() || std::ranges::count_if(bindings, [](const auto& binding) {
+                return Virtual::IsGdsSnapshot(binding.kind);
+            }) != 1)
+            return false;
+        const auto found = std::ranges::find_if(bindings, [](const auto& binding) {
+            return Virtual::IsGdsSnapshot(binding.kind);
+        });
+        if ((found->kind != Kind::GdsSnapshot && found->kind != Kind::GdsAtomicSnapshot &&
+             found->kind != Kind::GdsDrawSnapshot) ||
+            (found->kind == Kind::GdsSnapshot && found->draw_write) ||
+            (found->kind != Kind::GdsSnapshot && !found->draw_write))
+            return false;
+        const Word words = StorageWords(*found);
+        if (!found->count || found->first > storage.size() ||
+            words > storage.size() - found->first)
+            return false;
+        gds.assign(storage.begin() + found->first,
+                   storage.begin() + found->first + found->count);
+        replay_bindings.assign(bindings.begin(), bindings.end());
+        replay_bindings.erase(replay_bindings.begin() + (found - bindings.begin()));
+        if (replay_bindings.empty()) {
+            replay_storage.clear();
+            replay = {};
+            return true;
+        }
+        replay_storage.assign(storage.begin(), storage.end());
+        replay = {replay_bindings, replay_storage, resource_updates, {}, nullptr, nullptr, nullptr};
+        return replay.Valid();
+    }
+
     bool PublishScratch(std::span<const Word> scratch) const {
         if (!Valid() || scratch.size() < storage.size())
             return false;
