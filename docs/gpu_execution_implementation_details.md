@@ -144,12 +144,13 @@ Device + AcquireRelease | CrossWorkgroupMemory にし、load/store は前後の 
 CPU/system visibility、packed image と status ABI は virtual 経路に残す。sampled image の
 GLC、未知の alias、画像形式変換の可視性はこの限定 admission の対象外である。
 
-`S_WAITCNT 0` は native でも device memory barrier として受理する。SSA の値依存が
-ロード結果の完了を表し、barrier が先行する storage effect の順序を保持する範囲に
-限定する。PS4 の pre-GFX9 immediate `0x0f7f` は `vmcnt(15) & expcnt(7) & lgkmcnt(15)`
-で待ちを発生させないため native/virtual とも no-op 化する。部分閾値は個別の完了状態を
-要求するので引き続き virtual compiler で拒否する。no-wait 値を GDS drain の証明には
-使わず、`lgkmcnt(0)` を含む既存の predecessor 分析を維持する。
+`S_WAITCNT` は native でも device memory barrier として受理する。native shader は guest の
+VM/EXP/LGKM queue depth を保持しないため、0 以外の valid threshold も全 device-memory
+effect を待つ保守的な候補にする。virtual executor は各命令を PC 更新前に同期完了する。
+PS4 の pre-GFX9 immediate `0x0f7f` は `vmcnt(15) & expcnt(7) & lgkmcnt(15)` で待ちを
+発生させないため native/virtual とも no-op 化し、reserved bits は拒否する。全 queue の
+drain は guest より強くなり racy access の観測順を変える可能性がある。no-wait 値を GDS
+drain の証明には使わず、`lgkmcnt(0)` を含む既存の predecessor 分析を維持する。
 
 **S_SLEEP/S_SETPRIO。** 仮想経路では wave ごとに sleep tick と優先度を保存し、
 `S_SLEEP` は `64 * SIMM16[2:0]` の論理 tick、`S_SETPRIO` は `SIMM16[1:0]` の

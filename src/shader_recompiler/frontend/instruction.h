@@ -414,8 +414,13 @@ struct GcnInst {
 // bits must remain zero for this admitted form.
 inline constexpr u16 GcnWaitcntNoWait = 0x0F7F;
 
-inline constexpr bool IsGcnWaitcntNoWait(const GcnInst& inst) {
+inline constexpr bool IsGcnWaitcntEncodingValid(const GcnInst& inst) {
     return inst.opcode == Opcode::S_WAITCNT && inst.encoding == InstEncoding::SOPP &&
+           !(static_cast<u16>(inst.control.sopp.simm) & ~GcnWaitcntNoWait);
+}
+
+inline constexpr bool IsGcnWaitcntNoWait(const GcnInst& inst) {
+    return IsGcnWaitcntEncodingValid(inst) &&
            static_cast<u16>(inst.control.sopp.simm) == GcnWaitcntNoWait;
 }
 
