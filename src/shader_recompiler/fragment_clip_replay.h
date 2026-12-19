@@ -638,10 +638,11 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         }
         const auto& p = cv[i].position;
         if (p[3] <= 0.0)
-            return {Status::UnverifiedTopology, {}};
+            return corners == 1 ? ClipResult{Status::Empty, {}}
+                                : ClipResult{Status::UnverifiedTopology, {}};
         for (Word plane = 0; plane < 6; ++plane)
             if (corners == 1 && PlaneDistance(cv[i], plane, options.depth) < 0)
-                return {Status::UnverifiedTopology, {}};
+                return {Status::Empty, {}};
         for (Word plane = 0; plane < 6; ++plane)
             if (corners == 1 && (options.user_clip_mask & (1u << plane)) &&
                 cv[i].user_clip_distances[plane] < 0)
@@ -656,7 +657,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
             return {Status::InvalidInput, {}};
         projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
-        if (!centered(projected[i].position, x, y))
+        if (corners == 2 && !centered(projected[i].position, x, y))
             return {Status::UnverifiedTopology, {}};
     }
     if (corners == 2) {

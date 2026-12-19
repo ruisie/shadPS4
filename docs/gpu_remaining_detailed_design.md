@@ -455,10 +455,11 @@ Do not enable a measured profile in the renderer until the register key and mask
 The input planner supports point lists, line lists and line strips, including index reuse,
 restart and provoking vertex selection. The experimental direct VS renderer admits a restricted
 single-sample profile: point sizes use the `PA_SU_POINT_SIZE` minimum/maximum fields in candidate
-eighth-pixel units, line width 1, pixel-centered input endpoints, and no unsupported line
-control/stipple. Shader point size is clamped to the decoded range before coverage and sprite
+eighth-pixel units, line width 1, subpixel point centers, pixel-centered line endpoints, and no
+unsupported line control/stipple. Shader point size is clamped to the decoded range before coverage and sprite
 coordinates are built. Point-sprite components use the selected S/T/constant mapping and the
-configured top orientation. Homogeneous clipping may move line endpoints to subpixel positions.
+configured top orientation. Points outside the homogeneous frustum or enabled user clip planes
+are discarded. Homogeneous clipping may move line endpoints to subpixel positions.
 Axis-aligned lines keep the half-open rectangle rule.
 Diagonal lines test each sample against the transformed diamond with fixed-point rational interval
 comparisons; a strict interior intersection counts, and the last-pixel bit selects a terminal-only
