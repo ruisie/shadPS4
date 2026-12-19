@@ -525,6 +525,12 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_MUL_HI_U32_U24:return F::MulHigh24U;
     case Opcode::V_MUL_HI_I32_I24:return F::MulHigh24S;
     case Opcode::V_CNDMASK_B32:return F::ConditionalSelect;
+    case Opcode::V_ADD_F16:return F::HalfAdd;
+    case Opcode::V_SUB_F16:return F::HalfSub;
+    case Opcode::V_SUBREV_F16:return F::HalfSubRev;
+    case Opcode::V_MUL_F16:return F::HalfMul;
+    case Opcode::V_MIN_F16:return F::HalfMin;
+    case Opcode::V_MAX_F16:return F::HalfMax;
     default:return std::nullopt;
     }
 }
@@ -792,7 +798,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 continue;
             }
             const auto fn=DecodeModifierFunction(inst.opcode);
-            if(!fn||
+            if(!fn||ModifierHalfArithmetic(*fn)||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
             const bool unary=ModifierUnary(*fn);
@@ -845,19 +851,25 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         if(a.dpp){
             const auto fn=DecodeModifierFunction(inst.opcode);
             const auto& dp=*a.dpp;
+            const bool half_arithmetic=fn&&ModifierHalfArithmetic(*fn);
             if(!fn||!Vector(dst)||!ValidDppControl(dp.raw_control)||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
-            const bool floating=ModifierFloat(*fn) || *fn == ModifierFunction::MultiplyAccumulate;
-            if(floating&&(!fp32_mode||*fp32_mode>15))return bad();
+            const bool floating=ModifierFloat(*fn) || half_arithmetic ||
+                                *fn == ModifierFunction::MultiplyAccumulate;
+            const auto arithmetic_mode=half_arithmetic?fp64_mode:fp32_mode;
+            if(floating&&(!arithmetic_mode||*arithmetic_mode>15))return bad();
             auto x=a,y=b;x.dpp.reset();
+            if(half_arithmetic&&(!Plain(dst)||x.op_sel.op_sel||x.op_sel.op_sel_hi||
+                                 y.op_sel.op_sel||y.op_sel.op_sel_hi))return bad();
             const Word m0 = TakeFloatSignModifier(x),
                        m1 = ModifierUnary(*fn) ? 0 : TakeFloatSignModifier(y);
+            if(half_arithmetic&&(!Plain(x)||!Plain(y)))return bad();
             if(!Vector(x)||(!ModifierUnary(*fn)&&!Vector(y))||(!floating&&(m0||m1)))return bad();
             op={Op::DppAlu,dst.code,x.code,ModifierUnary(*fn)?0u:y.code,
                 Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|
                 (Mask{dp.bank_mask}<<14)|(Mask{static_cast<Word>(*fn)&31u}<<18)|
-                (Mask{floating?*fp32_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)|
+                (Mask{floating?*arithmetic_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)|
                 (Mask{dp.fetch_inactive}<<31)|(Mask{static_cast<Word>(*fn)>>5}<<32)};
             result.code.push_back(op);
             continue;

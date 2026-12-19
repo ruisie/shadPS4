@@ -1028,14 +1028,30 @@ enum class ModifierFunction : Word {
     SignedToF32, UnsignedToF32,
     HalfToF32, F32ToHalf,
     MulHigh24U, MulHigh24S, ConditionalSelect,
+    HalfAdd, HalfSub, HalfSubRev, HalfMul, HalfMin, HalfMax,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
-static_assert(static_cast<Word>(ModifierFunction::ConditionalSelect) < 64);
+static_assert(static_cast<Word>(ModifierFunction::HalfMax) < 64);
 constexpr bool ModifierIntToFloat(ModifierFunction f) {
     return f == ModifierFunction::SignedToF32 || f == ModifierFunction::UnsignedToF32;
 }
 constexpr bool ModifierHalfConversion(ModifierFunction f) {
     return f == ModifierFunction::HalfToF32 || f == ModifierFunction::F32ToHalf;
+}
+constexpr bool ModifierHalfArithmetic(ModifierFunction f) {
+    return f >= ModifierFunction::HalfAdd && f <= ModifierFunction::HalfMax;
+}
+constexpr Float16::Function ModifierHalfFunction(ModifierFunction f) {
+    using F = ModifierFunction;
+    switch (f) {
+    case F::HalfAdd: return Float16::Function::Add;
+    case F::HalfSub: return Float16::Function::Sub;
+    case F::HalfSubRev: return Float16::Function::SubReverse;
+    case F::HalfMul: return Float16::Function::Mul;
+    case F::HalfMin: return Float16::Function::Min;
+    case F::HalfMax: return Float16::Function::Max;
+    default: return Float16::Function::Add;
+    }
 }
 constexpr bool ValidSdwaFloatSelection(ModifierFunction f, Word src, Word dst) {
     if (f == ModifierFunction::HalfToF32)
@@ -1055,7 +1071,7 @@ constexpr bool ModifierFloat(ModifierFunction f) {
            ModifierIntToFloat(f) || ModifierHalfConversion(f);
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::ConditionalSelect;
+    return f <= ModifierFunction::HalfMax;
 }
 constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
     using F = ModifierFunction;
@@ -1122,8 +1138,9 @@ inline Mask ApplyInstructionFloatMode(Op op, Mask imm, Word override_bits) {
     case Op::DppAlu: {
         const auto fn = static_cast<ModifierFunction>(((imm >> 18u) & 31u) |
                                                        (((imm >> 32u) & 1u) << 5u));
-        return (ModifierFloat(fn) || fn == ModifierFunction::MultiplyAccumulate)
-                   ? patch(imm, 23u, false)
+        return (ModifierFloat(fn) || ModifierHalfArithmetic(fn) ||
+                fn == ModifierFunction::MultiplyAccumulate)
+                   ? patch(imm, 23u, ModifierHalfArithmetic(fn))
                    : imm;
     }
     default:
@@ -1195,6 +1212,13 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
     case F::MulHigh24U:return EvalAlu(AluFunction::MulHigh24U,x,y,false,true).value;
     case F::MulHigh24S:return EvalAlu(AluFunction::MulHigh24S,x,y,false,true).value;
     case F::ConditionalSelect:return condition?y:x;
+    case F::HalfAdd:
+    case F::HalfSub:
+    case F::HalfSubRev:
+    case F::HalfMul:
+    case F::HalfMin:
+    case F::HalfMax:
+        return Float16::Evaluate(ModifierHalfFunction(f),x,y,mode);
     case F::FindLow:
         return x ? std::countr_zero(x) : ~0u;
     case F::FindHighU:
@@ -1229,6 +1253,14 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
 inline Word ModifierInput(Word bits,Word mod) {
     if(mod&1u)bits&=0x7fffffffu;
     if(mod&2u)bits^=0x80000000u;
+    return bits;
+}
+constexpr Word ModifierInput16(Word bits, Word mod) {
+    bits &= 0xffffu;
+    if (mod & 1u)
+        bits &= 0x7fffu;
+    if (mod & 2u)
+        bits ^= 0x8000u;
     return bits;
 }
 
@@ -2563,6 +2595,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
               (ModifierHalfConversion(fn) && output);
         if((i.imm & (Mask{1} << 31)) || output > 7 || !ValidModifier(fn)||!vr(i.dst)||
            s0>6||s1>6||ds>6||unused>2||!OperandValid(ka,i.a)||!OperandValid(kb,i.b)||
+           ModifierHalfArithmetic(fn) ||
            (floating ? bad_float_selection : mode || mod0 || mod1 || output) ||
            (unary&&(i.b||kb!=OperandKind::Immediate||s1!=6||sy)))return Status::InvalidProgram;
         if(!active)return next();
@@ -2609,7 +2642,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                                                      (((i.imm>>32)&1u)<<5));
         const Word mod0=Word(i.imm>>27)&3u,mod1=Word(i.imm>>29)&3u;
         const bool unary=ModifierUnary(fn),accumulate=fn==ModifierFunction::MultiplyAccumulate,
-                       floating=ModifierFloat(fn)||accumulate;
+                       half_arithmetic=ModifierHalfArithmetic(fn),
+                       floating=ModifierFloat(fn)||half_arithmetic||accumulate;
         const bool conditional_select=fn==ModifierFunction::ConditionalSelect;
         if((i.imm>>33)!=0||!ValidDppControl(ctrl)||!ValidModifier(fn)||
            !vr(i.dst)||!vr(i.a)||(unary?i.b!=0:!vr(i.b))||
@@ -2627,16 +2661,25 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 return Status::UndefinedInput;
             if((available&&!vd(i.a,LaneBit(source)))||
                (!unary&&!vd(i.b,LaneBit(lane)))||
-               (accumulate&&!vd(i.dst,LaneBit(lane))))return Status::UndefinedInput;
-            const Word x=ModifierInput(available?s.vgpr[i.a][source]:0,mod0);
-            const Word y=unary?0:ModifierInput(s.vgpr[i.b][lane],mod1);
+               ((accumulate||half_arithmetic)&&!vd(i.dst,LaneBit(lane))))
+                return Status::UndefinedInput;
+            const Word raw_x=available?s.vgpr[i.a][source]:0;
+            const Word raw_y=unary?0:s.vgpr[i.b][lane];
+            const Word x=half_arithmetic?ModifierInput16(raw_x,mod0):ModifierInput(raw_x,mod0);
+            const Word y=half_arithmetic?ModifierInput16(raw_y,mod1):ModifierInput(raw_y,mod1);
             if(accumulate){
                 const Word old=s.vgpr[i.dst][lane];
                 if(!Float32::ValidTernary(Float32::Ternary::MultiplyAdd,x,y,old,mode))
                     return Status::UndefinedInput;
                 values[lane]=Float32::EvaluateTernary(Float32::Ternary::MultiplyAdd,x,y,old,mode);
+            } else if(half_arithmetic){
+                const auto half_fn=ModifierHalfFunction(fn);
+                if(!Float16::Admissible(half_fn,x,y,mode))return Status::UndefinedInput;
+                values[lane]=(s.vgpr[i.dst][lane]&0xffff0000u)|
+                             Float16::Evaluate(half_fn,x,y,mode);
             } else {
-                if(floating&&(!Float32::Finite(x)||!Float32::Finite(y)))return Status::UndefinedInput;
+                if(ModifierFloat(fn)&&(!Float32::Finite(x)||!Float32::Finite(y)))
+                    return Status::UndefinedInput;
                 values[lane]=EvalModifier(fn,x,y,mode,lane,
                                           (s.vcc&LaneBit(lane))!=0);
             }

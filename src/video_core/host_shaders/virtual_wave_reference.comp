@@ -3815,8 +3815,20 @@ bool modifier_int_to_float(uint f){return f==31u||f==32u;}
 const uint MODIFIER_HALF_TO_F32 = 33u, MODIFIER_F32_TO_HALF = 34u;
 const uint MODIFIER_MUL_HIGH24_U = 35u, MODIFIER_MUL_HIGH24_S = 36u;
 const uint MODIFIER_CONDITIONAL_SELECT = 37u;
-const uint MODIFIER_MAX = MODIFIER_CONDITIONAL_SELECT;
+const uint MODIFIER_HALF_ADD = 38u, MODIFIER_HALF_SUB = 39u;
+const uint MODIFIER_HALF_SUBREV = 40u, MODIFIER_HALF_MUL = 41u;
+const uint MODIFIER_HALF_MIN = 42u, MODIFIER_HALF_MAX = 43u;
+const uint MODIFIER_MAX = MODIFIER_HALF_MAX;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
+bool modifier_half_arithmetic(uint f){return f>=MODIFIER_HALF_ADD&&f<=MODIFIER_HALF_MAX;}
+uint modifier_half_function(uint f){
+    if(f==MODIFIER_HALF_ADD)return 0u;
+    if(f==MODIFIER_HALF_SUB)return 1u;
+    if(f==MODIFIER_HALF_MUL)return 2u;
+    if(f==MODIFIER_HALF_MIN)return 3u;
+    if(f==MODIFIER_HALF_MAX)return 4u;
+    return 5u;
+}
 bool valid_sdwa_float_selection(uint f,uint src,uint dst){
     if(f==MODIFIER_HALF_TO_F32)return (src==4u||src==5u)&&dst==6u;
     if(f==MODIFIER_F32_TO_HALF)return src==6u&&(dst==4u||dst==5u);
@@ -3860,6 +3872,14 @@ uint modifier_input(uint x,uint m){
     if((m&2u)!=0u)x^=0x80000000u;
     return x;
 }
+uint modifier_input16(uint x,uint m){
+    x&=0xffffu;
+    if((m&1u)!=0u)x&=0x7fffu;
+    if((m&2u)!=0u)x^=0x8000u;
+    return x;
+}
+bool fp16_admissible(uint fn,uint a,uint b,uint c,uint mode);
+uint fp16_eval(uint fn,uint a,uint b,uint c,uint mode);
 uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     switch(f){
     case 0u:return x;
@@ -3906,6 +3926,13 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
         int hi,lo; imulExtended(sx,sy,hi,lo); return uint(hi);
     }
     case MODIFIER_CONDITIONAL_SELECT:return condition?y:x;
+    case MODIFIER_HALF_ADD:
+    case MODIFIER_HALF_SUB:
+    case MODIFIER_HALF_SUBREV:
+    case MODIFIER_HALF_MUL:
+    case MODIFIER_HALF_MIN:
+    case MODIFIER_HALF_MAX:
+        return fp16_eval(modifier_half_function(f),x&0xffffu,y&0xffffu,0u,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -6347,8 +6374,9 @@ uint step_wave(uint w) {
         if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>MODIFIER_MAX||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
+           (modifier_half_arithmetic(f)||
             (floating ? bad_float_selection :
-                       mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u) ||
+                        mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u))||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
         if(conditional_select&&!vcc_defined_for_lanes(base,exec_mask))return UNDEFINED_INPUT;
@@ -6385,7 +6413,8 @@ uint step_wave(uint w) {
              m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
         bool bound=(imm.x&512u)!=0u,fetch_inactive=(imm.x&0x80000000u)!=0u,
              unary=modifier_unary(f),accumulate=f==28u,
-             floating=modifier_float(f);
+             half_arithmetic=modifier_half_arithmetic(f),
+             floating=modifier_float(f)||half_arithmetic;
         bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
         if((imm.y&~1u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
@@ -6402,15 +6431,25 @@ uint step_wave(uint w) {
             if(conditional_select&&!vcc_defined_for_lanes(base,lane_mask))
                 return UNDEFINED_INPUT;
             if((available&&!lane_set(get_mask(base+VGPR_DEFINED+a*2u),src))||
-               (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane)))return UNDEFINED_INPUT;
-            uint x=modifier_input(available?read_v(base,a,src):0u,m0);
-            uint y=unary?0u:modifier_input(read_v(base,b,lane),m1);
+               (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane))||
+               ((accumulate||half_arithmetic)&&
+                !lane_set(get_mask(base+VGPR_DEFINED+dst*2u),lane)))return UNDEFINED_INPUT;
+            uint raw_x=available?read_v(base,a,src):0u;
+            uint raw_y=unary?0u:read_v(base,b,lane);
+            uint x=half_arithmetic?modifier_input16(raw_x,m0):modifier_input(raw_x,m0);
+            uint y=half_arithmetic?modifier_input16(raw_y,m1):modifier_input(raw_y,m1);
             if(accumulate){
                 uint old_value=read_v(base,dst,lane);
                 if(!fp_valid_ternary(1u,x,y,old_value,mode))return UNDEFINED_INPUT;
                 values[lane]=fp_ternary(1u,x,y,old_value,mode);
+            } else if(half_arithmetic){
+                uint half_fn=modifier_half_function(f);
+                if(!fp16_admissible(half_fn,x,y,0u,mode))return UNDEFINED_INPUT;
+                values[lane]=(read_v(base,dst,lane)&0xffff0000u)|
+                             fp16_eval(half_fn,x,y,0u,mode);
             } else {
-                if(floating&&(!fp_finite(x)||!fp_finite(y)))return UNDEFINED_INPUT;
+                if(modifier_float(f)&&(!fp_finite(x)||!fp_finite(y)))
+                    return UNDEFINED_INPUT;
                 values[lane]=modifier_eval(f,x,y,mode,lane,
                     lane_set(get_mask(base+VCC),lane));
             }
