@@ -566,9 +566,9 @@ public:
         sealed = true;
     }
 
-    // Map each trace record onto all overlapping writable physical
-    // views. Canonical word offsets describe whole texels even when the
-    // formats partition the same physical bits differently.
+    // Map each trace record onto writable physical views. Ordinary image
+    // records cover whole texels; the admitted channel-store encoding names
+    // canonical words only when the view has no physical aliases.
     struct ImageAccess {
         std::size_t mapping{};
         Word first{}, end{};
@@ -587,9 +587,15 @@ public:
             const Word at = 1 + record * DrawTraceRecordWords;
             if (!IsDrawTraceImage(trace[at + 1]))
                 continue;
-            const Word index = trace[at], offset = trace[at + 2], access = trace[at + 3];
+            const Word index = trace[at], offset = trace[at + 2];
+            const Word recorded_access = trace[at + 3];
+            const bool channel_store = IsDrawTraceImageChannelStore(recorded_access);
+            const Word access = channel_store ? DrawTraceStore : recorded_access;
+            const Word channel_mask = channel_store ?
+                DrawTraceImageChannelStoreMask(recorded_access) : 0u;
             if (index >= bindings.size() || bindings.size() - index < 2 ||
-                !access || (access > DrawTraceExclusive + 8 && access != DrawTraceStore))
+                !access || (!channel_store && access > DrawTraceExclusive + 8 &&
+                            access != DrawTraceStore))
                 return std::nullopt;
             const auto& low = bindings[index];
             const auto& high = bindings[index + 1];
@@ -598,12 +604,27 @@ public:
             const Word texels = 1 + (trace[at + 1] & DrawTraceImageRunMask);
             if ((whole || writes) && texels != 1)
                 return std::nullopt;
+            if (channel_store && (whole || access != DrawTraceStore || texels != 1))
+                return std::nullopt;
             if ((low.kind != ResourceKind::ImageLow && low.kind != ResourceKind::ImageWriteLow) ||
                 (writes && (whole || low.kind != ResourceKind::ImageWriteLow)) ||
                 low.first > storage.size() || low.count > storage.size() - low.first ||
                 low.first != high.first || low.count != high.count)
                 return std::nullopt;
             const auto key = Image(low, high);
+            std::optional<Word> component_mask;
+            if (channel_store) {
+                const auto format = StorageImageFormat::Decode(key.descriptor[1]);
+                if (!writes || low.image_alias || !format ||
+                    !FlatImageSnapshot::IdentityPhysicalSelection(key.descriptor[1],
+                                                                  key.descriptor[3]) ||
+                    FlatImageSnapshot::CoherentComponents(key.descriptor[1]) !=
+                        format->format.components ||
+                    (channel_mask >> format->format.components) ||
+                    channel_mask == ((1u << format->format.components) - 1u))
+                    return std::nullopt;
+                component_mask = channel_mask;
+            }
             if (access > DrawTraceExclusive && access != DrawTraceStore &&
                 !DrawImageAtomicField(key.descriptor[1], key.descriptor[3]))
                 return std::nullopt;
@@ -620,6 +641,8 @@ public:
             }
             if (writes && !source->writable)
                 return std::nullopt;
+            if (component_mask && source->view)
+                return std::nullopt;
             const Word first = whole ? source->header : offset;
             const Mask limit = whole ? low.count : Mask{offset} + Mask{texels} * 4;
             if (first < source->header || first > low.count || limit < first ||
@@ -631,9 +654,18 @@ public:
                 if (!target.writable || target.key.kind != Kind::Image)
                     continue;
                 if (source->key == target.key) {
-                    local.push_back({i, first, end, access});
+                    if (component_mask) {
+                        for (Word channel = 0; channel < 4; ++channel)
+                            if (*component_mask & (1u << channel))
+                                local.push_back({i, offset + channel, offset + channel + 1,
+                                                 access});
+                    } else {
+                        local.push_back({i, first, end, access});
+                    }
                 } else if (source->view && target.view &&
                            source->view->backing == target.view->backing) {
+                    if (component_mask)
+                        return std::nullopt;
                     if (!source->flat->VisitOverlap(*target.flat, [&](auto a, auto b) {
                             const Word begin = std::max(first, a.first);
                             const Word limit = std::min(end, a.first + a.count);

@@ -133,6 +133,14 @@ const uint SAMPLER_BORDER_TABLE_BINDING = 19u << 8u;
 const uint DRAW_TRACE_CAPACITY = 4096u;
 const uint DRAW_TRACE_PAYLOAD_WORDS = 1u + DRAW_TRACE_CAPACITY * 4u;
 const uint DRAW_TRACE_WORDS = DRAW_TRACE_PAYLOAD_WORDS + 4u;
+const uint DRAW_TRACE_IMAGE_CHANNEL_STORE_TAG = 1u << 30u;
+const uint DRAW_TRACE_IMAGE_CHANNEL_MASK_SHIFT = 8u;
+const uint DRAW_TRACE_IMAGE_CHANNEL_MASK_BITS = 15u << DRAW_TRACE_IMAGE_CHANNEL_MASK_SHIFT;
+
+uint draw_trace_image_channel_store_access(uint channels) {
+    return DRAW_TRACE_IMAGE_CHANNEL_STORE_TAG |
+           (channels << DRAW_TRACE_IMAGE_CHANNEL_MASK_SHIFT) | 19u;
+}
 const uint GDS_PHASE_SHIFT = 18u;
 const uint GDS_PHASE_LIMIT = 1u << (32u - GDS_PHASE_SHIFT);
 const uint GDS_WRITTEN_IN_PHASE = 1u << 16u;
@@ -7068,16 +7076,22 @@ uint step_wave(uint w) {
                            values[lane][channel]!=values[other][channel])return CONFLICTING_WRITES;
         }
         uint word1 = words[base + SGPR + b + 1u], word3 = words[base + SGPR + b + 3u];
+        bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
         uint atomic_number = (word1 >> 26u) & 15u;
         bool raw_r32 = ((word1 >> 20u) & 63u) == 4u &&
                        (atomic_number == 4u || atomic_number == 5u) && (word3 & 7u) == 4u;
-        uint cb, physical_components, physical_number, pf;
-        bool raw32;
+        uint cb = 0u, physical_components = 0u, physical_number = 0u, pf = 0u;
+        bool raw32 = false;
+        bool identity_selection = coherent_identity_selection(word1, word3);
         bool full_store = packed || (coherent_image_format(word1, cb, physical_components,
-            physical_number, pf, raw32) && coherent_identity_selection(word1, word3) &&
+            physical_number, pf, raw32) && identity_selection &&
             payload == ((1u << physical_components) - 1u));
+        bool channel_store = !atom && !packed && !alias && converted_format &&
+            identity_selection && physical_components == components &&
+            payload != ((1u << physical_components) - 1u);
         uint access = atom ? (raw_r32 ? draw_trace_atomic_class(fn, 1u, rtn) : 2u) :
-                      full_store ? 19u : 2u;
+                      full_store ? 19u :
+                      channel_store ? draw_trace_image_channel_store_access(payload) : 2u;
         uint trace, cursor;
         uint trace_status = draw_trace_begin(0u, trace, cursor);
         if (trace_status != ADVANCED) return trace_status;
@@ -7116,7 +7130,6 @@ uint step_wave(uint w) {
                     if((payload&(1u<<c))!=0u)after[lane][c]=values[lane][c];
             }
         }
-        bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;
         if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, after, false))
             return MEMORY_FAULT;
         trace_status = draw_trace_begin(uint(bitCount(effect_mask.x) + bitCount(effect_mask.y)),
@@ -7126,7 +7139,13 @@ uint step_wave(uint w) {
             if (lane_set(effect_mask, lane))
                 draw_image_trace_record(trace, cursor, binding_header, offsets[lane] - start, access);
         for (uint lane=0u;lane<64u;++lane) if (lane_set(effect_mask,lane)) {
-            for (uint c=0u;c<4u;++c) words[offsets[lane]+c]=after[lane][c];
+            if (atom || packed) {
+                for (uint c=0u;c<4u;++c) words[offsets[lane]+c]=after[lane][c];
+            } else {
+                for (uint c=0u;c<4u;++c)
+                    if ((payload & (1u << c)) != 0u)
+                        words[offsets[lane]+c]=after[lane][c];
+            }
             if (rtn) write_v(base,dst,lane,atomic_old[lane]);
         }
         if (alias && !flat_alias_publish(binding_header, effect_mask, offsets, coordinates, after, true))

@@ -528,6 +528,25 @@ inline constexpr Word DrawTraceStore = 19;
 inline constexpr Word DrawTraceMaxClass = DrawTraceStore;
 inline constexpr Word DrawTraceImageTag = 0x80000000u;
 inline constexpr Word DrawTraceImageRunMask = 0xffffu;
+// Image access records may describe a pure store to selected canonical
+// channels. The marker is image-only; raw buffer records keep their compact
+// access classes and reject this encoding.
+inline constexpr Word DrawTraceImageChannelStoreTag = 1u << 30;
+inline constexpr Word DrawTraceImageChannelMaskShift = 8;
+inline constexpr Word DrawTraceImageChannelMaskBits = 0xfu << DrawTraceImageChannelMaskShift;
+constexpr Word DrawTraceImageChannelStoreAccess(Word channels) {
+    return DrawTraceImageChannelStoreTag | (channels << DrawTraceImageChannelMaskShift) |
+           DrawTraceStore;
+}
+constexpr bool IsDrawTraceImageChannelStore(Word access) {
+    constexpr Word allowed = DrawTraceImageChannelStoreTag | DrawTraceImageChannelMaskBits | 0xffu;
+    return (access & DrawTraceImageChannelStoreTag) && !(access & ~allowed) &&
+           (access & 0xffu) == DrawTraceStore &&
+           ((access & DrawTraceImageChannelMaskBits) >> DrawTraceImageChannelMaskShift) != 0;
+}
+constexpr Word DrawTraceImageChannelStoreMask(Word access) {
+    return (access & DrawTraceImageChannelMaskBits) >> DrawTraceImageChannelMaskShift;
+}
 constexpr bool IsDrawTraceImage(Word tag) {
     return (tag & ~DrawTraceImageRunMask) == DrawTraceImageTag;
 }
@@ -662,9 +681,10 @@ inline Status RecordDrawImageTrace(std::span<RawBufferView> resources, Word bind
         return Status::InvalidProgram;
     if (trace->empty())
         return Status::Advanced;
+    const bool channel_store = IsDrawTraceImageChannelStore(access);
     if (binding >= resources.size() || !access ||
-        (access > DrawTraceExclusive + 8 && access != DrawTraceStore) ||
-        (whole_view && access != DrawTraceRead))
+        (!channel_store && access > DrawTraceExclusive + 8 && access != DrawTraceStore) ||
+        (whole_view && (access != DrawTraceRead || channel_store)))
         return Status::InvalidProgram;
     if (access == DrawTraceRead && DrawTraceSkipRead(*trace, binding))
         return Status::Advanced;
@@ -2532,13 +2552,21 @@ private:
             }
         }
         const Word word1 = wave.sgpr[inst.b + 1], word3 = wave.sgpr[inst.b + 3];
-        // Only a complete physical store earns the equal-value certificate.
-        // Partial channel writes retain the conservative exclusive class.
+        // Only a complete physical store earns the whole-texel certificate.
+        // Identity-selected typed partial stores can instead name the exact
+        // canonical channels they update, but only without physical aliases.
         const Word physical_components = FlatImageSnapshot::CoherentComponents(word1);
-        const bool full_store = packed || (FlatImageSnapshot::IdentityPhysicalSelection(word1, word3) &&
+        const bool identity_selection = FlatImageSnapshot::IdentityPhysicalSelection(word1, word3);
+        const bool full_store = packed || (identity_selection &&
             payload == ((1u << physical_components) - 1u));
+        const bool channel_store = !atomic && !packed && !image_alias && format &&
+            identity_selection && physical_components == format->format.components &&
+            payload != ((1u << physical_components) - 1u);
         const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, word1, word3)
-                                   : full_store ? DrawTraceStore : DrawTraceExclusive;
+                                   : full_store ? DrawTraceStore
+                                   : channel_store ? DrawTraceImageChannelStoreAccess(
+                                         static_cast<Word>(payload))
+                                   : DrawTraceExclusive;
         if (atomic) {
             const auto trace = FindDrawTrace(resources);
             if (!trace)
@@ -2620,7 +2648,13 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            std::ranges::copy(after[lane], data.begin() + offsets[lane]);
+            if (atomic || packed) {
+                std::ranges::copy(after[lane], data.begin() + offsets[lane]);
+            } else {
+                for (Word channel = 0; channel < 4; ++channel)
+                    if (payload & (1u << channel))
+                        data[offsets[lane] + channel] = after[lane][channel];
+            }
             if (rtn)
                 wave.SetVector(inst.dst, lane, atomic_old[lane]);
         }

@@ -19,7 +19,7 @@ Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
 | Lower packed LDS source-two addresses through native typed SSA | `532d62ff` | Compute `DS_*` source-two forms now decode the packed destination/displacement VGPR form and prove both byte ranges before emitting shared atomics. Virtual Wave64 already carries the same packed encoding; native shader compilation is environment-blocked here. |
 | Preserve resident-image TFE status registers | `533ddfb7` | Virtual compiler, CPU workgroup execution and both reference shaders now admit non-sampled resident `IMAGE_*` loads with TFE's appended status VGPR reserved and untouched on successful in-range reads. Sampled, packed and query combinations remain rejected. |
 | Admit coherent 32-bit RGBA storage-image views | pending | `data=14` four-component 32-bit fields with number formats 0 and 1 now use the shared CPU/GLSL storage-image codec, enabling the existing coherent transfer and alias checks to retain their physical 16 bytes. Integer/raw32 formats keep their existing path. Added cross-format physical-byte round-trip cases. Tests/build/SPIR-V/game checks were not run. |
-| Admit prefix-mask typed image stores | pending | CPU and Vulkan now canonicalize only selected leading components for dmask 1/3/7/15, then preserve other texel fields in the prior snapshot. Sparse dmask remains rejected. Added codec and shared-view partial-store cases. No tests, build, SPIR-V or game checks were run. |
+| Admit sparse typed image stores in graphics replay | pending | CPU and Vulkan canonicalize compact VGPR inputs selected by any in-range dmask and update only those canonical channel words. Graphics trace records carry the selected channel mask for identity-selected, non-aliased typed stores, so disjoint channel writes to one texel no longer conflict; aliases and unsupported representations retain whole-texel exclusive tracking. Native SPIR-V image writes with masks other than 0xf still route to virtual replay. No build, test, SPIR-V or game checks were run for this extension. |
 | Replay SDWA narrow integer-to-binary32 conversion | `970e1d23` | `V_CVT_F32_I32` and `V_CVT_F32_U32` now use byte/word SDWA source selections, sign extension rules and the selected FP32 rounding mode in native SSA, the CPU virtual wave and both Vulkan reference-wave variants. Serial and cooperative shaders pass glslang/SPIR-V validation; the wave executor regression passes. |
 | Replay SDWA binary16 conversions and partial destinations | `88b0e81d` | `V_CVT_F16_F32` and `V_CVT_F32_F16` now honor SDWA word/dword selections and destination preserve/sext policy in native SSA, the CPU virtual wave and both Vulkan reference-wave variants. Integer/float operand validation is shared with the conversion evaluator; serial and cooperative shaders plus the wave executor regression pass. |
 | Fix virtual-wave FP64 trig GLSL admission and reserved identifiers | `3fff7b9a` | The serial and `COOPERATIVE_WAVE` reference shaders compile with glslang for Vulkan 1.3 and both generated SPIR-V modules pass `spirv-val`. All CMake host-shader variants, including 8/16/32/64/96/128-bit micro- and macro-tiled shaders, also compile and validate. |
@@ -800,10 +800,14 @@ The graphics admission remains experimental.
   whole view. Resource-info and LOD queries do not read image contents.
   Exact snapshots and overlapping physical mip/layer/format aliases share
   hazard history. Image atomic operations remain exclusive. Converted
-  sampled resources still rely on isolation at capture.
+  sampled resources still rely on isolation at capture. Identity-selected,
+  non-aliased typed partial stores record selected canonical channel words;
+  channel-disjoint writes may share one texel while partial stores through
+  aliases or unsupported codecs retain whole-texel exclusive tracking.
 - Each invocation has a bounded 4096-record trace. Exhaustion fails closed.
-  Buffer history tracks complete dwords and image history complete texels,
-  not individual bytes/components. It does not establish ordering among
+  Buffer history tracks complete dwords; image history tracks complete
+  texels for ordinary accesses and selected channel words for the admitted
+  typed partial stores. It does not establish ordering among
   multiple logical waves within a single workgroup, guest invocation
   topology, arbitrary cross-group synchronization, or hardware scheduling.
 - The graphics replay remains experimental and order-sensitive overlaps
