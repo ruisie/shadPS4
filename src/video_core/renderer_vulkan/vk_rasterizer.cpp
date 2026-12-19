@@ -803,21 +803,23 @@ struct VirtualFmaskImage {
 // Image snapshots expose view-relative coordinates to the virtual Wave64
 // executors. Keep the physical subresource range separate from that layout so
 // downloads and uploads never touch mip levels or layers outside the view.
-struct VirtualFlatImageView {
+struct VirtualImageSubresourceView {
     u32 base_mip;
     u32 mip_count;
     u32 base_layer;
     u32 layer_count;
     u32 width;
     u32 height;
+    u32 depth = 1;
 
-    static std::optional<VirtualFlatImageView> Describe(const AmdGpu::Image& sharp) {
+    static std::optional<VirtualImageSubresourceView> Describe(const AmdGpu::Image& sharp) {
         const auto type = sharp.GetType();
         const bool one_d = type == AmdGpu::ImageType::Color1D ||
                            type == AmdGpu::ImageType::Color1DArray;
         const bool array = type == AmdGpu::ImageType::Color2DArray ||
                            type == AmdGpu::ImageType::Color1DArray;
-        if ((!one_d && type != AmdGpu::ImageType::Color2D && !array) ||
+        const bool cube = type == AmdGpu::ImageType::Cube;
+        if ((!one_d && type != AmdGpu::ImageType::Color2D && !array && !cube) ||
             (one_d && sharp.height != 0))
             return std::nullopt;
         const u32 backing_levels = sharp.NumLevels();
@@ -830,13 +832,15 @@ struct VirtualFlatImageView {
         if (!backing_levels || backing_levels != sharp.last_level + 1 ||
             base_mip >= backing_levels || base_layer > last_layer ||
             last_layer >= backing_layers ||
-            (!array && (base_layer || last_layer || backing_layers != 1)))
+            (!array && !cube && (base_layer || last_layer || backing_layers != 1)))
             return std::nullopt;
         const u32 layers = last_layer - base_layer + 1;
+        if (cube && (base_layer % 6 || layers % 6))
+            return std::nullopt;
         // Resource min_lod is not rebased by the virtual sampling ABI.
         if (sharp.min_lod && (base_mip || base_layer || layers != backing_layers))
             return std::nullopt;
-        return VirtualFlatImageView{
+        return VirtualImageSubresourceView{
             base_mip, backing_levels - base_mip, base_layer, layers,
             std::max(1u, static_cast<u32>(sharp.width + 1) >> base_mip),
             std::max(1u, static_cast<u32>(sharp.height + 1) >> base_mip)};
@@ -1117,19 +1121,33 @@ struct VirtualSampledImage {
         const bool cube = type == AmdGpu::ImageType::Cube;
         const bool layered = array || cube;
         const bool image_flat = type == AmdGpu::ImageType::Color2D || array || one_d;
-        const auto view = image_flat ? VirtualFlatImageView::Describe(sharp) : std::nullopt;
+        auto view = image_flat || cube ? VirtualImageSubresourceView::Describe(sharp)
+                                       : std::nullopt;
         const u32 backing_slices = layered ? sharp.NumLayers() : volume ? sharp.depth + 1 : 1;
-        const u32 slices = view ? view->layer_count : backing_slices;
         if (!sharp.Valid() || !sharp.Address() || (!image_flat && !volume && !cube) ||
-            (image_flat && !view) || !slices || backing_slices > 16384 ||
-            (!image_flat && (sharp.base_level || sharp.base_array)) ||
-            (cube && (sharp.pow2pad || !V::CubeTexture::ValidLayout(
-                                           sharp.width + 1, sharp.height + 1, slices))) ||
-            (cube && sharp.NumViewLayers(true) != slices) ||
-            (volume && (sharp.last_array || sharp.NumLayers() != 1)) ||
+            ((image_flat || cube) && !view) || backing_slices > 16384 ||
+            (!image_flat && !cube && !volume && (sharp.base_level || sharp.base_array)) ||
+            (volume && (sharp.base_array || sharp.last_array || sharp.NumLayers() != 1)) ||
             sharp.NumLevels() != sharp.last_level + 1 || sharp.compression_en ||
             sharp.interlaced || sharp.color_transform ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
+            return std::nullopt;
+        if (volume) {
+            const u32 base_mip = sharp.base_level;
+            const u32 levels = sharp.NumLevels();
+            if (base_mip >= levels || (sharp.min_lod && base_mip))
+                return std::nullopt;
+            view = VirtualImageSubresourceView{
+                base_mip, levels - base_mip, 0, 1,
+                std::max(1u, u32(sharp.width + 1) >> base_mip),
+                std::max(1u, u32(sharp.height + 1) >> base_mip),
+                std::max(1u, u32(sharp.depth + 1) >> base_mip)};
+        }
+        const u32 slices = view ? (volume ? view->depth : view->layer_count) : backing_slices;
+        if (!slices || (cube && (sharp.pow2pad ||
+                                 !V::CubeTexture::ValidLayout(sharp.width + 1,
+                                                              sharp.height + 1, slices) ||
+                                 sharp.NumViewLayers(true) != slices)))
             return std::nullopt;
         // Promote only formats understood by the native depth view mapping.
         // Guard before constructing ImageDesc, whose promotion asserts otherwise.
@@ -1153,7 +1171,7 @@ struct VirtualSampledImage {
             bool(format->compressed) != bool(expected.props.is_block) ||
             !expected.guest_size || bool(expected.props.is_depth) != depth ||
             expected.size.width != sharp.width + 1 || expected.size.height != sharp.height + 1 ||
-            expected.size.depth != (volume ? slices : 1u) ||
+            expected.size.depth != (volume ? backing_slices : 1u) ||
             expected.resources.layers != (layered ? backing_slices : 1u) ||
             expected.resources.levels != sharp.NumLevels() || expected.num_samples != 1)
             return std::nullopt;
@@ -1162,7 +1180,7 @@ struct VirtualSampledImage {
                           : volume ? Layout::Kind::Volume : Layout::Kind::Image2D;
         const auto layout = Layout::Create(view ? view->width : u32(sharp.width + 1),
                                            view ? view->height : u32(sharp.height + 1),
-                                           slices, kind,
+                                           volume ? view->depth : slices, kind,
                                            view ? view->mip_count : sharp.NumLevels());
         if (!layout)
             return std::nullopt;
@@ -1297,7 +1315,7 @@ struct VirtualStorageImage {
     Desc desc;
     std::array<u32, 8> descriptor;
     Layout layout;
-    VirtualFlatImageView view;
+    VirtualImageSubresourceView view;
     u32 texel_bytes;
     bool written;
     ImageId id{};
@@ -1340,12 +1358,12 @@ struct VirtualStorageImage {
             sharp.compression_en || sharp.interlaced || sharp.color_transform ||
             sharp.GetNumberConversion() != AmdGpu::NumberConversion::None)
             return std::nullopt;
-        auto view = VirtualFlatImageView::Describe(sharp);
+        auto view = VirtualImageSubresourceView::Describe(sharp);
         if (volume) {
             if (sharp.base_level || sharp.base_array || sharp.last_array ||
                 sharp.NumLayers() != 1 || sharp.NumLevels() != sharp.last_level + 1)
                 return std::nullopt;
-            view = VirtualFlatImageView{0, sharp.NumLevels(), 0, 1,
+            view = VirtualImageSubresourceView{0, sharp.NumLevels(), 0, 1,
                                        u32(sharp.width + 1), u32(sharp.height + 1)};
         }
         if (!view)
@@ -1562,8 +1580,10 @@ struct VirtualStorageImage {
 
     bool CanShareRawBacking(const VirtualStorageImage& other) const {
         return !sampled && !other.sampled &&
-               VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor)) &&
-               VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(other.descriptor)) &&
+               VirtualImageSubresourceView::Describe(
+                   std::bit_cast<AmdGpu::Image>(descriptor)) &&
+               VirtualImageSubresourceView::Describe(
+                   std::bit_cast<AmdGpu::Image>(other.descriptor)) &&
                RawBackingDescriptor(descriptor) == RawBackingDescriptor(other.descriptor) &&
                SamePhysicalLayout(desc.info, other.desc.info,
                                   CanReinterpret() && other.CanReinterpret());
@@ -1577,8 +1597,10 @@ struct VirtualStorageImage {
         if ((sampled && sampled->depth) || (other.sampled && other.sampled->depth) ||
             BackingDescriptor(descriptor) != BackingDescriptor(other.descriptor))
             return false;
-        const auto lhs_view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor));
-        const auto rhs_view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(other.descriptor));
+        const auto lhs_view = VirtualImageSubresourceView::Describe(
+            std::bit_cast<AmdGpu::Image>(descriptor));
+        const auto rhs_view = VirtualImageSubresourceView::Describe(
+            std::bit_cast<AmdGpu::Image>(other.descriptor));
         if (!lhs_view || !rhs_view)
             return false;
         const auto& a = desc.info;
@@ -4589,7 +4611,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                              bool writes, bool sampled) {
             if (!has_resource_writes)
                 return true;
-            const auto view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(descriptor));
+            const auto view = VirtualImageSubresourceView::Describe(
+                std::bit_cast<AmdGpu::Image>(descriptor));
             if (!view || info.props.is_depth) {
                 // Full-volume raw storage can share only an exact snapshot.
                 // Sampled conversions and depth remain isolated.
@@ -6763,13 +6786,14 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         });
         // Mutable aliases must use one raw canonical representation. Do
         // not change sampled semantics for disjoint or immutable views.
-        const auto view = VirtualFlatImageView::Describe(std::bit_cast<AmdGpu::Image>(words));
+        const auto view = VirtualImageSubresourceView::Describe(
+            std::bit_cast<AmdGpu::Image>(words));
         const auto overlaps_view = [&](const auto& alias) {
             if (!view || alias.descriptor == words || !(image_written || alias.written) ||
                 VirtualStorageImage::RawBackingDescriptor(alias.descriptor) !=
                     VirtualStorageImage::RawBackingDescriptor(words))
                 return false;
-            const auto peer = VirtualFlatImageView::Describe(
+            const auto peer = VirtualImageSubresourceView::Describe(
                 std::bit_cast<AmdGpu::Image>(alias.descriptor));
             if (!peer)
                 return false;

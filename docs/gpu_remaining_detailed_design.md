@@ -344,6 +344,13 @@ the same one-edge mapping as color sampling; a bilinear tap crossing two edges u
 deterministic three-face corner average, with each comparison evaluated before that average. Cube
 comparison gather uses the same level-zero, explicit, implicit, or per-lane explicit-gradient mip
 selection as color gather. Trilinear mip selection and ambiguous cube-corner gathers remain rejected.
+Cube snapshots may expose a base mip and a layer interval containing complete cubes only: the first
+layer and layer count must both be multiples of six. Snapshot layer IDs are relative to that view,
+and copies begin at the descriptor's physical base mip/layer. Partial face sets and subviews with a
+resource minimum LOD are rejected because their cube ID and LOD rebasing are not modeled.
+Volume snapshots may expose the descriptor's base-mip tail; width, height, and depth start at that
+mip and shrink together. Partial depth slices are not a 3D image subresource, so array-layer fields
+remain rejected for volumes.
 [Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
 
 Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference
