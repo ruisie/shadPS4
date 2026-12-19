@@ -3998,32 +3998,28 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         };
         const bool layer_indexed = std::ranges::any_of(
             std::span{original}.first(primitive.corners),
-            [](const auto& vertex) { return vertex.has_layer || vertex.has_render_target_index; });
+            [](const auto& vertex) { return vertex.has_layer || vertex.has_render_target_index; }) ||
+                                 primitive.has_raster_layer_index;
         Word layer = 0;
         if (layer_indexed) {
-            std::optional<Word> primitive_layer;
-            for (const auto& vertex : std::span{original}.first(primitive.corners)) {
-                const auto index = layer_of(vertex);
-                if (!index || *index >= raster.layers ||
-                    (primitive_layer && *primitive_layer != *index)) {
-                    return {DrawStatus::UnsupportedStage};
-                }
-                primitive_layer = *index;
-            }
-            layer = *primitive_layer;
+            const auto index = primitive.has_raster_layer_index
+                                   ? std::optional{primitive.raster_layer_index}
+                                   : layer_of(original[primitive.provoking_slot]);
+            if (!index || *index >= raster.layers)
+                return {DrawStatus::UnsupportedStage};
+            layer = *index;
         }
         Viewport viewport = raster.viewport;
         if (raster.viewport_indexed) {
-            std::optional<Word> primitive_viewport;
-            for (const auto& vertex : std::span{original}.first(primitive.corners)) {
-                const auto index = vertex.viewport_index;
-                if (!vertex.has_viewport_index || index >= raster.viewports.size() ||
-                    (primitive_viewport && *primitive_viewport != index)) {
-                    return {DrawStatus::UnsupportedStage};
-                }
-                primitive_viewport = index;
-            }
-            viewport = raster.viewports[*primitive_viewport];
+            const auto index = primitive.has_raster_viewport_index
+                                   ? std::optional{primitive.raster_viewport_index}
+                                   : original[primitive.provoking_slot].has_viewport_index
+                                         ? std::optional{original[primitive.provoking_slot]
+                                                             .viewport_index}
+                                         : std::nullopt;
+            if (!index || *index >= raster.viewports.size())
+                return {DrawStatus::UnsupportedStage};
+            viewport = raster.viewports[*index];
         }
         const auto clipped = raster.screen_rectangles
             ? SetupScreenRectangle(original, primitive.provoking_slot, viewport, raster.clip)
@@ -4740,7 +4736,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
     const bool face_selected = raster.polygon_line_front || raster.polygon_line_back ||
                                raster.polygon_point_front || raster.polygon_point_back;
     for (const auto& primitive : primitives) {
-        if (primitive.corners != 3)
+        if (primitive.corners != 3 || primitive.provoking_slot >= primitive.corners)
             return {DrawStatus::UnsupportedStage, {}};
         std::array<VertexOutput, 3> original{};
         for (Word corner = 0; corner < 3; ++corner) {
@@ -4748,18 +4744,6 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             if (slot >= outputs.size())
                 return {DrawStatus::InvalidInput, {}};
             original[corner] = outputs[slot];
-        }
-        Viewport primitive_viewport = raster.viewport;
-        if (raster.viewport_indexed) {
-            const Word index = original[0].viewport_index;
-            if (!original[0].has_viewport_index || index >= raster.viewports.size())
-                return {DrawStatus::UnsupportedStage, {}};
-            for (Word corner = 1; corner < 3; ++corner) {
-                if (!original[corner].has_viewport_index ||
-                    original[corner].viewport_index != index)
-                    return {DrawStatus::UnsupportedStage, {}};
-            }
-            primitive_viewport = raster.viewports[index];
         }
         const auto layer_of = [](const VertexOutput& vertex) -> std::optional<Word> {
             if (vertex.has_layer && vertex.has_render_target_index &&
@@ -4775,14 +4759,28 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             original, [](const auto& vertex) {
                 return vertex.has_layer || vertex.has_render_target_index;
             });
+        auto replay_primitive = primitive;
         if (layer_indexed) {
-            std::optional<Word> index;
             for (const auto& vertex : original) {
-                const auto layer = layer_of(vertex);
-                if (!layer || *layer >= raster.layers || (index && *index != *layer))
+                if (vertex.has_layer && vertex.has_render_target_index &&
+                    vertex.layer != vertex.render_target_index)
                     return {DrawStatus::UnsupportedStage, {}};
-                index = *layer;
             }
+            const auto index = layer_of(original[primitive.provoking_slot]);
+            if (!index || *index >= raster.layers)
+                return {DrawStatus::UnsupportedStage, {}};
+            replay_primitive.raster_layer_index = *index;
+            replay_primitive.has_raster_layer_index = true;
+        }
+        Viewport primitive_viewport = raster.viewport;
+        if (raster.viewport_indexed) {
+            const auto& provoking = original[primitive.provoking_slot];
+            if (!provoking.has_viewport_index ||
+                provoking.viewport_index >= raster.viewports.size())
+                return {DrawStatus::UnsupportedStage, {}};
+            replay_primitive.raster_viewport_index = provoking.viewport_index;
+            replay_primitive.has_raster_viewport_index = true;
+            primitive_viewport = raster.viewports[provoking.viewport_index];
         }
         bool expand_edges = raster.edge_flag_lines;
         bool expand_points = false;
@@ -4802,7 +4800,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             if (!expand_edges && !expand_points) {
                 if (lines.size() >= limits.primitives)
                     return {DrawStatus::CapacityExceeded, {}};
-                lines.push_back(primitive);
+                lines.push_back(replay_primitive);
                 continue;
             }
             const auto original_slot = [&](const ClipVertex& vertex) -> std::optional<Word> {
@@ -4844,7 +4842,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                     for (const Word slot : boundary_slots) {
                         if (lines.size() >= limits.primitives)
                             return {DrawStatus::CapacityExceeded, {}};
-                        auto point = primitive;
+                        auto point = replay_primitive;
                         point.corners = 1;
                         point.output_slots = {slot, Tessellation::InvalidSlot,
                                               Tessellation::InvalidSlot};
@@ -4857,7 +4855,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 for (std::size_t edge = 0; edge < boundary_slots.size(); ++edge) {
                     if (lines.size() >= limits.primitives)
                         return {DrawStatus::CapacityExceeded, {}};
-                    auto line = primitive;
+                    auto line = replay_primitive;
                     line.corners = 2;
                     line.output_slots = {boundary_slots[edge],
                                          boundary_slots[(edge + 1) % boundary_slots.size()],
@@ -4876,7 +4874,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 const Word slot = primitive.output_slots[corner];
                 if (slot >= outputs.size())
                     return {DrawStatus::InvalidInput, {}};
-                auto point = primitive;
+                auto point = replay_primitive;
                 point.corners = 1;
                 point.output_slots = {slot, Tessellation::InvalidSlot,
                                       Tessellation::InvalidSlot};
@@ -4898,7 +4896,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 continue;
             if (lines.size() >= limits.primitives)
                 return {DrawStatus::CapacityExceeded, {}};
-            auto line = primitive;
+            auto line = replay_primitive;
             line.corners = 2;
             line.output_slots = {first, second, Tessellation::InvalidSlot};
             line.adjacency_slots.fill(Tessellation::InvalidSlot);

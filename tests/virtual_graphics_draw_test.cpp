@@ -109,19 +109,41 @@ static void CheckPrimitiveLayerAndViewport() {
 
     auto mixed_layer = outputs;
     mixed_layer[0].layer = 0;
-    std::vector<F::OrderedSampleEvent> rejected_events;
-    Word rejected_quads = 0;
-    const auto rejected_layer = R::CollectTriangleFragments(
+    std::vector<F::OrderedSampleEvent> selected_events;
+    Word selected_quads = 0;
+    const auto selected_layer = R::CollectTriangleFragments(
         mixed_layer, primitives, fs, raster, merger, 8 * 8 * 3, backend,
-        rejected_events, rejected_quads, {});
-    assert(rejected_layer.status == R::DrawStatus::UnsupportedStage && rejected_events.empty());
+        selected_events, selected_quads, {});
+    assert(selected_layer.status == R::DrawStatus::Success && !selected_events.empty());
+    for (const auto& event : selected_events)
+        assert(event.sample >= 8 * 8 && event.sample < 2 * 8 * 8);
 
     auto mixed_viewport = outputs;
     mixed_viewport[0].viewport_index = 0;
-    const auto rejected_viewport = R::CollectTriangleFragments(
+    selected_events.clear();
+    selected_quads = 0;
+    const auto selected_viewport = R::CollectTriangleFragments(
         mixed_viewport, primitives, fs, raster, merger, 8 * 8 * 3, backend,
-        rejected_events, rejected_quads, {});
-    assert(rejected_viewport.status == R::DrawStatus::UnsupportedStage && rejected_events.empty());
+        selected_events, selected_quads, {});
+    assert(selected_viewport.status == R::DrawStatus::Success && !selected_events.empty());
+    for (const auto& event : selected_events)
+        assert(event.sample >= 8 * 8 && event.sample < 2 * 8 * 8);
+
+    auto invalid_provoking_layer = outputs;
+    invalid_provoking_layer[1].layer = raster.layers;
+    selected_events.clear();
+    selected_quads = 0;
+    const auto rejected_layer = R::CollectTriangleFragments(
+        invalid_provoking_layer, primitives, fs, raster, merger, 8 * 8 * 3, backend,
+        selected_events, selected_quads, {});
+    assert(rejected_layer.status == R::DrawStatus::UnsupportedStage && selected_events.empty());
+
+    auto missing_provoking_viewport = outputs;
+    missing_provoking_viewport[1].has_viewport_index = false;
+    const auto rejected_viewport = R::CollectTriangleFragments(
+        missing_provoking_viewport, primitives, fs, raster, merger, 8 * 8 * 3, backend,
+        selected_events, selected_quads, {});
+    assert(rejected_viewport.status == R::DrawStatus::UnsupportedStage && selected_events.empty());
 }
 
 static void CheckDrawWaveSlicePublication() {
@@ -589,10 +611,28 @@ static void CheckFaceSelectedPolygonMode() {
            indexed_back_lines.primitives.size() == 3);
     auto mixed_viewports = indexed_vertices;
     mixed_viewports[0].viewport_index = 0;
+    auto provoking_one = std::array{primitives[0]};
+    provoking_one[0].provoking_slot = 1;
     const auto mixed_indexed = R::PrepareReplayPrimitives(
-        mixed_viewports, std::span{primitives}.first(1), vertex, fragment, raster);
-    assert(mixed_indexed.status == R::DrawStatus::UnsupportedStage &&
-           mixed_indexed.primitives.empty());
+        mixed_viewports, provoking_one, vertex, fragment, raster);
+    assert(mixed_indexed.status == R::DrawStatus::Success &&
+           mixed_indexed.primitives.size() == 3);
+    for (const auto& line : mixed_indexed.primitives) {
+        assert(line.has_raster_viewport_index && line.raster_viewport_index == 1);
+    }
+
+    auto missing_provoking_viewport = indexed_vertices;
+    missing_provoking_viewport[1].has_viewport_index = false;
+    const auto missing_index = R::PrepareReplayPrimitives(
+        missing_provoking_viewport, provoking_one, vertex, fragment, raster);
+    assert(missing_index.status == R::DrawStatus::UnsupportedStage &&
+           missing_index.primitives.empty());
+    auto out_of_range_viewport = indexed_vertices;
+    out_of_range_viewport[1].viewport_index = static_cast<Word>(indexed_viewports.size());
+    const auto invalid_index = R::PrepareReplayPrimitives(
+        out_of_range_viewport, provoking_one, vertex, fragment, raster);
+    assert(invalid_index.status == R::DrawStatus::UnsupportedStage &&
+           invalid_index.primitives.empty());
 }
 
 static void CheckStencilExportsAndDepthBounds() {

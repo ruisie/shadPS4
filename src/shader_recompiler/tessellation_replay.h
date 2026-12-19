@@ -97,6 +97,12 @@ struct ReplayPrimitive {
     // ordinary raster primitives.
     std::array<Word, 3> adjacency_slots{InvalidSlot, InvalidSlot, InvalidSlot};
     Word provoking_slot{};
+    // Resolved primitive-level graphics indices survive topology expansion
+    // that replaces one polygon with several line or point primitives.
+    Word raster_layer_index{};
+    bool has_raster_layer_index{};
+    Word raster_viewport_index{};
+    bool has_raster_viewport_index{};
 
     Word Slot(Word corner) const {
         return corner < 3 ? output_slots[corner] : adjacency_slots[corner - 3];

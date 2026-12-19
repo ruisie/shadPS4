@@ -408,13 +408,16 @@ are software candidates and still need CPU/Vulkan and PS4 game validation.
 
 ### Layer and viewport selection
 
-The final pre-raster stage supplies RenderTargetIndex/Layer and ViewportIndex. A primitive is
-admitted only when every corner supplies the same defined index, and that index lies within the
-active attachment or viewport range. Layer selects the private sample plane; viewport selection
-happens before clipping and screen transformation. A missing value, mixed per-corner values,
-layer mismatch between color/depth attachments, or out-of-range index rejects the draw before
-fragment events are generated. This bounded rule avoids choosing one corner's value as a guest
-primitive rule; PS4 behavior for inconsistent exports remains unverified.
+The final pre-raster stage supplies RenderTargetIndex/Layer and ViewportIndex. Resolve both from
+the original primitive's provoking corner, before clipping, topology expansion, or generated
+vertices can change the corner numbering. Preserve the resolved values in replay primitives so
+the same attachment plane and viewport are used by every child line/point and every clipped
+triangle. A missing or out-of-range provoking value rejects the draw before fragment events;
+non-provoking corners may carry different values. If one corner provides both the Layer and
+RenderTargetIndex aliases, they must agree. Layer selects the private sample plane; viewport
+selection happens before clipping and screen transformation. The provoking-corner rule is the
+chosen candidate in `gpu_candidate_execution_design.md`; PS4 behavior for inconsistent exports
+remains unverified.
 
 For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
@@ -526,11 +529,12 @@ position, enabled distances, point size and common written parameters, under the
 Face orientation is classified before line edges or point vertices are emitted. When
 `use_vtx_edge_flag` is enabled, VS-to-GS and final-stage MISC.y must be canonical float 0 or 1;
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
-candidate rejects culling, flat fragment inputs, mixed/undefined/out-of-range viewport indices,
+candidate rejects culling, flat fragment inputs, missing/out-of-range provoking-corner viewport indices,
 front-face shader reads, synchronization and tessellation. Clipped outlines with edge-flag input
 remain rejected because generated-edge flag association is unknown. A primitive with one common
-viewport index selects that entry for face classification and later rasterization. A common layer
-index is retained. The GS strip flag-to-edge association is inferred.
+provoking-corner viewport index selects that entry for face classification and later rasterization.
+The provoking-corner layer index is retained through generated lines and points. The GS
+strip flag-to-edge association is inferred.
 Point-size units, rounding and clamp order, point-sprite
 orientation, exact line tie handling, subpixel snapping, wide-line caps, MSAA tie behavior, and
 GS-produced points/lines remain unverified or unsupported. Tessellation routes the existing
