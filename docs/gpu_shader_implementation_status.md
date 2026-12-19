@@ -11,8 +11,8 @@ Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
 
 ## Implemented; validation pending
 
-- The four `S_CBRANCH_CDBG*` conditional branches now compile to fallthrough in the ordinary non-debug virtual queue profile, whose system/user debugger bits are both false. They no longer reject otherwise executable shaders. The compiler still rejects non-SOPP encodings; debugger-enabled execution remains unsupported until debug flags are carried in the wave ABI. No build, test, SPIR-V validation, or game run was performed for this change.
-- Virtual `IMAGE_SAMPLE_CD_CL` now reads both the upper-left lane's explicit gradients and its shader LOD clamp in CPU and Vulkan Wave execution. It rejects cube CD because face-cross LOD selection is not defined by the admitted profile. No build, test, SPIR-V validation, differential run, or game comparison was performed for this change.
+- The four `S_CBRANCH_CDBG*` conditional branches now compile to fallthrough in both native SSA and virtual execution for the ordinary non-debug queue profile, whose system/user debugger bits are both false. They no longer reject otherwise executable shaders. Both paths reject non-SOPP encodings; debugger-enabled execution remains unsupported until debug flags are carried in the execution ABI. No build, test, SPIR-V validation, or game run was performed for this change.
+- Virtual `IMAGE_SAMPLE_CD_CL` now reads both the upper-left lane's explicit gradients and its shader LOD clamp in CPU and Vulkan Wave execution. Face-local cube CD uses the same explicit-gradient evaluator; cube coordinates remain lane-local. No build, test, SPIR-V validation, differential run, or game comparison was performed for this change.
 - Virtual DS ordered-count release-only instructions now keep the current wave's ordered slot; only `wave_done` retires the slot and advances the CPU and Vulkan Wave scheduler. No build, test, differential run, or game comparison was performed for this change.
 
 ## Implemented and tested on this branch

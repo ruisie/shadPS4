@@ -25,10 +25,10 @@
 
 | 差し替え点 | 最初に実装する候補 | 比較用の設定 |
 | --- | --- | --- |
-| DS ordered 生成枠・返り値 | 発行元の連番、更新前の counter、最下位有効 lane、done で次 wave | 返り値と選択 lane を個別に比較。release 後の ownership を比較 |
+| DS ordered 生成枠・返り値 | 発行元の連番、更新前の counter、最下位有効 lane の value、old を有効 lane 全体へ返し、done で次 wave | 返り値と選択 lane を個別に比較。release 後の ownership を比較 |
 | 競合する返り値付き atomic | 同じ wave 内の lane 昇順、wave 間は生成順 | lane 降順、異なる wave 順 |
 | 浮動小数点の境界 | 既存 software 演算、F32 FIXUP の ISA 表、後述の SCALE 拡張 | payload・符号・丸めの切替は演算単位 |
-| Texture CD | 固定 upper-left lane の勾配、shader clamp は lane ごとに適用 | first-active 勾配、quad 共通 clamp |
+| Texture CD | 固定 upper-left lane の勾配と shader clamp を quad 内で共有 | first-active 勾配、lane ごとの shader clamp |
 | Tessellation | 既存 mesh 生成と primitive 順、patch-local FIFO14、境界で flush | reuse 無効、LRU、容量変更、trace 順 |
 | Layer / viewport | 元 primitive の provoking corner | corner 0、全 corner が等しい場合だけ |
 | Fragment | 2×2 quad、初期 EXEC は covered、WQM で valid quad へ拡張 | helper 有効範囲、centroid priority、sample-rate packing |
@@ -107,7 +107,7 @@ dispatch なら group linear index と group-local wave index、graphics なら 
 | wave が要求 | active の最下位 lane の Value を取得。空 EXEC は戻り値を変更せず要求を生成しない。ソース検査失敗は一括失敗 |
 | grant | `sequence==next` かつ owner が空か self の場合のみ。old を保存し add は mod 2^32、swap は Value に置換 |
 | release/done | release で owner を空にし、done でその sequence を退役。release のみの場合は同じ sequence の次要求を待つ |
-| completion | 選択した lane の dst だけに old を書く。PC で照合し一回消費する |
+| completion | 同じ old を EXEC の全 lane の dst に書く。PC で照合し一回消費する |
 | END | この scope に pending がない wave を退役させる。所有中の wave が END したら protocol failure |
 | 進行不能 | grant/runnable がない場合、循環待ちなら失敗。checkpoint と再開上限は既存 scheduler を利用 |
 
@@ -136,8 +136,9 @@ CD の全 compare/clamp/offset encoding は native explicit-gradient lowering �
 1. quad を論理 lane `lane & ~3` でそろえ、入力の raw gradients を PC の read-set
    に保存。固定 lane 0 は quad の最初の論理 lane を選ぶ。first-active は
    `ctz(active & quad_mask)`。fixed source が未定義または valid 外なら
-   `UndefinedInput`。どちらでも quad の各 lane は自分の座標・dref・trailing shader
-   LOD clamp を保持する。
+   `UndefinedInput`。座標、array slice、dref、offset と宛先は各 lane の値を使う。
+   shader LOD clamp は gradients と同じ固定 lane から読む。cube では既に face-local
+   として供給された明示勾配だけを使い、face 空間への再投影はしない。
 2. 候補 2D の rho は `max(length(dx*size),length(dy*size))`。
    `rho==0` は negative LOD、その他は `log2(rho)`。
    既存 virtual の入出力精度と sampler の選択を共用し、候補のために CPU/GPU で
@@ -148,8 +149,8 @@ CD の全 compare/clamp/offset encoding は native explicit-gradient lowering �
    address は元の face と座標で独立に計算する。この source-face 選択は推定候補であり、
    実機比較前の動作として扱う。
 3. 候補の順序は raw LOD、shader/sampler bias、shader の LOD clamp、sampler と
-   view の range。CD の raw gradient LOD は選択 lane で quad 内共有し、trailing shader
-   clamp と compare reference は各 lane の値を使う。
+   view の range。CD の raw gradient LOD と shader clamp は選択 lane で quad 内共有し、
+   compare reference は各 lane の値を使う。
    min/mag は bias と clamp の合成結果から既存の virtual 判定に渡す。
    LZ は mip 0、explicit LOD は TA 推定値を置き換える。fractional mip blend は既存
    filter evaluator。gather は整数 mip を選び、通常 sample の weighted color を合成しない。

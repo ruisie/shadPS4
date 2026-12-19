@@ -10,9 +10,9 @@
 
 ## CD sample
 
-- 初期対象は既存 virtual の明示勾配 sampler が扱える非 cube の 2D/2D array。CD は常に virtual を初期選択とする。将来 native を受理する場合は texture 寸法・sampler/view、勾配、clamp と quad の対応をコンパイル時に証明する。既存の native `Grad` へ無条件に落とさない。
+- 初期対象は既存 virtual の明示勾配 sampler が扱える 2D/2D array と、face-local 座標・明示勾配を持つ cube。CD は常に virtual を初期選択とする。cube の face 空間への再投影は行わない。将来 native を受理する場合は texture 寸法・sampler/view、勾配、clamp と quad の対応をコンパイル時に証明する。既存の native `Grad` へ無条件に落とさない。
 - 生きている quad ごとに `first = lane & ~3` を選ぶ。source は固定 `first` で、EXEC 外の helper でも valid かつ gradient/clamp が defined なら読む。source が invalid/undefined の場合は `UndefinedInput`。別 lane に差し替えない。結果を使うのは既存の実行マスクに含まれる lane。座標、array slice、dref、offset と宛先は lane ごとに維持する。
-- CPU の `ExplicitLodQ8` と GLSL の同等処理で source の raw LOD を一度だけ求める。実装は同一 quad のローカル配列に `{lod_q8, clamp_raw}` を作り、既存 sampler に配布する。`CL` は D と同じ下限 clamp を採用する。source の clamp を Q8 に変換し、`0 <= clamp <= sampler_max` を確認する。`lower=max(sampler_min,shader_min)`、`biased=clamp(raw_lod+sampler_bias,lower,sampler_max)`。`biased` で min/mag を選んでから view の最終 mip を上限にする。すべての tap を組み立ててから trace と宛先を公開する。cube の face 空間への勾配変換は別設計として残す。
+- CPU の `ExplicitLodQ8` と GLSL の同等処理で source の raw LOD を一度だけ求める。実装は同一 quad のローカル配列に `{lod_q8, clamp_raw}` を作り、既存 sampler に配布する。`CL` は D と同じ下限 clamp を採用する。source の clamp を Q8 に変換し、`0 <= clamp <= sampler_max` を確認する。`lower=max(sampler_min,shader_min)`、`biased=clamp(raw_lod+sampler_bias,lower,sampler_max)`。`biased` で min/mag を選んでから view の最終 mip を上限にする。すべての tap を組み立ててから trace と宛先を公開する。cube は各 lane の face-local 座標を維持し、選択 lane の face-local 勾配を全 quad lane で共有する。
 - CPU/GLSL で既存の全 valid・全同値の CD 結果は維持。mip 色 `{10,20,30,40}` で lane 0 が mip 0、lane 1 が mip 2 なら全実行 lane が mip 0 を使う。lane 0 が defined helper でも同じ結果、未定義なら書き込みなし。異なる clamp、lane ごとの異なる UV、lane 32 からの quad、異なる cube face を別々に確認する。固定 lane と clamp 共有は PS4 未測定の採用値。
 
 ## B128 条件交換と ordered count

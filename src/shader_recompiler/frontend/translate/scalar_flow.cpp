@@ -64,6 +64,16 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_CBRANCH_EXECNZ:
     case Opcode::S_BRANCH:
         return;
+    case Opcode::S_CBRANCH_CDBGSYS:
+    case Opcode::S_CBRANCH_CDBGUSER:
+    case Opcode::S_CBRANCH_CDBGSYS_OR_USER:
+    case Opcode::S_CBRANCH_CDBGSYS_AND_USER:
+        // Normal game queues do not expose debugger condition flags. Keep
+        // these SOPP instructions as fallthrough, matching the virtual queue
+        // profile; a debugger-enabled native ABI must carry the flags first.
+        if (inst.encoding != InstEncoding::SOPP)
+            return LogMissingOpcode(inst);
+        return;
     case Opcode::S_ICACHE_INV:
         // The guest instruction stream is already decoded, but preserve the
         // cache-invalidation ordering point for subsequent memory operations.

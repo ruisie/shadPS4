@@ -2855,8 +2855,6 @@ private:
         // array slices, comparison values, offsets and destinations stay
         // lane-local.
         if (coarse_gradients) {
-            if (cube)
-                return Status::InvalidProgram;
             for (Word first = 0; first < Width; first += 4) {
                 const Mask quad = Mask{15} << first;
                 if (!(active & quad))

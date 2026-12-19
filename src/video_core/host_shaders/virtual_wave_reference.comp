@@ -4398,7 +4398,6 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     if(a>256u-operands)return INVALID;
     for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
     if (coarse_gradients) {
-        if(cube)return INVALID;
         for (uint first_lane = 0u; first_lane < 64u; first_lane += 4u) {
             uvec2 quad = first_lane < 32u ? uvec2(15u << first_lane, 0u)
                                          : uvec2(0u, 15u << (first_lane - 32u));
