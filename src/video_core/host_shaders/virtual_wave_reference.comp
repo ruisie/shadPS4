@@ -7009,7 +7009,7 @@ uint step_wave(uint w) {
             component_bytes, components, number, packed_format);
         uint packed_word = words[base+SGPR+b+1u];
         uint selection_word = words[base+SGPR+b+3u];
-        if ((!atom && !packed && payload != 15u &&
+        if ((!atom && !packed &&
              !coherent_identity_selection(packed_word, selection_word)) ||
             (packed && !packed_image_mask(packed_word,selection_word,payload,true)) ||
             (converted_format && atom) || (!packed && !converted_format && !atom && payload == 7u))

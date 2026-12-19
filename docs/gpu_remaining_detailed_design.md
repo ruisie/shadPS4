@@ -185,9 +185,9 @@ comparison was run.
 Typed image stores compact selected-channel operands into consecutive VGPRs; the dmask bit order
 maps those operands to destination texel channels. Virtual CPU and Vulkan execution now accept
 sparse masks, quantize each operand using its destination channel format, and merge only selected
-channels with the prior texel. Partial stores require identity component selection; non-identity
-selection remains rejected because the destination-channel mask after guest swizzling is not
-modeled. Multiple lanes in one workgroup can merge disjoint channels at the same texel; conflicting
+channels with the prior texel. Virtual typed stores require identity component selection;
+non-identity selection remains rejected because guest store swizzling is not modeled. Multiple
+lanes in one workgroup can merge disjoint channels at the same texel; conflicting
 values for a shared selected channel reject. Partial stores keep the exclusive image-trace class,
 so graphics replay rejects cross-invocation overlap without an ordering proof. Native translation
 sends every non-`0xf` store to virtual execution because
@@ -898,9 +898,10 @@ then use the selected component for all out-of-range taps, including layer
 edges. Custom borders admit fixed-size formats handled by the storage codec,
 identity physical channel selection, and masks contained in the format's
 component count. The resource is immutable in parallel read-only dispatches
-and uses the same raw-buffer header ABI as the other virtual resources. For admitted 2D
-and 2D-array depth comparisons, each out-of-range XY tap compares the reference
-value with the table's red component before filtering; custom red borders
+and uses the same raw-buffer header ABI as the other virtual resources. For
+admitted 2D and 2D-array depth comparisons, each out-of-range XY tap compares
+the reference value with the table's red component before filtering; custom
+red borders
 outside the admitted normalized depth range are rejected. 1D and 3D depth
 comparison sampling remains rejected by the sampler profile.
 

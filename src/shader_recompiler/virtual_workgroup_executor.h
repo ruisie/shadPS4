@@ -2470,7 +2470,7 @@ private:
         if ((packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
             (format && atomic) || (!packed && !format && !atomic && payload == 7u))
             return Status::InvalidProgram;
-        if (!atomic && !packed && payload != 15u &&
+        if (!atomic && !packed &&
             !FlatImageSnapshot::IdentityPhysicalSelection(wave.sgpr[inst.b + 1],
                                                             wave.sgpr[inst.b + 3]))
             return Status::InvalidProgram;
