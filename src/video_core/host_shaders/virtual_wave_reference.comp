@@ -3810,7 +3810,8 @@ bool fp64_conversion_admissible(uint f, uvec2 x) {
 bool modifier_int_to_float(uint f){return f==31u||f==32u;}
 const uint MODIFIER_HALF_TO_F32 = 33u, MODIFIER_F32_TO_HALF = 34u;
 const uint MODIFIER_MUL_HIGH24_U = 35u, MODIFIER_MUL_HIGH24_S = 36u;
-const uint MODIFIER_MAX = MODIFIER_MUL_HIGH24_S;
+const uint MODIFIER_CONDITIONAL_SELECT = 37u;
+const uint MODIFIER_MAX = MODIFIER_CONDITIONAL_SELECT;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool valid_sdwa_float_selection(uint f,uint src,uint dst){
     if(f==MODIFIER_HALF_TO_F32)return (src==4u||src==5u)&&dst==6u;
@@ -3855,7 +3856,7 @@ uint modifier_input(uint x,uint m){
     if((m&2u)!=0u)x^=0x80000000u;
     return x;
 }
-uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane){
+uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     switch(f){
     case 0u:return x;
     case 1u:return ~x;
@@ -3900,6 +3901,7 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane){
         int sy=int(((y&0xffffffu)^0x800000u)-0x800000u);
         int hi,lo; imulExtended(sx,sy,hi,lo); return uint(hi);
     }
+    case MODIFIER_CONDITIONAL_SELECT:return condition?y:x;
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -6332,6 +6334,7 @@ uint step_wave(uint w) {
         bool sx=(imm.x&(1u<<18u))!=0u,sy=(imm.x&(1u<<19u))!=0u,
              unary=modifier_unary(f),preserve=unused==2u&&ds!=6u;
         bool accumulate=f==28u,floating=modifier_float(f);
+        bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
         bool conversion=modifier_int_to_float(f);
         bool bad_float_selection=conversion
             ? s0==6u||ds!=6u||m0!=0u||imm.y!=0u||(f==32u&&sx)
@@ -6344,6 +6347,7 @@ uint step_wave(uint w) {
                        mode != 0u || m0 != 0u || m1 != 0u || imm.y != 0u) ||
            (unary&&(b!=0u||kb!=0u||s1!=6u||sy)))return INVALID;
         if(empty_mask(exec_mask))break;
+        if(conditional_select&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
         if(!defined_operand(base,ka,a,exec_mask)||
            (!unary&&!defined_operand(base,kb,b,exec_mask))||
            ((preserve||accumulate)&&!defined_mask(base,dst,exec_mask)))return UNDEFINED_INPUT;
@@ -6364,7 +6368,8 @@ uint step_wave(uint w) {
             if (floating && !fp_valid_operands(modifier_float_function(f), x, y, mode))
                 return UNDEFINED_INPUT;
             uint old_value = preserve ? read_v(base, dst, lane) : 0u;
-            values[lane] = sdwa_write(old_value, modifier_eval(f, x, y, mode, lane), ds, unused);
+            values[lane] = sdwa_write(old_value,
+                modifier_eval(f,x,y,mode,lane,lane_set(get_mask(base+VCC),lane)),ds,unused);
         }
         for (uint lane = 0u; lane < 64u; ++lane)
             if (lane_set(exec_mask, lane)) write_v(base, dst, lane, values[lane]);
@@ -6377,6 +6382,7 @@ uint step_wave(uint w) {
         bool bound=(imm.x&512u)!=0u,fetch_inactive=(imm.x&0x80000000u)!=0u,
              unary=modifier_unary(f),accumulate=f==28u,
              floating=modifier_float(f);
+        bool conditional_select=f==MODIFIER_CONDITIONAL_SELECT;
         if((imm.y&~1u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
@@ -6388,6 +6394,7 @@ uint step_wave(uint w) {
             bool source_valid=src<64u&&lane_set(valid,src);
             bool available=source_valid&&(fetch_inactive||lane_set(exec_mask,src));
             if(!available&&!bound)continue;
+            if(conditional_select&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
             if((available&&!lane_set(get_mask(base+VGPR_DEFINED+a*2u),src))||
                (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane)))return UNDEFINED_INPUT;
             uint x=modifier_input(available?read_v(base,a,src):0u,m0);
@@ -6398,7 +6405,8 @@ uint step_wave(uint w) {
                 values[lane]=fp_ternary(1u,x,y,old_value,mode);
             } else {
                 if(floating&&(!fp_finite(x)||!fp_finite(y)))return UNDEFINED_INPUT;
-                values[lane]=modifier_eval(f,x,y,mode,lane);
+                values[lane]=modifier_eval(f,x,y,mode,lane,
+                    lane_set(get_mask(base+VCC),lane));
             }
             writes[lane>>5u]|=1u<<(lane&31u);
         }

@@ -524,6 +524,7 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_MUL_U32_U24:return F::Mul24U;
     case Opcode::V_MUL_HI_U32_U24:return F::MulHigh24U;
     case Opcode::V_MUL_HI_I32_I24:return F::MulHigh24S;
+    case Opcode::V_CNDMASK_B32:return F::ConditionalSelect;
     default:return std::nullopt;
     }
 }
