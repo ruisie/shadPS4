@@ -677,7 +677,8 @@ inline bool EqaaReplayFits(const EqaaFrame& frame, std::uint64_t limit = MaxEqaa
     // Expanded logical frame and a backend transactional scratch copy.
     if (!consume(std::uint64_t{*pixels} * frame.coverage, sizeof(SampleState), 2))
         return false;
-    if (!consume(frame.depth.maps.size(), sizeof(EqaaMap), 3) ||
+    if (!consume(*pixels, sizeof(std::uint16_t), 1) ||
+        !consume(frame.depth.maps.size(), sizeof(EqaaMap), 3) ||
         !consume(frame.depth.storage.size(), sizeof(EqaaAnchor), 3))
         return false;
     for (const auto& plane : frame.colors)
@@ -725,13 +726,15 @@ struct EqaaColorClass {
     RawColor value{};
     Raw count{};
     Raw first_sample{UndefinedEqaaSlot};
+    Raw mapped_slot{UndefinedEqaaSlot};
     bool has_unupdated{};
     Raw assigned_slot{UndefinedEqaaSlot};
 };
 
 inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
                                   std::span<const SampleState> logical, Raw logical_base,
-                                  Raw coverage, Raw target, std::span<const Raw> updated_masks) {
+                                  Raw coverage, Raw target, std::span<const Raw> updated_masks,
+                                  bool preserve_matching_raw = true) {
     if (!plane.slots || plane.slots > coverage || target >= TargetCount ||
         logical_base % coverage != 0 ||
         logical_base > logical.size() || coverage > logical.size() - logical_base ||
@@ -768,6 +771,9 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
         }
         auto& color = classes[found];
         ++color.count;
+        color.mapped_slot = color.mapped_slot == UndefinedEqaaSlot
+                                ? old_slot
+                                : std::min(color.mapped_slot, old_slot);
         color.has_unupdated |= updated_masks.empty() ||
                                (updated_masks[logical_base + sample] & (1u << target)) == 0;
     }
@@ -789,6 +795,13 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
     std::array<bool, 16> used{};
     for (Raw rank = 0; rank < kept; ++rank) {
         auto& color = classes[order[rank]];
+        if (!preserve_matching_raw) {
+            if (color.mapped_slot < plane.slots && !used[color.mapped_slot]) {
+                color.assigned_slot = color.mapped_slot;
+                used[color.assigned_slot] = true;
+            }
+            continue;
+        }
         for (Raw slot = 0; slot < plane.slots; ++slot) {
             if (previously_referenced[slot] &&
                 plane.storage[storage_base + slot] == color.value) {
@@ -836,13 +849,25 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
 // Multiple coverage samples may refer to the same physical slot only if
 // all their resulting values agree, including untouched coverage samples.
 // Retain bytes of unused slots and reject contradictions transactionally.
+// mapping_observations are already applied to frame and represent explicit
+// slot choices, so they take precedence over candidate raw-color retention.
 inline bool CompactEqaaFrame(EqaaFrame& frame, std::span<const SampleState> logical,
-                             const MergerState& state, std::span<const Raw> updated_masks = {}) {
+                             const MergerState& state, std::span<const Raw> updated_masks = {},
+                             std::span<const EqaaMapUpdate> mapping_observations = {}) {
     const auto pixels = frame.Pixels();
     if (!pixels || logical.size() != std::uint64_t{*pixels} * frame.coverage ||
         (!updated_masks.empty() && updated_masks.size() != logical.size()) || !frame.Valid(state))
         return false;
     auto next = frame;
+    std::vector<std::uint16_t> mapping_mask;
+    if (!mapping_observations.empty()) {
+        mapping_mask.resize(*pixels);
+        for (const auto& update : mapping_observations) {
+            if (update.pixel >= *pixels || update.target > TargetCount)
+                return false;
+            mapping_mask[update.pixel] |= std::uint16_t{1} << update.target;
+        }
+    }
     for (Raw pixel = 0; pixel < *pixels; ++pixel) {
         std::array<std::optional<EqaaAnchor>, 16> anchors{};
         for (Raw sample = 0; sample < frame.coverage; ++sample) {
@@ -864,9 +889,11 @@ inline bool CompactEqaaFrame(EqaaFrame& frame, std::span<const SampleState> logi
             auto& plane = next.colors[target];
             if (!plane.slots)
                 continue;
+            const bool has_mapping_observation =
+                !mapping_mask.empty() && (mapping_mask[pixel] & (std::uint16_t{1} << target));
             if (!CompactEqaaColorPlane(plane, next.colors[target].maps[pixel], logical,
                                        std::size_t{pixel} * frame.coverage, frame.coverage, target,
-                                       updated_masks))
+                                       updated_masks, !has_mapping_observation))
                 return false;
         }
     }
@@ -945,7 +972,7 @@ EqaaReplayResult ReplayEqaa(const MergerState& state, EqaaFrame& frame,
         }
         if (!ApplyEqaaMapUpdates(next, epoch.updates))
             return {EqaaReplayStatus::InvalidMap};
-        if (!CompactEqaaFrame(next, *logical, state, updated_masks))
+        if (!CompactEqaaFrame(next, *logical, state, updated_masks, epoch.updates))
             return {EqaaReplayStatus::ConflictingSlots};
         ++result.epochs;
         result.events += epoch.event_count;
