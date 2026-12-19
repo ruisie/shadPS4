@@ -750,6 +750,7 @@ uint validate_lds_conditional128(uint base,uvec2 mask,uint dst,uint a,uint b,uve
     uint kind=(flags>>17u)&3u, encoded=(flags>>20u)&15u, cmp_reg=flags>>24u;
     if ((imm.y & ~(LDS_ATOMIC_WIDE128 | 4u)) != 0u ||
         (imm.y & 7u) != 4u || kind != 2u || (flags & (1u<<19u)) == 0u ||
+        (flags & (1u<<16u)) == 0u ||
         encoded != 1u || cmp_reg != 0u || a >= 256u || b > 252u || dst > 252u)
         return INVALID;
     if (!defined_mask(base,a,mask)) return UNDEFINED_INPUT;

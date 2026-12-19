@@ -4586,6 +4586,10 @@ private:
         if ((extension & ~Mask{LdsAtomicWide128 | DataShareAtomicExtension(
                                    AtomicFunction::ConditionalExchange)}) != 0 ||
             (extension & 7u) != DataShareAtomicExtension(AtomicFunction::ConditionalExchange) ||
+            // B128 is still a wide DS operation. Reject a malformed internal
+            // instruction that relies on the extension alone to select the
+            // four-word path.
+            !(flags & (1u << 16)) ||
             kind != 2 || !rtn || encoded != static_cast<Word>(AtomicFunction::CmpSwap) ||
             compare_reg || inst.a >= VectorRegisters || inst.b > VectorRegisters - width ||
             inst.dst > VectorRegisters - width)
