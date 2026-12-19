@@ -1032,9 +1032,10 @@ enum class ModifierFunction : Word {
     AddCarryOut, SubBorrowOut, SubRevBorrowOut, AddCarryIn,
     SubBorrowIn, SubRevBorrowIn,
     TruncF32, CeilF32, FloorF32, FractF32, LdexpF32,
+    RoundEvenF32, MinF32, MaxF32,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
-static_assert(static_cast<Word>(ModifierFunction::LdexpF32) < 64);
+static_assert(static_cast<Word>(ModifierFunction::MaxF32) < 64);
 constexpr bool ModifierIntToFloat(ModifierFunction f) {
     return f == ModifierFunction::SignedToF32 || f == ModifierFunction::UnsignedToF32;
 }
@@ -1072,17 +1073,18 @@ constexpr bool ValidSdwaFloatSelection(ModifierFunction f, Word src, Word dst) {
 constexpr bool ModifierUnary(ModifierFunction f) {
     return f == ModifierFunction::Move || f == ModifierFunction::Not ||
            f == ModifierFunction::ReverseBits ||
-           (f >= ModifierFunction::TruncF32 && f <= ModifierFunction::FractF32) ||
+           ((f >= ModifierFunction::TruncF32 && f <= ModifierFunction::FractF32) ||
+            f == ModifierFunction::RoundEvenF32) ||
            (f >= ModifierFunction::FindLow && f <= ModifierFunction::FindHighS) ||
            ModifierIntToFloat(f) || ModifierHalfConversion(f);
 }
 constexpr bool ModifierFloat(ModifierFunction f) {
     return (f >= ModifierFunction::AddF32 && f <= ModifierFunction::MulF32) ||
            ModifierIntToFloat(f) || ModifierHalfConversion(f) ||
-           (f >= ModifierFunction::TruncF32 && f <= ModifierFunction::LdexpF32);
+           (f >= ModifierFunction::TruncF32 && f <= ModifierFunction::MaxF32);
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::LdexpF32;
+    return f <= ModifierFunction::MaxF32;
 }
 constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
     using F = ModifierFunction;
@@ -1101,6 +1103,9 @@ constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
     case F::FloorF32: return Fn::Floor;
     case F::FractF32: return Fn::Fract;
     case F::LdexpF32: return Fn::Ldexp;
+    case F::RoundEvenF32: return Fn::RoundEven;
+    case F::MinF32: return Fn::Min;
+    case F::MaxF32: return Fn::Max;
     default: return Fn::Add;
     }
 }
@@ -1248,6 +1253,9 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
     case F::FloorF32:
     case F::FractF32:
     case F::LdexpF32:
+    case F::RoundEvenF32:
+    case F::MinF32:
+    case F::MaxF32:
         return Float32::Evaluate(ModifierFloatFunction(f), x, y, mode);
     case F::AddCarryOut:return EvalAlu(AluFunction::AddU,x,y,false,true).value;
     case F::SubBorrowOut:return EvalAlu(AluFunction::SubU,x,y,false,true).value;

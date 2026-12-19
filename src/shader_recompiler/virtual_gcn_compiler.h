@@ -542,6 +542,9 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_FLOOR_F32:return F::FloorF32;
     case Opcode::V_FRACT_F32:return F::FractF32;
     case Opcode::V_LDEXP_F32:return F::LdexpF32;
+    case Opcode::V_RNDNE_F32:return F::RoundEvenF32;
+    case Opcode::V_MIN_F32:return F::MinF32;
+    case Opcode::V_MAX_F32:return F::MaxF32;
     default:return std::nullopt;
     }
 }

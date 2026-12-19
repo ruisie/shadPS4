@@ -3823,7 +3823,8 @@ const uint MODIFIER_SUBREV_BORROW_OUT = 46u, MODIFIER_ADD_CARRY_IN = 47u;
 const uint MODIFIER_SUB_BORROW_IN = 48u, MODIFIER_SUBREV_BORROW_IN = 49u;
 const uint MODIFIER_TRUNC_F32 = 50u, MODIFIER_CEIL_F32 = 51u, MODIFIER_FLOOR_F32 = 52u;
 const uint MODIFIER_FRACT_F32 = 53u, MODIFIER_LDEXP_F32 = 54u;
-const uint MODIFIER_MAX = MODIFIER_LDEXP_F32;
+const uint MODIFIER_RNDNE_F32 = 55u, MODIFIER_MIN_F32 = 56u, MODIFIER_MAX_F32 = 57u;
+const uint MODIFIER_MAX = MODIFIER_MAX_F32;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool modifier_half_arithmetic(uint f){return f>=MODIFIER_HALF_ADD&&f<=MODIFIER_HALF_MAX;}
 bool modifier_writes_vcc(uint f){return f>=MODIFIER_ADD_CARRY_OUT&&f<=MODIFIER_SUBREV_BORROW_IN;}
@@ -3842,9 +3843,10 @@ bool valid_sdwa_float_selection(uint f,uint src,uint dst){
     return src==6u&&(f!=28u||dst==6u);
 }
 bool modifier_unary(uint f){return f==0u||f==1u||f==17u||(f>=21u&&f<=23u)||
-    (f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FRACT_F32)||modifier_int_to_float(f)||modifier_half_conversion(f);}
+    (f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_FRACT_F32)||f==MODIFIER_RNDNE_F32||
+    modifier_int_to_float(f)||modifier_half_conversion(f);}
 bool modifier_float(uint f){return (f>=13u&&f<=16u)||f==28u||modifier_int_to_float(f)||
-    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_LDEXP_F32);}
+    modifier_half_conversion(f)||(f>=MODIFIER_TRUNC_F32&&f<=MODIFIER_MAX_F32);}
 uint modifier_float_function(uint f){
     if(f==31u)return 7u;
     if(f==32u)return 8u;
@@ -3855,6 +3857,9 @@ uint modifier_float_function(uint f){
     if(f==MODIFIER_FLOOR_F32)return 5u;
     if(f==MODIFIER_FRACT_F32)return FP_FRACT;
     if(f==MODIFIER_LDEXP_F32)return FP_LDEXP;
+    if(f==MODIFIER_RNDNE_F32)return 6u;
+    if(f==MODIFIER_MIN_F32)return FP_MIN;
+    if(f==MODIFIER_MAX_F32)return FP_MAX;
     if(f==13u)return 0u;
     if(f==14u||f==15u)return 1u;
     if(f==16u)return 2u;
@@ -3956,6 +3961,9 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane,bool condition){
     case MODIFIER_FLOOR_F32:return fp_eval(5u,x,0u,mode);
     case MODIFIER_FRACT_F32:return fp_eval(FP_FRACT,x,0u,mode);
     case MODIFIER_LDEXP_F32:return fp_eval(FP_LDEXP,x,y,mode);
+    case MODIFIER_RNDNE_F32:return fp_eval(6u,x,0u,mode);
+    case MODIFIER_MIN_F32:return fp_eval(FP_MIN,x,y,mode);
+    case MODIFIER_MAX_F32:return fp_eval(FP_MAX,x,y,mode);
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
