@@ -363,6 +363,17 @@ constexpr Word GdsStorageMultiplier(ResourceKind kind) {
     return kind == ResourceKind::GdsSynchronizedSnapshot ? 2 : 1;
 }
 
+inline bool ValidGdsRangeDescriptor(const std::array<Word, 4>& descriptor, Word gds_words) {
+    if (descriptor[2] || descriptor[3] || descriptor[0] % sizeof(Word) ||
+        descriptor[1] % sizeof(Word) || (!descriptor[1] && descriptor[0]))
+        return false;
+    if (!descriptor[1])
+        return true;
+    const Word base = descriptor[0] / sizeof(Word);
+    const Word size = descriptor[1] / sizeof(Word);
+    return size && base <= gds_words && size <= gds_words - base;
+}
+
 constexpr Word TrackDispatchGds(Word previous, Word group, Word access,
                                 bool exclusive_writes = false) {
     if (!previous || (previous & GdsOwnerMask) == group)
@@ -3345,7 +3356,7 @@ private:
             const auto count = buffer.data.size() / multiplier;
             if (gds || !count || count > MaxGdsWords || buffer.data.size() % multiplier ||
                 buffer.sgpr || buffer.scalar_readable || buffer.read_only || buffer.image_alias ||
-                buffer.descriptor != std::array<Word, 4>{})
+                !ValidGdsRangeDescriptor(buffer.descriptor, static_cast<Word>(count)))
                 return std::nullopt;
             gds = &buffer;
             // A full-dispatch fence applies only to the dispatch-private
@@ -3500,6 +3511,7 @@ private:
         std::span<Word> last_group;
         Word owner{};
         ResourceKind kind = ResourceKind::GdsSnapshot;
+        Word gds_vm_base_bytes{}, gds_vm_size_bytes{};
         for (const auto& buffer : buffers) {
             if (!IsGdsSnapshot(buffer.kind))
                 continue;
@@ -3507,9 +3519,12 @@ private:
             const auto words = buffer.data.size() / multiplier;
             if (!snapshot.empty() || !words || words > MaxGdsWords ||
                 buffer.data.size() % multiplier ||
-                buffer.sgpr || buffer.scalar_readable || buffer.descriptor != std::array<Word, 4>{})
+                buffer.sgpr || buffer.scalar_readable ||
+                !ValidGdsRangeDescriptor(buffer.descriptor, static_cast<Word>(words)))
                 return Status::InvalidProgram;
             snapshot = buffer.data.first(words);
+            gds_vm_base_bytes = buffer.descriptor[0];
+            gds_vm_size_bytes = buffer.descriptor[1];
             if (multiplier > 1)
                 access_state = buffer.data.subspan(words, words);
             if (buffer.kind == ResourceKind::GdsDispatchSnapshot ||
@@ -3557,8 +3572,18 @@ private:
             return Status::InvalidProgram;
         const Word phase = static_cast<Word>(generation) << GdsPhaseShift;
         const Word wave_bit = access_state.empty() ? 0u : 1u << wave_index;
-        const Word base = ordered ? 0u : wave.m0 >> 16;
-        const Word size = ordered ? static_cast<Word>(snapshot.size_bytes()) : wave.m0 & 0xffffu;
+        Word base = ordered ? 0u : wave.m0 >> 16;
+        Word size = ordered ? static_cast<Word>(snapshot.size_bytes()) : wave.m0 & 0xffffu;
+        if (gds_vm_size_bytes) {
+            if (ordered) {
+                base = gds_vm_base_bytes;
+                size = gds_vm_size_bytes;
+            } else {
+                if (base > gds_vm_size_bytes || size > gds_vm_size_bytes - base)
+                    return Status::MemoryFault;
+                base += gds_vm_base_bytes;
+            }
+        }
         const Word offset = inst.imm & 0xffffu;
         if ((base & (alignment - 1)) || base + size > snapshot.size_bytes())
             return Status::MemoryFault;

@@ -60,6 +60,8 @@ public:
     void DispatchDirect(u32 queue_id = 0);
     void DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue_id = 0);
     bool RecordVirtualGdsSwitchRegister(u32 queue_id, u32 register_address, u32 value);
+    bool ResolveVirtualGdsAllocation(u32 queue_id, u32& base_words, u32& size_words,
+                                     bool& register_state_seen) const;
     bool ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count,
                                      bool& register_state_seen) const;
     void ResetVirtualGwsQueue(u32 queue_id);

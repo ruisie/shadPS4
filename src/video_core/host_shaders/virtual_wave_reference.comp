@@ -5363,7 +5363,10 @@ bool gws_dispatch_backing(out uint backing, out uint count,
         } else if (tag == GDS_SNAPSHOT_BINDING || tag == GDS_ATOMIC_BINDING ||
                    tag == GDS_DISPATCH_BINDING || tag == GDS_SYNC_BINDING ||
                    tag == GDS_DRAW_BINDING || tag == GDS_SNAPSHOT_WRITE_BINDING) {
-            if (seen_gds || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
+            uint gds_base_bytes = words[at], gds_size_bytes = words[at + 1u];
+            if (seen_gds || words[at + 2u] != 0u || words[at + 3u] != 0u ||
+                (gds_base_bytes & 3u) != 0u || (gds_size_bytes & 3u) != 0u ||
+                (gds_size_bytes == 0u && gds_base_bytes != 0u))
                 return false;
             seen_gds = true;
             if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_ATOMIC_BINDING &&
@@ -5373,6 +5376,10 @@ bool gws_dispatch_backing(out uint backing, out uint count,
             uint multiplier = tag == GDS_DISPATCH_BINDING ? 4u : 1u;
             if (first > params.buffer_words || logical == 0u || logical > 16384u ||
                 logical > (params.buffer_words - first) / multiplier)
+                return false;
+            if (gds_size_bytes != 0u &&
+                (gds_base_bytes / 4u > logical ||
+                 gds_size_bytes / 4u > logical - gds_base_bytes / 4u))
                 return false;
             if (tag == GDS_DISPATCH_BINDING) {
                 gds_first = first;
@@ -7352,6 +7359,7 @@ uint step_wave(uint w) {
         }
 
         uint first = 0u, count = 0u;
+        uint gds_vm_base_bytes = 0u, gds_vm_size_bytes = 0u;
         uint kind = GDS_SNAPSHOT_BINDING;
         for (uint r = 0u; r < buffer_count; ++r) {
             uint at = buffer_base + r * 7u;
@@ -7359,7 +7367,11 @@ uint step_wave(uint w) {
             if (tag != GDS_SNAPSHOT_BINDING && tag != GDS_SNAPSHOT_WRITE_BINDING &&
                 tag != GDS_SYNC_BINDING && tag != GDS_DISPATCH_BINDING &&
                 tag != GDS_ATOMIC_BINDING && tag != GDS_DRAW_BINDING) continue;
-            if (count != 0u || (words[at] | words[at + 1u] | words[at + 2u] | words[at + 3u]) != 0u)
+            gds_vm_base_bytes = words[at];
+            gds_vm_size_bytes = words[at + 1u];
+            if (count != 0u || words[at + 2u] != 0u || words[at + 3u] != 0u ||
+                (gds_vm_base_bytes & 3u) != 0u || (gds_vm_size_bytes & 3u) != 0u ||
+                (gds_vm_size_bytes == 0u && gds_vm_base_bytes != 0u))
                 return INVALID;
             first = words[at + 4u];
             count = words[at + 5u];
@@ -7367,6 +7379,10 @@ uint step_wave(uint w) {
                               tag == GDS_SYNC_BINDING ? 2u : 1u;
             if (first > params.buffer_words || count == 0u || count > 16384u ||
                 count > (params.buffer_words - first) / multiplier)
+                return INVALID;
+            if (gds_vm_size_bytes != 0u &&
+                (gds_vm_base_bytes / 4u > count ||
+                 gds_vm_size_bytes / 4u > count - gds_vm_base_bytes / 4u))
                 return INVALID;
             kind = tag;
         }
@@ -7419,7 +7435,20 @@ uint step_wave(uint w) {
         uint m0 = words[base + M0];
         uint start = ordered ? 0u : m0 >> 16u;
         uint size = ordered ? count * 4u : m0 & 65535u;
-        if ((start & (alignment - 1u)) != 0u || start + size > count * 4u) return MEMORY_FAULT;
+        if (gds_vm_size_bytes != 0u) {
+            if (ordered) {
+                start = gds_vm_base_bytes;
+                size = gds_vm_size_bytes;
+            } else {
+                uint relative_base = start;
+                if (relative_base > gds_vm_size_bytes ||
+                    size > gds_vm_size_bytes - relative_base)
+                    return MEMORY_FAULT;
+                start = gds_vm_base_bytes + relative_base;
+            }
+        }
+        if ((start & (alignment - 1u)) != 0u || start > count * 4u ||
+            size > count * 4u - start) return MEMORY_FAULT;
         uint offset = imm.x & 65535u;
         uvec4 indices[64], values[64], next_access[64], next_owner[64], next_last[64], write_masks[64];
         uvec2 comparisons[64], loaded[64], stored[64];

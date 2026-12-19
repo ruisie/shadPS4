@@ -646,6 +646,22 @@ std::optional<Shader::Virtual::GwsPartition> QueueGwsPartition(Rasterizer& raste
                               : ExperimentalGwsPartition();
 }
 
+std::optional<std::array<u32, 2>> QueueGdsAllocation(Rasterizer& rasterizer, u32 queue_id,
+                                                     u32 gds_words) {
+    u32 base_words{}, size_words{};
+    bool register_state_seen{};
+    if (!rasterizer.ResolveVirtualGdsAllocation(queue_id, base_words, size_words,
+                                                register_state_seen))
+        return std::nullopt;
+    if (!register_state_seen)
+        return std::array<u32, 2>{0, 0};
+    if (size_words > gds_words || base_words > gds_words - size_words)
+        return std::nullopt;
+    // GFX7 VMID base/size fields are recorded in dwords. Carry byte offsets
+    // in the existing raw GDS binding descriptor for both executors.
+    return std::array<u32, 2>{base_words * sizeof(u32), size_words * sizeof(u32)};
+}
+
 struct GraphicsStaging {
     StagingBufferPool& pool;
     StagingBufferRef ref;
@@ -4613,6 +4629,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u64 max_snapshot_bytes = std::min<u64>(
         u64{V::Gpu::MaxGraphicsSnapshotWords} * sizeof(u32), limits.maxStorageBufferRange / 2);
     std::vector<u32> gds_snapshot;
+    std::array<u32, 2> gds_virtual_range{};
+    bool gds_virtual_range_resolved{};
     Snapshot* gds_owner = nullptr;
     // Exact snapshot identity includes the representation, whereas backing
     // identity excludes only the flat view fields. The cache must agree
@@ -4761,7 +4779,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 read.ref.Invalidate();
                 gds_snapshot.resize(bytes / sizeof(u32));
                 std::memcpy(gds_snapshot.data(), read.ref.mapped, bytes);
+                const auto allocation = QueueGdsAllocation(
+                    *this, AmdGpu::Liverpool::GfxQueueId, static_cast<u32>(gds_snapshot.size()));
+                if (!allocation)
+                    return false;
+                gds_virtual_range = *allocation;
+                gds_virtual_range_resolved = true;
             }
+            if (!gds_virtual_range_resolved)
+                return false;
             const auto kind = gds_tracked_draw ? V::ResourceKind::GdsDrawSnapshot :
                               program.writes_gds ? V::ResourceKind::GdsAtomicSnapshot :
                                                    V::ResourceKind::GdsSnapshot;
@@ -4770,7 +4796,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 return false;
             const u32 first = static_cast<u32>(result.storage.size());
             const u32 count = static_cast<u32>(gds_snapshot.size());
-            result.bindings.push_back({{}, first, count, 0, kind, false,
+            result.bindings.push_back({{gds_virtual_range[0], gds_virtual_range[1], 0, 0},
+                                       first, count, 0, kind, false,
                                        program.writes_gds || gds_tracked_draw});
             result.storage.insert(result.storage.end(), gds_snapshot.begin(), gds_snapshot.end());
             result.storage.resize(first + count * multiplier, 0);
@@ -6990,8 +7017,14 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!gds_bytes || gds_bytes % sizeof(u32) || gds_bytes / sizeof(u32) > V::MaxGdsWords ||
             gds_bytes * V::GdsStorageMultiplier(gds_kind) > max_buffer_bytes - bytes)
             return false;
+        const auto gds_allocation = QueueGdsAllocation(
+            *this, queue_id, static_cast<u32>(gds_bytes / sizeof(u32)));
+        if (!gds_allocation)
+            return false;
         resources.push_back(
-            {{{}, static_cast<u32>(gds_offset / sizeof(u32)), static_cast<u32>(gds_bytes / sizeof(u32)),
+            {{{(*gds_allocation)[0], (*gds_allocation)[1], 0, 0},
+              static_cast<u32>(gds_offset / sizeof(u32)),
+              static_cast<u32>(gds_bytes / sizeof(u32)),
               0, gds_kind},
              0,
              0});
@@ -7647,6 +7680,45 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue
 void Rasterizer::ResetVirtualGwsQueue(u32 queue_id) {
     if (queue_id < virtual_gws_queues.size())
         virtual_gws_queues[queue_id] = {};
+}
+
+bool Rasterizer::ResolveVirtualGdsAllocation(u32 queue_id, u32& base_words, u32& size_words,
+                                             bool& register_state_seen) const {
+    base_words = 0;
+    size_words = 0;
+    register_state_seen = false;
+    if (queue_id >= virtual_gws_queues.size())
+        return false;
+    const auto& state = virtual_gws_queues[queue_id];
+    std::optional<std::array<u32, 2>> allocation;
+    for (u32 vmid = 0; vmid < 16; ++vmid) {
+        const u32 base_index = 2 * vmid;
+        const u32 size_index = base_index + 1;
+        const u64 base_bit = u64{1} << base_index;
+        const u64 size_bit = u64{1} << size_index;
+        const bool base_seen = (state.gds_switch_registers_seen & base_bit) != 0;
+        const bool size_seen = (state.gds_switch_registers_seen & size_bit) != 0;
+        if (!base_seen && !size_seen)
+            continue;
+        register_state_seen = true;
+        if (base_seen != size_seen)
+            return false;
+        const u32 base = state.gds_switch_registers[base_index];
+        const u32 size = state.gds_switch_registers[size_index];
+        if (!size)
+            continue;
+        const std::array<u32, 2> candidate{base, size};
+        if (allocation && *allocation != candidate)
+            return false;
+        allocation = candidate;
+    }
+    if (!register_state_seen)
+        return true;
+    if (!allocation)
+        return false;
+    base_words = (*allocation)[0];
+    size_words = (*allocation)[1];
+    return true;
 }
 
 bool Rasterizer::RecordVirtualGdsSwitchRegister(u32 queue_id, u32 register_address, u32 value) {

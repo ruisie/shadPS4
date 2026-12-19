@@ -1007,5 +1007,6 @@ atomics. No build or SPIR-V validation was run for this change.
 ## Queue-local GWS assignment capture
 
 - Graphics and ASC `WRITE_DATA` record the known GFX7 GDS switch register window `0x3300..0x333f`: GDS base/size, GWS assignment, and OA mask. Reserved bits are rejected. Virtual GWS preflight decodes `GWS_VMIDn` as `base=raw&0x3f`, `count=(raw>>16)&0x7f` and uses a single valid assignment as the physical partition.
-- Out-of-range GWS allocations, zero-count allocations after programming, and multiple active VMID assignments fail GWS admission. The environment-selected partition remains the fallback when no GWS assignment register was written. GDS base/size and OA values are captured but do not yet remap or constrain the GDS snapshot; cross-queue shared state is still unsupported.
+- GDS base/size are carried as byte base/limit in the raw resource descriptor, using the candidate that the guest registers count dwords. The selected unique range is added to ordinary GDS addresses; M0 base/size must fit inside it. Incomplete or conflicting VMID ranges and out-of-range accesses reject before publication. OA values are capture-only; cross-queue shared state is still unsupported.
+- Out-of-range GWS allocations, zero-count allocations after programming, and multiple active VMID assignments fail GWS admission. The environment-selected partition remains the fallback when no GWS assignment register was written.
 - No build, test, PS4/GPU comparison, or game run was performed.

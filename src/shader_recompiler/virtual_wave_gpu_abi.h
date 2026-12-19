@@ -438,9 +438,16 @@ inline bool RawBindingsFit(std::span<const RawBinding> bindings, std::size_t sto
             continue;
         }
         if (IsGdsSnapshot(b.kind)) {
+            const Word gds_base_words = b.descriptor[0] / sizeof(Word);
+            const Word gds_size_words = b.descriptor[1] / sizeof(Word);
             if (seen_gds || b.sgpr || b.count > MaxGdsWords ||
                 b.count > (storage_words - b.first) / GdsStorageMultiplier(b.kind) ||
-                b.descriptor != std::array<Word, 4>{})
+                b.descriptor[2] || b.descriptor[3] || b.descriptor[0] % sizeof(Word) ||
+                b.descriptor[1] % sizeof(Word) ||
+                (!b.descriptor[1] && b.descriptor[0]) ||
+                (b.descriptor[1] &&
+                 (!gds_size_words || gds_base_words > b.count ||
+                  gds_size_words > b.count - gds_base_words)))
                 return false;
             if (b.kind == ResourceKind::GdsDrawSnapshot) {
                 if (!b.draw_write)
