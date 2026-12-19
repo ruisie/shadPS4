@@ -445,14 +445,14 @@ The late ordered draw path reads alpha from the typed MRT0 export (including exp
 intersects the generated mask with fixed and shader-exported masks, and gates the entire sample
 event before depth/stencil or color writes. DB_ALPHA_TO_MASK enable and DB_SHADER_CONTROL
 disable are both honored. Require equal coverage/alpha counts and pixel-rate execution. The
-four dither thresholds are keyed by pixel parity and the guest's offset/round encoding. With
-no measured threshold profile, only alpha <= 0 and alpha >= 1 are admitted; nonfinite or
-intermediate alpha and missing MRT0 alpha cause transaction rejection. The reusable profile
-represents one sample count and dither configuration with per-parity, per-sample float
-thresholds and inclusive/exclusive comparisons. Synthetic tests exercise this representation,
-not a claim that their threshold values represent PS4. Capture coverage bits and alpha around
-every threshold for 2/4/8x, all offsets and round settings, mask export and partial coverage.
-Do not enable a measured profile in the renderer until the register key and mask order are verified.
+renderer uses the existing native-lowering candidate: `level=floor(clamp(alpha,0,1)*8*N)`, adds
+the 3-bit pixel-parity offset before dividing by eight, and expands the covered count through
+the EQAA sample-bit hierarchy unless `alpha_to_mask_eqaa_disable` selects low contiguous bits.
+NaN produces an empty mask. Explicit threshold profiles remain available as a verification hook.
+This reproduces the repository's native shader lowering but is not confirmed PS4 behavior.
+Capture coverage bits and alpha around every threshold for 2/4/8x, all offsets and round
+settings, mask export and partial coverage. Missing MRT0 alpha and mismatched sample counts still
+reject the draw.
 
 ### Point and line primitives
 

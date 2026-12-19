@@ -401,6 +401,8 @@ struct AlphaCoverageState {
     bool enabled{};
     std::array<Raw, 4> dither{};
     const AlphaCoverageProfile* profile{};
+    bool eqaa_disable{};
+    bool use_register_candidate{};
 };
 
 inline std::optional<Raw> AlphaCoverageMask(const AlphaCoverageState& state, Raw samples,
@@ -410,24 +412,57 @@ inline std::optional<Raw> AlphaCoverageMask(const AlphaCoverageState& state, Raw
     const Raw all = (1u << samples) - 1;
     if (!state.enabled)
         return all;
-    if (!std::isfinite(alpha) ||
-        !std::ranges::all_of(state.dither, [](Raw d) { return d <= 7; }))
+    if (!std::ranges::all_of(state.dither, [](Raw d) { return d <= 7; }))
+        return std::nullopt;
+    if (std::isnan(alpha))
+        return state.use_register_candidate ? std::optional<Raw>{0u} : std::nullopt;
+    if (!std::isfinite(alpha) && !state.use_register_candidate)
         return std::nullopt;
     if (alpha <= 0.f)
         return 0u;
     if (alpha >= 1.f)
         return all;
-    if (!state.profile || !state.profile->Valid() || state.profile->samples != samples ||
-        state.profile->dither != state.dither)
-        return std::nullopt;
-    Raw mask = 0;
-    for (Raw s = 0; s < samples; ++s) {
-        const float threshold = state.profile->threshold[lane][s];
-        if (alpha > threshold ||
-            (alpha == threshold && (state.profile->inclusive[lane] & (1u << s))))
-            mask |= 1u << s;
+    if (state.profile) {
+        if (!state.profile->Valid() || state.profile->samples != samples ||
+            state.profile->dither != state.dither)
+            return std::nullopt;
+        Raw mask = 0;
+        for (Raw s = 0; s < samples; ++s) {
+            const float threshold = state.profile->threshold[lane][s];
+            if (alpha > threshold ||
+                (alpha == threshold && (state.profile->inclusive[lane] & (1u << s))))
+                mask |= 1u << s;
+        }
+        return mask;
     }
-    return mask;
+    if (!state.use_register_candidate)
+        return std::nullopt;
+
+    // Mirror the existing native export lowering: quantize alpha to 8*N
+    // levels, apply the 3-bit pixel-parity offset, then distribute covered
+    // samples through the EQAA bit hierarchy unless that mapping is disabled.
+    Raw log2_samples = 0;
+    for (Raw count = samples; count > 1; count >>= 1)
+        ++log2_samples;
+    const Raw max_level = 8u * samples;
+    const Raw level = static_cast<Raw>(std::floor(alpha * static_cast<float>(max_level)));
+    const auto covered = [&](Raw log2_count) {
+        const Raw level_count = level >> (log2_samples - log2_count);
+        return std::min((level_count + state.dither[lane]) >> 3, 1u << log2_count);
+    };
+    const auto low_bits = [](Raw count) { return (1u << count) - 1u; };
+    if (state.eqaa_disable)
+        return low_bits(covered(log2_samples));
+
+    Raw mask = 0;
+    Raw covered_count = covered(log2_samples);
+    for (Raw log2_count = log2_samples; log2_count > 0; --log2_count) {
+        const Raw covered_half = covered(log2_count - 1);
+        const Raw bits = low_bits(covered_count - covered_half);
+        mask |= bits << (1u << (log2_count - 1));
+        covered_count = covered_half;
+    }
+    return mask | covered_count;
 }
 
 struct SampleState {
