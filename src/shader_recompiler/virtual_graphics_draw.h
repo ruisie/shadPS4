@@ -4679,6 +4679,28 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 continue;
             if (clipped.status != Fragment::RasterStatus::Success || clipped.triangles.empty())
                 return {DrawStatus::RasterFailed, {}};
+            // This replay emits only original vertices/edges. If clipping
+            // generated a new polygon boundary, polygon mode would also need
+            // to emit that synthetic edge/vertex, so keep the draw on the
+            // native path instead of dropping part of its outline.
+            const auto is_original_corner = [](const ClipVertex& vertex) {
+                for (Word corner = 0; corner < 3; ++corner) {
+                    bool matches = vertex.basis[corner] == 1.0;
+                    for (Word other = 0; other < 3; ++other)
+                        if (other != corner && vertex.basis[other] != 0.0)
+                            matches = false;
+                    if (matches)
+                        return true;
+                }
+                return false;
+            };
+            if (std::ranges::any_of(clipped.triangles, [&](const auto& clipped_triangle) {
+                    return std::ranges::any_of(clipped_triangle.vertices,
+                                               [&](const auto& vertex) {
+                                                   return !is_original_corner(vertex);
+                                               });
+                }))
+                return {DrawStatus::UnsupportedStage, {}};
             const bool front = clipped.triangles.front().raster.positive_winding ==
                                raster.clip.front_positive;
             expand_edges = front ? raster.polygon_line_front : raster.polygon_line_back;

@@ -528,6 +528,12 @@ static void CheckFaceSelectedPolygonMode() {
         }
     }
     assert(points == 3 && segments == 3);
+
+    auto clipped_vertices = vertices;
+    clipped_vertices[1].position[0] = bits(1.5f);
+    const auto clipped_outline = R::PrepareReplayPrimitives(
+        clipped_vertices, std::span{primitives}.first(1), vertex, fragment, raster);
+    assert(clipped_outline.status == R::DrawStatus::UnsupportedStage);
 }
 
 static void CheckStencilExportsAndDepthBounds() {
