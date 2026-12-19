@@ -554,13 +554,14 @@ reference isoline geometry to point/line replay and accepts point output for iso
 quad domains; isoline factor slots use the two factor words at offsets 0 and 4. A GS following
 tessellation receives the selected topology's 1/2/3 input corners. These factor-buffer and topology
 choices remain candidates until PS4 captures and game traces confirm them.
-Direct-VS point, line-list/strip and triangle-list/strip/fan replay, plus non-tessellated GS
-point/line-strip/triangle-strip output, consumes MISC.z as a candidate vertex-kill flag: canonical
-float 1 removes each assembled primitive that references that vertex, while 0 keeps it. Shader
-execution and its already recorded side effects still occur. The candidate rejects noncanonical
-flag values, tessellation, unsupported topologies, MISC.z layer selection and synchronized draws
-whose participant set would change. The flag polarity and primitive removal granularity remain
-inferred rather than PS4-captured.
+Direct-VS point, line-list/strip and triangle-list/strip/fan replay, direct TES triangle output,
+and GS point/line-strip/triangle-strip output (including GS after tessellation) consume MISC.z as
+a candidate vertex-kill flag: canonical float 1 removes each assembled primitive that references
+that final-stage vertex, while 0 keeps it. Shader execution and its already recorded side effects
+still occur. Direct TES kill is limited to triangle-domain output; TES point/line output without GS,
+unsupported topologies, noncanonical flag values, MISC.z layer selection and synchronized draws
+whose participant set would change reject. The flag polarity and primitive removal granularity
+remain inferred rather than PS4-captured.
 Capture coverage, winding, flat/linear/perspective attributes, depth, endpoint behavior, primitive
 restart and wave membership for these cases. CIK register reference: PA_SU_POINT_SIZE,
 PA_SU_LINE_CNTL, PA_SC_LINE_CNTL, SPI_INTERP_CONTROL_0.
