@@ -517,14 +517,6 @@ constexpr std::optional<DivisionScaleResult> DivisionScale(Bits input, Bits deno
     return DivisionScaleResult{value, delta >= 768 || delta <= -768};
 }
 
-constexpr bool DivisionProducesNormal(Bits denominator, Bits numerator) {
-    if (!Normal(denominator) || !Normal(numerator))
-        return false;
-    const int exponent = Exponent(numerator) - Exponent(denominator) -
-                         static_cast<int>((numerator & Fraction) < (denominator & Fraction));
-    return exponent >= -1022 && exponent < 1023;
-}
-
 constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bits numerator) {
     const Bits sign = (denominator ^ numerator) & Sign;
     // Preserve the selected guest NaN payload and only set its quiet bit.
@@ -533,14 +525,18 @@ constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bit
         return QuietNaN(denominator);
     if (IsNaN(numerator))
         return QuietNaN(numerator);
-    if (DivisionProducesNormal(denominator, numerator) && Normal(quotient))
-        return (quotient & ~Sign) | sign;
     const bool dz = IsZero(denominator), nz = IsZero(numerator);
     const bool di = IsInfinity(denominator), ni = IsInfinity(numerator);
     if ((dz && nz) || (di && ni))
         return 0xfff8000000000000ull;
     if (IsNaN(quotient))
         return QuietNaN(quotient);
+    // DIV_FMAS provides the rounded magnitude for finite normal operands.
+    // FIXUP restores the quotient sign for normal, subnormal, zero, and
+    // overflow results alike; the denormal input cases below remain gated
+    // because their MODE-dependent treatment is not established here.
+    if (Normal(denominator) && Normal(numerator))
+        return (quotient & ~Sign) | sign;
     // Denormals still require the documented scaling path, which stays
     // rejected until its guest denorm-mode behavior is measured.
     if ((Exponent(denominator) == 0 && !dz) || (Exponent(numerator) == 0 && !nz))

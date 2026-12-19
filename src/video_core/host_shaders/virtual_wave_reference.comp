@@ -2152,15 +2152,20 @@ int fp_exponent(uint x) {return int((x>>23u)&255u);}
 bool fp_division_fixup(uint quotient,uint denominator,uint numerator,out uint result) {
     uint sign_bit=(denominator^numerator)&0x80000000u;
     result=0u;
-    if(fp_normal(denominator)&&fp_normal(numerator)&&fp_normal(quotient)) {
-        int exp=fp_exponent(numerator)-fp_exponent(denominator)-
-                int((numerator&0x7fffffu)<(denominator&0x7fffffu));
-        if(exp>=-126&&exp<127){result=(quotient&0x7fffffffu)|sign_bit;return true;}
-    }
     uint d=denominator&0x7fffffffu,n=numerator&0x7fffffffu,q=quotient&0x7fffffffu;
-    if(d>0x7f800000u||n>0x7f800000u||q>0x7f800000u||(d==0u&&n==0u)||
-       (d==0x7f800000u&&n==0x7f800000u)||(d!=0u&&d<0x00800000u)||
-       (n!=0u&&n<0x00800000u))return false;
+    if(d>0x7f800000u){result=denominator|0x00400000u;return true;}
+    if(n>0x7f800000u){result=numerator|0x00400000u;return true;}
+    if((d==0u&&n==0u)||(d==0x7f800000u&&n==0x7f800000u)){
+        result=0xffc00000u;return true;
+    }
+    if(q>0x7f800000u){result=quotient|0x00400000u;return true;}
+    // For finite normal operands DIV_FMAS already provides the rounded
+    // magnitude. FIXUP restores its sign even for zero, subnormal and
+    // overflow results; denormal inputs remain outside this mode-free path.
+    if(fp_normal(denominator)&&fp_normal(numerator)){
+        result=q|sign_bit;return true;
+    }
+    if((d!=0u&&d<0x00800000u)||(n!=0u&&n<0x00800000u))return false;
     if(d==0u||n==0x7f800000u){result=sign_bit|0x7f800000u;return true;}
     if(d==0x7f800000u||n==0u){result=sign_bit;return true;}
     return false;
@@ -3642,32 +3647,35 @@ bool fp64_div_scale(uvec2 input_value, uvec2 denominator, uvec2 numerator, uint 
     flag=delta>=768||delta<=-768;
     return true;
 }
-bool fp64_div_produces_normal(uvec2 denominator, uvec2 numerator) {
-    if (!fp64_normal(denominator) || !fp64_normal(numerator)) return false;
-    uvec2 denominator_fraction = uvec2(denominator.x, denominator.y & 0xfffffu);
-    uvec2 numerator_fraction = uvec2(numerator.x, numerator.y & 0xfffffu);
-    int exponent = fp64_exponent(numerator) - fp64_exponent(denominator) -
-                   int(less_pair(numerator_fraction, denominator_fraction, false));
-    return exponent >= -1022 && exponent < 1023;
-}
 bool fp64_div_fixup(uvec2 quotient, uvec2 denominator, uvec2 numerator, out uvec2 result) {
     uint sign_bit = (denominator.y ^ numerator.y) & 0x80000000u;
     result = uvec2(0u, sign_bit);
-    if (fp64_div_produces_normal(denominator, numerator) && fp64_normal(quotient)) {
-        result = uvec2(quotient.x, (quotient.y & 0x7fffffffu) | sign_bit);
-        return true;
-    }
     bool dz = fp64_zero(denominator), nz = fp64_zero(numerator);
     bool di = fp64_infinity(denominator), ni = fp64_infinity(numerator);
-    if (fp64_nan(quotient) || fp64_nan(denominator) || fp64_nan(numerator) ||
-        (dz && nz) || (di && ni) ||
-        (fp64_exponent(denominator) == 0 && !dz) || (fp64_exponent(numerator) == 0 && !nz))
+    if(fp64_nan(denominator)){
+        result=uvec2(denominator.x,denominator.y|0x00080000u);return true;
+    }
+    if(fp64_nan(numerator)){
+        result=uvec2(numerator.x,numerator.y|0x00080000u);return true;
+    }
+    if((dz&&nz)||(di&&ni)){result=uvec2(0u,0xfff80000u);return true;}
+    if(fp64_nan(quotient)){
+        result=uvec2(quotient.x,quotient.y|0x00080000u);return true;
+    }
+    // The candidate quotient carries the rounded magnitude for finite
+    // normal operands. Restore sign without rejecting its underflow/overflow
+    // class. MODE-dependent denormal inputs remain explicitly unsupported.
+    if(fp64_normal(denominator)&&fp64_normal(numerator)){
+        result=uvec2(quotient.x,(quotient.y&0x7fffffffu)|sign_bit);return true;
+    }
+    if((fp64_exponent(denominator)==0&&!dz)||(fp64_exponent(numerator)==0&&!nz))
         return false;
     if (dz || ni) {
         result.y |= 0x7ff00000u;
         return true;
     }
-    return di || nz;
+    if(di||nz){result=uvec2(0u,sign_bit);return true;}
+    return false;
 }
 bool fp64_fma_admissible(uvec2 a, uvec2 b, uvec2 c, uint mode) {
     a = fp64_flush(a, mode);

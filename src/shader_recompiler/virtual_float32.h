@@ -380,17 +380,17 @@ constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Wor
         return QuietNan(denominator);
     if (IsNan(numerator))
         return QuietNan(numerator);
-    if (Normal(denominator) && Normal(numerator) && Normal(quotient)) {
-        const int exp = Exponent(numerator)-Exponent(denominator)-
-                        int((numerator & Fraction) < (denominator & Fraction));
-        if (exp >= -126 && exp < 127)
-            return (quotient & ~Sign) | sign;
-    }
     const Word d = denominator & ~Sign, n = numerator & ~Sign, q = quotient & ~Sign;
     if ((!d && !n) || (d == Infinity && n == Infinity))
         return 0xffc00000u;
     if (IsNan(quotient))
         return QuietNan(quotient);
+    // For finite normal operands the preceding DIV_FMAS result already
+    // carries the selected precision/rounding result. FIXUP supplies the
+    // quotient sign; do not discard valid underflowed or overflowed results
+    // merely because their exponent is outside the normal range.
+    if (Normal(denominator) && Normal(numerator))
+        return (quotient & ~Sign) | sign;
     if (d > Infinity || n > Infinity || q > Infinity ||
         (d && d < 0x00800000u) || (n && n < 0x00800000u))
         return std::nullopt;
