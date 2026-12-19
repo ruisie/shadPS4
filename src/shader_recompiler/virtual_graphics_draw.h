@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <unordered_map>
 #include <map>
@@ -1692,6 +1693,7 @@ struct ReadOnlyBufferSet {
     // their accepted writes can still be published to this snapshot.
     bool ForOrderedGdsReplay(std::vector<Gpu::RawBinding>& replay_bindings,
                             std::vector<Word>& replay_storage, std::vector<Word>& gds,
+                            std::array<Word, 4>& gds_descriptor,
                             ReadOnlyBufferSet& replay) const {
         using Kind = Virtual::ResourceKind;
         if (!Valid() || std::ranges::count_if(bindings, [](const auto& binding) {
@@ -1704,6 +1706,7 @@ struct ReadOnlyBufferSet {
             return false;
         const auto gds_words = storage.subspan(found->first, found->count);
         gds.assign(gds_words.begin(), gds_words.end());
+        gds_descriptor = found->descriptor;
         replay_bindings.assign(bindings.begin(), bindings.end());
         replay_bindings.erase(replay_bindings.begin() + (found - bindings.begin()));
         if (replay_bindings.empty()) {
@@ -1722,6 +1725,7 @@ struct ReadOnlyBufferSet {
     // still owns the eventual guest writeback.
     bool ForSynchronizedGdsReplay(std::vector<Gpu::RawBinding>& replay_bindings,
                                   std::vector<Word>& replay_storage, std::vector<Word>& gds,
+                                  std::array<Word, 4>& gds_descriptor,
                                   ReadOnlyBufferSet& replay) const {
         using Kind = Virtual::ResourceKind;
         if (!Valid() || std::ranges::count_if(bindings, [](const auto& binding) {
@@ -1742,6 +1746,7 @@ struct ReadOnlyBufferSet {
             return false;
         gds.assign(storage.begin() + found->first,
                    storage.begin() + found->first + found->count);
+        gds_descriptor = found->descriptor;
         replay_bindings.assign(bindings.begin(), bindings.end());
         replay_bindings.erase(replay_bindings.begin() + (found - bindings.begin()));
         if (replay_bindings.empty()) {
@@ -2519,10 +2524,12 @@ public:
         std::span<const Word> gds = {}, std::uint64_t checkpoint_limit = MaxCheckpointBytes,
         ReadOnlyBufferSet immutable = {}, std::span<const ReadOnlyBufferSet> stage_scratch = {},
         SharedMemoryOrder order = SharedMemoryOrder::ReadOnly,
-        std::span<const Word> gws_initial = {}, bool ordered_participants = false) {
+        std::span<const Word> gws_initial = {}, bool ordered_participants = false,
+        std::array<Word, 4> gds_descriptor = {}) {
         using namespace Virtual;
         if (participants.empty() || participants.size() > GwsMaxGroups ||
             gds.size() > MaxGdsWords || !partition.Valid() ||
+            !ValidGdsRangeDescriptor(gds_descriptor, static_cast<Word>(gds.size())) ||
             (!stage_scratch.empty() && stage_scratch.size() != participants.size()) ||
             !ValidateSharedResources(immutable, order))
             return std::nullopt;
@@ -2554,7 +2561,7 @@ public:
         if (!gds.empty()) {
             batch.storage.resize(gds.size() * 4);
             std::ranges::copy(gds, batch.storage.begin());
-            batch.bindings.push_back({{}, 0, batch.gds_words, 0,
+            batch.bindings.push_back({gds_descriptor, 0, batch.gds_words, 0,
                                       ResourceKind::GdsDispatchSnapshot});
         }
         batch.immutable_first = static_cast<Word>(batch.storage.size());
@@ -3241,6 +3248,7 @@ struct SynchronizedStageContract {
     bool deferred_participants{};
     std::span<const Word> gws_initial{};
     std::span<Word> gws_final{};
+    std::array<Word, 4> gds_descriptor{};
     // The software profile for DS_ORDERED_COUNT completes each participant
     // in creation order before advancing to the next one.
     bool ordered_gds{};
@@ -3249,6 +3257,8 @@ struct SynchronizedStageContract {
         return partition.Valid() && quantum && (deferred_participants || !wave_lanes.empty()) &&
                wave_lanes.size() <= Virtual::GwsMaxGroups &&
                gds.size() <= Virtual::MaxGdsWords &&
+               Virtual::ValidGdsRangeDescriptor(gds_descriptor,
+                                                static_cast<Word>(gds.size())) &&
                (!ordered_gds || (!gds.empty() && gws_initial.empty())) &&
                (gws_initial.empty() == gws_final.empty()) &&
                (gws_initial.empty() ||
@@ -3512,11 +3522,12 @@ std::optional<DrawSynchronizedBatch::Output> ExecuteCertifiedStage(
                       backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
                           contract.gds, resources, quantum, scratch,
                           contract.Order(resources), contract.fences, contract.gws_initial,
-                          contract.ordered_gds);
+                          contract.ordered_gds, contract.gds_descriptor);
                   }) {
         auto result = backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
             contract.gds, resources, quantum, scratch, contract.Order(resources),
-            contract.fences, contract.gws_initial, contract.ordered_gds);
+            contract.fences, contract.gws_initial, contract.ordered_gds,
+            contract.gds_descriptor);
         if (!result || result->groups.size() != groups.size() ||
             result->stage_outputs.size() != groups.size() || result->gds.size() != contract.gds.size() ||
             result->shared_resources.size() != resources.storage.size() ||
@@ -3529,13 +3540,13 @@ std::optional<DrawSynchronizedBatch::Output> ExecuteCertifiedStage(
                              backend.ExecuteSynchronizedBatch(groups, code, budget,
                                  contract.partition, contract.gds, resources, quantum,
                                  scratch, contract.Order(resources), contract.fences,
-                                 contract.ordered_gds);
+                                 contract.ordered_gds, contract.gds_descriptor);
                          }) {
         if (!contract.gws_initial.empty())
             return std::nullopt;
         auto result = backend.ExecuteSynchronizedBatch(groups, code, budget, contract.partition,
             contract.gds, resources, quantum, scratch, contract.Order(resources),
-            contract.fences, contract.ordered_gds);
+            contract.fences, contract.ordered_gds, contract.gds_descriptor);
         if (!result || result->groups.size() != groups.size() ||
             result->stage_outputs.size() != groups.size() || result->gds.size() != contract.gds.size() ||
             result->shared_resources.size() != resources.storage.size() || !result->gws_state.empty())
@@ -3668,10 +3679,10 @@ struct CpuDrawBackend {
         DrawSynchronizedBatch::SharedMemoryOrder order =
             DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
         std::span<const DrawSynchronizedBatch::MemoryFence> fences = {},
-        bool ordered_participants = false) {
+        bool ordered_participants = false, std::array<Word, 4> gds_descriptor = {}) {
         auto batch = DrawSynchronizedBatch::Create(
             groups, partition, gds, DrawSynchronizedBatch::MaxCheckpointBytes, resources,
-            scratch, order, {}, ordered_participants);
+            scratch, order, {}, ordered_participants, gds_descriptor);
         return batch ? batch->ExecuteReference(groups, code, budget, quantum, fences) : std::nullopt;
     }
 

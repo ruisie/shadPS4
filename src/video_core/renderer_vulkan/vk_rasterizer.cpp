@@ -2013,10 +2013,12 @@ struct VirtualGraphicsBackend {
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
             Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
         std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {},
-        std::span<const u32> gws_initial = {}, bool ordered_participants = false) {
+        std::span<const u32> gws_initial = {}, bool ordered_participants = false,
+        std::array<u32, 4> gds_descriptor = {}) {
         return ExecuteSynchronizedPrograms(groups, std::span{&code, 1}, budget, partition,
                                            gds, immutable, quantum, stage_scratch, memory_order,
-                                           fences, gws_initial, ordered_participants);
+                                           fences, gws_initial, ordered_participants,
+                                           gds_descriptor);
     }
 
     std::optional<Shader::Replay::DrawSynchronizedBatch::Output> ExecuteSynchronizedPrograms(
@@ -2028,10 +2030,11 @@ struct VirtualGraphicsBackend {
         Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder memory_order =
             Shader::Replay::DrawSynchronizedBatch::SharedMemoryOrder::ReadOnly,
         std::span<const Shader::Replay::DrawSynchronizedBatch::MemoryFence> fences = {},
-        std::span<const u32> gws_initial = {}, bool ordered_participants = false) {
+        std::span<const u32> gws_initial = {}, bool ordered_participants = false,
+        std::array<u32, 4> gds_descriptor = {}) {
         auto batch = Shader::Replay::DrawSynchronizedBatch::Create(
             groups, partition, gds, max_bytes, immutable, stage_scratch, memory_order,
-            gws_initial, ordered_participants);
+            gws_initial, ordered_participants, gds_descriptor);
         if (!batch)
             return std::nullopt;
         return batch->ExecutePrograms(programs, budget, quantum,
@@ -3772,15 +3775,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     });
     if (same_stage_gws_gds && (ordered_gds_stages || active_gds_stages != 1))
         return false;
-    // Ordered count owns a separate stage-ordered payload and cannot mix with
-    // ordinary GDS accesses. Ordinary stages share the draw-wide exact GDS
-    // coherence domain: commuting atomics use the reduction certificate, and
-    // all other writes use the shared ownership/access planes.
+    // Ordered GDS participants carry one VMID-mapped payload through the
+    // deterministic stage schedule. A single stage may interleave ordinary
+    // GDS operations with ordered count; multiple GDS stages must all use the
+    // ordered schedule so an ordinary-only stage cannot bypass that ordering.
+    const bool mixed_ordered_gds_stage = std::ranges::any_of(
+        gds_stages, [](const auto* program) {
+            return program->uses_ordered_gds && HasOrdinaryGdsAccess(*program);
+        });
     if ((ordered_gds_stages &&
          (ordered_gds_stages != active_gds_stages ||
-          std::ranges::any_of(gds_stages, [](const auto* program) {
-              return HasOrdinaryGdsAccess(*program);
-          }))))
+          (mixed_ordered_gds_stage && active_gds_stages != 1))))
         return false;
     // Each enabled stage must use its own complete participant set. Fragment
     // waves are collected before their synchronized execution begins.
@@ -3823,22 +3828,29 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     };
     std::vector<GdsReplayStorage> gds_replays;
     std::vector<u32> ordered_gds_words;
+    std::array<u32, 4> ordered_gds_descriptor{};
     std::vector<u32> synchronized_gds_words;
+    std::array<u32, 4> synchronized_gds_descriptor{};
     const auto prepare_ordered_gds = [&](R::ReadOnlyBufferSet& resources) {
         gds_replays.emplace_back();
         auto& replay_storage = gds_replays.back();
         std::vector<u32> stage_gds;
+        std::array<u32, 4> stage_gds_descriptor{};
         R::ReadOnlyBufferSet replay;
         if (!resources.ForOrderedGdsReplay(replay_storage.bindings, replay_storage.storage,
-                                           stage_gds, replay) || stage_gds.empty() ||
+                                           stage_gds, stage_gds_descriptor, replay) ||
+            stage_gds.empty() ||
             (!ordered_gds_words.empty() &&
              (stage_gds.size() != ordered_gds_words.size() ||
-              !std::ranges::equal(stage_gds, ordered_gds_words)))) {
+              !std::ranges::equal(stage_gds, ordered_gds_words) ||
+              stage_gds_descriptor != ordered_gds_descriptor))) {
             gds_replays.pop_back();
             return false;
         }
-        if (ordered_gds_words.empty())
+        if (ordered_gds_words.empty()) {
             ordered_gds_words = std::move(stage_gds);
+            ordered_gds_descriptor = stage_gds_descriptor;
+        }
         resources = replay;
         return true;
     };
@@ -3848,14 +3860,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         gds_replays.emplace_back();
         auto& replay_storage = gds_replays.back();
         R::ReadOnlyBufferSet replay;
+        std::array<u32, 4> stage_gds_descriptor{};
         if (!resources.ForSynchronizedGdsReplay(replay_storage.bindings,
                                                 replay_storage.storage,
-                                                synchronized_gds_words, replay) ||
-            synchronized_gds_words.empty()) {
+                                                synchronized_gds_words, stage_gds_descriptor,
+                                                replay) || synchronized_gds_words.empty()) {
             synchronized_gds_words.clear();
             gds_replays.pop_back();
             return false;
         }
+        synchronized_gds_descriptor = stage_gds_descriptor;
         resources = replay;
         return true;
     };
@@ -5260,10 +5274,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!prepare_ordered_gds(vertex.resources))
                 return false;
             tes_contract->gds = std::span<u32>{ordered_gds_words};
+            tes_contract->gds_descriptor = ordered_gds_descriptor;
         } else if (tes_gws && vs.uses_gds) {
             if (!prepare_synchronized_gds(vertex.resources))
                 return false;
             tes_contract->gds = std::span<u32>{synchronized_gds_words};
+            tes_contract->gds_descriptor = synchronized_gds_descriptor;
         } else if (tes_gws) {
             vertex.resources = vertex.resources.ForSynchronizedReplay();
         }
@@ -5294,10 +5310,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 if (!prepare_ordered_gds(vertex.resources))
                     return false;
                 vertex_contract->gds = std::span<u32>{ordered_gds_words};
+                vertex_contract->gds_descriptor = ordered_gds_descriptor;
             } else if (vertex_gws && vs.uses_gds) {
                 if (!prepare_synchronized_gds(vertex.resources))
                     return false;
                 vertex_contract->gds = std::span<u32>{synchronized_gds_words};
+                vertex_contract->gds_descriptor = synchronized_gds_descriptor;
             }
             if (vertex_gws)
                 bind_persistent_gws(*vertex_contract);
@@ -5310,10 +5328,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!prepare_ordered_gds(fragment.resources))
             return false;
         fragment_contract->gds = std::span<u32>{ordered_gds_words};
+        fragment_contract->gds_descriptor = ordered_gds_descriptor;
     } else if (fragment_gws && fs.uses_gds) {
         if (!prepare_synchronized_gds(fragment.resources))
             return false;
         fragment_contract->gds = std::span<u32>{synchronized_gds_words};
+        fragment_contract->gds_descriptor = synchronized_gds_descriptor;
     }
     if (fragment.synchronized)
         fragment.resources = fragment.resources.ForSynchronizedReplay();
@@ -5392,10 +5412,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 if (!prepare_ordered_gds(geometry_stage.resources))
                     return false;
                 geometry_contract->gds = std::span<u32>{ordered_gds_words};
+                geometry_contract->gds_descriptor = ordered_gds_descriptor;
             } else if (geometry_gws && gs.uses_gds) {
                 if (!prepare_synchronized_gds(geometry_stage.resources))
                     return false;
                 geometry_contract->gds = std::span<u32>{synchronized_gds_words};
+                geometry_contract->gds_descriptor = synchronized_gds_descriptor;
             }
             if (geometry_gws)
                 bind_persistent_gws(*geometry_contract);
@@ -5537,10 +5559,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                 local_contract->gds = std::span<u32>{ordered_gds_words};
             if (hull_ordered_gds)
                 hull_contract->gds = std::span<u32>{ordered_gds_words};
-            if (local_gws && ls.uses_gds)
+            if (local_ordered_gds)
+                local_contract->gds_descriptor = ordered_gds_descriptor;
+            if (hull_ordered_gds)
+                hull_contract->gds_descriptor = ordered_gds_descriptor;
+            if (local_gws && ls.uses_gds) {
                 local_contract->gds = std::span<u32>{synchronized_gds_words};
-            if (hull_gws && hs.uses_gds)
+                local_contract->gds_descriptor = synchronized_gds_descriptor;
+            }
+            if (hull_gws && hs.uses_gds) {
                 hull_contract->gds = std::span<u32>{synchronized_gds_words};
+                hull_contract->gds_descriptor = synchronized_gds_descriptor;
+            }
             if (local_gws)
                 bind_persistent_gws(*local_contract);
             if (hull_gws)
