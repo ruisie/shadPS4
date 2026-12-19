@@ -576,6 +576,30 @@ static void CheckFaceSelectedPolygonMode() {
     }
     for (const auto& edge : clipped_outline.primitives)
         assert(edge.corners == 2);
+
+    auto flagged_clip_vertices = clipped_vertices;
+    flagged_clip_vertices[0].has_edge_flag = true;
+    flagged_clip_vertices[0].edge_flag = true;
+    flagged_clip_vertices[1].has_edge_flag = true;
+    flagged_clip_vertices[1].edge_flag = false;
+    flagged_clip_vertices[2].has_edge_flag = true;
+    flagged_clip_vertices[2].edge_flag = true;
+    auto edge_reader = vertex;
+    edge_reader.read_edge_flag = true;
+    const auto clipped_flagged_edges = R::PrepareReplayPrimitives(
+        flagged_clip_vertices, std::span{primitives}.first(1), edge_reader, fragment, raster);
+    assert(clipped_flagged_edges.status == R::DrawStatus::Success &&
+           clipped_flagged_edges.primitives.size() == 2 &&
+           clipped_flagged_edges.generated_vertices.size() == 2);
+    for (const auto& edge : clipped_flagged_edges.primitives)
+        assert(edge.corners == 2);
+    for (const auto& vertex_output : flagged_clip_vertices)
+        vertex_output.has_edge_flag = false;
+    const auto missing_clip_edge_flag = R::PrepareReplayPrimitives(
+        flagged_clip_vertices, std::span{primitives}.first(1), edge_reader, fragment, raster);
+    assert(missing_clip_edge_flag.status == R::DrawStatus::InvalidInput &&
+           missing_clip_edge_flag.primitives.empty());
+
     raster.polygon_line_front = false;
     raster.polygon_point_front = true;
     const auto clipped_points = R::PrepareReplayPrimitives(

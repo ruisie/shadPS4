@@ -4816,9 +4816,14 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             };
             const bool clipped_boundary = std::ranges::any_of(
                 clipped->boundary, [&](const auto& vertex) { return !original_slot(vertex); });
-            if (clipped_boundary && expand_edges && vs.read_edge_flag)
-                return {DrawStatus::UnsupportedStage, {}};
             if (clipped_boundary && (expand_edges || expand_points)) {
+                if (expand_edges && vs.read_edge_flag) {
+                    for (Word edge = 0; edge < 3; ++edge) {
+                        const Word slot = primitive.output_slots[edge];
+                        if (slot >= outputs.size() || !outputs[slot].has_edge_flag)
+                            return {DrawStatus::InvalidInput, {}};
+                    }
+                }
                 std::vector<Word> boundary_slots;
                 boundary_slots.reserve(clipped->boundary.size());
                 for (const auto& vertex : clipped->boundary) {
@@ -4853,6 +4858,25 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                     continue;
                 }
                 for (std::size_t edge = 0; edge < boundary_slots.size(); ++edge) {
+                    if (vs.read_edge_flag) {
+                        const auto& first = clipped->boundary[edge];
+                        const auto& second = clipped->boundary[(edge + 1) %
+                                                               clipped->boundary.size()];
+                        std::optional<Word> source_edge;
+                        for (Word candidate = 0; candidate < 3; ++candidate) {
+                            const Word opposite = (candidate + 2) % 3;
+                            if (first.basis[opposite] == 0.0 &&
+                                second.basis[opposite] == 0.0) {
+                                source_edge = candidate;
+                                break;
+                            }
+                        }
+                        // A segment created by clipping lies on a clip plane,
+                        // not on an original polygon edge, and has no GS edge flag.
+                        if (!source_edge ||
+                            !outputs[primitive.output_slots[*source_edge]].edge_flag)
+                            continue;
+                    }
                     if (lines.size() >= limits.primitives)
                         return {DrawStatus::CapacityExceeded, {}};
                     auto line = replay_primitive;

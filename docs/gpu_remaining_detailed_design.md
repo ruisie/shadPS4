@@ -530,8 +530,10 @@ Face orientation is classified before line edges or point vertices are emitted. 
 `use_vtx_edge_flag` is enabled, VS-to-GS and final-stage MISC.y must be canonical float 0 or 1;
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
 candidate rejects culling, flat fragment inputs, missing/out-of-range provoking-corner viewport indices,
-front-face shader reads, synchronization and tessellation. Clipped outlines with edge-flag input
-remain rejected because generated-edge flag association is unknown. A primitive with one common
+front-face shader reads, synchronization and tessellation. For clipped polygon line mode,
+an edge segment inherits the flag of its original outgoing edge when both clip-basis endpoints lie
+on that edge; a synthetic clip-plane boundary has no original outgoing edge and is omitted. The
+mapping is explicit but still awaits PS4 validation. A primitive with one common
 provoking-corner viewport index selects that entry for face classification and later rasterization.
 The provoking-corner layer index is retained through generated lines and points. The GS
 strip flag-to-edge association is inferred.
