@@ -383,6 +383,16 @@ depth export where enabled, applies the shader's sample mask, and updates the pr
 when guest depth writes are enabled. A shader-exported depth outside [0, 1] rejects the draw
 before comparison against the stored depth. Color and depth upload wait for the full private merge.
 
+The collector may omit shader execution for at most the first packed fragment wave when every
+covered sample is proven to fail the configured depth comparison using exact interpolated input
+depth and the existing stored depth. This proof is limited to straight-line arithmetic/export
+programs with no depth or sample-mask export, kill, writable resource, synchronization, alpha
+coverage, or color-on-depth-fail behavior. It emits ordinary ordered sample events with empty
+color exports, so depth-fail stencil operations and query results still pass through the late
+merger. If any sample could pass, the complete wave executes. This is a dead-work optimization
+inside the admitted late schedule; it does not enable PS4 EarlyZ modes or claim to model early
+shader-side effects.
+
 For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
 unchanged samples. Validate backing usage, the writable depth view, the pipeline and descriptor

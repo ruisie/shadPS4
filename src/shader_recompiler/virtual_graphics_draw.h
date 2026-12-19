@@ -3653,7 +3653,53 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                     const Fragment::MergerState& merger,
                                     std::size_t framebuffer_size, Backend& backend,
                                     std::vector<Fragment::OrderedSampleEvent>& events,
-                                    Word& quad_count, DrawLimits limits) {
+                                    Word& quad_count, DrawLimits limits,
+                                    std::span<const Fragment::SampleState> framebuffer = {}) {
+    using Op = Virtual::Op;
+    const auto depth_failure_skip_safe = [&] {
+        if (framebuffer.empty() || framebuffer.size() != framebuffer_size ||
+            !events.empty() || raster.attachmentless || !merger.depth_test ||
+            merger.depth_format == Fragment::DepthFormat::None ||
+            merger.color_on_depth_fail || raster.alpha_coverage.enabled ||
+            fs.exports.depth || fs.exports.sample_mask || fs.exports.stencil_test_ref ||
+            fs.exports.stencil_op_ref || fs.exports.valid_mask_required || fs.exports.dual_source ||
+            fs.synchronized || fs.resources.MayWrite() || fs.code.empty() ||
+            fs.code.back().op != Op::Halt)
+            return false;
+        for (std::size_t i = 0; i < fs.code.size(); ++i) {
+            const auto& inst = fs.code[i];
+            switch (inst.op) {
+            case Op::Nop:
+            case Op::SImm:
+            case Op::VImm:
+            case Op::FloatAlu:
+            case Op::Float64Alu:
+            case Op::ScalarAlu:
+            case Op::VectorAlu:
+            case Op::ScalarCompare:
+            case Op::VectorCompare:
+            case Op::FloatCompare:
+            case Op::Float64Compare:
+                break;
+            case Op::Export:
+                if (inst.dst >= Fragment::TargetCount || inst.dst >= 8 || inst.a > 15 ||
+                    (inst.b & ~Virtual::ExportDoneBit))
+                    return false;
+                break;
+            case Op::Halt:
+                if (i + 1 != fs.code.size())
+                    return false;
+                break;
+            default:
+                // No memory access, kill, divergent control flow or hidden
+                // stage effect may be skipped by the depth proof.
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool can_skip_depth_failed_wave = depth_failure_skip_safe();
+    bool depth_skip_attempted = false;
     const bool resource_writes =
         fs.resources.MayWrite() || (fs.synchronized && !fs.synchronized->gds.empty());
     if (fs.synchronized && (!fs.synchronized->Valid(fs.resources) || fs.lds_bytes))
@@ -3794,6 +3840,63 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                      *shader});
             }
         }
+        return {};
+    };
+    const auto try_skip_depth_failed_wave = [&](
+        const Fragment::FragmentWave& wave, std::span<const Fragment::QuadRecord> active_quads,
+        const ClippedTriangle& triangle, Word layer, bool& skipped) -> DrawResult {
+        skipped = false;
+        if (!can_skip_depth_failed_wave)
+            return {};
+        std::vector<Fragment::OrderedSampleEvent> rejected;
+        for (Word lane = 0; lane < wave.quad_count * 4; ++lane) {
+            if (!(wave.coverage & Virtual::LaneBit(lane)))
+                continue;
+            const std::size_t quad_index = std::size_t{wave.first_quad} + lane / 4;
+            if (quad_index >= active_quads.size())
+                return {DrawStatus::InvalidInput};
+            const auto& pixel = active_quads[quad_index].lanes[lane % 4];
+            const auto positions = Fragment::SamplePositionsForLane(
+                raster.samples, raster.per_lane_samples, lane % 4);
+            if (!scissor.Contains(pixel.x, pixel.y))
+                return {DrawStatus::RasterFailed};
+            for (Word sample = 0; sample < samples; ++sample) {
+                if (!(pixel.coverage & (1u << sample)))
+                    continue;
+                const Fragment::Point point{
+                    std::int64_t{pixel.x} * Fragment::Subpixel + positions[sample].x,
+                    std::int64_t{pixel.y} * Fragment::Subpixel + positions[sample].y};
+                std::array<double, 3> depth{};
+                for (Word i = 0; i < 3; ++i)
+                    depth[triangle.raster.source_indices[i]] =
+                        triangle.raster.vertices[i].depth;
+                const auto z = Fragment::Interpolate(triangle.raster, point, depth,
+                                                     Fragment::Interpolation::Linear);
+                if (!z || !std::isfinite(static_cast<float>(*z)))
+                    return {DrawStatus::RasterFailed};
+                const std::size_t index =
+                    (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} * raster.width +
+                     (static_cast<Word>(pixel.x) - raster.origin_x)) *
+                        samples +
+                    sample + std::uint64_t{layer} * pixels * samples;
+                if (index >= framebuffer.size() ||
+                    !Fragment::ProvesEarlyDepthFailure(
+                        merger, static_cast<float>(*z), framebuffer[index].depth,
+                        Fragment::ShaderDepthRelation::ExactInput))
+                    return {};
+                rejected.push_back(
+                    {events.size() + rejected.size(), static_cast<Word>(index),
+                     {static_cast<float>(*z), true,
+                      triangle.raster.positive_winding == raster.clip.front_positive},
+                     {}});
+            }
+        }
+        if (rejected.empty())
+            return {};
+        if (events.size() > limits.events || rejected.size() > limits.events - events.size())
+            return {DrawStatus::CapacityExceeded};
+        events.insert(events.end(), rejected.begin(), rejected.end());
+        skipped = true;
         return {};
     };
     for (const auto& primitive : primitives) {
@@ -3969,6 +4072,18 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 // shader waves execute concurrently. Never batch mutable resources.
                 for (std::size_t first = 0; first < waves.waves.size();) {
                     const auto& initial = waves.waves[first];
+                    if (!depth_skip_attempted) {
+                        depth_skip_attempted = true;
+                        bool skipped = false;
+                        const auto skip = try_skip_depth_failed_wave(
+                            initial, active_quads, triangle, layer, skipped);
+                        if (skip.status != DrawStatus::Success)
+                            return skip;
+                        if (skipped) {
+                            ++first;
+                            continue;
+                        }
+                    }
                     std::vector<Virtual::WorkgroupState> states;
                     const auto batch_limit = fs.resources.ParallelReadOnly() ? 16u : 1u;
                     for (std::size_t j = first; j < waves.waves.size() &&
@@ -4081,7 +4196,7 @@ DrawResult ExecuteTriangleFragments(std::span<const VertexOutput> outputs,
     std::vector<Fragment::OrderedSampleEvent> events;
     const auto collected =
         CollectTriangleFragments(outputs, primitives, fs, raster, merger, framebuffer.size(),
-                                 backend, events, quad_count, limits);
+                                 backend, events, quad_count, limits, framebuffer);
     const auto result = CommitTriangleFragments(merger, framebuffer, backend, events, collected);
     if (result.status == DrawStatus::Success)
         transaction.Commit();
@@ -5175,7 +5290,7 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
         }
         const auto draw = CollectTriangleFragments(vertices, primitives, fs, raster, merger,
                                                    framebuffer.size(), backend, events, quad_count,
-                                                   gs ? geometry_limits : limits);
+                                                   gs ? geometry_limits : limits, framebuffer);
         if (gs) {
             geometry_limits.vertices -= vertices.size();
             geometry_limits.primitives -= primitives.size();

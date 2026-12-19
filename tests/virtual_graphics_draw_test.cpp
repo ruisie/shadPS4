@@ -282,6 +282,46 @@ static void CheckPointLineReplay() {
         }
     }
     raster.line_width = 1.0;
+
+    // A complete pure fragment wave whose exact incoming depths all fail
+    // may skip shader execution, while the ordered merger still applies the
+    // depth-fail stencil operation.
+    F::MergerState depth_reject_merger = merger;
+    depth_reject_merger.depth_compare = F::Compare::Greater;
+    depth_reject_merger.stencil_test = true;
+    depth_reject_merger.front.depth_fail = F::StencilOp::AddWrap;
+    frame.assign(64, {});
+    for (auto& sample : frame) {
+        sample.depth = bits(1.f);
+        sample.stencil = 3;
+    }
+    const auto depth_rejected = R::ExecuteTriangleFragments(
+        vertices, std::span{&line,1}, fragment, raster, depth_reject_merger, frame, backend);
+    assert(depth_rejected.status == R::DrawStatus::Success && depth_rejected.passed == 0 &&
+           depth_rejected.sample_events != 0 && depth_rejected.fragment_waves == 0);
+    for (Word i=0;i<64;++i) {
+        const bool covered = i/8==1 && i%8>=1 && i%8<=4;
+        assert(frame[i].stencil == (covered ? 4 : 3));
+        assert(frame[i].depth == bits(1.f));
+        assert(frame[i].colors[0] == F::RawColor{});
+    }
+
+    // One potentially passing sample keeps the entire first wave on the
+    // shader path; other samples still receive their depth-fail effects.
+    frame.assign(64, {});
+    for (auto& sample : frame) {
+        sample.depth = bits(1.f);
+        sample.stencil = 3;
+    }
+    frame[1*8+1].depth = bits(0.1f);
+    const auto partially_passing = R::ExecuteTriangleFragments(
+        vertices, std::span{&line,1}, fragment, raster, depth_reject_merger, frame, backend);
+    assert(partially_passing.status == R::DrawStatus::Success &&
+           partially_passing.passed == 1 && partially_passing.fragment_waves != 0);
+    assert(frame[1*8+1].colors[0] == (F::RawColor{255,255,255,255}));
+    assert(frame[1*8+1].stencil == 3);
+    assert(frame[1*8+2].stencil == 4 && frame[1*8+2].colors[0] == F::RawColor{});
+
     frame.assign(64,{});
     const auto point_result = R::ExecuteTriangleFragments(vertices,std::span{&point,1},
         fragment,raster,merger,frame,backend);
