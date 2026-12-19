@@ -7364,7 +7364,9 @@ uint step_wave(uint w) {
         if (tracked && generation >= GDS_PHASE_LIMIT) return INVALID;
         uint phase = generation << GDS_PHASE_SHIFT;
         uint wave_bit = tracked ? 1u << ((base - (group_base + 3u)) / WAVE_WORDS) : 0u;
-        uint m0 = words[base + M0], start = m0 >> 16u, size = m0 & 65535u;
+        uint m0 = words[base + M0];
+        uint start = ordered ? 0u : m0 >> 16u;
+        uint size = ordered ? count * 4u : m0 & 65535u;
         if ((start & (alignment - 1u)) != 0u || start + size > count * 4u) return MEMORY_FAULT;
         uint offset = imm.x & 65535u;
         uvec4 indices[64], values[64], next_access[64], next_owner[64], next_last[64], write_masks[64];

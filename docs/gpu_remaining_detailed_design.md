@@ -847,9 +847,11 @@ require their own guest ordering contracts.
 first active lane's value and broadcasts the pre-operation counter value to
 all active lanes. `wave_release` advances the software wave-order cursor;
 `wave_done` is only accepted together with release. The current software
-profile orders workgroup waves/graphics participants by construction order.
-The relationship between M0's ordered wave ID and the GDS counter address,
-and ordering across independent workgroups or queues, remain PS4-unconfirmed.
+candidate treats OFFSET0 as the GDS byte address and orders workgroup
+waves/graphics participants by construction order. Public LLVM/Mesa sources
+indicate M0 participates as an ordered wave ID, but its PS4 mapping and its
+relationship to the counter address remain unverified. Ordering across
+independent workgroups or queues also remains PS4-unconfirmed.
 Image and metadata aliases are excluded from the scalar buffer-cache provider.
 Wave-dependent, control-flow-dependent and otherwise unresolved descriptor
 bindings fall back when the transaction cannot satisfy a lookup.

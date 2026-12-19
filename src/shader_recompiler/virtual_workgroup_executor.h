@@ -278,10 +278,10 @@ constexpr Source2Addresses DecodeSource2Addresses(Word address, Word flags, bool
 }
 inline constexpr Word GdsWaveCounter = 1u << 23;
 inline constexpr Word GdsCompareShift = 24;
-// DS_ORDERED_COUNT has a distinct admission bit. Its byte offset is the
-// ordered-counter index (offset0 in the guest encoding), while the high
-// extension preserves release/done/shader-type bits without conflating it
-// with the ordinary wave-popcount counter.
+// DS_ORDERED_COUNT has a distinct admission bit. The current candidate treats
+// OFFSET0 as the GDS counter byte address and does not add M0.base. M0's exact
+// ordered-wave role remains hardware-unconfirmed. The high extension preserves
+// release/done/shader-type bits.
 // Ordered-count controls live in the high extension word. Keeping the
 // admission bit out of the low word is important: bits 19..22 are the normal
 // data-share atomic selector and bit 23 is the wave-counter marker.
@@ -3534,8 +3534,8 @@ private:
             return Status::InvalidProgram;
         const Word phase = static_cast<Word>(generation) << GdsPhaseShift;
         const Word wave_bit = access_state.empty() ? 0u : 1u << wave_index;
-        const Word base = wave.m0 >> 16;
-        const Word size = wave.m0 & 0xffffu;
+        const Word base = ordered ? 0u : wave.m0 >> 16;
+        const Word size = ordered ? static_cast<Word>(snapshot.size_bytes()) : wave.m0 & 0xffffu;
         const Word offset = inst.imm & 0xffffu;
         if ((base & (alignment - 1)) || base + size > snapshot.size_bytes())
             return Status::MemoryFault;
