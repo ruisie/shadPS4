@@ -891,7 +891,11 @@ and is excluded from writable and image aliases before replay. The CPU and
 Vulkan reference executors validate the table index and finite RGBA words,
 then use the selected component for all out-of-range taps, including layer
 edges. The resource is immutable in parallel read-only dispatches and uses
-the same raw-buffer header ABI as the other virtual resources.
+the same raw-buffer header ABI as the other virtual resources. For admitted 2D
+and 2D-array depth comparisons, each out-of-range XY tap compares the reference
+value with the table's red component before filtering; custom red borders
+outside the admitted normalized depth range are rejected. 1D and 3D depth
+comparison sampling remains rejected by the sampler profile.
 
 Sampler address modes 3--7 are replayed explicitly: mirror-once reflects the
 integer tap, half-border modes clamp the Q8 coordinate to the texel edge, and

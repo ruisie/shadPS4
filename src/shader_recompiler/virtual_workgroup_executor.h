@@ -2870,7 +2870,7 @@ private:
                 return Status::InvalidProgram;
             if (border == 3 && border_addressing && !lod_query) {
                 const Word format = (format_word >> 20u) & 63u;
-                if (comparison || integer_snapshot || (selection_word & 4095u) != 0xfacu ||
+                if (integer_snapshot || (selection_word & 4095u) != 0xfacu ||
                     (format != 10u && format != 12u && format != 14u))
                     return Status::InvalidProgram;
                 const auto table = std::ranges::find(resources, ResourceKind::SamplerBorderTable,
@@ -2881,6 +2881,8 @@ private:
                     return Status::MemoryFault;
                 std::ranges::copy(table->data.subspan(first, 4), border_color.begin());
                 if (!std::ranges::all_of(border_color, Float32::Finite))
+                    return Status::UndefinedInput;
+                if (comparison && !ValidDepthOperand(border_color[0]))
                     return Status::UndefinedInput;
             } else {
                 const Word one = integer_snapshot ? 1u : 0x3f800000u;
