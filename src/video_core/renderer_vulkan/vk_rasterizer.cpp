@@ -2402,6 +2402,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
+    const bool tess_point_input = tessellated &&
+                                  regs.tess_config.topology == AmdGpu::TessellationTopology::Point;
+    const bool tess_line_input = tessellated &&
+                                 regs.tess_config.topology == AmdGpu::TessellationTopology::Line;
+    const bool tess_point_output = tess_point_input && !geometry;
+    const bool tess_line_output = tess_line_input && !geometry;
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const auto gs_output_type = regs.vgt_gs_out_prim_type.GetPrimitiveType(0);
     const bool geometry_point_output =
@@ -2426,7 +2432,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
-    const bool point_size_enabled = out.use_vtx_point_size && (point_draw || geometry_point_output);
+    const bool point_size_enabled = out.use_vtx_point_size &&
+                                    (point_draw || geometry_point_output || tess_point_output);
     const bool viewport_indexed = out.use_vtx_viewport_idx;
     // C/C distance exports occupy POS2/POS3 in the virtual export ring. The
     // register bits are part of the ABI as well as the per-component masks;
@@ -2994,10 +3001,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
          regs.ls_hs_config.hs_output_control_points > 16 || regs.hs_program.settings.oc_lds_en ||
          regs.ls_program.settings.oc_lds_en ||
          (geometry ? regs.es_program.settings.oc_lds_en : regs.vs_program.settings.oc_lds_en) ||
-         (regs.tess_config.type != AmdGpu::TessellationType::Triangle &&
+         (regs.tess_config.type != AmdGpu::TessellationType::Isoline &&
+          regs.tess_config.type != AmdGpu::TessellationType::Triangle &&
           regs.tess_config.type != AmdGpu::TessellationType::Quad) ||
-         (regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCw &&
-          regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCcw)))
+         (regs.tess_config.type == AmdGpu::TessellationType::Isoline
+              ? (!tess_point_input && !tess_line_input)
+              : (regs.tess_config.topology != AmdGpu::TessellationTopology::Point &&
+                 regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCw &&
+                 regs.tess_config.topology != AmdGpu::TessellationTopology::TriangleCcw))))
         return false;
     const bool line_draw = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::LineStrip ||
@@ -3012,8 +3023,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool polygon_draw = regs.primitive_type == AmdGpu::PrimitiveType::Polygon;
     const u32 line_control = regs.reg_array[0xA2F7]; // PA_SC_LINE_CNTL
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
-    const bool point_raster = point_draw || geometry_point_output;
-    const bool line_raster = line_draw || geometry_line_output || edge_flag_lines;
+    const bool point_raster = point_draw || geometry_point_output || tess_point_output;
+    const bool line_raster = line_draw || geometry_line_output || tess_line_output || edge_flag_lines;
     const auto point_size_range = R::PointSizeRange::Decode(regs.reg_array[0xA280]);
     const auto point_sprite = point_raster ? R::PointSpriteControl::Decode(interp_control)
                                            : std::nullopt;
@@ -3417,9 +3428,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (factor_surface || sharp.stride || sharp.swizzle_enable || sharp.cache_swizzle ||
                 sharp.add_tid_enable)
                 return false;
-            factor_surface =
-                R::FactorSurface{descriptor, sgpr, 0,
-                                 regs.tess_config.type == AmdGpu::TessellationType::Quad ? 6u : 4u};
+            const u32 factor_count = regs.tess_config.type == AmdGpu::TessellationType::Isoline
+                                         ? 2u
+                                     : regs.tess_config.type == AmdGpu::TessellationType::Quad
+                                         ? 6u
+                                         : 4u;
+            factor_surface = R::FactorSurface{descriptor, sgpr, 0, factor_count};
         }
         if (!factor_surface)
             return false;
@@ -4815,7 +4829,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!snapshot(capture.Context(HwStage::Geometry), gs, user, geometry_buffers,
                       max_snapshot_bytes))
             return false;
-        const u32 input_corners = adjacency_draw ? R::PrimitiveCorners(draw.topology) : 3u;
+        const u32 input_corners = tessellated
+                                      ? (tess_point_input ? 1u : tess_line_input ? 2u : 3u)
+                                      : adjacency_draw ? R::PrimitiveCorners(draw.topology) : 3u;
         geometry_stage = {gs.code,
                           user,
                           gs_input_mask,
@@ -4949,8 +4965,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             // Private candidate residency, never certified as exact PS4 LDS allocation.
             work.lds_words = V::WorkgroupState::MaxLdsBytes / sizeof(u32);
             const bool quad = work.mode.domain == Shader::Tessellation::Domain::Quad;
-            work.outer_address = {0, 4, 8, quad ? 12u : ~u32{0}};
-            work.inner_address = {quad ? 16u : 12u, quad ? 20u : ~u32{0}};
+            const bool isoline = work.mode.domain == Shader::Tessellation::Domain::Isoline;
+            work.outer_address = {0, 4, isoline ? ~u32{0} : 8u,
+                                  quad ? 12u : ~u32{0}};
+            work.inner_address = {isoline ? ~u32{0} : quad ? 16u : 12u,
+                                  quad ? 20u : ~u32{0}};
             work.factor_surface = factor_surface;
             work.relative_patch = relative;
             work.tes_user_data = vertex.user_data;

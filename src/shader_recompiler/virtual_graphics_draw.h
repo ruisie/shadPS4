@@ -5363,9 +5363,12 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (cursor != plan.invocations.size())
         return {DrawStatus::InvalidInput};
     for (const auto& primitive : plan.primitives) {
-        if (primitive.corners != 3 || primitive.provoking_slot >= 3)
+        if (!primitive.corners || primitive.corners > 3 ||
+            primitive.provoking_slot >= primitive.corners ||
+            (primitive.corners != 3 && !geometry && !raster.unit_point_line))
             return {DrawStatus::UnsupportedStage};
-        for (Word slot : primitive.output_slots) {
+        for (Word corner = 0; corner < primitive.corners; ++corner) {
+            const Word slot = primitive.Slot(corner);
             if (slot >= plan.invocations.size() || plan.invocations[slot].patch != primitive.patch)
                 return {DrawStatus::InvalidInput};
         }

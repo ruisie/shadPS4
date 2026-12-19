@@ -485,7 +485,11 @@ candidate rejects culling, front/back mode differences, flat fragment inputs, vi
 selection, synchronization and tessellation. The GS strip flag-to-edge association is inferred.
 Point-size units, rounding and clamp order, point-sprite
 orientation, exact line tie handling, subpixel snapping, wide lines, MSAA tie behavior, and
-GS-produced points/lines remain unverified or unsupported.
+GS-produced points/lines remain unverified or unsupported. Tessellation routes the existing
+reference isoline geometry to point/line replay and accepts point output for isoline, triangle and
+quad domains; isoline factor slots use the two factor words at offsets 0 and 4. A GS following
+tessellation receives the selected topology's 1/2/3 input corners. These factor-buffer and topology
+choices remain candidates until PS4 captures and game traces confirm them.
 Direct-VS point, line-list/strip and triangle-list/strip/fan replay, plus non-tessellated GS
 point/line-strip/triangle-strip output, consumes MISC.z as a candidate vertex-kill flag: canonical
 float 1 removes each assembled primitive that references that vertex, while 0 keeps it. Shader
