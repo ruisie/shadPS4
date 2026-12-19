@@ -170,6 +170,15 @@ LDS ordering and preserves both dwords at width 64. Tests check wraparound, retu
 two active lanes targeting the same address. Storage fallback execution and PS4 arbitration still
 need separate comparisons.
 
+### Typed 32-bit RGBA storage-image stores
+
+The virtual CPU and Vulkan paths accept the existing typed-store dmask profile for GCN data format
+14 (`32_32_32_32`) with the four 32-bit component fields. Conversion and snapshot writeback retain
+the component bits in the canonical four-dword texel. The same shared storage-format decoder gates
+both execution paths. This extends typed stores only; it does not certify descriptor reinterpret
+aliases or host-visible ordering. Source-level round-trip cases cover numeric fields 0, 1, 4 and 5;
+no build, test execution, Vulkan validation or game comparison was run.
+
 ### Storage-image atomic subtraction
 
 `IMAGE_ATOMIC_SUB` subtracts DATA from the addressed 32-bit integer texel modulo 2³². Native

@@ -651,7 +651,7 @@ static void TestStorageImageFormatCodec() {
     // be reconstructed exactly or whose component order is remapped.
     for (Word number : {2u,3u,6u,9u,10u,11u,12u,13u})
         assert(!describe(10,number));
-    for (Word data : {0u,4u,7u,8u,11u,13u,14u,16u,19u,34u,35u,44u})
+    for (Word data : {0u,4u,7u,8u,11u,13u,16u,19u,34u,35u,44u})
         assert(!describe(data,0));
     assert(!describe(1,7) && !describe(3,7) && !describe(10,7));
     const auto r8=describe(1,0);
@@ -721,6 +721,27 @@ static void TestNarrowIntegerImageCodec() {
                 assert(!codec->EncodeTexel(pixels));
             }
         }
+    for (Word number : {0u, 1u, 4u, 5u}) {
+        const auto codec = StorageImageFormat::Decode((14u << 20) | (number << 26));
+        assert(codec && codec->format.component_bytes == 4 && codec->format.components == 4);
+        const std::array<Word, 5> codes = number == 1
+            ? std::array<Word, 5>{0u, 0x40000000u, 0x80000001u, 0xc0000000u, 0xffffffffu}
+            : std::array<Word, 5>{0u, 1u, 0x40000000u, 0x80000000u, 0xffffffffu};
+        for (const Word code : codes) {
+            std::array<Word, 4> raw{};
+            for (Word channel = 0; channel < 4; ++channel)
+                codec->format.Store(raw, 0, channel, code);
+            std::array<std::uint8_t, 16> bytes{};
+            for (Word i = 0; i < bytes.size(); ++i)
+                bytes[i] = static_cast<std::uint8_t>(raw[i / 4] >> ((i % 4) * 8));
+            const auto decoded = codec->DecodeTexel(bytes);
+            assert(decoded);
+            const auto encoded = codec->EncodeTexel(*decoded);
+            assert(encoded && *encoded == bytes);
+            for (Word channel = 0; channel < 4; ++channel)
+                assert(codec->Canonical((*decoded)[channel], channel) == (*decoded)[channel]);
+        }
+    }
 }
 
 static void TestRaw32ImageBackingKeys() {

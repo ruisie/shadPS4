@@ -1469,6 +1469,7 @@ bool storage_image_format(uint descriptor_word1, out uint component_bytes,
         return number <= 1u || number == 4u || number == 5u;
     case 10u: component_bytes = 1u; components = 4u; break;
     case 12u: component_bytes = 2u; components = 4u; break;
+    case 14u: component_bytes = 4u; components = 4u; break;
     default: return false;
     }
     return number <= 1u || number == 4u || number == 5u ||

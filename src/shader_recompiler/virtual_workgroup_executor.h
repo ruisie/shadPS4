@@ -1063,7 +1063,7 @@ struct StorageImageFormat {
         const Word data = (descriptor_word1 >> 20u) & 63u;
         const Word number = (descriptor_word1 >> 26u) & 15u;
         const bool plain = data == 1u || data == 2u || data == 3u || data == 5u ||
-                           data == 10u || data == 12u;
+                           data == 10u || data == 12u || data == 14u;
         const bool integer = number == 4u || number == 5u;
         const bool packed = (data == 6u && number == 7u) ||
                             (data == 9u && (number <= 1u || integer));
