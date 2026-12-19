@@ -7169,14 +7169,12 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     }
     auto replay_schedule = V::ComputeReplaySchedule::Create(
         *batches, slices, has_backedge, V::ComputeReplaySchedule::MaxCheckpointBytes,
-        compiled.uses_gws);
+        compiled.uses_gws, compiled.uses_ordered_gds && !compiled.uses_gws);
     if (!replay_schedule)
         return false;
-    // Ordered GDS uses the candidate workgroup creation order. Interleaved
-    // replay is needed to make progress for cyclic or GWS-coordinated groups,
-    // but can let a later group reach DS_ORDERED_COUNT first. Keep the
-    // single-group case (where interleaving has no peer) and the fully
-    // serial multi-group case; reject the ambiguous cross-group schedule.
+    // Ordered GDS forces creation-order workgroups even when the shader has
+    // backedges. GWS still needs peers interleaved and cannot share that
+    // serial schedule, so keep rejecting that combined multi-group case.
     if (compiled.uses_ordered_gds && group_count > 1 && replay_schedule->Interleaved()) {
         LOG_DEBUG(Render_Vulkan,
                   "Virtual compute shader {:#x}: ordered GDS cannot use interleaved workgroups",
