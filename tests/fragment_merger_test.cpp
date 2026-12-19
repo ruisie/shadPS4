@@ -567,9 +567,54 @@ static void TestEqaaPhysicalReplay() {
     assert(!invalid.Valid(state)&&!invalid.Expand(state));
 }
 
+static void TestEqaaOverflowRetention() {
+    using namespace Shader::Fragment;
+    const RawColor ten{10, 0, 0, 255};
+    const RawColor twenty{20, 0, 0, 255};
+    const RawColor thirty{30, 0, 0, 255};
+    {
+        EqaaColorPlane plane{2, {}, {ten, twenty}};
+        EqaaMap map = MakeEqaaMap({0, 0, 1, 1});
+        std::array<SampleState, 4> logical{};
+        for (auto& sample : logical)
+            sample.colors[0] = twenty;
+        const std::array<Raw, 4> updated{1, 1, 1, 1};
+        assert(CompactEqaaColorPlane(plane, map, logical, 0, 4, 0, updated));
+        assert(map == MakeEqaaMap({1, 1, 1, 1}));
+        assert((plane.storage == std::vector<RawColor>{ten, twenty}));
+    }
+    {
+        EqaaColorPlane plane{2, {}, {ten, twenty}};
+        EqaaMap map = MakeEqaaMap({0, 1, 1, 0});
+        std::array<SampleState, 4> logical{};
+        logical[0].colors[0] = ten;
+        logical[1].colors[0] = thirty;
+        logical[2].colors[0] = twenty;
+        logical[3].colors[0] = ten;
+        const std::array<Raw, 4> updated{0, 1, 0, 0};
+        assert(CompactEqaaColorPlane(plane, map, logical, 0, 4, 0, updated));
+        // Unupdated classes 10 and 20 survive. The overflowing 30 class
+        // reuses its still-retained source slot and therefore resolves to 20.
+        assert(map == MakeEqaaMap({0, 1, 1, 0}));
+        assert((plane.storage == std::vector<RawColor>{ten, twenty}));
+    }
+    {
+        EqaaColorPlane plane{2, {}, {ten}};
+        EqaaMap map = MakeEqaaMap({0, 0, 0, 0});
+        const auto original_map = map;
+        const auto original_storage = plane.storage;
+        std::array<SampleState, 4> logical{};
+        for (auto& sample : logical)
+            sample.colors[0] = ten;
+        assert(!CompactEqaaColorPlane(plane, map, logical, 0, 4, 0));
+        assert(map == original_map && plane.storage == original_storage);
+    }
+}
+
 int main() {
     TestEqaaMapTransport();
     TestEqaaPhysicalReplay();
+    TestEqaaOverflowRetention();
     TestEqaaPlaneTransfer();
     TestIntegerAttachments();
     TestColorAttachmentLayouts();
@@ -757,8 +802,19 @@ int main() {
     assert(result.query_pass && DecodeDepth(state.depth_format, sample.depth) == 0.125f);
     shader.depth.reset();
 
-    // Ordered blending; missing dual-source input is a transactional failure.
+    // ReZ is admitted through the same post-shader test used by the virtual
+    // merger: an input depth that fails may still pass with exported depth.
     state.schedule = Schedule::Late;
+    sample.depth = std::bit_cast<Raw>(0.5f);
+    input.depth = 0.7f;
+    shader.depth = 0.3f;
+    admission = Admit(state, input, sample);
+    assert(admission.invoke && !admission.early_committed);
+    result = Finish(state, input, admission, shader, sample);
+    assert(result.query_pass && sample.depth == std::bit_cast<Raw>(0.3f));
+    shader.depth.reset();
+
+    // Ordered blending; missing dual-source input is a transactional failure.
     state.depth_test = state.depth_write = state.stencil_test = false;
     state.targets[0].rgb = {BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
     SampleState samples[1]{};

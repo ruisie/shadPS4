@@ -2930,7 +2930,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             render.resummarize_enable || render.decompress_enable ||
             override.force_shader_z_order || override.force_color_kill || override.force_z_read ||
             override.force_z_dirty || override.force_z_valid ||
-            ds.z_order != AmdGpu::ZOrder::LateZ || ds.depth_before_shader ||
+            // ReZ is the supported post-shader candidate: the virtual merger
+            // tests exported depth once after the fragment shader. Early-Z
+            // modes need admission before shader side effects and stay gated.
+            !AmdGpu::SupportsPostShaderDepthTestCandidate(ds.z_order) || ds.depth_before_shader ||
             ds.conservative_z_export != AmdGpu::ConservativeDepth::Any ||
             (db.depth_write_enable && (view.z_read_only || !depth.DepthWriteValid() ||
                                        depth.DepthWriteAddress() != depth.DepthAddress()))) {

@@ -45,7 +45,7 @@ CPU/GPU による範囲書き込みを `TextureCache` の世代境界とする�
 
 ## ReZ、early 判定と shader 副作用
 
-現在の `ExecuteVirtualGraphics` は LateZ 以外の `DepthShaderControl::z_order` を拒否する。virtual merger へ `hier_result`, `shader_exec`, `final_zs` を別に渡す。既存の `DepthControl` の compare、stencil の front/back、depth bounds、read-only、depth-fail color 指定を最後の `final_zs` で消費する。最初の通常モデルでは early test は scratch を見るだけで更新しない。`depth_before_shader` が明示先行更新を要求する形は以下の early-write 手順を採用する。
+Virtual Graphics は LateZ と、Early 判定を要求しない ReZ を受理する。ReZ は shader を先に実行し、shader depth export があればその値を一度だけ late merger で比較・更新し、export がなければ入力 depth を使う。`depth_before_shader`、hierarchical override、非 Any の conservative export を伴う形は拒否する。EarlyZLateZ と EarlyZReZ は shader 副作用前の admission mask がまだないため拒否する。virtual merger へ `hier_result`, `shader_exec`, `final_zs` を別に渡す。既存の `DepthControl` の compare、stencil の front/back、depth bounds、read-only、depth-fail color 指定を最後の `final_zs` で消費する。最初の通常モデルでは early test は scratch を見るだけで更新しない。`depth_before_shader` が明示先行更新を要求する形は以下の early-write 手順を採用する。
 
 | `ZOrder` | スケジューリング |
 | --- | --- |

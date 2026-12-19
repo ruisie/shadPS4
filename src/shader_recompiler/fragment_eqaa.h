@@ -725,7 +725,6 @@ struct EqaaColorClass {
     RawColor value{};
     Raw count{};
     Raw first_sample{UndefinedEqaaSlot};
-    Raw old_slot{UndefinedEqaaSlot};
     bool has_unupdated{};
     Raw assigned_slot{UndefinedEqaaSlot};
 };
@@ -733,7 +732,8 @@ struct EqaaColorClass {
 inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
                                   std::span<const SampleState> logical, Raw logical_base,
                                   Raw coverage, Raw target, std::span<const Raw> updated_masks) {
-    if (!plane.slots || plane.slots > coverage ||
+    if (!plane.slots || plane.slots > coverage || target >= TargetCount ||
+        logical_base % coverage != 0 ||
         logical_base > logical.size() || coverage > logical.size() - logical_base ||
         (!updated_masks.empty() &&
          (logical_base > updated_masks.size() || coverage > updated_masks.size() - logical_base)) ||
@@ -741,11 +741,16 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
         return false;
 
     std::array<EqaaColorClass, 16> classes{};
+    std::array<bool, 16> previously_referenced{};
+    const std::size_t storage_base = std::size_t{logical_base / coverage} * plane.slots;
+    if (storage_base > plane.storage.size() || plane.slots > plane.storage.size() - storage_base)
+        return false;
     Raw class_count = 0;
     for (Raw sample = 0; sample < coverage; ++sample) {
         const Raw old_slot = map[sample];
         if (old_slot == UndefinedEqaaSlot)
             return false;
+        previously_referenced[old_slot] = true;
         const auto value = logical[logical_base + sample].colors[target];
         Raw found = UndefinedEqaaSlot;
         for (Raw i = 0; i < class_count; ++i) {
@@ -763,9 +768,6 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
         }
         auto& color = classes[found];
         ++color.count;
-        color.old_slot = color.old_slot == UndefinedEqaaSlot
-                             ? old_slot
-                             : std::min(color.old_slot, old_slot);
         color.has_unupdated |= updated_masks.empty() ||
                                (updated_masks[logical_base + sample] & (1u << target)) == 0;
     }
@@ -787,9 +789,13 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
     std::array<bool, 16> used{};
     for (Raw rank = 0; rank < kept; ++rank) {
         auto& color = classes[order[rank]];
-        if (color.old_slot < plane.slots && !used[color.old_slot]) {
-            color.assigned_slot = color.old_slot;
-            used[color.assigned_slot] = true;
+        for (Raw slot = 0; slot < plane.slots; ++slot) {
+            if (previously_referenced[slot] &&
+                plane.storage[storage_base + slot] == color.value) {
+                color.assigned_slot = slot;
+                used[slot] = true;
+                break;
+            }
         }
     }
     for (Raw rank = 0; rank < kept; ++rank) {
@@ -820,8 +826,7 @@ inline bool CompactEqaaColorPlane(EqaaColorPlane& plane, EqaaMap& map,
     }
     for (Raw rank = 0; rank < kept; ++rank) {
         const auto& color = classes[order[rank]];
-        plane.storage[std::size_t{logical_base / coverage} * plane.slots + color.assigned_slot] =
-            color.value;
+        plane.storage[storage_base + color.assigned_slot] = color.value;
     }
     map = next;
     return true;

@@ -18,6 +18,13 @@ enum class ZOrder : u32 {
     EarlyZReZ = 3,
 };
 
+// The software fragment merger executes the shader before its ordered depth
+// update. ReZ has that same post-shader test shape when no early-Z behavior or
+// override is requested; the two early-Z modes need a separate admission pass.
+constexpr bool SupportsPostShaderDepthTestCandidate(ZOrder order) {
+    return order == ZOrder::LateZ || order == ZOrder::ReZ;
+}
+
 enum class ConservativeDepth : u32 {
     Any = 0,
     LessThanZ = 1,
