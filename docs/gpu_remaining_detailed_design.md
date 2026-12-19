@@ -232,9 +232,12 @@ The resulting LOD enters the shared sampler-bias, texel-filter and mip-selection
 Each active lane must supply its own finite, representable operands. A sampled lane need not have
 valid neighboring lanes. Cubemap `IMAGE_SAMPLE_D` now uses the same Q8 estimator with the square
 face dimensions: the GCN VADDR S/T gradients are treated as face-local, as produced by the cube
-coordinate instructions. Unnormalized cube coordinates and packed cube offsets remain rejected.
-This face-local interpretation and the deterministic mip calculation are candidates pending PS4
-measurements; compare face-edge cases before treating them as verified.
+coordinate instructions. Unnormalized cube coordinates remain rejected. A normalized packed
+six-bit offset is interpreted as a signed integer face-texel displacement and added in Q8 before
+sampling. The adjusted coordinate must remain within the selected face; filter taps can cross a
+face edge through the shared seamless topology. Offsets that move the coordinate outside the face
+fail closed. This offset rule, face-local gradient interpretation and deterministic mip calculation
+are candidates pending PS4 measurements; compare face-edge cases before treating them as verified.
 [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
 
 #### Shader-provided LOD bias
@@ -265,8 +268,10 @@ fields start at bits 0, 8 and 16. Bias, explicit gradients and coordinates retai
 that register. Each selected mip level scales the coordinates by its own dimensions and applies
 the same integer texel offset before address modes and filtering. Implicit gradients use the
 original sample coordinates. The Z offset affects 3D views, and array layer selection uses the
-original layer coordinate. Cubemap offset variants use the native path pending face-edge
-comparisons. [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
+original layer coordinate. Normalized cubemap offsets are added in Q8 face-local texel units;
+seamless filtering can then resolve neighboring-face taps. Offsets that move the sample coordinate
+outside the selected face fail closed. This candidate needs face-edge comparison against PS4.
+[AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
 
 #### Fixed texture borders
 
@@ -308,7 +313,11 @@ address modes to each tap and return the selected components in the Vulkan nativ
 `(x0,y1)`, `(x1,y1)`, `(x1,y0)`, `(x0,y0)`. The offset variant displaces this footprint with its
 signed packed X/Y fields. The four values are returned without filtering. Every tap uses the
 same array layer, and all four results are computed before writing an aliased destination.
-The implicit and explicit mip variants and comparison gathers require separate verification.
+Level-zero normalized cube color gather is also admitted. With seamless filtering enabled, taps
+crossing one face edge map to the adjacent face; a footprint tap crossing two edges has no unique
+face in this candidate and rejects the instruction. Cube gather applies the signed offset before
+building the 2x2 footprint and rejects an adjusted coordinate outside its selected face. Implicit
+and explicit mip variants, cube-corner gather, and comparison gathers require separate verification.
 [Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
 
 Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference

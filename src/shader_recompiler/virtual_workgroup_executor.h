@@ -2732,10 +2732,13 @@ private:
             return Status::MemoryFault;
         // Cube VADDR S/T and explicit gradients are face-local values. Apply
         // the regular 2D gradient length to this face's square mip. Unnormalized
-        // coordinates and packed offsets have separate cube rules.
-        if (cube && (unnormalized || has_offset))
+        // coordinates remain unsupported; normalized offsets are checked against
+        // the selected face before seamless filtering.
+        if (cube && unnormalized)
             return Status::InvalidProgram;
-        if ((gather || comparison) && (cube || volume || one_d))
+        if (cube && gather && select_lod && !level_zero)
+            return Status::InvalidProgram;
+        if ((comparison && (cube || volume || one_d)) || (gather && (volume || one_d)))
             return Status::InvalidProgram;
         const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
         const bool integer_snapshot = (data[0] & ImageSnapshotInteger) != 0;
@@ -3038,6 +3041,7 @@ private:
                                 : TextureCoordinate(sample_y, unnormalized ? 1 : h);
                 if (!qx || !qy)
                     return std::nullopt;
+                const auto face_qx = *qx, face_qy = *qy;
                 *qx = ClampBorderCoordinate(*qx + offset_q8(0), w, clamp_x);
                 if (!one_d)
                     *qy = ClampBorderCoordinate(*qy + offset_q8(1), h, clamp_y);
@@ -3083,8 +3087,13 @@ private:
                             12);
                         return Float32::Finite(v) ? std::optional<Word>{v} : std::nullopt;
                     };
-                    return CubeTexture::SampleSeamless(layer0, w, *qx, *qy, linear, fetch,
-                                                       TextureLerp, average);
+                    if (gather)
+                        return CubeTexture::GatherSeamlessOffset(
+                            layer0, w, face_qx, face_qy, offset_q8(0), offset_q8(1), output,
+                            fetch);
+                    return CubeTexture::SampleSeamlessOffset(
+                        layer0, w, face_qx, face_qy, offset_q8(0), offset_q8(1), linear,
+                        fetch, TextureLerp, average);
                 }
                 const Word border = border_color[component];
                 const auto sample_layer = [&](Word layer) -> std::optional<Word> {

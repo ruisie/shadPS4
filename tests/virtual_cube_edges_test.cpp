@@ -95,6 +95,41 @@ int main() {
             ++checked;
         }
     }
+    for (Word n : {2u, 4u, 16u}) {
+        const int end = int(n) * 256;
+        for (Word layer = 0; layer < 12; ++layer) {
+            const int qx = int(n) * 128;
+            const int qy = int(n) * 128;
+            const auto shifted = SampleSeamlessOffset(layer, n, qx, qy, 256, -256, true,
+                                                       fetch, lerp, avg);
+            const auto direct = SampleSeamless(layer, n, qx + 256, qy - 256, true,
+                                                 fetch, lerp, avg);
+            assert(shifted == direct);
+            // A nonzero offset may move the filter footprint onto an adjacent
+            // face while the adjusted sample coordinate remains in range.
+            const int edge_qx = end - 320 + 256;
+            assert(SampleSeamlessOffset(layer, n, end - 320, qy, 256, 0, true,
+                                        fetch, lerp, avg) ==
+                   SampleSeamless(layer, n, edge_qx, qy, true, fetch, lerp, avg));
+            assert(!SampleSeamlessOffset(layer, n, end - 128, qy, 256, 0, true,
+                                         fetch, lerp, avg));
+            ++checked;
+        }
+    }
+    for (Word n : {2u, 4u, 16u}) {
+        const int end = int(n) * 256;
+        for (Word layer = 0; layer < 12; ++layer) {
+            const Word face = layer % 6;
+            const Word next = layer - face + adjacent[face][1];
+            const int qy = int(n) * 128;
+            assert(GatherSeamlessOffset(layer, n, end - 128, qy, 0, 0, 1, fetch) ==
+                   fetch({next, 0, 0}));
+            // The diagonal gather position at a cube corner has no unique
+            // neighboring face in this profile and must be rejected.
+            assert(!GatherSeamlessOffset(layer, n, end - 128, 0, 0, 0, 2, fetch));
+            ++checked;
+        }
+    }
     assert(!SampleSeamless(0,4,-1,0,true,fetch,lerp,avg));
     std::cout<<"Cube edge/corner topology checks: "<<checked<<'\n';
 }

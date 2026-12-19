@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include "shader_recompiler/virtual_cube_texture.h"
 
@@ -153,5 +154,46 @@ std::optional<Word> SampleSeamless(Word layer, Word size, int qx, int qy, bool l
         return top;
     auto bottom = row(iy + 1);
     return bottom ? lerp(*top, *bottom, fy) : std::nullopt;
+}
+
+// Candidate IMAGE_SAMPLE_*_O profile: signed integer texel offsets are added
+// to normalized face-local Q8 coordinates. The shifted coordinate must remain
+// on the selected face; filter taps may still cross an edge via ResolveTap.
+template <typename Fetch, typename Lerp, typename Average>
+std::optional<Word> SampleSeamlessOffset(Word layer, Word size, int qx, int qy,
+                                         int offset_x_q8, int offset_y_q8, bool linear,
+                                         Fetch fetch, Lerp lerp, Average average) {
+    const auto x = std::int64_t{qx} + offset_x_q8;
+    const auto y = std::int64_t{qy} + offset_y_q8;
+    if (x < std::numeric_limits<int>::min() || x > std::numeric_limits<int>::max() ||
+        y < std::numeric_limits<int>::min() || y > std::numeric_limits<int>::max())
+        return std::nullopt;
+    return SampleSeamless(layer, size, static_cast<int>(x), static_cast<int>(y), linear,
+                          fetch, lerp, average);
+}
+
+// Gather returns one texel from each 2x2 footprint position. An edge tap maps
+// to its adjacent face; a corner tap has no unique face in this candidate and
+// is rejected instead of averaging color values as ordinary filtering does.
+template <typename Fetch>
+std::optional<Word> GatherSeamlessOffset(Word layer, Word size, int qx, int qy,
+                                         int offset_x_q8, int offset_y_q8, Word tap,
+                                         Fetch fetch) {
+    const auto x = std::int64_t{qx} + offset_x_q8;
+    const auto y = std::int64_t{qy} + offset_y_q8;
+    if (!size || size > 16384 || tap >= 4 || x < 0 || y < 0 ||
+        x > std::int64_t{size} * 256 || y > std::int64_t{size} * 256)
+        return std::nullopt;
+    const auto floor_q8 = [](int value) {
+        return value >= 0 ? value / 256 : -((-value + 255) / 256);
+    };
+    const int ix = floor_q8(static_cast<int>(x) - 128);
+    const int iy = floor_q8(static_cast<int>(y) - 128);
+    const int tx = ix + (tap == 1 || tap == 2);
+    const int ty = iy + (tap < 2);
+    const auto footprint = ResolveTap(layer, tx, ty, size);
+    if (footprint.count != 1)
+        return std::nullopt;
+    return fetch(footprint.taps[0]);
 }
 } // namespace Shader::Virtual::CubeTexture

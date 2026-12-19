@@ -2746,16 +2746,37 @@ bool cube_tap(uint start,uint size,uint layer,int x,int y,uint component,out uin
     value=fp_fma(c,third,fp_fma(b,third,fp_eval(2u,a,third,12u),12u),12u);
     return fp_finite(value);
 }
+bool cube_gather_tap(uint start,uint size,uint layer,int x,int y,uint component,out uint value) {
+    if(x< -1||y< -1||x>int(size)||y>int(size))return false;
+    bool ox=x<0||x==int(size),oy=y<0||y==int(size);
+    if(ox&&oy)return false;
+    uint sx=uint(clamp(x,0,int(size)-1)),sy=uint(clamp(y,0,int(size)-1));
+    uvec3 tap=uvec3(layer,sx,sy);
+    if(ox)tap=cube_across(layer,true,x>=0,sy,size);
+    if(oy)tap=cube_across(layer,false,y>=0,sx,size);
+    value=cube_read(start,size,tap,component);
+    return true;
+}
 bool cube_row(uint start,uint size,uint layer,int ix,int iy,uint fx,uint component,out uint value) {
     uint a,b;
     if(!cube_tap(start,size,layer,ix,iy,component,a))return false;
     if(fx==0u){value=a;return true;}
     return cube_tap(start,size,layer,ix+1,iy,component,b)&&texture_lerp(a,b,fx,value);
 }
-bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,bool linear,uint component,out uint value) {
+bool sample_seamless_cube(uint start,uint size,uint layer,uint x,uint y,ivec2 offset_q8,
+                          bool linear,uint component,uint gather_tap,out uint value) {
     int qx,qy;
-    if(size==0u||size>16384u||!texture_coordinate(x,size,qx)||!texture_coordinate(y,size,qy)||
-       qx<0||qy<0||qx>int(size)*256||qy>int(size)*256)return false;
+    if(size==0u||size>16384u||!texture_coordinate(x,size,qx)||!texture_coordinate(y,size,qy))
+        return false;
+    qx+=offset_q8.x;
+    qy+=offset_q8.y;
+    if(qx<0||qy<0||qx>int(size)*256||qy>int(size)*256)return false;
+    if(gather_tap<4u) {
+        int ix=floor_q8(qx-128),iy=floor_q8(qy-128);
+        return cube_gather_tap(start,size,layer,
+            ix+int(gather_tap==1u||gather_tap==2u),
+            iy+int(gather_tap<2u),component,value);
+    }
     if(!linear) {
         value=cube_read(start,size,uvec3(layer,min(uint(qx/256),size-1u),
                                              min(uint(qy/256),size-1u)),component);
@@ -2813,7 +2834,8 @@ bool sample_volume(uint start,uint w,uint h,uint depth,uint kind,uint x,uint y,u
     if(kind==4u||kind==5u)
         return sample_line(start+layer0*w*4u,w,x,cx,offset_q8.x,unnormalized,
                            linear,component,border,reduction,value);
-    if(seamless_cube)return sample_seamless_cube(start,w,layer0,x,y,linear,component,value);
+    if(seamless_cube)return sample_seamless_cube(start,w,layer0,x,y,offset_q8.xy,
+                                                  linear,component,gather_tap,value);
     uint v0,v1;
     if(!sample_level(start+layer0*w*h*4u,w,h,x,y,cx,cy,offset_q8.xy,
                      unnormalized,linear,component,border,gather_tap,comparison,
@@ -4278,9 +4300,11 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool array=kind==1u||kind==5u;
     if (!cube && array_view != array) return MEMORY_FAULT;
     // Cube VADDR S/T and explicit gradients are face-local; use the square
-    // face dimensions for LOD. Unnormalized coordinates and offsets stay gated.
-    if(cube&&(unnormalized||has_offset))return INVALID;
-    if((gather||comparison)&&(cube||volume||one_d))return INVALID;
+    // face dimensions for LOD. Unnormalized coordinates remain gated; normalized
+    // offsets are checked after conversion to face-local Q8 coordinates.
+    if(cube&&unnormalized)return INVALID;
+    if(cube&&gather&&select_lod&&!level_zero)return INVALID;
+    if((comparison&&(cube||volume||one_d))||(gather&&(volume||one_d)))return INVALID;
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;
