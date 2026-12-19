@@ -332,11 +332,16 @@ address modes to each tap and return the selected components in the Vulkan nativ
 `(x0,y1)`, `(x1,y1)`, `(x1,y0)`, `(x0,y0)`. The offset variant displaces this footprint with its
 signed packed X/Y fields. The four values are returned without filtering. Every tap uses the
 same array layer, and all four results are computed before writing an aliased destination.
-Level-zero normalized cube color gather is also admitted. With seamless filtering enabled, taps
-crossing one face edge map to the adjacent face; a footprint tap crossing two edges has no unique
-face in this candidate and rejects the instruction. Cube gather applies the signed offset before
-building the 2x2 footprint and rejects an adjusted coordinate outside its selected face. Implicit
-and explicit mip variants, cube-corner gather, and comparison gathers require separate verification.
+Normalized cube color gather admits level zero and quad-shared implicit or explicit LOD with nearest
+mip selection. Explicit-gradient gather remains rejected because the candidate does not yet share
+the guest quad LOD for those operands. With
+seamless filtering enabled, color taps crossing one face edge map to the adjacent face; a footprint tap
+crossing two edges has no unique face in this candidate and rejects the instruction. Cube gather
+applies the signed offset before building the 2x2 footprint and rejects an adjusted coordinate
+outside its selected face. Comparison gather admits level zero or explicit LOD only with cube wrap
+disabled, so each depth tap is compared on the selected face before returning the four results.
+Seamless cube comparison gather, trilinear mip selection, and ambiguous cube-corner gathers remain
+rejected pending separate work.
 [Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
 
 Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference

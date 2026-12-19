@@ -1133,7 +1133,7 @@ struct VirtualSampledImage {
             return std::nullopt;
         // Promote only formats understood by the native depth view mapping.
         // Guard before constructing ImageDesc, whose promotion asserts otherwise.
-        if (depth && (!image_flat || one_d ||
+        if (depth && ((!image_flat && !cube) || one_d ||
             !((sharp.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
                (sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float ||
                 sharp.GetNumberFmt() == AmdGpu::NumberFormat::Uint)) ||
@@ -1192,11 +1192,18 @@ struct VirtualSampledImage {
         const bool volume = layout.kind == Layout::Kind::Volume;
         const bool array = layout.IsArray();
         const bool query = inst.imm & 131072u;
+        const bool gather = inst.imm & V::ImageGather;
+        const bool comparison = inst.imm & V::ImageDepthCompare;
+        const bool explicit_lod = inst.imm & 32768u;
+        const bool level_zero = inst.imm & 128u;
         if (!query && bool(inst.imm & V::ImageDepthCompare) != depth)
             return false;
+        if (cube && comparison && (!gather || (!level_zero && !explicit_lod)))
+            return false;
         return (cube || bool(inst.imm & V::ImageArrayView) == array) &&
-               (!(cube || volume || layout.Is1D()) || !(inst.imm & V::ImageGather)) &&
-               (!cube || !(inst.imm & (32u | V::ImageExplicitGradients | V::ImageTexelOffset)));
+               (!(volume || layout.Is1D()) || !gather) &&
+               (!cube || !(inst.imm & 32u)) &&
+               (!(cube && gather) || !(inst.imm & V::ImageExplicitGradients));
     }
 
     bool Matches(const VideoCore::Image& image) const {

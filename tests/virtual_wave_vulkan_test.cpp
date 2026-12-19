@@ -2772,7 +2772,7 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
             WorkgroupState group(12,0);
             auto& w=group.Waves()[0];
             auto user=sampled_user;
-            user[8]=2u|(2u<<3u);user[9]=256u<<12;user[10]=1u<<26;user[11]=0;
+            user[8]=2u|(2u<<3u)|(1u<<28u);user[9]=256u<<12;user[10]=1u<<26;user[11]=0;
             for (Word i=0;i<user.size();++i)w.SetScalar(i,user[i]);
             for (Word lane=0;lane<12;++lane) {
                 w.SetVector(0,lane,std::bit_cast<Word>(1.75f));
@@ -2787,7 +2787,9 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                 {Op::ImageLoad2D,4,0,0,da|15u|16u|32768u|(8u<<8)},
                 {Op::Export,1,15,0,0x07060504u},
                 {Op::ImageLoad2D,4,8,0,da|15u|131072u},
-                {Op::Export,2,15,1,0x07060504u},{Op::Halt}};
+                {Op::Export,2,15,1,0x07060504u},
+                {Op::ImageLoad2D,4,0,0,da|1u|16u|32768u|ImageGather|(8u<<8)},
+                {Op::Export,3,15,1,0x07060504u},{Op::Halt}};
             const auto result=backend.Execute(group,code,32,{bindings,pixels});
             assert(result);
             for (Word lane=0;lane<12;++lane) {
@@ -2797,7 +2799,105 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
                        (std::array<Word,4>{std::bit_cast<Word>(float(lane+16)),0,0,one}));
                 assert(R::ReadTarget(*result,12,lane,2)->values==
                        (std::array<Word,4>{1,1,12,2}));
+                assert(R::ReadTarget(*result,12,lane,3)->values==
+                       (std::array<Word,4>{std::bit_cast<Word>(float(lane+16)),
+                                           std::bit_cast<Word>(float(lane+16)),
+                                           std::bit_cast<Word>(float(lane+16)),
+                                           std::bit_cast<Word>(float(lane+16))}));
             }
+        }
+        // Implicit cube gather shares the guest quad LOD, then selects one
+        // nearest mip for the four face-local taps.
+        WorkgroupState implicit_group(4,0);
+        auto& implicit_wave=implicit_group.Waves()[0];
+        auto implicit_user=sampled_user;
+        implicit_user[8]=2u|(2u<<3u)|(1u<<28u);
+        implicit_user[9]=256u|(512u<<12u);
+        implicit_user[10]=1u<<26u;
+        implicit_user[11]=0;
+        for(Word i=0;i<implicit_user.size();++i)implicit_wave.SetScalar(i,implicit_user[i]);
+        for(Word lane=0;lane<4;++lane) {
+            implicit_wave.SetVector(0,lane,std::bit_cast<Word>(lane&1u?1.75f:1.25f));
+            implicit_wave.SetVector(1,lane,std::bit_cast<Word>(lane&2u?1.75f:1.25f));
+            implicit_wave.SetVector(2,lane,0);
+        }
+        const Instruction implicit_code[]={
+            {Op::ImageLoad2D,4,0,0,1u|16u|65536u|ImageGather|(8u<<8)},
+            {Op::Export,0,15,0,0x07060504u},{Op::Halt}};
+        const auto original=pixels;
+        const auto implicit_result=backend.Execute(implicit_group,implicit_code,32,
+                                                   {bindings,pixels});
+        assert(implicit_result);
+        RawBufferView implicit_views[]={
+            {{1,2,3,4},pixels,0,ResourceKind::ImageLow},
+            {{5,6,7,8},pixels,4,ResourceKind::ImageHigh}};
+        assert(implicit_group.Run(implicit_code,32,std::span{implicit_views})==Status::Halted);
+        assert(pixels==original);
+        const Word mip_value=std::bit_cast<Word>(16.0f);
+        for(Word lane=0;lane<4;++lane) {
+            const std::array<Word,4> expected{mip_value,mip_value,mip_value,mip_value};
+            assert(R::ReadTarget(*implicit_result,4,lane,0)->values==expected);
+            for(Word component=0;component<4;++component)
+                assert(implicit_wave.vgpr[4+component][lane]==mip_value);
+        }
+
+        // Comparison gather evaluates the reference independently at each
+        // face-local depth tap. Its bounded cube path uses explicit LOD and
+        // ordinary clamp-to-edge addressing (no seamless face publication).
+        const auto depth_layout=ImageSnapshotLayout::Create(
+            2,2,12,ImageSnapshotLayout::Kind::Cube,2);
+        assert(depth_layout);
+        std::vector<Word> depth_pixels(depth_layout->words);
+        const auto depth_header=depth_layout->Header();
+        std::ranges::copy(depth_header,depth_pixels.begin());
+        depth_pixels[0]|=ImageSnapshotDepth;
+        constexpr std::array<Word,4> depth_face0{
+            0x3dcccccd,0x3e4ccccd,0x3e99999a,0x3ecccccd};
+        for(Word mip=0;mip<depth_layout->levels;++mip) {
+            const Word dim=depth_layout->Width(mip);
+            for(Word face=0;face<depth_layout->slices;++face)
+                for(Word y=0;y<dim;++y)
+                    for(Word x=0;x<dim;++x) {
+                        const Word at=*depth_layout->Texel(mip,x,y,face);
+                        const Word index=y*dim+x;
+                        depth_pixels[at]=mip==0&&face==0?depth_face0[index]:0x3f000000u;
+                    }
+        }
+        const Gpu::RawBinding depth_bindings[]={
+            {{1,2,3,4},0,static_cast<Word>(depth_pixels.size()),0,ResourceKind::ImageLow},
+            {{5,6,7,8},0,static_cast<Word>(depth_pixels.size()),4,ResourceKind::ImageHigh}};
+        WorkgroupState compare_group(4,0);
+        auto& compare_wave=compare_group.Waves()[0];
+        auto compare_user=sampled_user;
+        compare_user[8]=2u|(2u<<3u)|(1u<<12u)|(1u<<28u);
+        compare_user[9]=0;
+        compare_user[10]=0;
+        compare_user[11]=0;
+        for(Word i=0;i<compare_user.size();++i)compare_wave.SetScalar(i,compare_user[i]);
+        for(Word lane=0;lane<4;++lane) {
+            compare_wave.SetVector(0,lane,0x3e800000u);
+            compare_wave.SetVector(1,lane,0x3fc00000u);
+            compare_wave.SetVector(2,lane,0x3fc00000u);
+            compare_wave.SetVector(3,lane,0);
+            compare_wave.SetVector(4,lane,0);
+        }
+        const Instruction compare_code[]={
+            {Op::ImageLoad2D,4,0,0,1u|16u|32768u|ImageGather|ImageDepthCompare|(8u<<8)},
+            {Op::Export,0,15,0,0x07060504u},{Op::Halt}};
+        const auto compare_original=depth_pixels;
+        const auto compare_result=backend.Execute(compare_group,compare_code,32,
+                                                  {depth_bindings,depth_pixels});
+        assert(compare_result);
+        RawBufferView compare_views[]={
+            {{1,2,3,4},depth_pixels,0,ResourceKind::ImageLow},
+            {{5,6,7,8},depth_pixels,4,ResourceKind::ImageHigh}};
+        assert(compare_group.Run(compare_code,32,std::span{compare_views})==Status::Halted);
+        assert(depth_pixels==compare_original);
+        const std::array<Word,4> compare_expected{one,one,0,0};
+        for(Word lane=0;lane<4;++lane) {
+            assert(R::ReadTarget(*compare_result,4,lane,0)->values==compare_expected);
+            for(Word component=0;component<4;++component)
+                assert(compare_wave.vgpr[4+component][lane]==compare_expected[component]);
         }
     }
     // Candidate seamless edges: +X left meets +Z, top meets +Y.

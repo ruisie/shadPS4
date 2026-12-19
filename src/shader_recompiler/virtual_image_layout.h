@@ -143,7 +143,8 @@ struct ImageSnapshotLayout {
                                    0, static_cast<U32>(data.size()), {}};
         if (!layout.ValidDimensions() ||
             ((data[0] & Depth) && (data[0] & Integer)) ||
-            ((data[0] & Depth) && layout.kind != Kind::Image2D && layout.kind != Kind::Array2D))
+            ((data[0] & Depth) && layout.kind != Kind::Image2D &&
+             layout.kind != Kind::Array2D && layout.kind != Kind::Cube))
             return std::nullopt;
         const U32 max_levels = layout.MaxMipCount();
         U64 offset = layout.HeaderWords();
