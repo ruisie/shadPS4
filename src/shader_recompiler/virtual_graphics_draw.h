@@ -1827,6 +1827,14 @@ struct DrawRasterState {
     Word layers{1};
     PointSizeRange point_size_range{};
     bool edge_flag_lines{};
+    // Number of fragment shader iterations per pixel. Zero preserves the
+    // legacy sample_rate-derived behavior for existing reference callers.
+    Word sample_iterations{};
+
+    Word SampleIterations() const {
+        return sample_iterations ? sample_iterations
+                                 : sample_rate ? static_cast<Word>(samples.size()) : 1u;
+    }
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -2168,7 +2176,7 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                     } else if (input.location != SampleLocation::Center) {
                         position = InterpolationPoint(
                             record, {0, 0, 0, Fragment::Interpolation::Linear, input.location,
-                                     raster.sample_rate ? wave.context.sample_group : 0u},
+                                     raster.SampleIterations() > 1 ? wave.context.sample_group : 0u},
                             Fragment::SamplePositionsForLane(raster.samples,
                                                             raster.per_lane_samples, lane));
                         if (!position)
@@ -2187,8 +2195,9 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
     if (!BindVintrpInputs(state, quads, wave, vertices, triangle, stage.attributes,
                           stage.barycentrics, raster.samples, stage.m0, used,
                           raster.per_lane_samples,
-                          raster.sample_rate ? std::optional<Word>{wave.context.sample_group}
-                                             : std::nullopt))
+                          raster.SampleIterations() > 1
+                              ? std::optional<Word>{wave.context.sample_group}
+                              : std::nullopt))
         return std::nullopt;
     if (stage.sprite &&
         (raster.sample_rate ||
@@ -3671,6 +3680,11 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     if ((raster.sample_rate && samples == 1) ||
         (raster.alpha_coverage.enabled && (samples == 1 || raster.sample_rate)))
         return {DrawStatus::InvalidInput};
+    const Word sample_iterations = raster.SampleIterations();
+    if (!sample_iterations || sample_iterations > samples ||
+        (sample_iterations & (sample_iterations - 1)) || samples % sample_iterations ||
+        (raster.sample_rate != (sample_iterations > 1) && raster.sample_iterations))
+        return {DrawStatus::InvalidInput};
     if (outputs.size() > limits.vertices || primitives.size() > limits.primitives)
         return {DrawStatus::CapacityExceeded};
     const Fragment::Scissor scissor{
@@ -3935,13 +3949,14 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     }
                 }
             }
-            const Word iterations = raster.sample_rate ? static_cast<Word>(samples) : 1u;
-            for (Word iteration = 0; iteration < iterations; ++iteration) {
+            const Word group_size = static_cast<Word>(samples) / sample_iterations;
+            for (Word iteration = 0; iteration < sample_iterations; ++iteration) {
                 std::vector<Fragment::QuadRecord> sample_quads;
                 std::span<const Fragment::QuadRecord> active_quads = quads;
                 if (raster.sample_rate) {
                     for (const auto& quad : quads) {
-                        if (auto selected = Fragment::SelectSampleGroup(quad, iteration)) {
+                        if (auto selected = Fragment::SelectSampleGroup(quad, iteration,
+                                                                        group_size)) {
                             if (iteration != 0) {
                                 if (quad_count == limits.quads)
                                     return {DrawStatus::CapacityExceeded};

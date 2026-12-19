@@ -2358,7 +2358,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 sample_count = 1u << sample_log2;
     const u32 full_sample_mask = (1u << sample_count) - 1;
     const bool multisampled = sample_count != 1;
-    const bool sample_rate = multisampled && regs.depth_eqaa.ps_iter_samples == sample_log2;
+    if (regs.depth_eqaa.ps_iter_samples > sample_log2)
+        return false;
+    const u32 sample_iterations = regs.depth_eqaa.ps_iter_samples
+                                      ? 1u << regs.depth_eqaa.ps_iter_samples
+                                      : 1u;
+    const bool sample_rate = multisampled && sample_iterations > 1;
     const bool alpha_coverage = regs.alpha_to_mask.enable && !ds.alpha_to_mask_disable;
     const bool color_disabled =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
@@ -2378,7 +2383,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     if (multisampled &&
         ((db.depth_write_enable && !instance.IsSampleRateShadingSupported()) ||
-         (regs.depth_eqaa.ps_iter_samples && !sample_rate) ||
          regs.depth_eqaa.max_anchor_samples != sample_log2 ||
          regs.aa_config.msaa_exposed_samples != sample_log2 ||
          regs.depth_eqaa.overrasterization_amount ||
@@ -5266,7 +5270,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         viewport_indexed,
         layer_count,
         point_size_range.value_or(R::PointSizeRange{}),
-        edge_flag_lines};
+        edge_flag_lines,
+        sample_iterations};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

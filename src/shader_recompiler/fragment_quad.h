@@ -394,20 +394,25 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
     return result;
 }
 
-// Candidate full-rate execution: every group contains the same sample ID in
-// all four lanes. Keep centroid selection from the original pixel coverage.
-inline std::optional<QuadRecord> SelectSampleGroup(const QuadRecord& input, Word sample) {
-    if (sample >= 16)
+// Candidate sample-frequency execution. A PS iteration covers a contiguous
+// power-of-two group; interpolation uses that group's first sample. Centroid
+// selection is retained from the original, unpartitioned pixel coverage.
+inline std::optional<QuadRecord> SelectSampleGroup(const QuadRecord& input, Word group,
+                                                   Word group_size = 1) {
+    if (!group_size || group_size > 16 || (group_size & (group_size - 1)) ||
+        group >= 16 / group_size)
         return std::nullopt;
     QuadRecord result = input;
-    result.context.sample_group = sample;
+    const Word first_sample = group * group_size;
+    const Word group_mask = ((1u << group_size) - 1u) << first_sample;
+    result.context.sample_group = first_sample;
     result.covered = 0;
     for (Word lane = 0; lane < 4; ++lane) {
         auto& record = result.lanes[lane];
         if (!record.centroid_sample)
             record.centroid_sample = record.coverage ?
                 static_cast<Word>(std::countr_zero(record.coverage)) : 16u;
-        record.coverage &= 1u << sample;
+        record.coverage &= group_mask;
         if (record.coverage)
             result.covered |= 1u << lane;
     }

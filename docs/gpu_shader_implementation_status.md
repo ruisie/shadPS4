@@ -287,15 +287,16 @@ masked bit inversion. These are mathematical checks only, not Vulkan execution o
 For PS4 Base/Neo and GTX 1660 Ti, collect raw D16/D16S8 samples before and after depth tests
 and writes around integer quantization boundaries, endpoints, partial coverage, and shader depth
 exports. Compare depth/stencil and color updates and identify host-format support or fallback.
-The next open raster work remains sample-rate invocation, centroid selection and interpolation;
-precise guest centroid priority, coverage and wave packing need capture evidence.
+Sample-frequency replay now handles both full-rate and intermediate `PS_ITER_SAMPLES` values
+with a documented contiguous-group candidate. Exact PS4 grouping, centroid priority, derivatives,
+coverage ordering and wave membership still need capture evidence.
 
 ## Centroid and full-rate MSAA interpolation (2026-12-06)
 
 | Change | Commit | Evidence |
 | --- | --- | --- |
 | Decode centroid priority and select coverage before/after AA mask | `c9d883a` | Renderer and replay implementation; tests pending. |
-| Execute one wave group per covered sample and bind sample-dependent barycentrics | `30c8355` | Full-rate candidate path implemented; intermediate iteration counts remain rejected. |
+| Execute sample-frequency groups and bind group-dependent barycentrics | `30c8355` + `56546585` | Full-rate and intermediate `PS_ITER_SAMPLES` values partition samples into contiguous groups and bind each group's first sample. This is a candidate mapping; sample coverage/mask export and alpha-to-coverage remain rejected. No build or runtime verification was run. |
 | Add CPU tests for centroid priority/masks, sample output and transactional failure | `045098b` | Tests authored; not executed in this session. |
 | Compare CPU and Vulkan fragment replay with full-rate and centroid inputs | `ba00df2` | Differential cases authored; CI results deferred. |
 | Honor SPI_BARYC_CNTL remapping and floating position location | `1fa4bec` | Renderer and input provider updated; upper-left X/Y supported. |

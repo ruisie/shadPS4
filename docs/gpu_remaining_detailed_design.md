@@ -426,14 +426,16 @@ POS_FLOAT_LOCATION selects center, centroid or iterated-sample position for floa
 POS_FLOAT_ULC is admitted for X/Y inputs; combined upper-left and Z/W is conservatively rejected.
 Position W retains the existing replay convention and still needs hardware verification.
 
-For equal-sample 2/4/8x MSAA admit DB_EQAA.PS_ITER_SAMPLES=0 or exactly
-log2(coverage sample count); the latter splits each covered quad by sample ID, recomputes
-coverage/EXEC/helper masks, sets sample_group, and supplies the sample position to VINTRP
-and fragment position inputs. The original geometric centroid choice is preserved. One
-private ordered transaction contains all sample groups; no attachment commits until success.
-The quad budget includes additional sample groups. No intermediate iteration-to-coverage
-mapping is assumed. Reject ancillary, sample-coverage input and shader mask export in
-full-rate mode, and unsupported sample-position selection in pixel-rate MSAA. Exact guest
+For equal-sample 2/4/8x MSAA admit DB_EQAA.PS_ITER_SAMPLES from zero through
+log2(coverage sample count). Zero selects one pixel-rate invocation; a positive value `k`
+selects `2^k` sample-frequency invocations. The candidate partitions sample IDs into equal,
+contiguous groups in ascending order, intersects coverage per group, and uses the group's first
+sample for sample-position VINTRP and fragment-position inputs. The original geometric centroid
+choice is preserved. One private ordered transaction contains all sample groups; no attachment
+commits until success. The quad budget includes additional sample groups. The intermediate
+iteration-to-coverage grouping and representative sample are inferred, not captured. Reject
+ancillary, sample-coverage input and shader mask export in sample-frequency mode, and unsupported
+sample-position selection in pixel-rate MSAA. Exact guest
 group packing, derivative behavior, full-coverage centroid selection and helper values are
 not certified. The current implementation remains opt-in. See the CIK 3D register reference,
 PA_SC_AA_CONFIG, PA_SC_CENTROID_PRIORITY_0/1 and SPI_BARYC_CNTL:
