@@ -1491,13 +1491,14 @@ uint decode_storage_image_field(uint encoded, uint bits, uint number, uint packe
 
 bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
                                 uint components, uint number, uint packed_format) {
-    uint selected = uint(bitCount(mask));
-    if (mask == 0u || (mask >> components) != 0u || mask != (1u << selected) - 1u)
+    if (mask == 0u || (mask >> components) != 0u)
         return false;
-    uvec4 converted = values;
-    for (uint channel = 0u; channel < selected; ++channel) {
+    uvec4 converted = uvec4(0u);
+    uint source = 0u;
+    for (uint channel = 0u; channel < components; ++channel) {
+        if ((mask & (1u << channel)) == 0u) continue;
         uint encoded;
-        if (!encode_formatted_component(values[channel], component_bytes, number, packed_format,
+        if (!encode_formatted_component(values[source++], component_bytes, number, packed_format,
                                          channel, encoded))
             return false;
         uint bits = formatted_field_bits(packed_format, component_bytes, channel);
@@ -1505,6 +1506,15 @@ bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_by
     }
     values = converted;
     return true;
+}
+
+void expand_storage_image_mask(inout uvec4 values, uint mask) {
+    uvec4 compact = values;
+    values = uvec4(0u);
+    uint source = 0u;
+    for (uint channel = 0u; channel < 4u; ++channel)
+        if ((mask & (1u << channel)) != 0u)
+            values[channel] = compact[source++];
 }
 
 void write_formatted_component(uint first, uint address, uint channel,
@@ -6980,7 +6990,7 @@ uint step_wave(uint w) {
         bool cmp=atom&&atomic_two_operand(fn),rtn=atom&&(payload&16u)!=0u;
         uint n=atom?(cmp?2u:1u):uint(bitCount(payload));
         if(imm.y!=0u||a>256u-minimum_coords-uint(has_mip)||dst>256u-n||b>120u||(b&3u)!=0u||
-           (atom?(has_mip||packed||globally_coherent||payload>31u):(payload!=1u&&payload!=3u&&payload!=7u&&payload!=15u)))return INVALID;
+           (atom?(has_mip||packed||globally_coherent||payload>31u):(!payload||payload>15u)))return INVALID;
         uvec2 effect_mask = exec_mask & get_mask(base + EXPORT_LANES);
         if(empty_mask(effect_mask))break;
         if (globally_coherent || system_coherent) memoryBarrierBuffer();
@@ -6995,7 +7005,10 @@ uint step_wave(uint w) {
         bool converted_format = storage_image_format(words[base + SGPR + b + 1u],
             component_bytes, components, number, packed_format);
         uint packed_word = words[base+SGPR+b+1u];
-        if ((packed && !packed_image_mask(packed_word,words[base+SGPR+b+3u],payload,true)) ||
+        uint selection_word = words[base+SGPR+b+3u];
+        if ((!atom && !packed && payload != 15u &&
+             !coherent_identity_selection(packed_word, selection_word)) ||
+            (packed && !packed_image_mask(packed_word,selection_word,payload,true)) ||
             (converted_format && atom) || (!packed && !converted_format && !atom && payload == 7u))
             return INVALID;
         uint start = buffer_data + first;
@@ -7034,9 +7047,12 @@ uint step_wave(uint w) {
                 values[lane] = decoded;
             } else if (converted_format && !canonicalize_storage_image(values[lane], payload,
                     component_bytes, components, number, packed_format)) return UNDEFINED_INPUT;
+            else if (!converted_format) expand_storage_image_mask(values[lane], payload);
             if(!atom)for(uint other=0u;other<lane;++other)
-                if(lane_set(effect_mask,other)&&offsets[lane]==offsets[other]&&
-                   any(notEqual(values[lane],values[other])))return CONFLICTING_WRITES;
+                if(lane_set(effect_mask,other)&&offsets[lane]==offsets[other])
+                    for(uint channel=0u;channel<4u;++channel)
+                        if((packed||(payload&(1u<<channel))!=0u)&&
+                           values[lane][channel]!=values[other][channel])return CONFLICTING_WRITES;
         }
         uint word1 = words[base + SGPR + b + 1u], word3 = words[base + SGPR + b + 3u];
         uint atomic_number = (word1 >> 26u) & 15u;
@@ -7046,7 +7062,7 @@ uint step_wave(uint w) {
         bool raw32;
         bool full_store = packed || (coherent_image_format(word1, cb, physical_components,
             physical_number, pf, raw32) && coherent_identity_selection(word1, word3) &&
-            n == physical_components);
+            payload == ((1u << physical_components) - 1u));
         uint access = atom ? (raw_r32 ? draw_trace_atomic_class(fn, 1u, rtn) : 2u) :
                       full_store ? 19u : 2u;
         uint trace, cursor;
@@ -7067,21 +7083,24 @@ uint step_wave(uint w) {
         for (uint lane=0u;lane<64u;++lane) {
             if (!lane_set(effect_mask,lane)) continue;
             for (uint c=0u;c<4u;++c) after[lane][c]=words[offsets[lane]+c];
-            if (atom) {
-                for (uint prior=lane;prior>0u;) {
-                    --prior;
-                    if (lane_set(effect_mask,prior)&&offsets[prior]==offsets[lane]) {
-                        after[lane]=after[prior];
-                        break;
-                    }
+            for (uint prior=lane;prior>0u;) {
+                --prior;
+                if (lane_set(effect_mask,prior)&&offsets[prior]==offsets[lane]) {
+                    after[lane]=after[prior];
+                    break;
                 }
+            }
+            if (atom) {
                 atomic_old[lane]=after[lane].x;
                 if (!atomic_inputs_admissible(fn,uvec2(atomic_old[lane],0u),
                         uvec2(values[lane].x,0u),uvec2(values[lane].y,0u),false))
                     return UNDEFINED_INPUT;
                 after[lane].x=atomic_value(fn,atomic_old[lane],values[lane].x,values[lane].y);
+            } else if (packed) {
+                after[lane]=values[lane];
             } else {
-                for (uint c=0u;c<(packed?4u:n);++c) after[lane][c]=values[lane][c];
+                for (uint c=0u;c<4u;++c)
+                    if((payload&(1u<<c))!=0u)after[lane][c]=values[lane][c];
             }
         }
         bool alias = (words[binding_header + 6u] & FLAT_IMAGE_ALIAS) != 0u;

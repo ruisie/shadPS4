@@ -1171,15 +1171,16 @@ struct StorageImageFormat {
     }
 
     bool Convert(std::array<Word, 4>& values, Word mask) const {
-        // Store operands are compacted in VGPR order. A leading mask maps
-        // those operands directly to texel channels; sparse selection needs
-        // a separate source-component contract.
-        const Word selected = std::popcount(mask);
-        if (!mask || (mask >> format.components) || mask != (1u << selected) - 1u)
+        // Store operands are compacted in VGPR order; dmask names the target
+        // texel channel for each successive source operand.
+        if (!mask || (mask >> format.components))
             return false;
-        auto converted = values;
-        for (Word channel = 0; channel < selected; ++channel) {
-            const auto value = Canonical(values[channel], channel);
+        auto converted = std::array<Word, 4>{};
+        Word source = 0;
+        for (Word channel = 0; channel < format.components; ++channel) {
+            if (!(mask & (1u << channel)))
+                continue;
+            const auto value = Canonical(values[source++], channel);
             if (!value)
                 return false;
             converted[channel] = *value;
@@ -2442,7 +2443,7 @@ private:
             inst.dst > VectorRegisters - count ||
             inst.b > ScalarRegisters - 8 || inst.b % 4 ||
             (atomic ? (has_mip || packed || globally_coherent || payload > 31)
-                    : (payload != 1 && payload != 3 && payload != 7 && payload != 15)))
+                    : (!payload || payload > 15)))
             return Status::InvalidProgram;
         const Mask active = wave.exec & wave.export_lanes;
         if (!active) {
@@ -2468,6 +2469,10 @@ private:
             std::nullopt;
         if ((packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
             (format && atomic) || (!packed && !format && !atomic && payload == 7u))
+            return Status::InvalidProgram;
+        if (!atomic && !packed && payload != 15u &&
+            !FlatImageSnapshot::IdentityPhysicalSelection(wave.sgpr[inst.b + 1],
+                                                            wave.sgpr[inst.b + 3]))
             return Status::InvalidProgram;
         const auto layout = ImageSnapshotLayout::Decode(data);
         using Kind = ImageSnapshotLayout::Kind;
@@ -2509,19 +2514,29 @@ private:
                 values[lane] = *decoded;
             } else if (format && !format->Convert(values[lane], static_cast<Word>(payload))) {
                 return Status::UndefinedInput;
+            } else if (!format) {
+                const auto compact = values[lane];
+                values[lane] = {};
+                Word source = 0;
+                for (Word channel = 0; channel < 4; ++channel)
+                    if (payload & (1u << channel))
+                        values[lane][channel] = compact[source++];
             }
             if (!atomic) {
                 for (Word other = 0; other < lane; ++other)
-                    if ((active & LaneBit(other)) && offsets[other] == offsets[lane] &&
-                        values[other] != values[lane])
-                        return Status::ConflictingWrites;
+                    if ((active & LaneBit(other)) && offsets[other] == offsets[lane])
+                        for (Word channel = 0; channel < 4; ++channel)
+                            if ((packed || (payload & (1u << channel))) &&
+                                values[other][channel] != values[lane][channel])
+                                return Status::ConflictingWrites;
             }
         }
         const Word word1 = wave.sgpr[inst.b + 1], word3 = wave.sgpr[inst.b + 3];
         // Only a complete physical store earns the equal-value certificate.
         // Partial channel writes retain the conservative exclusive class.
+        const Word physical_components = FlatImageSnapshot::CoherentComponents(word1);
         const bool full_store = packed || (FlatImageSnapshot::IdentityPhysicalSelection(word1, word3) &&
-            count == FlatImageSnapshot::CoherentComponents(word1));
+            payload == ((1u << physical_components) - 1u));
         const Word access = atomic ? DrawImageAtomicAccess(fn, rtn, word1, word3)
                                    : full_store ? DrawTraceStore : DrawTraceExclusive;
         if (atomic) {
@@ -2542,20 +2557,24 @@ private:
             if (!(active & LaneBit(lane)))
                 continue;
             std::ranges::copy(data.subspan(offsets[lane], 4), after[lane].begin());
-            if (atomic) {
-                for (Word prior = lane; prior > 0;) {
-                    --prior;
-                    if ((active & LaneBit(prior)) && offsets[prior] == offsets[lane]) {
-                        after[lane] = after[prior];
-                        break;
-                    }
+            for (Word prior = lane; prior > 0;) {
+                --prior;
+                if ((active & LaneBit(prior)) && offsets[prior] == offsets[lane]) {
+                    after[lane] = after[prior];
+                    break;
                 }
+            }
+            if (atomic) {
                 atomic_old[lane] = after[lane][0];
                 if (!AtomicInputsAdmissible(fn, atomic_old[lane], values[lane][0], values[lane][1], false))
                     return Status::UndefinedInput;
                 after[lane][0] = AtomicValue(fn, atomic_old[lane], values[lane][0], values[lane][1]);
+            } else if (packed) {
+                std::copy_n(values[lane].begin(), 4u, after[lane].begin());
             } else {
-                std::copy_n(values[lane].begin(), packed ? 4u : count, after[lane].begin());
+                for (Word channel = 0; channel < 4; ++channel)
+                    if (payload & (1u << channel))
+                        after[lane][channel] = values[lane][channel];
             }
         }
         // Plan every target offset and verify the current shared texels

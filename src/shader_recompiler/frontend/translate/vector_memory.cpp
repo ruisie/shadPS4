@@ -676,6 +676,11 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
 void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
     const u32 count = std::popcount(u32(mimg.dmask));
+    // OpImageWrite has no channel mask. Zero placeholders for disabled
+    // channels would overwrite those physical components, so partial guest
+    // stores must use the virtual path that preserves the old texel.
+    if (mimg.dmask != 15)
+        return LogMissingOpcode(inst);
     if (!count || inst.src[0].code > 252 || inst.dst[0].code > 256 - count ||
         inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
         mimg.tfe || mimg.lwe || mimg.slc) {

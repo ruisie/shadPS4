@@ -180,14 +180,19 @@ alias and ordering logic; it does not establish host-visible ordering. Source-le
 physical bytes and cross-format transfers. No build, test execution, Vulkan validation or game
 comparison was run.
 
-### Prefix typed storage-image writes
+### Masked typed storage-image writes
 
-Typed image stores compact component operands into consecutive VGPRs. The virtual executors now
-canonicalize only the selected leading channels for dmask `1`, `3`, `7`, or `15`, and write those
-channels while retaining the other physical components from the prior texel. Sparse masks remain
-rejected because their compact VGPR-to-channel mapping has not been established here. Partial
-stores use the existing exclusive image-trace classification. CPU/Vulkan source cases cover
-two-channel writes and retained channels; they were not executed or compared with PS4.
+Typed image stores compact selected-channel operands into consecutive VGPRs; the dmask bit order
+maps those operands to destination texel channels. Virtual CPU and Vulkan execution now accept
+sparse masks, quantize each operand using its destination channel format, and merge only selected
+channels with the prior texel. Partial stores require identity component selection; non-identity
+selection remains rejected because the destination-channel mask after guest swizzling is not
+modeled. Multiple lanes in one workgroup can merge disjoint channels at the same texel; conflicting
+values for a shared selected channel reject. Partial stores keep the exclusive image-trace class,
+so graphics replay rejects cross-invocation overlap without an ordering proof. Native translation
+sends every non-`0xf` store to virtual execution because
+SPIR-V `OpImageWrite` cannot preserve masked-off channels. No build, runtime or PS4 comparison was
+run.
 
 ### Storage-image atomic subtraction
 
