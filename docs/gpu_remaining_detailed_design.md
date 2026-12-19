@@ -454,17 +454,18 @@ Do not enable a measured profile in the renderer until the register key and mask
 
 The input planner supports point lists, line lists and line strips, including index reuse,
 restart and provoking vertex selection. The experimental direct VS renderer admits a restricted
-single-sample profile: fixed point size 1x1, line width 1, pixel-centered projected positions,
-axis-aligned nondegenerate lines, unclipped endpoints, no point sprite or shader point size,
-and no unsupported line control/stipple. The last-pixel bit selects terminal coverage.
-Point/line coverage is represented as an explicit half-open rectangle in subpixel coordinates;
-the separate interpolation basis retains original vertex attributes and allows extrapolated
-helper values. Both use the same ordered late merger and transactional fallback. This profile
-is a candidate until captured on PS4; it does not claim general diamond-exit, subpixel snapping,
-wide or diagonal lines, clipped endpoints, point sprites, MSAA points/lines, polygon modes,
-or GS-produced points/lines. Capture coverage, winding, flat/linear/perspective attributes,
-depth, endpoint behavior, primitive restart and wave membership for these cases. CIK register
-reference: PA_SU_POINT_SIZE, PA_SU_LINE_CNTL, PA_SC_LINE_CNTL, SPI_INTERP_CONTROL_0.
+single-sample profile: fixed point size 1x1, line width 1, pixel-centered input endpoints, no point
+sprite or shader point size, and no unsupported line control/stipple. Homogeneous clipping may
+move endpoints to subpixel positions. Axis-aligned lines keep the half-open rectangle rule.
+Diagonal lines test each sample against the transformed diamond with fixed-point rational interval
+comparisons; a strict interior intersection counts, and the last-pixel bit selects a terminal-only
+boundary hit. The separate interpolation basis retains clipped endpoint attributes and allows
+extrapolated helper values. Both use the same ordered late merger and transactional fallback. This
+is a candidate until captured on PS4; exact guest tie handling, subpixel snapping, wide lines,
+point sprites, MSAA points/lines, polygon modes, and GS-produced points/lines remain unsupported.
+Capture coverage, winding, flat/linear/perspective attributes, depth, endpoint behavior, primitive
+restart and wave membership for these cases. CIK register reference: PA_SU_POINT_SIZE,
+PA_SU_LINE_CNTL, PA_SC_LINE_CNTL, SPI_INTERP_CONTROL_0.
 
 ### Enhanced quality antialiasing
 

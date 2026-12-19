@@ -39,6 +39,7 @@ struct ClippedTriangle {
     std::optional<Fragment::SampleRectangle> rectangle{};
     bool point{};
     bool screen_space_basis{};
+    std::optional<Fragment::SampleLine> line{};
 };
 
 struct ClipResult {
@@ -667,8 +668,6 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 std::abs(y) >= Fragment::CoordLimit - Fragment::Subpixel)
                 return {Status::InvalidInput, {}};
             projected[i] = {{std::llround(x), std::llround(y)}, iw, z};
-            if (!centered(projected[i].position, x, y))
-                return {Status::UnverifiedTopology, {}};
         }
     }
     for (Word distance = 0; distance < 8; ++distance) {
@@ -688,6 +687,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                                 : ClipResult{Status::UnverifiedTopology, {}};
     }
     const auto a = projected[0].position;
+    std::optional<Fragment::SampleLine> coverage_line;
     double point_size = 1.0;
     if (corners == 1 && original[0].has_point_size) {
         point_size = std::bit_cast<float>(original[0].point_size);
@@ -710,7 +710,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         original_w[1] = original_w[0];
     } else {
         const auto b = projected[1].position;
-        if ((a.x == b.x) == (a.y == b.y))
+        if (a.x == b.x && a.y == b.y)
             return {Status::UnverifiedTopology, {}};
         if (a.y == b.y) {
             projected[2].position.y += Fragment::Subpixel;
@@ -722,7 +722,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 else
                     rect.min.x += Fragment::Subpixel;
             }
-        } else {
+        } else if (a.x == b.x) {
             projected[2].position.x += Fragment::Subpixel;
             rect.min.y = std::min(a.y, b.y) - half;
             rect.max.y = std::max(a.y, b.y) + half;
@@ -732,6 +732,22 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
                 else
                     rect.min.y += Fragment::Subpixel;
             }
+        } else {
+            const double dx = static_cast<double>(b.x - a.x);
+            const double dy = static_cast<double>(b.y - a.y);
+            const double length = std::hypot(dx, dy);
+            if (!std::isfinite(length) || length == 0.0)
+                return {Status::UnverifiedTopology, {}};
+            const auto offset_x = static_cast<std::int64_t>(
+                std::llround(-dy * Fragment::Subpixel / length));
+            const auto offset_y = static_cast<std::int64_t>(
+                std::llround(dx * Fragment::Subpixel / length));
+            if (!offset_x && !offset_y)
+                return {Status::UnverifiedTopology, {}};
+            projected[2].position = {a.x + offset_x, a.y + offset_y};
+            rect.min = {std::min(a.x, b.x) - half, std::min(a.y, b.y) - half};
+            rect.max = {std::max(a.x, b.x) + half, std::max(a.y, b.y) + half};
+            coverage_line = Fragment::SampleLine{a, b, last_pixel};
         }
     }
     auto triangle = Fragment::SetupTriangle(projected, provoking);
@@ -740,7 +756,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     // Nonpolygon primitives use the front face, independent of cull mode.
     triangle->positive_winding = options.front_positive;
     return {Status::Success,
-            {{*triangle, cv, original_w, provoking, 0, rect, corners == 1}}};
+            {{*triangle, cv, original_w, provoking, 0, rect, corners == 1, false,
+              coverage_line}}};
 }
 
 // Return interpolation coefficients in the original primitive (not in the

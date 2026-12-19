@@ -93,6 +93,53 @@ struct SampleRectangle {
     }
 };
 
+struct SampleLine {
+    Point first, last;
+    bool include_last{};
+
+    bool Contains(Point sample) const {
+        // A pixel diamond becomes an open axis-aligned square under u=x+y,
+        // v=x-y. Clip the directed segment against both intervals without
+        // floating point division so shared-boundary decisions are stable.
+        using Fraction = std::array<std::int64_t, 2>;
+        const auto fraction = [](std::int64_t numerator, std::int64_t denominator) {
+            if (denominator < 0) {
+                numerator = -numerator;
+                denominator = -denominator;
+            }
+            return Fraction{numerator, denominator};
+        };
+        const auto compare = [](Fraction a, Fraction b) {
+            const std::int64_t lhs = a[0] * b[1];
+            const std::int64_t rhs = b[0] * a[1];
+            return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+        };
+        Fraction begin{0, 1}, end{1, 1};
+        const auto clip_axis = [&](std::int64_t start, std::int64_t delta) {
+            const std::int64_t half = Subpixel / 2;
+            if (delta == 0)
+                return std::abs(start) < half;
+            auto low = fraction(-half - start, delta);
+            auto high = fraction(half - start, delta);
+            if (compare(low, high) > 0)
+                std::swap(low, high);
+            if (compare(low, begin) > 0)
+                begin = low;
+            if (compare(high, end) < 0)
+                end = high;
+            return compare(begin, end) <= 0;
+        };
+        const auto first_u = first.x + first.y - sample.x - sample.y;
+        const auto first_v = first.x - first.y - sample.x + sample.y;
+        const auto delta_u = last.x - first.x + last.y - first.y;
+        const auto delta_v = last.x - first.x - (last.y - first.y);
+        if (!clip_axis(first_u, delta_u) || !clip_axis(first_v, delta_v))
+            return false;
+        const auto order = compare(begin, end);
+        return order < 0 || (include_last && begin == Fraction{1, 1} && end == Fraction{1, 1});
+    }
+};
+
 struct Scissor {
     std::int32_t left{};
     std::int32_t top{};
@@ -279,13 +326,16 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
                                 const QuadSampleMasks& lane_masks = AllQuadSamples,
                                 const CentroidPriority* centroid_priority = nullptr,
                                 bool centroid_before_mask = false,
-                                const SampleRectangle* rectangle = nullptr) {
+                                const SampleRectangle* rectangle = nullptr,
+                                const SampleLine* line = nullptr) {
     QuadResult result;
     result.quad.context = context;
     if ((x % 2) != 0 || (y % 2) != 0 || !ValidSamplePositions(samples, per_lane) ||
         triangle.area <= 0 || scissor.left > scissor.right || scissor.top > scissor.bottom ||
         (rectangle && (!ValidPoint(rectangle->min) || !ValidPoint(rectangle->max) ||
-                       rectangle->min.x >= rectangle->max.x || rectangle->min.y >= rectangle->max.y))) {
+                       rectangle->min.x >= rectangle->max.x || rectangle->min.y >= rectangle->max.y)) ||
+        (line && (!ValidPoint(line->first) || !ValidPoint(line->last) ||
+                  (line->first.x == line->last.x && line->first.y == line->last.y)))) {
         return result;
     }
     for (Word lane = 0; lane < 4; ++lane) {
@@ -311,7 +361,8 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
             const Word enabled_samples = sample_mask & lane_masks[lane];
             for (Word s = 0; s < lane_samples.size(); ++s) {
                 const Point sample{origin.x + lane_samples[s].x, origin.y + lane_samples[s].y};
-                if (rectangle ? rectangle->Contains(sample) : Covered(triangle, sample)) {
+                if (line ? line->Contains(sample)
+                         : rectangle ? rectangle->Contains(sample) : Covered(triangle, sample)) {
                     geometric_coverage |= 1u << s;
                 }
             }

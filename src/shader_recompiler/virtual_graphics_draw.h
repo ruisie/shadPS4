@@ -3883,7 +3883,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         raster.per_lane_samples, raster.per_lane_masks,
                         raster.centroid_priority ? &*raster.centroid_priority : nullptr,
                         raster.centroid_before_mask,
-                        triangle.rectangle ? &*triangle.rectangle : nullptr);
+                        triangle.rectangle ? &*triangle.rectangle : nullptr,
+                        triangle.line ? &*triangle.line : nullptr);
                     if (q.status == Fragment::RasterStatus::Success &&
                         triangle.screen_space_basis) {
                         q.quad.covered = 0;
