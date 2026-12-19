@@ -5520,7 +5520,7 @@ uint step_gws(uint w, uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm
               out bool retired) {
     retired = false;
     if (dst != 0u || b != 0u || imm.y != 0u || (imm.x & ~0x3ffu) != 0u ||
-        lane_private_lds || params.gds_group == 0u || params.serial_group == 0xffffffffu)
+        params.gds_group == 0u || params.serial_group == 0xffffffffu)
         return INVALID;
     uint fn = (imm.x >> 6u) & 7u;
     bool drains_gds = (imm.x & GWS_DRAINS_GDS) != 0u;

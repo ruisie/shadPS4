@@ -2076,7 +2076,9 @@ inline bool ReplayShaderAdmissible(std::span<const Virtual::Instruction> code, b
         case Op::Gws:
             // Only a stage with a certified participant/allocation
             // contract may select the shared synchronization scheduler.
-            if (!synchronized || local == LocalMemoryAccess::LanePrivate)
+            // Lane-private fragment LDS is checkpointed with each participant
+            // and does not alias the dispatch-wide GWS backing.
+            if (!synchronized)
                 return false;
             break;
         case Op::GdsAccess32:
@@ -2570,7 +2572,7 @@ public:
             return std::nullopt;
         for (std::size_t i = 0; i < participants.size(); ++i) {
             const auto& group = participants[i];
-            if (!group.IsValid() || group.HasLanePrivateLds() || group.Waves().size() != waves)
+            if (!group.IsValid() || group.Waves().size() != waves)
                 return std::nullopt;
             const Word n = group.InvocationCount();
             const Word lds = static_cast<Word>(group.LdsWords());
@@ -3267,8 +3269,7 @@ struct SynchronizedStageContract {
         for (std::size_t i = 0; i < groups.size(); ++i)
             if (!groups[i].InvocationCount() || groups[i].InvocationCount() > Virtual::Width ||
                 (!deferred_participants &&
-                 (!wave_lanes[i] || groups[i].InvocationCount() != wave_lanes[i])) ||
-                groups[i].HasLanePrivateLds())
+                 (!wave_lanes[i] || groups[i].InvocationCount() != wave_lanes[i])))
                 return false;
         return true;
     }
@@ -3864,7 +3865,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     bool depth_skip_snapshot_valid = can_skip_depth_failed_wave && events.empty();
     const bool resource_writes =
         fs.resources.MayWrite() || (fs.synchronized && !fs.synchronized->gds.empty());
-    if (fs.synchronized && (!fs.synchronized->Valid(fs.resources) || fs.lds_bytes))
+    if (fs.synchronized && !fs.synchronized->Valid(fs.resources))
         return {DrawStatus::InvalidInput};
     if (!ReplayShaderAdmissible(fs.code, true, fs.exports, true, FragmentLocalMemory(fs), false,
                                 false, resource_writes, fs.synchronized != nullptr) ||

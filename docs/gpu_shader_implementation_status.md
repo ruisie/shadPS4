@@ -956,6 +956,9 @@ equivalence.
   resource, generation/ticket, and PC. A resumed wait with a changed mask is
   rejected; empty eligible masks retire without changing GWS state. The serialized
   ABI and kernel version advance together.
+- FragmentLanePrivate LDS stays in each fragment participant checkpoint and may
+  coexist with GWS. The prior renderer, batch validator, CPU executor and Vulkan
+  kernel blanket rejection was removed; lane-private `S_BARRIER` remains rejected.
 - This implements the declared compatibility model. No build, SPIR-V validation,
   CPU/Vulkan differential run, physical PS4 check, or game run was performed.
 

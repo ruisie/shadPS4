@@ -4046,7 +4046,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     }
     if (fragment_synchronized) {
         const auto partition = ExperimentalGwsPartition();
-        if (!partition || fragment_lds_bytes)
+        if (!partition)
             return false;
         fragment_contract.emplace(*partition, std::span<const u32>{}, std::span<u32>{},
                                   std::span<const R::DrawSynchronizedBatch::MemoryFence>{},

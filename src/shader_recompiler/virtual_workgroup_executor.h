@@ -1620,7 +1620,7 @@ public:
                         return Status::InvalidProgram;
                     binding = &resource;
                 }
-                if (!binding || HasLanePrivateLds())
+                if (!binding)
                     return Status::InvalidProgram;
                 const auto metadata = GwsGdsMetadata(*binding, buffers);
                 if (!metadata)
