@@ -101,10 +101,11 @@ stage 間で private GDS payload を引き継いで draw 成功後に公開す�
 VS/LS/HS/TES=2、GS=3 の候補表と照合し、不一致は拒否する。現在の互換モデルは counter ごと
 の独立 queue を replay cohort 間では共有しない。通常 GDS との stage 混在、間接 cohort、別 queue の
 scheduler 状態共有は未対応で、その形は明示的に拒否する。GWS と GDS は異なる shader stage で使い、
-それぞれ別の同期 contract/private state を使う場合に併用する。通常 GDS は draw 内の一 stage だけを
-許可し、既存の reduction/ownership 判定を使う。ordered と通常 GDS の混在、複数の通常 GDS stage、
-同一 stage 内の GWS/GDS、間接 cohort、別 queue は拒否する。LS と HS は順番に実行し、GWS を使わない側へ
-GWS ledger を import/export しない。stage 間の順序は候補モデルで、PS4 の wave 発行順との一致は未確認。
+それぞれ別の同期 contract/private state を使う場合に併用する。通常 GDS は複数 stage で共有でき、同じ
+reduction の原子操作は可換性を確認し、それ以外のアクセスは draw-wide の ownership/access plane で
+競合を検査する。ordered と通常 GDS の混在、同一 stage 内の GWS/GDS、間接 cohort、別 queue は拒否する。
+LS と HS は順番に実行し、GWS を使わない側へ GWS ledger を import/export しない。stage 間の順序は
+候補モデルで、PS4 の wave 発行順との一致は未確認。
 
 | レコード | メモリ上の U32 順 |
 | --- | --- |

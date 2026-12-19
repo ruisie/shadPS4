@@ -3742,15 +3742,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return p->uses_gds;
     });
     // Ordered count owns a separate stage-ordered payload and cannot mix with
-    // ordinary GDS accesses. A single ordinary-GDS stage can use the existing
-    // draw reduction/ownership path; multiple ordinary stages would need one
-    // cross-stage owner journal, so retain the admission gate for that shape.
+    // ordinary GDS accesses. Ordinary stages share the draw-wide exact GDS
+    // coherence domain: commuting atomics use the reduction certificate, and
+    // all other writes use the shared ownership/access planes.
     if ((ordered_gds_stages &&
          (ordered_gds_stages != active_gds_stages ||
           std::ranges::any_of(gds_stages, [](const auto* program) {
               return HasOrdinaryGdsAccess(*program);
-          }))) ||
-        (!ordered_gds_stages && active_gds_stages > 1))
+          }))))
         return false;
     // Each enabled stage must use its own complete participant set. Fragment
     // waves are collected before their synchronized execution begins.
