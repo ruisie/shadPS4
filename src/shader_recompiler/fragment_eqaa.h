@@ -6,6 +6,7 @@
 #include <utility>
 #include <limits>
 #include "shader_recompiler/fragment_merger.h"
+#include "shader_recompiler/fragment_quad.h"
 
 namespace Shader::Fragment {
 
@@ -36,6 +37,41 @@ constexpr std::optional<EqaaLayout> DecodeEqaaLayout(Raw coverage_log2, Raw anch
 
 inline constexpr Raw UndefinedEqaaSlot = 16;
 using EqaaMap = std::array<Raw, 16>;
+
+// Candidate depth-anchor assignment: each logical coverage position selects
+// the nearest of the first `anchors` sample locations. Stable iteration order
+// makes equal-distance ties choose the lower anchor ID. This is an inferred
+// renderer policy, not a claim about PS4's private anchor allocator.
+inline std::optional<EqaaMap> CandidateDepthAnchorMap(std::span<const Point> positions,
+                                                       Raw anchors) {
+    if (positions.empty() || positions.size() > 16)
+        return std::nullopt;
+    const Raw coverage = static_cast<Raw>(positions.size());
+    if (!coverage || coverage > 16 || (coverage & (coverage - 1)) || !anchors ||
+        anchors > coverage || (anchors & (anchors - 1)) ||
+        !std::ranges::all_of(positions, [](Point p) {
+            return p.x >= 0 && p.x < Subpixel && p.y >= 0 && p.y < Subpixel;
+        })) {
+        return std::nullopt;
+    }
+    EqaaMap result;
+    result.fill(UndefinedEqaaSlot);
+    for (Raw sample = 0; sample < coverage; ++sample) {
+        Raw best = 0;
+        std::int64_t best_distance = std::numeric_limits<std::int64_t>::max();
+        for (Raw anchor = 0; anchor < anchors; ++anchor) {
+            const auto dx = positions[sample].x - positions[anchor].x;
+            const auto dy = positions[sample].y - positions[anchor].y;
+            const auto distance = dx * dx + dy * dy;
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = anchor;
+            }
+        }
+        result[sample] = best;
+    }
+    return result;
+}
 
 // The entry width and optional undefined code are format/profile inputs;
 // neither is inferred from the fragment count.
