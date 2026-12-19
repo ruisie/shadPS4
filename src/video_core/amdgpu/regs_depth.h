@@ -25,6 +25,15 @@ constexpr bool SupportsPostShaderDepthTestCandidate(ZOrder order) {
     return order == ZOrder::LateZ || order == ZOrder::ReZ;
 }
 
+// The virtual renderer can preserve the final attachment result for the two
+// early-Z modes when the fragment shader has no observable side effects or
+// depth/stencil exports. It keeps the ordered merger late and may omit a
+// shader wave only after every covered sample is proven to fail against the
+// unchanged depth snapshot.
+constexpr bool SupportsEarlyDepthTestCandidate(ZOrder order) {
+    return order == ZOrder::EarlyZLateZ || order == ZOrder::EarlyZReZ;
+}
+
 enum class ConservativeDepth : u32 {
     Any = 0,
     LessThanZ = 1,

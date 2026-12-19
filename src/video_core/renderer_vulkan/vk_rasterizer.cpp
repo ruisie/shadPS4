@@ -2428,6 +2428,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 user_clip_mask = cc.user_clip_plane_enable;
     const auto& db = regs.depth_control;
     const auto& ds = regs.depth_shader_control;
+    const bool early_z_mode =
+        (db.depth_enable || db.stencil_enable || db.depth_bounds_enable) &&
+        AmdGpu::SupportsEarlyDepthTestCandidate(ds.z_order);
     const auto& vp = regs.viewport_control;
     if ((out.clip_distance_enable & out.cull_distance_enable) ||
         out.vs_out_misc_side_bus_ena)
@@ -3068,11 +3071,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             render.resummarize_enable || render.decompress_enable ||
             override.force_shader_z_order || override.force_color_kill || override.force_z_read ||
             override.force_z_dirty || override.force_z_valid ||
-            // ReZ is the supported post-shader candidate: the virtual merger
-            // tests exported depth once after the fragment shader. Early-Z
-            // modes need admission before shader side effects and stay gated.
-            !AmdGpu::SupportsPostShaderDepthTestCandidate(ds.z_order) || ds.depth_before_shader ||
+            // LateZ/ReZ use the ordinary post-shader merger. EarlyZLateZ and
+            // EarlyZReZ are admitted later only for a fragment shader without
+            // depth/stencil exports, kill, or external side effects; the
+            // merger still commits depth/stencil once in primitive order.
+            (!AmdGpu::SupportsPostShaderDepthTestCandidate(ds.z_order) && !early_z_mode) ||
+            ds.depth_before_shader ||
             ds.conservative_z_export != AmdGpu::ConservativeDepth::Any ||
+            (early_z_mode &&
+             (ds.z_export_enable || ds.stencil_test_val_export_enable ||
+              ds.stencil_op_val_export_enable || ds.kill_enable || ds.exec_on_hier_fail ||
+              ds.exec_on_noop)) ||
             (db.depth_write_enable && (view.z_read_only || !depth.DepthWriteValid() ||
                                        depth.DepthWriteAddress() != depth.DepthAddress()))) {
             return false;
@@ -3568,6 +3577,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto writes_resources = [](const V::CompileResult& program) {
         return program.writes_buffer || program.write_image_mask || program.writes_gds;
     };
+    if (early_z_mode && (!fs || writes_resources(fs) || fs.uses_gws ||
+                         fs.uses_ordered_gds))
+        return false;
     // Resource writes are kept in stage-local snapshots. Indirect records
     // with distinct snapshots may write disjoint ranges; shared writable
     // ranges are rejected by the access ledger rather than replayed stale.
@@ -5704,7 +5716,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         polygon_line_front,
         polygon_line_back,
         polygon_point_front,
-        polygon_point_back};
+        polygon_point_back,
+        !bool(ds.exec_on_hier_fail) && !bool(ds.exec_on_noop)};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

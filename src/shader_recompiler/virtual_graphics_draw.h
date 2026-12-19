@@ -1914,6 +1914,9 @@ struct DrawRasterState {
     bool polygon_line_back{};
     bool polygon_point_front{};
     bool polygon_point_back{};
+    // Guest execution overrides can require a shader invocation even when
+    // the depth proof rejects every covered sample.
+    bool allow_depth_failure_skip = true;
 
     constexpr bool PolygonModeReplay() const {
         return edge_flag_lines || polygon_line_front || polygon_line_back ||
@@ -3745,6 +3748,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
             !events.empty() || raster.attachmentless || !merger.depth_test ||
             merger.depth_format == Fragment::DepthFormat::None ||
             merger.color_on_depth_fail || raster.alpha_coverage.enabled ||
+            !raster.allow_depth_failure_skip ||
             fs.exports.depth || fs.exports.sample_mask || fs.exports.stencil_test_ref ||
             fs.exports.stencil_op_ref || fs.exports.valid_mask_required || fs.exports.dual_source ||
             fs.synchronized || fs.resources.MayWrite() || fs.code.empty() ||
