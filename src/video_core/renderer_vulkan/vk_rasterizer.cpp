@@ -2462,9 +2462,21 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool vertex_kill_topology = point_draw || line_input || triangle_input;
     const bool geometry_kill_topology =
         geometry_point_output || geometry_line_output || geometry_triangle_output;
+    const bool polygon_mode_enabled = pc.enable_polygon_mode != 0;
+    const bool polygon_line_front =
+        polygon_mode_enabled && pc.polygon_mode_front == AmdGpu::PolygonMode::Line;
+    const bool polygon_line_back =
+        polygon_mode_enabled && pc.polygon_mode_back == AmdGpu::PolygonMode::Line;
+    const auto supported_polygon_mode = [](AmdGpu::PolygonMode mode) {
+        return mode == AmdGpu::PolygonMode::Fill || mode == AmdGpu::PolygonMode::Line;
+    };
+    const bool polygon_mode_candidate =
+        !polygon_mode_enabled ||
+        (pc.enable_polygon_mode == 3 && supported_polygon_mode(pc.polygon_mode_front) &&
+         supported_polygon_mode(pc.polygon_mode_back));
     const bool edge_flag_lines = !tessellated && (geometry ? geometry_triangle_output
                                                             : triangle_input) &&
-                                 pc.PolyMode() == AmdGpu::PolygonMode::Line;
+                                 (polygon_line_front || polygon_line_back);
     const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated &&
                                   (geometry ? geometry_kill_topology : vertex_kill_topology);
     // MISC13 is produced by the final position-exporting stage.  The replay
@@ -2482,7 +2494,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool ccdist1_used = (distance_mask & 0xf0u) != 0;
     const bool gs_cut_enabled = geometry && out.use_vtx_gs_cut_flag;
     const bool edge_flag_fill_ignored = out.use_vtx_edge_flag && !geometry &&
-                                        pc.PolyMode() == AmdGpu::PolygonMode::Fill;
+                                        !polygon_line_front && !polygon_line_back;
     const bool unsupported_misc =
         (out.use_vtx_edge_flag && out.use_vtx_gs_cut_flag) ||
         (!out.vs_out_misc_enable &&
@@ -2513,9 +2525,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         regs.mode_control.line_stripple_enable || cc.clip_disable || (user_clip_mask & ~0x3fu) ||
         cc.dx_rasterization_kill || cc.zclip_near_disable || cc.zclip_far_disable ||
         cc.dx_linear_attr_clip_enable ||
-        (pc.PolyMode() != AmdGpu::PolygonMode::Fill && !edge_flag_lines) ||
-        (pc.enable_polygon_mode &&
-         (pc.enable_polygon_mode != 3 || pc.polygon_mode_front != pc.polygon_mode_back)) ||
+        !polygon_mode_candidate ||
         // Polygon bias has a separate bounded Float32 slope-only admission
         // after the fragment ABI is known; unsupported bias profiles still
         // reject there instead of routing into this candidate.
@@ -5567,7 +5577,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         sample_iterations,
         vertex_kill_flag,
         regs.line_control.Width(),
-        replay_depth_bias};
+        replay_depth_bias,
+        polygon_line_front,
+        polygon_line_back};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

@@ -518,11 +518,14 @@ comparisons; a strict interior intersection counts, and the last-pixel bit selec
 boundary hit. The separate interpolation basis retains clipped endpoint attributes and allows
 extrapolated helper values. Both use the same ordered late merger and transactional fallback. This
 is a candidate until captured on PS4. Direct-VS triangles and non-tessellated GS triangle strips
-in polygon-line mode expand each assembled triangle into up to three line segments. When
+in polygon-line mode expand each selected face into up to three line segments. Front and back
+may independently select Fill or Line; face orientation is classified before the original edges
+are clipped, and the non-line face remains a fill primitive. When
 `use_vtx_edge_flag` is enabled, VS-to-GS and final-stage MISC.y must be canonical float 0 or 1;
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
-candidate rejects culling, front/back mode differences, flat fragment inputs, viewport/layer
-selection, synchronization and tessellation. The GS strip flag-to-edge association is inferred.
+candidate rejects culling, point polygon mode, flat fragment inputs, viewport indexing, front-face
+shader reads, synchronization and tessellation. A common layer index is retained. The GS strip
+flag-to-edge association is inferred.
 Point-size units, rounding and clamp order, point-sprite
 orientation, exact line tie handling, subpixel snapping, wide-line caps, MSAA tie behavior, and
 GS-produced points/lines remain unverified or unsupported. Tessellation routes the existing

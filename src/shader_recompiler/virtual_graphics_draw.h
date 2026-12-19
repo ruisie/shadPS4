@@ -1889,6 +1889,10 @@ struct DrawRasterState {
     // point_size_range and are unaffected by this value.
     double line_width = 1.0;
     PolygonDepthBias depth_bias{};
+    // Face-selected polygon-line candidate. When both are false,
+    // edge_flag_lines retains its legacy all-triangle expansion behavior.
+    bool polygon_line_front{};
+    bool polygon_line_back{};
 
     Word SampleIterations() const {
         return sample_iterations ? sample_iterations
@@ -4647,9 +4651,35 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         return {DrawStatus::UnsupportedStage, {}};
     std::vector<Tessellation::ReplayPrimitive> lines;
     lines.reserve(std::min<std::size_t>(primitives.size(), limits.primitives));
+    const bool face_selected = raster.polygon_line_front || raster.polygon_line_back;
     for (const auto& primitive : primitives) {
         if (primitive.corners != 3)
             return {DrawStatus::UnsupportedStage, {}};
+        bool expand_edges = true;
+        if (face_selected) {
+            std::array<VertexOutput, 3> original{};
+            for (Word corner = 0; corner < 3; ++corner) {
+                const Word slot = primitive.output_slots[corner];
+                if (slot >= outputs.size())
+                    return {DrawStatus::InvalidInput, {}};
+                original[corner] = outputs[slot];
+            }
+            const auto clipped = ClipPrimitive(original, primitive.provoking_slot,
+                                               raster.viewport, raster.clip);
+            if (clipped.status == Fragment::RasterStatus::Empty)
+                continue;
+            if (clipped.status != Fragment::RasterStatus::Success || clipped.triangles.empty())
+                return {DrawStatus::RasterFailed, {}};
+            const bool front = clipped.triangles.front().raster.positive_winding ==
+                               raster.clip.front_positive;
+            expand_edges = front ? raster.polygon_line_front : raster.polygon_line_back;
+            if (!expand_edges) {
+                if (lines.size() >= limits.primitives)
+                    return {DrawStatus::CapacityExceeded, {}};
+                lines.push_back(primitive);
+                continue;
+            }
+        }
         for (Word edge = 0; edge < 3; ++edge) {
             const Word first = primitive.output_slots[edge];
             const Word second = primitive.output_slots[(edge + 1) % 3];

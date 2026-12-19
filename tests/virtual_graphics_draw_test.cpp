@@ -417,6 +417,61 @@ static void CheckPolygonDepthBias() {
     assert(replay.status == R::DrawStatus::Success && replay.passed == 1);
 }
 
+static void CheckFaceSelectedPolygonLineMode() {
+    const T::PatchIdentity patch{};
+    const auto bits = [](float value) { return std::bit_cast<Word>(value); };
+    const R::VertexOutput a{patch, {bits(-0.5f), bits(-0.5f), bits(0.5f), bits(1.f)}, {}};
+    const R::VertexOutput b{patch, {bits(0.5f), bits(-0.5f), bits(0.5f), bits(1.f)}, {}};
+    const R::VertexOutput c{patch, {bits(-0.5f), bits(0.5f), bits(0.5f), bits(1.f)}, {}};
+    const std::array<R::VertexOutput, 6> vertices{a, b, c, a, c, b};
+    const std::array<T::ReplayPrimitive, 2> primitives{{
+        {patch, 0, 3, {0, 1, 2}, {}, 0},
+        {patch, 1, 3, {3, 4, 5}, {}, 0},
+    }};
+    const std::array<Instruction, 1> fragment_code{{{Op::Halt}}};
+    const R::FragmentStage fragment{fragment_code};
+    const R::VertexStage vertex{};
+    R::DrawRasterState raster{};
+    raster.viewport = {4, 4, 1, 4, 4, 0};
+    raster.edge_flag_lines = true;
+    raster.unit_point_line = true;
+    raster.polygon_line_front = true;
+
+    const auto front_lines = R::PrepareReplayPrimitives(vertices, primitives, vertex,
+                                                       fragment, raster);
+    assert(front_lines.status == R::DrawStatus::Success && front_lines.primitives.size() == 4);
+    Word front_segments = 0;
+    Word back_fills = 0;
+    for (const auto& primitive : front_lines.primitives) {
+        if (primitive.corners == 2) {
+            ++front_segments;
+            assert(primitive.output_slots[0] < 3 && primitive.output_slots[1] < 3);
+        } else {
+            ++back_fills;
+            assert(primitive.corners == 3 && primitive.output_slots[0] >= 3);
+        }
+    }
+    assert(front_segments == 3 && back_fills == 1);
+
+    raster.polygon_line_front = false;
+    raster.polygon_line_back = true;
+    const auto back_lines = R::PrepareReplayPrimitives(vertices, primitives, vertex,
+                                                      fragment, raster);
+    assert(back_lines.status == R::DrawStatus::Success && back_lines.primitives.size() == 4);
+    Word back_segments = 0;
+    Word front_fills = 0;
+    for (const auto& primitive : back_lines.primitives) {
+        if (primitive.corners == 2) {
+            ++back_segments;
+            assert(primitive.output_slots[0] >= 3 && primitive.output_slots[1] >= 3);
+        } else {
+            ++front_fills;
+            assert(primitive.corners == 3 && primitive.output_slots[0] < 3);
+        }
+    }
+    assert(back_segments == 3 && front_fills == 1);
+}
+
 static void CheckStencilExportsAndDepthBounds() {
     constexpr Word half=0x3f000000u, quarter=0x3e800000u, three_quarters=0x3f400000u;
     // Verify all combinations of the MRTZ channels. A stencil export uses
@@ -2829,6 +2884,7 @@ int main() {
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
     CheckPolygonDepthBias();
+    CheckFaceSelectedPolygonLineMode();
     namespace Tex = Shader::Virtual::Texture;
     Tex::Block decoded{};
     // Red endpoint, green endpoint, and all four color selectors.
