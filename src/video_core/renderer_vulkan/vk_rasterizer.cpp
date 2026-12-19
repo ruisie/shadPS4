@@ -4218,6 +4218,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (!read_indices(input, index_offset, indices) || !build_plan(input))
             return false;
     }
+    if (tessellated && patch_plan.patches.empty()) {
+        // Primitive restart can leave a patch draw with no complete patches.
+        // No shader stage or attachment work is observable in that case.
+        DebugState.IncDrawCall();
+        return true;
+    }
     constexpr u32 coordinate_limit = F::CoordLimit / F::Subpixel;
     const u32 image_width = attachmentless
                                 ? std::min(coordinate_limit, instance.GetMaxFramebufferWidth())

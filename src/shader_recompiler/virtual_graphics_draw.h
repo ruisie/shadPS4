@@ -1200,8 +1200,9 @@ inline PatchDrawPlan BuildPatchDraw(const TriangleDrawInput& input, Word control
     if (input.strict)
         return {DrawStatus::UnverifiedTopology, {}};
     const auto count = input.indices.empty() ? input.vertex_count : input.indices.size();
-    if (!control_points || control_points > 32 || !count || count % control_points ||
-        count > std::numeric_limits<Word>::max() || !input.instance_count || input.restart ||
+    if (!control_points || control_points > 32 || !count ||
+        count > std::numeric_limits<Word>::max() || !input.instance_count ||
+        (input.restart && input.indices.empty()) ||
         std::uint64_t{input.base_instance} + input.instance_count - 1 >
             std::numeric_limits<Word>::max())
         return {DrawStatus::InvalidInput, {}};
@@ -1211,18 +1212,34 @@ inline PatchDrawPlan BuildPatchDraw(const TriangleDrawInput& input, Word control
     PatchDrawPlan result;
     for (Word instance = 0; instance < input.instance_count; ++instance) {
         const Word iid = input.base_instance + instance;
-        for (Word first = 0; first < count; first += control_points) {
-            PatchInvocation item{{input.draw, 0, iid, first / control_points,
-                                  static_cast<Word>(result.patches.size()), 0},
-                                 {}};
-            for (Word cp = 0; cp < control_points; ++cp) {
-                const Word raw = input.indices.empty() ? first + cp : input.indices[first + cp];
-                if (input.base_vertex < -std::int64_t{raw} ||
-                    input.base_vertex > std::int64_t{std::numeric_limits<Word>::max()} - raw)
-                    return {DrawStatus::InvalidInput, {}};
-                item.vertices.push_back(static_cast<Word>(input.base_vertex + raw));
+        Word patch_index = 0;
+        Word first = 0;
+        for (Word cursor = 0; cursor <= count; ++cursor) {
+            const bool end = cursor == count ||
+                             (input.restart && input.indices[cursor] == *input.restart);
+            if (!end)
+                continue;
+            const Word run_count = cursor - first;
+            if (run_count % control_points)
+                return {DrawStatus::InvalidInput, {}};
+            for (Word patch_first = first; patch_first < cursor;
+                 patch_first += control_points) {
+                PatchInvocation item{{input.draw, 0, iid, patch_index++,
+                                      static_cast<Word>(result.patches.size()), 0},
+                                     {}};
+                for (Word cp = 0; cp < control_points; ++cp) {
+                    const Word index = patch_first + cp;
+                    const Word raw = input.indices.empty() ? index : input.indices[index];
+                    if (input.restart && raw == *input.restart)
+                        return {DrawStatus::InvalidInput, {}};
+                    if (input.base_vertex < -std::int64_t{raw} ||
+                        input.base_vertex > std::int64_t{std::numeric_limits<Word>::max()} - raw)
+                        return {DrawStatus::InvalidInput, {}};
+                    item.vertices.push_back(static_cast<Word>(input.base_vertex + raw));
+                }
+                result.patches.push_back(std::move(item));
             }
-            result.patches.push_back(std::move(item));
+            first = cursor + 1;
         }
     }
     return result;
@@ -6777,7 +6794,17 @@ DrawResult ExecutePatchTriangleDraw(
     bool read_edge_flag = false, bool read_vertex_kill_flag = false) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
-    if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
+    if (patches.empty()) {
+        const auto fixed = [](const SynchronizedStageContract* stage) {
+            return stage && !stage->deferred_participants;
+        };
+        if ((synchronized && (fixed(synchronized->local) || fixed(synchronized->hull) ||
+                              fixed(synchronized->tes))) ||
+            fixed(fragment.synchronized) || (geometry && fixed(geometry->synchronized)))
+            return {DrawStatus::InvalidInput};
+        return {};
+    }
+    if (patches.size() > limits.primitives || !patches_per_residency ||
         patches_per_residency > 128 || !tes_output_layout.Valid() ||
         (synchronized && (bool(synchronized->local) != bool(synchronized->hull) ||
                           (synchronized->local && patches_per_residency != 1))))
