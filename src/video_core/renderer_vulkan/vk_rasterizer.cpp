@@ -3291,9 +3291,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool line_raster = line_draw || geometry_line_output || tess_line_output || edge_flag_lines;
     const u32 line_stipple = regs.reg_array[0xA283]; // PA_SC_LINE_STIPPLE
     const u32 line_stipple_control = regs.reg_array[0xA209]; // PA_SU_LINE_STIPPLE_CNTL
-    const bool solid_line_stipple =
-        !regs.mode_control.line_stripple_enable ||
-        F::SolidLineStipple(line_stipple, line_stipple_control);
+    const auto replay_line_stipple = regs.mode_control.line_stripple_enable
+                                         ? F::DecodeLineStipple(line_stipple,
+                                                                line_stipple_control)
+                                         : std::optional{F::LineStipple{}};
     const auto point_size_range = R::PointSizeRange::Decode(regs.reg_array[0xA280]);
     const auto point_sprite = point_raster ? R::PointSpriteControl::Decode(interp_control)
                                            : std::nullopt;
@@ -3311,7 +3312,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     // The private rasterizer uses a bounded software width profile. Wider
     // lines remain rejected instead of being clamped to a different width.
-    if (line_raster && (!solid_line_stipple ||
+    if (line_raster && (!replay_line_stipple ||
                         !regs.line_control.width_fixed_point ||
                         regs.line_control.width_fixed_point > 512u ||
                         (line_control & ~0x1400u)))
@@ -5886,7 +5887,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         polygon_line_back,
         polygon_point_front,
         polygon_point_back,
-        !bool(ds.exec_on_hier_fail) && !bool(ds.exec_on_noop)};
+        !bool(ds.exec_on_hier_fail) && !bool(ds.exec_on_noop),
+        replay_line_stipple.value_or(F::LineStipple{})};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

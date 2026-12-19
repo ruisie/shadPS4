@@ -91,6 +91,38 @@ constexpr bool SolidLineStipple(std::uint32_t pa_sc_line_stipple,
            (pa_su_line_stipple_cntl & coverage_modifiers) == 0;
 }
 
+struct LineStipple {
+    bool enabled{};
+    std::uint16_t pattern{0xffffu};
+    std::uint32_t repeat_count{1};
+    bool reverse_bit_order{};
+};
+
+// GFX7 register fields define the pattern, repeat count and bit order. The
+// phase/reset controls have device state beyond the current primitive, so the
+// virtual rasterizer admits the local phase-zero candidate only when those
+// controls select the simple mode.
+constexpr std::optional<LineStipple> DecodeLineStipple(std::uint32_t pa_sc_line_stipple,
+                                                       std::uint32_t pa_su_line_stipple_cntl) {
+    if (SolidLineStipple(pa_sc_line_stipple, pa_su_line_stipple_cntl))
+        return LineStipple{};
+    constexpr std::uint32_t reserved_mask = 0x8f000000u;
+    constexpr std::uint32_t control_mask = 0x1fu;
+    constexpr std::uint32_t pattern_mask = 0xffffu;
+    constexpr std::uint32_t repeat_mask = 0xffu << 16;
+    constexpr std::uint32_t order_mask = 1u << 28;
+    constexpr std::uint32_t auto_reset_mask = 3u << 29;
+    if ((pa_sc_line_stipple & reserved_mask) ||
+        (pa_su_line_stipple_cntl & ~control_mask) ||
+        (pa_su_line_stipple_cntl != 0) || (pa_sc_line_stipple & auto_reset_mask))
+        return std::nullopt;
+    const auto pattern = static_cast<std::uint16_t>(pa_sc_line_stipple & pattern_mask);
+    const auto repeat_count = (pa_sc_line_stipple & repeat_mask) >> 16;
+    if (!repeat_count)
+        return std::nullopt;
+    return LineStipple{true, pattern, repeat_count, bool(pa_sc_line_stipple & order_mask)};
+}
+
 struct Vertex {
     Point position;
     double reciprocal_w = 1.0;
@@ -111,6 +143,25 @@ struct SampleLine {
     // Half width in fixed-point framebuffer coordinates. The default keeps
     // the existing one-pixel diamond rule unchanged.
     std::int64_t half_width = Subpixel / 2;
+    LineStipple stipple{};
+
+    bool StipplePasses(Point sample) const {
+        if (!stipple.enabled)
+            return true;
+        if (!stipple.repeat_count)
+            return false;
+        const auto dx = last.x - first.x;
+        const auto dy = last.y - first.y;
+        const bool x_major = std::abs(dx) >= std::abs(dy);
+        const auto major_delta = x_major ? dx : dy;
+        const auto major_position = x_major ? sample.x - first.x : sample.y - first.y;
+        const auto progress = major_delta < 0 ? -major_position : major_position;
+        const auto major_steps = std::max<std::int64_t>(0, progress / Subpixel);
+        const auto bit_advance = static_cast<std::uint64_t>(major_steps) / stipple.repeat_count;
+        const Word phase = static_cast<Word>(bit_advance & 15u);
+        const Word bit = stipple.reverse_bit_order ? 15u - phase : phase;
+        return (stipple.pattern & (1u << bit)) != 0;
+    }
 
     bool Contains(Point sample) const {
         // A pixel diamond becomes an open axis-aligned square under u=x+y,
@@ -153,7 +204,8 @@ struct SampleLine {
         if (!clip_axis(first_u, delta_u) || !clip_axis(first_v, delta_v))
             return false;
         const auto order = compare(begin, end);
-        return order < 0 || (include_last && begin == Fraction{1, 1} && end == Fraction{1, 1});
+        return order < 0 ||
+               (include_last && begin == Fraction{1, 1} && end == Fraction{1, 1});
     }
 };
 
@@ -344,7 +396,8 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
                                 const CentroidPriority* centroid_priority = nullptr,
                                 bool centroid_before_mask = false,
                                 const SampleRectangle* rectangle = nullptr,
-                                const SampleLine* line = nullptr) {
+                                const SampleLine* line = nullptr,
+                                const SampleLine* stipple_line = nullptr) {
     QuadResult result;
     result.quad.context = context;
     if ((x % 2) != 0 || (y % 2) != 0 || !ValidSamplePositions(samples, per_lane) ||
@@ -352,7 +405,13 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
         (rectangle && (!ValidPoint(rectangle->min) || !ValidPoint(rectangle->max) ||
                        rectangle->min.x >= rectangle->max.x || rectangle->min.y >= rectangle->max.y)) ||
         (line && (!ValidPoint(line->first) || !ValidPoint(line->last) ||
-                  (line->first.x == line->last.x && line->first.y == line->last.y)))) {
+                  (line->first.x == line->last.x && line->first.y == line->last.y) ||
+                  (line->stipple.enabled && !line->stipple.repeat_count))) ||
+        (stipple_line && (!ValidPoint(stipple_line->first) || !ValidPoint(stipple_line->last) ||
+                          (stipple_line->first.x == stipple_line->last.x &&
+                           stipple_line->first.y == stipple_line->last.y) ||
+                          (stipple_line->stipple.enabled &&
+                           !stipple_line->stipple.repeat_count)))) {
         return result;
     }
     for (Word lane = 0; lane < 4; ++lane) {
@@ -378,8 +437,11 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
             const Word enabled_samples = sample_mask & lane_masks[lane];
             for (Word s = 0; s < lane_samples.size(); ++s) {
                 const Point sample{origin.x + lane_samples[s].x, origin.y + lane_samples[s].y};
-                if (line ? line->Contains(sample)
-                         : rectangle ? rectangle->Contains(sample) : Covered(triangle, sample)) {
+                const bool covered = line ? line->Contains(sample)
+                                          : rectangle ? rectangle->Contains(sample)
+                                                      : Covered(triangle, sample);
+                const auto* phase_line = stipple_line ? stipple_line : line;
+                if (covered && (!phase_line || phase_line->StipplePasses(sample))) {
                     geometric_coverage |= 1u << s;
                 }
             }

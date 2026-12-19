@@ -41,6 +41,7 @@ struct ClippedTriangle {
     bool point{};
     bool screen_space_basis{};
     std::optional<Fragment::SampleLine> line{};
+    std::optional<Fragment::SampleLine> stipple_line{};
 };
 
 // PA_SU_POINT_SIZE stores minimum and maximum in eighth-pixel units. Keep
@@ -726,6 +727,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     }
     const auto a = projected[0].position;
     std::optional<Fragment::SampleLine> coverage_line;
+    std::optional<Fragment::SampleLine> stipple_line;
     double point_size = 1.0;
     if (corners == 1 && original[0].has_point_size) {
         point_size = std::bit_cast<float>(original[0].point_size);
@@ -795,6 +797,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             coverage_line = Fragment::SampleLine{a, b, last_pixel, half};
         }
     }
+    if (corners == 2)
+        stipple_line = Fragment::SampleLine{a, projected[1].position, last_pixel, half};
     auto triangle = Fragment::SetupTriangle(projected, provoking);
     if (!triangle)
         return {Status::InvalidInput, {}};
@@ -802,7 +806,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     triangle->positive_winding = options.front_positive;
     return {Status::Success,
             {{*triangle, cv, original_w, provoking, 0, rect, corners == 1, false,
-              coverage_line}}};
+              coverage_line, stipple_line}}};
 }
 
 // Return interpolation coefficients in the original primitive (not in the

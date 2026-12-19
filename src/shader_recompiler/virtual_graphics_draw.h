@@ -1992,6 +1992,7 @@ struct DrawRasterState {
     // Guest execution overrides can require a shader invocation even when
     // the depth proof rejects every covered sample.
     bool allow_depth_failure_skip = true;
+    Fragment::LineStipple line_stipple{};
 
     constexpr bool PolygonModeReplay() const {
         return edge_flag_lines || polygon_line_front || polygon_line_back ||
@@ -4189,6 +4190,10 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                                 0,
                                                 0,
                                                 0};
+            auto coverage_line = triangle.line;
+            auto stipple_line = triangle.stipple_line;
+            if (stipple_line)
+                stipple_line->stipple = raster.line_stipple;
             std::vector<Fragment::QuadRecord> quads;
             for (int y = top & ~1; y < bottom; y += 2) {
                 for (int x = left & ~1; x < right; x += 2) {
@@ -4201,7 +4206,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         raster.centroid_priority ? &*raster.centroid_priority : nullptr,
                         raster.centroid_before_mask,
                         triangle.rectangle ? &*triangle.rectangle : nullptr,
-                        triangle.line ? &*triangle.line : nullptr);
+                        coverage_line ? &*coverage_line : nullptr,
+                        stipple_line ? &*stipple_line : nullptr);
                     if (q.status == Fragment::RasterStatus::Success &&
                         triangle.screen_space_basis) {
                         q.quad.covered = 0;
