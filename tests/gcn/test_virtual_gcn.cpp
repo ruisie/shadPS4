@@ -1099,6 +1099,76 @@ TEST(VirtualGcn, DecodesWideIntegerCompareAndShift) {
     EXPECT_EQ(wave.vgpr[4][32],0u);EXPECT_EQ(wave.vgpr[5][32],2u);
 }
 
+TEST(VirtualGcn, DecodesUnsigned16VopcCompareAndRejectsReservedVariants) {
+    using namespace Shader::Gcn;
+    const u32 compare = 0x7c000500u | (169u << 17); // v_cmp_lt_u16 vcc, v0, v2
+    const u32 raw[] = {compare, 0xbf810000u};
+    GcnCodeSlice slice(raw, raw + std::size(raw));
+    GcnDecodeContext decoder;
+    const std::array decoded{decoder.decodeInstruction(slice), decoder.decodeInstruction(slice)};
+
+    ASSERT_EQ(decoded[0].opcode, Opcode::V_CMP_LT_U16);
+    EXPECT_EQ(decoded[0].encoding, InstEncoding::VOPC);
+    EXPECT_EQ(decoded[0].inst_class, InstClass::VectorIntCmp16);
+    EXPECT_EQ(decoded[0].src_count, 2u);
+    EXPECT_EQ(decoded[0].src[0].type, ScalarType::Uint16);
+    EXPECT_EQ(decoded[0].src[1].type, ScalarType::Uint16);
+    EXPECT_EQ(decoded[0].dst[1].field, OperandField::VccLo);
+    const auto format = InstructionFormat(InstEncoding::VOPC, 169);
+    EXPECT_EQ(format.inst_class, InstClass::VectorIntCmp16);
+    EXPECT_EQ(format.src_type, ScalarType::Uint16);
+    const auto comparison = DecodeIntegerCompare16(decoded[0].opcode);
+    ASSERT_TRUE(comparison);
+    EXPECT_EQ(comparison->predicate, 1u);
+    EXPECT_FALSE(comparison->is_signed);
+    EXPECT_FALSE(comparison->update_exec);
+
+    const auto program = CompileVirtualProgram(decoded);
+    ASSERT_TRUE(program);
+    EXPECT_EQ(program.code[0].op, Op::VectorCompare);
+
+    WaveState wave(64);
+    wave.exec = LaneBit(0) | LaneBit(1) | LaneBit(31) | LaneBit(32) | LaneBit(63);
+    wave.vcc = ~Mask{};
+    wave.vcc_defined = 3;
+    wave.SetVector(0, 0, 0x0000ffffu);
+    wave.SetVector(2, 0, 1u);
+    wave.SetVector(0, 1, 1u);
+    wave.SetVector(2, 1, 2u);
+    wave.SetVector(0, 31, 0xabcd0001u);
+    wave.SetVector(2, 31, 0x1234ffffu);
+    wave.SetVector(0, 32, 0x00010000u);
+    wave.SetVector(2, 32, 0x00020000u);
+    wave.SetVector(0, 63, 0x1234ffffu);
+    wave.SetVector(2, 63, 0xabcd0001u);
+    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 8), Status::Halted);
+    EXPECT_EQ(wave.vcc, LaneBit(1) | LaneBit(31));
+    EXPECT_EQ(wave.exec, LaneBit(0) | LaneBit(1) | LaneBit(31) | LaneBit(32) | LaneBit(63));
+
+    const u32 raw_sdwa[] = {
+        (compare & ~0x1ffu) | static_cast<u32>(OperandField::Sdwa),
+        7u << 16, // Reserved src0 selector.
+        0xbf810000u,
+    };
+    GcnCodeSlice sdwa_slice(raw_sdwa, raw_sdwa + std::size(raw_sdwa));
+    GcnDecodeContext sdwa_decoder;
+    const std::array malformed{sdwa_decoder.decodeInstruction(sdwa_slice),
+                               sdwa_decoder.decodeInstruction(sdwa_slice)};
+    EXPECT_TRUE(malformed[0].src[0].sdwa);
+    EXPECT_EQ(malformed[0].src[0].sdwa_sel, SdwaSelector::Invalid);
+    EXPECT_EQ(CompileVirtualProgram(malformed).status, CompileStatus::UnsupportedOperand);
+
+    constexpr u32 reserved_opcode = 175;
+    EXPECT_EQ(InstructionFormat(InstEncoding::VOPC, reserved_opcode).src_type,
+              ScalarType::Undefined);
+    const auto reserved = static_cast<Opcode>(u32(Opcode::V_CMP_LT_U16) +
+                                               (reserved_opcode - 169u));
+    EXPECT_FALSE(DecodeIntegerCompare16(reserved));
+    auto reserved_program = decoded;
+    reserved_program[0].opcode = reserved;
+    EXPECT_EQ(CompileVirtualProgram(reserved_program).status, CompileStatus::UnsupportedOpcode);
+}
+
 TEST(VirtualGcn, DecodesFloatClassAndExecUpdate) {
     using namespace Shader::Gcn;
     const Opcode expected[]={Opcode::V_CMP_CLASS_F32,Opcode::V_CMPX_CLASS_F32,
