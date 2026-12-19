@@ -16,7 +16,9 @@
 
 ## 別キュー間の GWS 共有
 
-queue-local ledger を通常の既定とする。graphics と ASC が同じセマフォを使う情報を入力から得られる場合、`Liverpool` に context 所有の allocation registry を持たせ、物理 profile と仮想 profile が同じ registry 形式を使う。`GwsAllocationSnapshot` の epoch を resource ID に必ず付ける。共有割当の登録は次の2方式を許可する。
+最終モデルでは `GwsAllocationSnapshot` の世代と同期元を識別する allocation registry を使い、producer/consumer の関係が確定した物理 resource ID だけを共有する。現行 renderer には、その registry がまだない間の互換候補を実装した。GFX7 `GWS_VMIDn` が明示した範囲、または実験用 partition の同じ物理 ID を、Rasterizer 所有の ledger で共有する。完了済み dispatch の後に投入された次 queue の操作は先行値を読む。仮想実行を mutex で直列化し、queue reset は最後の参照 queue が reset した ID の値だけを消す。この候補は PM4 signal の address/generation と GWS `INIT` の関係を証明しないため、PS4 の割当・同期を再現した証拠ではない。consumer を止めたまま producer を進める同時 queue scheduler、pending wait、allocation generation/lease は未実装であり、そのケースは失敗として返す。
+
+次段階の registry は `Liverpool` context が所有し、物理 profile と仮想 profile で同じ形式を使う。`GwsAllocationSnapshot` の epoch を resource ID に必ず付ける。共有割当の登録は次の2方式を許可する。
 
 - **割当レコードがある場合**。対象 `{context, allocation identity, base, count, scope queues, effective sequence, end}` をそのまま使う。上書き前に古い lease が完了していることを確認。物理 counter の capture から取り込めるのは waiters のいない初期化済み entry。raw の HEAD/INDEX だけから range 所有者を作らない。
 - **仮想割当の推定**。同一 title context 内で、producer `INIT` から consumer までの順序が既存 PM4 `WAIT_REG_MEM`/semaphore とその実際の書き込み先・世代から確定する場合に限る。その区間内の両 queue の完全な GWS 参照 ID 集合が静的に得られ、同一 ID に競合 INIT がなく、consumer の依存 INIT が一つだけの場合に、その ID を共有する互換モデルを採用する。予約する範囲は single ID、共有キーは `{context, canonical sync physical span, sync event generation, relative id}`。同じ数字の ID だけ、同じ shader hash だけ、時刻の近さだけでは束ねない。consumer の先行条件が未確定の場合は submission を保留し、既存 PM4 wait の予算と停止状態を使う。

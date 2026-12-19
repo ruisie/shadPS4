@@ -646,6 +646,15 @@ std::optional<Shader::Virtual::GwsPartition> QueueGwsPartition(Rasterizer& raste
                               : ExperimentalGwsPartition();
 }
 
+u64 GwsResourceMask(Shader::Virtual::GwsPartition partition) {
+    if (!partition.Valid())
+        return 0;
+    const u64 bits = partition.count == Shader::Virtual::GwsMaxResources
+                         ? ~u64{}
+                         : (u64{1} << partition.count) - 1;
+    return bits << partition.base;
+}
+
 std::optional<std::array<u32, 2>> QueueGdsAllocation(Rasterizer& rasterizer, u32 queue_id,
                                                      u32 gds_words) {
     u32 base_words{}, size_words{};
@@ -2465,6 +2474,7 @@ bool Rasterizer::TryVirtualGraphics(bool is_indexed, u32 index_offset,
 bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                        const VirtualIndirectDraw* indirect,
                                        VirtualGraphicsResources& capture) {
+    std::lock_guard gws_lock{virtual_gws_mutex};
     namespace V = Shader::Virtual;
     namespace R = Shader::Replay;
     namespace F = Shader::Fragment;
@@ -3814,13 +3824,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     }
     std::vector<u32> graphics_gws_candidate;
+    u64 graphics_gws_touched{};
+    auto& graphics_gws_queue = virtual_gws_queues[AmdGpu::Liverpool::GfxQueueId];
     if (tes_gws || vertex_gws || local_gws || hull_gws || geometry_gws || fragment_gws) {
-        auto& graphics_queue = virtual_gws_queues[AmdGpu::Liverpool::GfxQueueId];
-        if (graphics_queue.persistent_state.empty())
-            graphics_queue.persistent_state.resize(V::GwsPersistentStateWords);
-        if (graphics_queue.persistent_state.size() != V::GwsPersistentStateWords)
-            return false;
-        graphics_gws_candidate = graphics_queue.persistent_state;
+        graphics_gws_candidate.assign(virtual_gws_persistent_state.begin(),
+                                      virtual_gws_persistent_state.end());
     }
     struct GdsReplayStorage {
         std::vector<V::Gpu::RawBinding> bindings;
@@ -3876,6 +3884,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto bind_persistent_gws = [&](R::SynchronizedStageContract& contract) {
         contract.gws_initial = std::span<const u32>{graphics_gws_candidate};
         contract.gws_final = std::span<u32>{graphics_gws_candidate};
+        graphics_gws_touched |= GwsResourceMask(contract.partition);
     };
     const bool gds_writes = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->writes_gds;
@@ -6501,9 +6510,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         image.InvalidateSubrects();
     }
     scheduler.Finish();
-    if (!graphics_gws_candidate.empty())
-        virtual_gws_queues[AmdGpu::Liverpool::GfxQueueId].persistent_state =
-            std::move(graphics_gws_candidate);
+    if (!graphics_gws_candidate.empty()) {
+        std::ranges::copy(graphics_gws_candidate, virtual_gws_persistent_state.begin());
+        graphics_gws_queue.gws_resources_touched |= graphics_gws_touched;
+    }
     DebugState.IncDrawCall();
     LOG_DEBUG(Render_Vulkan, "Experimental graphics draw: {} VS waves, {} PS waves, {} samples",
               result.vertex_waves, result.fragment_waves, result.passed);
@@ -6749,6 +6759,7 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
                                       Shader::Virtual::ResourcePrologue& capture,
                                       bool& capture_changed, u64& dispatch_budget,
                                       u32 queue_id) {
+    std::lock_guard gws_lock{virtual_gws_mutex};
     namespace V = Shader::Virtual;
     namespace G = Shader::Virtual::Gpu;
     const auto& cs = liverpool->GetCsRegs();
@@ -7070,14 +7081,11 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
     std::vector<u32> committed_gws;
     std::vector<u32> committed_gws_ledger;
     VirtualGwsQueueState* gws_queue_state = nullptr;
+    u64 gws_touched_mask{};
     if (compiled.uses_gws) {
         if (queue_id >= virtual_gws_queues.size())
             return false;
         gws_queue_state = &virtual_gws_queues[queue_id];
-        if (gws_queue_state->persistent_state.empty())
-            gws_queue_state->persistent_state.resize(V::GwsPersistentStateWords);
-        if (gws_queue_state->persistent_state.size() != V::GwsPersistentStateWords)
-            return false;
         u32 groups = 1;
         for (u32 dimension : dimensions) {
             if (!dimension || dimension > V::GwsMaxGroups / groups)
@@ -7087,10 +7095,11 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         const auto partition = QueueGwsPartition(*this, queue_id, compiled.uses_gws);
         if (!partition)
             return false;
+        gws_touched_mask = GwsResourceMask(*partition);
         const u32 waves = G::WaveCount(invocations);
         gws_initial = V::MakeGwsStorage(groups, waves, *partition);
         if (gws_initial.empty() ||
-            !V::ImportGwsPersistentState(gws_queue_state->persistent_state, gws_initial))
+            !V::ImportGwsPersistentState(virtual_gws_persistent_state, gws_initial))
             return false;
         const u64 gws_bytes = u64{gws_initial.size()} * sizeof(u32);
         if (gws_initial.empty() || bytes > max_buffer_bytes || gws_bytes > max_buffer_bytes - bytes)
@@ -7538,7 +7547,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         if (!V::GwsQuiescent({sync, gws_initial.size()}))
             return false;
         committed_gws.assign(sync, sync + gws_initial.size());
-        committed_gws_ledger = gws_queue_state->persistent_state;
+        committed_gws_ledger.assign(virtual_gws_persistent_state.begin(),
+                                    virtual_gws_persistent_state.end());
         if (!V::ExportGwsPersistentState(committed_gws, committed_gws_ledger))
             return false;
     }
@@ -7606,7 +7616,8 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         image.InvalidateSubrects();
     }
     if (compiled.uses_gws) {
-        gws_queue_state->persistent_state = std::move(committed_gws_ledger);
+        std::ranges::copy(committed_gws_ledger, virtual_gws_persistent_state.begin());
+        gws_queue_state->gws_resources_touched |= gws_touched_mask;
     }
     DebugState.IncDispatch();
     LOG_DEBUG(Render_Vulkan, "Virtual Wave64 compute executed shader {:#x}", virtual_compute_code->hash);
@@ -7723,12 +7734,26 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size, u32 queue
 }
 
 void Rasterizer::ResetVirtualGwsQueue(u32 queue_id) {
-    if (queue_id < virtual_gws_queues.size())
-        virtual_gws_queues[queue_id] = {};
+    std::lock_guard gws_lock{virtual_gws_mutex};
+    if (queue_id >= virtual_gws_queues.size())
+        return;
+    u64 releasable = virtual_gws_queues[queue_id].gws_resources_touched;
+    for (u32 other = 0; other < virtual_gws_queues.size(); ++other) {
+        if (other != queue_id)
+            releasable &= ~virtual_gws_queues[other].gws_resources_touched;
+    }
+    for (u32 resource = 0; resource < Shader::Virtual::GwsMaxResources; ++resource) {
+        if (!(releasable & (u64{1} << resource)))
+            continue;
+        virtual_gws_persistent_state[resource * 2] = 0;
+        virtual_gws_persistent_state[resource * 2 + 1] = 0;
+    }
+    virtual_gws_queues[queue_id] = {};
 }
 
 bool Rasterizer::ResolveVirtualGdsAllocation(u32 queue_id, u32& base_words, u32& size_words,
                                              bool& register_state_seen) const {
+    std::lock_guard gws_lock{virtual_gws_mutex};
     base_words = 0;
     size_words = 0;
     register_state_seen = false;
@@ -7757,6 +7782,7 @@ bool Rasterizer::ResolveVirtualGdsAllocation(u32 queue_id, u32& base_words, u32&
 }
 
 bool Rasterizer::RecordVirtualGdsSwitchRegister(u32 queue_id, u32 register_address, u32 value) {
+    std::lock_guard gws_lock{virtual_gws_mutex};
     if (queue_id >= virtual_gws_queues.size() || register_address < 0x3300u ||
         register_address > 0x333fu)
         return false;
@@ -7781,6 +7807,7 @@ bool Rasterizer::RecordVirtualGdsSwitchRegister(u32 queue_id, u32 register_addre
 
 bool Rasterizer::ResolveVirtualGwsAllocation(u32 queue_id, u32& base, u32& count,
                                              bool& register_state_seen) const {
+    std::lock_guard gws_lock{virtual_gws_mutex};
     base = 0;
     count = 0;
     register_state_seen = false;

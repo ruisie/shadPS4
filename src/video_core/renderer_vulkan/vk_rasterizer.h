@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <mutex>
 #include "common/recursive_lock.h"
 #include "common/sx_lock.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -191,17 +192,19 @@ private:
     std::unique_ptr<VirtualWaveReference> virtual_compute;
     std::unique_ptr<VirtualComputeCache> virtual_compute_code;
     struct VirtualGwsQueueState {
-        std::vector<u32> persistent_state;
         std::array<u32, 64> gds_switch_registers{};
         u64 gds_switch_registers_seen{};
+        u64 gws_resources_touched{};
         // A GFX7 ring's GDS switch writes all resources for the selected
         // VMID as a base/size, GWS, and OA sequence. The last VMID-addressed
         // switch register identifies the queue's current assignment.
         u32 active_vmid{16};
     };
-    // The ledger outlives a dispatch shape. Graphics uses slot zero for its
-    // ring's draws and dispatches; ASC slots are independent virtual queues.
+    // Register capture stays queue-local; semaphore/counter values follow the
+    // physical GWS resource IDs and are shared by Graphics and ASC queues.
     std::array<VirtualGwsQueueState, 64> virtual_gws_queues;
+    std::array<u32, 128> virtual_gws_persistent_state{};
+    mutable std::recursive_mutex virtual_gws_mutex;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
     const u32 submit_draw_interval;
