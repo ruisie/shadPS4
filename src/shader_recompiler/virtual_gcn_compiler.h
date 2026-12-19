@@ -1114,6 +1114,19 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // All operations admitted here complete synchronously.
             op.op = Op::Nop;
             break;
+        case Opcode::S_CBRANCH_CDBGSYS:
+        case Opcode::S_CBRANCH_CDBGUSER:
+        case Opcode::S_CBRANCH_CDBGSYS_OR_USER:
+        case Opcode::S_CBRANCH_CDBGSYS_AND_USER:
+            // Normal guest queues do not expose the system/user debugger
+            // condition bits. The regular game execution profile supplies
+            // both as false, so each conditional branch falls through. A
+            // debugger-enabled execution context must add those bits to the
+            // virtual wave ABI before these opcodes can be admitted there.
+            if (inst.encoding != Gcn::InstEncoding::SOPP)
+                return bad();
+            op.op = Op::Nop;
+            break;
         case Opcode::S_WAITCNT:
             // The all-maximum pre-GFX9 thresholds are an actual no-wait and
             // preserve no ordering. Zero waits for all counters and carries a

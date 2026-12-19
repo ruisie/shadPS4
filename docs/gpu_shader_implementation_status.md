@@ -9,6 +9,10 @@ Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
 - The [IR opcode audit](gpu_ir_opcode_audit.csv) and [IR operation contracts](gpu_ir_operation_contracts.csv) cover all 459 declared IR opcodes, including the native-width `FPLdexp64` and `FPSqrt64` operations. This is declaration coverage. The pending guest-origin and execution checks remain open.
 - Run `python3 scripts/audit_gpu_opcodes.py --check` to check the inventories against the current source. Run it without `--check` to regenerate the GCN CSV after a dispatch change.
 
+## Implemented; validation pending
+
+- The four `S_CBRANCH_CDBG*` conditional branches now compile to fallthrough in the ordinary non-debug virtual queue profile, whose system/user debugger bits are both false. They no longer reject otherwise executable shaders. The compiler still rejects non-SOPP encodings; debugger-enabled execution remains unsupported until debug flags are carried in the wave ABI. No build, test, SPIR-V validation, or game run was performed for this change.
+
 ## Implemented and tested on this branch
 
 | Change | Commit | Evidence |
