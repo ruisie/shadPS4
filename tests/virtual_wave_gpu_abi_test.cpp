@@ -673,6 +673,23 @@ static void TestStorageImageFormatCodec() {
     assert(!r8->Convert(values,3) && values==before);
     assert(r8->Convert(values,1));
     assert(values[0]==0x3f008081u);
+    const auto rgba=describe(10,0);
+    assert(rgba);
+    for (const Word mask : {1u,3u,7u}) {
+        values={0x3f000000u,0x3e800000u,0x3f400000u,0x3f800000u};
+        const auto before_partial=values;
+        assert(rgba->Convert(values,mask));
+        const Word selected=static_cast<Word>(std::popcount(mask));
+        for (Word channel=0;channel<4;++channel) {
+            if (channel<selected)
+                assert(values[channel]!=before_partial[channel]);
+            else
+                assert(values[channel]==before_partial[channel]);
+        }
+    }
+    values={0x3f000000u,0x3e800000u,0x40000000u,0xbf800000u};
+    const auto sparse_before=values;
+    assert(!rgba->Convert(values,5) && values==sparse_before);
 }
 
 static void TestNarrowIntegerImageCodec() {

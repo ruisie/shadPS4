@@ -1491,9 +1491,11 @@ uint decode_storage_image_field(uint encoded, uint bits, uint number, uint packe
 
 bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
                                 uint components, uint number, uint packed_format) {
-    if (mask != (1u << components) - 1u) return false;
+    uint selected = uint(bitCount(mask));
+    if (mask == 0u || (mask >> components) != 0u || mask != (1u << selected) - 1u)
+        return false;
     uvec4 converted = values;
-    for (uint channel = 0u; channel < components; ++channel) {
+    for (uint channel = 0u; channel < selected; ++channel) {
         uint encoded;
         if (!encode_formatted_component(values[channel], component_bytes, number, packed_format,
                                          channel, encoded))

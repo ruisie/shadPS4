@@ -180,6 +180,15 @@ alias and ordering logic; it does not establish host-visible ordering. Source-le
 physical bytes and cross-format transfers. No build, test execution, Vulkan validation or game
 comparison was run.
 
+### Prefix typed storage-image writes
+
+Typed image stores compact component operands into consecutive VGPRs. The virtual executors now
+canonicalize only the selected leading channels for dmask `1`, `3`, `7`, or `15`, and write those
+channels while retaining the other physical components from the prior texel. Sparse masks remain
+rejected because their compact VGPR-to-channel mapping has not been established here. Partial
+stores use the existing exclusive image-trace classification. CPU/Vulkan source cases cover
+two-channel writes and retained channels; they were not executed or compared with PS4.
+
 ### Storage-image atomic subtraction
 
 `IMAGE_ATOMIC_SUB` subtracts DATA from the addressed 32-bit integer texel modulo 2³². Native

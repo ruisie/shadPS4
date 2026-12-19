@@ -3492,8 +3492,9 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
         {9,4,4,{1023u,511u,1u,3u}},
         {9,5,4,{0xfffffe00u,511u,0xffffffffu,1u}},
     };
-    enum class Scenario { Store, Shared, CollisionSame, CollisionDifferent, NaN, Infinity,
-                          WrongMask, WrongCoordinate };
+    enum class Scenario { Store, Shared, CollisionSame, CollisionDifferent, PartialFirst,
+                          PartialPrefix, PartialPrefix3, NaN, Infinity, WrongMask,
+                          WrongCoordinate };
     unsigned checks=0;
     for (const auto& test:formats) {
         const Word descriptor1=(test.data<<20u)|(test.number<<26u);
@@ -3509,18 +3510,26 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
         assert(al && bl);
         const Word split=al->words;
         for (auto scenario:{Scenario::Store,Scenario::Shared,Scenario::CollisionSame,
-                            Scenario::CollisionDifferent,Scenario::NaN,Scenario::Infinity,
-                            Scenario::WrongMask,Scenario::WrongCoordinate}) {
+                            Scenario::CollisionDifferent,Scenario::PartialFirst,
+                            Scenario::PartialPrefix,Scenario::PartialPrefix3,Scenario::NaN,
+                            Scenario::Infinity,Scenario::WrongMask,Scenario::WrongCoordinate}) {
+            const Word partial_mask = scenario==Scenario::PartialFirst ? 1u :
+                                      scenario==Scenario::PartialPrefix ? 3u : 7u;
+            const Word partial_components=static_cast<Word>(std::popcount(partial_mask));
+            const bool partial = scenario==Scenario::PartialFirst ||
+                                 scenario==Scenario::PartialPrefix ||
+                                 scenario==Scenario::PartialPrefix3;
+            if (partial && partial_components>=test.components)
+                continue;
             if (test.data == 14 && test.number <= 1 &&
                 (scenario == Scenario::NaN || scenario == Scenario::Infinity))
-                continue;
-            if (scenario==Scenario::WrongMask && test.components==1)
                 continue;
             const bool shared=scenario!=Scenario::Store;
             const bool collision=scenario==Scenario::CollisionSame ||
                                  scenario==Scenario::CollisionDifferent;
             const bool success=scenario==Scenario::Store || scenario==Scenario::Shared ||
-                               scenario==Scenario::CollisionSame;
+                               scenario==Scenario::CollisionSame ||
+                               partial;
             std::vector<Word> pixels(split+(shared?bl->words:0u));
             const auto seed=[&](const Layout& layout,Word first) {
                 const auto header=layout.Header();
@@ -3559,7 +3568,9 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
             wave.SetScalar(17,0);
             wave.SetScalar(18,0);
             wave.SetScalar(19,0);
-            const Word write_mask=scenario==Scenario::WrongMask?1u:mask;
+            const Word write_mask=scenario==Scenario::WrongMask ? 1u << test.components :
+                                  partial ? partial_mask : mask;
+            const Word write_components=static_cast<Word>(std::popcount(write_mask));
             for(Word lane:{31u,32u}) {
                 const bool last=lane==32u;
                 const Word x=collision?0u:lane-31u;
@@ -3596,12 +3607,14 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
                 wave.SetVector(29,lane,0x3e800000u);
                 wave.SetVector(30,lane,0);
                 if(success) {
-                    assert(codec->Convert(values,mask));
+                    assert(codec->Convert(values,write_mask));
                     const Word ai=*al->Texel(1,x,0,1);
-                    for(Word c=0;c<test.components;++c)expected_pixels[ai+c]=values[c];
+                    for(Word c=0;c<write_components;++c)
+                        expected_pixels[ai+c]=values[c];
                     if(shared) {
                         const Word bi=split+*bl->Texel(0,x,0,0);
-                        for(Word c=0;c<test.components;++c)expected_pixels[bi+c]=values[c];
+                        for(Word c=0;c<write_components;++c)
+                            expected_pixels[bi+c]=values[c];
                     }
                 }
             }
@@ -3623,7 +3636,8 @@ static unsigned TestFormattedStorageImageWrites(Device& device, Vulkan::VirtualW
             assert(vm.BindBuffers(program.Descriptor(),state.Descriptor()));
             const auto status=success?Status::Halted:
                 scenario==Scenario::CollisionDifferent?Status::ConflictingWrites:
-                scenario==Scenario::WrongCoordinate?Status::MemoryFault:Status::UndefinedInput;
+                scenario==Scenario::WrongCoordinate?Status::MemoryFault:
+                scenario==Scenario::WrongMask?Status::InvalidProgram:Status::UndefinedInput;
             assert(group.Run(code,16,std::span{views})==status);
             assert(pixels==expected_pixels);
             for(Word lane:{31u,32u})for(Word c=0;c<test.components;++c) {

@@ -1171,10 +1171,14 @@ struct StorageImageFormat {
     }
 
     bool Convert(std::array<Word, 4>& values, Word mask) const {
-        if (mask != (1u << format.components) - 1u)
+        // Store operands are compacted in VGPR order. A leading mask maps
+        // those operands directly to texel channels; sparse selection needs
+        // a separate source-component contract.
+        const Word selected = std::popcount(mask);
+        if (!mask || (mask >> format.components) || mask != (1u << selected) - 1u)
             return false;
         auto converted = values;
-        for (Word channel = 0; channel < format.components; ++channel) {
+        for (Word channel = 0; channel < selected; ++channel) {
             const auto value = Canonical(values[channel], channel);
             if (!value)
                 return false;
