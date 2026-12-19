@@ -2416,11 +2416,13 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool line_input = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                             regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
     const bool vertex_kill_topology = point_draw || line_input || triangle_input;
+    const bool geometry_kill_topology =
+        geometry_point_output || geometry_line_output || geometry_triangle_output;
     const bool edge_flag_lines = !tessellated && (geometry ? geometry_triangle_output
                                                             : triangle_input) &&
                                  pc.PolyMode() == AmdGpu::PolygonMode::Line;
-    const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated && !geometry &&
-                                  vertex_kill_topology;
+    const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated &&
+                                  (geometry ? geometry_kill_topology : vertex_kill_topology);
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
@@ -3297,13 +3299,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 2u);
         if (out.vs_out_misc_enable &&
             (point_size_enabled || out.use_vtx_edge_flag || viewport_indexed ||
-             out.use_vtx_render_target_idx || out.use_vtx_gs_cut_flag))
+             out.use_vtx_render_target_idx || out.use_vtx_kill_flag ||
+             out.use_vtx_gs_cut_flag))
             gs_output_special_targets |= V::GeometrySpecialMisc;
         if (gs_output_special_targets & V::GeometrySpecialMisc) {
             gs_output_special_components |= point_size_enabled ? 1u : 0u;
             gs_output_special_components |= out.use_vtx_edge_flag ? 2u : 0u;
             gs_output_special_components |= out.use_vtx_gs_cut_flag ? 2u : 0u;
-            gs_output_special_components |= out.use_vtx_render_target_idx ? 4u : 0u;
+            gs_output_special_components |=
+                (out.use_vtx_render_target_idx || out.use_vtx_kill_flag) ? 4u : 0u;
             gs_output_special_components |= viewport_indexed ? 8u : 0u;
         }
         if (ccdist0_used)
@@ -3920,7 +3924,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vs_output_control.cull_distance_enable,
                           out.use_vtx_edge_flag &&
                               (geometry ? geometry_input_edge_flag : edge_flag_lines),
-                          vertex_kill_flag};
+                          vertex_kill_flag && !geometry};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
@@ -4836,7 +4840,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           out.use_vtx_render_target_idx,
                           out.use_vtx_gs_cut_flag,
                           edge_flag_lines && out.use_vtx_edge_flag,
-                          geometry_input_edge_flag};
+                          geometry_input_edge_flag,
+                          vertex_kill_flag && geometry};
         if (geometry_synchronized) {
             // Geometry uses the same primitive grouping for GWS scheduling
             // and the draw-wide VMEM ownership trace.
