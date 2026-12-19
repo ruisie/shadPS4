@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <unordered_map>
 #include <map>
 #include <cstdint>
@@ -1806,6 +1808,56 @@ inline bool RedirectPointSpriteInterpolants(std::span<Virtual::Instruction> code
     }
     return true;
 }
+
+// Bounded polygon offset profile for the virtual rasterizer. The renderer
+// currently admits only the slope term with Float32 depth; constant units
+// remain available to reference callers but are not guessed for UNORM depth.
+struct PolygonDepthBias {
+    bool front_enabled{};
+    bool back_enabled{};
+    double front_slope{};
+    double back_slope{};
+    double front_units{};
+    double back_units{};
+    double clamp{};
+};
+
+inline std::optional<double> PolygonDepthBiasOffset(const Fragment::Triangle& triangle,
+                                                    bool front,
+                                                    const PolygonDepthBias& bias) {
+    const bool enabled = front ? bias.front_enabled : bias.back_enabled;
+    if (!enabled)
+        return 0.0;
+    if (!std::isfinite(bias.clamp) || bias.clamp < 0.0)
+        return std::nullopt;
+    const double factor = front ? bias.front_slope : bias.back_slope;
+    const double units = front ? bias.front_units : bias.back_units;
+    if (!std::isfinite(factor) || !std::isfinite(units))
+        return std::nullopt;
+    const auto& a = triangle.vertices[0];
+    const auto& b = triangle.vertices[1];
+    const auto& c = triangle.vertices[2];
+    const double dx1 = static_cast<double>(b.position.x) - a.position.x;
+    const double dy1 = static_cast<double>(b.position.y) - a.position.y;
+    const double dx2 = static_cast<double>(c.position.x) - a.position.x;
+    const double dy2 = static_cast<double>(c.position.y) - a.position.y;
+    const double dz1 = b.depth - a.depth;
+    const double dz2 = c.depth - a.depth;
+    const double determinant = dx1 * dy2 - dx2 * dy1;
+    if (!std::isfinite(determinant) || determinant == 0.0 ||
+        !std::isfinite(dz1) || !std::isfinite(dz2))
+        return std::nullopt;
+    const double dzdx = ((dz1 * dy2 - dz2 * dy1) / determinant) * Fragment::Subpixel;
+    const double dzdy = ((dx1 * dz2 - dx2 * dz1) / determinant) * Fragment::Subpixel;
+    const double slope = std::max(std::abs(dzdx), std::abs(dzdy));
+    double offset = factor * slope + units;
+    if (!std::isfinite(slope) || !std::isfinite(offset))
+        return std::nullopt;
+    if (bias.clamp > 0.0)
+        offset = std::clamp(offset, -bias.clamp, bias.clamp);
+    return offset;
+}
+
 struct DrawRasterState {
     Viewport viewport;
     ClipOptions clip;
@@ -1836,6 +1888,7 @@ struct DrawRasterState {
     // Candidate fixed-function line width in pixels. Points continue to use
     // point_size_range and are unaffected by this value.
     double line_width = 1.0;
+    PolygonDepthBias depth_bias{};
 
     Word SampleIterations() const {
         return sample_iterations ? sample_iterations
@@ -3771,6 +3824,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                              std::span<const Fragment::QuadRecord> active_quads,
                              const ClippedTriangle& triangle,
                              Word layer,
+                             double depth_bias,
                              const WorkgroupState& group,
                              std::span<const Word> checkpoint) -> DrawResult {
         const auto* state = &group;
@@ -3824,7 +3878,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         triangle.raster.vertices[i].depth;
                 const auto z = Fragment::Interpolate(triangle.raster, p, depth,
                                                      Fragment::Interpolation::Linear);
-                if (!z || !std::isfinite(static_cast<float>(*z)))
+                const double biased_z = z ? *z + depth_bias
+                                          : std::numeric_limits<double>::quiet_NaN();
+                if (!z || !std::isfinite(biased_z) || biased_z < 0.0 || biased_z > 1.0)
                     return {DrawStatus::RasterFailed};
                 const Word index = static_cast<Word>(
                     (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} *
@@ -3835,7 +3891,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                 events.push_back(
                     {events.size(),
                      index,
-                     {static_cast<float>(*z), true,
+                     {static_cast<float>(biased_z), true,
                       triangle.raster.positive_winding == raster.clip.front_positive},
                      *shader});
             }
@@ -3844,7 +3900,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
     };
     const auto try_skip_depth_failed_wave = [&](
         const Fragment::FragmentWave& wave, std::span<const Fragment::QuadRecord> active_quads,
-        const ClippedTriangle& triangle, Word layer, bool& skipped) -> DrawResult {
+        const ClippedTriangle& triangle, Word layer, double depth_bias,
+        bool& skipped) -> DrawResult {
         skipped = false;
         if (!can_skip_depth_failed_wave)
             return {};
@@ -3872,7 +3929,9 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         triangle.raster.vertices[i].depth;
                 const auto z = Fragment::Interpolate(triangle.raster, point, depth,
                                                      Fragment::Interpolation::Linear);
-                if (!z || !std::isfinite(static_cast<float>(*z)))
+                const double biased_z = z ? *z + depth_bias
+                                          : std::numeric_limits<double>::quiet_NaN();
+                if (!z || !std::isfinite(biased_z) || biased_z < 0.0 || biased_z > 1.0)
                     return {DrawStatus::RasterFailed};
                 const std::size_t index =
                     (std::uint64_t{static_cast<Word>(pixel.y) - raster.origin_y} * raster.width +
@@ -3881,12 +3940,12 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                     sample + std::uint64_t{layer} * pixels * samples;
                 if (index >= framebuffer.size() ||
                     !Fragment::ProvesEarlyDepthFailure(
-                        merger, static_cast<float>(*z), framebuffer[index].depth,
+                        merger, static_cast<float>(biased_z), framebuffer[index].depth,
                         Fragment::ShaderDepthRelation::ExactInput))
                     return {};
                 rejected.push_back(
                     {events.size() + rejected.size(), static_cast<Word>(index),
-                     {static_cast<float>(*z), true,
+                     {static_cast<float>(biased_z), true,
                       triangle.raster.positive_winding == raster.clip.front_positive},
                      {}});
             }
@@ -3958,6 +4017,12 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         if (clipped.status != Fragment::RasterStatus::Success)
             return {DrawStatus::RasterFailed};
         for (const auto& triangle : clipped.triangles) {
+            const bool front_face = triangle.raster.positive_winding ==
+                                    raster.clip.front_positive;
+            const auto depth_bias = PolygonDepthBiasOffset(
+                triangle.raster, front_face, raster.depth_bias);
+            if (!depth_bias)
+                return {DrawStatus::RasterFailed};
             auto minx = triangle.raster.vertices[0].position.x, maxx = minx;
             auto miny = triangle.raster.vertices[0].position.y, maxy = miny;
             for (const auto& v : triangle.raster.vertices) {
@@ -4076,7 +4141,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                         depth_skip_attempted = true;
                         bool skipped = false;
                         const auto skip = try_skip_depth_failed_wave(
-                            initial, active_quads, triangle, layer, skipped);
+                            initial, active_quads, triangle, layer, *depth_bias, skipped);
                         if (skip.status != DrawStatus::Success)
                             return skip;
                         if (skipped) {
@@ -4126,7 +4191,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                             return {DrawStatus::ShaderFailed};
                         for (std::size_t j = 0; j < states.size(); ++j) {
                             const auto consumed = consume(waves.waves[first + j], active_quads,
-                                                          triangle, layer, states[j], (*batch)[j]);
+                                                          triangle, layer, *depth_bias,
+                                                          states[j], (*batch)[j]);
                             if (consumed.status != DrawStatus::Success)
                                 return consumed;
                         }
@@ -4148,7 +4214,14 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
         const auto initial_events = events.size();
         for (std::size_t i = 0; i < deferred.size(); ++i) {
             const auto& job = deferred[i];
+            const bool front_face = job.triangle.raster.positive_winding ==
+                                    raster.clip.front_positive;
+            const auto depth_bias = PolygonDepthBiasOffset(
+                job.triangle.raster, front_face, raster.depth_bias);
+            if (!depth_bias)
+                return {DrawStatus::RasterFailed};
             const auto consumed = consume(job.wave, job.quads, job.triangle, job.layer,
+                                          *depth_bias,
                                           participants[i], batch->groups[i]);
             if (consumed.status != DrawStatus::Success) {
                 events.resize(initial_events);

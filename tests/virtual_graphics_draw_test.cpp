@@ -350,6 +350,57 @@ static void CheckPointLineReplay() {
            F::RasterStatus::InvalidInput);
 }
 
+static void CheckPolygonDepthBias() {
+    const std::array<F::Vertex, 3> slope_triangle{{
+        {{0, 0}, 1.0, 0.2},
+        {{10 * F::Subpixel, 0}, 1.0, 0.6},
+        {{0, 10 * F::Subpixel}, 1.0, 0.2},
+    }};
+    const auto triangle = F::SetupTriangle(slope_triangle, 0);
+    assert(triangle);
+    R::PolygonDepthBias bias{true, false, 2.0, 0.0, 0.0, 0.0, 0.0};
+    const auto offset = R::PolygonDepthBiasOffset(*triangle, true, bias);
+    assert(offset && std::abs(*offset - 0.08) < 1e-12);
+    assert(R::PolygonDepthBiasOffset(*triangle, false, bias) == 0.0);
+    bias.clamp = 0.05;
+    const auto clamped = R::PolygonDepthBiasOffset(*triangle, true, bias);
+    assert(clamped && std::abs(*clamped - 0.05) < 1e-12);
+    bias.clamp = -1.0;
+    assert(!R::PolygonDepthBiasOffset(*triangle, true, bias));
+
+    const auto bits = [](float value) { return std::bit_cast<Word>(value); };
+    const T::PatchIdentity patch{};
+    std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {bits(-1.f), bits(-1.f), bits(0.2f), bits(1.f)}, {}},
+        R::VertexOutput{patch, {bits(1.f), bits(-1.f), bits(0.6f), bits(1.f)}, {}},
+        R::VertexOutput{patch, {bits(-1.f), bits(1.f), bits(0.2f), bits(1.f)}, {}},
+    };
+    const T::ReplayPrimitive primitive{patch, 0, 3, {0, 1, 2}, 0};
+    const std::array<Instruction, 4> fragment_code{{
+        {Op::VImm, 2, 0, 0, bits(0.f)},
+        {Op::VImm, 3, 0, 0, bits(1.f)},
+        {Op::Export, 0, 15, 1, 0x03020100u},
+        {Op::Halt},
+    }};
+    const R::FragmentStage fragment{fragment_code};
+    const std::array<F::Point, 1> samples{{{128, 128}}};
+    R::DrawRasterState raster{{4, 4, 1, 4, 4, 0}, {}, {0, 0, 8, 8}, samples, 1, 8, 8};
+    F::MergerState merger;
+    merger.depth_format = F::DepthFormat::Float32;
+    merger.depth_test = true;
+    merger.depth_compare = F::Compare::Greater;
+    std::vector<F::SampleState> frame(64);
+    for (auto& sample : frame)
+        sample.depth = bits(1.f);
+    frame[0].depth = bits(0.3f);
+    R::CpuDrawBackend backend;
+    raster.depth_bias = bias;
+    raster.depth_bias.clamp = 0.0;
+    const auto replay = R::ExecuteTriangleFragments(vertices, std::span{&primitive, 1}, fragment,
+                                                     raster, merger, frame, backend);
+    assert(replay.status == R::DrawStatus::Success && replay.passed == 1);
+}
+
 static void CheckStencilExportsAndDepthBounds() {
     constexpr Word half=0x3f000000u, quarter=0x3e800000u, three_quarters=0x3f400000u;
     // Verify all combinations of the MRTZ channels. A stencil export uses
@@ -2761,6 +2812,7 @@ int main() {
     CheckGwsPartitionLeases();
     CheckIndirectDrawArguments();
     CheckPointLineReplay();
+    CheckPolygonDepthBias();
     namespace Tex = Shader::Virtual::Texture;
     Tex::Block decoded{};
     // Red endpoint, green endpoint, and all four color selectors.

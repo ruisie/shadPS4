@@ -393,6 +393,19 @@ merger. If any sample could pass, the complete wave executes. This is a dead-wor
 inside the admitted late schedule; it does not enable PS4 EarlyZ modes or claim to model early
 shader-side effects.
 
+### Candidate Float32 polygon slope bias
+
+The virtual triangle path applies a bounded slope bias before late depth admission. For each
+post-clip triangle it computes `max(abs(dz/dx), abs(dz/dy))` in framebuffer pixels, multiplies
+by the face-selected `PA_SU_POLY_OFFSET` scale divided by 16, adds the clamp only when nonzero,
+and adds the result to linearly interpolated incoming depth. The clamp is symmetric. This path
+is admitted only for Float32 depth, depth testing enabled, fill triangles, no shader depth export
+or PositionZ read, no parallel polygon offset, and zero front/back constant offset. UNORM unit
+scaling, parallel offset, point/line/rectangle modes, and shader-visible biased depth remain on
+the native path. Invalid/nonfinite geometry or parameters reject virtual replay before merge.
+The scale conversion follows the existing native Vulkan setup; the symmetric clamp and timing
+are software candidates and still need CPU/Vulkan and PS4 game validation.
+
 For 2×, 4× and 8× depth writes, an attachment-only fullscreen draw reads the staging buffer
 with `SampleId`, tests always-pass and stores depth. The pass loads existing depth and discards
 unchanged samples. Validate backing usage, the writable depth view, the pipeline and descriptor

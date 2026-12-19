@@ -3830,6 +3830,27 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         fragment_lds_bytes,
         sprite_inputs,
         nullptr};
+    R::PolygonDepthBias replay_depth_bias{};
+    if (pc.NeedsBias()) {
+        // Float32 slope bias has a direct bounded software profile. Constant
+        // units depend on the guest depth representation, and shader depth
+        // exports/builtins observe ordering details not modeled here.
+        if (pc.enable_polygon_offset_para || !db.depth_enable ||
+            merge.depth_format != F::DepthFormat::Float32 || exports.depth ||
+            point_raster || line_raster || edge_flag_lines || rectangle_draw ||
+            regs.poly_offset.front_offset != 0.0f || regs.poly_offset.back_offset != 0.0f ||
+            !std::isfinite(regs.poly_offset.depth_bias) || regs.poly_offset.depth_bias < 0.0f ||
+            !std::isfinite(regs.poly_offset.front_scale) ||
+            !std::isfinite(regs.poly_offset.back_scale) ||
+            std::ranges::any_of(builtins, [](const auto& input) {
+                return input.kind == R::FragmentBuiltin::PositionZ;
+            }))
+            return false;
+        replay_depth_bias = {
+            bool(pc.enable_polygon_offset_front), bool(pc.enable_polygon_offset_back),
+            regs.poly_offset.front_scale / 16.0, regs.poly_offset.back_scale / 16.0,
+            0.0, 0.0, regs.poly_offset.depth_bias};
+    }
     if (fragment_synchronized) {
         const auto partition = ExperimentalGwsPartition();
         if (!partition || fragment_lds_bytes)
@@ -5542,7 +5563,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         edge_flag_lines,
         sample_iterations,
         vertex_kill_flag,
-        regs.line_control.Width()};
+        regs.line_control.Width(),
+        replay_depth_bias};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
