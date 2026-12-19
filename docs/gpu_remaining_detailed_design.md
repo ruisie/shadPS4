@@ -741,11 +741,15 @@ rejected before any destination register is changed.
 
 ### Virtual point-sprite interpolation
 
-For single-sample point-list replay, `SPI_INTERP_CONTROL_0` is decoded into
-the guest's zero/one/S/T/attribute selectors. The fragment compiler redirects
+For point-list replay, `SPI_INTERP_CONTROL_0` is decoded into the guest's
+zero/one/S/T/attribute selectors. Pixel-rate MSAA uses the pixel center for
+sprite coordinates while coverage still uses each configured sample position.
+Sample-rate shading is rejected because per-sample sprite coordinates have not
+been verified. The fragment compiler redirects
 only the original adjacent I/J interpolation pair to private S/T VGPRs,
 rejecting dynamic control flow or intervening vector writes that could change
 the pair. S and T are populated from the clipped pixel rectangle with the
 guest top-origin bit, while constant sprite components are materialized in the
-interpolation context. Multisample, geometry/tessellation, and point-size
-variants remain conservative fallback gates.
+interpolation context. The clamped point-size rectangle is shared with point
+coverage. Geometry/tessellation combinations remain gated by their existing
+stage and output-layout admission.

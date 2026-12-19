@@ -2189,7 +2189,7 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                                              : std::nullopt))
         return std::nullopt;
     if (stage.sprite &&
-        (raster.samples.size() != 1 ||
+        (raster.sample_rate ||
          !BindPointSpriteInputs(state, quads, wave, triangle, *stage.sprite, used)))
         return std::nullopt;
     return group;
