@@ -5125,6 +5125,89 @@ static unsigned TestLdsSourceTwo(Device& device,Vulkan::VirtualWaveReference& vm
     return checks;
 }
 
+static unsigned TestLdsConditionalExchange128(Device& device,
+                                              Vulkan::VirtualWaveReference& vm) {
+    constexpr Word budgets[] = {1, 2, 8};
+    const Mask extension = DataShareAtomicExtension(AtomicFunction::ConditionalExchange) |
+                           LdsAtomicWide128;
+    const Instruction code[] = {
+        {Op::LdsWideAccess, 8, 0, 8,
+         (1u << 16) | (2u << 17) | (1u << 19) |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << 20) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+    unsigned checks = 0;
+    {
+        WorkgroupState group(64, 16);
+        constexpr std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                               0x44444444u};
+        for (Word i = 0; i < initial.size(); ++i)
+            assert(group.InitializeLds(i * sizeof(Word), initial[i]));
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(31) | LaneBit(32);
+        wave.SetVector(0, 31, 0);
+        wave.SetVector(0, 32, 0);
+        constexpr std::array<Word, 4> lane31{0x80000031u, 0x00000031u, 0x80000033u,
+                                              0x00000033u};
+        constexpr std::array<Word, 4> lane32{0x80000032u, 0x80000042u, 0x00000032u,
+                                              0x80000043u};
+        for (Word i = 0; i < lane31.size(); ++i) {
+            wave.SetVector(8 + i, 31, lane31[i]);
+            wave.SetVector(8 + i, 32, lane32[i]);
+        }
+        checks += Compare(device, vm, 64, code, group, budgets, Status::Halted);
+        const std::array<Word, 4> after31{lane31[0], initial[1], lane31[2], initial[3]};
+        const std::array<Word, 4> final{lane32[0], lane32[1], lane31[2], lane32[3]};
+        for (Word i = 0; i < initial.size(); ++i) {
+            assert(wave.vgpr[8 + i][31] == initial[i]);
+            assert(wave.vgpr[8 + i][32] == after31[i]);
+            assert(group.LdsValue(i) == final[i]);
+        }
+    }
+    {
+        WorkgroupState group(64, 16);
+        constexpr std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                               0x44444444u};
+        for (Word i = 0; i < initial.size(); ++i)
+            assert(group.InitializeLds(i * sizeof(Word), initial[i]));
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(0) | LaneBit(32);
+        wave.SetVector(0, 0, 0);
+        wave.SetVector(0, 32, 4);
+        for (Word i = 0; i < 4; ++i) {
+            wave.SetVector(8 + i, 0, 0x80000010u + i);
+            wave.SetVector(8 + i, 32, 0x80000020u + i);
+        }
+        checks += Compare(device, vm, 64, code, group, budgets, Status::MemoryFault);
+        assert(wave.pc == 0);
+        for (Word i = 0; i < initial.size(); ++i) {
+            assert(group.LdsValue(i) == initial[i]);
+            assert(wave.vgpr[8 + i][0] == 0x80000010u + i);
+            assert(wave.vgpr[8 + i][32] == 0x80000020u + i);
+        }
+    }
+    {
+        WorkgroupState group(1, 16);
+        constexpr std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                               0x44444444u};
+        for (Word i = 0; i < initial.size(); ++i)
+            assert(group.InitializeLds(i * sizeof(Word), initial[i], i == 3 ? 7u : 15u));
+        auto& wave = group.Waves()[0];
+        wave.SetVector(0, 0, 0);
+        for (Word i = 0; i < 4; ++i) {
+            wave.SetVector(8 + i, 0, 0x80000030u + i);
+        }
+        checks += Compare(device, vm, 1, code, group, budgets, Status::UndefinedInput);
+        assert(wave.pc == 0);
+        for (Word i = 0; i < initial.size(); ++i) {
+            assert(group.LdsValue(i) == initial[i]);
+            assert(wave.vgpr[8 + i][0] == 0x80000030u + i);
+        }
+    }
+    return checks;
+}
+
 static unsigned TestGwsFenceRetirement(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Word groups = 3, count = 16, invocations = 64;
     constexpr Word gw = Gpu::GroupWords(invocations, 0);
@@ -9098,6 +9181,7 @@ int main(int argc, char** argv) {
     checks += TestPairedGdsTransactions(device, vm);
     checks += TestExtendedGdsTransfers(device, vm);
     checks += TestLdsSourceTwo(device, vm);
+    checks += TestLdsConditionalExchange128(device, vm);
     checks += TestGdsSourceTwo(device, vm);
     checks += TestPackedSourceTwo(device, vm);
     checks += TestGraphicsGdsOwnership(device, vm);
