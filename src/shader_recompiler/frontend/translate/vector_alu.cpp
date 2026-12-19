@@ -808,9 +808,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         using RoundMode = AmdGpu::FpRoundMode;
         const auto denorm_mode = runtime_info.props.fp_denorm_mode32;
         const auto round_mode = runtime_info.props.fp_round_mode32;
-        if ((round_mode == RoundMode::ToZero && !profile.support_fp32_round_to_zero) ||
-            round_mode == RoundMode::PlusInf || round_mode == RoundMode::MinInf ||
-            (denorm_mode == AmdGpu::FpDenormMode::InOutFlush &&
+        if ((denorm_mode == AmdGpu::FpDenormMode::InOutFlush &&
              !profile.support_fp32_denorm_flush) ||
             (denorm_mode == AmdGpu::FpDenormMode::InOutAllow &&
              !profile.support_fp32_denorm_preserve) ||
@@ -826,6 +824,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         const IR::U32 old_value{GetSrc(inst.dst[0])};
         const IR::U1 valid = ir.LogicalAnd(ir.LogicalNot(ir.FPIsNan(input)),
                                            ir.FPGreaterThanEqual(input, ir.Imm32(0.0f)));
+        // The value is sanitized before rounding and clamped afterwards, so
+        // directed rounding is represented by explicit ceil/floor operations
+        // rather than the host's ambient floating-point mode.
         const IR::F32 safe_input{ir.Select(valid, input, ir.Imm32(0.0f))};
         const IR::F32 rounded = [&] {
             switch (round_mode) {
