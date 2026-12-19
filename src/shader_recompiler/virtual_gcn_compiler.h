@@ -596,10 +596,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         Instruction op{};
         if (a.dpp && inst.encoding == Gcn::InstEncoding::VOPC) {
             const auto integer = Gcn::DecodeIntegerCompare32(inst.opcode);
+            const auto integer16 = Gcn::DecodeIntegerCompare16(inst.opcode);
             const auto floating = Gcn::DecodeFloatCompare(inst.opcode);
-            if ((!integer && (!floating || floating->wide || !fp32_mode || *fp32_mode > 15)) ||
+            if ((!integer && !integer16 &&
+                 (!floating || floating->wide || !fp32_mode || *fp32_mode > 15)) ||
                 !Gcn::ValidDppCompareOperands(inst, floating.has_value()) ||
                 !ValidDppControl(a.dpp->raw_control))
+                return bad();
+            if (integer16 && (a.op_sel.op_sel_hi || b.op_sel.op_sel_hi))
                 return bad();
             auto x = a, y = b;
             x.dpp.reset();
@@ -607,14 +611,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word modifiers = (TakeFloatSignModifier(y) << 2) | TakeFloatSignModifier(x);
             const Word selectors = DppCompareFlag | a.dpp->raw_control |
                                    (modifiers << DppCompareModifiersShift) |
-                                   (a.dpp->fetch_inactive ? DppCompareFetchInactive : 0u);
+                                   (a.dpp->fetch_inactive ? DppCompareFetchInactive : 0u) |
+                                   (integer16 ? DppCompare16Flag |
+                                        (a.op_sel.op_sel ? DppCompare16Src0High : 0u) |
+                                        (b.op_sel.op_sel ? DppCompare16Src1High : 0u)
+                                               : 0u);
             const auto control = integer
                 ? CompareControl(integer->predicate, integer->is_signed, integer->update_exec,
                                  OperandKind::Vector, OperandKind::Vector)
+                : integer16
+                    ? CompareControl(integer16->predicate, integer16->is_signed, false,
+                                     OperandKind::Vector, OperandKind::Vector)
                 : CompareControl(floating->predicate, false, floating->update_exec,
                                  OperandKind::Vector, OperandKind::Vector) |
                       (Mask{*fp32_mode} << 12);
-            result.code.push_back({integer ? Op::VectorCompare : Op::FloatCompare, 0, a.code,
+            result.code.push_back({(integer || integer16) ? Op::VectorCompare : Op::FloatCompare,
+                                   0, a.code,
                                    b.code, control | (Mask{selectors} << 32)});
             continue;
         }

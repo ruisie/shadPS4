@@ -36,6 +36,9 @@ constexpr Word DppCompareFlag = 1u << 9;
 constexpr Word DppCompareControlMask = 511u;
 constexpr Word DppCompareModifiersShift = 10u;
 constexpr Word DppCompareFetchInactive = 1u << 14;
+constexpr Word DppCompare16Flag = 1u << 15;
+constexpr Word DppCompare16Src0High = 1u << 16;
+constexpr Word DppCompare16Src1High = 1u << 17;
 constexpr Word Float16CompareFlag = 1u << 16;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
@@ -1147,6 +1150,10 @@ constexpr Word DppSource(Word ctrl,Word lane) {
     case 0x143:return lane>=32?31:Width;
     default:return Width;
     }
+}
+constexpr Word DppCompare16Input(Word value, bool high, bool sign_extend) {
+    const Word half = (value >> (high ? 16u : 0u)) & 0xffffu;
+    return sign_extend ? (half ^ 0x8000u) - 0x8000u : half;
 }
 inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lane = 0) {
     using F=ModifierFunction;
@@ -2283,6 +2290,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         const Word selectors = static_cast<Word>(i.imm >> 32);
         const bool dpp_compare = (i.op == Op::VectorCompare || fp_compare) &&
                                  (selectors & DppCompareFlag);
+        const bool dpp_compare16 = dpp_compare && (selectors & DppCompare16Flag);
         const bool sdwa_compare = selectors != 0 && i.op != Op::FloatAlu && !dpp_compare;
         const Word dpp_control = selectors & DppCompareControlMask;
         const Word compare_modifiers = dpp_compare
@@ -2291,7 +2299,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         const bool dpp_fetch_inactive = (selectors & DppCompareFetchInactive) != 0;
         const Word dpp_compare_selectors = DppCompareFlag | DppCompareControlMask |
                                            (15u << DppCompareModifiersShift) |
-                                           DppCompareFetchInactive;
+                                           DppCompareFetchInactive | DppCompare16Flag |
+                                           DppCompare16Src0High | DppCompare16Src1High;
         const Word fp_compare_controls =
             15u | (fp16_compare ? Float16CompareSrc0High | Float16CompareSrc1High : 0u);
         const bool invalid_selectors =
@@ -2302,10 +2311,14 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 (floating ? 65536u : 4096u) ||
             (i.op == Op::FloatAlu &&
              !Float32::ValidModifiers(static_cast<Float32::Function>(i.imm & 255u), selectors)) ||
-            (dpp_compare && (fp16_compare || i.dst != 0 || !ValidDppControl(dpp_control) ||
+            (dpp_compare && (fp16_compare || (dpp_compare16 && fp_compare) || i.dst != 0 ||
+                             !ValidDppControl(dpp_control) ||
                              ka != OperandKind::Vector || kb != OperandKind::Vector ||
                              (selectors & ~dpp_compare_selectors) != 0u ||
-                             compare_modifiers > (fp_compare ? 15u : 0u))) ||
+                             (dpp_compare16 ? compare_modifiers != 0u
+                                            : compare_modifiers > (fp_compare ? 15u : 0u)) ||
+                             (!dpp_compare16 &&
+                              (selectors & (DppCompare16Src0High | DppCompare16Src1High)) != 0u))) ||
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
             (floating ? static_cast<unsigned>(function) >
@@ -2484,9 +2497,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 if (!a)
                     return Status::UndefinedInput;
                 const Word lhs = sdwa_compare ? SdwaRead(*a, selectors & 7u, selectors & 64u) : *a;
-                const Word rhs =
+                Word rhs =
                     sdwa_compare ? SdwaRead(b, (selectors >> 3) & 7u, selectors & 128u) : b;
-                if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, lhs, rhs))
+                const Word compare_lhs = dpp_compare16
+                    ? DppCompare16Input(lhs, (selectors & DppCompare16Src0High) != 0,
+                                        (i.imm & 8u) != 0)
+                    : lhs;
+                if (dpp_compare16)
+                    rhs = DppCompare16Input(rhs, (selectors & DppCompare16Src1High) != 0,
+                                            (i.imm & 8u) != 0);
+                if (EvalCompare(i.imm & 7u, (i.imm & 8u) != 0, compare_lhs, rhs))
                     predicate |= LaneBit(lane);
             } else {
                 const auto result =
