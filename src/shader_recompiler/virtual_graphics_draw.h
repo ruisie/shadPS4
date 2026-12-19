@@ -4534,6 +4534,8 @@ struct GeometryStage {
     bool read_viewport_index{};
     bool read_render_target_index{};
     bool read_gs_cut_flag{};
+    bool read_edge_flag{};
+    bool input_edge_flag{};
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -4588,6 +4590,13 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     if ((gs.input_special_components & ~0xfffu) ||
         (gs.output_special_components & ~0xfffu))
         return fail(DrawStatus::InvalidInput);
+    if ((gs.input_edge_flag &&
+         (!(gs.input_special_targets & Virtual::GeometrySpecialMisc) ||
+          !(gs.input_special_components & 2u))) ||
+        (gs.read_edge_flag &&
+         (!(gs.output_special_targets & Virtual::GeometrySpecialMisc) ||
+          !(gs.output_special_components & 2u))))
+        return fail(DrawStatus::UnsupportedStage);
     const Word inputs = 4 * (1 + std::popcount(gs.input_targets) +
                              std::popcount(gs.input_special_targets));
     const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets) +
@@ -4701,9 +4710,10 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             if (gs.read_gs_cut_flag)
                                 return false;
                             if (!gs.read_point_size && !gs.read_viewport_index &&
-                                !gs.read_render_target_index)
+                                !gs.read_render_target_index && !gs.input_edge_flag)
                                 return false;
                             const Word required = (gs.read_point_size ? 1u : 0u) |
+                                                  (gs.input_edge_flag ? 2u : 0u) |
                                                   (gs.read_render_target_index ? 4u : 0u) |
                                                   (gs.read_viewport_index ? 8u : 0u);
                             if ((component_mask & required) != required)
@@ -4715,7 +4725,13 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             } else {
                                 storage.push_back(0);
                             }
-                            storage.push_back(0);
+                            if (gs.input_edge_flag) {
+                                if (!vertex.has_edge_flag)
+                                    return false;
+                                storage.push_back(vertex.edge_flag ? 0x3f800000u : 0u);
+                            } else {
+                                storage.push_back(0);
+                            }
                             if (gs.read_render_target_index) {
                                 if (!vertex.has_render_target_index)
                                     return false;
@@ -4896,6 +4912,15 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                         } else if (target_id == 13) {
                             if (gs.read_gs_cut_flag)
                                 cut = cut || target.values[1] != 0;
+                            if (gs.read_edge_flag) {
+                                if (target.values[1] != 0 &&
+                                    target.values[1] != 0x3f800000u) {
+                                    invalid_output = true;
+                                } else {
+                                    vertex.edge_flag = target.values[1] != 0;
+                                    vertex.has_edge_flag = true;
+                                }
+                            }
                             if (gs.read_point_size) {
                                 vertex.point_size = target.values[0];
                                 vertex.has_point_size = true;
@@ -4983,6 +5008,9 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
                                        const Fragment::MergerState& merger,
                                        std::span<Fragment::SampleState> framebuffer,
                                        Backend& backend, bool strict, DrawLimits limits = {}) {
+    if (raster.vertex_kill ||
+        (raster.edge_flag_lines && (gs.synchronized || fs.synchronized)))
+        return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
     if (!strict && (gs.synchronized || fs.synchronized) &&
@@ -4991,7 +5019,19 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
     const auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
     if (geometry.status != DrawStatus::Success)
         return {geometry.status};
-    const auto result = ExecuteTriangleFragments(geometry.vertices, geometry.primitives, fs, raster, merger,
+    std::vector<Tessellation::ReplayPrimitive> replay_primitives;
+    auto replay = std::span<const Tessellation::ReplayPrimitive>{geometry.primitives};
+    if (raster.edge_flag_lines) {
+        VertexStage edge_reader{};
+        edge_reader.read_edge_flag = gs.read_edge_flag;
+        auto prepared = PrepareReplayPrimitives(geometry.vertices, replay, edge_reader, fs,
+                                                raster, limits);
+        if (prepared.status != DrawStatus::Success)
+            return {prepared.status};
+        replay_primitives = std::move(prepared.primitives);
+        replay = replay_primitives;
+    }
+    const auto result = ExecuteTriangleFragments(geometry.vertices, replay, fs, raster, merger,
                                                  framebuffer, backend, limits);
     if (result.status == DrawStatus::Success)
         transaction.Commit();
@@ -5005,6 +5045,8 @@ DrawResult ExecuteVertexGeometryDraw(const TriangleDrawPlan& plan, const VertexS
                                      const Fragment::MergerState& merger,
                                      std::span<Fragment::SampleState> framebuffer, Backend& backend,
                                      DrawLimits limits = {}) {
+    if (raster.edge_flag_lines && (vs.synchronized || gs.synchronized || fs.synchronized))
+        return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
     if ((vs.synchronized || gs.synchronized || fs.synchronized) &&
@@ -5050,7 +5092,7 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
             return {evaluated.status};
         auto vertices = std::span<const VertexOutput>{evaluated.outputs};
         auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
-        if (gs && (raster.vertex_kill || raster.edge_flag_lines))
+        if (gs && raster.vertex_kill)
             return {DrawStatus::UnsupportedStage};
         const bool prepared_primitives = !gs && (raster.vertex_kill || raster.edge_flag_lines);
         std::vector<Tessellation::ReplayPrimitive> replay_primitives;
@@ -5070,6 +5112,16 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                 return {geometry.status};
             vertices = geometry.vertices;
             primitives = geometry.primitives;
+            if (raster.edge_flag_lines) {
+                VertexStage edge_reader{};
+                edge_reader.read_edge_flag = gs->read_edge_flag;
+                auto replay = PrepareReplayPrimitives(vertices, primitives, edge_reader, fs,
+                                                     raster, geometry_limits);
+                if (replay.status != DrawStatus::Success)
+                    return {replay.status};
+                replay_primitives = std::move(replay.primitives);
+                primitives = replay_primitives;
+            }
         }
         const auto draw = CollectTriangleFragments(vertices, primitives, fs, raster, merger,
                                                    framebuffer.size(), backend, events, quad_count,

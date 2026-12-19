@@ -2408,13 +2408,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         geometry && gs_output_type == AmdGpu::GsOutputPrimitiveType::PointList;
     const bool geometry_line_output =
         geometry && gs_output_type == AmdGpu::GsOutputPrimitiveType::LineStrip;
+    const bool geometry_triangle_output =
+        geometry && gs_output_type == AmdGpu::GsOutputPrimitiveType::TriangleStrip;
     const bool triangle_input = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::TriangleFan;
     const bool line_input = regs.primitive_type == AmdGpu::PrimitiveType::LineList ||
                             regs.primitive_type == AmdGpu::PrimitiveType::LineStrip;
     const bool vertex_kill_topology = point_draw || line_input || triangle_input;
-    const bool edge_flag_lines = !tessellated && !geometry && triangle_input &&
+    const bool edge_flag_lines = !tessellated && (geometry ? geometry_triangle_output
+                                                            : triangle_input) &&
                                  pc.PolyMode() == AmdGpu::PolygonMode::Line;
     const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated && !geometry &&
                                   vertex_kill_topology;
@@ -2434,6 +2437,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool edge_flag_fill_ignored = out.use_vtx_edge_flag && !geometry &&
                                         pc.PolyMode() == AmdGpu::PolygonMode::Fill;
     const bool unsupported_misc =
+        (out.use_vtx_edge_flag && out.use_vtx_gs_cut_flag) ||
         (!out.vs_out_misc_enable &&
          (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
         (out.vs_out_misc_enable &&
@@ -3200,6 +3204,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     bool geometry_input_point_size = false;
     bool geometry_input_viewport_index = false;
     bool geometry_input_render_target_index = false;
+    bool geometry_input_edge_flag = false;
     u32 geometry_output_corners = 3;
     constexpr u32 gs_input_slot = 120, gs_output_slot = 124;
     if (geometry) {
@@ -3261,6 +3266,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         // selector both address this canonical vector order.
         const u32 misc_components =
             (point_size_enabled ? 1u : 0u) |
+            (out.use_vtx_edge_flag ? 2u : 0u) |
             (out.use_vtx_render_target_idx ? 4u : 0u) |
             (viewport_indexed ? 8u : 0u);
         const u32 special_components = (out.vs_out_misc_enable ? misc_components : 0u);
@@ -3287,12 +3293,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 4u);
         geometry_input_viewport_index =
             (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 8u);
+        geometry_input_edge_flag =
+            (gs_input_special_targets & V::GeometrySpecialMisc) && (special_components & 2u);
         if (out.vs_out_misc_enable &&
-            (point_size_enabled || viewport_indexed || out.use_vtx_render_target_idx ||
-             out.use_vtx_gs_cut_flag))
+            (point_size_enabled || out.use_vtx_edge_flag || viewport_indexed ||
+             out.use_vtx_render_target_idx || out.use_vtx_gs_cut_flag))
             gs_output_special_targets |= V::GeometrySpecialMisc;
         if (gs_output_special_targets & V::GeometrySpecialMisc) {
             gs_output_special_components |= point_size_enabled ? 1u : 0u;
+            gs_output_special_components |= out.use_vtx_edge_flag ? 2u : 0u;
             gs_output_special_components |= out.use_vtx_gs_cut_flag ? 2u : 0u;
             gs_output_special_components |= out.use_vtx_render_target_idx ? 4u : 0u;
             gs_output_special_components |= viewport_indexed ? 8u : 0u;
@@ -3909,7 +3918,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                         : out.use_vtx_render_target_idx),
                           regs.vs_output_control.clip_distance_enable,
                           regs.vs_output_control.cull_distance_enable,
-                          edge_flag_lines && out.use_vtx_edge_flag,
+                          out.use_vtx_edge_flag &&
+                              (geometry ? geometry_input_edge_flag : edge_flag_lines),
                           vertex_kill_flag};
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
@@ -4824,7 +4834,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           point_size_enabled,
                           viewport_indexed,
                           out.use_vtx_render_target_idx,
-                          out.use_vtx_gs_cut_flag};
+                          out.use_vtx_gs_cut_flag,
+                          edge_flag_lines && out.use_vtx_edge_flag,
+                          geometry_input_edge_flag};
         if (geometry_synchronized) {
             // Geometry uses the same primitive grouping for GWS scheduling
             // and the draw-wide VMEM ownership trace.
