@@ -5734,6 +5734,7 @@ struct TessellationStage {
     bool read_viewport_index{};
     bool read_render_target_index{};
     bool read_edge_flag{};
+    bool read_vertex_kill_flag{};
     GraphicsOutputLayout output_layout = GraphicsOutputLayout::AllEnabled();
 };
 
@@ -5856,6 +5857,14 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
                 output.edge_flag = *edge_flag;
                 output.has_edge_flag = true;
             }
+            if (tes.read_vertex_kill_flag) {
+                const auto killed = ReadVertexKillFlag(result->groups[w], wave.count, lane, lds,
+                                                       tes.output_layout);
+                if (!killed)
+                    return fail(DrawStatus::ShaderFailed);
+                output.vertex_killed = *killed;
+                output.has_vertex_kill_flag = true;
+            }
             for (Word target : tes.parameters) {
                 const auto parameter = ReadTarget(result->groups[w], wave.count, lane, target, lds);
                 if (!parameter)
@@ -5885,9 +5894,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (!tes.output_layout.Valid() || !plan ||
         tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
-    if ((!geometry && raster.vertex_kill) ||
-        ((raster.vertex_kill || raster.PolygonModeReplay()) &&
-         (tes.synchronized || fs.synchronized || (geometry && geometry->synchronized))))
+    if ((raster.vertex_kill || raster.PolygonModeReplay()) &&
+        (tes.synchronized || fs.synchronized || (geometry && geometry->synchronized)))
         return {DrawStatus::UnsupportedStage};
 
     CertifiedDrawTransaction transaction;
@@ -6051,6 +6059,14 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                     out.edge_flag = *edge_flag;
                     out.has_edge_flag = true;
                 }
+                if (tes.read_vertex_kill_flag) {
+                    const auto killed = ReadVertexKillFlag((*packed)[g], lanes, lane, lds_words,
+                                                           tes.output_layout);
+                    if (!killed)
+                        return {DrawStatus::ShaderFailed};
+                    out.vertex_killed = *killed;
+                    out.has_vertex_kill_flag = true;
+                }
                 for (Word target : tes.parameters) {
                     const auto p = ReadTarget((*packed)[g], lanes, lane, target, lds_words);
                     if (!p)
@@ -6068,9 +6084,10 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     if (geometry) {
         result = ExecuteGeometryTriangleDraw(outputs, plan.primitives, *geometry, fs, raster,
                                             merger, framebuffer, backend, false, limits);
-    } else if (raster.PolygonModeReplay()) {
+    } else if (raster.vertex_kill || raster.PolygonModeReplay()) {
         VertexStage edge_reader{};
         edge_reader.read_edge_flag = tes.read_edge_flag;
+        edge_reader.read_vertex_kill_flag = tes.read_vertex_kill_flag;
         auto prepared = PrepareReplayPrimitives(outputs, plan.primitives, edge_reader, fs,
                                                 raster, limits);
         if (prepared.status != DrawStatus::Success)
@@ -6757,7 +6774,7 @@ DrawResult ExecutePatchTriangleDraw(
     bool read_point_size = false, bool read_viewport_index = false,
     bool read_render_target_index = false,
     GraphicsOutputLayout tes_output_layout = GraphicsOutputLayout::AllEnabled(),
-    bool read_edge_flag = false) {
+    bool read_edge_flag = false, bool read_vertex_kill_flag = false) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
@@ -6929,6 +6946,7 @@ DrawResult ExecutePatchTriangleDraw(
                                   read_viewport_index,
                                   read_render_target_index,
                                   read_edge_flag,
+                                  read_vertex_kill_flag,
                                   tes_output_layout};
     const auto result = ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
                                                       backend, false, limits, geometry);

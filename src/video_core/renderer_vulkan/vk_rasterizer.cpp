@@ -2490,8 +2490,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
          supported_polygon_mode(pc.polygon_mode_back));
     const bool edge_flag_lines = polygon_triangle_topology &&
                                  (polygon_line_front || polygon_line_back);
-    const bool vertex_kill_flag = out.use_vtx_kill_flag && !tessellated &&
-                                  (geometry ? geometry_kill_topology : vertex_kill_topology);
+    // The experimental final-stage replay can also cull triangle primitives
+    // from TES MISC.z. Keep tessellation+GS out: there the final vertex-kill
+    // export belongs to GS and uses the geometry stream's own primitive cuts.
+    const bool vertex_kill_flag = out.use_vtx_kill_flag &&
+        (tess_triangle_output ||
+         (!tessellated && (geometry ? geometry_kill_topology : vertex_kill_topology)));
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
@@ -4075,7 +4079,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           regs.vs_output_control.cull_distance_enable,
                           !tessellated && out.use_vtx_edge_flag &&
                               (geometry ? geometry_input_edge_flag : edge_flag_lines),
-                          vertex_kill_flag && !geometry};
+                          vertex_kill_flag && !geometry && !tessellated};
     vertex.output_layout = geometry ? pre_raster_output_layout : final_output_layout;
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
@@ -5860,7 +5864,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           final_output_layout,
                                           out.use_vtx_edge_flag &&
                                               (geometry ? geometry_input_edge_flag
-                                                        : edge_flag_lines))
+                                                        : edge_flag_lines),
+                                          vertex_kill_flag && tessellated && !geometry)
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,
