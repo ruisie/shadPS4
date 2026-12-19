@@ -2202,8 +2202,11 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                               : std::nullopt))
         return std::nullopt;
     if (stage.sprite &&
-        (raster.sample_rate ||
-         !BindPointSpriteInputs(state, quads, wave, triangle, *stage.sprite, used)))
+        !BindPointSpriteInputs(state, quads, wave, triangle, *stage.sprite, used,
+                               raster.samples, raster.per_lane_samples,
+                               raster.SampleIterations() > 1
+                                   ? std::optional<Word>{wave.context.sample_group}
+                                   : std::nullopt))
         return std::nullopt;
     return group;
 }

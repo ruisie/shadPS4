@@ -764,8 +764,9 @@ rejected before any destination register is changed.
 For point-list replay, `SPI_INTERP_CONTROL_0` is decoded into the guest's
 zero/one/S/T/attribute selectors. Pixel-rate MSAA uses the pixel center for
 sprite coordinates while coverage still uses each configured sample position.
-Sample-rate shading is rejected because per-sample sprite coordinates have not
-been verified. The fragment compiler redirects
+Sample-rate shading uses the selected sample group's first configured position
+for sprite coordinates; this candidate mapping has not been verified on PS4.
+The fragment compiler redirects
 only the original adjacent I/J interpolation pair to private S/T VGPRs,
 rejecting dynamic control flow or intervening vector writes that could change
 the pair. S and T are populated from the clipped pixel rectangle with the

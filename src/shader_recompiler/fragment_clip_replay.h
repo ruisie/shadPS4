@@ -997,10 +997,16 @@ inline bool BindPointSpriteInputs(Virtual::WaveState& state,
                                   std::span<const Fragment::QuadRecord> quads,
                                   const Fragment::FragmentWave& wave,
                                   const ClippedTriangle& triangle, PointSpriteInputs inputs,
-                                  std::array<bool, Virtual::VectorRegisters>& used) {
+                                  std::array<bool, Virtual::VectorRegisters>& used,
+                                  std::span<const Fragment::Point> samples = {},
+                                  std::span<const Fragment::Point> per_lane_samples = {},
+                                  std::optional<Word> active_sample = std::nullopt) {
     namespace F = Fragment;
     if (!triangle.point || !triangle.rectangle || inputs.s == inputs.t ||
-        inputs.s >= used.size() || inputs.t >= used.size() || used[inputs.s] || used[inputs.t])
+        inputs.s >= used.size() || inputs.t >= used.size() || used[inputs.s] || used[inputs.t] ||
+        (active_sample && (*active_sample >= samples.size() || samples.empty() ||
+                           (!per_lane_samples.empty() &&
+                            per_lane_samples.size() != 4 * samples.size()))))
         return false;
 
     const auto& bounds = *triangle.rectangle;
@@ -1013,8 +1019,13 @@ inline bool BindPointSpriteInputs(Virtual::WaveState& state,
     for (Word q = 0; q < wave.quad_count; ++q) {
         for (Word lane = 0; lane < 4; ++lane) {
             const auto& pixel = quads[wave.first_quad + q].lanes[lane];
-            const auto x = std::int64_t{pixel.x} * F::Subpixel + F::Subpixel / 2;
-            const auto y = std::int64_t{pixel.y} * F::Subpixel + F::Subpixel / 2;
+            auto offset = F::Point{F::Subpixel / 2, F::Subpixel / 2};
+            if (active_sample) {
+                const auto lane_samples = F::SamplePositionsForLane(samples, per_lane_samples, lane);
+                offset = lane_samples[*active_sample];
+            }
+            const auto x = std::int64_t{pixel.x} * F::Subpixel + offset.x;
+            const auto y = std::int64_t{pixel.y} * F::Subpixel + offset.y;
             const auto sx = double(x - bounds.min.x) / double(width);
             const auto ty = double(inputs.top_is_one ? bounds.max.y - y : y - bounds.min.y) /
                             double(height);
