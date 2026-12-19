@@ -99,9 +99,9 @@ struct LineStipple {
 };
 
 // GFX7 register fields define the pattern, repeat count and bit order. The
-// phase/reset controls have device state beyond the current primitive, so the
-// virtual rasterizer admits the local phase-zero candidate only when those
-// controls select the simple mode.
+// phase/reset controls have device state beyond the current primitive. The
+// virtual rasterizer admits the local phase-zero model only for the public
+// EACH_PRIMITIVE auto-reset value.
 constexpr std::optional<LineStipple> DecodeLineStipple(std::uint32_t pa_sc_line_stipple,
                                                        std::uint32_t pa_su_line_stipple_cntl) {
     if (SolidLineStipple(pa_sc_line_stipple, pa_su_line_stipple_cntl))
@@ -111,10 +111,10 @@ constexpr std::optional<LineStipple> DecodeLineStipple(std::uint32_t pa_sc_line_
     constexpr std::uint32_t pattern_mask = 0xffffu;
     constexpr std::uint32_t repeat_mask = 0xffu << 16;
     constexpr std::uint32_t order_mask = 1u << 28;
-    constexpr std::uint32_t auto_reset_mask = 3u << 29;
+    const std::uint32_t auto_reset = (pa_sc_line_stipple >> 29) & 3u;
     if ((pa_sc_line_stipple & reserved_mask) ||
         (pa_su_line_stipple_cntl & ~control_mask) ||
-        (pa_su_line_stipple_cntl != 0) || (pa_sc_line_stipple & auto_reset_mask))
+        (pa_su_line_stipple_cntl != 0) || auto_reset != 1u)
         return std::nullopt;
     const auto pattern = static_cast<std::uint16_t>(pa_sc_line_stipple & pattern_mask);
     const auto repeat_count = (pa_sc_line_stipple & repeat_mask) >> 16;

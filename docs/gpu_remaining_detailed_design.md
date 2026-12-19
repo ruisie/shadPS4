@@ -568,9 +568,10 @@ eighth-pixel units, line width uses the `PA_SU_LINE_CNTL` eighth-pixel value up 
 subpixel point and line endpoints. The implemented stipple candidate decodes the GFX7 16-bit
 pattern, repeat count and bit-order fields. A line sample uses its directed major-axis pixel step,
 with the clipped segment start as phase zero; all-zero and all-one patterns naturally produce no
-coverage and solid coverage. Fractional accumulation, nonzero line reset or automatic reset,
-diamond adjustment and full-length expansion remain rejected because their phase/state behavior is
-not modeled. Wide-line coverage expands the existing line-diamond interval by half the decoded
+coverage and solid coverage. `AUTO_RESET_CNTL=EACH_PRIMITIVE` is the only admitted phase mode;
+`NEVER`, `EACH_PACKET` and the reserved value remain rejected. Fractional accumulation, nonzero
+PA_SU reset, diamond adjustment and full-length expansion also remain rejected because their
+phase/state behavior is not modeled. Wide-line coverage expands the existing line-diamond interval by half the decoded
 width; endpoint and MSAA tie rules remain candidate behavior. Shader point size is clamped to the
 decoded range before coverage and sprite
 coordinates are built. Point-sprite components use the selected S/T/constant mapping and the
