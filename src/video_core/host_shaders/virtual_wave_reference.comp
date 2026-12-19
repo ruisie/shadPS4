@@ -6708,17 +6708,36 @@ uint step_wave(uint w) {
         break;
     }
     case FLOAT64_COMPARE: {
+        uint selectors=imm.y;
         bool av=(imm.x&32u)!=0u,bv=(imm.x&64u)!=0u;
-        if(!vector_mask_token_valid(dst)||imm.y!=0u||imm.x>=2048u||
-           !wide_valid(a,av)||!wide_valid(b,bv)) return INVALID;
+        bool dpp=(selectors&DPP_COMPARE)!=0u;
+        uint dpp_control=selectors&DPP_COMPARE_CONTROL_MASK;
+        bool fetch_inactive=(selectors&DPP_COMPARE_FETCH_INACTIVE)!=0u;
+        uint valid_dpp_selectors=DPP_COMPARE|DPP_COMPARE_CONTROL_MASK|DPP_COMPARE_FETCH_INACTIVE;
+        if(!vector_mask_token_valid(dst)||imm.x>=2048u||!wide_valid(a,av)||!wide_valid(b,bv)||
+           (dpp?((selectors&~valid_dpp_selectors)!=0u||dst!=0u||!av||!bv||
+                 !valid_dpp(dpp_control)):selectors!=0u)) return INVALID;
         if(!empty_mask(exec_mask)) {
-            if(!wide_defined(base,a,av,exec_mask)) return UNDEFINED_INPUT;
+            if(!dpp&&!wide_defined(base,a,av,exec_mask)) return UNDEFINED_INPUT;
             if(!wide_defined(base,b,bv,exec_mask)) return UNDEFINED_INPUT;
         }
         uvec2 predicate=uvec2(0u);
         for(uint lane=0u;lane<64u;++lane) {
             if(!lane_set(exec_mask,lane))continue;
-            uvec2 lhs=wide_read(base,a,av,lane);
+            uvec2 lhs=uvec2(0u);
+            if(!dpp) {
+                lhs=wide_read(base,a,av,lane);
+            } else {
+                uint source=dpp_source(dpp_control,lane);
+                bool source_available=source<64u&&lane_set(valid,source)&&
+                    (fetch_inactive||lane_set(exec_mask,source));
+                if(source_available) {
+                    uvec2 source_mask=source<32u?uvec2(1u<<source,0u):
+                                                   uvec2(0u,1u<<(source-32u));
+                    if(!wide_defined(base,a,av,source_mask))return UNDEFINED_INPUT;
+                    lhs=wide_read(base,a,av,source);
+                }
+            }
             uvec2 rhs=wide_read(base,b,bv,lane);
             if((imm.x&fp64_relation(lhs,rhs,imm.x>>7u))!=0u)
                 predicate[lane>>5u]|=1u<<(lane&31u);

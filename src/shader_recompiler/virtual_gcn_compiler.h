@@ -614,9 +614,11 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                                           inst.opcode == Opcode::V_CMPX_CLASS_F64;
             const bool valid_float_compare = floating && !floating->wide && fp32_mode &&
                                              *fp32_mode <= 15;
+            const bool valid_wide_float_compare = floating && floating->wide && fp64_mode &&
+                                                  *fp64_mode <= 15;
             const bool valid_half_compare = half_predicate && fp64_mode && *fp64_mode <= 15;
             if ((!integer && !integer16 && !valid_float_compare && !valid_half_compare &&
-                 !float_class) ||
+                 !valid_wide_float_compare && !float_class) ||
                 !Gcn::ValidDppCompareOperands(inst,
                                               floating.has_value() || half_predicate.has_value()) ||
                 !ValidDppControl(a.dpp->raw_control))
@@ -653,6 +655,23 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                     result.code.push_back({Op::FloatClass, 0, lhs->value, rhs->value,
                                            Mask{control} | (Mask{selectors} << 32)});
                 }
+                continue;
+            }
+            if (valid_wide_float_compare) {
+                auto x = a, y = b;
+                x.dpp.reset();
+                y.dpp.reset();
+                const auto lhs = EncodeWideOperand(x), rhs = EncodeWideOperand(y);
+                if (!lhs || !rhs || !lhs->vector || !rhs->vector)
+                    return bad();
+                const Word selectors = DppCompareFlag | a.dpp->raw_control |
+                    (a.dpp->fetch_inactive ? DppCompareFetchInactive : 0u);
+                const Word predicate = floating->predicate |
+                                       (floating->update_exec ? 16u : 0u);
+                const Word control = predicate | (Word{lhs->vector} << 5) |
+                                     (Word{rhs->vector} << 6) | (Word{*fp64_mode} << 7);
+                result.code.push_back({Op::Float64Compare, 0, lhs->token, rhs->token,
+                                       Mask{control} | (Mask{selectors} << 32)});
                 continue;
             }
             if ((integer16 || half_predicate) &&

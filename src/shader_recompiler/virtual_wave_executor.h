@@ -3019,27 +3019,53 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         return next();
     }
     case Op::Float64Compare: {
-        const bool av = (i.imm & 32u) != 0, bv = (i.imm & 64u) != 0;
+        const Word control = Word(i.imm), selectors = Word(i.imm >> 32);
+        const bool av = (control & 32u) != 0, bv = (control & 64u) != 0;
+        const bool dpp = (selectors & DppCompareFlag) != 0;
+        const Word dpp_control = selectors & DppCompareControlMask;
+        const bool fetch_inactive = (selectors & DppCompareFetchInactive) != 0;
+        constexpr Word valid_dpp_selectors = DppCompareFlag | DppCompareControlMask |
+                                             DppCompareFetchInactive;
         const auto valid_pair=[](Word token,bool vector){return WideOperandValid(token,vector);};
-        if (!VectorMaskTokenValid(i.dst) || i.imm >= 2048u || !valid_pair(i.a, av) || !valid_pair(i.b, bv))
+        if (!VectorMaskTokenValid(i.dst) || control >= 2048u || !valid_pair(i.a, av) ||
+            !valid_pair(i.b, bv) ||
+            (dpp ? ((selectors & ~valid_dpp_selectors) != 0u || i.dst != 0u ||
+                    !ValidDppControl(dpp_control) || !av || !bv)
+                 : selectors != 0u))
             return Status::InvalidProgram;
         const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
-        if (active && (!defined(i.a, av) || !defined(i.b, bv)))
+        if (active && ((!dpp && !defined(i.a, av)) || !defined(i.b, bv)))
             return Status::UndefinedInput;
         const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         Mask predicate = 0;
-        for (Word lane = 0; lane < Width; ++lane)
-            if ((active & LaneBit(lane)) &&
-                (i.imm & Float64Relation(read(i.a,av,lane),read(i.b,bv,lane),
-                                         static_cast<Word>(i.imm >> 7))))
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(active & LaneBit(lane)))
+                continue;
+            Mask lhs = 0;
+            if (!dpp)
+                lhs = read(i.a, av, lane);
+            if (dpp) {
+                const Word source = DppSource(dpp_control, lane);
+                const bool source_available = source < Width && (s.valid & LaneBit(source)) &&
+                    (fetch_inactive || (active & LaneBit(source)));
+                if (!source_available) {
+                    lhs = 0;
+                } else {
+                    if (!WideOperandDefined(s, i.a, av, LaneBit(source)))
+                        return Status::UndefinedInput;
+                    lhs = read(i.a, av, source);
+                }
+            }
+            if ((control & Float64Relation(lhs, read(i.b, bv, lane), (control >> 7) & 15u)) != 0)
                 predicate |= LaneBit(lane);
+        }
         if (i.dst) {
             s.SetScalar(i.dst - 1, Word(predicate));
             s.SetScalar(i.dst, Word(predicate >> 32));
         } else {
             s.vcc = predicate; s.vcc_defined = 3;
         }
-        if (i.imm & 16u)
+        if (control & 16u)
             s.exec = predicate;
         return next();
     }
