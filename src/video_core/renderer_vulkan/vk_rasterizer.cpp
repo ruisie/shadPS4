@@ -13,6 +13,7 @@
 #include "core/memory/kernel.h"
 #include "shader_recompiler/fragment_eqaa.h"
 #include "shader_recompiler/frontend/decode.h"
+#include "shader_recompiler/graphics_output_layout.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/virtual_compute_inputs.h"
@@ -2374,6 +2375,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto& pc = regs.polygon_control;
     const auto& cc = regs.clipper_control;
     const auto& out = regs.vs_output_control;
+    // These are separate stage ABIs even when this register block supplies
+    // the same packed enable bits to both stages.
+    const auto pre_raster_output_layout = Shader::GraphicsOutputLayout::Create(
+        out.vs_out_misc_enable, out.vs_out_ccdist0_enable, out.vs_out_ccdist1_enable);
+    const auto final_output_layout = Shader::GraphicsOutputLayout::Create(
+        out.vs_out_misc_enable, out.vs_out_ccdist0_enable, out.vs_out_ccdist1_enable);
     const u32 user_clip_mask = cc.user_clip_plane_enable;
     const auto& db = regs.depth_control;
     const auto& ds = regs.depth_shader_control;
@@ -3332,11 +3339,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             (out.use_vtx_render_target_idx ? 4u : 0u) |
             (viewport_indexed ? 8u : 0u);
         const u32 special_components = (out.vs_out_misc_enable ? misc_components : 0u);
-        if (special_components)
+        if (out.vs_out_misc_enable)
             gs_input_special_targets |= V::GeometrySpecialMisc;
-        if (distance_mask & 0x0fu)
+        if (out.vs_out_ccdist0_enable)
             gs_input_special_targets |= V::GeometrySpecialClipCull0;
-        if (distance_mask & 0xf0u)
+        if (out.vs_out_ccdist1_enable)
             gs_input_special_targets |= V::GeometrySpecialClipCull1;
         gs_input_special_components = special_components |
                                       ((distance_mask & 0x0fu) << 4) |
@@ -3376,19 +3383,46 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             gs_output_special_targets |= V::GeometrySpecialClipCull1;
         gs_output_special_components |= (distance_mask & 0x0fu) << 4;
         gs_output_special_components |= ((distance_mask >> 4) & 0x0fu) << 8;
-        const auto validate_special = [&](u32 target, u32 bit, u32 required) {
+        const auto validate_special = [&](Shader::GraphicsOutputVector vector, u32 bit,
+                                          u32 required) {
             const bool expected = (gs_output_special_targets & bit) != 0;
-            const bool present = written[target] != 0;
-            return expected == present && (!expected || (written[target] & required) == required);
+            const auto target = final_output_layout.RawTarget(vector);
+            const bool present = target && written[*target] != 0;
+            return expected == present &&
+                   (!expected || (written[*target] & required) == required);
         };
-        if (!validate_special(13, V::GeometrySpecialMisc,
+        if (!validate_special(Shader::GraphicsOutputVector::Misc, V::GeometrySpecialMisc,
                               gs_output_special_components & 0xfu) ||
-            !validate_special(14, V::GeometrySpecialClipCull0,
+            !validate_special(Shader::GraphicsOutputVector::ClipCull0,
+                              V::GeometrySpecialClipCull0,
                               (gs_output_special_components >> 4) & 0xfu) ||
-            !validate_special(15, V::GeometrySpecialClipCull1,
+            !validate_special(Shader::GraphicsOutputVector::ClipCull1,
+                              V::GeometrySpecialClipCull1,
                               (gs_output_special_components >> 8) & 0xfu))
             return false;
-        gs_output_special_components = written[13] | (written[14] << 4) | (written[15] << 8);
+        for (const auto vector : {Shader::GraphicsOutputVector::Misc,
+                                  Shader::GraphicsOutputVector::ClipCull0,
+                                  Shader::GraphicsOutputVector::ClipCull1}) {
+            const auto target = final_output_layout.RawTarget(vector);
+            const u32 bit = vector == Shader::GraphicsOutputVector::Misc
+                                ? V::GeometrySpecialMisc
+                            : vector == Shader::GraphicsOutputVector::ClipCull0
+                                ? V::GeometrySpecialClipCull0
+                                : V::GeometrySpecialClipCull1;
+            if (!target) {
+                if (written[Shader::GraphicsOutputLayout::FirstSpecialTarget +
+                            static_cast<u32>(vector)])
+                    return false;
+                continue;
+            }
+            const u32 shift = 4 * static_cast<u32>(vector);
+            if (gs_output_special_targets & bit) {
+                gs_output_special_components &= ~(0xfu << shift);
+                gs_output_special_components |= written[*target] << shift;
+            } else if (written[*target]) {
+                return false;
+            }
+        }
         es_ring = V::GeometryRingLayout{true, input_components, 0, 0, 0, 0, {}};
         gs_ring =
             V::GeometryRingLayout{false,        input_components,  gs_input_slot,  gs_output_slot,
@@ -3989,6 +4023,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           out.use_vtx_edge_flag &&
                               (geometry ? geometry_input_edge_flag : edge_flag_lines),
                           vertex_kill_flag && !geometry};
+    vertex.output_layout = geometry ? pre_raster_output_layout : final_output_layout;
     std::vector<IndirectSubdraw> subdraws;
     R::TriangleDrawPlan plan;
     R::PatchDrawPlan patch_plan;
@@ -5036,6 +5071,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                           edge_flag_lines && out.use_vtx_edge_flag,
                           geometry_input_edge_flag,
                           vertex_kill_flag && geometry};
+        geometry_stage.output_layout = Shader::GraphicsOutputLayout::Create(
+            (gs_output_special_targets & V::GeometrySpecialMisc) != 0,
+            (gs_output_special_targets & V::GeometrySpecialClipCull0) != 0,
+            (gs_output_special_targets & V::GeometrySpecialClipCull1) != 0);
         if (geometry_synchronized) {
             // Geometry uses the same primitive grouping for GWS scheduling
             // and the draw-wide VMEM ownership trace.
@@ -5758,7 +5797,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                           regs.vs_output_control.clip_distance_enable,
                                           regs.vs_output_control.cull_distance_enable,
                                           point_size_enabled, viewport_indexed,
-                                          out.use_vtx_render_target_idx)
+                                          out.use_vtx_render_target_idx,
+                                          final_output_layout)
         : geometry ? R::ExecuteVertexGeometryDraw(plan, vertex, geometry_stage, fragment, raster,
                                                   merge, framebuffer, backend, bounds)
                    : R::ExecuteTriangleDraw(plan, vertex, fragment, raster, merge, framebuffer,

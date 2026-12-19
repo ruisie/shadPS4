@@ -1718,6 +1718,7 @@ struct VertexStage {
     Word cull_distance_mask{};
     bool read_edge_flag{};
     bool read_vertex_kill_flag{};
+    GraphicsOutputLayout output_layout = GraphicsOutputLayout::AllEnabled();
 };
 enum class FragmentBuiltin {
     Zero,
@@ -3824,31 +3825,17 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
             [](const auto& vertex) { return vertex.has_layer || vertex.has_render_target_index; });
         Word layer = 0;
         if (layer_indexed) {
-            const auto index = layer_of(original[0]);
-            if (!index || *index >= raster.layers || std::ranges::any_of(
-                                  std::span{original}.first(primitive.corners),
-                                  [&](const auto& vertex) {
-                                      const auto value = layer_of(vertex);
-                                      return !value || *value != *index;
-                                  })) {
+            const auto index = layer_of(original[primitive.provoking_slot]);
+            if (!index || *index >= raster.layers) {
                 return {DrawStatus::UnsupportedStage};
             }
             layer = *index;
         }
         Viewport viewport = raster.viewport;
         if (raster.viewport_indexed) {
-            if (primitive.corners == 0)
-                return {DrawStatus::InvalidInput};
-            const auto index = original[0].viewport_index;
-            if (!original[0].has_viewport_index || index >= raster.viewports.size() ||
-                std::ranges::any_of(std::span{original}.first(primitive.corners),
-                                    [index](const auto& vertex) {
-                                        return !vertex.has_viewport_index ||
-                                               vertex.viewport_index != index;
-                                    })) {
-                // Viewport selection is a primitive property on the host.  A mixed
-                // index triangle cannot be represented without changing the replay
-                // topology, so reject it instead of silently using viewport zero.
+            const auto& provoking = original[primitive.provoking_slot];
+            const auto index = provoking.viewport_index;
+            if (!provoking.has_viewport_index || index >= raster.viewports.size()) {
                 return {DrawStatus::UnsupportedStage};
             }
             viewport = raster.viewports[index];
@@ -4208,24 +4195,26 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                 return fail(DrawStatus::ShaderFailed);
             VertexOutput out{inputs[g][lane].identity, pos->values, {}};
             if (!ReadVertexDistances(result->groups[g], lanes, lane, vs.clip_distance_mask,
-                                     vs.cull_distance_mask, out))
+                                     vs.cull_distance_mask, out, 0, vs.output_layout))
                 return fail(DrawStatus::ShaderFailed);
             if (vs.read_point_size) {
-                const auto point_size = ReadPointSize(result->groups[g], lanes, lane);
+                const auto point_size =
+                    ReadPointSize(result->groups[g], lanes, lane, 0, vs.output_layout);
                 if (!point_size)
                     return fail(DrawStatus::ShaderFailed);
                 out.point_size = *point_size;
                 out.has_point_size = true;
             }
             if (vs.read_viewport_index) {
-                const auto viewport = ReadViewportIndex(result->groups[g], lanes, lane);
+                const auto viewport =
+                    ReadViewportIndex(result->groups[g], lanes, lane, 0, vs.output_layout);
                 if (!viewport)
                     return fail(DrawStatus::ShaderFailed);
                 out.viewport_index = *viewport;
                 out.has_viewport_index = true;
             }
             if (vs.read_render_target_index) {
-                const auto target = ReadLayer(result->groups[g], lanes, lane);
+                const auto target = ReadLayer(result->groups[g], lanes, lane, 0, vs.output_layout);
                 if (!target)
                     return fail(DrawStatus::ShaderFailed);
                 out.layer = *target;
@@ -4234,14 +4223,16 @@ VertexEvaluation EvaluateSynchronizedVertexStage(const TriangleDrawPlan& plan,
                 out.has_render_target_index = true;
             }
             if (vs.read_edge_flag) {
-                const auto edge_flag = ReadEdgeFlag(result->groups[g], lanes, lane);
+                const auto edge_flag =
+                    ReadEdgeFlag(result->groups[g], lanes, lane, 0, vs.output_layout);
                 if (!edge_flag)
                     return fail(DrawStatus::ShaderFailed);
                 out.edge_flag = *edge_flag;
                 out.has_edge_flag = true;
             }
             if (vs.read_vertex_kill_flag) {
-                const auto kill = ReadVertexKillFlag(result->groups[g], lanes, lane);
+                const auto kill =
+                    ReadVertexKillFlag(result->groups[g], lanes, lane, 0, vs.output_layout);
                 if (!kill)
                     return fail(DrawStatus::ShaderFailed);
                 out.vertex_killed = *kill;
@@ -4267,6 +4258,8 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
     const auto fail = [](DrawStatus status) { return VertexEvaluation{status, {}, 0}; };
     if (plan.status != DrawStatus::Success)
         return fail(plan.status);
+    if (!vs.output_layout.Valid())
+        return fail(DrawStatus::InvalidInput);
     // MISC.z is decoded as the layer selector for this output contract and as
     // the vertex-kill boolean for the older kill contract. A single export
     // component cannot satisfy both interpretations in the same stage.
@@ -4328,24 +4321,27 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                     return fail(DrawStatus::ShaderFailed);
                 VertexOutput out{inputs[i][lane].identity, pos->values, {}};
                 if (!ReadVertexDistances((*packed)[i], count, lane, vs.clip_distance_mask,
-                                         vs.cull_distance_mask, out))
+                                         vs.cull_distance_mask, out, 0, vs.output_layout))
                     return fail(DrawStatus::ShaderFailed);
                 if (vs.read_point_size) {
-                    const auto point_size = ReadPointSize((*packed)[i], count, lane);
+                    const auto point_size =
+                        ReadPointSize((*packed)[i], count, lane, 0, vs.output_layout);
                     if (!point_size)
                         return fail(DrawStatus::ShaderFailed);
                     out.point_size = *point_size;
                     out.has_point_size = true;
                 }
                 if (vs.read_viewport_index) {
-                    const auto viewport = ReadViewportIndex((*packed)[i], count, lane);
+                    const auto viewport =
+                        ReadViewportIndex((*packed)[i], count, lane, 0, vs.output_layout);
                     if (!viewport)
                         return fail(DrawStatus::ShaderFailed);
                     out.viewport_index = *viewport;
                     out.has_viewport_index = true;
                 }
                 if (vs.read_render_target_index) {
-                    const auto target = ReadLayer((*packed)[i], count, lane);
+                    const auto target =
+                        ReadLayer((*packed)[i], count, lane, 0, vs.output_layout);
                     if (!target)
                         return fail(DrawStatus::ShaderFailed);
                     out.layer = *target;
@@ -4354,14 +4350,16 @@ VertexEvaluation EvaluateVertexStage(const TriangleDrawPlan& plan, const VertexS
                     out.has_render_target_index = true;
                 }
                 if (vs.read_edge_flag) {
-                    const auto edge_flag = ReadEdgeFlag((*packed)[i], count, lane);
+                    const auto edge_flag =
+                        ReadEdgeFlag((*packed)[i], count, lane, 0, vs.output_layout);
                     if (!edge_flag)
                         return fail(DrawStatus::ShaderFailed);
                     out.edge_flag = *edge_flag;
                     out.has_edge_flag = true;
                 }
                 if (vs.read_vertex_kill_flag) {
-                    const auto kill = ReadVertexKillFlag((*packed)[i], count, lane);
+                    const auto kill =
+                        ReadVertexKillFlag((*packed)[i], count, lane, 0, vs.output_layout);
                     if (!kill)
                         return fail(DrawStatus::ShaderFailed);
                     out.vertex_killed = *kill;
@@ -4545,6 +4543,7 @@ struct GeometryStage {
     bool read_edge_flag{};
     bool input_edge_flag{};
     bool read_vertex_kill_flag{};
+    GraphicsOutputLayout output_layout = GraphicsOutputLayout::AllEnabled();
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -4574,17 +4573,22 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 gs.synchronized != nullptr))
         return fail(DrawStatus::UnsupportedStage);
     if ((gs.clip_distance_mask & ~0xffu) || (gs.cull_distance_mask & ~0xffu) ||
-        (gs.clip_distance_mask & gs.cull_distance_mask))
+        (gs.clip_distance_mask & gs.cull_distance_mask) || !gs.output_layout.Valid())
         return fail(DrawStatus::InvalidInput);
-    for (Word target = 14; target <= 15; ++target) {
-        const Word first = (target - 14) * 4;
+    for (Word vector = 0; vector < 2; ++vector) {
+        const auto kind = vector == 0 ? GraphicsOutputVector::ClipCull0
+                                      : GraphicsOutputVector::ClipCull1;
+        const Word first = vector * 4;
         const Word enabled = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-        const Word special = target == 14 ? Virtual::GeometrySpecialClipCull0
+        const Word special = vector == 0 ? Virtual::GeometrySpecialClipCull0
                                          : Virtual::GeometrySpecialClipCull1;
         const bool exported = (gs.output_special_targets & special) != 0;
-        if (bool(enabled) != exported)
+        if (bool(enabled) != exported || (exported && !gs.output_layout.RawTarget(kind)))
             return fail(DrawStatus::UnsupportedStage);
     }
+    if ((gs.output_special_targets & Virtual::GeometrySpecialMisc) &&
+        !gs.output_layout.RawTarget(GraphicsOutputVector::Misc))
+        return fail(DrawStatus::UnsupportedStage);
     if (gs.synchronized && !gs.synchronized->Valid(gs.resources))
         return fail(DrawStatus::InvalidInput);
     GeometryResult result;
@@ -4599,6 +4603,14 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     if ((gs.input_special_components & ~0xfffu) ||
         (gs.output_special_components & ~0xfffu))
         return fail(DrawStatus::InvalidInput);
+    const Word required_output_misc = (gs.read_point_size ? 1u : 0u) |
+                                      ((gs.read_edge_flag || gs.read_gs_cut_flag) ? 2u : 0u) |
+                                      ((gs.read_render_target_index || gs.read_vertex_kill_flag)
+                                           ? 4u
+                                           : 0u) |
+                                      (gs.read_viewport_index ? 8u : 0u);
+    if ((gs.output_special_components & required_output_misc) != required_output_misc)
+        return fail(DrawStatus::UnsupportedStage);
     if ((gs.input_edge_flag &&
          (!(gs.input_special_targets & Virtual::GeometrySpecialMisc) ||
           !(gs.input_special_components & 2u))) ||
@@ -4646,8 +4658,11 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             // A batch cannot exceed the private-resource memory budget.
             while (lanes > 1 && std::uint64_t{lanes} * gs.max_vertices * stride > 500000)
                 --lanes;
-            const auto required =
-                4 + std::uint64_t{lanes} * (gs.input_corners * inputs + 1 + gs.max_vertices * stride);
+            const auto input_ring_words =
+                4 + std::uint64_t{lanes} * gs.input_corners * inputs;
+            const auto output_ring_words =
+                5 + std::uint64_t{lanes} + std::uint64_t{lanes} * gs.max_vertices * stride;
+            const auto required = input_ring_words + output_ring_words;
             const auto words = required + gs.resources.storage.size();
             if (words > Gpu::MaxGraphicsSnapshotWords)
                 return fail(DrawStatus::CapacityExceeded);
@@ -4655,8 +4670,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                 if (!gs.synchronized->deferred_participants &&
                     gs.synchronized->wave_lanes[jobs.size()] != lanes)
                     return fail(DrawStatus::InvalidInput);
-                const auto retained = required + Gpu::GroupWords(lanes, 0) +
-                                      std::uint64_t{2 + lanes + lanes * gs.max_vertices * stride};
+                const auto retained = required + Gpu::GroupWords(lanes, 0) + output_ring_words;
                 if (retained > DrawSynchronizedBatch::MaxCheckpointBytes / sizeof(Word) - snapshot_words)
                     return fail(DrawStatus::CapacityExceeded);
                 snapshot_words += retained;
@@ -4703,12 +4717,10 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                                         : t == 14
                                                               ? (gs.input_special_components >> 4) & 0xfu
                                                               : (gs.input_special_components >> 8) & 0xfu;
-                        if (!component_mask)
-                            return false;
                         if (t == 14 || t == 15) {
                             const Word first = (t - 14) * 4;
                             const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-                            if (!mask || (component_mask & mask) != mask)
+                            if (component_mask != mask)
                                 return false;
                             for (Word component = 0; component < 4; ++component) {
                                 const Word index = first + component;
@@ -4720,17 +4732,17 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                             return true;
                         }
                         if (t == 13) {
-                            if (gs.read_gs_cut_flag)
-                                return false;
-                            if (!gs.read_point_size && !gs.read_viewport_index &&
-                                !gs.read_render_target_index && !gs.input_edge_flag)
-                                return false;
                             const Word required = (gs.read_point_size ? 1u : 0u) |
                                                   (gs.input_edge_flag ? 2u : 0u) |
                                                   (gs.read_render_target_index ? 4u : 0u) |
                                                   (gs.read_viewport_index ? 8u : 0u);
-                            if ((component_mask & required) != required)
+                            if (component_mask &&
+                                (gs.read_gs_cut_flag || component_mask != required))
                                 return false;
+                            if (!component_mask) {
+                                storage.insert(storage.end(), 4, 0);
+                                return true;
+                            }
                             if (gs.read_point_size) {
                                 if (!vertex.has_point_size)
                                     return false;
@@ -4793,12 +4805,13 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 gs.input_slot,
                                 Virtual::ResourceKind::GeometryInput});
             const Word output_start = static_cast<Word>(storage.size());
-            const Word output_words = 4 + lanes + lanes * gs.max_vertices * stride;
+            const Word output_words = 5 + lanes + lanes * gs.max_vertices * stride;
             storage.resize(output_start + output_words);
             storage[output_start] = gs.max_vertices;
             storage[output_start + 1] = gs.output_targets;
             storage[output_start + 2] = gs.output_special_targets;
             storage[output_start + 3] = gs.output_special_components;
+            storage[output_start + 4] = gs.output_layout.Encode();
             bindings.push_back({{},
                                 output_start,
                                 output_words,
@@ -4874,14 +4887,14 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             const Word lanes = job.state.InvocationCount();
             const auto& stream = job.stream;
             for (Word lane = 0; lane < lanes; ++lane) {
-                const Word count = stream[4 + lane];
+                const Word count = stream[5 + lane];
                 if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
                     return fail(DrawStatus::CapacityExceeded);
                 Word length = 0;
                 std::array<Word, 3> pending{};
                 const auto& identity = primitives[job.first + lane].patch;
                 for (Word i = 0; i < count; ++i) {
-                    Word src = 4 + lanes + (lane * gs.max_vertices + i) * stride;
+                    Word src = 5 + lanes + (lane * gs.max_vertices + i) * stride;
                     bool cut = stream[src++] != 0;
                     if (stream[src - 1] > 1)
                         return fail(DrawStatus::ShaderFailed);
@@ -4889,14 +4902,13 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                     for (Word& component : vertex.position)
                         component = stream[src++];
                     bool invalid_output = false;
-                    const auto read_target = [&](Word target_id) {
-                        const Word component_mask = target_id == 13
-                                                        ? gs.output_special_components & 0xfu
-                                                        : target_id == 14
-                                                              ? (gs.output_special_components >> 4) & 0xfu
-                                                              : target_id == 15
-                                                                    ? (gs.output_special_components >> 8) & 0xfu
-                                                                    : 15u;
+                    const auto read_special = [&](GraphicsOutputVector vector, Word target_id) {
+                        const Word component_mask =
+                            vector == GraphicsOutputVector::Misc
+                                ? gs.output_special_components & 0xfu
+                                : vector == GraphicsOutputVector::ClipCull0
+                                      ? (gs.output_special_components >> 4) & 0xfu
+                                      : (gs.output_special_components >> 8) & 0xfu;
                         if (!component_mask) {
                             invalid_output = true;
                             return;
@@ -4904,10 +4916,11 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                         RawTarget target{target_id, component_mask, {}};
                         for (Word& component : target.values)
                             component = stream[src++];
-                        if (target_id == 14 || target_id == 15) {
-                            const Word first = (target_id - 14) * 4;
+                        if (vector == GraphicsOutputVector::ClipCull0 ||
+                            vector == GraphicsOutputVector::ClipCull1) {
+                            const Word first = vector == GraphicsOutputVector::ClipCull0 ? 0u : 4u;
                             const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-                            if (!mask) {
+                            if (!mask || (component_mask & mask) != mask) {
                                 invalid_output = true;
                                 return;
                             }
@@ -4922,7 +4935,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 vertex.clip_distance_mask |= gs.clip_distance_mask & (0xfu << first);
                             if (gs.cull_distance_mask & (0xfu << first))
                                 vertex.cull_distance_mask |= gs.cull_distance_mask & (0xfu << first);
-                        } else if (target_id == 13) {
+                        } else if (vector == GraphicsOutputVector::Misc) {
                             if (gs.read_gs_cut_flag)
                                 cut = cut || target.values[1] != 0;
                             if (gs.read_vertex_kill_flag) {
@@ -4957,19 +4970,30 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 vertex.render_target_index = target.values[2];
                                 vertex.has_render_target_index = true;
                             }
-                        } else if (target_id >= 32) {
-                            vertex.parameters.push_back(target);
                         }
                     };
-                    if (gs.output_special_targets & Virtual::GeometrySpecialMisc)
-                        read_target(13);
-                    if (gs.output_special_targets & Virtual::GeometrySpecialClipCull0)
-                        read_target(14);
-                    if (gs.output_special_targets & Virtual::GeometrySpecialClipCull1)
-                        read_target(15);
+                    for (Word target = GraphicsOutputLayout::FirstSpecialTarget;
+                         target < GraphicsOutputLayout::FirstSpecialTarget +
+                                      gs.output_layout.count;
+                         ++target) {
+                        const auto vector = gs.output_layout.VectorForPackedTarget(target);
+                        if (!vector)
+                            return fail(DrawStatus::InvalidInput);
+                        const Word bit = *vector == GraphicsOutputVector::Misc
+                                             ? Virtual::GeometrySpecialMisc
+                                         : *vector == GraphicsOutputVector::ClipCull0
+                                             ? Virtual::GeometrySpecialClipCull0
+                                             : Virtual::GeometrySpecialClipCull1;
+                        if (gs.output_special_targets & bit)
+                            read_special(*vector, target);
+                    }
                     for (Word t = 0; t < 32; ++t) {
-                        if (gs.output_targets & (1u << t))
-                            read_target(t + 32);
+                        if (!(gs.output_targets & (1u << t)))
+                            continue;
+                        RawTarget target{t + 32, 15, {}};
+                        for (Word& component : target.values)
+                            component = stream[src++];
+                        vertex.parameters.push_back(target);
                     }
                     if (invalid_output)
                         return fail(DrawStatus::InvalidInput);
@@ -5182,6 +5206,7 @@ struct TessellationStage {
     bool read_point_size{};
     bool read_viewport_index{};
     bool read_render_target_index{};
+    GraphicsOutputLayout output_layout = GraphicsOutputLayout::AllEnabled();
 };
 
 // TES groups preserve their individual patch LDS and offchip views.
@@ -5266,24 +5291,28 @@ VertexEvaluation EvaluateSynchronizedTesStage(const Tessellation::ReplayPlan& pl
                 return fail(DrawStatus::ShaderFailed);
             VertexOutput output{wave.patch, pos->values, {}};
             if (!ReadVertexDistances(result->groups[w], wave.count, lane,
-                                     tes.clip_distance_mask, tes.cull_distance_mask, output, lds))
+                                     tes.clip_distance_mask, tes.cull_distance_mask, output, lds,
+                                     tes.output_layout))
                 return fail(DrawStatus::ShaderFailed);
             if (tes.read_point_size) {
-                const auto point_size = ReadPointSize(result->groups[w], wave.count, lane, lds);
+                const auto point_size = ReadPointSize(result->groups[w], wave.count, lane, lds,
+                                                      tes.output_layout);
                 if (!point_size)
                     return fail(DrawStatus::ShaderFailed);
                 output.point_size = *point_size;
                 output.has_point_size = true;
             }
             if (tes.read_viewport_index) {
-                const auto viewport = ReadViewportIndex(result->groups[w], wave.count, lane, lds);
+                const auto viewport = ReadViewportIndex(result->groups[w], wave.count, lane, lds,
+                                                        tes.output_layout);
                 if (!viewport)
                     return fail(DrawStatus::ShaderFailed);
                 output.viewport_index = *viewport;
                 output.has_viewport_index = true;
             }
             if (tes.read_render_target_index) {
-                const auto target = ReadLayer(result->groups[w], wave.count, lane, lds);
+                const auto target = ReadLayer(result->groups[w], wave.count, lane, lds,
+                                              tes.output_layout);
                 if (!target)
                     return fail(DrawStatus::ShaderFailed);
                 output.layer = *target;
@@ -5317,7 +5346,8 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
     // tessellation plan has separately been certified.
     if (strict)
         return {DrawStatus::UnverifiedTopology};
-    if (!plan || tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
+    if (!tes.output_layout.Valid() || !plan ||
+        tes.wave_contexts.size() != plan.waves.size() || tes.parameters.size() > 32)
         return {DrawStatus::InvalidInput};
 
     CertifiedDrawTransaction transaction;
@@ -5444,24 +5474,28 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                     return {DrawStatus::ShaderFailed};
                 VertexOutput out{wave.patch, pos->values, {}};
                 if (!ReadVertexDistances((*packed)[g], lanes, lane, tes.clip_distance_mask,
-                                         tes.cull_distance_mask, out, lds_words))
+                                         tes.cull_distance_mask, out, lds_words,
+                                         tes.output_layout))
                     return {DrawStatus::ShaderFailed};
                 if (tes.read_point_size) {
-                    const auto point_size = ReadPointSize((*packed)[g], lanes, lane, lds_words);
+                    const auto point_size = ReadPointSize((*packed)[g], lanes, lane, lds_words,
+                                                          tes.output_layout);
                     if (!point_size)
                         return {DrawStatus::ShaderFailed};
                     out.point_size = *point_size;
                     out.has_point_size = true;
                 }
                 if (tes.read_viewport_index) {
-                    const auto viewport = ReadViewportIndex((*packed)[g], lanes, lane, lds_words);
+                    const auto viewport = ReadViewportIndex((*packed)[g], lanes, lane, lds_words,
+                                                            tes.output_layout);
                     if (!viewport)
                         return {DrawStatus::ShaderFailed};
                     out.viewport_index = *viewport;
                     out.has_viewport_index = true;
                 }
                 if (tes.read_render_target_index) {
-                    const auto target = ReadLayer((*packed)[g], lanes, lane, lds_words);
+                    const auto target = ReadLayer((*packed)[g], lanes, lane, lds_words,
+                                                  tes.output_layout);
                     if (!target)
                         return {DrawStatus::ShaderFailed};
                     out.layer = *target;
@@ -6151,11 +6185,12 @@ DrawResult ExecutePatchTriangleDraw(
     Word patches_per_residency = 1, const SynchronizedPatchStages* synchronized = nullptr,
     Word clip_distance_mask = 0, Word cull_distance_mask = 0,
     bool read_point_size = false, bool read_viewport_index = false,
-    bool read_render_target_index = false) {
+    bool read_render_target_index = false,
+    GraphicsOutputLayout tes_output_layout = GraphicsOutputLayout::AllEnabled()) {
     if (strict)
         return {DrawStatus::UnverifiedTopology};
     if (patches.empty() || patches.size() > limits.primitives || !patches_per_residency ||
-        patches_per_residency > 128 ||
+        patches_per_residency > 128 || !tes_output_layout.Valid() ||
         (synchronized && (bool(synchronized->local) != bool(synchronized->hull) ||
                           (synchronized->local && patches_per_residency != 1))))
         return {DrawStatus::InvalidInput};
@@ -6321,7 +6356,8 @@ DrawResult ExecutePatchTriangleDraw(
                                   cull_distance_mask,
                                   read_point_size,
                                   read_viewport_index,
-                                  read_render_target_index};
+                                  read_render_target_index,
+                                  tes_output_layout};
     const auto result = ExecuteTessellatedTriangleDraw(replay, stage, fragment, raster, merger, framebuffer,
                                                       backend, false, limits, geometry);
     if (result.status == DrawStatus::Success)

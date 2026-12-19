@@ -6627,9 +6627,21 @@ uint step_wave(uint w) {
         }
         if(binding==0xffffffffu)return MEMORY_FAULT;
         uint first=words[binding+4u],size=words[binding+5u];
-        if(first>params.buffer_words||size>params.buffer_words-first||size<2u)return MEMORY_FAULT;
+        uint header_words=emit?5u:4u;
+        if(first>params.buffer_words||size>params.buffer_words-first||size<header_words)
+            return MEMORY_FAULT;
         uint start=buffer_data+first,capacity=words[start],targets=words[start+1u];
-        uint components=4u*(1u+uint(bitCount(targets))),lanes=params.invocations;
+        uint special_targets=words[start+2u],special_components=words[start+3u];
+        uint components=4u*(1u+uint(bitCount(targets))+uint(bitCount(special_targets)));
+        uint lanes=params.invocations;
+        if((special_targets&~7u)!=0u||(special_components&~0xfffu)!=0u)
+            return INVALID;
+        for(uint special=0u;special<3u;++special) {
+            uint component_mask=(special_components>>(4u*special))&15u;
+            bool enabled=(special_targets&(1u<<special))!=0u;
+            if((emit&&enabled!=bool(component_mask))||(!emit&&component_mask!=0u&&!enabled))
+                return INVALID;
+        }
         if(!emit) {
             uint component=imm.x;
             if((component&0x10000u)!=0u) {
@@ -6641,7 +6653,15 @@ uint step_wave(uint w) {
                 component=scalar/256u;
             }
             if(capacity==0u||capacity>6u||capacity==5u||component>=components||
-               size!=2u+lanes*capacity*components)return MEMORY_FAULT;
+               size!=4u+lanes*capacity*components)return MEMORY_FAULT;
+            uint special_component_base=4u;
+            for(uint special=0u;special<3u;++special) {
+                if((special_targets&(1u<<special))==0u)continue;
+                if(component>=special_component_base&&component<special_component_base+4u&&
+                   ((special_components>>(4u*special+component-special_component_base))&1u)==0u)
+                    return UNDEFINED_INPUT;
+                special_component_base+=4u;
+            }
             if(!defined_mask(base,a,exec_mask))return UNDEFINED_INPUT;
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
                 uint address=read_v(base,a,lane);
@@ -6649,38 +6669,84 @@ uint step_wave(uint w) {
             }
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
                 uint vertex=read_v(base,a,lane)/4u;
-                write_v(base,dst,lane,words[start+2u+(lane*capacity+vertex)*components+component]);
+                write_v(base,dst,lane,
+                        words[start+4u+(lane*capacity+vertex)*components+component]);
             }
         } else {
             bool vertex=(mode&2u)!=0u,cut=(mode&1u)!=0u;
             uint stride=1u+components;
-            if(capacity==0u||capacity>256u||size!=2u+lanes+lanes*capacity*stride)return MEMORY_FAULT;
+            uint encoded_layout=words[start+4u];
+            uint packed[3];
+            uint layout_count=0u;
+            uint next_packed=0u;
+            if((encoded_layout&~63u)!=0u)return INVALID;
+            for(uint special=0u;special<3u;++special) {
+                packed[special]=(encoded_layout>>(2u*special))&3u;
+                if(packed[special]!=3u) {
+                    ++layout_count;
+                    if(packed[special]!=next_packed++)return INVALID;
+                }
+            }
+            if(layout_count>3u)return INVALID;
+            for(uint special=0u;special<3u;++special) {
+                uint component_mask=(special_components>>(4u*special))&15u;
+                bool enabled=(special_targets&(1u<<special))!=0u;
+                if(enabled!=bool(component_mask)||(enabled&&packed[special]==3u)||
+                   (packed[special]!=3u&&packed[special]>=layout_count))
+                    return INVALID;
+            }
+            if(capacity==0u||capacity>256u||
+               size!=5u+lanes+lanes*capacity*stride)return MEMORY_FAULT;
+            // Validate all active lanes and all required export components before
+            // touching either the stream or the export-defined masks.
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
-                uint count=words[start+2u+lane];
+                uint count=words[start+5u+lane];
                 if(count>capacity||(vertex&&count==capacity))return MEMORY_FAULT;
                 if(!vertex)continue;
                 for(uint target=0u;target<64u;++target) {
-                    if(target!=12u&&(target<32u||(targets&(1u<<(target-32u)))==0u))continue;
-                    for(uint component=0u;component<4u;++component)
-                        if(!lane_set(get_mask(base+EXPORT_DEFINED+(target*4u+component)*2u),lane))
+                    bool included=target==12u||
+                        (target>=32u&&(targets&(1u<<(target-32u)))!=0u);
+                    uint component_mask=15u;
+                    if(target>=13u&&target<=15u) {
+                        uint special=target-13u;
+                        included=(special_targets&(1u<<special))!=0u;
+                        component_mask=(special_components>>(4u*special))&15u;
+                    }
+                    if(!included)continue;
+                    for(uint component=0u;component<4u;++component) {
+                        if((component_mask&(1u<<component))==0u)continue;
+                        if(!lane_set(get_mask(base+EXPORT_DEFINED+
+                                              (target*4u+component)*2u),lane))
                             return UNDEFINED_INPUT;
+                    }
                 }
             }
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
-                uint count=words[start+2u+lane],slot=start+2u+lanes+lane*capacity*stride;
+                uint count=words[start+5u+lane];
+                uint slot=start+5u+lanes+lane*capacity*stride;
                 if(vertex) {
                     uint dest=slot+count*stride;
                     words[dest++]=0u;
                     for(uint target=0u;target<64u;++target) {
-                        if(target!=12u&&(target<32u||(targets&(1u<<(target-32u)))==0u))continue;
+                        bool included=target==12u||
+                            (target>=32u&&(targets&(1u<<(target-32u)))!=0u);
+                        uint component_mask=15u;
+                        if(target>=13u&&target<=15u) {
+                            uint special=target-13u;
+                            included=(special_targets&(1u<<special))!=0u;
+                            component_mask=(special_components>>(4u*special))&15u;
+                        }
+                        if(!included)continue;
                         for(uint component=0u;component<4u;++component) {
                             uint index=target*4u+component;
-                            words[dest++]=words[base+EXPORT_VALUES+index*64u+lane];
+                            words[dest++]=(component_mask&(1u<<component))!=0u
+                                              ?words[base+EXPORT_VALUES+index*64u+lane]
+                                              :0u;
                             uint mask_at=base+EXPORT_DEFINED+index*2u+lane/32u;
                             words[mask_at]&=~(1u<<(lane%32u));
                         }
                     }
-                    words[start+2u+lane]=++count;
+                    words[start+5u+lane]=++count;
                 }
                 if(cut&&count!=0u)words[slot+(count-1u)*stride]=1u;
             }

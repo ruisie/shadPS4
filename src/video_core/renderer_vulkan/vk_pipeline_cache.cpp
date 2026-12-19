@@ -12,6 +12,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/graphics_output_layout.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
@@ -42,10 +43,12 @@ constexpr static std::array DescriptorHeapSizes = {
 };
 
 static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
-    u32 num_outputs = 0;
+    std::ranges::for_each(outputs, [](auto& output) { output.fill(Output::None); });
+    const auto layout = Shader::GraphicsOutputLayout::Create(
+        ctl.vs_out_misc_enable, ctl.vs_out_ccdist0_enable, ctl.vs_out_ccdist1_enable);
 
-    if (ctl.vs_out_misc_enable) {
-        auto& misc_vec = outputs[num_outputs++];
+    if (const auto target = layout.RawTarget(Shader::GraphicsOutputVector::Misc)) {
+        auto& misc_vec = outputs[*target - Shader::GraphicsOutputLayout::FirstSpecialTarget];
         misc_vec[0] = ctl.use_vtx_point_size ? Output::PointSize : Output::None;
         misc_vec[1] = ctl.use_vtx_edge_flag
                           ? Output::EdgeFlag
@@ -57,8 +60,8 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
         misc_vec[3] = ctl.use_vtx_viewport_idx ? Output::ViewportIndex : Output::None;
     }
 
-    if (ctl.vs_out_ccdist0_enable) {
-        auto& ccdist0 = outputs[num_outputs++];
+    if (const auto target = layout.RawTarget(Shader::GraphicsOutputVector::ClipCull0)) {
+        auto& ccdist0 = outputs[*target - Shader::GraphicsOutputLayout::FirstSpecialTarget];
         ccdist0[0] = ctl.IsClipDistEnabled(0)
                          ? Output::ClipDist0
                          : (ctl.IsCullDistEnabled(0) ? Output::CullDist0 : Output::None);
@@ -73,8 +76,8 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
                          : (ctl.IsCullDistEnabled(3) ? Output::CullDist3 : Output::None);
     }
 
-    if (ctl.vs_out_ccdist1_enable) {
-        auto& ccdist1 = outputs[num_outputs++];
+    if (const auto target = layout.RawTarget(Shader::GraphicsOutputVector::ClipCull1)) {
+        auto& ccdist1 = outputs[*target - Shader::GraphicsOutputLayout::FirstSpecialTarget];
         ccdist1[0] = ctl.IsClipDistEnabled(4)
                          ? Output::ClipDist4
                          : (ctl.IsCullDistEnabled(4) ? Output::CullDist4 : Output::None);
@@ -89,7 +92,7 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
                          : (ctl.IsCullDistEnabled(7) ? Output::CullDist7 : Output::None);
     }
 
-    return num_outputs;
+    return layout.OutputMapExtent();
 }
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStage l_stage) {

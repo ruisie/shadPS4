@@ -3,6 +3,7 @@
 #pragma once
 
 #include <bit>
+#include "shader_recompiler/graphics_output_layout.h"
 #include "shader_recompiler/fragment_merger.h"
 #include "shader_recompiler/fragment_quad.h"
 #include "shader_recompiler/tessellation_replay.h"
@@ -134,38 +135,56 @@ inline std::optional<RawTarget> ReadTarget(std::span<const Word> state, Word inv
     return result;
 }
 
-inline std::optional<Word> ReadViewportIndex(std::span<const Word> state, Word invocations,
-                                             Word invocation, Word lds_words = 0) {
-    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+inline std::optional<RawTarget> ReadMisc(
+    std::span<const Word> state, Word invocations, Word invocation,
+    GraphicsOutputLayout layout = GraphicsOutputLayout::AllEnabled(), Word lds_words = 0) {
+    const auto target = layout.RawTarget(GraphicsOutputVector::Misc);
+    if (!target)
+        return std::nullopt;
+    return ReadTarget(state, invocations, invocation, *target, lds_words);
+}
+
+inline std::optional<Word> ReadViewportIndex(
+    std::span<const Word> state, Word invocations, Word invocation, Word lds_words = 0,
+    GraphicsOutputLayout layout = GraphicsOutputLayout::AllEnabled()) {
+    const auto misc = ReadMisc(state, invocations, invocation, layout, lds_words);
     if (!misc || !(misc->written & 8u))
         return std::nullopt;
     return misc->values[3];
 }
 
 inline std::optional<Word> ReadRenderTargetIndex(std::span<const Word> state, Word invocations,
-                                                 Word invocation, Word lds_words = 0) {
-    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+                                                 Word invocation, Word lds_words = 0,
+                                                 GraphicsOutputLayout layout =
+                                                     GraphicsOutputLayout::AllEnabled()) {
+    const auto misc = ReadMisc(state, invocations, invocation, layout, lds_words);
     if (!misc || !(misc->written & 4u))
         return std::nullopt;
     return misc->values[2];
 }
 
 inline std::optional<Word> ReadLayer(std::span<const Word> state, Word invocations,
-                                     Word invocation, Word lds_words = 0) {
-    return ReadRenderTargetIndex(state, invocations, invocation, lds_words);
+                                     Word invocation, Word lds_words = 0,
+                                     GraphicsOutputLayout layout =
+                                         GraphicsOutputLayout::AllEnabled()) {
+    return ReadRenderTargetIndex(state, invocations, invocation, lds_words, layout);
 }
 
 inline std::optional<Word> ReadPointSize(std::span<const Word> state, Word invocations,
-                                         Word invocation, Word lds_words = 0) {
-    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+                                         Word invocation, Word lds_words = 0,
+                                         GraphicsOutputLayout layout =
+                                             GraphicsOutputLayout::AllEnabled()) {
+    const auto misc = ReadMisc(state, invocations, invocation, layout, lds_words);
     if (!misc || !(misc->written & 1u))
         return std::nullopt;
     return misc->values[0];
 }
 
 inline std::optional<bool> ReadEdgeFlag(std::span<const Word> state, Word invocations,
-                                        Word invocation, Word lds_words = 0) {
-    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+                                        Word invocation, Word lds_words = 0,
+                                        GraphicsOutputLayout layout =
+                                            GraphicsOutputLayout::AllEnabled()) {
+    const auto misc = ReadMisc(state, invocations, invocation, layout, lds_words);
     if (!misc || !(misc->written & 2u))
         return std::nullopt;
     // The guest exports MISC.y as a float. Admit the boolean encodings only;
@@ -178,8 +197,10 @@ inline std::optional<bool> ReadEdgeFlag(std::span<const Word> state, Word invoca
 }
 
 inline std::optional<bool> ReadVertexKillFlag(std::span<const Word> state, Word invocations,
-                                              Word invocation, Word lds_words = 0) {
-    const auto misc = ReadTarget(state, invocations, invocation, 13, lds_words);
+                                              Word invocation, Word lds_words = 0,
+                                              GraphicsOutputLayout layout =
+                                                  GraphicsOutputLayout::AllEnabled()) {
+    const auto misc = ReadMisc(state, invocations, invocation, layout, lds_words);
     if (!misc || !(misc->written & 4u))
         return std::nullopt;
     // Candidate interpretation: MISC.z is a canonical float boolean and 1
@@ -193,8 +214,9 @@ inline std::optional<bool> ReadVertexKillFlag(std::span<const Word> state, Word 
 
 inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, Word invocation,
                                 Word clip_mask, Word cull_mask, VertexOutput& output,
-                                Word lds_words = 0) {
-    if ((clip_mask | cull_mask) & ~0xffu || (clip_mask & cull_mask)) {
+                                Word lds_words = 0,
+                                GraphicsOutputLayout layout = GraphicsOutputLayout::AllEnabled()) {
+    if (!layout.Valid() || (clip_mask | cull_mask) & ~0xffu || (clip_mask & cull_mask)) {
         // A component cannot be both clip and cull distance.  Choosing one
         // side here would make the export ABI depend on helper call order.
         return false;
@@ -203,12 +225,17 @@ inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, W
     cull_mask &= 0xffu;
     output.clip_distance_mask = clip_mask;
     output.cull_distance_mask = cull_mask;
-    for (Word target = 14; target <= 15; ++target) {
-        const Word first = (target - 14) * 4;
+    for (Word vector = 0; vector < 2; ++vector) {
+        const auto kind = vector == 0 ? GraphicsOutputVector::ClipCull0
+                                      : GraphicsOutputVector::ClipCull1;
+        const Word first = vector * 4;
         const Word needed = ((clip_mask | cull_mask) >> first) & 15u;
         if (!needed)
             continue;
-        const auto distances = ReadTarget(state, invocations, invocation, target, lds_words);
+        const auto target = layout.RawTarget(kind);
+        if (!target)
+            return false;
+        const auto distances = ReadTarget(state, invocations, invocation, *target, lds_words);
         if (!distances || (distances->written & needed) != needed)
             return false;
         for (Word component = 0; component < 4; ++component) {
@@ -232,8 +259,9 @@ inline bool ReadVertexDistances(std::span<const Word> state, Word invocations, W
 inline std::optional<std::vector<VertexOutput>> GatherTesOutputs(
     const Tessellation::ReplayPlan& plan, std::span<const std::vector<Word>> states,
     std::span<const Word> parameters, Word clip_distance_mask = 0,
-    Word cull_distance_mask = 0) {
-    if (!plan || states.size() != plan.waves.size() || parameters.size() > 32) {
+    Word cull_distance_mask = 0,
+    GraphicsOutputLayout layout = GraphicsOutputLayout::AllEnabled()) {
+    if (!layout.Valid() || !plan || states.size() != plan.waves.size() || parameters.size() > 32) {
         return std::nullopt;
     }
     Word seen = 0;
@@ -263,10 +291,10 @@ inline std::optional<std::vector<VertexOutput>> GatherTesOutputs(
             }
             VertexOutput out{wave.patch, pos->values, {}};
             if (!ReadVertexDistances(states[w], wave.count, lane, clip_distance_mask,
-                                     cull_distance_mask, out)) {
+                                     cull_distance_mask, out, 0, layout)) {
                 return std::nullopt;
             }
-            if (const auto layer = ReadLayer(states[w], wave.count, lane)) {
+            if (const auto layer = ReadLayer(states[w], wave.count, lane, 0, layout)) {
                 out.layer = *layer;
                 out.has_layer = true;
                 out.render_target_index = *layer;

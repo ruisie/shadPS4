@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <vector>
+#include "shader_recompiler/graphics_output_layout.h"
 #include "shader_recompiler/virtual_cube_edges.h"
 #include "shader_recompiler/virtual_image_layout.h"
 #include "shader_recompiler/virtual_gws.h"
@@ -1756,17 +1757,58 @@ private:
             return r.sgpr == inst.b &&
                    r.kind == (emit ? ResourceKind::GeometryStream : ResourceKind::GeometryInput);
         });
-        if (binding == resources.end() || binding->data.size() < 4)
+        const Word header_words = emit ? 5u : 4u;
+        if (binding == resources.end() || binding->data.size() < header_words)
             return Status::MemoryFault;
         auto data = binding->data;
         const Word capacity = data[0], targets = data[1];
         const Word special_targets = data[2];
         const Word special_components = data[3];
+        const auto output_layout = emit ? GraphicsOutputLayout::Decode(data[4])
+                                        : std::optional<GraphicsOutputLayout>{};
+        if (emit && !output_layout)
+            return Status::InvalidProgram;
         if (special_targets & ~(GeometrySpecialMisc | GeometrySpecialClipCull0 |
                                 GeometrySpecialClipCull1))
             return Status::InvalidProgram;
         if (special_components & ~0xfffu)
             return Status::InvalidProgram;
+        const auto class_enabled = [&](GraphicsOutputVector vector) {
+            switch (vector) {
+            case GraphicsOutputVector::Misc:
+                return bool(special_targets & GeometrySpecialMisc);
+            case GraphicsOutputVector::ClipCull0:
+                return bool(special_targets & GeometrySpecialClipCull0);
+            case GraphicsOutputVector::ClipCull1:
+                return bool(special_targets & GeometrySpecialClipCull1);
+            }
+            return false;
+        };
+        const auto class_components = [&](GraphicsOutputVector vector) {
+            switch (vector) {
+            case GraphicsOutputVector::Misc: return special_components & 0xfu;
+            case GraphicsOutputVector::ClipCull0: return (special_components >> 4) & 0xfu;
+            case GraphicsOutputVector::ClipCull1: return (special_components >> 8) & 0xfu;
+            }
+            return Word{};
+        };
+        for (const auto vector : {GraphicsOutputVector::Misc,
+                                  GraphicsOutputVector::ClipCull0,
+                                  GraphicsOutputVector::ClipCull1}) {
+            if ((!emit && !class_enabled(vector) && class_components(vector)) ||
+                (emit && class_enabled(vector) != bool(class_components(vector))))
+                return Status::InvalidProgram;
+        }
+        if (emit) {
+            for (const auto vector : {GraphicsOutputVector::Misc,
+                                      GraphicsOutputVector::ClipCull0,
+                                      GraphicsOutputVector::ClipCull1}) {
+                const bool enabled = class_enabled(vector);
+                if (enabled != bool(class_components(vector)) ||
+                    (enabled && !output_layout->RawTarget(vector)))
+                    return Status::InvalidProgram;
+            }
+        }
         const Word components = 4 * (1 + std::popcount(targets) +
                                      std::popcount(special_targets));
         const Mask active = wave.exec;
@@ -1789,6 +1831,17 @@ private:
                 capacity == 5 || component >= components ||
                 data.size() != 4 + Mask{lanes} * capacity * components)
                 return Status::MemoryFault;
+            Word special_component_base = 4;
+            for (const auto vector : {GraphicsOutputVector::Misc,
+                                      GraphicsOutputVector::ClipCull0,
+                                      GraphicsOutputVector::ClipCull1}) {
+                if (!class_enabled(vector))
+                    continue;
+                if (component >= special_component_base && component < special_component_base + 4 &&
+                    !(class_components(vector) & (1u << (component - special_component_base))))
+                    return Status::UndefinedInput;
+                special_component_base += 4;
+            }
             if ((wave.vector_defined[inst.a] & active) != active)
                 return Status::UndefinedInput;
             for (Word lane = 0; lane < lanes; ++lane) {
@@ -1809,27 +1862,48 @@ private:
             const bool vertex = (mode & 2u) != 0, cut = (mode & 1u) != 0;
             const Word stride = 1 + components;
             if (!capacity || capacity > 256 ||
-                data.size() != 4 + lanes + Mask{lanes} * capacity * stride)
+                data.size() != header_words + lanes + Mask{lanes} * capacity * stride)
                 return Status::MemoryFault;
+            const auto special_bit = [](GraphicsOutputVector vector) {
+                switch (vector) {
+                case GraphicsOutputVector::Misc: return GeometrySpecialMisc;
+                case GraphicsOutputVector::ClipCull0: return GeometrySpecialClipCull0;
+                case GraphicsOutputVector::ClipCull1: return GeometrySpecialClipCull1;
+                }
+                return Word{};
+            };
+            const auto component_mask_for = [&](GraphicsOutputVector vector) {
+                switch (vector) {
+                case GraphicsOutputVector::Misc: return special_components & 0xfu;
+                case GraphicsOutputVector::ClipCull0: return (special_components >> 4) & 0xfu;
+                case GraphicsOutputVector::ClipCull1: return (special_components >> 8) & 0xfu;
+                }
+                return Word{};
+            };
+            const auto mapped_special = [&](Word target) -> std::optional<GraphicsOutputVector> {
+                if (target < GraphicsOutputLayout::FirstSpecialTarget || target > 15)
+                    return std::nullopt;
+                const auto vector = output_layout->VectorForRawTarget(target);
+                if (!vector || !(special_targets & special_bit(*vector)))
+                    return std::nullopt;
+                return vector;
+            };
             // Validate every active lane before changing any stream.
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                const Word count = data[4 + lane];
+                const Word count = data[header_words + lane];
                 if (count > capacity || (vertex && count == capacity))
                     return Status::MemoryFault;
                 if (!vertex)
                     continue;
                 for (Word target = 0; target < ExportTargets; ++target) {
-                    const bool special = target == 13 ? (special_targets & GeometrySpecialMisc) :
-                                         target == 14 ? (special_targets & GeometrySpecialClipCull0) :
-                                         target == 15 ? (special_targets & GeometrySpecialClipCull1) : false;
+                    const auto vector = mapped_special(target);
+                    const bool special = vector.has_value();
                     if (target != 12 && !special &&
                         (target < 32 || !(targets & (1u << (target - 32)))))
                         continue;
-                    const Word component_mask = target == 13 ? special_components & 0xfu :
-                                                target == 14 ? (special_components >> 4) & 0xfu :
-                                                target == 15 ? (special_components >> 8) & 0xfu : 15u;
+                    const Word component_mask = vector ? component_mask_for(*vector) : 15u;
                     if (!component_mask)
                         return Status::InvalidProgram;
                     for (Word component = 0; component < 4; ++component)
@@ -1841,21 +1915,18 @@ private:
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                Word count = data[4 + lane];
-                const Word first = 4 + lanes + lane * capacity * stride;
+                Word count = data[header_words + lane];
+                const Word first = header_words + lanes + lane * capacity * stride;
                 if (vertex) {
                     Word dest = first + count * stride;
                     data[dest++] = 0;
                     for (Word target = 0; target < ExportTargets; ++target) {
-                        const bool special = target == 13 ? (special_targets & GeometrySpecialMisc) :
-                                             target == 14 ? (special_targets & GeometrySpecialClipCull0) :
-                                             target == 15 ? (special_targets & GeometrySpecialClipCull1) : false;
+                        const auto vector = mapped_special(target);
+                        const bool special = vector.has_value();
                         if (target != 12 && !special &&
                             (target < 32 || !(targets & (1u << (target - 32)))))
                             continue;
-                        const Word component_mask = target == 13 ? special_components & 0xfu :
-                                                    target == 14 ? (special_components >> 4) & 0xfu :
-                                                    target == 15 ? (special_components >> 8) & 0xfu : 15u;
+                        const Word component_mask = vector ? component_mask_for(*vector) : 15u;
                         if (!component_mask)
                             return Status::InvalidProgram;
                         for (Word component = 0; component < 4; ++component) {
@@ -1867,7 +1938,7 @@ private:
                             wave.export_defined[index] &= ~LaneBit(lane);
                         }
                     }
-                    data[4 + lane] = ++count;
+                    data[header_words + lane] = ++count;
                 }
                 if (cut && count)
                     data[first + (count - 1) * stride] = 1;

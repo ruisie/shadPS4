@@ -5,9 +5,12 @@
 #include "shader_recompiler/virtual_graphics_draw.h"
 #include "shader_recompiler/virtual_resource_prologue.h"
 #include "shader_recompiler/virtual_texture_decode.h"
+#include "shader_recompiler/graphics_output_layout.h"
+#include "video_core/amdgpu/regs_depth.h"
 
 namespace R = Shader::Replay;
 namespace F = Shader::Fragment;
+namespace T = Shader::Tessellation;
 using namespace Shader::Virtual;
 
 static void CheckDrawWaveSchedule() {
@@ -49,6 +52,59 @@ static void CheckDrawWaveSchedule() {
     assert(!malformed->Observe({1, pending->budget}, Status::Halted));
     assert(!malformed->Observe({0, pending->budget + 1}, Status::Halted));
     assert(malformed->Observe(*pending, Status::Halted) && malformed->Done());
+}
+
+static void CheckPostShaderDepthOrderAdmission() {
+    using AmdGpu::SupportsPostShaderDepthTestCandidate;
+    using AmdGpu::ZOrder;
+    assert(SupportsPostShaderDepthTestCandidate(ZOrder::LateZ));
+    assert(!SupportsPostShaderDepthTestCandidate(ZOrder::EarlyZLateZ));
+    assert(SupportsPostShaderDepthTestCandidate(ZOrder::ReZ));
+    assert(!SupportsPostShaderDepthTestCandidate(ZOrder::EarlyZReZ));
+}
+
+static void CheckProvokingLayerAndViewport() {
+    const T::PatchIdentity patch{};
+    const auto bits = [](float value) { return std::bit_cast<Word>(value); };
+    std::array<R::VertexOutput, 3> outputs{
+        R::VertexOutput{patch, {bits(-0.75f), bits(-0.75f), bits(0.5f), bits(1.f)}, {}},
+        R::VertexOutput{patch, {bits(0.75f), bits(-0.75f), bits(0.5f), bits(1.f)}, {}},
+        R::VertexOutput{patch, {bits(-0.75f), bits(0.75f), bits(0.5f), bits(1.f)}, {}},
+    };
+    const std::array<Word, 3> layers{0, 1, 2};
+    const std::array<Word, 3> viewports{0, 1, 0};
+    for (Word i = 0; i < outputs.size(); ++i) {
+        outputs[i].has_layer = true;
+        outputs[i].layer = layers[i];
+        outputs[i].has_viewport_index = true;
+        outputs[i].viewport_index = viewports[i];
+    }
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 1}}};
+    const std::array<Instruction, 1> fs_code{{{Op::Halt}}};
+    const R::FragmentStage fs{fs_code};
+    const std::array<F::Point, 1> samples{{{128, 128}}};
+    const std::array<R::Viewport, 2> viewports_state{{
+        {1, 1, 1, 100, 100, 0},
+        {4, 4, 1, 4, 4, 0},
+    }};
+    R::DrawRasterState raster{};
+    raster.scissor = {0, 0, 8, 8};
+    raster.samples = samples;
+    raster.sample_mask = 1;
+    raster.width = 8;
+    raster.height = 8;
+    raster.viewports = viewports_state;
+    raster.viewport_indexed = true;
+    raster.layers = 3;
+    std::vector<F::OrderedSampleEvent> events;
+    Word quads = 0;
+    R::CpuDrawBackend backend;
+    const F::MergerState merger;
+    const auto collected = R::CollectTriangleFragments(
+        outputs, primitives, fs, raster, merger, 8 * 8 * 3, backend, events, quads, {});
+    assert(collected.status == R::DrawStatus::Success && !events.empty());
+    for (const auto& event : events)
+        assert(event.sample >= 8 * 8 && event.sample < 2 * 8 * 8);
 }
 
 static void CheckDrawWaveSlicePublication() {
@@ -1998,8 +2054,6 @@ static void CheckExactResourceCoherence() {
     assert(a==actual&&b==actual&&c==actual);
 }
 
-namespace T = Shader::Tessellation;
-
 struct StageSchedulerProbe : R::CpuDrawBackend {
     Word gs{}, tes{};
 
@@ -2166,10 +2220,264 @@ static void CheckGeometrySpecialInput() {
         assert(output.parameters.size() == 1 && output.parameters[0].target == 32);
         assert(output.parameters[0].values == vertices[i].parameters[0].values);
     }
+    const std::array<Instruction, 2> read_clip_after_empty_misc{{
+        {Op::GeometryRead, 4, 0, 4, 8}, // POS0, empty MISC, then CCDIST0.x.
+        {Op::Halt},
+    }};
+    auto empty_misc_stage = stage;
+    empty_misc_stage.code = read_clip_after_empty_misc;
+    empty_misc_stage.input_special_targets = GeometrySpecialMisc | GeometrySpecialClipCull0;
+    empty_misc_stage.input_special_components = 1u << 4;
+    assert(R::ExecuteGeometryStage(vertices, primitives, empty_misc_stage, backend, false).status ==
+           R::DrawStatus::Success);
+
     auto inconsistent = vertices;
     inconsistent[1].layer++;
     const auto rejected = R::ExecuteGeometryStage(inconsistent, primitives, stage, backend, false);
     assert(rejected.status == R::DrawStatus::UnsupportedStage);
+
+    const std::array<Instruction, 2> undefined_input_code{{
+        {Op::GeometryRead, 4, 0, 4, 4}, // MISC.x is absent from the input component mask.
+        {Op::Halt},
+    }};
+    auto undefined_input_stage = stage;
+    undefined_input_stage.code = undefined_input_code;
+    const auto undefined_input =
+        R::ExecuteGeometryStage(vertices, primitives, undefined_input_stage, backend, false);
+    assert(undefined_input.status == R::DrawStatus::ShaderFailed);
+}
+
+static void AppendGraphicsOutputExports(
+    std::vector<Instruction>& code, Shader::GraphicsOutputLayout layout, Word clip_mask,
+    Word cull_mask, Word misc_components, Word ccdist0_written = 0xffffffffu,
+    Word ccdist1_written = 0xffffffffu) {
+    const std::array values{
+        std::bit_cast<Word>(0.f), std::bit_cast<Word>(0.f), std::bit_cast<Word>(0.f),
+        std::bit_cast<Word>(1.f), std::bit_cast<Word>(0.25f), std::bit_cast<Word>(0.5f),
+        std::bit_cast<Word>(0.75f), std::bit_cast<Word>(1.f), std::bit_cast<Word>(0.75f),
+        std::bit_cast<Word>(0.5f), std::bit_cast<Word>(0.25f), std::bit_cast<Word>(1.f), 7u};
+    for (Word reg = 0; reg < values.size(); ++reg)
+        code.push_back({Op::VImm, reg, 0, 0, values[reg]});
+
+    struct Export {
+        Word target;
+        Word components;
+        Word registers;
+    };
+    std::vector<Export> exports{{12, 15, 0x03020100u}};
+    if (misc_components) {
+        const auto target = layout.RawTarget(Shader::GraphicsOutputVector::Misc);
+        assert(target);
+        exports.push_back({*target, misc_components, 12u << 16});
+    }
+    const Word enabled = (clip_mask | cull_mask) & 0xffu;
+    const Word ccdist0 = enabled & 15u;
+    const Word ccdist1 = (enabled >> 4) & 15u;
+    if (ccdist0) {
+        const auto target = layout.RawTarget(Shader::GraphicsOutputVector::ClipCull0);
+        assert(target);
+        exports.push_back({*target, ccdist0 & ccdist0_written, 0x07060504u});
+    }
+    if (ccdist1) {
+        const auto target = layout.RawTarget(Shader::GraphicsOutputVector::ClipCull1);
+        assert(target);
+        exports.push_back({*target, ccdist1 & ccdist1_written, 0x0b0a0908u});
+    }
+    for (std::size_t i = 0; i < exports.size(); ++i) {
+        const auto& output = exports[i];
+        code.push_back({Op::Export, output.target, output.components,
+                        i + 1 == exports.size() ? ExportDoneBit : 0u, output.registers});
+    }
+}
+
+static std::vector<Instruction> GraphicsOutputProgram(
+    Shader::GraphicsOutputLayout layout, Word clip_mask, Word cull_mask,
+    Word misc_components, Word ccdist0_written = 0xffffffffu,
+    Word ccdist1_written = 0xffffffffu) {
+    std::vector<Instruction> code;
+    AppendGraphicsOutputExports(code, layout, clip_mask, cull_mask, misc_components,
+                                ccdist0_written, ccdist1_written);
+    code.push_back({Op::Halt});
+    return code;
+}
+
+struct OutputLayoutFixture {
+    Shader::GraphicsOutputLayout layout;
+    Word clip_mask;
+    Word cull_mask;
+    Word misc_components;
+};
+
+static constexpr std::array OutputLayoutFixtures{
+    OutputLayoutFixture{Shader::GraphicsOutputLayout::Create(false, false, false), 0, 0, 0},
+    OutputLayoutFixture{Shader::GraphicsOutputLayout::Create(false, true, false), 1, 0, 0},
+    OutputLayoutFixture{Shader::GraphicsOutputLayout::Create(false, false, true), 0, 1u << 4, 0},
+    OutputLayoutFixture{Shader::GraphicsOutputLayout::Create(false, true, true), 1, 1u << 4, 0},
+    OutputLayoutFixture{Shader::GraphicsOutputLayout::Create(true, true, true), 1, 1u << 4, 4},
+};
+
+static void CheckVertexAndTesOutputSlotLayouts() {
+    using Vector = Shader::GraphicsOutputVector;
+    const auto& no_misc = OutputLayoutFixtures[0].layout;
+    assert(no_misc.count == 0 && !no_misc.RawTarget(Vector::Misc));
+    assert(OutputLayoutFixtures[1].layout.RawTarget(Vector::ClipCull0) == 14);
+    assert(OutputLayoutFixtures[2].layout.RawTarget(Vector::ClipCull1) == 15);
+    assert(OutputLayoutFixtures[3].layout.RawTarget(Vector::ClipCull0) == 14);
+    assert(OutputLayoutFixtures[3].layout.RawTarget(Vector::ClipCull1) == 15);
+    assert(OutputLayoutFixtures[1].layout.PackedTarget(Vector::ClipCull0) == 13);
+    assert(OutputLayoutFixtures[2].layout.PackedTarget(Vector::ClipCull1) == 13);
+    assert(no_misc.OutputMapExtent() == 0);
+    assert(OutputLayoutFixtures[1].layout.OutputMapExtent() == 2);
+    assert(OutputLayoutFixtures[2].layout.OutputMapExtent() == 3);
+    const auto with_misc = OutputLayoutFixtures[4].layout;
+    assert(with_misc.RawTarget(Vector::Misc) == 13);
+    assert(with_misc.RawTarget(Vector::ClipCull0) == 14);
+    assert(with_misc.RawTarget(Vector::ClipCull1) == 15);
+    assert(with_misc.PackedTarget(Vector::ClipCull0) == 14);
+    assert(with_misc.PackedTarget(Vector::ClipCull1) == 15);
+    for (const auto& fixture : OutputLayoutFixtures)
+        assert(Shader::GraphicsOutputLayout::Decode(fixture.layout.Encode()) == fixture.layout);
+
+    R::TriangleDrawInput input;
+    input.vertex_count = 3;
+    input.strict = false;
+    const auto vertex_plan = R::BuildTriangleDraw(input);
+    assert(vertex_plan.status == R::DrawStatus::Success);
+
+    const T::PatchIdentity patch{};
+    const std::array<T::DomainPoint, 3> points{};
+    const std::array<T::PrimitiveEvent, 1> events{{{0, 3, {0, 1, 2}, 2}}};
+    const T::PatchMesh mesh{patch, points, events};
+    T::ReplayProfile profile;
+    profile.reuse = T::ReusePolicy::Disabled;
+    profile.capacity = 0;
+    const auto tes_plan = T::BuildReplay(std::span{&mesh, 1}, profile, {3, 1, 1, 3}, false);
+    assert(tes_plan && tes_plan.waves.size() == 1);
+
+    R::CpuDrawBackend backend;
+    for (const auto& fixture : OutputLayoutFixtures) {
+        const auto code = GraphicsOutputProgram(fixture.layout, fixture.clip_mask,
+                                                fixture.cull_mask, fixture.misc_components);
+        R::VertexStage vertex{};
+        vertex.code = code;
+        vertex.clip_distance_mask = fixture.clip_mask;
+        vertex.cull_distance_mask = fixture.cull_mask;
+        vertex.read_render_target_index = (fixture.misc_components & 4u) != 0;
+        vertex.output_layout = fixture.layout;
+        const auto evaluated = R::EvaluateVertexStage(vertex_plan, vertex, backend);
+        assert(evaluated.status == R::DrawStatus::Success && evaluated.outputs.size() == 3);
+
+        std::vector<std::vector<Word>> states;
+        for (const auto& wave : tes_plan.waves) {
+            WorkgroupState group(wave.count, 0);
+            assert(group.Run(code, static_cast<Word>(code.size() + 1)) == Status::Halted);
+            states.push_back(R::Gpu::PackWorkgroup(wave.count, group, Status::Halted));
+        }
+        const auto tessellated = R::GatherTesOutputs(tes_plan, states, {}, fixture.clip_mask,
+                                                     fixture.cull_mask, fixture.layout);
+        assert(tessellated && tessellated->size() == 3);
+        for (const auto& output : evaluated.outputs) {
+            assert(output.clip_distance_mask == fixture.clip_mask);
+            assert(output.cull_distance_mask == fixture.cull_mask);
+            if (fixture.clip_mask & 1u)
+                assert(output.clip_distances[0] == std::bit_cast<Word>(0.25f));
+            if (fixture.cull_mask & (1u << 4))
+                assert(output.cull_distances[4] == std::bit_cast<Word>(0.75f));
+            assert(output.has_layer == bool(fixture.misc_components & 4u));
+            if (output.has_layer)
+                assert(output.layer == 7);
+        }
+        for (const auto& output : *tessellated) {
+            assert(output.clip_distance_mask == fixture.clip_mask);
+            assert(output.cull_distance_mask == fixture.cull_mask);
+            if (fixture.clip_mask & 1u)
+                assert(output.clip_distances[0] == std::bit_cast<Word>(0.25f));
+            if (fixture.cull_mask & (1u << 4))
+                assert(output.cull_distances[4] == std::bit_cast<Word>(0.75f));
+            assert(output.has_layer == bool(fixture.misc_components & 4u));
+            if (output.has_layer)
+                assert(output.layer == 7);
+        }
+    }
+
+    const auto partial = GraphicsOutputProgram(OutputLayoutFixtures[1].layout, 3, 0, 0, 1);
+    WorkgroupState partial_group(1, 0);
+    assert(partial_group.Run(partial, static_cast<Word>(partial.size() + 1)) == Status::Halted);
+    const auto packed = R::Gpu::PackWorkgroup(1, partial_group, Status::Halted);
+    R::VertexOutput output{patch, {}, {}};
+    assert(!R::ReadVertexDistances(packed, 1, 0, 3, 0, output, 0,
+                                   OutputLayoutFixtures[1].layout));
+}
+
+static void CheckGeometryOutputSlotLayouts() {
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> inputs{
+        R::VertexOutput{patch, {0, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x3f800000u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0, 0x3f800000u, 0, 0x3f800000u}, {}},
+    };
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 2}}};
+    R::CpuDrawBackend backend;
+    for (const auto& fixture : OutputLayoutFixtures) {
+        const Word distance0 = (fixture.clip_mask | fixture.cull_mask) & 15u;
+        const Word distance1 = ((fixture.clip_mask | fixture.cull_mask) >> 4) & 15u;
+        Word special_targets = fixture.misc_components ? GeometrySpecialMisc : 0u;
+        special_targets |= distance0 ? GeometrySpecialClipCull0 : 0u;
+        special_targets |= distance1 ? GeometrySpecialClipCull1 : 0u;
+        const Word special_components = fixture.misc_components | (distance0 << 4) |
+                                        (distance1 << 8);
+        std::vector<Instruction> code;
+        for (Word vertex = 0; vertex < 3; ++vertex) {
+            AppendGraphicsOutputExports(code, fixture.layout, fixture.clip_mask,
+                                        fixture.cull_mask, fixture.misc_components);
+            code.push_back({Op::GeometryEmit, 0, 0, 8, 2});
+        }
+        code.push_back({Op::Halt});
+        R::GeometryStage stage{};
+        stage.code = code;
+        stage.input_corners = 3;
+        stage.output_special_targets = special_targets;
+        stage.output_special_components = special_components;
+        stage.input_slot = 4;
+        stage.output_slot = 8;
+        stage.max_vertices = 3;
+        stage.clip_distance_mask = fixture.clip_mask;
+        stage.cull_distance_mask = fixture.cull_mask;
+        stage.read_render_target_index = (fixture.misc_components & 4u) != 0;
+        stage.output_layout = fixture.layout;
+        const auto result = R::ExecuteGeometryStage(inputs, primitives, stage, backend, false);
+        assert(result.status == R::DrawStatus::Success && result.vertices.size() == 3);
+        for (const auto& output : result.vertices) {
+            assert(output.clip_distance_mask == fixture.clip_mask);
+            assert(output.cull_distance_mask == fixture.cull_mask);
+            if (fixture.clip_mask & 1u)
+                assert(output.clip_distances[0] == std::bit_cast<Word>(0.25f));
+            if (fixture.cull_mask & (1u << 4))
+                assert(output.cull_distances[4] == std::bit_cast<Word>(0.75f));
+            assert(output.has_layer == bool(fixture.misc_components & 4u));
+            if (output.has_layer)
+                assert(output.layer == 7);
+        }
+    }
+
+    const auto& fixture = OutputLayoutFixtures[1];
+    std::vector<Instruction> incomplete;
+    AppendGraphicsOutputExports(incomplete, fixture.layout, 3, 0, 0, 1);
+    for (Word vertex = 0; vertex < 3; ++vertex)
+        incomplete.push_back({Op::GeometryEmit, 0, 0, 8, 2});
+    incomplete.push_back({Op::Halt});
+    R::GeometryStage stage{};
+    stage.code = incomplete;
+    stage.input_corners = 3;
+    stage.output_special_targets = GeometrySpecialClipCull0;
+    stage.output_special_components = 3u << 4;
+    stage.input_slot = 4;
+    stage.output_slot = 8;
+    stage.max_vertices = 3;
+    stage.clip_distance_mask = 3;
+    stage.output_layout = fixture.layout;
+    assert(R::ExecuteGeometryStage(inputs, primitives, stage, backend, false).status ==
+           R::DrawStatus::ShaderFailed);
 }
 
 static void CheckGeometryOutputTopology() {
@@ -2227,8 +2535,9 @@ static void CheckRectangleDistanceAdmission() {
     }
     assert(R::SetupScreenRectangle(with_clip, 2, viewport).status == F::RasterStatus::Success);
     with_clip[1].clip_distances[0] = bits(-1.f);
-    assert(R::SetupScreenRectangle(with_clip, 2, viewport).status ==
-           F::RasterStatus::UnverifiedTopology);
+    const auto clipped_distance = R::SetupScreenRectangle(with_clip, 2, viewport);
+    assert(clipped_distance.status == F::RasterStatus::Success &&
+           !clipped_distance.triangles.empty());
 
     auto with_cull = vertices;
     for (auto& vertex : with_cull) {
@@ -2246,8 +2555,9 @@ static void CheckRectangleDistanceAdmission() {
     assert(R::SetupScreenRectangle(with_user_clip, 2, viewport, options).status ==
            F::RasterStatus::Success);
     planes[0] = {1, 0, 0, -0.5};
-    assert(R::SetupScreenRectangle(with_user_clip, 2, viewport, options).status ==
-           F::RasterStatus::UnverifiedTopology);
+    const auto clipped_user_plane = R::SetupScreenRectangle(with_user_clip, 2, viewport, options);
+    assert(clipped_user_plane.status == F::RasterStatus::Success &&
+           !clipped_user_plane.triangles.empty());
 
     auto overlapping = vertices;
     overlapping[0].clip_distance_mask = overlapping[0].cull_distance_mask = 1;
@@ -2353,6 +2663,8 @@ int main() {
     CheckScheduledGeometry();
     CheckGeometryMiscCutFlag();
     CheckGeometrySpecialInput();
+    CheckVertexAndTesOutputSlotLayouts();
+    CheckGeometryOutputSlotLayouts();
     CheckGeometryOutputTopology();
     CheckRectangleDistanceAdmission();
     CheckVertexLayerKillConflict();
@@ -2382,6 +2694,8 @@ int main() {
     CheckVertexStorageEffects();
     CheckStencilExportsAndDepthBounds();
     CheckDrawWaveSchedule();
+    CheckPostShaderDepthOrderAdmission();
+    CheckProvokingLayerAndViewport();
     CheckDrawWaveSlicePublication();
     CheckCertifiedVertexSynchronization();
     CheckCertifiedDrawTransaction();
