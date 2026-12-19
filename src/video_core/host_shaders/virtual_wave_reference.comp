@@ -2630,10 +2630,64 @@ bool fix_cube_coordinates(inout uint x,inout uint y,inout uint z,uint slices) {
     z=floatBitsToUint(float(layer));
     return true;
 }
-// Candidate seamless cube topology, matching virtual_cube_edges.h.
 const int CUBE_N[6]=int[6](1,-1,2,-2,3,-3);
 const int CUBE_S[6]=int[6](-3,3,1,1,1,-1);
 const int CUBE_T[6]=int[6](-2,-2,3,-3,-2,-2);
+int cube_axis_component(ivec3 direction,int axis) {
+    int value=direction[abs(axis)-1];
+    return axis<0?-value:value;
+}
+bool cube_project_face_q8(int u,int v,uint face,uint source_face,uint size,
+                           out int qx,out int qy) {
+    if(u<0||u>256||v<0||v>256||face>=6u||source_face>=6u||size==0u||size>16384u)
+        return false;
+    int s=2*u-256,t=2*v-256;
+    ivec3 direction;
+    switch(face) {
+    case 0u: direction=ivec3(256,-t,-s); break;
+    case 1u: direction=ivec3(-256,-t,s); break;
+    case 2u: direction=ivec3(s,256,t); break;
+    case 3u: direction=ivec3(s,-256,-t); break;
+    case 4u: direction=ivec3(s,-t,256); break;
+    case 5u: direction=ivec3(-s,-t,-256); break;
+    default: return false;
+    }
+    int denominator=cube_axis_component(direction,CUBE_N[source_face]);
+    if(denominator<=0)return false;
+    int sx=(cube_axis_component(direction,CUBE_S[source_face])+denominator)*int(size)*128;
+    int sy=(cube_axis_component(direction,CUBE_T[source_face])+denominator)*int(size)*128;
+    qx=sx/denominator;
+    qy=sy/denominator;
+    if(sx<0&&sx%denominator!=0)qx--;
+    if(sy<0&&sy%denominator!=0)qy--;
+    return true;
+}
+bool cube_quad_lod_q8(uint base,uint reg,uint lane,uint size,uint slices,uvec2 valid,out int lod) {
+    uint first=lane&~3u;
+    uvec2 mask=first<32u?uvec2(15u<<first,0u):uvec2(0u,15u<<(first-32u));
+    if(!empty_mask(mask&~valid)||!defined_mask(base,reg,mask)||
+       !defined_mask(base,reg+1u,mask)||!defined_mask(base,reg+2u,mask))return false;
+    int x[4],y[4];
+    uint source_face=0u,source_cube=0u;
+    for(uint i=0u;i<4u;++i) {
+        uint u=read_v(base,reg,first+i),v=read_v(base,reg+1u,first+i);
+        uint z=read_v(base,reg+2u,first+i);
+        if(!fix_cube_coordinates(u,v,z,slices))return false;
+        int uq,vq;
+        if(!texture_coordinate(u,1u,uq)||!texture_coordinate(v,1u,vq))return false;
+        uint layer=uint(uintBitsToFloat(z));
+        if(i==0u) { source_face=layer%6u; source_cube=layer/6u; }
+        else if(layer/6u!=source_cube)return false;
+        if(!cube_project_face_q8(uq,vq,layer%6u,source_face,size,x[i],y[i]))return false;
+    }
+    uint row=lane&2u,col=lane&1u;
+    lod=max(gradient_lod_q8(uint(abs(x[row]-x[row+1u])),
+                            uint(abs(y[row]-y[row+1u])),0u),
+            gradient_lod_q8(uint(abs(x[col]-x[col+2u])),
+                            uint(abs(y[col]-y[col+2u])),0u));
+    return true;
+}
+// Candidate seamless cube topology, matching virtual_cube_edges.h.
 uint cube_project(int axis,int normal,int tangent,uint at,uint size) {
     if(axis==normal)return size-1u;
     if(axis==-normal)return 0u;
@@ -4364,22 +4418,14 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             continue;
         }
         if(cube&&!fix_cube_coordinates(x,y,z,slices))return UNDEFINED_INPUT;
-        if(cube&&needs_implicit_lod) {
-            uint first_lane=lane&~3u;
-            uvec2 quad=first_lane<32u?uvec2(15u<<first_lane,0u):uvec2(0u,15u<<(first_lane-32u));
-            if(!empty_mask(quad&~valid)||!defined_mask(base,coordinate_reg,quad)||
-               !defined_mask(base,coordinate_reg+1u,quad)||
-               !defined_mask(base,coordinate_reg+2u,quad))return UNDEFINED_INPUT;
-            for(uint i=first_lane;i<first_lane+4u;++i) {
-                uint qx=read_v(base,coordinate_reg,i),qy=read_v(base,coordinate_reg+1u,i);
-                uint qz=read_v(base,coordinate_reg+2u,i);
-                if(!fix_cube_coordinates(qx,qy,qz,slices)||qz!=z)return UNDEFINED_INPUT;
-            }
-        }
         if (lod_query) {
             int raw;
-            if (!quad_lod_q8(base, coordinate_reg, lane, bw, one_d ? 0u : bh,
-                             volume ? slices : 0u, valid, raw) || raw == -8192)
+            bool lod_valid = cube ? cube_quad_lod_q8(base, coordinate_reg, lane, bw,
+                                                     slices, valid, raw) :
+                                    quad_lod_q8(base, coordinate_reg, lane, bw,
+                                                one_d ? 0u : bh, volume ? slices : 0u,
+                                                valid, raw);
+            if (!lod_valid || raw == -8192)
                 return UNDEFINED_INPUT;
             int biased = raw + lod_bias;
             uint level = min(uint(clamp(biased, int(min_lod), int(max_lod))), (levels - 1u) * 256u);
@@ -4401,7 +4447,11 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                                     one_d?0u:bh,volume?slices:0u,lod))
                     return UNDEFINED_INPUT;
             } else if(needs_implicit_lod) {
-                if(!quad_lod_q8(base,coordinate_reg,lane,bw,one_d?0u:bh,volume?slices:0u,valid,lod))
+                bool lod_valid=cube ? cube_quad_lod_q8(base,coordinate_reg,lane,bw,
+                                                       slices,valid,lod) :
+                                      quad_lod_q8(base,coordinate_reg,lane,bw,
+                                                  one_d?0u:bh,volume?slices:0u,valid,lod);
+                if(!lod_valid)
                     return UNDEFINED_INPUT;
             }
             if(sample_bias) {

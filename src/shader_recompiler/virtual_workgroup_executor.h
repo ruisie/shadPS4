@@ -2202,6 +2202,49 @@ private:
         return std::max(horizontal, vertical);
     }
 
+    static std::optional<std::int32_t> CubeQuadLodQ8(const WaveState& wave, Word reg,
+                                                     Word lane, Word size, Word slices) {
+        const Word first = lane & ~3u;
+        const Mask quad = Mask{15} << first;
+        if ((wave.valid & quad) != quad || (wave.vector_defined[reg] & quad) != quad ||
+            (wave.vector_defined[reg + 1] & quad) != quad ||
+            (wave.vector_defined[reg + 2] & quad) != quad)
+            return std::nullopt;
+        std::array<std::int32_t, 4> x{}, y{};
+        Word source_face = 0;
+        Word source_cube = 0;
+        for (Word i = 0; i < 4; ++i) {
+            Word u = wave.vgpr[reg][first + i];
+            Word v = wave.vgpr[reg + 1][first + i];
+            Word layer = wave.vgpr[reg + 2][first + i];
+            if (!CubeTexture::FixCoordinates(u, v, layer, slices))
+                return std::nullopt;
+            const auto uq = TextureCoordinate(u, 1);
+            const auto vq = TextureCoordinate(v, 1);
+            if (!uq || !vq)
+                return std::nullopt;
+            const Word layer_index = static_cast<Word>(std::bit_cast<float>(layer));
+            if (i == 0) {
+                source_face = layer_index % 6u;
+                source_cube = layer_index / 6u;
+            } else if (layer_index / 6u != source_cube) {
+                return std::nullopt;
+            }
+            const auto projected = CubeTexture::ProjectFaceQ8(*uq, *vq, layer_index % 6u,
+                                                               source_face, size);
+            if (!projected)
+                return std::nullopt;
+            x[i] = (*projected)[0];
+            y[i] = (*projected)[1];
+        }
+        const auto delta = [](std::int32_t a, std::int32_t b) {
+            return static_cast<Word>(a >= b ? a - b : b - a);
+        };
+        const Word row = lane & 2u, col = lane & 1u;
+        return std::max(GradientLodQ8(delta(x[row], x[row + 1]), delta(y[row], y[row + 1])),
+                        GradientLodQ8(delta(x[col], x[col + 2]), delta(y[col], y[col + 2])));
+    }
+
     static std::int32_t FloorQ8(std::int32_t q) {
         return q >= 0 ? q / 256 : -((-q + 255) / 256);
     }
@@ -2893,27 +2936,13 @@ private:
             }
             if (cube && !CubeTexture::FixCoordinates(x, y, z, slices))
                 return Status::UndefinedInput;
-            // With a fixed face, subtracting 1 from each S/T coordinate
-            // cancels in the Q8 gradient. Across faces the guest gradient
-            // semantics are not certified; do not guess a mip level.
-            if (cube && needs_implicit_lod) {
-                const Word first = lane & ~3u;
-                const Mask quad = Mask{15} << first;
-                if ((wave.valid & quad) != quad ||
-                    (wave.vector_defined[coordinate_reg] & quad) != quad ||
-                    (wave.vector_defined[coordinate_reg + 1] & quad) != quad ||
-                    (wave.vector_defined[coordinate_reg + 2] & quad) != quad)
-                    return Status::UndefinedInput;
-                for (Word i = first; i < first + 4; ++i) {
-                    Word qx = wave.vgpr[coordinate_reg][i], qy = wave.vgpr[coordinate_reg + 1][i];
-                    Word qz = wave.vgpr[coordinate_reg + 2][i];
-                    if (!CubeTexture::FixCoordinates(qx, qy, qz, slices) || qz != z)
-                        return Status::UndefinedInput;
-                }
-            }
             if (lod_query) {
-                const auto raw = QuadLodQ8(wave, coordinate_reg, lane, base_width,
-                                          one_d ? 0u : base_height, volume ? slices : 0);
+                const auto raw = cube
+                                     ? CubeQuadLodQ8(wave, coordinate_reg, lane, base_width,
+                                                     slices)
+                                     : QuadLodQ8(wave, coordinate_reg, lane, base_width,
+                                                 one_d ? 0u : base_height,
+                                                 volume ? slices : 0);
                 // -8192 is the zero-gradient sentinel of the sampling
                 // profile, not a certified guest-visible log(0) result.
                 if (!raw || *raw == -8192)
@@ -2944,8 +2973,9 @@ private:
                                         coarse_gradients ? lane & ~3u : lane, base_width,
                                         one_d ? 0u : base_height, volume ? slices : 0);
                 else if (needs_implicit_lod)
-                    lod = QuadLodQ8(wave, coordinate_reg, lane, base_width,
-                                    one_d ? 0u : base_height, volume ? slices : 0);
+                    lod = cube ? CubeQuadLodQ8(wave, coordinate_reg, lane, base_width, slices)
+                               : QuadLodQ8(wave, coordinate_reg, lane, base_width,
+                                           one_d ? 0u : base_height, volume ? slices : 0);
                 if (!lod)
                     return Status::UndefinedInput;
                 if (sample_bias) {

@@ -22,6 +22,48 @@ struct EdgeFootprint {
 constexpr std::array<int, 6> Normal{1, -1, 2, -2, 3, -3};
 constexpr std::array<int, 6> AxisS{-3, 3, 1, 1, 1, -1};
 constexpr std::array<int, 6> AxisT{-2, -2, 3, -3, -2, -2};
+
+constexpr int FloorDivide(std::int64_t numerator, std::int64_t denominator) {
+    const auto quotient = numerator / denominator;
+    const auto remainder = numerator % denominator;
+    return static_cast<int>(quotient - (remainder < 0 ? 1 : 0));
+}
+
+// Reconstruct the direction represented by the guest's face-local S/T and
+// project it onto one selected face. Coordinates and the returned texel
+// coordinates are Q8; the upper-left lane chooses the shared derivative face.
+constexpr std::optional<std::array<int, 2>> ProjectFaceQ8(int u, int v, Word face,
+                                                          Word source_face, Word size) {
+    if (u < 0 || u > 256 || v < 0 || v > 256 || face >= 6 || source_face >= 6 ||
+        !size || size > 16384)
+        return std::nullopt;
+    const int s = 2 * u - 256;
+    const int t = 2 * v - 256;
+    std::array<int, 3> direction{};
+    switch (face) {
+    case 0: direction = {256, -t, -s}; break;
+    case 1: direction = {-256, -t, s}; break;
+    case 2: direction = {s, 256, t}; break;
+    case 3: direction = {s, -256, -t}; break;
+    case 4: direction = {s, -t, 256}; break;
+    case 5: direction = {-s, -t, -256}; break;
+    default: return std::nullopt;
+    }
+    const auto component = [&](int axis) {
+        const int value = direction[static_cast<Word>(axis < 0 ? -axis : axis) - 1];
+        return axis < 0 ? -value : value;
+    };
+    const int denominator = component(Normal[source_face]);
+    if (denominator <= 0)
+        return std::nullopt;
+    const auto project = [&](int axis) {
+        const std::int64_t numerator =
+            std::int64_t{component(axis) + denominator} * size * 128;
+        return FloorDivide(numerator, denominator);
+    };
+    return std::array{project(AxisS[source_face]), project(AxisT[source_face])};
+}
+
 constexpr Word Face(int normal) {
     return static_cast<Word>(2 * ((normal < 0 ? -normal : normal) - 1) + (normal < 0));
 }

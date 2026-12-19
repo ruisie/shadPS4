@@ -136,9 +136,12 @@ CD の全 compare/clamp/offset encoding は native explicit-gradient lowering �
 2. 候補 2D の rho は `max(length(dx*size),length(dy*size))`。
    `rho==0` は negative LOD、その他は `log2(rho)`。
    既存 virtual の入出力精度と sampler の選択を共用し、候補のために CPU/GPU で
-   異なる組み込み近似を導入しない。cube は選んだ lane の face とその勾配を
-   face 空間に投影して rho を計算。各 lane の face と texel address は自分の値。
-   cube 角や `rho` 非有限は既存 evaluator の入力制約を満たさなければ拒否する。
+   異なる組み込み近似を導入しない。cube の implicit LOD は upper-left lane の face を
+   source として四方向を face 空間へ投影し、quad 共通の rho を計算する。source 面の
+   別の cube-array element の lane、source 面の背面になる lane、cube 角の未定義方向、
+   `rho` 非有限は拒否する。各 lane の texel
+   address は元の face と座標で独立に計算する。この source-face 選択は推定候補であり、
+   実機比較前の動作として扱う。
 3. 候補の順序は raw LOD、shader/sampler bias、shader の LOD clamp、sampler と
    view の range。CD の raw gradient LOD は選択 lane で quad 内共有し、trailing shader
    clamp と compare reference は各 lane の値を使う。
