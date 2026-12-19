@@ -1220,9 +1220,11 @@ inline PatchDrawPlan BuildPatchDraw(const TriangleDrawInput& input, Word control
             if (!end)
                 continue;
             const Word run_count = cursor - first;
-            if (run_count % control_points)
-                return {DrawStatus::InvalidInput, {}};
-            for (Word patch_first = first; patch_first < cursor;
+            // Patch lists assemble complete fixed-size primitives; trailing
+            // control points are discarded at restart and end-of-draw.
+            const Word complete_count = run_count - run_count % control_points;
+            const Word run_end = first + complete_count;
+            for (Word patch_first = first; patch_first < run_end;
                  patch_first += control_points) {
                 PatchInvocation item{{input.draw, 0, iid, patch_index++,
                                       static_cast<Word>(result.patches.size()), 0},
