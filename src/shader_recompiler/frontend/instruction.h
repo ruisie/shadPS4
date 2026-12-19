@@ -422,7 +422,7 @@ inline constexpr bool IsGcnWaitcntNoWait(const GcnInst& inst) {
 inline bool ValidDppCompareOperands(const GcnInst& inst, bool floating) {
     const auto& dpp = inst.src[0].dpp;
     if (inst.encoding != InstEncoding::VOPC || inst.dst[1].field != OperandField::VccLo ||
-        !dpp || !dpp->bc || dpp->row_mask != 15 || dpp->bank_mask != 15 || dpp->fetch_inactive)
+        !dpp || !dpp->bc || dpp->row_mask != 15 || dpp->bank_mask != 15)
         return false;
     const auto valid_source = [floating](const InstOperand& operand) {
         const auto& mod = operand.input_modifier;

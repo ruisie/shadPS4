@@ -605,7 +605,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             y.dpp.reset();
             const Word modifiers = (TakeFloatSignModifier(y) << 2) | TakeFloatSignModifier(x);
             const Word selectors = DppCompareFlag | a.dpp->raw_control |
-                                   (modifiers << DppCompareModifiersShift);
+                                   (modifiers << DppCompareModifiersShift) |
+                                   (a.dpp->fetch_inactive ? DppCompareFetchInactive : 0u);
             const auto control = integer
                 ? CompareControl(integer->predicate, integer->is_signed, integer->update_exec,
                                  OperandKind::Vector, OperandKind::Vector)
@@ -772,7 +773,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         if(a.dpp){
             const auto fn=DecodeModifierFunction(inst.opcode);
             const auto& dp=*a.dpp;
-            if(!fn||!Vector(dst)||dp.fetch_inactive||!ValidDppControl(dp.raw_control)||
+            if(!fn||!Vector(dst)||!ValidDppControl(dp.raw_control)||
                (ModifierUnary(*fn)?inst.encoding!=Gcn::InstEncoding::VOP1:
                                   inst.encoding!=Gcn::InstEncoding::VOP2))return bad();
             const bool floating=ModifierFloat(*fn) || *fn == ModifierFunction::MultiplyAccumulate;
@@ -784,7 +785,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op={Op::DppAlu,dst.code,x.code,ModifierUnary(*fn)?0u:y.code,
                 Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|
                 (Mask{dp.bank_mask}<<14)|(static_cast<Mask>(*fn)<<18)|
-                (Mask{floating?*fp32_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)};
+                (Mask{floating?*fp32_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)|
+                (Mask{dp.fetch_inactive}<<31)};
             result.code.push_back(op);
             continue;
         }

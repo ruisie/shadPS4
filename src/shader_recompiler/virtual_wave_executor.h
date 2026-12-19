@@ -35,6 +35,7 @@ constexpr Word Float16CompareSrc1High = 1u << 5;
 constexpr Word DppCompareFlag = 1u << 9;
 constexpr Word DppCompareControlMask = 511u;
 constexpr Word DppCompareModifiersShift = 10u;
+constexpr Word DppCompareFetchInactive = 1u << 14;
 constexpr Word Float16CompareFlag = 1u << 16;
 constexpr Mask LaneBit(unsigned lane) {
     return Mask{1} << lane;
@@ -2272,8 +2273,13 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                                  (selectors & DppCompareFlag);
         const bool sdwa_compare = selectors != 0 && i.op != Op::FloatAlu && !dpp_compare;
         const Word dpp_control = selectors & DppCompareControlMask;
-        const Word compare_modifiers = dpp_compare ? selectors >> DppCompareModifiersShift
-                                                   : selectors;
+        const Word compare_modifiers = dpp_compare
+                                           ? (selectors >> DppCompareModifiersShift) & 15u
+                                           : selectors;
+        const bool dpp_fetch_inactive = (selectors & DppCompareFetchInactive) != 0;
+        const Word dpp_compare_selectors = DppCompareFlag | DppCompareControlMask |
+                                           (15u << DppCompareModifiersShift) |
+                                           DppCompareFetchInactive;
         const Word fp_compare_controls =
             15u | (fp16_compare ? Float16CompareSrc0High | Float16CompareSrc1High : 0u);
         const bool invalid_selectors =
@@ -2286,6 +2292,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
              !Float32::ValidModifiers(static_cast<Float32::Function>(i.imm & 255u), selectors)) ||
             (dpp_compare && (fp16_compare || i.dst != 0 || !ValidDppControl(dpp_control) ||
                              ka != OperandKind::Vector || kb != OperandKind::Vector ||
+                             (selectors & ~dpp_compare_selectors) != 0u ||
                              compare_modifiers > (fp_compare ? 15u : 0u))) ||
             (sdwa_compare && (invalid_selectors ||
                               (i.dst && (!(i.dst & 1u) || i.dst >= OrdinaryScalarRegisters)))) ||
@@ -2341,7 +2348,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             if (!dpp_compare)
                 return read(ka, i.a, lane);
             const Word source = DppSource(dpp_control, lane);
-            if (source >= Width || !(active & LaneBit(source)))
+            if (source >= Width || !(s.valid & LaneBit(source)) ||
+                (!dpp_fetch_inactive && !(active & LaneBit(source))))
                 return 0u;
             if (!vd(i.a, LaneBit(source)))
                 return std::nullopt;
@@ -2546,11 +2554,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         const Word ctrl=Word(i.imm)&511u,rows=(Word(i.imm)>>10)&15u,
             banks=(Word(i.imm)>>14)&15u,mode=(Word(i.imm)>>23)&15u;
         const bool bound=(i.imm&512u)!=0;
+        const bool fetch_inactive=(i.imm&(Mask{1}<<31))!=0;
         const auto fn=static_cast<ModifierFunction>((i.imm>>18)&31u);
         const Word mod0=Word(i.imm>>27)&3u,mod1=Word(i.imm>>29)&3u;
         const bool unary=ModifierUnary(fn),accumulate=fn==ModifierFunction::MultiplyAccumulate,
                        floating=ModifierFloat(fn)||accumulate;
-        if(i.imm>=Mask{1}<<31||!ValidDppControl(ctrl)||!ValidModifier(fn)||
+        if((i.imm>>32)!=0||!ValidDppControl(ctrl)||!ValidModifier(fn)||
            !vr(i.dst)||!vr(i.a)||(unary?i.b!=0:!vr(i.b))||
            (!floating&&(mode||mod0||mod1)))return Status::InvalidProgram;
         std::array<Word,Width> values{};
@@ -2559,7 +2568,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             if(!(active&LaneBit(lane))||!(rows&(1u<<(lane/16)))||
                !(banks&(1u<<((lane%16)/4))))continue;
             const Word source=DppSource(ctrl,lane);
-            const bool available=source<Width&&(active&LaneBit(source));
+            const bool source_valid=source<Width&&(s.valid&LaneBit(source));
+            const bool available=source_valid&&(fetch_inactive||(active&LaneBit(source)));
             if(!available&&!bound)continue;
             if((available&&!vd(i.a,LaneBit(source)))||
                (!unary&&!vd(i.b,LaneBit(lane)))||

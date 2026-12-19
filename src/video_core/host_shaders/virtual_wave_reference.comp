@@ -2888,6 +2888,7 @@ const uint FLOAT16_COMPARE_SRC1_HIGH = 1u << 5u;
 const uint DPP_COMPARE = 1u << 9u;
 const uint DPP_COMPARE_CONTROL_MASK = 511u;
 const uint DPP_COMPARE_MODIFIERS_SHIFT = 10u;
+const uint DPP_COMPARE_FETCH_INACTIVE = 1u << 14u;
 bool valid_dpp(uint control);
 uint dpp_source(uint control, uint lane);
 
@@ -2902,7 +2903,8 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool dpp_compare = (op == V_COMPARE || fp_compare) && (imm.y & DPP_COMPARE) != 0u;
     bool sdwa_compare = imm.y != 0u && op != FLOAT_ALU && !dpp_compare;
     uint dpp_control = imm.y & DPP_COMPARE_CONTROL_MASK;
-    uint compare_modifiers = dpp_compare ? imm.y >> DPP_COMPARE_MODIFIERS_SHIFT : imm.y;
+    uint compare_modifiers = dpp_compare ? (imm.y >> DPP_COMPARE_MODIFIERS_SHIFT) & 15u : imm.y;
+    bool dpp_fetch_inactive = (imm.y & DPP_COMPARE_FETCH_INACTIVE) != 0u;
     uint fp_compare_controls = 15u | (fp16_compare ?
         FLOAT16_COMPARE_SRC0_HIGH | FLOAT16_COMPARE_SRC1_HIGH : 0u);
     bool invalid_selectors = fp_compare ? (imm.y & ~fp_compare_controls) != 256u
@@ -2911,7 +2913,11 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     if ((imm.x & ~(fp16_compare ? FLOAT16_COMPARE : 0u)) >= (floating ? 65536u : 4096u) ||
         (op==FLOAT_ALU&&!fp_valid_modifiers(f,imm.y))||
         (dpp_compare && (fp16_compare || dst != 0u || !valid_dpp(dpp_control) ||
-                         ka != 2u || kb != 2u || compare_modifiers > (fp_compare ? 15u : 0u))) ||
+                         ka != 2u || kb != 2u ||
+                         (imm.y & ~(DPP_COMPARE | DPP_COMPARE_CONTROL_MASK |
+                                    (15u << DPP_COMPARE_MODIFIERS_SHIFT) |
+                                    DPP_COMPARE_FETCH_INACTIVE)) != 0u ||
+                         compare_modifiers > (fp_compare ? 15u : 0u))) ||
         (sdwa_compare && (invalid_selectors ||
                           (dst != 0u && ((dst & 1u) == 0u || dst >= 104u)))) ||
         (floating ? f > (fp_compare ? 31u : FP_PACK_SNORM16)
@@ -2956,7 +2962,8 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
             uint x = read_operand(base, ka, a, lane, mask);
             if (dpp_compare) {
                 uint source = dpp_source(dpp_control, lane);
-                if (source >= 64u || !lane_set(mask, source)) x = 0u;
+                if (source >= 64u || !lane_set(valid, source) ||
+                    (!dpp_fetch_inactive && !lane_set(mask, source))) x = 0u;
                 else if (!lane_set(get_mask(base + VGPR_DEFINED + a * 2u), source)) return UNDEFINED_INPUT;
                 else x = read_v(base, a, source);
             }
@@ -3019,7 +3026,8 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
         if (compare) {
             if (dpp_compare) {
                 uint source = dpp_source(dpp_control, lane);
-                if (source >= 64u || !lane_set(mask, source)) lhs = 0u;
+                if (source >= 64u || !lane_set(valid, source) ||
+                    (!dpp_fetch_inactive && !lane_set(mask, source))) lhs = 0u;
                 else if (!lane_set(get_mask(base + VGPR_DEFINED + a * 2u), source)) return UNDEFINED_INPUT;
                 else lhs = read_v(base, a, source);
             }
@@ -6239,9 +6247,10 @@ uint step_wave(uint w) {
         uint ctrl=imm.x&511u,rows=(imm.x>>10u)&15u,banks=(imm.x>>14u)&15u,
              mode=(imm.x>>23u)&15u,f=(imm.x>>18u)&31u,
              m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
-        bool bound=(imm.x&512u)!=0u,unary=modifier_unary(f),accumulate=f==28u,
+        bool bound=(imm.x&512u)!=0u,fetch_inactive=(imm.x&0x80000000u)!=0u,
+             unary=modifier_unary(f),accumulate=f==28u,
              floating=modifier_float(f);
-        if(imm.y!=0u||(imm.x&0x80000000u)!=0u||!valid_dpp(ctrl)||f>30u||
+        if(imm.y!=0u||!valid_dpp(ctrl)||f>30u||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         uint values[64];uvec2 writes=uvec2(0u);
@@ -6249,7 +6258,8 @@ uint step_wave(uint w) {
             if(!lane_set(exec_mask,lane)||(rows&(1u<<(lane/16u)))==0u||
                (banks&(1u<<((lane%16u)/4u)))==0u)continue;
             uint src=dpp_source(ctrl,lane);
-            bool available=src<64u&&lane_set(exec_mask,src);
+            bool source_valid=src<64u&&lane_set(valid,src);
+            bool available=source_valid&&(fetch_inactive||lane_set(exec_mask,src));
             if(!available&&!bound)continue;
             if((available&&!lane_set(get_mask(base+VGPR_DEFINED+a*2u),src))||
                (!unary&&!lane_set(get_mask(base+VGPR_DEFINED+b*2u),lane)))return UNDEFINED_INPUT;
