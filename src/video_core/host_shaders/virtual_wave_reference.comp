@@ -3788,6 +3788,8 @@ bool fp64_conversion_admissible(uint f, uvec2 x) {
 }
 bool modifier_int_to_float(uint f){return f==31u||f==32u;}
 const uint MODIFIER_HALF_TO_F32 = 33u, MODIFIER_F32_TO_HALF = 34u;
+const uint MODIFIER_MUL_HIGH24_U = 35u, MODIFIER_MUL_HIGH24_S = 36u;
+const uint MODIFIER_MAX = MODIFIER_MUL_HIGH24_S;
 bool modifier_half_conversion(uint f){return f==MODIFIER_HALF_TO_F32||f==MODIFIER_F32_TO_HALF;}
 bool valid_sdwa_float_selection(uint f,uint src,uint dst){
     if(f==MODIFIER_HALF_TO_F32)return (src==4u||src==5u)&&dst==6u;
@@ -3869,6 +3871,14 @@ uint modifier_eval(uint f,uint x,uint y,uint mode,uint lane){
     case 32u:return fp_eval(8u,x,0u,mode);
     case 33u:return fp_eval(F16_TO_F32,x,0u,mode);
     case 34u:return fp_eval(F32_TO_F16,x,0u,mode);
+    case MODIFIER_MUL_HIGH24_U: {
+        uint hi,lo; umulExtended(x&0xffffffu,y&0xffffffu,hi,lo); return hi;
+    }
+    case MODIFIER_MUL_HIGH24_S: {
+        int sx=int(((x&0xffffffu)^0x800000u)-0x800000u);
+        int sy=int(((y&0xffffffu)^0x800000u)-0x800000u);
+        int hi,lo; imulExtended(sx,sy,hi,lo); return uint(hi);
+    }
     case 29u:
     case 30u: {
         uint count=f==29u?(lane<32u?lane:32u):(lane<32u?0u:lane-32u);
@@ -5726,7 +5736,7 @@ uint unpack_precision_mode(uint mode, bool wide) {
     mode >>= wide ? 2u : 0u;
     return (mode & 3u) | ((mode >> 2u) & 12u);
 }
-uint apply_float_mode(uint op, uint value, uint override_bits) {
+uint apply_float_mode(uint op, uint value, uint override_bits, uint extension) {
     uint mask;
     uint bits;
     uint shift;
@@ -5765,7 +5775,7 @@ uint apply_float_mode(uint op, uint value, uint override_bits) {
         break;
     }
     case DPP_ALU: {
-        uint fn = ((value >> 18u) & 31u) | ((value >> 26u) & 32u);
+        uint fn = ((value >> 18u) & 31u) | ((extension & 1u) << 5u);
         if (!modifier_float(fn) && fn != 28u) return value;
         shift = 23u; wide = false;
         break;
@@ -5793,7 +5803,7 @@ uint step_wave(uint w) {
     }
     if (words[base + FLOAT_MODE_OVERRIDE] != 0u && op != SCALAR_READ_FLOAT_MODE &&
         op != SCALAR_WRITE_FLOAT_MODE)
-        imm.x = apply_float_mode(op, imm.x, words[base + FLOAT_MODE_OVERRIDE]);
+        imm.x = apply_float_mode(op, imm.x, words[base + FLOAT_MODE_OVERRIDE], imm.y);
     if (op == GWS) {
         bool retired;
         uint status = step_gws(w, base, exec_mask, dst, a, b, imm, retired);
@@ -6306,7 +6316,7 @@ uint step_wave(uint w) {
             ? s0==6u||ds!=6u||m0!=0u||imm.y!=0u||(f==32u&&sx)
             : !valid_sdwa_float_selection(f,s0,ds)||s1!=6u||sx||sy||
                   (modifier_half_conversion(f)&&imm.y!=0u);
-        if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>MODIFIER_F32_TO_HALF||dst>=256u||
+        if((imm.x&(1u<<31u))!=0u||imm.y>7u||f>MODIFIER_MAX||dst>=256u||
            s0>6u||s1>6u||ds>6u||unused>2u||!valid_operand(ka,a,true)||
            !valid_operand(kb,b,true)||
             (floating ? bad_float_selection :
@@ -6341,12 +6351,12 @@ uint step_wave(uint w) {
     }
     case DPP_ALU: {
         uint ctrl=imm.x&511u,rows=(imm.x>>10u)&15u,banks=(imm.x>>14u)&15u,
-             mode=(imm.x>>23u)&15u,f=(imm.x>>18u)&31u,
+             mode=(imm.x>>23u)&15u,f=((imm.x>>18u)&31u)|((imm.y&1u)<<5u),
              m0=(imm.x>>27u)&3u,m1=(imm.x>>29u)&3u;
         bool bound=(imm.x&512u)!=0u,fetch_inactive=(imm.x&0x80000000u)!=0u,
              unary=modifier_unary(f),accumulate=f==28u,
              floating=modifier_float(f);
-        if(imm.y!=0u||!valid_dpp(ctrl)||f>30u||
+        if((imm.y&~1u)!=0u||!valid_dpp(ctrl)||f>MODIFIER_MAX||
            dst>=256u||a>=256u||(unary?b!=0u:b>=256u)||
            (!floating&&(mode!=0u||m0!=0u||m1!=0u)))return INVALID;
         uint values[64];uvec2 writes=uvec2(0u);

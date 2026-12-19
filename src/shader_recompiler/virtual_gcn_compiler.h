@@ -522,6 +522,8 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     case Opcode::V_BFM_B32:return F::MaskBits;
     case Opcode::V_MUL_I32_I24:return F::Mul24S;
     case Opcode::V_MUL_U32_U24:return F::Mul24U;
+    case Opcode::V_MUL_HI_U32_U24:return F::MulHigh24U;
+    case Opcode::V_MUL_HI_I32_I24:return F::MulHigh24S;
     default:return std::nullopt;
     }
 }
@@ -783,9 +785,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if(!Vector(x)||(!ModifierUnary(*fn)&&!Vector(y))||(!floating&&(m0||m1)))return bad();
             op={Op::DppAlu,dst.code,x.code,ModifierUnary(*fn)?0u:y.code,
                 Mask{dp.raw_control}|(Mask{dp.bc}<<9)|(Mask{dp.row_mask}<<10)|
-                (Mask{dp.bank_mask}<<14)|(static_cast<Mask>(*fn)<<18)|
+                (Mask{dp.bank_mask}<<14)|(Mask{static_cast<Word>(*fn)&31u}<<18)|
                 (Mask{floating?*fp32_mode:0u}<<23)|(Mask{m0}<<27)|(Mask{m1}<<29)|
-                (Mask{dp.fetch_inactive}<<31)};
+                (Mask{dp.fetch_inactive}<<31)|(Mask{static_cast<Word>(*fn)>>5}<<32)};
             result.code.push_back(op);
             continue;
         }

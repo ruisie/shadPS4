@@ -1020,8 +1020,10 @@ enum class ModifierFunction : Word {
     LaneMaskCountLow, LaneMaskCountHigh,
     SignedToF32, UnsignedToF32,
     HalfToF32, F32ToHalf,
+    MulHigh24U, MulHigh24S,
 };
 static_assert(static_cast<Word>(ModifierFunction::MultiplyAccumulate) < 32);
+static_assert(static_cast<Word>(ModifierFunction::MulHigh24S) < 64);
 constexpr bool ModifierIntToFloat(ModifierFunction f) {
     return f == ModifierFunction::SignedToF32 || f == ModifierFunction::UnsignedToF32;
 }
@@ -1046,7 +1048,7 @@ constexpr bool ModifierFloat(ModifierFunction f) {
            ModifierIntToFloat(f) || ModifierHalfConversion(f);
 }
 constexpr bool ValidModifier(ModifierFunction f) {
-    return f <= ModifierFunction::F32ToHalf;
+    return f <= ModifierFunction::MulHigh24S;
 }
 constexpr Float32::Function ModifierFloatFunction(ModifierFunction f) {
     using F = ModifierFunction;
@@ -1112,7 +1114,7 @@ inline Mask ApplyInstructionFloatMode(Op op, Mask imm, Word override_bits) {
     }
     case Op::DppAlu: {
         const auto fn = static_cast<ModifierFunction>(((imm >> 18u) & 31u) |
-                                                       ((imm >> 26u) & 32u));
+                                                       (((imm >> 32u) & 1u) << 5u));
         return (ModifierFloat(fn) || fn == ModifierFunction::MultiplyAccumulate)
                    ? patch(imm, 23u, false)
                    : imm;
@@ -1178,6 +1180,8 @@ inline Word EvalModifier(ModifierFunction f, Word x, Word y, Word mode, Word lan
     case F::ShlRev:return y<<(x&31u);
     case F::ShrRev:return y>>(x&31u);
     case F::SarRev:return EvalAlu(AluFunction::Sar,y,x,false,true).value;
+    case F::MulHigh24U:return EvalAlu(AluFunction::MulHigh24U,x,y,false,true).value;
+    case F::MulHigh24S:return EvalAlu(AluFunction::MulHigh24S,x,y,false,true).value;
     case F::FindLow:
         return x ? std::countr_zero(x) : ~0u;
     case F::FindHighU:
@@ -2563,11 +2567,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             banks=(Word(i.imm)>>14)&15u,mode=(Word(i.imm)>>23)&15u;
         const bool bound=(i.imm&512u)!=0;
         const bool fetch_inactive=(i.imm&(Mask{1}<<31))!=0;
-        const auto fn=static_cast<ModifierFunction>((i.imm>>18)&31u);
+        const auto fn=static_cast<ModifierFunction>(((i.imm>>18)&31u)|
+                                                     (((i.imm>>32)&1u)<<5));
         const Word mod0=Word(i.imm>>27)&3u,mod1=Word(i.imm>>29)&3u;
         const bool unary=ModifierUnary(fn),accumulate=fn==ModifierFunction::MultiplyAccumulate,
                        floating=ModifierFloat(fn)||accumulate;
-        if((i.imm>>32)!=0||!ValidDppControl(ctrl)||!ValidModifier(fn)||
+        if((i.imm>>33)!=0||!ValidDppControl(ctrl)||!ValidModifier(fn)||
            !vr(i.dst)||!vr(i.a)||(unary?i.b!=0:!vr(i.b))||
            (!floating&&(mode||mod0||mod1)))return Status::InvalidProgram;
         std::array<Word,Width> values{};
