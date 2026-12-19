@@ -332,9 +332,9 @@ address modes to each tap and return the selected components in the Vulkan nativ
 `(x0,y1)`, `(x1,y1)`, `(x1,y0)`, `(x0,y0)`. The offset variant displaces this footprint with its
 signed packed X/Y fields. The four values are returned without filtering. Every tap uses the
 same array layer, and all four results are computed before writing an aliased destination.
-Normalized cube color gather admits level zero and quad-shared implicit or explicit LOD with nearest
-mip selection. Explicit-gradient gather remains rejected because the candidate does not yet share
-the guest quad LOD for those operands. With
+Normalized cube color gather admits level zero, explicit LOD, quad-shared implicit LOD, and
+per-lane explicit-gradient LOD with nearest mip selection. Coarse-gradient gather remains rejected
+by the instruction operand rules. With
 seamless filtering enabled, color taps crossing one face edge map to the adjacent face; a footprint tap
 crossing two edges has no unique face in this candidate and rejects the instruction. Cube gather
 applies the signed offset before building the 2x2 footprint and rejects an adjusted coordinate
@@ -342,8 +342,8 @@ outside its selected face. Cube depth comparisons apply the comparison to each s
 seamless edge-mapped depth tap before gather or PCF interpolation. Seamless edge filtering follows
 the same one-edge mapping as color sampling; a bilinear tap crossing two edges uses the existing
 deterministic three-face corner average, with each comparison evaluated before that average. Cube
-comparison gather further requires level zero or explicit LOD. Trilinear mip selection and ambiguous
-cube-corner gathers remain rejected.
+comparison gather uses the same level-zero, explicit, implicit, or per-lane explicit-gradient mip
+selection as color gather. Trilinear mip selection and ambiguous cube-corner gathers remain rejected.
 [Vulkan texel gathering](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather)
 
 Comparison sampling requires a depth-aspect resource snapshot and a defined per-lane reference

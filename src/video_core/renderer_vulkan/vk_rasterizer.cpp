@@ -1194,16 +1194,11 @@ struct VirtualSampledImage {
         const bool query = inst.imm & 131072u;
         const bool gather = inst.imm & V::ImageGather;
         const bool comparison = inst.imm & V::ImageDepthCompare;
-        const bool explicit_lod = inst.imm & 32768u;
-        const bool level_zero = inst.imm & 128u;
         if (!query && bool(inst.imm & V::ImageDepthCompare) != depth)
-            return false;
-        if (cube && comparison && gather && !level_zero && !explicit_lod)
             return false;
         return (cube || bool(inst.imm & V::ImageArrayView) == array) &&
                (!(volume || layout.Is1D()) || !gather) &&
-               (!cube || !(inst.imm & 32u)) &&
-               (!(cube && gather) || !(inst.imm & V::ImageExplicitGradients));
+               (!cube || !(inst.imm & 32u));
     }
 
     bool Matches(const VideoCore::Image& image) const {

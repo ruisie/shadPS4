@@ -2740,8 +2740,6 @@ private:
         // the selected face before seamless filtering.
         if (cube && unnormalized)
             return Status::InvalidProgram;
-        if (cube && gather && explicit_gradients && !level_zero)
-            return Status::InvalidProgram;
         if ((comparison && (volume || one_d)) || (gather && (volume || one_d)))
             return Status::InvalidProgram;
         const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
@@ -2895,8 +2893,6 @@ private:
             linear_min = min == 1;
             seamless_cube = cube && !(s0 & (1u << 28));
         }
-        if (comparison && cube && gather && !level_zero && !explicit_lod)
-            return Status::InvalidProgram;
         const bool select_texel_filter = linear_mag != linear_min && !min_lod && max_lod != 0;
         const bool needs_implicit_lod =
             implicit_lod && (lod_query || (levels > 1 && mip_filter) || select_texel_filter);
