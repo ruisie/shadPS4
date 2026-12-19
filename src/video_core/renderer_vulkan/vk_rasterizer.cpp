@@ -2490,12 +2490,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
          supported_polygon_mode(pc.polygon_mode_back));
     const bool edge_flag_lines = polygon_triangle_topology &&
                                  (polygon_line_front || polygon_line_back);
-    // The experimental final-stage replay can also cull triangle primitives
-    // from TES MISC.z. Keep tessellation+GS out: there the final vertex-kill
-    // export belongs to GS and uses the geometry stream's own primitive cuts.
+    // Kill is read from the final position-exporting stage. Direct TES is
+    // limited to triangle-domain output; when GS follows tessellation, apply
+    // the same bounded point/line/triangle stream rules used by ordinary GS.
     const bool vertex_kill_flag = out.use_vtx_kill_flag &&
-        (tess_triangle_output ||
-         (!tessellated && (geometry ? geometry_kill_topology : vertex_kill_topology)));
+        (geometry ? geometry_kill_topology
+                  : tess_triangle_output || (!tessellated && vertex_kill_topology));
     // MISC13 is produced by the final position-exporting stage.  The replay
     // path already carries this value through TES/GS; only the primitive kind
     // determines whether point size is meaningful.
