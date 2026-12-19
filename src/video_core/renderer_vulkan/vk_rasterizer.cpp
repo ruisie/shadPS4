@@ -3096,7 +3096,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     if (point_raster && (!point_size_range || ((interp_control & 2u) && !point_sprite)))
         return false;
-    if (line_raster && (regs.line_control.width_fixed_point != 8u ||
+    // The private rasterizer uses a bounded software width profile. Wider
+    // lines remain rejected instead of being clamped to a different width.
+    if (line_raster && (regs.mode_control.line_stripple_enable ||
+                        !regs.line_control.width_fixed_point ||
+                        regs.line_control.width_fixed_point > 512u ||
                         (line_control & ~0x1400u)))
         return false;
     if (edge_flag_lines && (pc.CullingMode() != AmdGpu::CullMode::None || viewport_indexed ||
@@ -5537,7 +5541,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         point_size_range.value_or(R::PointSizeRange{}),
         edge_flag_lines,
         sample_iterations,
-        vertex_kill_flag};
+        vertex_kill_flag,
+        regs.line_control.Width()};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

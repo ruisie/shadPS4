@@ -96,6 +96,9 @@ struct SampleRectangle {
 struct SampleLine {
     Point first, last;
     bool include_last{};
+    // Half width in fixed-point framebuffer coordinates. The default keeps
+    // the existing one-pixel diamond rule unchanged.
+    std::int64_t half_width = Subpixel / 2;
 
     bool Contains(Point sample) const {
         // A pixel diamond becomes an open axis-aligned square under u=x+y,
@@ -116,7 +119,9 @@ struct SampleLine {
         };
         Fraction begin{0, 1}, end{1, 1};
         const auto clip_axis = [&](std::int64_t start, std::int64_t delta) {
-            const std::int64_t half = Subpixel / 2;
+            const std::int64_t half = half_width;
+            if (half <= 0 || half > CoordLimit / 2)
+                return false;
             if (delta == 0)
                 return std::abs(start) < half;
             auto low = fraction(-half - start, delta);

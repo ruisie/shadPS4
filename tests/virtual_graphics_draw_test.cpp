@@ -243,6 +243,11 @@ static void CheckPointLineReplay() {
         {Op::Export,0,15,1,0},{Op::Halt}};
     const R::FragmentStage fragment{fs,{},{},{},{},0};
     const F::Point center[] = {{128,128}};
+    const F::SampleLine thin_line{{0,128},{1024,128},false};
+    const F::SampleLine thick_line{{0,128},{1024,128},false,3 * F::Subpixel / 2};
+    assert(!thin_line.Contains({512,378}));
+    assert(thick_line.Contains({512,378}));
+    assert(!thick_line.Contains({512,600}));
     R::DrawRasterState raster{{4,4,1,4,4,0},{},{0,0,8,8},center,1,8,8};
     raster.unit_point_line = true;
     F::MergerState merger;
@@ -263,6 +268,20 @@ static void CheckPointLineReplay() {
             assert(frame[i].colors[0] == F::RawColor{});
         }
     }
+    // The candidate wide-line profile expands the transverse coverage while
+    // preserving the existing half-open endpoint rule and interpolation.
+    raster.line_width = 3.0;
+    frame.assign(64,{});
+    const auto wide_line = R::ExecuteTriangleFragments(vertices,std::span{&line,1},fragment,
+        raster,merger,frame,backend);
+    assert(wide_line.status == R::DrawStatus::Success && wide_line.passed > result.passed);
+    for (Word y=0;y<8;++y) {
+        for (Word x=0;x<8;++x) {
+            const bool expected = x<=5 && y<=2;
+            assert((frame[y*8+x].colors[0] != F::RawColor{}) == expected);
+        }
+    }
+    raster.line_width = 1.0;
     frame.assign(64,{});
     const auto point_result = R::ExecuteTriangleFragments(vertices,std::span{&point,1},
         fragment,raster,merger,frame,backend);

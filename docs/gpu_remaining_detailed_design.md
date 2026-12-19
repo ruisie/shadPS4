@@ -471,8 +471,10 @@ reject the draw.
 The input planner supports point lists, line lists and line strips, including index reuse,
 restart and provoking vertex selection. The experimental direct VS renderer admits a restricted
 single-sample profile: point sizes use the `PA_SU_POINT_SIZE` minimum/maximum fields in candidate
-eighth-pixel units, line width 1, subpixel point and line endpoints, and no unsupported line
-control/stipple. Shader point size is clamped to the decoded range before coverage and sprite
+eighth-pixel units, line width uses the `PA_SU_LINE_CNTL` eighth-pixel value up to 64 pixels,
+subpixel point and line endpoints, and no unsupported line control/stipple. Wide-line coverage
+expands the existing line-diamond interval by half the decoded width; endpoint and MSAA tie rules
+remain candidate behavior. Shader point size is clamped to the decoded range before coverage and sprite
 coordinates are built. Point-sprite components use the selected S/T/constant mapping and the
 configured top orientation. Points outside the homogeneous frustum or enabled user clip planes
 are discarded. Lines are clipped in homogeneous space before their subpixel endpoints are
@@ -489,7 +491,7 @@ after strip assembly the starting vertex flag decides whether its outgoing edge 
 candidate rejects culling, front/back mode differences, flat fragment inputs, viewport/layer
 selection, synchronization and tessellation. The GS strip flag-to-edge association is inferred.
 Point-size units, rounding and clamp order, point-sprite
-orientation, exact line tie handling, subpixel snapping, wide lines, MSAA tie behavior, and
+orientation, exact line tie handling, subpixel snapping, wide-line caps, MSAA tie behavior, and
 GS-produced points/lines remain unverified or unsupported. Tessellation routes the existing
 reference isoline geometry to point/line replay and accepts point output for isoline, triangle and
 quad domains; isoline factor slots use the two factor words at offsets 0 and 4. A GS following

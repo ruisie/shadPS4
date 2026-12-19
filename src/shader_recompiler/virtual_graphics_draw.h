@@ -1833,6 +1833,9 @@ struct DrawRasterState {
     // legacy sample_rate-derived behavior for existing reference callers.
     Word sample_iterations{};
     bool vertex_kill{};
+    // Candidate fixed-function line width in pixels. Points continue to use
+    // point_size_range and are unaffected by this value.
+    double line_width = 1.0;
 
     Word SampleIterations() const {
         return sample_iterations ? sample_iterations
@@ -3846,7 +3849,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                   ? ClipPrimitive(original, primitive.provoking_slot, viewport, raster.clip)
                   : SetupPointOrLine(original, primitive.corners, primitive.provoking_slot,
                                      viewport, raster.clip, raster.line_last_pixel,
-                                     raster.point_size_range);
+                                     raster.point_size_range, raster.line_width);
         if (clipped.status == Fragment::RasterStatus::Empty)
             continue;
         if (clipped.status != Fragment::RasterStatus::Success)

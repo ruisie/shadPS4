@@ -578,7 +578,8 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
 // determine point/line coverage.
 inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, Word corners,
                                   Word provoking, const Viewport& viewport, ClipOptions options,
-                                  bool last_pixel, PointSizeRange point_size_range = {}) {
+                                  bool last_pixel, PointSizeRange point_size_range = {},
+                                  double line_width = 1.0) {
     using Status = Fragment::RasterStatus;
     if (corners < 1 || corners > 2 || provoking >= corners ||
         static_cast<unsigned>(options.depth) > 1 || static_cast<unsigned>(options.cull) > 3 ||
@@ -730,9 +731,11 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         point_size = point_size_range.Clamp(point_size);
         if (!std::isfinite(point_size) || point_size <= 0.0 || point_size > 64.0)
             return {Status::UnverifiedTopology, {}};
+    } else if (!std::isfinite(line_width) || line_width <= 0.0 || line_width > 64.0) {
+        return {Status::UnverifiedTopology, {}};
     }
     const auto half = static_cast<std::int64_t>(std::llround(
-        point_size * Fragment::Subpixel / 2.0));
+        (corners == 1 ? point_size : line_width) * Fragment::Subpixel / 2.0));
     if (half <= 0 || half > Fragment::CoordLimit / 2)
         return {Status::InvalidInput, {}};
     Fragment::SampleRectangle rect{{a.x - half, a.y - half}, {a.x + half, a.y + half}};
@@ -784,7 +787,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             projected[2].position = {a.x + offset_x, a.y + offset_y};
             rect.min = {std::min(a.x, b.x) - half, std::min(a.y, b.y) - half};
             rect.max = {std::max(a.x, b.x) + half, std::max(a.y, b.y) + half};
-            coverage_line = Fragment::SampleLine{a, b, last_pixel};
+            coverage_line = Fragment::SampleLine{a, b, last_pixel, half};
         }
     }
     auto triangle = Fragment::SetupTriangle(projected, provoking);
