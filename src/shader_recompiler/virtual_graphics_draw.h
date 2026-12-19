@@ -4723,7 +4723,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         return {DrawStatus::Success,
                 std::vector<Tessellation::ReplayPrimitive>(primitives.begin(),
                                                            primitives.end())};
-    if (!raster.unit_point_line || raster.clip.cull != CullMode::None ||
+    if (!raster.unit_point_line ||
         std::ranges::any_of(fs.attributes, [](const auto& input) { return input.flat; }) ||
         std::ranges::any_of(fs.builtins, [](const auto& input) {
             return input.kind == FragmentBuiltin::FrontFaceInteger ||
@@ -4797,6 +4797,14 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         bool expand_edges = raster.edge_flag_lines;
         bool expand_points = false;
         std::optional<ClipResult> clipped;
+        if (!face_selected && raster.clip.cull != CullMode::None) {
+            clipped = ClipPrimitive(original, primitive.provoking_slot, primitive_viewport,
+                                    raster.clip);
+            if (clipped->status == Fragment::RasterStatus::Empty)
+                continue;
+            if (clipped->status != Fragment::RasterStatus::Success)
+                return {DrawStatus::RasterFailed, {}};
+        }
         if (face_selected) {
             clipped = ClipPrimitive(original, primitive.provoking_slot,
                                     primitive_viewport, raster.clip);
