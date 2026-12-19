@@ -3732,7 +3732,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool uses_gds = std::ranges::any_of(gds_stages, [](const auto* p) {
         return p->uses_gds;
     });
-    if (uses_gws && uses_gds)
+    // A GWS stage and an ordered-GDS stage can share one draw transaction
+    // when their execution order is the ordinary vertex-then-fragment order.
+    // The two ledgers have separate private backing and are published only
+    // after the draw commits. Keep same-stage and patch/geometry combinations
+    // out: those need an interleaved participant scheduler, not stage order.
+    const bool vertex_fragment_split_sync =
+        !tessellated && !geometry &&
+        ((vs.uses_gws && !vs.uses_gds && fs.uses_ordered_gds && !fs.uses_gws) ||
+         (vs.uses_ordered_gds && !vs.uses_gws && fs.uses_gws && !fs.uses_gds));
+    const bool same_stage_gws_gds = std::ranges::any_of(gds_stages, [](const auto* p) {
+        return p->uses_gws && p->uses_gds;
+    });
+    if (same_stage_gws_gds || (uses_gws && uses_gds && !vertex_fragment_split_sync))
         return false;
     const auto ordered_gds_stages = std::ranges::count_if(gds_stages, [](const auto* p) {
         return p->uses_ordered_gds;

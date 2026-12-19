@@ -45,6 +45,13 @@
 
 ## 4. Graphics GWS と GDS を同時に使う
 
+実装中の限定プロファイルでは、tessellation/GS のない draw の VS と FS がそれぞれ別々に
+GWS と `DS_ORDERED_COUNT` を使用する形を許可する。VS 完了後に FS を実行する既存順序を使い、
+GWS の queue ledger と ordered GDS の private payload は別の stage contract に保持し、両方とも
+draw transaction の commit までゲストから見えない。同一 shader stage での併用、TES/LS/HS/GS
+を含む併用、通常 GDS との混在は引き続き拒否する。この限定経路は stage 間の値依存を
+同期動作に使わないことを前提とし、PS4 実機での wave 配置は未確認である。
+
 1. `ExecuteVirtualGraphics` の snapshot 取得を packet の private GDS payload と stage の mutable metadata に分ける。payload の初期値は `BufferCache::GetGdsBuffer()` から先行コマンドの可視化後に一度読む。通常 draw の GDS 追跡を使う stage と同期 stage の両方が、同じ private payload の最新値から開始する。同期 stage の GDS は `SynchronizedStageContract::gds` に渡し、同じ GDS を VMEM bindings に挿入しない。
 2. 同期 stage は `DrawSynchronizedBatch::Create` が作る `GdsDispatchSnapshot` を使う。payload と access/owner/last-group の 4 plane は CPU と Vulkan で同一。取り込み時に metadata を 0 で初期化し、stage 内 checkpoint の間はそのまま保持する。終了時に exported payload の長さを検査し、private GDS のみ更新する。GDS の論理順が確定した stage 終了で ownership を閉じ、次 stage のローカル ID が前段と衝突しないようにする。
 3. `waitcnt` による drain の証明は compiler の全 predecessor 分析を使う。既存 `GwsGdsMetadata`、full/partial barrier、semaphore producer の検証に従って GDS ownership を更新する。VMEM/image の phase 間共有は `DrawSynchronizedBatch::ProveIndependent` の range 記録で検証し、release/acquire fence は既存の明示的な可視性条件が成立する箇所だけ登録する。別 stage の token に producer group ID や ownership を流用しない。
