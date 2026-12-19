@@ -7719,8 +7719,13 @@ void cooperative_lds_conditional128(uint base, uint pc, uvec2 mask, uint dst, ui
                 lane_address[lane] = lds_base + first;
                 for (uint k = 0u; k < 4u; ++k) {
                     uint at = lane_address[lane] + k;
-                    if (words[at + params.lds_words] != 15u)
-                        lane_error[lane] = UNDEFINED_INPUT;
+                    uint state = words[at + params.lds_words];
+                    if (lane_error[lane] == ADVANCED) {
+                        if (lds_owned_by_another_lane(state, lane, 15u))
+                            lane_error[lane] = MEMORY_FAULT;
+                        else if ((state & 15u) != 15u)
+                            lane_error[lane] = UNDEFINED_INPUT;
+                    }
                     lane_lds_value128[lane][k] = read_v(base, b + k, lane);
                 }
             }

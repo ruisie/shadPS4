@@ -364,6 +364,94 @@ static void TestConditionalExchange128() {
     }
 }
 
+static void TestConditionalExchange128LaneOrderAndAliasing() {
+    WorkgroupState group(64, 16);
+    const std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                      0x44444444u};
+    for (Word i = 0; i < initial.size(); ++i)
+        assert(group.InitializeLds(i * sizeof(Word), initial[i]));
+    auto& wave = group.Waves()[0];
+    wave.exec = LaneBit(31) | LaneBit(32);
+    wave.SetVector(0, 31, 0);
+    wave.SetVector(0, 32, 0);
+    const std::array<Word, 4> lane31{0x80000031u, 0x00000031u, 0x80000033u,
+                                    0x00000033u};
+    const std::array<Word, 4> lane32{0x80000032u, 0x80000042u, 0x00000032u,
+                                    0x80000043u};
+    for (Word i = 0; i < lane31.size(); ++i) {
+        wave.SetVector(8 + i, 31, lane31[i]);
+        wave.SetVector(8 + i, 32, lane32[i]);
+    }
+    const Mask extension = DataShareAtomicExtension(AtomicFunction::ConditionalExchange) |
+                           LdsAtomicWide128;
+    const Instruction code[] = {
+        {Op::LdsWideAccess, 8, 0, 8,
+         (1u << 16) | (2u << 17) | (1u << 19) |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << 20) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+    assert(group.Run(code, 4) == Status::Halted);
+    const std::array<Word, 4> after_lane31{lane31[0], initial[1], lane31[2], initial[3]};
+    const std::array<Word, 4> final{lane32[0], lane32[1], lane31[2], lane32[3]};
+    for (Word i = 0; i < initial.size(); ++i) {
+        assert(wave.vgpr[8 + i][31] == initial[i]);
+        assert(wave.vgpr[8 + i][32] == after_lane31[i]);
+        assert(group.LdsValue(i) == final[i]);
+    }
+}
+
+static void TestConditionalExchange128Preflight() {
+    const std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                      0x44444444u};
+    const Mask extension = DataShareAtomicExtension(AtomicFunction::ConditionalExchange) |
+                           LdsAtomicWide128;
+    const Instruction code[] = {
+        {Op::LdsWideAccess, 8, 0, 4,
+         (1u << 16) | (2u << 17) | (1u << 19) |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << 20) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+
+    WorkgroupState misaligned(64, 16);
+    for (Word i = 0; i < initial.size(); ++i)
+        assert(misaligned.InitializeLds(i * sizeof(Word), initial[i]));
+    auto& bad_address_wave = misaligned.Waves()[0];
+    bad_address_wave.exec = LaneBit(0) | LaneBit(32);
+    bad_address_wave.SetVector(0, 0, 0);
+    bad_address_wave.SetVector(0, 32, 4);
+    for (Word i = 0; i < 4; ++i) {
+        bad_address_wave.SetVector(4 + i, 0, 0x80000010u + i);
+        bad_address_wave.SetVector(4 + i, 32, 0x80000020u + i);
+        bad_address_wave.SetVector(8 + i, 0, 0xdead0000u + i);
+        bad_address_wave.SetVector(8 + i, 32, 0xdead1000u + i);
+    }
+    assert(misaligned.Run(code, 4) == Status::MemoryFault);
+    assert(bad_address_wave.pc == 0);
+    for (Word i = 0; i < initial.size(); ++i) {
+        assert(misaligned.LdsValue(i) == initial[i]);
+        assert(bad_address_wave.vgpr[8 + i][0] == 0xdead0000u + i);
+        assert(bad_address_wave.vgpr[8 + i][32] == 0xdead1000u + i);
+    }
+
+    WorkgroupState undefined_old(1, 16);
+    for (Word i = 0; i < initial.size(); ++i)
+        assert(undefined_old.InitializeLds(i * sizeof(Word), initial[i], i == 3 ? 7u : 15u));
+    auto& undefined_wave = undefined_old.Waves()[0];
+    undefined_wave.SetVector(0, 0, 0);
+    for (Word i = 0; i < 4; ++i) {
+        undefined_wave.SetVector(4 + i, 0, 0x80000030u + i);
+        undefined_wave.SetVector(8 + i, 0, 0xbeef0000u + i);
+    }
+    assert(undefined_old.Run(code, 4) == Status::UndefinedInput);
+    assert(undefined_wave.pc == 0);
+    for (Word i = 0; i < initial.size(); ++i) {
+        assert(undefined_old.LdsValue(i) == initial[i]);
+        assert(undefined_wave.vgpr[8 + i][0] == 0xbeef0000u + i);
+    }
+}
+
 static void TestGdsConditionalExchange128() {
     WorkgroupState group(1, 0);
     std::array<Word, 4> gds{0x01010101u, 0x02020202u, 0x03030303u, 0x04040404u};
@@ -391,6 +479,78 @@ static void TestGdsConditionalExchange128() {
     for (Word i = 0; i < expected.size(); ++i) {
         assert(wave.vgpr[8 + i][0] == (i + 1) * 0x01010101u);
         assert(gds[i] == expected[i]);
+    }
+}
+
+static void TestGdsConditionalExchange128LaneOrderAndPreflight() {
+    const std::array<Word, 4> initial{0x11111111u, 0x22222222u, 0x33333333u,
+                                      0x44444444u};
+    const Mask extension = GdsWideTransfer | GdsWide128 |
+                           DataShareAtomicExtension(AtomicFunction::ConditionalExchange);
+    const Instruction code[] = {
+        {Op::GdsAccess64, 8, 0, 8,
+         GdsWrite | GdsAtomic | GdsReturn |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << GdsFunctionShift) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+
+    WorkgroupState ordered(64, 0);
+    std::array<Word, 4> gds = initial;
+    RawBufferView binding{{}, gds, 0, ResourceKind::GdsAtomicSnapshot};
+    auto& wave = ordered.Waves()[0];
+    wave.m0 = 16;
+    wave.m0_defined = true;
+    wave.exec = LaneBit(31) | LaneBit(32);
+    wave.SetVector(0, 31, 0);
+    wave.SetVector(0, 32, 0);
+    const std::array<Word, 4> lane31{0x80000031u, 0x00000031u, 0x80000033u,
+                                    0x00000033u};
+    const std::array<Word, 4> lane32{0x80000032u, 0x80000042u, 0x00000032u,
+                                    0x80000043u};
+    for (Word i = 0; i < lane31.size(); ++i) {
+        wave.SetVector(8 + i, 31, lane31[i]);
+        wave.SetVector(8 + i, 32, lane32[i]);
+    }
+    std::array resources{binding};
+    assert(ordered.Run(code, 4, resources) == Status::Halted);
+    const std::array<Word, 4> after_lane31{lane31[0], initial[1], lane31[2], initial[3]};
+    const std::array<Word, 4> final{lane32[0], lane32[1], lane31[2], lane32[3]};
+    for (Word i = 0; i < initial.size(); ++i) {
+        assert(wave.vgpr[8 + i][31] == initial[i]);
+        assert(wave.vgpr[8 + i][32] == after_lane31[i]);
+        assert(gds[i] == final[i]);
+    }
+
+    WorkgroupState invalid(64, 0);
+    std::array<Word, 4> unchanged = initial;
+    RawBufferView invalid_binding{{}, unchanged, 0, ResourceKind::GdsAtomicSnapshot};
+    auto& invalid_wave = invalid.Waves()[0];
+    invalid_wave.m0 = 16;
+    invalid_wave.m0_defined = true;
+    invalid_wave.exec = LaneBit(0) | LaneBit(32);
+    invalid_wave.SetVector(0, 0, 0);
+    invalid_wave.SetVector(0, 32, 4);
+    for (Word i = 0; i < 4; ++i) {
+        invalid_wave.SetVector(4 + i, 0, 0x80000010u + i);
+        invalid_wave.SetVector(4 + i, 32, 0x80000020u + i);
+        invalid_wave.SetVector(8 + i, 0, 0xdead0000u + i);
+        invalid_wave.SetVector(8 + i, 32, 0xdead1000u + i);
+    }
+    std::array invalid_resources{invalid_binding};
+    const Instruction invalid_code[] = {
+        {Op::GdsAccess64, 8, 0, 4,
+         GdsWrite | GdsAtomic | GdsReturn |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << GdsFunctionShift) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+    assert(invalid.Run(invalid_code, 4, invalid_resources) == Status::MemoryFault);
+    assert(invalid_wave.pc == 0);
+    for (Word i = 0; i < initial.size(); ++i) {
+        assert(unchanged[i] == initial[i]);
+        assert(invalid_wave.vgpr[8 + i][0] == 0xdead0000u + i);
+        assert(invalid_wave.vgpr[8 + i][32] == 0xdead1000u + i);
     }
 }
 
@@ -533,7 +693,10 @@ int main() {
     TestUnequalPackedBufferFormats();
     TestFloatAtomicTransactions();
     TestConditionalExchange128();
+    TestConditionalExchange128LaneOrderAndAliasing();
+    TestConditionalExchange128Preflight();
     TestGdsConditionalExchange128();
+    TestGdsConditionalExchange128LaneOrderAndPreflight();
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();
