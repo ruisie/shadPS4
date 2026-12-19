@@ -358,11 +358,11 @@ bool ordered_gds_instruction(uint w) {
     return code[offset] == GDS_ACCESS && (code[offset + 5u] & GDS_ORDERED_COUNT) != 0u;
 }
 
-bool ordered_gds_release_instruction(uint w) {
+bool ordered_gds_done_instruction(uint w) {
     uint base = wave_base(w);
     uint pc = words[base + PC];
     if (pc >= params.instructions || !ordered_gds_instruction(w)) return false;
-    return (code[pc * 6u + 5u] & GDS_ORDERED_RELEASE) != 0u;
+    return (code[pc * 6u + 5u] & GDS_ORDERED_DONE) != 0u;
 }
 
 uint ordered_wave() {
@@ -4398,6 +4398,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     if(a>256u-operands)return INVALID;
     for(uint k=0u;k<operands;++k)if(!defined_mask(base,a+k,exec_mask))return UNDEFINED_INPUT;
     if (coarse_gradients) {
+        if(cube)return INVALID;
         for (uint first_lane = 0u; first_lane < 64u; first_lane += 4u) {
             uvec2 quad = first_lane < 32u ? uvec2(15u << first_lane, 0u)
                                          : uvec2(0u, 15u << (first_lane - 32u));
@@ -4405,11 +4406,13 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             if (!empty_mask(quad & ~valid)) return UNDEFINED_INPUT;
             uvec2 selected = first_lane < 32u ? uvec2(1u << first_lane, 0u)
                                              : uvec2(0u, 1u << (first_lane - 32u));
-            // CD shares the upper-left lane's explicit gradient tuple; the
-            // trailing shader LOD clamp remains a per-lane operand below.
+            // CD shares the explicit gradient tuple and shader LOD clamp
+            // from the upper-left lane of each logical quad.
             for (uint k = 0u; k < derivative_count; ++k)
                 if (!defined_mask(base, derivative_reg + k, selected))
                     return UNDEFINED_INPUT;
+            if (lod_clamp && !defined_mask(base, coordinate_reg + coords, selected))
+                return UNDEFINED_INPUT;
         }
     }
     uint levels = image_layout.levels;
@@ -4504,6 +4507,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     sample_trace_count = 0u;
     uvec4 values[64];
     for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
+        uint lod_lane=coarse_gradients?lane&~3u:lane;
         sample_trace_first = sample_trace_count;
         uint x=read_v(base,coordinate_reg,lane);
         if(query) {
@@ -4558,8 +4562,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             if(explicit_lod) {
                 if(!texture_coordinate(read_v(base,coordinate_reg+coords,lane),1u,lod))return UNDEFINED_INPUT;
             } else if(explicit_gradients) {
-                if(!explicit_lod_q8(base,derivative_reg,
-                                    coarse_gradients?lane&~3u:lane,bw,
+                if(!explicit_lod_q8(base,derivative_reg,lod_lane,bw,
                                     one_d?0u:bh,volume?slices:0u,lod))
                     return UNDEFINED_INPUT;
             } else if(needs_implicit_lod) {
@@ -4578,7 +4581,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             int lower = int(min_lod);
             if (lod_clamp) {
                 int shader_min;
-                if (!texture_coordinate(read_v(base, coordinate_reg + coords, lane), 1u, shader_min) ||
+                if (!texture_coordinate(read_v(base, coordinate_reg + coords, lod_lane), 1u, shader_min) ||
                     shader_min < 0 || shader_min > int(max_lod))
                     return UNDEFINED_INPUT;
                 lower = max(lower, shader_min);
@@ -8314,7 +8317,7 @@ void main() {
                     selected_priority = words[base+PRIORITY];
                 }
             }
-            selected_ordered = selected_wave < wave_count && ordered_gds_release_instruction(selected_wave)
+            selected_ordered = selected_wave < wave_count && ordered_gds_done_instruction(selected_wave)
                                    ? 1u : 0u;
         }
         rendezvous();
@@ -8352,7 +8355,7 @@ void main() {
                 selected_priority = words[base + PRIORITY];
             }
         }
-        const bool selected_ordered = selected < wave_count && ordered_gds_release_instruction(selected);
+        const bool selected_ordered = selected < wave_count && ordered_gds_done_instruction(selected);
         if (selected < wave_count) result = step_wave(selected);
         if (result == ADVANCED && selected < wave_count &&
             (selected_ordered ||

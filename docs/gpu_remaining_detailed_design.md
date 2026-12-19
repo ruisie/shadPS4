@@ -845,8 +845,9 @@ directly. GDS atomics, cross-workgroup writes and queue operations still
 require their own guest ordering contracts.
 `DS_ORDERED_COUNT` performs one add or swap per active guest wave using the
 first active lane's value and broadcasts the pre-operation counter value to
-all active lanes. `wave_release` advances the software wave-order cursor;
-`wave_done` is only accepted together with release. The current software
+all active lanes. `wave_release` releases the current ordered operation without
+advancing the software wave-order cursor; `wave_done` (which requires release)
+retires that wave's slot and advances the cursor. The current software
 candidate treats OFFSET0 as the GDS byte address and orders workgroup
 waves/graphics participants by construction order. Public LLVM/Mesa sources
 indicate M0 participates as an ordered wave ID, but its PS4 mapping and its

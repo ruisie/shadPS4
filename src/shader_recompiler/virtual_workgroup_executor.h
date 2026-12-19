@@ -1638,7 +1638,7 @@ public:
                 if (status != Status::Advanced)
                     return status;
                 if (IsOrderedGdsInstruction(inst) &&
-                    (static_cast<Word>(inst.imm >> 32) & GdsOrderedRelease))
+                    (static_cast<Word>(inst.imm >> 32) & GdsOrderedDone))
                     ordered_wave = (ordered_wave + 1) % waves.size();
                 break;
             }
@@ -2850,9 +2850,13 @@ private:
             if ((wave.vector_defined[inst.a + k] & active) != active)
                 return Status::UndefinedInput;
         // CD takes its explicit gradient tuple from the upper-left quad lane
-        // and shares the resulting gradient LOD. Coordinates and optional
-        // per-lane LOD bias/clamp operands remain lane-local.
+        // and shares the resulting gradient LOD. The shader LOD clamp is part
+        // of that LOD selection and comes from the same lane. Coordinates,
+        // array slices, comparison values, offsets and destinations stay
+        // lane-local.
         if (coarse_gradients) {
+            if (cube)
+                return Status::InvalidProgram;
             for (Word first = 0; first < Width; first += 4) {
                 const Mask quad = Mask{15} << first;
                 if (!(active & quad))
@@ -2863,6 +2867,9 @@ private:
                 for (Word k = 0; k < derivative_count; ++k)
                     if (!(wave.vector_defined[derivative_reg + k] & selected))
                         return Status::UndefinedInput;
+                if (lod_clamp &&
+                    !(wave.vector_defined[coordinate_reg + coords] & selected))
+                    return Status::UndefinedInput;
             }
         }
         const auto depth_at = [&](Word level) { return layout->Slices(level); };
@@ -2968,6 +2975,7 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
+            const Word lod_lane = coarse_gradients ? lane & ~3u : lane;
             sample_trace.BeginLane();
             Word x = wave.vgpr[coordinate_reg][lane];
             if (query) {
@@ -3061,7 +3069,8 @@ private:
                 // value within the sampler range for this candidate profile.
                 std::int32_t lower = static_cast<std::int32_t>(min_lod);
                 if (lod_clamp) {
-                    const auto shader_min = TextureCoordinate(wave.vgpr[coordinate_reg + coords][lane], 1);
+                    const auto shader_min = TextureCoordinate(
+                        wave.vgpr[coordinate_reg + coords][lod_lane], 1);
                     if (!shader_min || *shader_min < 0 || *shader_min > static_cast<std::int32_t>(max_lod))
                         return Status::UndefinedInput;
                     lower = std::max(lower, *shader_min);
