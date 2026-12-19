@@ -409,6 +409,16 @@ struct GcnInst {
     bool IsCmpx() const;
 };
 
+// On the PS4's pre-GFX9 encoding, vmcnt/lgkmcnt are four bits and expcnt is
+// three bits. Their maximum thresholds do not wait for pending work. Reserved
+// bits must remain zero for this admitted form.
+inline constexpr u16 GcnWaitcntNoWait = 0x0F7F;
+
+inline constexpr bool IsGcnWaitcntNoWait(const GcnInst& inst) {
+    return inst.opcode == Opcode::S_WAITCNT && inst.encoding == InstEncoding::SOPP &&
+           static_cast<u16>(inst.control.sopp.simm) == GcnWaitcntNoWait;
+}
+
 inline bool ValidDppCompareOperands(const GcnInst& inst, bool floating) {
     const auto& dpp = inst.src[0].dpp;
     if (inst.encoding != InstEncoding::VOPC || inst.dst[1].field != OperandField::VccLo ||

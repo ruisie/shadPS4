@@ -43,11 +43,15 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // computed jump as a no-op can execute the wrong guest instructions.
         return LogMissingOpcode(inst);
     case Opcode::S_WAITCNT:
-        // The all-zero form waits for every guest counter. SSA dependencies
-        // already carry returned values, while a device barrier preserves the
-        // ordering of preceding storage effects. Other counter thresholds
-        // need explicit completion state and stay on the virtual path.
-        if (inst.encoding != InstEncoding::SOPP || inst.control.sopp.simm != 0)
+        // Zero waits for every guest counter. SSA dependencies carry returned
+        // values, while a device barrier preserves preceding storage effects.
+        // The all-maximum pre-GFX9 form waits for nothing and is a true no-op.
+        // Partial thresholds need explicit completion state and stay virtual.
+        if (inst.encoding != InstEncoding::SOPP)
+            return LogMissingOpcode(inst);
+        if (IsGcnWaitcntNoWait(inst))
+            return;
+        if (inst.control.sopp.simm != 0)
             return LogMissingOpcode(inst);
         ir.DeviceMemoryBarrier();
         return;

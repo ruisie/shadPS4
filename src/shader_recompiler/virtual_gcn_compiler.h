@@ -275,7 +275,8 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
         case Opcode::S_NOP:
             break;
         case Opcode::S_WAITCNT:
-            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm != 0)
+            if (inst.encoding != Gcn::InstEncoding::SOPP ||
+                (inst.control.sopp.simm != 0 && !Gcn::IsGcnWaitcntNoWait(inst)))
                 return std::nullopt;
             break;
         case Opcode::S_ENDPGM:
@@ -1112,13 +1113,19 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             op.op = Op::Nop;
             break;
         case Opcode::S_WAITCNT:
-            // The reference executor has no asynchronous guest queues, but
-            // the all-zero wait still carries a device-memory ordering point
-            // for the Vulkan implementation. Other thresholds require queue
+            // The all-maximum pre-GFX9 thresholds are an actual no-wait and
+            // preserve no ordering. Zero waits for all counters and carries a
+            // device-memory ordering point. Partial thresholds require queue
             // completion state and must remain an explicit fallback.
-            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm != 0)
+            if (inst.encoding != Gcn::InstEncoding::SOPP)
                 return bad();
-            op.op = Op::DeviceMemoryBarrier;
+            if (Gcn::IsGcnWaitcntNoWait(inst)) {
+                op.op = Op::Nop;
+            } else if (inst.control.sopp.simm == 0) {
+                op.op = Op::DeviceMemoryBarrier;
+            } else {
+                return bad();
+            }
             break;
         case Opcode::S_SETHALT:
             if (inst.encoding != Gcn::InstEncoding::SOPP ||
