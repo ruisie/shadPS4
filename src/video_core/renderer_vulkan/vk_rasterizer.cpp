@@ -2417,14 +2417,16 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool ccdist0_used = (distance_mask & 0x0fu) != 0;
     const bool ccdist1_used = (distance_mask & 0xf0u) != 0;
     const bool gs_cut_enabled = geometry && out.use_vtx_gs_cut_flag;
+    const bool edge_flag_fill_ignored = out.use_vtx_edge_flag && !geometry &&
+                                        pc.PolyMode() == AmdGpu::PolygonMode::Fill;
     const bool unsupported_misc =
         (!out.vs_out_misc_enable &&
          (out.use_vtx_edge_flag || out.use_vtx_kill_flag || out.use_vtx_gs_cut_flag)) ||
         (out.vs_out_misc_enable &&
-        (!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx &&
-         !gs_cut_enabled ||
-         out.use_vtx_edge_flag ||
-         out.use_vtx_kill_flag || (out.use_vtx_gs_cut_flag && !gs_cut_enabled)));
+         ((!point_size_enabled && !viewport_indexed && !out.use_vtx_render_target_idx &&
+           !gs_cut_enabled && !edge_flag_fill_ignored) ||
+          (out.use_vtx_edge_flag && !edge_flag_fill_ignored) || out.use_vtx_kill_flag ||
+          (out.use_vtx_gs_cut_flag && !gs_cut_enabled)));
     const bool indirect_base_registers =
         indirect && (indirect->vertex_sgpr_offset || indirect->instance_sgpr_offset);
     const bool indirect_batch = indirect && !tessellated && (!geometry || indirect_base_registers);
@@ -2448,7 +2450,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         bool(out.vs_out_ccdist0_enable) != ccdist0_used ||
         bool(out.vs_out_ccdist1_enable) != ccdist1_used ||
         (out.use_vtx_point_size && !point_size_enabled) ||
-        out.use_vtx_edge_flag ||
+        (out.use_vtx_edge_flag && !edge_flag_fill_ignored) ||
         out.use_vtx_kill_flag || (out.use_vtx_gs_cut_flag && !gs_cut_enabled) ||
         vp.xy_transformed ||
         vp.z_transformed ||

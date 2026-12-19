@@ -328,6 +328,17 @@ void Translator::EmitExport(const GcnInst& inst) {
         info.sw_stage == SwStage::Vertex && runtime_info.sw.vs.tess_emulated_primitive;
 
     u32 mask = inst.control.exp.en;
+    if (IsPosition(attrib) && attrib != IR::Attribute::Position0) {
+        const auto position = target - static_cast<u32>(IR::Attribute::Position1);
+        for (u32 component = 0; component < 4; ++component) {
+            if (!(mask & (1u << component)))
+                continue;
+            const auto output = runtime_info.hw.vs.outputs[position][component];
+            if (output == Output::EdgeFlag || output == Output::KillFlag ||
+                output == Output::GsCutFlag)
+                return LogMissingOpcode(inst);
+        }
+    }
     for (u32 i = 0; i < 4; i++, mask >>= 1) {
         if ((mask & 1) == 0) {
             continue;
