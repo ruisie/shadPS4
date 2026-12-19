@@ -433,8 +433,13 @@ contiguous groups in ascending order, intersects coverage per group, and uses th
 sample for sample-position VINTRP and fragment-position inputs. The original geometric centroid
 choice is preserved. One private ordered transaction contains all sample groups; no attachment
 commits until success. The quad budget includes additional sample groups. The intermediate
-iteration-to-coverage grouping and representative sample are inferred, not captured. Reject
-ancillary, sample-coverage input and shader mask export in sample-frequency mode, and unsupported
+iteration-to-coverage grouping and representative sample are inferred, not captured. In each
+sample-frequency iteration, sample-coverage input receives the lane's group-intersected coverage
+mask. Shader mask export is evaluated against each stored sample bit during the ordered late merge,
+before that sample's depth/stencil and color updates. The replay transaction only admits the late
+merger schedule, so a masked sample cannot leave an early depth/stencil write behind. Mask width
+must match the exposed sample count. Alpha-to-coverage remains rejected with sample-frequency
+execution because its coverage order is not established. Also reject ancillary input and unsupported
 sample-position selection in pixel-rate MSAA. Exact guest
 group packing, derivative behavior, full-coverage centroid selection and helper values are
 not certified. The current implementation remains opt-in. See the CIK 3D register reference,

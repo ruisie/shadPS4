@@ -3624,7 +3624,6 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
         addr.pos_fixed_pt_ena ||
         (multisampled && !sample_rate && (addr.persp_sample_ena || addr.linear_sample_ena)) ||
-        (sample_rate && (coverage || ds.mask_export_enable)) ||
         (position_input && (baryc.pos_float_location == 3 ||
                             (multisampled && !sample_rate && baryc.pos_float_location == 2) ||
                             (baryc.pos_float_ulc && (pos_z || pos_w))))) {
