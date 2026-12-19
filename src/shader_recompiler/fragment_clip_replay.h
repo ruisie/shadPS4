@@ -69,6 +69,9 @@ struct PointSizeRange {
 struct ClipResult {
     Fragment::RasterStatus status = Fragment::RasterStatus::Success;
     std::vector<ClippedTriangle> triangles;
+    // Ordered perimeter after clipping. Triangles are a fan decomposition of
+    // this polygon; polygon-mode line/point replay needs its true outer boundary.
+    std::vector<ClipVertex> boundary;
 };
 
 inline double PlaneDistance(const ClipVertex& v, Word plane, ClipDepth depth) {
@@ -247,6 +250,7 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
     }
     if (polygon.size() < 3 || options.cull == CullMode::Both)
         return {Status::Empty, {}};
+    const auto boundary = polygon;
     std::vector<Fragment::Vertex> projected;
     projected.reserve(polygon.size());
     for (const auto& v : polygon) {
@@ -264,6 +268,7 @@ inline ClipResult ClipPrimitive(const std::array<VertexOutput, 3>& original, Wor
         projected.push_back({{std::llround(sx), std::llround(sy)}, iw, sz});
     }
     ClipResult result;
+    result.boundary = boundary;
     for (Word i = 1; i + 1 < polygon.size(); ++i) {
         auto raster = Fragment::SetupTriangle({projected[0], projected[i], projected[i + 1]}, 0);
         if (!raster)

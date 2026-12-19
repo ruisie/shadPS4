@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include "shader_recompiler/virtual_graphics_draw.h"
 #include "shader_recompiler/virtual_resource_prologue.h"
@@ -531,9 +532,37 @@ static void CheckFaceSelectedPolygonMode() {
 
     auto clipped_vertices = vertices;
     clipped_vertices[1].position[0] = bits(1.5f);
+    for (Word vertex_index = 0; vertex_index < 3; ++vertex_index) {
+        clipped_vertices[vertex_index].parameters.push_back(
+            {32, 15, {bits(static_cast<float>(vertex_index)), bits(1.f), bits(2.f), bits(3.f)}});
+    }
+    raster.edge_flag_lines = false;
+    raster.polygon_point_front = false;
+    raster.polygon_line_front = true;
+    raster.polygon_line_back = false;
     const auto clipped_outline = R::PrepareReplayPrimitives(
         clipped_vertices, std::span{primitives}.first(1), vertex, fragment, raster);
-    assert(clipped_outline.status == R::DrawStatus::UnsupportedStage);
+    assert(clipped_outline.status == R::DrawStatus::Success &&
+           clipped_outline.primitives.size() == 4 &&
+           clipped_outline.generated_vertices.size() == 2);
+    for (std::size_t i = 0; i < clipped_outline.generated_vertices.size(); ++i) {
+        const auto& generated = clipped_outline.generated_vertices[i];
+        assert(generated.parameters.size() == 1 && generated.parameters[0].written == 15);
+        for (const Word component : generated.parameters[0].values)
+            assert(std::isfinite(std::bit_cast<float>(component)));
+        assert(generated.parameters[0].values[0] == bits(i == 0 ? 0.75f : 1.25f));
+    }
+    for (const auto& edge : clipped_outline.primitives)
+        assert(edge.corners == 2);
+    raster.polygon_line_front = false;
+    raster.polygon_point_front = true;
+    const auto clipped_points = R::PrepareReplayPrimitives(
+        clipped_vertices, std::span{primitives}.first(1), vertex, fragment, raster);
+    assert(clipped_points.status == R::DrawStatus::Success &&
+           clipped_points.primitives.size() == 4 &&
+           clipped_points.generated_vertices.size() == 2);
+    for (const auto& point : clipped_points.primitives)
+        assert(point.corners == 1);
 
     auto indexed_vertices = vertices;
     for (auto& output : indexed_vertices) {
@@ -544,6 +573,7 @@ static void CheckFaceSelectedPolygonMode() {
         {4, 4, 1, 4, 4, 0}, {-4, 4, 1, 4, 4, 0}}};
     raster.viewport_indexed = true;
     raster.viewports = indexed_viewports;
+    raster.polygon_point_front = false;
     raster.polygon_line_front = true;
     raster.polygon_line_back = false;
     const auto indexed_back_fill = R::PrepareReplayPrimitives(

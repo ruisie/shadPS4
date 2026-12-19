@@ -518,17 +518,19 @@ comparisons; a strict interior intersection counts, and the last-pixel bit selec
 boundary hit. The separate interpolation basis retains clipped endpoint attributes and allows
 extrapolated helper values. Both use the same ordered late merger and transactional fallback. This
 is a candidate until captured on PS4. Direct-VS triangles and non-tessellated GS triangle strips
-in polygon mode independently select Fill, Line, or Point for each face. Line expands a selected
-face into its three source edges, while Point emits its three source vertices through the existing
-bounded point-size/sprite path; the other face remains filled. Face orientation is classified
-before line edges or point vertices are emitted. When
+in polygon mode independently select Fill, Line, or Point for each face. Line emits the ordered
+perimeter of the clipped polygon, while Point emits its clipped perimeter vertices through the
+existing bounded point-size/sprite path; the other face remains filled. Original vertices reuse
+their stage outputs. Synthetic clip vertices are materialized once from the clip basis, including
+position, enabled distances, point size and common written parameters, under the draw vertex limit.
+Face orientation is classified before line edges or point vertices are emitted. When
 `use_vtx_edge_flag` is enabled, VS-to-GS and final-stage MISC.y must be canonical float 0 or 1;
 after strip assembly the starting vertex flag decides whether its outgoing edge is emitted. The
-candidate rejects culling, triangles that create synthetic clip vertices, flat fragment inputs,
-mixed/undefined/out-of-range viewport indices, front-face shader reads, synchronization and
-tessellation. A primitive with one common viewport index selects that entry for face classification
-and later rasterization. A common layer index is retained. The GS strip flag-to-edge association is
-inferred.
+candidate rejects culling, flat fragment inputs, mixed/undefined/out-of-range viewport indices,
+front-face shader reads, synchronization and tessellation. Clipped outlines with edge-flag input
+remain rejected because generated-edge flag association is unknown. A primitive with one common
+viewport index selects that entry for face classification and later rasterization. A common layer
+index is retained. The GS strip flag-to-edge association is inferred.
 Point-size units, rounding and clamp order, point-sprite
 orientation, exact line tie handling, subpixel snapping, wide-line caps, MSAA tie behavior, and
 GS-produced points/lines remain unverified or unsupported. Tessellation routes the existing

@@ -4617,7 +4617,86 @@ DrawResult ExecuteEqaaTriangleDraw(
 struct PrimitiveReplayPlan {
     DrawStatus status = DrawStatus::Success;
     std::vector<Tessellation::ReplayPrimitive> primitives;
+    std::vector<VertexOutput> generated_vertices;
 };
+
+inline std::optional<VertexOutput> MaterializeClippedVertex(
+    const std::array<VertexOutput, 3>& original, const ClipVertex& clipped) {
+    VertexOutput output = original[0];
+    for (Word component = 0; component < 4; ++component) {
+        const float value = static_cast<float>(clipped.position[component]);
+        if (!std::isfinite(clipped.position[component]) || !std::isfinite(value))
+            return std::nullopt;
+        output.position[component] = std::bit_cast<Word>(value);
+    }
+    for (Word distance = 0; distance < 8; ++distance) {
+        if (original[0].clip_distance_mask & (1u << distance)) {
+            const float value = static_cast<float>(clipped.clip_distances[distance]);
+            if (!std::isfinite(value))
+                return std::nullopt;
+            output.clip_distances[distance] = std::bit_cast<Word>(value);
+        }
+        if (original[0].cull_distance_mask & (1u << distance)) {
+            const float value = static_cast<float>(clipped.cull_distances[distance]);
+            if (!std::isfinite(value))
+                return std::nullopt;
+            output.cull_distances[distance] = std::bit_cast<Word>(value);
+        }
+    }
+    const bool any_point_size =
+        std::ranges::any_of(original, [](const auto& vertex) { return vertex.has_point_size; });
+    if (any_point_size) {
+        if (!std::ranges::all_of(original,
+                                 [](const auto& vertex) { return vertex.has_point_size; }))
+            return std::nullopt;
+        double size = 0.0;
+        for (Word corner = 0; corner < 3; ++corner) {
+            const float value = std::bit_cast<float>(original[corner].point_size);
+            if (!std::isfinite(value))
+                return std::nullopt;
+            size += clipped.basis[corner] * value;
+        }
+        const float value = static_cast<float>(size);
+        if (!std::isfinite(value))
+            return std::nullopt;
+        output.point_size = std::bit_cast<Word>(value);
+    }
+    output.parameters.clear();
+    for (const auto& first : original[0].parameters) {
+        std::array<const RawTarget*, 3> targets{&first, nullptr, nullptr};
+        Word written = first.written;
+        for (Word corner = 1; corner < 3; ++corner) {
+            const auto found = std::ranges::find(original[corner].parameters, first.target,
+                                                 &RawTarget::target);
+            if (found == original[corner].parameters.end()) {
+                written = 0;
+                break;
+            }
+            targets[corner] = &*found;
+            written &= found->written;
+        }
+        if (!written)
+            continue;
+        RawTarget target{first.target, written, {}};
+        for (Word component = 0; component < 4; ++component) {
+            if (!(written & (1u << component)))
+                continue;
+            double value = 0.0;
+            for (Word corner = 0; corner < 3; ++corner) {
+                const float source = std::bit_cast<float>(targets[corner]->values[component]);
+                if (!std::isfinite(source))
+                    return std::nullopt;
+                value += clipped.basis[corner] * source;
+            }
+            const float interpolated = static_cast<float>(value);
+            if (!std::isfinite(interpolated))
+                return std::nullopt;
+            target.values[component] = std::bit_cast<Word>(interpolated);
+        }
+        output.parameters.push_back(target);
+    }
+    return output;
+}
 
 inline PrimitiveReplayPlan PrepareReplayPrimitives(
     std::span<const VertexOutput> outputs,
@@ -4656,6 +4735,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
         }))
         return {DrawStatus::UnsupportedStage, {}};
     std::vector<Tessellation::ReplayPrimitive> lines;
+    std::vector<VertexOutput> generated_vertices;
     lines.reserve(std::min<std::size_t>(primitives.size(), limits.primitives));
     const bool face_selected = raster.polygon_line_front || raster.polygon_line_back ||
                                raster.polygon_point_front || raster.polygon_point_back;
@@ -4681,38 +4761,41 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             }
             primitive_viewport = raster.viewports[index];
         }
+        const auto layer_of = [](const VertexOutput& vertex) -> std::optional<Word> {
+            if (vertex.has_layer && vertex.has_render_target_index &&
+                vertex.layer != vertex.render_target_index)
+                return std::nullopt;
+            if (vertex.has_layer)
+                return vertex.layer;
+            if (vertex.has_render_target_index)
+                return vertex.render_target_index;
+            return std::nullopt;
+        };
+        const bool layer_indexed = std::ranges::any_of(
+            original, [](const auto& vertex) {
+                return vertex.has_layer || vertex.has_render_target_index;
+            });
+        if (layer_indexed) {
+            std::optional<Word> index;
+            for (const auto& vertex : original) {
+                const auto layer = layer_of(vertex);
+                if (!layer || *layer >= raster.layers || (index && *index != *layer))
+                    return {DrawStatus::UnsupportedStage, {}};
+                index = *layer;
+            }
+        }
         bool expand_edges = raster.edge_flag_lines;
         bool expand_points = false;
+        std::optional<ClipResult> clipped;
         if (face_selected) {
-            const auto clipped = ClipPrimitive(original, primitive.provoking_slot,
-                                               primitive_viewport, raster.clip);
-            if (clipped.status == Fragment::RasterStatus::Empty)
+            clipped = ClipPrimitive(original, primitive.provoking_slot,
+                                    primitive_viewport, raster.clip);
+            if (clipped->status == Fragment::RasterStatus::Empty)
                 continue;
-            if (clipped.status != Fragment::RasterStatus::Success || clipped.triangles.empty())
+            if (clipped->status != Fragment::RasterStatus::Success ||
+                clipped->triangles.empty() || clipped->boundary.size() < 3)
                 return {DrawStatus::RasterFailed, {}};
-            // This replay emits only original vertices/edges. If clipping
-            // generated a new polygon boundary, polygon mode would also need
-            // to emit that synthetic edge/vertex, so keep the draw on the
-            // native path instead of dropping part of its outline.
-            const auto is_original_corner = [](const ClipVertex& vertex) {
-                for (Word corner = 0; corner < 3; ++corner) {
-                    bool matches = vertex.basis[corner] == 1.0;
-                    for (Word other = 0; other < 3; ++other)
-                        if (other != corner && vertex.basis[other] != 0.0)
-                            matches = false;
-                    if (matches)
-                        return true;
-                }
-                return false;
-            };
-            if (std::ranges::any_of(clipped.triangles, [&](const auto& clipped_triangle) {
-                    return std::ranges::any_of(clipped_triangle.vertices,
-                                               [&](const auto& vertex) {
-                                                   return !is_original_corner(vertex);
-                                               });
-                }))
-                return {DrawStatus::UnsupportedStage, {}};
-            const bool front = clipped.triangles.front().raster.positive_winding ==
+            const bool front = clipped->triangles.front().raster.positive_winding ==
                                raster.clip.front_positive;
             expand_edges = front ? raster.polygon_line_front : raster.polygon_line_back;
             expand_points = front ? raster.polygon_point_front : raster.polygon_point_back;
@@ -4720,6 +4803,69 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
                 if (lines.size() >= limits.primitives)
                     return {DrawStatus::CapacityExceeded, {}};
                 lines.push_back(primitive);
+                continue;
+            }
+            const auto original_slot = [&](const ClipVertex& vertex) -> std::optional<Word> {
+                for (Word corner = 0; corner < 3; ++corner) {
+                    bool matches = vertex.basis[corner] == 1.0;
+                    for (Word other = 0; other < 3; ++other)
+                        if (other != corner && vertex.basis[other] != 0.0)
+                            matches = false;
+                    if (matches)
+                        return primitive.output_slots[corner];
+                }
+                return std::nullopt;
+            };
+            const bool clipped_boundary = std::ranges::any_of(
+                clipped->boundary, [&](const auto& vertex) { return !original_slot(vertex); });
+            if (clipped_boundary && expand_edges && vs.read_edge_flag)
+                return {DrawStatus::UnsupportedStage, {}};
+            if (clipped_boundary && (expand_edges || expand_points)) {
+                std::vector<Word> boundary_slots;
+                boundary_slots.reserve(clipped->boundary.size());
+                for (const auto& vertex : clipped->boundary) {
+                    if (const auto slot = original_slot(vertex)) {
+                        boundary_slots.push_back(*slot);
+                        continue;
+                    }
+                    if (outputs.size() > limits.vertices ||
+                        generated_vertices.size() >= limits.vertices - outputs.size() ||
+                        outputs.size() + generated_vertices.size() >=
+                            std::numeric_limits<Word>::max())
+                        return {DrawStatus::CapacityExceeded, {}};
+                    const auto generated = MaterializeClippedVertex(original, vertex);
+                    if (!generated)
+                        return {DrawStatus::ShaderFailed, {}};
+                    boundary_slots.push_back(
+                        static_cast<Word>(outputs.size() + generated_vertices.size()));
+                    generated_vertices.push_back(*generated);
+                }
+                if (expand_points) {
+                    for (const Word slot : boundary_slots) {
+                        if (lines.size() >= limits.primitives)
+                            return {DrawStatus::CapacityExceeded, {}};
+                        auto point = primitive;
+                        point.corners = 1;
+                        point.output_slots = {slot, Tessellation::InvalidSlot,
+                                              Tessellation::InvalidSlot};
+                        point.adjacency_slots.fill(Tessellation::InvalidSlot);
+                        point.provoking_slot = 0;
+                        lines.push_back(point);
+                    }
+                    continue;
+                }
+                for (std::size_t edge = 0; edge < boundary_slots.size(); ++edge) {
+                    if (lines.size() >= limits.primitives)
+                        return {DrawStatus::CapacityExceeded, {}};
+                    auto line = primitive;
+                    line.corners = 2;
+                    line.output_slots = {boundary_slots[edge],
+                                         boundary_slots[(edge + 1) % boundary_slots.size()],
+                                         Tessellation::InvalidSlot};
+                    line.adjacency_slots.fill(Tessellation::InvalidSlot);
+                    line.provoking_slot = 0;
+                    lines.push_back(line);
+                }
                 continue;
             }
         }
@@ -4760,7 +4906,7 @@ inline PrimitiveReplayPlan PrepareReplayPrimitives(
             lines.push_back(line);
         }
     }
-    return {DrawStatus::Success, std::move(lines)};
+    return {DrawStatus::Success, std::move(lines), std::move(generated_vertices)};
 }
 
 template <typename Backend>
@@ -4781,6 +4927,8 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
     std::vector<Tessellation::ReplayPrimitive> replay_primitives;
+    std::vector<VertexOutput> replay_outputs;
+    std::span<const VertexOutput> draw_outputs = evaluated.outputs;
     auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
     if (raster.vertex_kill || raster.PolygonModeReplay()) {
         auto replay = PrepareReplayPrimitives(evaluated.outputs, primitives, vs, fs, raster,
@@ -4788,9 +4936,15 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         if (replay.status != DrawStatus::Success)
             return {replay.status};
         replay_primitives = std::move(replay.primitives);
+        if (!replay.generated_vertices.empty()) {
+            replay_outputs = evaluated.outputs;
+            replay_outputs.insert(replay_outputs.end(), replay.generated_vertices.begin(),
+                                  replay.generated_vertices.end());
+            draw_outputs = replay_outputs;
+        }
         primitives = replay_primitives;
     }
-    auto result = ExecuteTriangleFragments(evaluated.outputs, primitives, fs, raster, merger,
+    auto result = ExecuteTriangleFragments(draw_outputs, primitives, fs, raster, merger,
                                            framebuffer, backend, limits);
     result.vertex_waves = evaluated.waves;
     if (result.status == DrawStatus::Success)
@@ -5357,6 +5511,8 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
     if (geometry.status != DrawStatus::Success)
         return {geometry.status};
     std::vector<Tessellation::ReplayPrimitive> replay_primitives;
+    std::vector<VertexOutput> replay_outputs;
+    std::span<const VertexOutput> draw_outputs = geometry.vertices;
     auto replay = std::span<const Tessellation::ReplayPrimitive>{geometry.primitives};
     if (raster.vertex_kill || raster.PolygonModeReplay()) {
         VertexStage edge_reader{};
@@ -5367,9 +5523,15 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
         if (prepared.status != DrawStatus::Success)
             return {prepared.status};
         replay_primitives = std::move(prepared.primitives);
+        if (!prepared.generated_vertices.empty()) {
+            replay_outputs = geometry.vertices;
+            replay_outputs.insert(replay_outputs.end(), prepared.generated_vertices.begin(),
+                                  prepared.generated_vertices.end());
+            draw_outputs = replay_outputs;
+        }
         replay = replay_primitives;
     }
-    const auto result = ExecuteTriangleFragments(geometry.vertices, replay, fs, raster, merger,
+    const auto result = ExecuteTriangleFragments(draw_outputs, replay, fs, raster, merger,
                                                  framebuffer, backend, limits);
     if (result.status == DrawStatus::Success)
         transaction.Commit();
@@ -5431,6 +5593,8 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
             return {evaluated.status};
         auto vertices = std::span<const VertexOutput>{evaluated.outputs};
         auto primitives = std::span<const Tessellation::ReplayPrimitive>{plan.primitives};
+        std::vector<VertexOutput> replay_vertices;
+        Word replay_generated_count = 0;
         const bool prepared_primitives =
             !gs && (raster.vertex_kill || raster.PolygonModeReplay());
         std::vector<Tessellation::ReplayPrimitive> replay_primitives;
@@ -5439,7 +5603,14 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                                  limits);
             if (replay.status != DrawStatus::Success)
                 return {replay.status};
+            replay_generated_count = static_cast<Word>(replay.generated_vertices.size());
             replay_primitives = std::move(replay.primitives);
+            if (replay_generated_count) {
+                replay_vertices.assign(vertices.begin(), vertices.end());
+                replay_vertices.insert(replay_vertices.end(), replay.generated_vertices.begin(),
+                                       replay.generated_vertices.end());
+                vertices = replay_vertices;
+            }
             primitives = replay_primitives;
         }
         GeometryResult geometry;
@@ -5458,7 +5629,14 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                                      raster, geometry_limits);
                 if (replay.status != DrawStatus::Success)
                     return {replay.status};
+                replay_generated_count = static_cast<Word>(replay.generated_vertices.size());
                 replay_primitives = std::move(replay.primitives);
+                if (replay_generated_count) {
+                    replay_vertices.assign(vertices.begin(), vertices.end());
+                    replay_vertices.insert(replay_vertices.end(), replay.generated_vertices.begin(),
+                                           replay.generated_vertices.end());
+                    vertices = replay_vertices;
+                }
                 primitives = replay_primitives;
             }
         }
@@ -5474,6 +5652,8 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
         result.vertex_waves += evaluated.waves;
         result.fragment_waves += draw.fragment_waves;
         limits.vertices -= plan.vertices.size();
+        if (!gs)
+            limits.vertices -= replay_generated_count;
         limits.primitives -= prepared_primitives ? replay_primitives.size()
                                                   : plan.primitives.size();
     }
