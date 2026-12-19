@@ -1824,6 +1824,7 @@ struct DrawRasterState {
     std::span<const Viewport> viewports{};
     bool viewport_indexed{};
     Word layers{1};
+    PointSizeRange point_size_range{};
 };
 struct DrawResult {
     DrawStatus status = DrawStatus::Success;
@@ -3836,7 +3837,8 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
             : primitive.corners == 3
                   ? ClipPrimitive(original, primitive.provoking_slot, viewport, raster.clip)
                   : SetupPointOrLine(original, primitive.corners, primitive.provoking_slot,
-                                     viewport, raster.clip, raster.line_last_pixel);
+                                     viewport, raster.clip, raster.line_last_pixel,
+                                     raster.point_size_range);
         if (clipped.status == Fragment::RasterStatus::Empty)
             continue;
         if (clipped.status != Fragment::RasterStatus::Success)

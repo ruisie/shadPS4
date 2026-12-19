@@ -2983,6 +2983,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
     const bool point_raster = point_draw || geometry_point_output;
     const bool line_raster = line_draw || geometry_line_output;
+    const auto point_size_range = R::PointSizeRange::Decode(regs.reg_array[0xA280]);
     const auto point_sprite = point_raster ? R::PointSpriteControl::Decode(interp_control)
                                            : std::nullopt;
     if ((point_draw || line_draw) && (tessellated || geometry))
@@ -2995,8 +2996,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         return false;
     if (polygon_draw && (tessellated || geometry))
         return false;
-    if (point_raster && (regs.reg_array[0xA280] != 0x00080008u ||
-                         ((interp_control & 2u) && !point_sprite)))
+    if (point_raster && (!point_size_range || ((interp_control & 2u) && !point_sprite)))
         return false;
     if (line_raster && (regs.line_control.width_fixed_point != 8u ||
                         (line_control & ~0x1400u)))
@@ -5245,7 +5245,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         rectangle_draw,
         replay_viewports,
         viewport_indexed,
-        layer_count};
+        layer_count,
+        point_size_range.value_or(R::PointSizeRange{})};
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;

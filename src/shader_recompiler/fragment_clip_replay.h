@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
 #include "shader_recompiler/virtual_stage_replay.h"
 
 #include <limits>
@@ -40,6 +41,29 @@ struct ClippedTriangle {
     bool point{};
     bool screen_space_basis{};
     std::optional<Fragment::SampleLine> line{};
+};
+
+// PA_SU_POINT_SIZE stores minimum and maximum in eighth-pixel units. Keep
+// the decoded range with replay state so point coverage and sprite coordinates
+// use the same clamped size.
+struct PointSizeRange {
+    Word min_eighths{8};
+    Word max_eighths{8};
+
+    static constexpr std::optional<PointSizeRange> Decode(Word value) {
+        constexpr Word field_mask = 0xfffu;
+        if (value & 0xf000f000u)
+            return std::nullopt;
+        const Word minimum = value & field_mask;
+        const Word maximum = (value >> 16) & field_mask;
+        if (minimum > maximum)
+            return std::nullopt;
+        return PointSizeRange{minimum, maximum};
+    }
+
+    constexpr double Clamp(double size) const {
+        return std::clamp(size, min_eighths / 8.0, max_eighths / 8.0);
+    }
 };
 
 struct ClipResult {
@@ -543,14 +567,14 @@ inline ClipResult SetupScreenRectangle(const std::array<VertexOutput, 3>& origin
     return result;
 }
 
-// Restricted reference profile: fully inside clip volume, centered points or
-// axis-aligned unit-width lines. Point size is taken from the vertex misc
-// export when present. A line's final pixel is selected explicitly. The
+// Restricted reference profile: centered input endpoints and a bounded
+// fixed-function point-size range. Homogeneous clipping may move line
+// endpoints. A line's final pixel is selected explicitly. The
 // interpolation triangle is a mathematical basis only; its edges never
 // determine point/line coverage.
 inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, Word corners,
                                   Word provoking, const Viewport& viewport, ClipOptions options,
-                                  bool last_pixel) {
+                                  bool last_pixel, PointSizeRange point_size_range = {}) {
     using Status = Fragment::RasterStatus;
     const auto centered = [](const Fragment::Point point, double x, double y) {
         return x == double(point.x) && y == double(point.y) &&
@@ -559,6 +583,8 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     };
     if (corners < 1 || corners > 2 || provoking >= corners ||
         static_cast<unsigned>(options.depth) > 1 || static_cast<unsigned>(options.cull) > 3 ||
+        (corners == 1 && (point_size_range.min_eighths > point_size_range.max_eighths ||
+                          point_size_range.max_eighths > 0xfffu)) ||
         options.user_clip_mask & ~0x3fu ||
         (options.user_clip_mask && options.user_clip_planes.size() < 6))
         return {Status::InvalidInput, {}};
@@ -691,6 +717,11 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
     double point_size = 1.0;
     if (corners == 1 && original[0].has_point_size) {
         point_size = std::bit_cast<float>(original[0].point_size);
+        if (!std::isfinite(point_size) || point_size <= 0.0)
+            return {Status::UnverifiedTopology, {}};
+    }
+    if (corners == 1) {
+        point_size = point_size_range.Clamp(point_size);
         if (!std::isfinite(point_size) || point_size <= 0.0 || point_size > 64.0)
             return {Status::UnverifiedTopology, {}};
     }
