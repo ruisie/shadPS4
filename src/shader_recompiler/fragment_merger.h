@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -139,6 +140,14 @@ constexpr std::uint8_t ApplyStencil(StencilOp op, std::uint8_t old, const Stenci
 }
 
 enum class DepthFormat : std::uint8_t { None = 0, Unorm16 = 1, Float32 = 2, Unorm24 = 3 };
+// Relation of a shader depth export to the interpolated/input depth. ExactInput
+// means there is no depth export; the other constrained cases are inclusive.
+enum class ShaderDepthRelation : std::uint8_t {
+    ExactInput,
+    LessEqualInput,
+    GreaterEqualInput,
+    Unconstrained,
+};
 enum class ColorFormat : std::uint8_t {
     None, Unorm8, Srgb8, Float32, Unorm16, Float16, Unorm1010102, Snorm8, Snorm16,
     Uint8, Sint8, Uint16, Sint16, Uint32, Sint32, Ufloat111110, Unorm565, Unorm5551,
@@ -582,6 +591,66 @@ inline bool ValidSample(const MergerState& s, const SampleState& sample) {
         }
     }
     return true;
+}
+
+// Return true only when every legal shader depth allowed by `relation` fails
+// the depth comparison. Depth-bounds state is deliberately ignored: it never
+// narrows the candidate export range used for this proof.
+inline bool ProvesEarlyDepthFailure(const MergerState& state, float input_depth,
+                                    Raw stored_depth, ShaderDepthRelation relation) {
+    if (!ValidState(state) || !state.depth_test || state.depth_format == DepthFormat::None ||
+        !std::isfinite(input_depth) ||
+        static_cast<unsigned>(relation) > static_cast<unsigned>(ShaderDepthRelation::Unconstrained)) {
+        return false;
+    }
+    if ((state.depth_format == DepthFormat::Unorm16 && stored_depth > 0xffffu) ||
+        (state.depth_format == DepthFormat::Unorm24 && stored_depth > 0xffffffu)) {
+        return false;
+    }
+
+    const float stored = DecodeDepth(state.depth_format, stored_depth);
+    if (!std::isfinite(stored))
+        return false;
+
+    const Raw encoded_input = EncodeDepth(state.depth_format, input_depth);
+    const float input = DecodeDepth(state.depth_format, encoded_input);
+    if (relation == ShaderDepthRelation::ExactInput)
+        return !Test(state.depth_compare, input, stored);
+
+    float minimum;
+    float maximum;
+    if (state.depth_format == DepthFormat::Float32) {
+        minimum = -std::numeric_limits<float>::max();
+        maximum = std::numeric_limits<float>::max();
+    } else {
+        const Raw max_raw = state.depth_format == DepthFormat::Unorm16 ? 0xffffu : 0xffffffu;
+        minimum = DecodeDepth(state.depth_format, 0);
+        maximum = DecodeDepth(state.depth_format, max_raw);
+    }
+    if (relation == ShaderDepthRelation::LessEqualInput)
+        maximum = input;
+    else if (relation == ShaderDepthRelation::GreaterEqualInput)
+        minimum = input;
+
+    switch (state.depth_compare) {
+    case Compare::Never:
+        return true;
+    case Compare::Less:
+        return minimum >= stored;
+    case Compare::Equal:
+        return stored < minimum || stored > maximum;
+    case Compare::LessEqual:
+        return minimum > stored;
+    case Compare::Greater:
+        return maximum <= stored;
+    case Compare::NotEqual:
+        return minimum == maximum && stored == minimum;
+    case Compare::GreaterEqual:
+        return maximum < stored;
+    case Compare::Always:
+        return false;
+    }
+    return false;
 }
 
 // Narrow integer writes are admitted only when representable. Saturation

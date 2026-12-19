@@ -108,6 +108,124 @@ static void TestSharedDepthAnchorOrder() {
            samples[1].depth == samples[0].depth);
 }
 
+static void TestEarlyDepthFailureProof() {
+    const auto prove = [](DepthFormat format, Compare compare, float input_depth, Raw stored_depth,
+                          ShaderDepthRelation relation, bool bounds = false) {
+        MergerState state;
+        state.depth_format = format;
+        state.depth_test = true;
+        state.depth_compare = compare;
+        state.depth_bounds = bounds;
+        state.min_depth = 0.75f;
+        state.max_depth = 1.f;
+        return ProvesEarlyDepthFailure(state, input_depth, stored_depth, relation);
+    };
+    constexpr std::array compares{Compare::Never, Compare::Less, Compare::Equal,
+                                  Compare::LessEqual, Compare::Greater, Compare::NotEqual,
+                                  Compare::GreaterEqual, Compare::Always};
+    constexpr std::array le_at_equality{true, false, false, false, true, false, false, false};
+    constexpr std::array ge_at_equality{true, true, false, false, false, false, false, false};
+
+    // No export means the test uses exactly the incoming depth. Exercise each
+    // comparison operator against the merger's encoded depth value.
+    MergerState exact_state;
+    exact_state.depth_format = DepthFormat::Float32;
+    exact_state.depth_test = true;
+    const float input = 0.25f;
+    const Raw stored = EncodeDepth(DepthFormat::Float32, 0.5f);
+    for (const auto compare : compares) {
+        exact_state.depth_compare = compare;
+        assert(ProvesEarlyDepthFailure(exact_state, input, stored,
+                                      ShaderDepthRelation::ExactInput) ==
+               !Test(compare, input, DecodeDepth(DepthFormat::Float32, stored)));
+    }
+
+    // At equality, strict comparisons fail for the entire conservative
+    // interval; inclusive comparisons still admit the equal endpoint.
+    const Raw float_half = EncodeDepth(DepthFormat::Float32, 0.5f);
+    for (std::size_t i = 0; i < compares.size(); ++i) {
+        assert(prove(DepthFormat::Float32, compares[i], 0.5f, float_half,
+                     ShaderDepthRelation::LessEqualInput) == le_at_equality[i]);
+        assert(prove(DepthFormat::Float32, compares[i], 0.5f, float_half,
+                     ShaderDepthRelation::GreaterEqualInput) == ge_at_equality[i]);
+    }
+    // Moving the stored value across the bound makes Equal impossible and
+    // distinguishes strict from inclusive operators on either side.
+    assert(prove(DepthFormat::Float32, Compare::Equal, 0.5f,
+                 EncodeDepth(DepthFormat::Float32, 0.5001f),
+                 ShaderDepthRelation::LessEqualInput));
+    assert(prove(DepthFormat::Float32, Compare::GreaterEqual, 0.5f,
+                 EncodeDepth(DepthFormat::Float32, 0.5001f),
+                 ShaderDepthRelation::LessEqualInput));
+    assert(!prove(DepthFormat::Float32, Compare::GreaterEqual, 0.5f, float_half,
+                  ShaderDepthRelation::LessEqualInput));
+    assert(prove(DepthFormat::Float32, Compare::Equal, 0.5f,
+                 EncodeDepth(DepthFormat::Float32, 0.4999f),
+                 ShaderDepthRelation::GreaterEqualInput));
+    assert(prove(DepthFormat::Float32, Compare::LessEqual, 0.5f,
+                 EncodeDepth(DepthFormat::Float32, 0.4999f),
+                 ShaderDepthRelation::GreaterEqualInput));
+    assert(!prove(DepthFormat::Float32, Compare::LessEqual, 0.5f, float_half,
+                  ShaderDepthRelation::GreaterEqualInput));
+
+    // Unconstrained exports admit both sides of an interior depth, so only
+    // Never proves failure there. UNORM endpoints additionally have a single
+    // clamped candidate for the corresponding one-sided conservative relation.
+    for (const auto compare : compares) {
+        assert(prove(DepthFormat::Float32, compare, 0.5f, float_half,
+                     ShaderDepthRelation::Unconstrained) == (compare == Compare::Never));
+    }
+    for (const auto format : {DepthFormat::Unorm16, DepthFormat::Unorm24}) {
+        const Raw half = EncodeDepth(format, 0.5f);
+        const Raw max = format == DepthFormat::Unorm16 ? 0xffffu : 0xffffffu;
+        const float same_depth = DecodeDepth(format, half);
+        assert(prove(format, Compare::Greater, same_depth, half,
+                     ShaderDepthRelation::LessEqualInput));
+        assert(!prove(format, Compare::GreaterEqual, same_depth, half,
+                      ShaderDepthRelation::LessEqualInput));
+        assert(prove(format, Compare::Less, same_depth, half,
+                     ShaderDepthRelation::GreaterEqualInput));
+        assert(!prove(format, Compare::LessEqual, same_depth, half,
+                      ShaderDepthRelation::GreaterEqualInput));
+        assert(prove(format, Compare::Equal, same_depth, half + 1,
+                     ShaderDepthRelation::LessEqualInput));
+        assert(prove(format, Compare::Equal, same_depth, half - 1,
+                     ShaderDepthRelation::GreaterEqualInput));
+        assert(prove(format, Compare::NotEqual, -1.f, 0,
+                     ShaderDepthRelation::LessEqualInput));
+        assert(prove(format, Compare::NotEqual, 2.f, max,
+                     ShaderDepthRelation::GreaterEqualInput));
+        assert(!prove(format, Compare::NotEqual, same_depth, half,
+                      ShaderDepthRelation::LessEqualInput));
+    }
+
+    // Depth bounds are not used to shrink the proof interval: equality remains
+    // a possible passing export even if these bounds would reject it.
+    assert(!prove(DepthFormat::Float32, Compare::GreaterEqual, 0.5f, float_half,
+                  ShaderDepthRelation::LessEqualInput, true));
+
+    MergerState invalid = exact_state;
+    invalid.depth_test = false;
+    assert(!ProvesEarlyDepthFailure(invalid, input, stored, ShaderDepthRelation::ExactInput));
+    invalid = exact_state;
+    invalid.depth_compare = static_cast<Compare>(0xff);
+    assert(!ProvesEarlyDepthFailure(invalid, input, stored, ShaderDepthRelation::ExactInput));
+    invalid = exact_state;
+    invalid.depth_format = DepthFormat::Unorm16;
+    assert(!ProvesEarlyDepthFailure(invalid, input, 0x10000u,
+                                    ShaderDepthRelation::ExactInput));
+    invalid = exact_state;
+    assert(!ProvesEarlyDepthFailure(invalid, std::numeric_limits<float>::quiet_NaN(), stored,
+                                    ShaderDepthRelation::ExactInput));
+    invalid = exact_state;
+    assert(!ProvesEarlyDepthFailure(invalid, input,
+                                    EncodeDepth(DepthFormat::Float32,
+                                                std::numeric_limits<float>::infinity()),
+                                    ShaderDepthRelation::ExactInput));
+    assert(!ProvesEarlyDepthFailure(exact_state, input, stored,
+                                    static_cast<ShaderDepthRelation>(0xff)));
+}
+
 static void TestDepthAnchorPropagation() {
     EqaaMap map;
     map.fill(UndefinedEqaaSlot);
@@ -620,6 +738,7 @@ int main() {
     TestColorAttachmentLayouts();
     TestEqaaMapping();
     TestSharedDepthAnchorOrder();
+    TestEarlyDepthFailureProof();
     TestDepthAnchorPropagation();
     AlphaCoverageProfile profile;
     profile.samples = 4;
