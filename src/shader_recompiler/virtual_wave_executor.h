@@ -1860,7 +1860,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             const Word a=ReadOperand(s,ka,i.a,lane), b=ReadOperand(s,kb,i.b,lane),
                        z=ReadOperand(s,kc,c,lane);
             if (fn == Fn::Scale) {
-                const auto result=Float32::DivisionScale(a,b,z);
+                const auto result=Float32::DivisionScale(a,b,z,mode);
                 if (!result) return Status::UndefinedInput;
                 values[lane]=result->value;
                 if(result->flag) predicate|=LaneBit(lane);
@@ -1869,12 +1869,17 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 if (!result) return Status::UndefinedInput;
                 values[lane]=*result;
             } else {
-                // Only flag=false FMAS is admitted; the guest flag=true
-                // scaling and intermediate denormal path need a trace.
-                if ((s.vcc & LaneBit(lane)) || !Float32::Finite(a) ||
-                    !Float32::Finite(b) || !Float32::Finite(z))
+                const bool scale_result = (s.vcc & LaneBit(lane)) != 0;
+                if (!Float32::Finite(a) || !Float32::Finite(b) || !Float32::Finite(z) ||
+                    (scale_result &&
+                     (!Float32::Normal(a) || !Float32::Normal(b) || !Float32::Normal(z))))
                     return Status::UndefinedInput;
-                values[lane]=Float32::Fma(a,b,z,mode);
+                if (scale_result) {
+                    const int scale = (z & ~Float32::Sign) >= 0x3f800000u ? 64 : -64;
+                    values[lane] = Float32::Fma(a, b, z, mode | 4u, scale);
+                } else {
+                    values[lane] = Float32::Fma(a, b, z, mode);
+                }
             }
         }
         for (Word lane=0;lane<Width;++lane)
@@ -2629,7 +2634,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                        y = Float64::ModifyInput(read(i.b,bv,lane), (modifiers >> 2) & 3u),
                        z = Float64::ModifyInput(read(third,cv,lane), (modifiers >> 4) & 3u);
             if (division && fn == Fn::Scale) {
-                const auto result = Float64::DivisionScale(x, y, z);
+                const auto result = Float64::DivisionScale(x, y, z, mode);
                 if (!result)
                     return Status::UndefinedInput;
                 values[lane] = result->value;
@@ -2644,11 +2649,23 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 values[lane] = *result;
                 continue;
             }
-            if (division ? !(Float64::Finite(x) && Float64::Finite(y) && Float64::Finite(z))
+            const bool scale_result = division && (s.vcc & LaneBit(lane));
+            if (division ? (!(Float64::Finite(x) && Float64::Finite(y) && Float64::Finite(z)) ||
+                            (scale_result &&
+                             (!Float64::Normal(x) || !Float64::Normal(y) || !Float64::Normal(z))))
                          : !Float64::FmaAdmissible(x, y, z, mode))
                 return Status::UndefinedInput;
-            values[lane] = !division ? Float64::ModifyOutput(Float64::Fma(x, y, z, mode), modifiers >> 6, mode)
-                           : Float64::Fma(x, y, z, mode | 4u, (s.vcc & LaneBit(lane)) ? 64 : 0);
+            if (!division) {
+                values[lane] = Float64::ModifyOutput(Float64::Fma(x, y, z, mode),
+                                                     modifiers >> 6, mode);
+            } else {
+                const int scale = scale_result
+                                      ? ((z & ~Float64::Sign) >= (Float64::Bits{1023} << 52)
+                                             ? 128
+                                             : -128)
+                                      : 0;
+                values[lane] = Float64::Fma(x, y, z, mode | 4u, scale);
+            }
         }
         for(Word lane=0;lane<Width;++lane)if(active&LaneBit(lane)){
             s.SetVector(i.dst, lane, Word(values[lane]));

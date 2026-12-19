@@ -157,7 +157,7 @@ constexpr Word Add(Word a, Word b, Word mode) {
     }
     return RoundPack(sign, ea, sig, mode);
 }
-constexpr Word Mul(Word a, Word b, Word mode) {
+constexpr Word Mul(Word a, Word b, Word mode, int scale = 0) {
     const Word sign = (a ^ b) & Sign;
     int ea = static_cast<int>((a >> 23) & 255u), eb = static_cast<int>((b >> 23) & 255u);
     Word sa = (a & Fraction) | (ea ? 0x800000u : 0);
@@ -179,7 +179,7 @@ constexpr Word Mul(Word a, Word b, Word mode) {
     const unsigned shift = high ? 21 : 20;
     const Word sig = static_cast<Word>(product >> shift) |
                      Word{(product & ((std::uint64_t{1} << shift) - 1)) != 0};
-    return RoundPack(sign, ea + eb - 127 + int(high), sig, mode);
+    return RoundPack(sign, ea + eb - 127 + int(high) + scale, sig, mode);
 }
 // Keep the exact 48-bit product and align the addend at bit 62.
 // A sticky bit represents discarded low bits. Only the final result is
@@ -207,16 +207,19 @@ constexpr Normalized Normalize(Word x) {
     }
     return {sig, exp};
 }
-constexpr Word Fma(Word a, Word b, Word c, Word mode) {
+constexpr Word Fma(Word a, Word b, Word c, Word mode, int scale = 0) {
     a = FlushInput(a, mode);
     b = FlushInput(b, mode);
     c = FlushInput(c, mode);
     const auto na = Normalize(a), nb = Normalize(b), nc = Normalize(c);
     Word sign = (a ^ b) & Sign, cs = c & Sign;
-    if (!na.sig || !nb.sig)
-        return Add(sign, c, mode);
+    if (!na.sig || !nb.sig) {
+        if (scale == 0 || !nc.sig)
+            return Add(sign, c, mode);
+        return RoundPack(cs, nc.exp + scale, nc.sig << 3, mode);
+    }
     if (!nc.sig)
-        return Mul(a, b, mode);
+        return Mul(a, b, mode, scale);
     const std::uint64_t product = std::uint64_t{na.sig} * nb.sig;
     const bool high = (product & (std::uint64_t{1} << 47)) != 0;
     int ep = na.exp + nb.exp - 127 + int(high), ec = nc.exp;
@@ -243,7 +246,7 @@ constexpr Word Fma(Word a, Word b, Word c, Word mode) {
             --ep;
         }
     }
-    return RoundPack(sign, ep, static_cast<Word>(ShiftJam64(x, 36)), mode);
+    return RoundPack(sign, ep + scale, static_cast<Word>(ShiftJam64(x, 36)), mode);
 }
 
 // Integer-only normalized division and restoring square root. The
@@ -332,19 +335,41 @@ enum class DivisionFunction : Word { Scale, Fmas, Fixup };
 struct DivisionScaleResult { Word value; bool flag; };
 constexpr bool Normal(Word x) { return (x & Infinity) != 0 && Finite(x); }
 constexpr int Exponent(Word x) { return int((x >> 23) & 255u); }
-constexpr bool DivisionOrdinary(Word denominator, Word numerator) {
-    const int d = Exponent(denominator), n = Exponent(numerator);
-    return Normal(denominator) && Normal(numerator) && d >= 2 && d <= 252 &&
-           n > 24 && n-d > -96 && n-d < 96;
+constexpr std::optional<Word> DivisionScaleInput(Word input, int amount, Word mode) {
+    if (!Normal(input))
+        return std::nullopt;
+    const auto normalized = Normalize(input);
+    const Word result = RoundPack(input & Sign, normalized.exp + amount,
+                                  normalized.sig << 3, mode);
+    // The source-derived candidate does not yet cover the DIV_SCALE
+    // denormal/overflow cases. Keep those inputs on the virtual rejection path.
+    return Normal(result) ? std::optional<Word>{result} : std::nullopt;
 }
 constexpr std::optional<DivisionScaleResult> DivisionScale(Word input, Word denominator,
-                                                            Word numerator) {
-    if (DivisionOrdinary(denominator, numerator) &&
-        (input == denominator || input == numerator))
-        return DivisionScaleResult{input, false};
-    // Exceptional scaling, flag=true and denormal normalization require
-    // direct guest measurements; no unverified branch is executed.
-    return std::nullopt;
+                                                            Word numerator, Word mode) {
+    // The exponent branches mirror public GCN reference semantics. PS4-specific
+    // denormal and exception behavior is not asserted by this finite profile.
+    if (!Normal(input) || !Normal(denominator) || !Normal(numerator))
+        return std::nullopt;
+    const int d = Exponent(denominator), n = Exponent(numerator), delta = n - d;
+    int scale = 0;
+    if (delta >= 96) {
+        scale = input == denominator ? 64 : 0;
+    } else if (d >= 253) {
+        scale = input == denominator || delta > -96 ? -64 : 0;
+    } else if (delta <= -96) {
+        scale = input == numerator ? 64 : 0;
+    } else if (n <= 24) {
+        scale = 64;
+    }
+    Word value = input;
+    if (scale) {
+        const auto scaled = DivisionScaleInput(input, scale, mode);
+        if (!scaled)
+            return std::nullopt;
+        value = *scaled;
+    }
+    return DivisionScaleResult{value, delta >= 96 || delta <= -96};
 }
 constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Word numerator) {
     const Word sign = (denominator ^ numerator) & Sign;

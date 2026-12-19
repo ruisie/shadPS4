@@ -705,9 +705,17 @@ The diagnostic CPU and GLSL reference paths now accept finite width conversions
 and fused binary64 multiply-add using a 106-bit exact product aligned in 128-bit
 limbs. The product is not rounded before the addition. The reference quotient
 uses integer long division. V_RCP_F64 is a numerical candidate, not an
-assertion about the guest approximation table. DIV_SCALE remains limited to
-the ordinary range where no exceptional scaling is required. DIV_FMAS models
-VCC-dependent exponent adjustment before final rounding.
+assertion about the guest approximation table. DIV_SCALE uses the published
+GCN exponent branches for normal operands: F32 compares numerator and
+denominator biased exponents at a 96-step gap and adjusts the selected input
+by 64; F64 uses a 768-step gap and a 128-step adjustment. The low-numerator
+and high-denominator branches are included, and VCC is set from the absolute
+exponent gap. DIV_FMAS with VCC set applies the fused result's exponent
+adjustment before its single final rounding: ±64 for F32 and ±128 for F64,
+selected by whether the addend magnitude is at least one. CPU and GLSL now
+implement these same candidate rules. This follows public GCN/Vega descriptions;
+it is not confirmed PS4 behavior. Denormal and nonfinite DIV_SCALE inputs, and
+scaled results that leave the normal range, remain rejected.
 ABI 71 implements the signed zero and infinity results of DIV_FIXUP for
 exactly zero or infinite operands. The sign comes from the denominator and
 numerator, and each active lane is validated before results are published.
@@ -718,11 +726,10 @@ See the [Vega DIV_FIXUP operand and result rules](https://docs.amd.com/api/khub/
 
 ABI 86 accepts normal operands with a normal mathematical quotient in
 `V_DIV_FIXUP_F64`, retaining the normal candidate quotient's magnitude.
-For `V_DIV_SCALE_F64`, when the selected operand is the normal denominator
-and the numerator's exponent exceeds it by at least 768, add 128 to the
-selected exponent and set that lane's VCC bit. Both the documented Vega
-rule and the published GCN 1.0/1.1 description agree on that case. They
-differ on other exceptional operands, which remain outside admission.
+The public Vega and GCN descriptions agree on the large-gap denominator
+adjustment. Other finite-normal scale branches follow the GCN reference
+formula and remain PS4-unconfirmed; exceptional inputs remain outside
+admission.
 [Vega scale rule](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=171)
 [GCN 1.0/1.1 scale description](https://github.com/CLRX/CLRX-mirror/wiki/GcnInstrsVop3#v_div_scale_f64)
 

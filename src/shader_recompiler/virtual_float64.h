@@ -486,11 +486,6 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
         return true;
     }
 }
-constexpr bool DivisionOrdinary(Bits denominator,Bits numerator) {
-    const int d=Exponent(denominator),n=Exponent(numerator);
-    return Normal(denominator)&&Normal(numerator)&&d>=2&&d<=2044&&
-           n>53&&n-d<768&&n-d>-768;
-}
 enum class DivisionFunction : Word { Scale, Fmas, Fixup };
 
 struct DivisionScaleResult {
@@ -499,14 +494,27 @@ struct DivisionScaleResult {
 };
 
 constexpr std::optional<DivisionScaleResult> DivisionScale(Bits input, Bits denominator,
-                                                            Bits numerator) {
-    if (DivisionOrdinary(denominator, numerator) && (input == denominator || input == numerator))
-        return DivisionScaleResult{input, false};
-    if (Normal(denominator) && Normal(numerator) && input == denominator &&
-        Exponent(numerator) - Exponent(denominator) >= 768) {
-        return DivisionScaleResult{input + (Bits{128} << 52), true};
+                                                            Bits numerator, Word mode) {
+    if (!Normal(input) || !Normal(denominator) || !Normal(numerator))
+        return std::nullopt;
+    const int d = Exponent(denominator), n = Exponent(numerator), delta = n - d;
+    int scale = 0;
+    if (delta >= 768) {
+        scale = input == denominator ? 128 : 0;
+    } else if (d >= 2045) {
+        scale = input == denominator || delta > -768 ? -128 : 0;
+    } else if (delta <= -768) {
+        scale = input == numerator ? 128 : 0;
+    } else if (n <= 54) {
+        scale = 128;
     }
-    return std::nullopt;
+    Bits value = input;
+    if (scale) {
+        value = Scale(input, Word(scale), mode);
+        if (!Normal(value))
+            return std::nullopt;
+    }
+    return DivisionScaleResult{value, delta >= 768 || delta <= -768};
 }
 
 constexpr bool DivisionProducesNormal(Bits denominator, Bits numerator) {

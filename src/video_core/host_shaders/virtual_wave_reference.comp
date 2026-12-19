@@ -1922,7 +1922,7 @@ uint fp_add(uint a,uint b,uint mode) {
     }
     return fp_round(sign,ea,sig,mode);
 }
-uint fp_mul(uint a,uint b,uint mode) {
+uint fp_mul_scaled(uint a,uint b,uint mode,int scale) {
     uint sign=(a^b)&0x80000000u;
     int ea=int((a>>23u)&255u),eb=int((b>>23u)&255u);
     uint sa=(a&0x7fffffu)|(ea!=0?0x800000u:0u);
@@ -1935,7 +1935,10 @@ uint fp_mul(uint a,uint b,uint mode) {
     bool high=(hi&0x8000u)!=0u;
     uint shift=high?21u:20u;
     uint sig=(lo>>shift)|(hi<<(32u-shift))|uint((lo&((1u<<shift)-1u))!=0u);
-    return fp_round(sign,ea+eb-127+int(high),sig,mode);
+    return fp_round(sign,ea+eb-127+int(high)+scale,sig,mode);
+}
+uint fp_mul(uint a,uint b,uint mode) {
+    return fp_mul_scaled(a,b,mode,0);
 }
 uvec2 fp_shl64(uvec2 x,uint n) {
     if(n==0u)return x;
@@ -1958,13 +1961,16 @@ void fp_normalize(uint x,out uint sig,out int exp) {
     exp=max(exp,1);
     if(sig!=0u)while(sig<0x800000u){sig<<=1u;--exp;}
 }
-uint fp_fma(uint a,uint b,uint c,uint mode) {
+uint fp_fma_scaled(uint a,uint b,uint c,uint mode,int scale) {
     a=fp_flush(a,mode);b=fp_flush(b,mode);c=fp_flush(c,mode);
     uint sa,sb,sc;int ea,eb,ec;
     fp_normalize(a,sa,ea);fp_normalize(b,sb,eb);fp_normalize(c,sc,ec);
     uint sign=(a^b)&0x80000000u,cs=c&0x80000000u;
-    if(sa==0u||sb==0u)return fp_add(sign,c,mode);
-    if(sc==0u)return fp_mul(a,b,mode);
+    if(sa==0u||sb==0u) {
+        if(scale==0||sc==0u)return fp_add(sign,c,mode);
+        return fp_round(cs,ec+scale,sc<<3u,mode);
+    }
+    if(sc==0u)return fp_mul_scaled(a,b,mode,scale);
     uint hi,lo;umulExtended(sa,sb,hi,lo);
     bool high=(hi&0x8000u)!=0u;
     int ep=ea+eb-127+int(high);
@@ -1984,7 +1990,10 @@ uint fp_fma(uint a,uint b,uint c,uint mode) {
         if(empty_mask(x))return (mode&3u)==2u?0x80000000u:0u;
         while((x.y&0x40000000u)==0u){x=fp_shl64(x,1u);--ep;}
     }
-    return fp_round(sign,ep,fp_jam64(x,36u).x,mode);
+    return fp_round(sign,ep+scale,fp_jam64(x,36u).x,mode);
+}
+uint fp_fma(uint a,uint b,uint c,uint mode) {
+    return fp_fma_scaled(a,b,c,mode,0);
 }
 uint fp_round_integral(uint f, uint value) {
     uint sign = value & 0x80000000u;
@@ -2136,10 +2145,6 @@ uint fp_eval_approximation(uint f,uint a,uint mode) {
 }
 bool fp_normal(uint x) {return fp_finite(x)&&(x&0x7f800000u)!=0u;}
 int fp_exponent(uint x) {return int((x>>23u)&255u);}
-bool fp_division_ordinary(uint d,uint n) {
-    int de=fp_exponent(d),ne=fp_exponent(n);
-    return fp_normal(d)&&fp_normal(n)&&de>=2&&de<=252&&ne>24&&ne-de>-96&&ne-de<96;
-}
 bool fp_division_fixup(uint quotient,uint denominator,uint numerator,out uint result) {
     uint sign_bit=(denominator^numerator)&0x80000000u;
     result=0u;
@@ -2171,6 +2176,22 @@ uint fp_scale(uint a,uint exponent,uint mode) {
     if(sig==0u)return a&0x80000000u;
     int scale=clamp(int(exponent),-512,512);
     return fp_round(a&0x80000000u,exp+scale,sig<<3u,mode);
+}
+bool fp_division_scale(uint input_value,uint denominator,uint numerator,uint mode,
+                       out uint result,out bool flag) {
+    if(!fp_normal(input_value)||!fp_normal(denominator)||!fp_normal(numerator))return false;
+    int d=fp_exponent(denominator),n=fp_exponent(numerator),delta=n-d,scale=0;
+    if(delta>=96)scale=input_value==denominator?64:0;
+    else if(d>=253)scale=input_value==denominator||delta>-96?-64:0;
+    else if(delta<=-96)scale=input_value==numerator?64:0;
+    else if(n<=24)scale=64;
+    if(scale!=0) {
+        uint sig;int exp;fp_normalize(input_value,sig,exp);
+        result=fp_round(input_value&0x80000000u,exp+scale,sig<<3u,mode);
+    } else result=input_value;
+    if(scale!=0&&!fp_normal(result))return false;
+    flag=delta>=96||delta<=-96;
+    return true;
 }
 uint fp_modify_input(uint value,uint modifier) {
     if((modifier&1u)!=0u)value&=0x7fffffffu;
@@ -3601,26 +3622,21 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
     if (f == 7u || f == 14u || f == 16u) return fp64_sqrt_admissible(a, mode);
     return true;
 }
-bool fp64_div_ordinary(uvec2 denominator, uvec2 numerator) {
-    int d = fp64_exponent(denominator), n = fp64_exponent(numerator);
-    return fp64_normal(denominator) && fp64_normal(numerator) && d >= 2 && d <= 2044 &&
-           n > 53 && n - d < 768 && n - d > -768;
-}
-bool fp64_div_scale(uvec2 input_value, uvec2 denominator, uvec2 numerator, out uvec2 result,
-                    out bool flag) {
-    bool scale_denominator = all(equal(input_value, denominator));
-    result = input_value;
-    flag = false;
-    if (fp64_div_ordinary(denominator, numerator) &&
-        (scale_denominator || all(equal(input_value, numerator))))
-        return true;
-    if (scale_denominator && fp64_normal(denominator) && fp64_normal(numerator) &&
-        fp64_exponent(numerator) - fp64_exponent(denominator) >= 768) {
-        result.y += 128u << 20u;
-        flag = true;
-        return true;
-    }
-    return false;
+bool fp64_div_scale(uvec2 input_value, uvec2 denominator, uvec2 numerator, uint mode,
+                    out uvec2 result, out bool flag) {
+    if(!fp64_normal(input_value)||!fp64_normal(denominator)||!fp64_normal(numerator))return false;
+    int d=fp64_exponent(denominator),n=fp64_exponent(numerator),delta=n-d,scale=0;
+    if(delta>=768)scale=all(equal(input_value,denominator))?128:0;
+    else if(d>=2045)scale=all(equal(input_value,denominator))||delta>-768?-128:0;
+    else if(delta<=-768)scale=all(equal(input_value,numerator))?128:0;
+    else if(n<=54)scale=128;
+    if(scale!=0) {
+        uvec2 sig;int exp;fp64_normalize(input_value,sig,exp);
+        result=fp64_round(input_value.y&0x80000000u,exp+scale,fp_shl64(sig,3u),mode);
+    } else result=input_value;
+    if(scale!=0&&!fp64_normal(result))return false;
+    flag=delta>=768||delta<=-768;
+    return true;
 }
 bool fp64_div_produces_normal(uvec2 denominator, uvec2 numerator) {
     if (!fp64_normal(denominator) || !fp64_normal(numerator)) return false;
@@ -6124,26 +6140,32 @@ uint step_wave(uint w) {
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
            !defined_operand(base,kc,c,exec_mask)||(fn==1u&&words[base+VCC_DEFINED]!=3u))
             return UNDEFINED_INPUT;
-        uint values[64];
+        uint values[64];uvec2 predicate=uvec2(0u);
         for(uint lane=0u;lane<64u;++lane) {
             if(!lane_set(exec_mask,lane))continue;
             uint x=read_operand(base,ka,a,lane,exec_mask),
                  y=read_operand(base,kb,b,lane,exec_mask),
                  z=read_operand(base,kc,c,lane,exec_mask);
             if(fn==0u) {
-                if(!fp_division_ordinary(y,z)||(x!=y&&x!=z))return UNDEFINED_INPUT;
-                values[lane]=x;
+                bool flag;
+                if(!fp_division_scale(x,y,z,mode,values[lane],flag))return UNDEFINED_INPUT;
+                if(flag)predicate[lane>>5u]|=1u<<(lane&31u);
             } else if(fn==2u) {
                 if(!fp_division_fixup(x,y,z,values[lane]))return UNDEFINED_INPUT;
             } else {
-                if(lane_set(get_mask(base+VCC),lane)||!fp_finite(x)||!fp_finite(y)||!fp_finite(z))
+                bool scale_result=lane_set(get_mask(base+VCC),lane);
+                if(!fp_finite(x)||!fp_finite(y)||!fp_finite(z)||
+                   (scale_result&&(!fp_normal(x)||!fp_normal(y)||!fp_normal(z))))
                     return UNDEFINED_INPUT;
-                values[lane]=fp_fma(x,y,z,mode);
+                if(scale_result) {
+                    int scale=(z&0x7fffffffu)>=0x3f800000u?64:-64;
+                    values[lane]=fp_fma_scaled(x,y,z,mode|4u,scale);
+                } else values[lane]=fp_fma(x,y,z,mode);
             }
         }
         for(uint lane=0u;lane<64u;++lane)
             if(lane_set(exec_mask,lane))write_v(base,dst,lane,values[lane]);
-        if(fn==0u)write_vector_mask(base,output_token,uvec2(0u));
+        if(fn==0u)write_vector_mask(base,output_token,predicate);
         break;
     }
     case FLOAT_FMA: {
@@ -6334,7 +6356,7 @@ uint step_wave(uint w) {
             uvec2 z=fp64_modify_input(wide_read(base,c,cv,lane),(modifiers>>4u)&3u);
             if (division && f == 0u) {
                 bool flag;
-                if (!fp64_div_scale(x, y, z, values[lane], flag)) return UNDEFINED_INPUT;
+                if (!fp64_div_scale(x, y, z, mode, values[lane], flag)) return UNDEFINED_INPUT;
                 if (flag) scale_flags[lane >> 5u] |= 1u << (lane & 31u);
                 continue;
             }
@@ -6342,10 +6364,13 @@ uint step_wave(uint w) {
                 if (!fp64_div_fixup(x, y, z, values[lane])) return UNDEFINED_INPUT;
                 continue;
             }
-            if (division ? !(fp64_finite(x) && fp64_finite(y) && fp64_finite(z))
+            bool scale_result=division&&lane_set(get_mask(base+VCC),lane);
+            if (division ? (!(fp64_finite(x) && fp64_finite(y) && fp64_finite(z)) ||
+                            (scale_result&&(!fp64_normal(x)||!fp64_normal(y)||!fp64_normal(z))))
                          : !fp64_fma_admissible(x, y, z, mode)) return UNDEFINED_INPUT;
             values[lane] = !division ? fp64_modify_output(fp64_fma(x, y, z, mode), modifiers>>6u,mode) :
-                fp64_fma_scaled(x, y, z, mode | 4u, lane_set(get_mask(base + VCC), lane) ? 64 : 0);
+                fp64_fma_scaled(x, y, z, mode | 4u,
+                                scale_result ? (fp64_exponent(z)>=1023?128:-128) : 0);
         }
         for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)){
             write_v(base, dst, lane, values[lane].x);
