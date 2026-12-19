@@ -915,6 +915,13 @@ volume Z filtering selects its own point or linear interpolation. Gather and
 offset combinations that would observe an unmodelled prefilter border are
 rejected before any destination register is changed.
 
+Nearest half-border samples now use the same clamped Q8 coordinate and
+per-tap border lookup as linear samples. At the upper edge an exact boundary
+tap can select the border texel; the lower half-texel clamp selects the edge
+texel. Gather and explicit-offset combinations remain rejected for these
+modes until their prefilter footprint is characterized. This is a candidate,
+not a PS4-verified rule.
+
 ### Virtual point-sprite interpolation
 
 For point-list replay, `SPI_INTERP_CONTROL_0` is decoded into the guest's

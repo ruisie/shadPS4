@@ -3081,8 +3081,6 @@ private:
                 }
             }
             const bool linear_z = z_filter ? z_filter == 2 : linear;
-            if ((half_border_xy && !linear) || (half_border_z && !linear_z))
-                return Status::InvalidProgram;
             const Word reference = comparison ? wave.vgpr[reference_reg][lane] : 0;
             if (comparison && !ValidDepthOperand(reference))
                 return Status::UndefinedInput;

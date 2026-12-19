@@ -4566,7 +4566,6 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             else if(mip_filter==2u){lo=q/256u;hi=min(lo+1u,levels-1u);blend=q%256u;}
         }
         bool linear_z = z_filter == 0u ? linear : z_filter == 2u;
-        if ((half_border_xy && !linear) || (half_border_z && !linear_z)) return INVALID;
         uint reference=comparison?read_v(base,reference_reg,lane):0u;
         if(comparison&&!valid_depth_operand(reference))return UNDEFINED_INPUT;
         int packed_offset=has_offset?int(read_v(base,a,lane)):0;
