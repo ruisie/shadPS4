@@ -4308,7 +4308,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     // offsets are checked after conversion to face-local Q8 coordinates.
     if(cube&&unnormalized)return INVALID;
     if(cube&&gather&&explicit_gradients&&!level_zero)return INVALID;
-    if((comparison&&((!gather&&cube)||volume||one_d))||(gather&&(volume||one_d)))return INVALID;
+    if((comparison&&(volume||one_d))||(gather&&(volume||one_d)))return INVALID;
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;
@@ -4419,7 +4419,8 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
         linear_min=min_filter==1u;
         seamless_cube=cube&&(s0&(1u<<28u))==0u;
     }
-    if(comparison&&cube&&gather&&((!level_zero&&!explicit_lod)||seamless_cube))return INVALID;
+    if(comparison&&cube&&seamless_cube)return INVALID;
+    if(comparison&&cube&&gather&&!level_zero&&!explicit_lod)return INVALID;
     bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
     bool needs_implicit_lod=implicit_lod&&(lod_query||(levels>1u&&mip_filter!=0u)||select_texel_filter);
     uint trace_offsets[64];

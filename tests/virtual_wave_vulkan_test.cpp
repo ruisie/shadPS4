@@ -2899,6 +2899,47 @@ static unsigned ReplayDraw(Device& device, Vulkan::VirtualWaveReference& vm,
             for(Word component=0;component<4;++component)
                 assert(compare_wave.vgpr[4+component][lane]==compare_expected[component]);
         }
+
+        // The ordinary non-seamless cube path compares each depth tap before
+        // point or PCF filtering, matching the 2D comparison operation.
+        for(const bool linear:{false,true}) {
+            WorkgroupState sample_group(4,0);
+            auto& sample_wave=sample_group.Waves()[0];
+            auto sample_user=compare_user;
+            sample_user[10]=linear?((1u<<20u)|(1u<<22u)):0u;
+            for(Word i=0;i<sample_user.size();++i)sample_wave.SetScalar(i,sample_user[i]);
+            for(Word lane=0;lane<4;++lane) {
+                sample_wave.SetVector(0,lane,0x3e800000u);
+                sample_wave.SetVector(1,lane,std::bit_cast<Word>(linear?1.5f:
+                    (lane&1u?1.75f:1.25f)));
+                sample_wave.SetVector(2,lane,std::bit_cast<Word>(linear?1.5f:
+                    (lane&2u?1.75f:1.25f)));
+                sample_wave.SetVector(3,lane,0);
+                sample_wave.SetVector(4,lane,0);
+            }
+            const Instruction sample_code[]={
+                {Op::ImageLoad2D,4,0,0,15u|16u|32768u|ImageDepthCompare|(8u<<8)},
+                {Op::Export,0,15,0,0x07060504u},{Op::Halt}};
+            const auto sample_result=backend.Execute(sample_group,sample_code,32,
+                                                      {depth_bindings,depth_pixels});
+            assert(sample_result);
+            RawBufferView sample_views[]={
+                {{1,2,3,4},depth_pixels,0,ResourceKind::ImageLow},
+                {{5,6,7,8},depth_pixels,4,ResourceKind::ImageHigh}};
+            assert(sample_group.Run(sample_code,32,std::span{sample_views})==Status::Halted);
+            assert(depth_pixels==compare_original);
+            for(Word lane=0;lane<4;++lane) {
+                const std::array<Word,4> miss{0,0,0,one};
+                const std::array<Word,4> hit{one,one,one,one};
+                const Word half_value=0x3f000000u;
+                const std::array<Word,4> pcf{half_value,half_value,half_value,one};
+                const auto& expected=linear?pcf:lane<2?miss:hit;
+                const auto target=R::ReadTarget(*sample_result,4,lane,0);
+                assert(target&&target->values==expected);
+                for(Word component=0;component<4;++component)
+                    assert(sample_wave.vgpr[4+component][lane]==expected[component]);
+            }
+        }
     }
     // Candidate seamless edges: +X left meets +Z, top meets +Y.
     // Nearest and disable_cube_wrap retain the selected face.

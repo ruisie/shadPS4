@@ -1198,7 +1198,7 @@ struct VirtualSampledImage {
         const bool level_zero = inst.imm & 128u;
         if (!query && bool(inst.imm & V::ImageDepthCompare) != depth)
             return false;
-        if (cube && comparison && (!gather || (!level_zero && !explicit_lod)))
+        if (cube && comparison && gather && !level_zero && !explicit_lod)
             return false;
         return (cube || bool(inst.imm & V::ImageArrayView) == array) &&
                (!(volume || layout.Is1D()) || !gather) &&
