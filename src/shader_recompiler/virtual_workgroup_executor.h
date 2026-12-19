@@ -2682,7 +2682,10 @@ private:
         if ((!cube && array_view != array) ||
             (cube && !CubeTexture::ValidLayout(base_width, base_height, slices)))
             return Status::MemoryFault;
-        if (cube && (unnormalized || explicit_gradients || has_offset))
+        // Cube VADDR S/T and explicit gradients are face-local values. Apply
+        // the regular 2D gradient length to this face's square mip. Unnormalized
+        // coordinates and packed offsets have separate cube rules.
+        if (cube && (unnormalized || has_offset))
             return Status::InvalidProgram;
         if ((gather || comparison) && (cube || volume || one_d))
             return Status::InvalidProgram;

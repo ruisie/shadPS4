@@ -4208,7 +4208,9 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     bool volume=kind==2u,cube=kind==3u,one_d=kind>=4u;
     bool array=kind==1u||kind==5u;
     if (!cube && array_view != array) return MEMORY_FAULT;
-    if(cube&&(unnormalized||explicit_gradients||has_offset))return INVALID;
+    // Cube VADDR S/T and explicit gradients are face-local; use the square
+    // face dimensions for LOD. Unnormalized coordinates and offsets stay gated.
+    if(cube&&(unnormalized||has_offset))return INVALID;
     if((gather||comparison)&&(cube||volume||one_d))return INVALID;
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;

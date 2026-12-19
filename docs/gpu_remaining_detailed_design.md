@@ -228,9 +228,11 @@ gradient magnitudes to Q8 texel units and use the greater of the two isotropic g
 The resulting LOD enters the shared sampler-bias, texel-filter and mip-selection logic.
 
 Each active lane must supply its own finite, representable operands. A sampled lane need not have
-valid neighboring lanes. The renderer sends cubemap gradients through the existing native
-path because their face-dependent transformation still needs hardware comparisons. The deterministic
-virtual mip calculation is a candidate profile pending PS4 measurements.
+valid neighboring lanes. Cubemap `IMAGE_SAMPLE_D` now uses the same Q8 estimator with the square
+face dimensions: the GCN VADDR S/T gradients are treated as face-local, as produced by the cube
+coordinate instructions. Unnormalized cube coordinates and packed cube offsets remain rejected.
+This face-local interpretation and the deterministic mip calculation are candidates pending PS4
+measurements; compare face-edge cases before treating them as verified.
 [AMD Sea Islands ISA, section 8.2.3](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/sea-islands-instruction-set-architecture_0.pdf#page=76)
 
 #### Shader-provided LOD bias
