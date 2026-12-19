@@ -310,6 +310,18 @@ static bool NativePrimitiveRestartSupported(AmdGpu::PrimitiveType type,
            (patch_restart_supported || !patch_topology);
 }
 
+static u32 GuestPrimitiveRestartIndex(const AmdGpu::Regs& regs) {
+    return regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16
+               ? regs.primitive_restart_index & 0xffffu
+               : regs.primitive_restart_index;
+}
+
+static u32 FixedPrimitiveRestartIndex(const AmdGpu::Regs& regs) {
+    return regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16
+               ? 0xffffu
+               : 0xffffffffu;
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
 
@@ -330,7 +342,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     const bool nonstandard_restart =
         is_indexed && (regs.enable_primitive_restart & 1) &&
-        regs.primitive_restart_index != 0xFFFF && regs.primitive_restart_index != 0xFFFFFFFF;
+        GuestPrimitiveRestartIndex(regs) != FixedPrimitiveRestartIndex(regs);
     if (nonstandard_restart) {
         // Vulkan's fixed-index primitive-restart path cannot represent an
         // arbitrary guest restart value. The virtual assembler already
@@ -454,7 +466,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
     const bool nonstandard_restart =
         is_indexed && (regs.enable_primitive_restart & 1) &&
-        regs.primitive_restart_index != 0xFFFF && regs.primitive_restart_index != 0xFFFFFFFF;
+        GuestPrimitiveRestartIndex(regs) != FixedPrimitiveRestartIndex(regs);
     if (nonstandard_restart) {
         // Indirect draws use the same guest index stream and the same
         // virtual restart handling as direct draws. Keep the native Vulkan
@@ -3234,7 +3246,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     draw.instance_count = regs.num_instances.NumInstances();
     draw.last_provoking = pc.provoking_vtx_last == AmdGpu::ProvokingVtxLast::Last;
     if (is_indexed && (regs.enable_primitive_restart & 1)) {
-        draw.restart = regs.primitive_restart_index;
+        draw.restart = GuestPrimitiveRestartIndex(regs);
     }
     const auto compile =
         [this, packed_targets = packed_fp16_targets | packed_unorm16_targets | packed_snorm16_targets |
@@ -8837,8 +8849,8 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
         NativePrimitiveRestartSupported(regs.primitive_type,
                                         instance.IsListRestartSupported(),
                                         instance.IsPatchListRestartSupported());
-    ASSERT_MSG(!is_indexed || !prim_restart || regs.primitive_restart_index == 0xFFFF ||
-                   regs.primitive_restart_index == 0xFFFFFFFF,
+    ASSERT_MSG(!is_indexed || !prim_restart ||
+                   GuestPrimitiveRestartIndex(regs) == FixedPrimitiveRestartIndex(regs),
                "Primitive restart index other than -1 is not supported yet");
 
     const auto cull_mode = LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)
