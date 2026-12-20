@@ -1049,7 +1049,7 @@ atomics. No build or SPIR-V validation was run for this change.
 
 ## MODE-aware FP32/FP64 DIV_FIXUP candidate
 
-- Virtual CPU and GLSL execution apply MODE input flush to all three operands, select and quiet source NaNs in denominator-then-numerator order, and handle the zero/infinity cases.
+- Virtual CPU and GLSL execution apply MODE input flush to all three operands, select and quiet source NaNs in denominator-then-numerator order, except that a signaling NaN numerator takes priority, and handle the zero/infinity cases.
 - Finite nonzero operands keep the preceding DIV_FMAS magnitude with the quotient sign. If that candidate is NaN, the virtual integer divider computes the ratio. MODE output flush is applied to the result.
 - Subnormal operands follow the explicit MODE profile instead of failing solely because they are subnormal. This is a source-derived candidate; no build, test, SPIR-V validation, PS4 comparison, or game run was performed.
 

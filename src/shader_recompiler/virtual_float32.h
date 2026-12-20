@@ -80,6 +80,9 @@ constexpr Word Infinity = 0x7f800000u;
 constexpr bool IsNan(Word value) {
     return (value & ~Sign) > Infinity;
 }
+constexpr bool IsSignalingNan(Word value) {
+    return IsNan(value) && (value & 0x00400000u) == 0;
+}
 constexpr Word QuietNan(Word value) {
     return value | 0x00400000u;
 }
@@ -387,6 +390,8 @@ constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Wor
     // FIXUP selects and quiets an input NaN before considering the ordinary
     // zero/infinity cases. Preserve that source payload instead of relying on
     // a host exception result.
+    if (IsSignalingNan(numerator))
+        return FlushOutput(QuietNan(numerator), mode);
     if (IsNan(denominator))
         return FlushOutput(QuietNan(denominator), mode);
     if (IsNan(numerator))

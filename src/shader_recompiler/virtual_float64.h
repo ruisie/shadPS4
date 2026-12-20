@@ -40,6 +40,7 @@ constexpr Bits Sign=Bits{1}<<63, Hidden=Bits{1}<<52, Fraction=Hidden-1,
 constexpr bool Finite(Bits x) { return (x&Infinity)!=Infinity; }
 constexpr bool IsInfinity(Bits x) { return (x & ~Sign) == Infinity; }
 constexpr bool IsNaN(Bits x) { return !Finite(x) && !IsInfinity(x); }
+constexpr bool IsSignalingNaN(Bits x) { return IsNaN(x) && (x & (Bits{1} << 51)) == 0; }
 constexpr Bits QuietNaN(Bits x) { return x | (Bits{1} << 51); }
 constexpr bool IsZero(Bits x) { return !(x & ~Sign); }
 constexpr bool IsSubnormal(Bits x) { return !(x & Infinity) && !IsZero(x); }
@@ -537,6 +538,8 @@ constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bit
     const Bits sign = (denominator ^ numerator) & Sign;
     // Preserve the selected guest NaN payload and only set its quiet bit.
     // Host floating-point exception results are not a stable substitute.
+    if (IsSignalingNaN(numerator))
+        return FlushOutput(QuietNaN(numerator), mode);
     if (IsNaN(denominator))
         return FlushOutput(QuietNaN(denominator), mode);
     if (IsNaN(numerator))

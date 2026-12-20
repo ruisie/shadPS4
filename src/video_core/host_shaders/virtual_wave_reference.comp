@@ -2202,6 +2202,7 @@ bool fp_division_fixup(uint quotient,uint denominator,uint numerator,uint mode,o
     uint sign_bit=(denominator^numerator)&0x80000000u;
     result=0u;
     uint d=denominator&0x7fffffffu,n=numerator&0x7fffffffu,q=quotient&0x7fffffffu;
+    if(n>0x7f800000u&&(n&0x00400000u)==0u){result=fp_flush_output(numerator|0x00400000u,mode);return true;}
     if(d>0x7f800000u){result=fp_flush_output(denominator|0x00400000u,mode);return true;}
     if(n>0x7f800000u){result=fp_flush_output(numerator|0x00400000u,mode);return true;}
     if((d==0u&&n==0u)||(d==0x7f800000u&&n==0x7f800000u)){
