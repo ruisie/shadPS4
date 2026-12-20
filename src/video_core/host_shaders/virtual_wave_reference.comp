@@ -7552,7 +7552,8 @@ uint step_wave(uint w) {
             (converted_format && packed_format == 20u) ||
             (packed && !packed_image_mask(packed_word,selection_word,payload,true)) ||
             (converted_format && atom) ||
-            (!atom && !packed && (payload & (payload + 1u)) != 0u) ||
+            (!atom && !packed && (payload & (payload + 1u)) != 0u &&
+             !(converted_format || (coherent_format && coherent_raw32))) ||
             (!packed && !converted_format && !coherent_format && !atom && payload == 7u) ||
             (!packed && !converted_format && coherent_format && !atom &&
              (payload >> physical_components)))

@@ -2607,7 +2607,8 @@ private:
         if ((format && format->format.packed_format == 20) ||
             (packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
             (format && atomic) ||
-            (!atomic && !packed && (payload & (payload + 1u)) != 0u) ||
+            (!atomic && !packed && (payload & (payload + 1u)) != 0u &&
+             !(format || (channel_codec && channel_codec->raw32))) ||
             (!packed && !format && !channel_codec && !atomic && payload == 7u) ||
             (!packed && !format && channel_codec &&
              (payload >> channel_codec->codec.format.components)))

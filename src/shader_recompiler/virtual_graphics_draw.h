@@ -5266,6 +5266,7 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             return std::nullopt;
         return static_cast<Word>(std::popcount(gs.output_stream_mask & ((1u << stream) - 1u)));
     };
+    Word emitted_stream_mask = 0;
     for (const auto& inst : gs.code) {
         if (inst.op != Virtual::Op::GeometryEmit)
             continue;
@@ -5273,7 +5274,10 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             (inst.imm & Virtual::GeometryEmitStreamMask) >> Virtual::GeometryEmitStreamShift);
         if (!output_stream_index(stream))
             return fail(DrawStatus::UnsupportedStage);
+        emitted_stream_mask |= 1u << stream;
     }
+    if (gs.output_stream_mask != (emitted_stream_mask ? emitted_stream_mask : 1u))
+        return fail(DrawStatus::InvalidInput);
     struct GeometryWorkgroup {
         std::size_t first;
         WorkgroupState state;

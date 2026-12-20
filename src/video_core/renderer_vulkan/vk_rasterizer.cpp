@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <charconv>
 #include <cstdlib>
 #include <functional>
@@ -61,6 +62,13 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
+
+// Virtual graphics replay is bounded by DrawLimits and the staging/storage
+// limits below. Keep shader decoding at the executor's scale rather than
+// imposing a renderer-only 4096-instruction cap on valid game shaders.
+static constexpr std::size_t MaxVirtualGraphicsInstructions = 65536;
+static constexpr u32 MaxVirtualGraphicsInputCount = 65536;
+static constexpr u32 MaxVirtualGraphicsInstances = 256;
 
 struct VirtualComputeCache {
     u64 hash{};
@@ -1822,13 +1830,12 @@ struct VirtualStorageImage {
             if (converted_format && converted_format->format.packed_format == 20u)
                 return false;
             const u32 write_mask = inst.imm & 15u;
-            if (!write_mask || (write_mask & ~mask) ||
-                (write_mask & (write_mask + 1u)) != 0u)
+            if (!write_mask || (write_mask & ~mask))
                 return false;
             // Canonical storage codecs preserve untouched fields in the same
             // texel and validate the complete source image before writeback.
-            // Permit dmask writes to those codecs; formats without that
-            // round-trip guarantee still require a full texel replacement.
+            // Permit sparse dmask writes to those codecs; formats without
+            // that round-trip guarantee still require a full texel replacement.
             const auto coherent = V::CoherentImageCodec::Decode(descriptor[1]);
             return (converted_format && converted_format->format.typed &&
                     converted_format->format.packed_format != 20u) ||
@@ -2702,14 +2709,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
-    const u32 raster_stream = regs.vgt_strmout_config.rast_stream;
+    const bool use_raster_stream_mask = regs.vgt_strmout_config.use_rast_stream_mask;
+    const u32 raster_stream_mask = regs.vgt_strmout_config.rast_stream_mask;
+    const bool raster_stream_mask_unsupported = geometry && use_raster_stream_mask &&
+        (!raster_stream_mask || !std::has_single_bit(raster_stream_mask));
+    const u32 raster_stream = geometry && use_raster_stream_mask && raster_stream_mask
+                                  ? std::countr_zero(raster_stream_mask)
+                                  : regs.vgt_strmout_config.rast_stream;
     const bool streamout_enabled = geometry &&
         (regs.vgt_strmout_config.streamout_0_en || regs.vgt_strmout_config.streamout_1_en ||
          regs.vgt_strmout_config.streamout_2_en || regs.vgt_strmout_config.streamout_3_en ||
          regs.vgt_strmout_buffer_config.raw);
-    const bool streamout_raster_mask =
-        geometry && regs.vgt_strmout_config.use_rast_stream_mask;
-    if (geometry && raster_stream > 3)
+    if (geometry && (raster_stream > 3 || raster_stream_mask_unsupported))
         return false;
     const bool tess_point_input = tessellated &&
                                   regs.tess_config.topology == AmdGpu::TessellationTopology::Point;
@@ -2804,9 +2815,9 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool indirect_local_data = tessellated && indirect_base_registers;
     // Replay uses bounded attachments and late ordered merging.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
-        streamout_enabled || streamout_raster_mask ||
-        (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
-                       regs.num_instances.NumInstances() > 16)) ||
+        streamout_enabled || raster_stream_mask_unsupported ||
+        (!indirect && (!regs.num_indices || regs.num_indices > MaxVirtualGraphicsInputCount ||
+                       regs.num_instances.NumInstances() > MaxVirtualGraphicsInstances)) ||
         (!color_disabled && regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal) ||
         regs.color_control.degamma_enable ||
         ((ds.stencil_test_val_export_enable || ds.stencil_op_val_export_enable) && !db.stencil_enable) ||
@@ -3640,7 +3651,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return {};
         }
         const auto params = AmdGpu::GetParams(pgm);
-        if (params.code.empty() || params.code.size() > 4096) {
+        if (params.code.empty() || params.code.size() > MaxVirtualGraphicsInstructions) {
             return {};
         }
         Shader::Gcn::GcnCodeSlice slice(params.code.data(),
@@ -3761,7 +3772,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         }
         const auto copy = AmdGpu::GetParams(regs.vs_program);
-        if (copy.code.empty() || copy.code.size() > 4096)
+        if (copy.code.empty() || copy.code.size() > MaxVirtualGraphicsInstructions)
             return false;
         Shader::Gcn::GcnCodeSlice slice(copy.code.data(), copy.code.data() + copy.code.size());
         Shader::Gcn::GcnDecodeContext decoder;
@@ -4381,7 +4392,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         scheduler.Finish();
     };
-    const R::DrawLimits bounds{4096, 4096, 8192, 32768, 262144, 4096};
+    // Use the virtual replay's own bounded capacities. The former tiny
+    // renderer-only limits rejected large indexed and instanced draws before
+    // the workgroup, attachment and storage-buffer guards could apply their
+    // resource-based limits.
+    const R::DrawLimits bounds{};
     const auto overlaps = [](VAddr a, u64 as, VAddr b, u64 bs) {
         return a <= b ? b - a < as : a - b < bs;
     };
