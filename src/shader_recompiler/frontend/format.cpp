@@ -1701,7 +1701,8 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      {InstClass::VectorFpTran32, InstCategory::VectorALU, 1, 1, ScalarType::Float32,
       ScalarType::Sint32},
      // 393 = V_MOV_FED_B32
-     {InstClass::Undefined, InstCategory::Undefined, 1, 1, ScalarType::Uint32, ScalarType::Uint32},
+     {InstClass::VectorRegMov, InstCategory::VectorALU, 1, 1, ScalarType::Uint32,
+      ScalarType::Uint32},
      // 394 = V_CVT_F16_F32
      {InstClass::VectorConv, InstCategory::VectorALU, 1, 1, ScalarType::Float32,
       ScalarType::Float16},
@@ -2439,7 +2440,8 @@ constexpr std::array<InstFormat, 86> InstructionFormatVOP1 = {{
     // 8 = V_CVT_I32_F32
     {InstClass::VectorConv, InstCategory::VectorALU, 1, 1, ScalarType::Float32, ScalarType::Sint32},
     // 9 = V_MOV_FED_B32
-    {InstClass::Undefined, InstCategory::Undefined, 1, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::VectorRegMov, InstCategory::VectorALU, 1, 1, ScalarType::Uint32,
+     ScalarType::Uint32},
     // 10 = V_CVT_F16_F32
     {InstClass::VectorConv, InstCategory::VectorALU, 1, 1, ScalarType::Float32,
      ScalarType::Float16},

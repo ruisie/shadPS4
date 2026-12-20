@@ -485,6 +485,7 @@ bool Translator::TryEmitSdwaInteger(const GcnInst& inst) {
         break;
     }
     case Opcode::V_MOV_B32:
+    case Opcode::V_MOV_FED_B32:
         result = read(a);
         break;
     case Opcode::V_NOT_B32:
@@ -916,6 +917,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         // VOP1
     case Opcode::V_MOV_B32:
         return V_MOV(inst);
+    case Opcode::V_MOV_FED_B32: {
+        const auto& source = inst.src[0];
+        const auto& target = inst.dst[0];
+        if ((inst.encoding != InstEncoding::VOP1 && inst.encoding != InstEncoding::VOP3) ||
+            source.input_modifier.abs || source.input_modifier.neg ||
+            source.input_modifier.neg_hi || target.output_modifier.clamp ||
+            target.output_modifier.multiplier != 0.f)
+            return LogMissingOpcode(inst);
+        return V_MOV(inst);
+    }
     case Opcode::V_CLREXCP:
         // Exception status is not exposed by the native SSA ABI. Do not turn
         // a state-changing instruction into a silent no-op.

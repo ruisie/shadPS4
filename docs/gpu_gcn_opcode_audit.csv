@@ -459,7 +459,7 @@ V_CVT_F32_I32,VOP1,5,VectorALU,,src/shader_recompiler/frontend/translate/vector_
 V_CVT_F32_U32,VOP1,6,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CVT_U32_F32,VOP1,7,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CVT_I32_F32,VOP1,8,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_MOV_FED_B32,VOP1,9,Undefined,,,,
+V_MOV_FED_B32,VOP1,9,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CVT_F16_F32,VOP1,10,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CVT_F32_F16,VOP1,11,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_CVT_RPI_I32_F32,VOP1,12,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
@@ -669,7 +669,7 @@ DS_READ_I16,DS,59,DataShare,,src/shader_recompiler/frontend/translate/data_share
 DS_READ_U16,DS,60,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_CONSUME,DS,61,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 DS_APPEND,DS,62,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-DS_ORDERED_COUNT,DS,63,DataShare,,,yes,
+DS_ORDERED_COUNT,DS,63,DataShare,,,yes,tests/gcn/test_virtual_gcn.cpp
 DS_ADD_U64,DS,64,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
 DS_SUB_U64,DS,65,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
 DS_RSUB_U64,DS,66,DataShare,,src/shader_recompiler/frontend/translate/data_share.cpp,yes,
