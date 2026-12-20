@@ -503,6 +503,10 @@ constexpr Word Scale(Word a, Word exponent, Word mode) {
 }
 constexpr Word FractionalPart(Word a, Word mode) {
     a = FlushInput(a, mode);
+    if (IsNan(a))
+        return QuietNan(a);
+    if ((a & ~Sign) == Infinity)
+        return QuietNan(Infinity);
     // Integral inputs, including signed zero, have a positive zero
     // fractional part. For negative nonintegers the floor is below a.
     const Word floor = RoundIntegral(Function::Floor, a);
@@ -752,6 +756,8 @@ constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
         return true;
     if (f == Function::Min || f == Function::Max)
         return !IsNan(a) && !IsNan(b);
+    if (f == Function::Fract)
+        return true;
     if (f == Function::Ldexp)
         return true;
     if (f == Function::RoundPlusHalfToI32 || f == Function::FloorToI32) {

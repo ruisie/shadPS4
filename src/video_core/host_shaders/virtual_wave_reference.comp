@@ -2458,6 +2458,7 @@ bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
     if(f==FP_LEGACY_MIN||f==FP_LEGACY_MAX)return !fp_nan(b);
     if((f>=7u&&f<=17u)||f==FP_OFFSET_I4)return true;
     if(f==FP_MIN||f==FP_MAX)return !fp_nan(a)&&!fp_nan(b);
+    if(f==FP_FRACT)return true;
     if(f==FP_LDEXP)return true;
     if(f==FP_FLOOR_I32||f==FP_RPI_I32) {
         if(!fp_finite(a))return false;
@@ -2537,6 +2538,8 @@ uint fp_eval(uint f,uint a,uint b,uint mode) {
         return (a&0x80000000u)|(sig==0u?0u:(126u<<23u)|(sig&0x7fffffu));
     }
     if(f==FP_FRACT) {
+        if(fp_nan(a))return a|0x00400000u;
+        if((a&0x7fffffffu)==0x7f800000u)return 0x7fc00000u;
         uint floor_value=fp_round_integral(5u,a);
         return floor_value==a?0u:fp_add(a,floor_value^0x80000000u,mode);
     }
@@ -3562,6 +3565,8 @@ uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
         return uvec2(sig.x,(a.y&0x80000000u)|0x3fe00000u|(sig.y&0xfffffu));
     }
     if(f==10u) {
+        if(fp64_nan(a))return uvec2(a.x,a.y|0x00080000u);
+        if(fp64_infinity(a))return uvec2(0u,0x7ff80000u);
         uvec2 floor_value=fp64_integral(4u,a);
         return all(equal(floor_value,a))?uvec2(0u):
                fp64_add(a,floor_value^uvec2(0u,0x80000000u),mode);
@@ -3788,8 +3793,8 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
         (((a.y & 0x7ff00000u) == 0u && !fp64_zero(a)) ||
          ((b.y & 0x7ff00000u) == 0u && !fp64_zero(b)))) return false;
     a = fp64_flush(a, mode);
-    if (f == 13u) return true;
-    if (f >= 10u && f <= 12u) return fp64_finite(a);
+    if (f == 10u || f == 13u) return true;
+    if (f >= 11u && f <= 12u) return fp64_finite(a);
     b = fp64_flush(b, mode);
     if (f <= 5u) return true;
     bool root = f == 6u || f == 7u || f == 14u || f == 15u || f == 16u;

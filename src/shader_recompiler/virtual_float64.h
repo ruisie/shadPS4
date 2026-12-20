@@ -248,6 +248,8 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
         return (a & Sign) | (sig ? (Bits{1022} << 52) | (sig & Fraction) : 0);
     }
     if (f == Function::Fract) {
+        if (IsNaN(a)) return QuietNaN(a);
+        if (IsInfinity(a)) return Bits{0x7ff8000000000000ull};
         const Bits floor = Integral(Function::Floor, a);
         return floor == a ? 0 : Add(a, floor ^ Sign, mode);
     }
@@ -486,6 +488,8 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
         return true;
     if (f == Function::Add || f == Function::Mul ||
         (f >= Function::Trunc && f <= Function::RoundEven))
+        return true;
+    if (f == Function::Fract)
         return true;
     if ((f == Function::Min || f == Function::Max) && (IsSubnormal(a) || IsSubnormal(b)))
         return false;
