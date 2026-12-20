@@ -2069,7 +2069,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             return next();
         }
         if (!OperandDefined(s,ka,i.a,active) || !OperandDefined(s,kb,i.b,active) ||
-            !OperandDefined(s,kc,c,active) || (fn == Fn::Fmas && s.vcc_defined != 3))
+            !OperandDefined(s,kc,c,active) ||
+            (fn == Fn::Fmas && !VccDefinedForLanes(s, active)))
             return Status::UndefinedInput;
         std::array<Word,Width> values{};
         Mask predicate = 0;
@@ -2603,7 +2604,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                                  function == AluFunction::Select);
         if ((!vector || active) &&
             ((!dpp_compare && !defined(ka, i.a, active)) || !defined(kb, i.b, active) ||
-             (needs_flag && (vector ? s.vcc_defined != 3 : !s.scc_defined)))) {
+             (needs_flag && (vector ? !VccDefinedForLanes(s, active) : !s.scc_defined)))) {
             return Status::UndefinedInput;
         }
         if (!vector) {
@@ -2969,7 +2970,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         }
         const auto defined=[&](Word token,bool vector){return WideOperandDefined(s,token,vector,active);};
         if(!defined(i.a,av)||!defined(i.b,bv)||!defined(third,cv)||
-           (division&&fn==Fn::Fmas&&s.vcc_defined!=3))return Status::UndefinedInput;
+           (division&&fn==Fn::Fmas&&!VccDefinedForLanes(s,active)))
+            return Status::UndefinedInput;
         const auto read=[&](Word token,bool vector,Word lane){return ReadWideOperand(s,token,vector,lane);};
         const Word mode = (control >> 3) & 15u;
         std::array<Mask, Width> values{};

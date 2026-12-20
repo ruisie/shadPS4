@@ -3052,7 +3052,7 @@ uint step_alu(uint base, uvec2 mask, uvec2 valid, uint op, uint dst, uint a, uin
     bool needs_flag = !floating && !compare && (f == 4u || f == 5u || f == 22u);
     if ((!vector || !empty_mask(mask)) &&
         ((!dpp_compare && !defined_operand(base,ka,a,mask)) || !defined_operand(base,kb,b,mask) ||
-         (needs_flag && (vector ? words[base + VCC_DEFINED] != 3u :
+         (needs_flag && (vector ? !vcc_defined_for_lanes(base, mask) :
                                   words[base + SCC_DEFINED] == 0u)))) return UNDEFINED_INPUT;
     if (!vector) {
         uint lhs = read_operand(base,ka,a,0u,mask), rhs = read_operand(base,kb,b,0u,mask);
@@ -6486,7 +6486,8 @@ uint step_wave(uint w) {
             break;
         }
         if(!defined_operand(base,ka,a,exec_mask)||!defined_operand(base,kb,b,exec_mask)||
-           !defined_operand(base,kc,c,exec_mask)||(fn==1u&&words[base+VCC_DEFINED]!=3u))
+           !defined_operand(base,kc,c,exec_mask)||
+           (fn==1u&&!vcc_defined_for_lanes(base,exec_mask)))
             return UNDEFINED_INPUT;
         uint values[64];uvec2 predicate=uvec2(0u);
         for(uint lane=0u;lane<64u;++lane) {
@@ -6787,7 +6788,7 @@ uint step_wave(uint w) {
             if(division&&f==0u)write_vector_mask(base,output_token,uvec2(0u));
             break;
         }
-        if(division&&f==1u&&words[base+VCC_DEFINED]!=3u)return UNDEFINED_INPUT;
+        if(division&&f==1u&&!vcc_defined_for_lanes(base,exec_mask))return UNDEFINED_INPUT;
         if(!wide_defined(base,a,av,exec_mask))return UNDEFINED_INPUT;
         if(!wide_defined(base,b,bv,exec_mask))return UNDEFINED_INPUT;
         if(!wide_defined(base,c,cv,exec_mask))return UNDEFINED_INPUT;
@@ -8348,7 +8349,7 @@ uint validate_parallel(uint op, uint base, uvec2 mask, uint dst, uint a, uint b,
     bool needs_flag = !floating && !cmp && (f == 4u || f == 5u || f == 22u);
     if (!empty_mask(mask) &&
         (!defined_operand(base,ka,a,mask) || !defined_operand(base,kb,b,mask) ||
-         (needs_flag && words[base + VCC_DEFINED] != 3u))) return UNDEFINED_INPUT;
+         (needs_flag && !vcc_defined_for_lanes(base, mask)))) return UNDEFINED_INPUT;
     if (floating) {
         for(uint lane=0u;lane<64u;++lane) {
             if(lane_set(mask,lane) &&
