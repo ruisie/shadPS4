@@ -1480,7 +1480,7 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             if (const auto mode = Gcn::ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
                 op = {Op::ScalarReadFloatMode, dst.code, field.offset, field.width, *mode};
-            } else if (Gcn::IsLodClampedModeField(field)) {
+            } else if (Gcn::IsLodClampedModeReadField(field)) {
                 op = {Op::ScalarReadModeStatus, dst.code, field.offset, field.width, 0};
             } else if (Gcn::IsKnownZeroModeField(field)) {
                 op = {Op::SImm, dst.code, 0, 0, 0};

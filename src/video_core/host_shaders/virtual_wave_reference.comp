@@ -6384,10 +6384,11 @@ uint step_wave(uint w) {
         break;
     }
     case SCALAR_READ_MODE_STATUS: {
-        if (dst >= 104u || a != 10u || b != 1u || imm.x != 0u || imm.y != 0u ||
+        if (dst >= 104u || a != 10u || (b != 1u && b != 2u) || imm.x != 0u || imm.y != 0u ||
             words[base + LOD_CLAMPED] > 1u)
             return INVALID;
-        write_s(base, dst, words[base + LOD_CLAMPED]);
+        uint mode = words[base + LOD_CLAMPED] << 10u;
+        write_s(base, dst, (mode >> a) & (0xffffffffu >> (32u - b)));
         break;
     }
     case SCALAR_WRITE_MODE_STATUS: {

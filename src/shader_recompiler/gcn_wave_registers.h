@@ -64,6 +64,11 @@ constexpr bool IsLodClampedModeField(HardwareRegisterField field) {
     return field.reg == ModeRegister && field.Within(ModeLodClampedBit, ModeLodClampedBit + 1);
 }
 
+constexpr bool IsLodClampedModeReadField(HardwareRegisterField field) {
+    return field.reg == ModeRegister && field.offset == ModeLodClampedBit &&
+           field.Within(ModeLodClampedBit, ModeDebugBit + 1);
+}
+
 constexpr bool IsKnownZeroModeField(HardwareRegisterField field) {
     return field.reg == ModeRegister && field.Within(ModeDebugBit, ModeDebugBit + 1);
 }

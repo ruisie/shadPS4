@@ -1783,9 +1783,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
     case Op::ScalarReadModeStatus: {
         const Gcn::HardwareRegisterField field{Gcn::ModeRegister, i.a, i.b};
         if (i.dst >= OrdinaryScalarRegisters || i.imm ||
-            !Gcn::IsLodClampedModeField(field))
+            !Gcn::IsLodClampedModeReadField(field))
             return Status::InvalidProgram;
-        s.SetScalar(i.dst, s.lod_clamped ? 1u : 0u);
+        s.SetScalar(i.dst, field.Read(s.lod_clamped ? (1u << Gcn::ModeLodClampedBit) : 0u));
         return next();
     }
     case Op::ScalarWriteModeStatus: {
