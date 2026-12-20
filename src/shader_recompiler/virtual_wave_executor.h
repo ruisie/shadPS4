@@ -1758,6 +1758,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         if ((needed & Gcn::StatusVccZero) && s.vcc_defined != 3)
             return Status::UndefinedInput;
         const Word status = (s.scc ? Gcn::StatusScc : 0u) |
+                            ((s.priority << 3u) & Gcn::StatusWavePriority) |
                             (!s.exec ? Gcn::StatusExecZero : 0u) |
                             (!s.vcc ? Gcn::StatusVccZero : 0u) |
                             (s.in_thread_group ? Gcn::StatusInThreadGroup : 0u) |

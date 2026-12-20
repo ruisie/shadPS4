@@ -130,9 +130,9 @@ void Translator::S_GETREG_B32(const GcnInst& inst) {
         return;
     }
     if (field.reg == StatusRegister &&
-        ((field.Mask() << field.offset) & StatusInThreadGroup) != 0u) {
-        // Host subgroup width is not the guest wave count. Send this field
-        // through the virtual workgroup executor, which has the full count.
+        ((field.Mask() << field.offset) & (StatusInThreadGroup | StatusWavePriority)) != 0u) {
+        // Guest workgroup size and shader-selected wave priority are not
+        // represented by the native ABI. Keep their reads in Virtual Wave.
         return LogMissingOpcode(inst);
     }
 

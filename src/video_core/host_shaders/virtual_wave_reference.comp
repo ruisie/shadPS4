@@ -78,8 +78,10 @@ const uint SCALAR_READ_STATUS = 105u, SLEEP = 106u, SET_PRIORITY = 107u;
 const uint SCALAR_READ_TRAP_STATUS = 108u, CLEAR_EXCEPTIONS = 109u;
 const uint STATUS_SCC = 1u, STATUS_EXECZ = 1u << 9u, STATUS_VCCZ = 1u << 10u;
 const uint STATUS_IN_TG = 1u << 11u;
+const uint STATUS_WAVE_PRIORITY = 3u << 3u;
 const uint STATUS_VALID = 1u << 16u;
-const uint LOGICAL_WAVE_STATUS = STATUS_SCC | STATUS_EXECZ | STATUS_VCCZ | STATUS_IN_TG |
+const uint LOGICAL_WAVE_STATUS = STATUS_SCC | STATUS_WAVE_PRIORITY | STATUS_EXECZ |
+                                 STATUS_VCCZ | STATUS_IN_TG |
                                  (1u << 5u) | (1u << 6u) | (1u << 7u) |
                                  (1u << 12u) | (1u << 13u) | (1u << 14u) |
                                  STATUS_VALID | (1u << 20u) | (1u << 21u);
@@ -6353,6 +6355,7 @@ uint step_wave(uint w) {
         if ((needed & STATUS_VCCZ) != 0u && words[base + VCC_DEFINED] != 3u)
             return UNDEFINED_INPUT;
         uint status = (words[base + SCC] != 0u ? STATUS_SCC : 0u) |
+                      ((words[base + PRIORITY] << 3u) & STATUS_WAVE_PRIORITY) |
                       (empty_mask(exec_mask) ? STATUS_EXECZ : 0u) |
                       (empty_mask(get_mask(base + VCC)) ? STATUS_VCCZ : 0u) | STATUS_VALID;
         if (params.invocations > 64u) status |= STATUS_IN_TG;

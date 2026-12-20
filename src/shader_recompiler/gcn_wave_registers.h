@@ -36,6 +36,7 @@ inline constexpr std::uint32_t TrapStatusRegister = 3u;
 inline constexpr std::uint32_t HardwareIdRegister = 4u;
 inline constexpr std::uint32_t TrapExceptionMask = 0x1ffu;
 inline constexpr std::uint32_t StatusScc = 1u << 0;
+inline constexpr std::uint32_t StatusWavePriority = 3u << 3;
 inline constexpr std::uint32_t StatusPrivileged = 1u << 5;
 inline constexpr std::uint32_t StatusTrapEnabled = 1u << 6;
 inline constexpr std::uint32_t StatusThreadTraceEnabled = 1u << 7;
@@ -49,7 +50,7 @@ inline constexpr std::uint32_t StatusExecZero = 1u << 9;
 inline constexpr std::uint32_t StatusVccZero = 1u << 10;
 inline constexpr std::uint32_t StatusValid = 1u << 16;
 inline constexpr std::uint32_t LogicalWaveStatus =
-    StatusScc | StatusPrivileged | StatusTrapEnabled | StatusThreadTraceEnabled |
+    StatusScc | StatusWavePriority | StatusPrivileged | StatusTrapEnabled | StatusThreadTraceEnabled |
     StatusExecZero | StatusVccZero | StatusInThreadGroup | StatusInBarrier | StatusHalted |
     StatusTrapPending |
     StatusValid | StatusCondDebugUser | StatusCondDebugSystem;
