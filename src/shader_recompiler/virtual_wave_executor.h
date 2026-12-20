@@ -3789,6 +3789,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         if (i.dst || i.a || i.b || i.imm > 1u)
             return Status::InvalidProgram;
         if (i.imm) {
+            ++s.pc;
             s.halted = true;
             return Status::Halted;
         }
