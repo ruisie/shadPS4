@@ -6647,8 +6647,7 @@ uint step_wave(uint w) {
                 if(!fp_division_fixup(x,y,z,mode,values[lane]))return UNDEFINED_INPUT;
             } else {
                 bool scale_result=lane_set(get_mask(base+VCC),lane);
-                if(!fp_finite(x)||!fp_finite(y)||!fp_finite(z)||
-                   (scale_result&&(!fp_normal(x)||!fp_normal(y)||!fp_normal(z))))
+                if(scale_result&&(!fp_normal(x)||!fp_normal(y)||!fp_normal(z)))
                     return UNDEFINED_INPUT;
                 if(scale_result) {
                     int scale=(z&0x7fffffffu)>=0x3f800000u?64:-64;
@@ -6954,8 +6953,7 @@ uint step_wave(uint w) {
                 continue;
             }
             bool scale_result=division&&lane_set(get_mask(base+VCC),lane);
-            if (division ? (!(fp64_finite(x) && fp64_finite(y) && fp64_finite(z)) ||
-                            (scale_result&&(!fp64_normal(x)||!fp64_normal(y)||!fp64_normal(z))))
+            if (division ? (scale_result&&(!fp64_normal(x)||!fp64_normal(y)||!fp64_normal(z)))
                          : !fp64_fma_admissible(x, y, z, mode)) return UNDEFINED_INPUT;
             values[lane] = !division ? fp64_modify_output(fp64_fma(x, y, z, mode), modifiers>>6u,mode) :
                 fp64_fma_scaled(x, y, z, mode | 4u,

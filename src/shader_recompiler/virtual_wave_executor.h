@@ -2093,9 +2093,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 values[lane]=*result;
             } else {
                 const bool scale_result = (s.vcc & LaneBit(lane)) != 0;
-                if (!Float32::Finite(a) || !Float32::Finite(b) || !Float32::Finite(z) ||
-                    (scale_result &&
-                     (!Float32::Normal(a) || !Float32::Normal(b) || !Float32::Normal(z))))
+                if (scale_result &&
+                    (!Float32::Normal(a) || !Float32::Normal(b) || !Float32::Normal(z)))
                     return Status::UndefinedInput;
                 if (scale_result) {
                     const int scale = (z & ~Float32::Sign) >= 0x3f800000u ? 64 : -64;
@@ -3001,9 +3000,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                 continue;
             }
             const bool scale_result = division && (s.vcc & LaneBit(lane));
-            if (division ? (!(Float64::Finite(x) && Float64::Finite(y) && Float64::Finite(z)) ||
-                            (scale_result &&
-                             (!Float64::Normal(x) || !Float64::Normal(y) || !Float64::Normal(z))))
+            if (division ? (scale_result &&
+                            (!Float64::Normal(x) || !Float64::Normal(y) || !Float64::Normal(z)))
                          : !Float64::FmaAdmissible(x, y, z, mode))
                 return Status::UndefinedInput;
             if (!division) {

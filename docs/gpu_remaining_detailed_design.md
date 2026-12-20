@@ -740,10 +740,16 @@ by 64; F64 uses a 768-step gap and a 128-step adjustment. The low-numerator
 and high-denominator branches are included, and VCC is set from the absolute
 exponent gap. DIV_FMAS with VCC set applies the fused result's exponent
 adjustment before its single final rounding: ±64 for F32 and ±128 for F64,
-selected by whether the addend magnitude is at least one. CPU and GLSL now
-implement these same candidate rules. This follows public GCN/Vega descriptions;
-it is not confirmed PS4 behavior. Denormal and nonfinite DIV_SCALE inputs, and
-scaled results that leave the normal range, remain rejected.
+selected by whether the addend magnitude is at least one. With VCC clear, it
+uses the unscaled fused operation, including the existing candidate handling
+for NaN, infinity, invalid infinity-times-zero and opposite-signed infinite
+addends. The scaled path requires normal operands because the exponent
+adjustment is defined for that path; the unscaled path can pass exceptional
+values to the fused evaluator. CPU and GLSL implement these same candidate
+rules. This follows public GCN/Vega descriptions plus the IEEE exceptional
+behavior of the existing FMA evaluator; it is not confirmed PS4 behavior.
+Denormal and nonfinite DIV_SCALE inputs, and scaled results that leave the
+normal range, remain rejected.
 ABI 71 implements the signed zero and infinity results of DIV_FIXUP for
 exactly zero or infinite operands. The sign comes from the denominator and
 numerator, and each active lane is validated before results are published.
