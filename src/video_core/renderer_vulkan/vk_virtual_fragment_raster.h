@@ -28,7 +28,9 @@ public:
     bool Record(VkCommandBuffer cmd, const Dispatch& params) const {
         using namespace Shader::Fragment::Gpu;
         if (params.version != AbiVersion || !params.quads || !params.samples ||
-            params.samples > 16 || params.reserved0 || params.reserved1) {
+            params.samples > 16 ||
+            params.coverage_mode > static_cast<Word>(CoverageMode::DiamondExitLine) ||
+            params.reserved1) {
             return false;
         }
         const std::uint64_t input_words =

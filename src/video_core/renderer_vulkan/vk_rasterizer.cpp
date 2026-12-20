@@ -7,6 +7,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <ranges>
 #include <string_view>
 #include "common/debug.h"
 #include "core/debug_state.h"
@@ -22,6 +23,7 @@
 #include "shader_recompiler/virtual_gcn_compiler.h"
 #include "shader_recompiler/virtual_graphics_draw.h"
 #include "shader_recompiler/virtual_resource_prologue.h"
+#include "shader_recompiler/virtual_streamout.h"
 #include "shader_recompiler/virtual_texture_decode.h"
 #include "shader_recompiler/virtual_texture_srgb.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -83,11 +85,7 @@ struct VirtualComputeCache {
 static bool OrderedGdsStageMatches(const Shader::Virtual::CompileResult& program, u32 stage) {
     using namespace Shader::Virtual;
     return std::ranges::all_of(program.code, [stage](const auto& inst) {
-        if (inst.op != Op::GdsAccess32 ||
-            !(static_cast<u32>(inst.imm >> 32) & GdsOrderedCount))
-            return true;
-        const u32 extension = static_cast<u32>(inst.imm >> 32);
-        return ((extension & GdsOrderedStageMask) >> GdsOrderedStageShift) == stage;
+        return !IsOrderedGdsInstruction(inst) || GdsOrderedStageMatches(inst, stage);
     });
 }
 
@@ -2726,10 +2724,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (!raster_stream_mask || !std::has_single_bit(raster_stream_mask));
     const u32 raster_stream = geometry ? GetRasterStream(regs)
                                        : regs.vgt_strmout_config.rast_stream;
-    const bool streamout_enabled = geometry &&
-        (regs.vgt_strmout_config.streamout_0_en || regs.vgt_strmout_config.streamout_1_en ||
-         regs.vgt_strmout_config.streamout_2_en || regs.vgt_strmout_config.streamout_3_en ||
-         regs.vgt_strmout_buffer_config.raw);
+    const bool streamout_enabled =
+        regs.vgt_strmout_config.streamout_0_en || regs.vgt_strmout_config.streamout_1_en ||
+        regs.vgt_strmout_config.streamout_2_en || regs.vgt_strmout_config.streamout_3_en ||
+        regs.vgt_strmout_buffer_config.raw;
     if (geometry && (raster_stream > 3 || raster_stream_mask_unsupported))
         return false;
     const bool tess_point_input = tessellated &&
@@ -2829,7 +2827,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool indirect_local_data = tessellated && indirect_base_registers;
     // Replay uses bounded attachments and late ordered merging.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
-        streamout_enabled || raster_stream_mask_unsupported ||
+        raster_stream_mask_unsupported ||
         (!indirect && (!regs.num_indices || regs.num_indices > MaxVirtualGraphicsInputCount ||
                        regs.num_instances.NumInstances() > MaxVirtualGraphicsInstances)) ||
         (!color_disabled && regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal) ||
@@ -6157,7 +6155,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                                                       : R::ClipDepth::ZeroToOne,
         static_cast<R::CullMode>(pc.CullingMode()), pc.front_face == AmdGpu::FrontFace::Clockwise,
         user_clip_mask, std::span{user_clip_planes}};
-    const R::DrawRasterState raster{
+    R::DrawRasterState raster{
         viewport,
         clip,
         {sc.top_left_x, sc.top_left_y, sc.bottom_right_x, sc.bottom_right_y},
@@ -6195,6 +6193,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         polygon_point_back,
         !bool(ds.exec_on_hier_fail) && !bool(ds.exec_on_noop),
         replay_line_stipple.value_or(F::LineStipple{})};
+    raster.streamout_enabled = streamout_enabled;
 
     const auto dev = static_cast<VkDevice>(instance.GetDevice());
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
@@ -6502,6 +6501,56 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const auto writeback = buffer_coherence.PlanWriteback();
     if (!writeback)
         return false;
+    std::optional<R::StreamOutCounterPlan> streamout_counter_plan;
+    if (streamout_enabled) {
+        if (regs.vgt_strmout_buffer_config.raw & 0xffff0000u)
+            return false;
+        R::StreamOutState streamout_state{};
+        std::vector<R::StreamOutPayload> emitted_records;
+        emitted_records.reserve(result.streamout_records.size());
+        for (const auto& record : result.streamout_records)
+            emitted_records.push_back({record.stream, record.components});
+        for (u32 stream = 0; stream < 4; ++stream) {
+            if (regs.vgt_strmout_config.StreamEnabled(stream))
+                streamout_state.enabled_stream_mask |= 1u << stream;
+            streamout_state.stream_buffer_masks[stream] =
+                regs.vgt_strmout_buffer_config.BufferMaskForStream(stream);
+        }
+        for (u32 buffer = 0; buffer < 4; ++buffer) {
+            const auto registers = regs.GetStreamOutBuffer(buffer);
+            streamout_state.buffers[buffer] = {
+                registers.BaseAddress(), registers.CapacityBytes(),
+                registers.VertexStrideBytes(), liverpool->vgt_strmout_buffer_filled_size[buffer]};
+        }
+        std::vector<R::StreamOutWritebackRange> writable_ranges;
+        writable_ranges.reserve(writeback->size());
+        for (const auto& slice : *writeback)
+            writable_ranges.push_back({slice.address, slice.words.size_bytes()});
+        streamout_counter_plan = R::PlanStreamOutCounters(streamout_state, emitted_records,
+                                                          writable_ranges);
+        if (!streamout_counter_plan)
+            return false;
+    }
+    struct StreamOutDestination {
+        const VideoCore::Buffer* buffer{};
+        u64 offset{};
+    };
+    std::vector<StreamOutDestination> streamout_destinations;
+    if (streamout_counter_plan) {
+        streamout_destinations.reserve(streamout_counter_plan->writes.size());
+        for (const auto& write : streamout_counter_plan->writes) {
+            const u64 bytes = write.SizeBytes();
+            if (!bytes || bytes > std::numeric_limits<u32>::max() ||
+                !IsMapped(write.address, bytes))
+                return false;
+            const auto [destination, destination_offset] = buffer_cache.ObtainBuffer(
+                write.address, static_cast<u32>(bytes), VideoCore::ObtainBufferFlags::IsWritten);
+            if (!destination || destination_offset > destination->SizeBytes() ||
+                bytes > destination->SizeBytes() - destination_offset)
+                return false;
+            streamout_destinations.push_back({destination, destination_offset});
+        }
+    }
     u64 buffer_upload_bytes = 0;
     for (const auto& buffer : *writeback) {
         const u64 bytes = buffer.words.size_bytes();
@@ -6558,6 +6607,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         gds_binding = &*found;
         buffer_upload_bytes += gds->SizeBytes();
     }
+    const u64 streamout_upload_offset = buffer_upload_bytes;
+    if (streamout_counter_plan) {
+        for (const auto& write : streamout_counter_plan->writes) {
+            const u64 bytes = write.SizeBytes();
+            if (bytes > std::numeric_limits<u64>::max() - buffer_upload_bytes)
+                return false;
+            buffer_upload_bytes += bytes;
+        }
+    }
     GraphicsStaging buffer_upload{
         pool, buffer_upload_bytes
                   ? pool.Request(buffer_upload_bytes, VideoCore::MemoryType::HostUncached, 4, true)
@@ -6574,6 +6632,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         if (gds)
             std::memcpy(buffer_upload.ref.mapped + gds_offset,
                         gds_owner->storage.data() + gds_binding->first, gds->SizeBytes());
+        if (streamout_counter_plan) {
+            u64 offset = streamout_upload_offset;
+            for (const auto& write : streamout_counter_plan->writes) {
+                std::memcpy(buffer_upload.ref.mapped + offset, write.words.data(),
+                            write.SizeBytes());
+                offset += write.SizeBytes();
+            }
+        }
         buffer_upload.ref.Flush();
     }
     std::vector<std::unique_ptr<GraphicsStaging>> storage_uploads;
@@ -6808,6 +6874,19 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         scheduler.CommandBuffer().pipelineBarrier2({.memoryBarrierCount = 1,
                                                    .pMemoryBarriers = &barrier});
     }
+    if (streamout_counter_plan) {
+        u64 offset = streamout_upload_offset;
+        for (std::size_t index = 0; index < streamout_counter_plan->writes.size(); ++index) {
+            const auto& write = streamout_counter_plan->writes[index];
+            const u64 bytes = write.SizeBytes();
+            const auto& destination = streamout_destinations[index];
+            const vk::BufferCopy copy{.srcOffset = buffer_upload.ref.offset + offset,
+                                      .dstOffset = destination.offset, .size = bytes};
+            runtime.CopyBuffer(buffer_upload.ref.buffer, destination.buffer, std::span{&copy, 1});
+            texture_cache.InvalidateMemoryFromGPU(write.address, bytes);
+            offset += bytes;
+        }
+    }
     for (std::size_t i = 0; i < written_images.size(); ++i) {
         const auto& entry = written_images[i].image;
         (void)texture_cache.FindTexture(entry.id, entry.desc);
@@ -6818,6 +6897,10 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         image.InvalidateSubrects();
     }
     scheduler.Finish();
+    if (streamout_counter_plan) {
+        std::ranges::copy(streamout_counter_plan->filled_sizes,
+                          std::begin(liverpool->vgt_strmout_buffer_filled_size));
+    }
     if (!graphics_gws_candidate.empty()) {
         std::ranges::copy(graphics_gws_candidate, virtual_gws_persistent_state.begin());
         graphics_gws_queue.gws_resources_touched |= graphics_gws_touched;
@@ -7459,6 +7542,12 @@ bool Rasterizer::ExecuteVirtualCompute(std::array<u32, 3> dimensions,
         return false;
     }
     const u32 group_count = batches->groups;
+    if (compiled.uses_ordered_gds && !OrderedGdsStageMatches(compiled, 0)) {
+        LOG_DEBUG(Render_Vulkan,
+                  "Virtual compute shader {:#x}: ordered GDS stage does not match compute",
+                  virtual_compute_code->hash);
+        return false;
+    }
     const u32 batch_capacity = batches->capacity;
     const u64 resource_offset = batches->resource_offset;
     const u64 state_bytes = batches->state_bytes;

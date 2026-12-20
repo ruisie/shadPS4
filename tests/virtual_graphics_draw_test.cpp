@@ -316,7 +316,7 @@ static void CheckPointLineReplay() {
     assert(wide_line.status == R::DrawStatus::Success && wide_line.passed > result.passed);
     for (Word y=0;y<8;++y) {
         for (Word x=0;x<8;++x) {
-            const bool expected = x<=5 && y<=2;
+            const bool expected = x <= 4 && (y == 1 || ((y == 0 || y == 2) && x >= 1));
             assert((frame[y*8+x].colors[0] != F::RawColor{}) == expected);
         }
     }
@@ -2970,6 +2970,144 @@ static void CheckGeometryRasterStreamSelection() {
     assert(no_output.vertices.empty() && no_output.primitives.empty());
 }
 
+static void CheckGeometryStreamOutputExtraction() {
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 6> inputs{
+        R::VertexOutput{patch, {0x101u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x102u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x103u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x202u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x203u, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0x204u, 0, 0, 0x3f800000u}, {}},
+    };
+    const std::array<T::ReplayPrimitive, 2> primitives{{
+        {patch, 13, 3, {0, 1, 2}, 2},
+        {patch, 29, 3, {3, 4, 5}, 2},
+    }};
+    std::vector<Instruction> code{
+        {Op::GeometryRead, 4, 0, 4, 0},
+        {Op::VImm, 5, 0, 0, 0},
+        {Op::VImm, 6, 0, 0, 0},
+        {Op::VImm, 7, 0, 0, 0x3f800000u},
+        {Op::VImm, 9, 0, 0, 0},
+        {Op::VImm, 10, 0, 0, 0},
+        {Op::VImm, 11, 0, 0, 0},
+    };
+    const auto append_emit = [&](Word stream, Word parameter, Word misc, Word mode) {
+        code.push_back({Op::VImm, 8, 0, 0, parameter});
+        code.push_back({Op::VImm, 9, 0, 0, parameter + 1});
+        code.push_back({Op::VImm, 10, 0, 0, parameter + 2});
+        code.push_back({Op::VImm, 11, 0, 0, parameter + 3});
+        code.push_back({Op::VImm, 12, 0, 0, misc});
+        code.push_back({Op::Export, 12, 15, 0, 0x07060504u});
+        code.push_back({Op::Export, 13, 2, 0, 12u << 8});
+        code.push_back({Op::Export, 32, 15, 0, 0x0b0a0908u});
+        code.push_back({Op::GeometryEmit, 0, 0, 8, mode | GeometryEmitStream(stream)});
+    };
+    // The shader instruction order interleaves streams 2, 1, 2, 1. The
+    // returned records retain each stream's emit order and sort streams by ID.
+    append_emit(2, 210, 0, 2);
+    append_emit(1, 110, 0, 2);
+    append_emit(2, 211, 0, 3); // The GeometryEmit cut bit marks stream 2 emit 1.
+    append_emit(1, 111, 1, 2); // MISC.y independently marks stream 1 emit 1.
+    code.push_back({Op::Halt});
+
+    constexpr Word stream_mask = (1u << 1) | (1u << 2);
+    const R::GeometryStage stage{.code = code,
+                                 .input_corners = 3,
+                                 .output_targets = 1,
+                                 .output_special_targets = GeometrySpecialMisc,
+                                 .output_special_components = 2,
+                                 .input_slot = 4,
+                                 .output_slot = 8,
+                                 .max_vertices = 2,
+                                 .read_gs_cut_flag = true,
+                                 .raster_stream = 0,
+                                 .output_stream_mask = stream_mask};
+    R::CpuDrawBackend backend;
+    const auto result = R::ExecuteGeometryStage(inputs, primitives, stage, backend, false);
+    assert(result.status == R::DrawStatus::Success);
+    assert(result.vertices.empty() && result.primitives.empty());
+    assert(result.stream_outputs.size() == 8);
+
+    constexpr std::array expected_streams{1u, 1u, 2u, 2u};
+    constexpr std::array expected_emits{0u, 1u, 0u, 1u};
+    constexpr std::array expected_parameters{110u, 111u, 210u, 211u};
+    for (Word record = 0; record < result.stream_outputs.size(); ++record) {
+        const auto& output = result.stream_outputs[record];
+        const Word primitive = record / 4;
+        const Word within_primitive = record % 4;
+        assert(output.primitive_index == primitive);
+        assert(output.primitive_ordinal == (primitive == 0 ? 13u : 29u));
+        assert(output.lane == primitive);
+        assert(output.stream == expected_streams[within_primitive]);
+        assert(output.emit_index == expected_emits[within_primitive]);
+        assert(output.vertex.position[0] == (primitive == 0 ? 0x101u : 0x202u));
+        assert(output.targets.size() == 3);
+        assert(output.targets[0].target == 12 && output.targets[0].written == 15);
+        assert(output.targets[0].values[0] == output.vertex.position[0]);
+        assert(output.targets[1].target == 13 && output.targets[1].written == 2);
+        assert(output.targets[2].target == 32 && output.targets[2].written == 15);
+        assert(output.targets[2].values[0] == expected_parameters[within_primitive]);
+        assert(output.vertex.parameters.size() == 1);
+        assert(output.vertex.parameters[0].target == 32);
+        assert(output.vertex.parameters[0].values[0] == expected_parameters[within_primitive]);
+        const bool expected_cut = within_primitive == 1;
+        assert(output.cut == expected_cut);
+    }
+}
+
+static void CheckFinalPreRasterStreamIds() {
+    R::DrawResult vertex_result;
+    const std::array<R::VertexOutput, 3> vertices{};
+    assert(R::CaptureSingleStreamIds(vertex_result, vertices, R::GraphicsOutputLayout::AllEnabled()));
+    assert((vertex_result.streamout_streams == std::vector<Word>{0, 0, 0}));
+    assert(vertex_result.streamout_records.size() == 3);
+    assert(vertex_result.streamout_records[0].components.size() == 4);
+
+    const std::array geometry_outputs{
+        R::GeometryStreamOutput{.stream = 2, .emit_index = 0},
+        R::GeometryStreamOutput{.stream = 1, .emit_index = 0,
+                                .targets = {{32, 5, {0x11, 0, 0x33, 0}}}},
+        R::GeometryStreamOutput{.stream = 2, .emit_index = 1},
+    };
+    R::DrawResult geometry_result;
+    assert(R::CaptureGeometryStreamIds(geometry_result, geometry_outputs));
+    assert((geometry_result.streamout_streams == std::vector<Word>{2, 1, 2}));
+    assert(geometry_result.streamout_records.size() == 3);
+    assert((geometry_result.streamout_records[1].components == std::vector<Word>{0x11, 0x33}));
+}
+
+static void CheckVertexStreamOutExportPacking() {
+    R::VertexOutput vertex{};
+    vertex.position = {1, 2, 3, 4};
+    vertex.has_point_size = true;
+    vertex.point_size = 5;
+    vertex.has_edge_flag = true;
+    vertex.edge_flag = true;
+    vertex.has_layer = true;
+    vertex.layer = 7;
+    vertex.has_viewport_index = true;
+    vertex.viewport_index = 9;
+    vertex.clip_distance_mask = (1u << 0) | (1u << 3);
+    vertex.clip_distances[0] = 10;
+    vertex.clip_distances[3] = 13;
+    vertex.parameters.push_back({32, 9, {20, 0, 22, 0}});
+    const auto packed = R::PackVertexStreamOutTargets(
+        vertex, R::GraphicsOutputLayout::AllEnabled());
+    assert(packed && packed->size() == 12);
+    assert((*packed)[0] == 1 && (*packed)[3] == 4);
+    assert((*packed)[4] == 5 && (*packed)[5] == 1 && (*packed)[6] == 7 &&
+           (*packed)[7] == 9);
+    assert((*packed)[8] == 10 && (*packed)[9] == 13);
+    assert((*packed)[10] == 20 && (*packed)[11] == 22);
+
+    vertex.cull_distance_mask = 1;
+    assert(!R::PackVertexStreamOutTargets(vertex, R::GraphicsOutputLayout::AllEnabled()));
+    vertex.cull_distance_mask = 0;
+    assert(!R::PackVertexStreamOutTargets(vertex, R::GraphicsOutputLayout::Create(false, false, false)));
+}
+
 static void CheckRectangleDistanceAdmission() {
     const auto bits = [](float value) { return std::bit_cast<Word>(value); };
     const T::PatchIdentity patch{};
@@ -3121,6 +3259,9 @@ int main() {
     CheckGeometryOutputSlotLayouts();
     CheckGeometryOutputTopology();
     CheckGeometryRasterStreamSelection();
+    CheckGeometryStreamOutputExtraction();
+    CheckFinalPreRasterStreamIds();
+    CheckVertexStreamOutExportPacking();
     CheckRectangleDistanceAdmission();
     CheckVertexLayerKillConflict();
     CheckScheduledTessellation();

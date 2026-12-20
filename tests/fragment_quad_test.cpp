@@ -18,6 +18,28 @@ int main() {
     assert(!SolidLineStipple(0x0000ffffu, 1u << 4));
     assert(!SolidLineStipple(0x1000ffffu | (1u << 24), 0));
     assert(!SolidLineStipple(0x0000ffffu, 1u << 5));
+    const SampleLine endpoint_line{{128, 128}, {4 * Subpixel + 128, 128}, false};
+    assert(endpoint_line.Contains({128, 128}));
+    assert(endpoint_line.Contains({3 * Subpixel + 128, 128}));
+    assert(!endpoint_line.Contains({4 * Subpixel + 128, 128}));
+    auto inclusive_endpoint = endpoint_line;
+    inclusive_endpoint.include_last = true;
+    assert(inclusive_endpoint.Contains({4 * Subpixel + 128, 128}));
+    auto reversed_endpoint_line = endpoint_line;
+    std::swap(reversed_endpoint_line.first, reversed_endpoint_line.last);
+    assert(reversed_endpoint_line.Contains({4 * Subpixel + 128, 128}));
+    assert(!reversed_endpoint_line.Contains({128, 128}));
+
+    // The transformed diamond is open: exact side and corner tangencies do
+    // not create a sample, even when the endpoint flag is enabled.
+    const SampleLine side_tangent{{0, Subpixel}, {6 * Subpixel, Subpixel}, true};
+    assert(!side_tangent.Contains({Subpixel / 2, Subpixel / 2}));
+    const SampleLine endpoint_tangent{{0, Subpixel / 2}, {Subpixel, Subpixel / 2}, true};
+    assert(!endpoint_tangent.Contains({3 * Subpixel / 2, Subpixel / 2}));
+    const SampleLine zero_length{{0, 0}, {0, 0}, true};
+    const SampleLine zero_width{{0, 0}, {Subpixel, 0}, false, 0};
+    assert(!zero_length.Contains({128, 128}));
+    assert(!zero_width.Contains({128, 128}));
     std::array<std::array<Word, 4>, 4> packed{};
     for (auto& pixel : packed)
         pixel[0] = 0x7f0834f1u;
@@ -76,6 +98,9 @@ int main() {
     }
     const auto tri = SetupTriangle({V(0, 0, 1), V(2, 0, 0.5), V(0, 2, 0.25)}, 2);
     assert(tri);
+    const auto invalid_line = RasterizeQuad(*tri, {}, 0, 0, {0, 0, 2, 2}, samples, 1,
+        {}, AllQuadSamples, nullptr, false, nullptr, &zero_width);
+    assert(invalid_line.status == RasterStatus::InvalidInput);
     const Point p{128, 128};
     const std::array<double, 3> attrs{2, 4, 8};
     assert(*Interpolate(*tri, p, attrs, Interpolation::Flat) == 8);

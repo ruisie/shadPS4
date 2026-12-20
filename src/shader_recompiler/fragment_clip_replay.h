@@ -759,6 +759,7 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
         const auto b = projected[1].position;
         if (a.x == b.x && a.y == b.y)
             return {Status::UnverifiedTopology, {}};
+        coverage_line = Fragment::SampleLine{a, b, last_pixel, half};
         if (a.y == b.y) {
             projected[2].position.y += Fragment::Subpixel;
             rect.min.x = std::min(a.x, b.x) - half;
@@ -794,7 +795,6 @@ inline ClipResult SetupPointOrLine(const std::array<VertexOutput, 3>& original, 
             projected[2].position = {a.x + offset_x, a.y + offset_y};
             rect.min = {std::min(a.x, b.x) - half, std::min(a.y, b.y) - half};
             rect.max = {std::max(a.x, b.x) + half, std::max(a.y, b.y) + half};
-            coverage_line = Fragment::SampleLine{a, b, last_pixel, half};
         }
     }
     if (corners == 2)

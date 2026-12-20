@@ -165,8 +165,19 @@ struct SampleLine {
 
     bool Contains(Point sample) const {
         // A pixel diamond becomes an open axis-aligned square under u=x+y,
-        // v=x-y. Clip the directed segment against both intervals without
-        // floating point division so shared-boundary decisions are stable.
+        // v=x-y. This is the fixed-point diamond-exit rule: an interior
+        // interval is covered when the segment exits before its terminal
+        // endpoint. The terminal diamond is covered only when include_last
+        // is set and the endpoint is strictly inside it.
+        constexpr auto valid = [](Point p) {
+            return p.x >= -CoordLimit && p.x <= CoordLimit && p.y >= -CoordLimit &&
+                   p.y <= CoordLimit;
+        };
+        if (!valid(first) || !valid(last) || !valid(sample) ||
+            (first.x == last.x && first.y == last.y) || half_width <= 0 ||
+            half_width > CoordLimit / 2)
+            return false;
+
         using Fraction = std::array<std::int64_t, 2>;
         const auto fraction = [](std::int64_t numerator, std::int64_t denominator) {
             if (denominator < 0) {
@@ -183,8 +194,6 @@ struct SampleLine {
         Fraction begin{0, 1}, end{1, 1};
         const auto clip_axis = [&](std::int64_t start, std::int64_t delta) {
             const std::int64_t half = half_width;
-            if (half <= 0 || half > CoordLimit / 2)
-                return false;
             if (delta == 0)
                 return std::abs(start) < half;
             auto low = fraction(-half - start, delta);
@@ -204,8 +213,14 @@ struct SampleLine {
         if (!clip_axis(first_u, delta_u) || !clip_axis(first_v, delta_v))
             return false;
         const auto order = compare(begin, end);
-        return order < 0 ||
-               (include_last && begin == Fraction{1, 1} && end == Fraction{1, 1});
+        if (order >= 0)
+            return false;
+        if (compare(end, Fraction{1, 1}) < 0)
+            return compare(end, Fraction{0, 1}) > 0;
+
+        const auto last_u = last.x + last.y - sample.x - sample.y;
+        const auto last_v = last.x - last.y - sample.x + sample.y;
+        return include_last && std::abs(last_u) < half_width && std::abs(last_v) < half_width;
     }
 };
 
@@ -406,10 +421,13 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
                        rectangle->min.x >= rectangle->max.x || rectangle->min.y >= rectangle->max.y)) ||
         (line && (!ValidPoint(line->first) || !ValidPoint(line->last) ||
                   (line->first.x == line->last.x && line->first.y == line->last.y) ||
+                  line->half_width <= 0 || line->half_width > CoordLimit / 2 ||
                   (line->stipple.enabled && !line->stipple.repeat_count))) ||
         (stipple_line && (!ValidPoint(stipple_line->first) || !ValidPoint(stipple_line->last) ||
                           (stipple_line->first.x == stipple_line->last.x &&
                            stipple_line->first.y == stipple_line->last.y) ||
+                          stipple_line->half_width <= 0 ||
+                          stipple_line->half_width > CoordLimit / 2 ||
                           (stipple_line->stipple.enabled &&
                            !stipple_line->stipple.repeat_count)))) {
         return result;

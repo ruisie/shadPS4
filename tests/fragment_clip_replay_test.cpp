@@ -31,7 +31,8 @@ int main() {
         Word hits = 0;
         for (int y=0;y<8;y+=2) for(int x=0;x<8;x+=2) {
             const auto q = F::RasterizeQuad(tri.raster, {}, x, y, {0,0,8,8}, mid_sample,
-                1, {}, F::AllQuadSamples, nullptr, false, &*tri.rectangle);
+                1, {}, F::AllQuadSamples, nullptr, false, &*tri.rectangle,
+                tri.coverage_line ? &*tri.coverage_line : nullptr);
             assert(q.status != F::RasterStatus::InvalidInput);
             for (const auto& lane : q.quad.lanes) {
                 if (!lane.coverage) continue;
@@ -44,6 +45,20 @@ int main() {
             }
         }
         assert(hits == (last ? 5u : 4u));
+    }
+    auto boundary_line = line;
+    boundary_line[0] = V(-0.625f, -0.5f, 0.25f, 1, 17);
+    boundary_line[1] = V(0.375f, -0.5f, 0.75f, 1, 29);
+    boundary_line[2] = boundary_line[0];
+    const auto boundary_setup = R::SetupPointOrLine(boundary_line, 2, 1, vp, {}, true);
+    assert(boundary_setup.status == F::RasterStatus::Success &&
+           boundary_setup.triangles[0].coverage_line);
+    for (int y = 0; y < 8; y += 2) for (int x = 0; x < 8; x += 2) {
+        const auto q = F::RasterizeQuad(boundary_setup.triangles[0].raster, {}, x, y,
+            {0,0,8,8}, mid_sample, 1, {}, F::AllQuadSamples, nullptr, false,
+            &*boundary_setup.triangles[0].rectangle,
+            &*boundary_setup.triangles[0].coverage_line);
+        assert(q.status == F::RasterStatus::Empty && q.quad.covered == 0);
     }
     auto reverse = line;
     std::swap(reverse[0], reverse[1]);

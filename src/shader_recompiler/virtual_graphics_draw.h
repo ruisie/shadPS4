@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iterator>
+#include <ranges>
 #include <unordered_map>
 #include <map>
 #include <cstdint>
@@ -975,6 +977,142 @@ struct DrawLimits {
     Word samples = 4194304;
     Word instructions = 65536;
 };
+struct GeometryStreamOutput {
+    // Index and lane identify the original primitive invocation. lane is the
+    // lane within the private GS workgroup; primitive_index remains stable
+    // across workgroup batching.
+    std::size_t primitive_index{};
+    Word primitive_ordinal{};
+    Word lane{};
+    Word stream{};
+    Word emit_index{};
+    bool cut{};
+    // Raw exports in ring order, including POS, mapped special targets and
+    // ordinary parameters. vertex carries the same data in stage semantics.
+    std::vector<RawTarget> targets;
+    VertexOutput vertex;
+};
+struct StreamOutRecord {
+    Word stream{};
+    std::vector<Word> components;
+};
+
+inline std::optional<std::vector<Word>> PackStreamOutTargets(
+    std::span<const RawTarget> targets) {
+    std::vector<RawTarget> ordered{targets.begin(), targets.end()};
+    std::ranges::sort(ordered, {}, &RawTarget::target);
+    std::vector<Word> packed;
+    Word previous = std::numeric_limits<Word>::max();
+    for (const auto& target : ordered) {
+        if (target.target >= Virtual::ExportTargets || target.target == previous ||
+            target.written & ~15u)
+            return std::nullopt;
+        previous = target.target;
+        for (Word component = 0; component < 4; ++component)
+            if (target.written & (1u << component))
+                packed.push_back(target.values[component]);
+    }
+    return packed;
+}
+
+inline std::optional<StreamOutRecord> MakeStreamOutRecord(
+    Word stream, std::span<const RawTarget> targets) {
+    auto components = PackStreamOutTargets(targets);
+    if (!components)
+        return std::nullopt;
+    return StreamOutRecord{stream, std::move(*components)};
+}
+
+inline std::optional<std::vector<Word>> PackVertexStreamOutTargets(
+    const VertexOutput& vertex, const GraphicsOutputLayout& layout) {
+    if (!layout.Valid() || (vertex.clip_distance_mask & ~0xffu) ||
+        (vertex.cull_distance_mask & ~0xffu))
+        return std::nullopt;
+    std::vector<RawTarget> targets;
+    targets.push_back({12, 15, vertex.position});
+    const auto append_special = [&](GraphicsOutputVector semantic, Word mask,
+                                    const std::array<Word, 4>& values) {
+        if (!mask)
+            return true;
+        const auto target = layout.RawTarget(semantic);
+        if (!target)
+            return false;
+        RawTarget* output = nullptr;
+        const auto found = std::ranges::find(targets, *target, &RawTarget::target);
+        if (found == targets.end()) {
+            targets.push_back({*target, 0, {}});
+            output = &targets.back();
+        } else {
+            output = &*found;
+        }
+        if (output->written & mask)
+            return false;
+        output->written |= mask;
+        for (Word component = 0; component < 4; ++component)
+            if (mask & (1u << component))
+                output->values[component] = values[component];
+        return true;
+    };
+
+    std::array<Word, 4> misc{};
+    Word misc_mask = 0;
+    if (vertex.has_point_size) {
+        misc[0] = vertex.point_size;
+        misc_mask |= 1u;
+    }
+    if (vertex.has_edge_flag) {
+        misc[1] = vertex.edge_flag ? 1u : 0u;
+        misc_mask |= 2u;
+    }
+    if (vertex.has_layer && vertex.has_vertex_kill_flag)
+        return std::nullopt;
+    if (vertex.has_layer || vertex.has_render_target_index) {
+        const Word layer = vertex.has_layer ? vertex.layer : vertex.render_target_index;
+        if (vertex.has_layer && vertex.has_render_target_index &&
+            layer != vertex.render_target_index)
+            return std::nullopt;
+        misc[2] = layer;
+        misc_mask |= 4u;
+    } else if (vertex.has_vertex_kill_flag) {
+        misc[2] = vertex.vertex_killed ? 1u : 0u;
+        misc_mask |= 4u;
+    }
+    if (vertex.has_viewport_index) {
+        misc[3] = vertex.viewport_index;
+        misc_mask |= 8u;
+    }
+    if (!append_special(GraphicsOutputVector::Misc, misc_mask, misc))
+        return std::nullopt;
+
+    for (Word vector = 0; vector < 2; ++vector) {
+        std::array<Word, 4> values{};
+        Word mask = 0;
+        const Word first = vector * 4;
+        for (Word component = 0; component < 4; ++component) {
+            const Word distance = first + component;
+            const bool clip = vertex.clip_distance_mask & (1u << distance);
+            const bool cull = vertex.cull_distance_mask & (1u << distance);
+            if (clip && cull)
+                return std::nullopt;
+            if (clip || cull) {
+                mask |= 1u << component;
+                values[component] = clip ? vertex.clip_distances[distance]
+                                         : vertex.cull_distances[distance];
+            }
+        }
+        if (!append_special(vector == 0 ? GraphicsOutputVector::ClipCull0
+                                        : GraphicsOutputVector::ClipCull1,
+                            mask, values))
+            return std::nullopt;
+    }
+    for (const auto& parameter : vertex.parameters) {
+        if (parameter.target < 32 || parameter.target >= 64 || !parameter.written ||
+            parameter.written & ~15u)
+            return std::nullopt;
+        targets.push_back(parameter);
+    }
+    return PackStreamOutTargets(targets);
+}
 struct VertexInvocation {
     Tessellation::PatchIdentity identity;
     Word vertex{}, instance{};
@@ -1994,6 +2132,7 @@ struct DrawRasterState {
     // the depth proof rejects every covered sample.
     bool allow_depth_failure_skip = true;
     Fragment::LineStipple line_stipple{};
+    bool streamout_enabled{};
 
     constexpr bool PolygonModeReplay() const {
         return edge_flag_lines || polygon_line_front || polygon_line_back ||
@@ -2009,7 +2148,47 @@ struct DrawResult {
     DrawStatus status = DrawStatus::Success;
     Word vertex_waves{}, fragment_waves{};
     std::uint64_t sample_events{}, passed{};
+    // Complete GS stream output, independent of which stream was rasterized.
+    // Entries are ordered by input primitive, lane, stream ID, then emit index.
+    std::vector<GeometryStreamOutput> geometry_stream_outputs;
+    // Stream IDs emitted by the final pre-raster stage. VS/TES without a GS
+    // emit stream zero once per completed output invocation.
+    std::vector<Word> streamout_streams;
+    std::vector<StreamOutRecord> streamout_records;
 };
+
+inline bool CaptureGeometryStreamIds(DrawResult& result,
+                                     std::span<const GeometryStreamOutput> outputs) {
+    result.streamout_streams.clear();
+    result.streamout_records.clear();
+    result.streamout_streams.reserve(outputs.size());
+    result.streamout_records.reserve(outputs.size());
+    for (const auto& output : outputs) {
+        result.streamout_streams.push_back(output.stream);
+        auto record = MakeStreamOutRecord(output.stream, output.targets);
+        if (!record)
+            return false;
+        result.streamout_records.push_back(std::move(*record));
+    }
+    return true;
+}
+
+inline bool CaptureSingleStreamIds(DrawResult& result,
+                                   std::span<const VertexOutput> outputs,
+                                   const GraphicsOutputLayout& layout) {
+    result.streamout_streams.clear();
+    result.streamout_records.clear();
+    result.streamout_streams.reserve(outputs.size());
+    result.streamout_records.reserve(outputs.size());
+    for (const auto& output : outputs) {
+        auto components = PackVertexStreamOutTargets(output, layout);
+        if (!components)
+            return false;
+        result.streamout_streams.push_back(0);
+        result.streamout_records.push_back({0, std::move(*components)});
+    }
+    return true;
+}
 
 enum class LocalMemoryAccess { None, Read, ReadWrite, LanePrivate };
 
@@ -4741,11 +4920,18 @@ DrawResult ExecuteEqaaTriangleDraw(
     auto evaluated = EvaluateVertexStage(plan, vs, backend, limits);
     if (evaluated.status != DrawStatus::Success)
         return {evaluated.status};
+    DrawResult streamout_capture;
+    if (raster.streamout_enabled &&
+        !CaptureSingleStreamIds(streamout_capture, evaluated.outputs, vs.output_layout))
+        return {DrawStatus::UnsupportedStage};
     auto result = ExecuteEqaaTriangleFragments(evaluated.outputs, plan.primitives,
         fs, raster, merger, framebuffer, epochs, backend, limits);
     result.vertex_waves = evaluated.waves;
-    if (result.status == DrawStatus::Success)
+    if (result.status == DrawStatus::Success) {
+        result.streamout_streams = std::move(streamout_capture.streamout_streams);
+        result.streamout_records = std::move(streamout_capture.streamout_records);
         transaction.Commit();
+    }
     return result;
 }
 
@@ -5126,11 +5312,18 @@ DrawResult ExecuteTriangleDraw(const TriangleDrawPlan& plan, const VertexStage& 
         }
         primitives = replay_primitives;
     }
+    DrawResult streamout_capture;
+    if (raster.streamout_enabled &&
+        !CaptureSingleStreamIds(streamout_capture, evaluated.outputs, vs.output_layout))
+        return {DrawStatus::UnsupportedStage};
     auto result = ExecuteTriangleFragments(draw_outputs, primitives, fs, raster, merger,
                                            framebuffer, backend, limits);
     result.vertex_waves = evaluated.waves;
-    if (result.status == DrawStatus::Success)
+    if (result.status == DrawStatus::Success) {
+        result.streamout_streams = std::move(streamout_capture.streamout_streams);
+        result.streamout_records = std::move(streamout_capture.streamout_records);
         transaction.Commit();
+    }
     return result;
 }
 
@@ -5181,6 +5374,7 @@ struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
     std::vector<VertexOutput> vertices;
     std::vector<Tessellation::ReplayPrimitive> primitives;
+    std::vector<GeometryStreamOutput> stream_outputs;
 };
 
 template <typename Backend>
@@ -5543,167 +5737,194 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             }
             const Word lanes = job.state.InvocationCount();
             const auto& stream = job.stream;
-            const auto selected_stream_index = output_stream_index(gs.raster_stream);
-            // A valid raster stream with no emit instructions produces no
-            // raster primitives, while the GS invocation and its other
-            // stream/resource side effects still complete.
-            if (!selected_stream_index)
-                continue;
+            const std::uint64_t max_stream_records =
+                std::uint64_t{limits.vertices} * output_stream_count;
             for (Word lane = 0; lane < lanes; ++lane) {
-                const Word count = stream[6 + lane * output_stream_count +
-                                          *selected_stream_index];
-                if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
-                    return fail(DrawStatus::CapacityExceeded);
-                Word length = 0;
-                std::array<Word, 3> pending{};
-                const auto& identity = primitives[job.first + lane].patch;
-                for (Word i = 0; i < count; ++i) {
-                    Word src = static_cast<Word>(
-                        6 + std::uint64_t{lanes} * output_stream_count +
-                        (std::uint64_t{*selected_stream_index} * lanes + lane) *
-                            gs.max_vertices * stride +
-                        std::uint64_t{i} * stride);
-                    bool cut = stream[src++] != 0;
-                    if (stream[src - 1] > 1)
-                        return fail(DrawStatus::ShaderFailed);
-                    VertexOutput vertex{identity, {}, {}};
-                    for (Word& component : vertex.position)
-                        component = stream[src++];
-                    bool invalid_output = false;
-                    const auto read_special = [&](GraphicsOutputVector vector, Word target_id) {
-                        const Word component_mask =
-                            vector == GraphicsOutputVector::Misc
-                                ? gs.output_special_components & 0xfu
-                                : vector == GraphicsOutputVector::ClipCull0
-                                      ? (gs.output_special_components >> 4) & 0xfu
-                                      : (gs.output_special_components >> 8) & 0xfu;
-                        if (!component_mask) {
-                            invalid_output = true;
-                            return;
-                        }
-                        RawTarget target{target_id, component_mask, {}};
-                        for (Word& component : target.values)
+                const auto& input_primitive = primitives[job.first + lane];
+                for (Word output_stream = 0; output_stream < 4; ++output_stream) {
+                    const auto stream_index = output_stream_index(output_stream);
+                    if (!stream_index)
+                        continue;
+                    const Word count =
+                        stream[6 + lane * output_stream_count + *stream_index];
+                    if (count > gs.max_vertices ||
+                        std::uint64_t{result.stream_outputs.size()} + count > max_stream_records)
+                        return fail(DrawStatus::CapacityExceeded);
+                    const bool rasterize_stream = output_stream == gs.raster_stream;
+                    if (rasterize_stream &&
+                        count > limits.vertices - result.vertices.size())
+                        return fail(DrawStatus::CapacityExceeded);
+                    Word length = 0;
+                    std::array<Word, 3> pending{};
+                    for (Word i = 0; i < count; ++i) {
+                        Word src = static_cast<Word>(
+                            6 + std::uint64_t{lanes} * output_stream_count +
+                            (std::uint64_t{*stream_index} * lanes + lane) *
+                                gs.max_vertices * stride +
+                            std::uint64_t{i} * stride);
+                        bool cut = stream[src++] != 0;
+                        if (stream[src - 1] > 1)
+                            return fail(DrawStatus::ShaderFailed);
+                        VertexOutput vertex{input_primitive.patch, {}, {}};
+                        std::vector<RawTarget> targets;
+                        targets.reserve(2 + std::popcount(gs.output_special_targets) +
+                                        std::popcount(gs.output_targets));
+                        for (Word& component : vertex.position)
                             component = stream[src++];
-                        if (vector == GraphicsOutputVector::ClipCull0 ||
-                            vector == GraphicsOutputVector::ClipCull1) {
-                            const Word first = vector == GraphicsOutputVector::ClipCull0 ? 0u : 4u;
-                            const Word mask = ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
-                            if (!mask || (component_mask & mask) != mask) {
+                        targets.push_back({12, 15, vertex.position});
+                        bool invalid_output = false;
+                        const auto read_special = [&](GraphicsOutputVector vector,
+                                                      Word target_id) {
+                            const Word component_mask =
+                                vector == GraphicsOutputVector::Misc
+                                    ? gs.output_special_components & 0xfu
+                                    : vector == GraphicsOutputVector::ClipCull0
+                                          ? (gs.output_special_components >> 4) & 0xfu
+                                          : (gs.output_special_components >> 8) & 0xfu;
+                            if (!component_mask) {
                                 invalid_output = true;
                                 return;
                             }
-                            for (Word component = 0; component < 4; ++component) {
-                                const Word index = first + component;
-                                if (gs.clip_distance_mask & (1u << index))
-                                    vertex.clip_distances[index] = target.values[component];
-                                else
-                                    vertex.cull_distances[index] = target.values[component];
-                            }
-                            if (gs.clip_distance_mask & (0xfu << first))
-                                vertex.clip_distance_mask |= gs.clip_distance_mask & (0xfu << first);
-                            if (gs.cull_distance_mask & (0xfu << first))
-                                vertex.cull_distance_mask |= gs.cull_distance_mask & (0xfu << first);
-                        } else if (vector == GraphicsOutputVector::Misc) {
-                            if (gs.read_gs_cut_flag)
-                                cut = cut || target.values[1] != 0;
-                            if (gs.read_vertex_kill_flag) {
-                                if (target.values[2] != 0 &&
-                                    target.values[2] != 0x3f800000u) {
+                            RawTarget target{target_id, component_mask, {}};
+                            for (Word& component : target.values)
+                                component = stream[src++];
+                            targets.push_back(target);
+                            if (vector == GraphicsOutputVector::ClipCull0 ||
+                                vector == GraphicsOutputVector::ClipCull1) {
+                                const Word first =
+                                    vector == GraphicsOutputVector::ClipCull0 ? 0u : 4u;
+                                const Word mask =
+                                    ((gs.clip_distance_mask | gs.cull_distance_mask) >> first) & 15u;
+                                if (!mask || (component_mask & mask) != mask) {
                                     invalid_output = true;
-                                } else {
-                                    vertex.vertex_killed = target.values[2] != 0;
-                                    vertex.has_vertex_kill_flag = true;
+                                    return;
+                                }
+                                for (Word component = 0; component < 4; ++component) {
+                                    const Word index = first + component;
+                                    if (gs.clip_distance_mask & (1u << index))
+                                        vertex.clip_distances[index] = target.values[component];
+                                    else
+                                        vertex.cull_distances[index] = target.values[component];
+                                }
+                                if (gs.clip_distance_mask & (0xfu << first))
+                                    vertex.clip_distance_mask |=
+                                        gs.clip_distance_mask & (0xfu << first);
+                                if (gs.cull_distance_mask & (0xfu << first))
+                                    vertex.cull_distance_mask |=
+                                        gs.cull_distance_mask & (0xfu << first);
+                            } else if (vector == GraphicsOutputVector::Misc) {
+                                if (gs.read_gs_cut_flag)
+                                    cut = cut || target.values[1] != 0;
+                                if (gs.read_vertex_kill_flag) {
+                                    if (target.values[2] != 0 &&
+                                        target.values[2] != 0x3f800000u) {
+                                        invalid_output = true;
+                                    } else {
+                                        vertex.vertex_killed = target.values[2] != 0;
+                                        vertex.has_vertex_kill_flag = true;
+                                    }
+                                }
+                                if (gs.read_edge_flag) {
+                                    if (target.values[1] != 0 &&
+                                        target.values[1] != 0x3f800000u) {
+                                        invalid_output = true;
+                                    } else {
+                                        vertex.edge_flag = target.values[1] != 0;
+                                        vertex.has_edge_flag = true;
+                                    }
+                                }
+                                if (gs.read_point_size) {
+                                    vertex.point_size = target.values[0];
+                                    vertex.has_point_size = true;
+                                }
+                                if (gs.read_viewport_index) {
+                                    vertex.viewport_index = target.values[3];
+                                    vertex.has_viewport_index = true;
+                                }
+                                if (gs.read_render_target_index) {
+                                    vertex.layer = target.values[2];
+                                    vertex.has_layer = true;
+                                    vertex.render_target_index = target.values[2];
+                                    vertex.has_render_target_index = true;
                                 }
                             }
-                            if (gs.read_edge_flag) {
-                                if (target.values[1] != 0 &&
-                                    target.values[1] != 0x3f800000u) {
-                                    invalid_output = true;
-                                } else {
-                                    vertex.edge_flag = target.values[1] != 0;
-                                    vertex.has_edge_flag = true;
-                                }
-                            }
-                            if (gs.read_point_size) {
-                                vertex.point_size = target.values[0];
-                                vertex.has_point_size = true;
-                            }
-                            if (gs.read_viewport_index) {
-                                vertex.viewport_index = target.values[3];
-                                vertex.has_viewport_index = true;
-                            }
-                            if (gs.read_render_target_index) {
-                                vertex.layer = target.values[2];
-                                vertex.has_layer = true;
-                                vertex.render_target_index = target.values[2];
-                                vertex.has_render_target_index = true;
-                            }
+                        };
+                        for (Word target = GraphicsOutputLayout::FirstSpecialTarget;
+                             target < GraphicsOutputLayout::FirstSpecialTarget +
+                                          gs.output_layout.count;
+                             ++target) {
+                            const auto vector = gs.output_layout.VectorForPackedTarget(target);
+                            if (!vector)
+                                return fail(DrawStatus::InvalidInput);
+                            const Word bit = *vector == GraphicsOutputVector::Misc
+                                                 ? Virtual::GeometrySpecialMisc
+                                             : *vector == GraphicsOutputVector::ClipCull0
+                                                 ? Virtual::GeometrySpecialClipCull0
+                                                 : Virtual::GeometrySpecialClipCull1;
+                            if (gs.output_special_targets & bit)
+                                read_special(*vector, target);
                         }
-                    };
-                    for (Word target = GraphicsOutputLayout::FirstSpecialTarget;
-                         target < GraphicsOutputLayout::FirstSpecialTarget +
-                                      gs.output_layout.count;
-                         ++target) {
-                        const auto vector = gs.output_layout.VectorForPackedTarget(target);
-                        if (!vector)
+                        for (Word target = 0; target < 32; ++target) {
+                            if (!(gs.output_targets & (1u << target)))
+                                continue;
+                            RawTarget parameter{target + 32, 15, {}};
+                            for (Word& component : parameter.values)
+                                component = stream[src++];
+                            vertex.parameters.push_back(parameter);
+                            targets.push_back(parameter);
+                        }
+                        if (invalid_output)
                             return fail(DrawStatus::InvalidInput);
-                        const Word bit = *vector == GraphicsOutputVector::Misc
-                                             ? Virtual::GeometrySpecialMisc
-                                         : *vector == GraphicsOutputVector::ClipCull0
-                                             ? Virtual::GeometrySpecialClipCull0
-                                             : Virtual::GeometrySpecialClipCull1;
-                        if (gs.output_special_targets & bit)
-                            read_special(*vector, target);
-                    }
-                    for (Word t = 0; t < 32; ++t) {
-                        if (!(gs.output_targets & (1u << t)))
+                        result.stream_outputs.push_back(
+                            {job.first + lane, input_primitive.ordinal, lane, output_stream, i,
+                             cut, std::move(targets), std::move(vertex)});
+                        if (!rasterize_stream)
                             continue;
-                        RawTarget target{t + 32, 15, {}};
-                        for (Word& component : target.values)
-                            component = stream[src++];
-                        vertex.parameters.push_back(target);
-                    }
-                    if (invalid_output)
-                        return fail(DrawStatus::InvalidInput);
-                    const Word slot = static_cast<Word>(result.vertices.size());
-                    result.vertices.push_back(std::move(vertex));
-                    if (gs.output_corners == 1) {
-                        if (result.primitives.size() >= limits.primitives)
-                            return fail(DrawStatus::CapacityExceeded);
-                        result.primitives.push_back(
-                            {identity, static_cast<Word>(result.primitives.size()), 1,
-                             {slot, Tessellation::InvalidSlot, Tessellation::InvalidSlot}, {}, 0});
-                    } else if (gs.output_corners == 2) {
-                        if (length) {
+                        const VertexOutput& raster_vertex = result.stream_outputs.back().vertex;
+                        const Word slot = static_cast<Word>(result.vertices.size());
+                        result.vertices.push_back(raster_vertex);
+                        if (gs.output_corners == 1) {
                             if (result.primitives.size() >= limits.primitives)
                                 return fail(DrawStatus::CapacityExceeded);
-                            const Word provoking = gs.last_provoking ? 1u : 0u;
                             result.primitives.push_back(
-                                {identity, static_cast<Word>(result.primitives.size()), 2,
-                                 {pending[0], slot, Tessellation::InvalidSlot}, {}, provoking});
+                                {input_primitive.patch,
+                                 static_cast<Word>(result.primitives.size()), 1,
+                                 {slot, Tessellation::InvalidSlot, Tessellation::InvalidSlot}, {}, 0});
+                        } else if (gs.output_corners == 2) {
+                            if (length) {
+                                if (result.primitives.size() >= limits.primitives)
+                                    return fail(DrawStatus::CapacityExceeded);
+                                const Word provoking = gs.last_provoking ? 1u : 0u;
+                                result.primitives.push_back(
+                                    {input_primitive.patch,
+                                     static_cast<Word>(result.primitives.size()), 2,
+                                     {pending[0], slot, Tessellation::InvalidSlot}, {}, provoking});
+                            }
+                            pending[0] = slot;
+                            length = 1;
+                        } else {
+                            pending[length % 3] = slot;
+                            ++length;
                         }
-                        pending[0] = slot;
-                        length = 1;
-                    } else {
-                        pending[length % 3] = slot;
-                        ++length;
-                    }
-                    if (gs.output_corners == 3 && length >= 3) {
-                        if (result.primitives.size() >= limits.primitives)
-                            return fail(DrawStatus::CapacityExceeded);
-                        std::array<Word, 3> tri{pending[(length - 3) % 3], pending[(length - 2) % 3],
-                                                pending[(length - 1) % 3]};
-                        Word provoking = gs.last_provoking ? 2 : 0;
-                        if ((length - 3) & 1u) {
-                            std::swap(tri[0], tri[1]);
-                            if (!gs.last_provoking)
-                                provoking = 1;
+                        if (gs.output_corners == 3 && length >= 3) {
+                            if (result.primitives.size() >= limits.primitives)
+                                return fail(DrawStatus::CapacityExceeded);
+                            std::array<Word, 3> tri{pending[(length - 3) % 3],
+                                                    pending[(length - 2) % 3],
+                                                    pending[(length - 1) % 3]};
+                            Word provoking = gs.last_provoking ? 2 : 0;
+                            if ((length - 3) & 1u) {
+                                std::swap(tri[0], tri[1]);
+                                if (!gs.last_provoking)
+                                    provoking = 1;
+                            }
+                            result.primitives.push_back(
+                                {input_primitive.patch,
+                                 static_cast<Word>(result.primitives.size()), 3, tri, {}, provoking});
                         }
-                        result.primitives.push_back(
-                            {identity, static_cast<Word>(result.primitives.size()), 3, tri, {}, provoking});
+                        if (cut)
+                            length = 0;
                     }
-                    if (cut)
-                        length = 0;
                 }
             }
         }
@@ -5730,7 +5951,7 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
     if (!strict && (gs.synchronized || fs.synchronized) &&
         (!transaction.RegisterIfSynchronized(gs) || !transaction.RegisterIfSynchronized(fs)))
         return {DrawStatus::InvalidInput};
-    const auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
+    auto geometry = ExecuteGeometryStage(vertices, primitives, gs, backend, strict, limits);
     if (geometry.status != DrawStatus::Success)
         return {geometry.status};
     std::vector<Tessellation::ReplayPrimitive> replay_primitives;
@@ -5754,10 +5975,18 @@ DrawResult ExecuteGeometryTriangleDraw(std::span<const VertexOutput> vertices,
         }
         replay = replay_primitives;
     }
-    const auto result = ExecuteTriangleFragments(draw_outputs, replay, fs, raster, merger,
-                                                 framebuffer, backend, limits);
-    if (result.status == DrawStatus::Success)
+    DrawResult streamout_capture;
+    if (raster.streamout_enabled &&
+        !CaptureGeometryStreamIds(streamout_capture, geometry.stream_outputs))
+        return {DrawStatus::UnsupportedStage};
+    auto result = ExecuteTriangleFragments(draw_outputs, replay, fs, raster, merger,
+                                           framebuffer, backend, limits);
+    if (result.status == DrawStatus::Success) {
+        result.geometry_stream_outputs = std::move(geometry.stream_outputs);
+        result.streamout_streams = std::move(streamout_capture.streamout_streams);
+        result.streamout_records = std::move(streamout_capture.streamout_records);
         transaction.Commit();
+    }
     return result;
 }
 
@@ -5808,6 +6037,9 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
         return {DrawStatus::InvalidInput};
     Word quad_count = 0;
     DrawResult result;
+    std::vector<GeometryStreamOutput> geometry_stream_outputs;
+    std::vector<StreamOutRecord> streamout_records;
+    std::vector<Word> streamout_streams;
     std::vector<Fragment::OrderedSampleEvent> events;
     auto geometry_limits = limits;
     for (const auto& [plan, vertex] : draws) {
@@ -5863,6 +6095,19 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                 primitives = replay_primitives;
             }
         }
+        if (raster.streamout_enabled) {
+            DrawResult capture;
+            const bool captured = gs
+                ? CaptureGeometryStreamIds(capture, geometry.stream_outputs)
+                : CaptureSingleStreamIds(capture, evaluated.outputs, vertex.output_layout);
+            if (!captured)
+                return {DrawStatus::UnsupportedStage};
+            streamout_streams.insert(streamout_streams.end(), capture.streamout_streams.begin(),
+                                     capture.streamout_streams.end());
+            streamout_records.insert(streamout_records.end(),
+                                     std::make_move_iterator(capture.streamout_records.begin()),
+                                     std::make_move_iterator(capture.streamout_records.end()));
+        }
         const auto draw = CollectTriangleFragments(vertices, primitives, fs, raster, merger,
                                                    framebuffer.size(), backend, events, quad_count,
                                                    gs ? geometry_limits : limits, framebuffer);
@@ -5872,6 +6117,11 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
         }
         if (draw.status != DrawStatus::Success)
             return draw;
+        if (gs) {
+            geometry_stream_outputs.insert(geometry_stream_outputs.end(),
+                                           std::make_move_iterator(geometry.stream_outputs.begin()),
+                                           std::make_move_iterator(geometry.stream_outputs.end()));
+        }
         result.vertex_waves += evaluated.waves;
         result.fragment_waves += draw.fragment_waves;
         limits.vertices -= plan.vertices.size();
@@ -5881,8 +6131,12 @@ DrawResult ExecuteTriangleDrawBatch(std::span<const TriangleDrawSubmission> draw
                                                   : plan.primitives.size();
     }
     result = CommitTriangleFragments(merger, framebuffer, backend, events, result);
-    if (result.status == DrawStatus::Success)
+    if (result.status == DrawStatus::Success) {
+        result.geometry_stream_outputs = std::move(geometry_stream_outputs);
+        result.streamout_streams = std::move(streamout_streams);
+        result.streamout_records = std::move(streamout_records);
         transaction.Commit();
+    }
     return result;
 }
 
@@ -6129,14 +6383,23 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         auto evaluated = EvaluateSynchronizedTesStage(plan, tes, backend, limits);
         if (evaluated.status != DrawStatus::Success)
             return {evaluated.status};
+        DrawResult streamout_capture;
+        if (raster.streamout_enabled && !geometry &&
+            !CaptureSingleStreamIds(streamout_capture, evaluated.outputs, tes.output_layout))
+            return {DrawStatus::UnsupportedStage};
         auto result = geometry ?
             ExecuteGeometryTriangleDraw(evaluated.outputs, plan.primitives, *geometry, fs, raster,
                                         merger, framebuffer, backend, false, limits) :
             ExecuteTriangleFragments(evaluated.outputs, plan.primitives, fs, raster,
                                      merger, framebuffer, backend, limits);
         result.vertex_waves = evaluated.waves;
-        if (result.status == DrawStatus::Success)
+        if (result.status == DrawStatus::Success) {
+            if (!geometry) {
+                result.streamout_streams = std::move(streamout_capture.streamout_streams);
+                result.streamout_records = std::move(streamout_capture.streamout_records);
+            }
             transaction.Commit();
+        }
         return result;
     }
 
@@ -6246,6 +6509,10 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
         }
         first += static_cast<Word>(groups.size());
     }
+    DrawResult streamout_capture;
+    if (raster.streamout_enabled && !geometry &&
+        !CaptureSingleStreamIds(streamout_capture, outputs, tes.output_layout))
+        return {DrawStatus::UnsupportedStage};
     std::vector<Tessellation::ReplayPrimitive> replay_primitives;
     std::vector<VertexOutput> replay_outputs;
     DrawResult result;
@@ -6275,8 +6542,13 @@ DrawResult ExecuteTessellatedTriangleDraw(const Tessellation::ReplayPlan& plan,
                                           framebuffer, backend, limits);
     }
     result.vertex_waves = static_cast<Word>(plan.waves.size());
-    if (result.status == DrawStatus::Success)
+    if (result.status == DrawStatus::Success) {
+        if (!geometry) {
+            result.streamout_streams = std::move(streamout_capture.streamout_streams);
+            result.streamout_records = std::move(streamout_capture.streamout_records);
+        }
         transaction.Commit();
+    }
     return result;
 }
 

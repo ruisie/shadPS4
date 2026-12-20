@@ -228,14 +228,60 @@ union StreamOutConfig {
         u32 : 19;
         u32 use_rast_stream_mask : 1;
     };
+
+    constexpr bool StreamEnabled(u32 stream) const noexcept {
+        return stream < 4 && (raw & (1u << stream)) != 0;
+    }
 };
 
-struct StreamOutBufferConfig {
-    u32 stream_0_buf_en : 4;
-    u32 stream_1_buf_en : 4;
-    u32 stream_2_buf_en : 4;
-    u32 stream_3_buf_en : 4;
+union StreamOutBufferConfig {
+    u32 raw;
+    struct {
+        u32 stream_0_buf_en : 4;
+        u32 stream_1_buf_en : 4;
+        u32 stream_2_buf_en : 4;
+        u32 stream_3_buf_en : 4;
+        u32 : 16;
+    };
+
+    constexpr u32 BufferMaskForStream(u32 stream) const noexcept {
+        return stream < 4 ? (raw >> (stream * 4)) & 15u : 0u;
+    }
 };
+static_assert(sizeof(StreamOutConfig) == sizeof(u32));
+static_assert(sizeof(StreamOutBufferConfig) == sizeof(u32));
+
+// GFX6/7 stream-out buffer register quartet.  The register block repeats at
+// 16-byte intervals: SIZE and VTX_STRIDE are measured in dwords, BASE stores
+// the guest address shifted right by eight, and OFFSET is retained raw because
+// PM4's STRMOUT_BUFFER_UPDATE data_type selects its interpretation.
+struct StreamOutBufferRegisters {
+    static constexpr u32 RegisterBase = 0xA2B4;
+    static constexpr u32 RegisterStride = 4;
+    static constexpr u32 BufferCount = 4;
+
+    static constexpr u32 RegisterIndex(u32 buffer, u32 word) noexcept {
+        return RegisterBase + buffer * RegisterStride + word;
+    }
+
+    u32 size_dwords{};
+    u32 vertex_stride_dwords{};
+    u32 base_address_256b{};
+    u32 offset_raw{};
+
+    constexpr u64 BaseAddress() const noexcept {
+        return u64{base_address_256b} << 8;
+    }
+
+    constexpr u64 CapacityBytes() const noexcept {
+        return u64{size_dwords} * sizeof(u32);
+    }
+
+    constexpr u64 VertexStrideBytes() const noexcept {
+        return u64{vertex_stride_dwords} * sizeof(u32);
+    }
+};
+static_assert(sizeof(StreamOutBufferRegisters) == 4 * sizeof(u32));
 
 struct LsHsConfig {
     u32 num_patches : 8;

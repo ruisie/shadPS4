@@ -12,7 +12,7 @@ layout(push_constant) uniform Dispatch {
     uint quads;
     uint samples;
     uint sample_mask;
-    uint reserved0;
+    uint coverage_mode;
     uint reserved1;
 } params;
 
@@ -42,6 +42,73 @@ bool accepts(ivec2 a, ivec2 b, ivec2 p) {
     return !negative(e) && (!zero(e) || inclusive);
 }
 
+struct Fraction {
+    int numerator;
+    int denominator;
+};
+
+uvec2 signed_product(int a, int b) {
+    int hi, lo;
+    imulExtended(a, b, hi, lo);
+    return uvec2(uint(lo), uint(hi));
+}
+
+int compare_signed64(uvec2 a, uvec2 b) {
+    bool a_negative = (a.y & 0x80000000u) != 0u;
+    bool b_negative = (b.y & 0x80000000u) != 0u;
+    if (a_negative != b_negative) return a_negative ? -1 : 1;
+    if (a.y != b.y) return a.y < b.y ? -1 : 1;
+    if (a.x == b.x) return 0;
+    return a.x < b.x ? -1 : 1;
+}
+
+Fraction make_fraction(int numerator, int denominator) {
+    if (denominator < 0) return Fraction(-numerator, -denominator);
+    return Fraction(numerator, denominator);
+}
+
+int compare_fraction(Fraction a, Fraction b) {
+    return compare_signed64(signed_product(a.numerator, b.denominator),
+                            signed_product(b.numerator, a.denominator));
+}
+
+bool clip_line_axis(int start, int delta, int half_width,
+                    inout Fraction begin, inout Fraction end) {
+    if (delta == 0) return start > -half_width && start < half_width;
+    Fraction low = make_fraction(-half_width - start, delta);
+    Fraction high = make_fraction(half_width - start, delta);
+    if (compare_fraction(low, high) > 0) {
+        Fraction temporary = low;
+        low = high;
+        high = temporary;
+    }
+    if (compare_fraction(low, begin) > 0) begin = low;
+    if (compare_fraction(high, end) < 0) end = high;
+    return compare_fraction(begin, end) < 0;
+}
+
+bool diamond_exit_line(ivec2 a, ivec2 b, ivec2 sample,
+                       int half_width, bool include_last) {
+    if (!valid_point(a) || !valid_point(b) || !valid_point(sample) ||
+        all(equal(a, b)) || half_width <= 0 || half_width > coord_limit / 2)
+        return false;
+    Fraction begin = Fraction(0, 1), end = Fraction(1, 1);
+    int start_u = a.x + a.y - sample.x - sample.y;
+    int start_v = a.x - a.y - sample.x + sample.y;
+    int delta_x = b.x - a.x, delta_y = b.y - a.y;
+    int delta_u = delta_x + delta_y, delta_v = delta_x - delta_y;
+    if (!clip_line_axis(start_u, delta_u, half_width, begin, end) ||
+        !clip_line_axis(start_v, delta_v, half_width, begin, end) ||
+        compare_fraction(begin, end) >= 0)
+        return false;
+
+    if (compare_fraction(end, Fraction(1, 1)) < 0)
+        return compare_fraction(end, Fraction(0, 1)) > 0;
+    int last_u = b.x + b.y - sample.x - sample.y;
+    int last_v = b.x - b.y - sample.x + sample.y;
+    return include_last && abs(last_u) < half_width && abs(last_v) < half_width;
+}
+
 ivec2 point_at(uint offset) {
     return ivec2(int(data[offset]), int(data[offset + 1u]));
 }
@@ -53,13 +120,18 @@ void main() {
     result[dst] = 2u;
     for (uint i = 1u; i < 6u; ++i) result[dst + i] = 0u;
     if (params.version != 1u || params.samples == 0u || params.samples > 16u ||
-        params.reserved0 != 0u || params.reserved1 != 0u) return;
+        params.coverage_mode > 1u || params.reserved1 != 0u) return;
     uint header = 10u + params.samples * 2u;
     if (uint(data.length()) < header || index >= (uint(data.length()) - header) / 2u) return;
     ivec2 a = point_at(0u), b = point_at(2u), c = point_at(4u);
-    if (!valid_point(a) || !valid_point(b) || !valid_point(c)) return;
-    uvec2 area = edge(a, b, c);
-    if (negative(area) || zero(area)) return;
+    if (!valid_point(a) || !valid_point(b)) return;
+    if (params.coverage_mode == 0u) {
+        if (!valid_point(c)) return;
+        uvec2 area = edge(a, b, c);
+        if (negative(area) || zero(area)) return;
+    } else if (c.x <= 0 || c.x > coord_limit / 2 || (c.y != 0 && c.y != 1)) {
+        return;
+    }
     ivec2 clip_min = point_at(6u), clip_max = point_at(8u);
     if (any(greaterThan(clip_min, clip_max))) return;
     ivec2 quad = point_at(header + index * 2u);
@@ -80,7 +152,10 @@ void main() {
             for (uint s = 0u; s < params.samples; ++s) {
                 if ((params.sample_mask & (1u << s)) == 0u) continue;
                 ivec2 p = origin + point_at(10u + s * 2u);
-                if (accepts(a, b, p) && accepts(b, c, p) && accepts(c, a, p))
+                bool covered_sample = params.coverage_mode == 0u
+                    ? accepts(a, b, p) && accepts(b, c, p) && accepts(c, a, p)
+                    : diamond_exit_line(a, b, p, c.x, c.y != 0);
+                if (covered_sample)
                     mask |= 1u << s;
             }
         }

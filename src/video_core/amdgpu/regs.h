@@ -189,6 +189,16 @@ union Regs {
         return nullptr;
     }
 
+    StreamOutBufferRegisters GetStreamOutBuffer(u32 index) const noexcept {
+        if (index >= StreamOutBufferRegisters::BufferCount)
+            return {};
+        const u32 first = StreamOutBufferRegisters::RegisterIndex(index, 0);
+        return {.size_dwords = reg_array[first],
+                .vertex_stride_dwords = reg_array[first + 1],
+                .base_address_256b = reg_array[first + 2],
+                .offset_raw = reg_array[first + 3]};
+    }
+
     /// Screen, window and generic scissors combined, with the window offset applied and
     /// negative values clamped to 0.
     Scissor GetCombinedScissor() const {
