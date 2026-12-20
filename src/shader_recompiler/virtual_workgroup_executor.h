@@ -279,10 +279,8 @@ constexpr Source2Addresses DecodeSource2Addresses(Word address, Word flags, bool
 }
 inline constexpr Word GdsWaveCounter = 1u << 23;
 inline constexpr Word GdsCompareShift = 24;
-// DS_ORDERED_COUNT has a distinct admission bit. The current candidate treats
-// OFFSET0 as the GDS counter byte address and does not add M0.base. M0's exact
-// ordered-wave role remains hardware-unconfirmed. The high extension preserves
-// release/done/shader-type bits.
+// The GDS ordered-count marker and controls occupy the high virtual extension.
+// M0 retains its guest byte-base/byte-size layout in this path.
 // Ordered-count controls live in the high extension word. Keeping the
 // admission bit out of the low word is important: bits 19..22 are the normal
 // data-share atomic selector and bit 23 is the wave-counter marker.
@@ -293,9 +291,22 @@ inline constexpr Word GdsOrderedSwap = 1u << 2;
 inline constexpr Word GdsOrderedStageShift = 3;
 inline constexpr Word GdsOrderedStageMask = 3u << GdsOrderedStageShift;
 inline constexpr Word GdsOrderedCounterSlots = 64;
+inline constexpr Word GdsOrderedStage(Word extension) {
+    return (extension & GdsOrderedStageMask) >> GdsOrderedStageShift;
+}
+inline constexpr Word GdsOrderedAddressBase(Word m0) {
+    return m0 >> 16;
+}
+inline constexpr Word GdsOrderedAddressSize(Word m0) {
+    return m0 & 0xffffu;
+}
 constexpr bool IsOrderedGdsInstruction(const Instruction& inst) {
     return inst.op == Op::GdsAccess32 &&
            (static_cast<Word>(inst.imm >> 32) & GdsOrderedCount) != 0;
+}
+inline constexpr bool GdsOrderedStageMatches(const Instruction& inst, Word stage) {
+    return IsOrderedGdsInstruction(inst) &&
+           GdsOrderedStage(static_cast<Word>(inst.imm >> 32)) == stage;
 }
 constexpr Word GdsOrderedCounterSlot(const Instruction& inst) {
     return (static_cast<Word>(inst.imm) & 255u) >> 2;
@@ -392,9 +403,8 @@ inline constexpr Word GdsDrawGroupMask = (1u << GdsDrawGroupBits) - 1;
 // Separate from the 1..16 width-qualified arithmetic reductions.
 // A shared store must overwrite a complete dword with its current value.
 inline constexpr Word GdsDrawStoreClass = 17;
-// Ordered-count operations are admitted across replay participants only when
-// the renderer supplies the creation-order scheduler.
-inline constexpr Word GdsDrawOrderedClass = 18;
+inline constexpr Word GdsDrawOrderedAddClass = 18;
+inline constexpr Word GdsDrawOrderedSwapClass = 19;
 
 constexpr Word IntegerReductionClass(AtomicFunction fn, Word width) {
     Word family = 0;
@@ -425,7 +435,9 @@ constexpr Word GdsReductionClass(const Instruction& inst) {
                 (GdsWrite | GdsAtomic | GdsReturn) &&
             (operation == static_cast<Word>(AtomicFunction::Add) ||
              operation == static_cast<Word>(AtomicFunction::Swap)))
-            return GdsDrawOrderedClass;
+            return operation == static_cast<Word>(AtomicFunction::Swap)
+                       ? GdsDrawOrderedSwapClass
+                       : GdsDrawOrderedAddClass;
         return 0;
     }
     constexpr Mask allowed = 0xffffu | GdsWrite | GdsAtomic | (15u << GdsFunctionShift);
@@ -1743,7 +1755,8 @@ public:
                 if (status != Status::Advanced)
                     return status;
                 if (IsOrderedGdsInstruction(inst) &&
-                    (static_cast<Word>(inst.imm >> 32) & GdsOrderedDone))
+                    (static_cast<Word>(inst.imm >> 32) & GdsOrderedDone) &&
+                    (wave.exec & wave.export_lanes))
                     AdvanceOrderedWave(GdsOrderedCounterSlot(inst));
                 break;
             }
@@ -3503,7 +3516,7 @@ private:
                                                                   : DecodeDataShareAtomic(
                                                                         encoded, pair || extended || narrow ? 0u : extension);
         const Word compare = (inst.imm >> GdsCompareShift) & 255u;
-        const bool counter = (inst.imm & GdsWaveCounter) != 0 || ordered;
+        const bool counter = (inst.imm & GdsWaveCounter) != 0;
         const bool cmp = atomic && AtomicTwoOperand(fn);
         if (ordered) {
             // WorkgroupState serializes the operation in guest wave creation
@@ -3592,7 +3605,7 @@ private:
         if (!wave.m0_defined ||
             (ordered ? !(wave.vector_defined[inst.a] & LaneBit(ordered_lane))
                      : !counter && (wave.vector_defined[inst.a] & active) != active) ||
-            (store && !counter && !source2 && !defined(inst.b)) ||
+            (store && !counter && !ordered && !source2 && !defined(inst.b)) ||
             (pair && store && !defined(second)) || (cmp && !defined(compare)))
             return Status::UndefinedInput;
         const Word ordered_value = ordered ? wave.vgpr[inst.a][ordered_lane] : 0u;
@@ -3664,17 +3677,12 @@ private:
             return Status::InvalidProgram;
         const Word phase = static_cast<Word>(generation) << GdsPhaseShift;
         const Word wave_bit = access_state.empty() ? 0u : 1u << wave_index;
-        Word base = ordered ? 0u : wave.m0 >> 16;
-        Word size = ordered ? static_cast<Word>(snapshot.size_bytes()) : wave.m0 & 0xffffu;
+        Word base = GdsOrderedAddressBase(wave.m0);
+        Word size = GdsOrderedAddressSize(wave.m0);
         if (gds_vm_size_bytes) {
-            if (ordered) {
-                base = gds_vm_base_bytes;
-                size = gds_vm_size_bytes;
-            } else {
-                if (base > gds_vm_size_bytes || size > gds_vm_size_bytes - base)
-                    return Status::MemoryFault;
-                base += gds_vm_base_bytes;
-            }
+            if (base > gds_vm_size_bytes || size > gds_vm_size_bytes - base)
+                return Status::MemoryFault;
+            base += gds_vm_base_bytes;
         }
         const Word offset = inst.imm & 0xffffu;
         if ((base & (alignment - 1)) || base + size > snapshot.size_bytes())
@@ -3708,7 +3716,7 @@ private:
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
-            const Word relative = counter ? 0 : wave.vgpr[inst.a][lane];
+            const Word relative = counter || ordered ? 0 : wave.vgpr[inst.a][lane];
             const auto source_addresses = DecodeSource2Addresses(relative, offset, packed_source2);
             const bool same_source = source_addresses.destination == source_addresses.source;
             for (Word transfer = 0; transfer < transfers; ++transfer) {
@@ -3733,7 +3741,7 @@ private:
                     const Word slot = transfer * width + k;
                     const Word index = first + k;
                     indices[lane][slot] = index;
-                    const Word source = transfer ? second : inst.b;
+                    const Word source = ordered ? inst.a : transfer ? second : inst.b;
                     const bool equal_store = pure_store &&
                         wave.vgpr[source + k][lane] == snapshot[index];
                     if (!owners.empty()) {
@@ -3793,8 +3801,10 @@ private:
                             values[lane][slot] = value;
                         }
                     } else {
-                        values[lane][slot] = store && !counter && !source2 ?
-                            wave.vgpr[source + k][lane] : snapshot[index];
+                        values[lane][slot] = store && !counter && !source2
+                            ? ordered && lane != ordered_lane ? 0u
+                                                            : wave.vgpr[source + k][lane]
+                            : snapshot[index];
                         write_masks[lane][slot] = ~Word{0};
                     }
                 }
@@ -3932,7 +3942,7 @@ private:
                 Mask old = read_memory(index);
                 const Mask operand = ordered ? Mask{ordered_value} : Mask{values[lane][0]} |
                                      (wide ? Mask{values[lane][1]} << 32 : 0);
-                if (!counter) {
+                if (!counter && !ordered) {
                     for (Word other = lane; other != 0;) {
                         --other;
                         if ((active & LaneBit(other)) && indices[other][0] == index) {
@@ -3943,11 +3953,10 @@ private:
                 }
                 if (!AtomicInputsAdmissible(fn, old, operand, comparisons[lane], wide))
                     return Status::UndefinedInput;
-                const Mask result = counter ? AtomicValue(fn, Word(old),
-                                                          ordered ? ordered_value : std::popcount(active), 0)
-                                            : wide ? AtomicValue64(fn, old, operand, comparisons[lane])
-                                                   : AtomicValue(fn, Word(old), Word(operand),
-                                                                 Word(comparisons[lane]));
+                const Mask result = counter || ordered
+                    ? AtomicValue(fn, Word(old), ordered ? ordered_value : std::popcount(active), 0)
+                    : wide ? AtomicValue64(fn, old, operand, comparisons[lane])
+                           : AtomicValue(fn, Word(old), Word(operand), Word(comparisons[lane]));
                 for (Word k = 0; k < width; ++k) {
                     loaded[lane][k] = static_cast<Word>(old >> (k * 32));
                     stored[lane][k] = static_cast<Word>(result >> (k * 32));
@@ -3972,7 +3981,8 @@ private:
                     snapshot[index] = values[lane][slot];
                     wave.SetVector(inst.dst + slot, lane, exchange_old[lane][slot]);
                 } else if (atomic) {
-                    if (!counter || lane == static_cast<Word>(std::countr_zero(active)))
+                    if ((!counter && !ordered) ||
+                        lane == static_cast<Word>(std::countr_zero(active)))
                         snapshot[index] = stored[lane][slot];
                     // DS_ORDERED_COUNT issues one operation for the wave and
                     // broadcasts its pre-operation counter value to EXEC.
@@ -3989,6 +3999,11 @@ private:
         }
         if (!gws_scope.empty())
             GwsInvalidateSemaphoreProducer(gws_scope, owner);
+        if (ordered) {
+            for (Word lane = 0; lane < Width; ++lane)
+                if (wave.exec & LaneBit(lane))
+                    wave.SetVector(inst.dst, lane, loaded[ordered_lane][0]);
+        }
         ++wave.pc;
         return Status::Advanced;
     }

@@ -149,7 +149,8 @@ const uint GDS_OWNER_MASK = (1u << 29u) - 1u;
 const uint GDS_DRAW_GROUP_BITS = 27u;
 const uint GDS_DRAW_GROUP_MASK = (1u << GDS_DRAW_GROUP_BITS) - 1u;
 const uint GDS_DRAW_STORE_CLASS = 17u;
-const uint GDS_DRAW_ORDERED_CLASS = 18u;
+const uint GDS_DRAW_ORDERED_ADD_CLASS = 18u;
+const uint GDS_DRAW_ORDERED_SWAP_CLASS = 19u;
 const uint GDS_READ_ACCESS = 1u << 29u;
 const uint GDS_ATOMIC_ACCESS = 1u << 30u;
 const uint GDS_WRITE_ACCESS = 1u << 31u;
@@ -305,7 +306,7 @@ uint gds_reduction_class(uint op, uint dst, uint a, uint b, uvec2 imm) {
             (imm.x & (GDS_STORE | GDS_ATOMIC | GDS_RETURN)) ==
                 (GDS_STORE | GDS_ATOMIC | GDS_RETURN) &&
             (operation == 0u || operation == 2u))
-            return GDS_DRAW_ORDERED_CLASS;
+            return operation == 0u ? GDS_DRAW_ORDERED_SWAP_CLASS : GDS_DRAW_ORDERED_ADD_CLASS;
         return 0u;
     }
     const uint allowed = 65535u | GDS_STORE | GDS_ATOMIC | (15u << 19u);
@@ -7722,7 +7723,7 @@ uint step_wave(uint w) {
                                       extended_conditional ? ATOMIC_CONDITIONAL_EXCHANGE :
                                       decode_ds_atomic(encoded, pair || extended || narrow ? 0u : imm.y);
         uint compare = imm.x >> 24u;
-        bool counter = (imm.x & (1u << 23u)) != 0u || ordered;
+        bool counter = (imm.x & (1u << 23u)) != 0u;
         bool cmp = atom && atomic_two_operand(fn);
         if (ordered) {
             // The workgroup scheduler serializes this operation in guest wave
@@ -7780,7 +7781,7 @@ uint step_wave(uint w) {
                                 (cmp ? compare > 256u - width : compare != 0u)
                           : imm.x >= GDS_ATOMIC)))
             return INVALID;
-        uvec2 original_exec=exec_mask;
+        uvec2 original_exec = exec_mask;
         if (store) exec_mask &= get_mask(base + EXPORT_LANES);
         if (empty_mask(exec_mask)) break;
         uint ordered_lane = exec_mask.x != 0u ? uint(findLSB(exec_mask.x)) :
@@ -7793,7 +7794,8 @@ uint step_wave(uint w) {
                        (!counter && !defined_mask(base, a, exec_mask))))
             return UNDEFINED_INPUT;
         for (uint k = 0u; k < width; ++k) {
-            if ((store && !counter && !source2 && !defined_mask(base, b + k, exec_mask)) ||
+            if ((store && !counter && !ordered && !source2 &&
+                 !defined_mask(base, b + k, exec_mask)) ||
                 (pair && store && !defined_mask(base, second + k, exec_mask)) ||
                 (cmp && !defined_mask(base, compare + k, exec_mask)))
                 return UNDEFINED_INPUT;
@@ -7874,19 +7876,14 @@ uint step_wave(uint w) {
         uint phase = generation << GDS_PHASE_SHIFT;
         uint wave_bit = tracked ? 1u << ((base - (group_base + GROUP_HEADER_WORDS)) / WAVE_WORDS) : 0u;
         uint m0 = words[base + M0];
-        uint start = ordered ? 0u : m0 >> 16u;
-        uint size = ordered ? count * 4u : m0 & 65535u;
+        uint start = m0 >> 16u;
+        uint size = m0 & 65535u;
         if (gds_vm_size_bytes != 0u) {
-            if (ordered) {
-                start = gds_vm_base_bytes;
-                size = gds_vm_size_bytes;
-            } else {
-                uint relative_base = start;
-                if (relative_base > gds_vm_size_bytes ||
-                    size > gds_vm_size_bytes - relative_base)
-                    return MEMORY_FAULT;
-                start = gds_vm_base_bytes + relative_base;
-            }
+            uint relative_base = start;
+            if (relative_base > gds_vm_size_bytes ||
+                size > gds_vm_size_bytes - relative_base)
+                return MEMORY_FAULT;
+            start = gds_vm_base_bytes + relative_base;
         }
         if ((start & (alignment - 1u)) != 0u || start > count * 4u ||
             size > count * 4u - start) return MEMORY_FAULT;
@@ -7903,7 +7900,7 @@ uint step_wave(uint w) {
                          draw_gds ? gds_reduction_class(op, dst, a, b, imm) : 0u;
         for (uint lane = 0u; lane < 64u; ++lane) {
             if (!lane_set(exec_mask, lane)) continue;
-            uint relative = counter ? 0u : read_v(base, a, lane);
+            uint relative = (counter || ordered) ? 0u : read_v(base, a, lane);
             for (uint transfer = 0u; transfer < transfers; ++transfer) {
                 uint address;
                 int displacement = source2_displacement(packed_source2 ? relative >> 17u : offset);
@@ -7935,7 +7932,7 @@ uint step_wave(uint w) {
                     uint slot = transfer * width + k;
                     uint index = first_word + k;
                     indices[lane][slot] = index;
-                    uint source = transfer != 0u ? second : b;
+                    uint source = ordered ? a : transfer != 0u ? second : b;
                     bool equal_store = pure_store &&
                         read_v(base, source + k, lane) == words[index];
                     if (dispatch_gds) {
@@ -7993,8 +7990,10 @@ uint step_wave(uint w) {
                             values[lane][slot] = value;
                         }
                     } else {
-                        values[lane][slot] = store && !counter && !source2 ?
-                            read_v(base, source + k, lane) : words[index];
+                    values[lane][slot] = store && !counter && !source2
+                        ? ordered && lane != ordered_lane ? 0u
+                                                         : read_v(base, source + k, lane)
+                        : words[index];
                         write_masks[lane][slot] = 0xffffffffu;
                     }
                 }
@@ -8119,7 +8118,7 @@ uint step_wave(uint w) {
                 uvec2 old = uvec2(words[index], wide ? words[index + 1u] : 0u);
                 uvec2 operand = ordered ? uvec2(read_v(base, a, ordered_lane), 0u) :
                                           uvec2(values[lane][0], wide ? values[lane][1] : 0u);
-                if (!counter) {
+                if (!counter && !ordered) {
                     for (uint prior = lane; prior != 0u;) {
                         --prior;
                         if (lane_set(exec_mask, prior) && indices[prior][0] == index) {
@@ -8131,7 +8130,7 @@ uint step_wave(uint w) {
                 if (!atomic_inputs_admissible(fn, old, operand, comparisons[lane], wide))
                     return UNDEFINED_INPUT;
                 loaded[lane] = old;
-                if (counter) {
+                if (counter || ordered) {
                     stored[lane] = uvec2(atomic_value(fn, old.x,
                         ordered ? operand.x : uint(bitCount(exec_mask.x) + bitCount(exec_mask.y)), 0u), 0u);
                 } else if (wide) {
@@ -8174,10 +8173,8 @@ uint step_wave(uint w) {
                 } else if (atom) {
                     uint first_lane = exec_mask.x != 0u ? uint(findLSB(exec_mask.x)) :
                                       32u + uint(findLSB(exec_mask.y));
-                    if (!counter || lane == first_lane)
+                    if ((!counter && !ordered) || lane == first_lane)
                         words[index] = stored[lane][slot];
-                    // One ordered transaction returns the same prior counter
-                    // value to every active lane in this guest wave.
                     if (rtn)
                         write_v(base, dst + slot, lane, loaded[lane][slot]);
                 } else if (store) {
@@ -8187,6 +8184,11 @@ uint step_wave(uint w) {
                     write_v(base, dst + slot, lane, values[lane][slot]);
                 }
             }
+        }
+        if (ordered) {
+            uint old = loaded[ordered_lane].x;
+            for (uint lane = 0u; lane < 64u; ++lane)
+                if (lane_set(original_exec, lane)) write_v(base, dst, lane, old);
         }
         if (has_gws_scope)
             gws_invalidate_semaphore_producer(gws_scope, params.gds_group);
@@ -8860,7 +8862,13 @@ void main() {
                     selected_priority = words[base+PRIORITY];
                 }
             }
-            selected_ordered = selected_wave < wave_count && ordered_gds_done_instruction(selected_wave)
+            uvec2 ordered_active = selected_wave < wave_count
+                                       ? get_mask(wave_base(selected_wave) + EXEC) &
+                                             get_mask(wave_base(selected_wave) + EXPORT_LANES)
+                                       : uvec2(0u);
+            selected_ordered = selected_wave < wave_count &&
+                                       ordered_gds_done_instruction(selected_wave) &&
+                                       !empty_mask(ordered_active)
                                    ? 1u : 0u;
             selected_ordered_slot = selected_ordered != 0u ? ordered_gds_slot(selected_wave) : 0u;
         }
@@ -8909,7 +8917,11 @@ void main() {
         if (selected == wave_count) {
             result = resolve_stalled_scheduler(prior_generation);
         } else {
-            const bool selected_ordered = ordered_gds_done_instruction(selected);
+            const uint selected_base = wave_base(selected);
+            const uvec2 ordered_active = get_mask(selected_base + EXEC) &
+                                        get_mask(selected_base + EXPORT_LANES);
+            const bool selected_ordered = ordered_gds_done_instruction(selected) &&
+                                          !empty_mask(ordered_active);
             const uint selected_ordered_slot = selected_ordered ? ordered_gds_slot(selected) : 0u;
             result = step_wave(selected);
             if (result == ADVANCED && selected_ordered)

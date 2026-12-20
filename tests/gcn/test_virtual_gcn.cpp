@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <tuple>
+
 #include <gtest/gtest.h>
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/runtime_info.h"
@@ -1972,6 +1974,62 @@ TEST(VirtualGcn, LowersGdsWaveCounters) {
             source[0].control.ds.gds=false;
             EXPECT_FALSE(CompileVirtualProgram(source));
         }
+    }
+}
+
+TEST(VirtualGcn, LowersOrderedGdsCountAndRejectsInvalidControls) {
+    using namespace Shader::Gcn;
+    const auto make_instruction = [](bool swap, Word stage, bool release, bool done) {
+        GcnInst ds{};
+        ds.opcode = Opcode::DS_ORDERED_COUNT;
+        ds.encoding = InstEncoding::DS;
+        ds.length = 8;
+        ds.dst[0].field = OperandField::VectorGPR;
+        ds.dst[0].code = 9;
+        ds.src[0].field = OperandField::VectorGPR;
+        ds.src[0].code = 7;
+        ds.control.ds.gds = true;
+        ds.control.ds.offset0 = 0x24;
+        ds.control.ds.offset1 = static_cast<u8>((stage << 2) | (release ? 1u : 0u) |
+                                                (done ? 2u : 0u) | (swap ? 0x10u : 0u));
+        return ds;
+    };
+    GcnInst end{};
+    end.opcode = Opcode::S_ENDPGM;
+    end.length = 4;
+    for (const auto [swap, stage, release, done] :
+         {std::tuple{false, 0u, true, false}, std::tuple{true, 3u, true, true}}) {
+        std::array source{make_instruction(swap, stage, release, done), end};
+        const auto compiled = CompileVirtualProgram(source);
+        ASSERT_TRUE(compiled);
+        ASSERT_EQ(compiled.code.size(), 2u);
+        EXPECT_TRUE(compiled.uses_gds && compiled.writes_gds && compiled.uses_ordered_gds);
+        const Word function = static_cast<Word>(swap ? AtomicFunction::Swap : AtomicFunction::Add);
+        const Word controls = GdsOrderedCount |
+                              GdsOrderedControl(release, done, stage, swap);
+        EXPECT_EQ(compiled.code[0].op, Op::GdsAccess32);
+        EXPECT_EQ(compiled.code[0].dst, 9u);
+        EXPECT_EQ(compiled.code[0].a, 7u);
+        EXPECT_EQ(compiled.code[0].b, 0u);
+        EXPECT_EQ(compiled.code[0].imm,
+                  Mask{0x24u | GdsWrite | GdsAtomic | GdsReturn | (function << GdsFunctionShift)} |
+                      (Mask{controls} << 32));
+        EXPECT_TRUE(GdsOrderedStageMatches(compiled.code[0], stage));
+        EXPECT_FALSE(GdsOrderedStageMatches(compiled.code[0], stage == 0 ? 1u : 0u));
+    }
+
+    for (Word failure = 0; failure < 4; ++failure) {
+        auto ds = make_instruction(false, 0, true, false);
+        if (failure == 0)
+            ds.control.ds.gds = false;
+        else if (failure == 1)
+            ds.control.ds.offset0 |= 1u;
+        else if (failure == 2)
+            ds.control.ds.offset1 |= 0x20u;
+        else
+            ds = make_instruction(false, 0, false, true); // done requires release
+        std::array source{ds, end};
+        EXPECT_FALSE(CompileVirtualProgram(source)) << "invalid ordered control " << failure;
     }
 }
 

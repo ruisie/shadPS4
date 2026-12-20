@@ -554,6 +554,87 @@ static void TestGdsConditionalExchange128LaneOrderAndPreflight() {
     }
 }
 
+static void TestOrderedGdsCountWaveOrderReleaseAndSwap() {
+    constexpr Word base = 16;
+    constexpr Word size = 32;
+    constexpr Word offset = 8;
+    constexpr Word word = (base + offset) / sizeof(Word);
+    constexpr Word add_flags = GdsWrite | GdsAtomic | GdsReturn |
+                               (Word(AtomicFunction::Add) << GdsFunctionShift);
+    const auto ordered = [](Word flags, bool release, bool done, bool swap = false) {
+        return flags | (Mask{GdsOrderedCount | GdsOrderedControl(release, done, 0, swap)} << 32);
+    };
+    const Instruction add_code[]{
+        {Op::GdsAccess32, 10, 1, 0, ordered(offset | add_flags, true, false)},
+        {Op::GdsAccess32, 11, 2, 0, ordered(offset | add_flags, true, false)},
+        {Op::GdsAccess32, 12, 3, 0, ordered(offset | add_flags, true, true)},
+        {Op::Halt},
+    };
+    WorkgroupState group(128, 0);
+    std::array<Word, 16> gds{};
+    gds[word] = 7;
+    auto& first = group.Waves()[0];
+    auto& second = group.Waves()[1];
+    first.exec = LaneBit(31) | LaneBit(32);
+    second.exec = LaneBit(0) | LaneBit(31);
+    for (auto* wave : {&first, &second}) {
+        wave->m0 = (base << 16) | size;
+        wave->m0_defined = true;
+    }
+    for (Word reg = 1; reg <= 3; ++reg) {
+        first.SetVector(reg, 31, reg == 1 ? 1u : reg == 2 ? 2u : 4u);
+        first.SetVector(reg, 32, 0xdead0000u + reg);
+        second.SetVector(reg, 0, reg == 1 ? 100u : reg == 2 ? 200u : 400u);
+        second.SetVector(reg, 31, 0xbeef0000u + reg);
+    }
+    RawBufferView resource{{}, gds, 0, ResourceKind::GdsAtomicSnapshot};
+    std::array resources{resource};
+    assert(group.Run(add_code, 32, resources) == Status::Halted);
+    assert(gds[word] == 714u);
+    constexpr std::array first_old{7u, 8u, 10u};
+    constexpr std::array second_old{14u, 114u, 314u};
+    for (Word operation = 0; operation < 3; ++operation) {
+        for (Word lane : {31u, 32u})
+            assert(first.vgpr[10 + operation][lane] == first_old[operation]);
+        for (Word lane : {0u, 31u})
+            assert(second.vgpr[10 + operation][lane] == second_old[operation]);
+    }
+
+    WorkgroupState swap_group(64, 0);
+    std::array<Word, 16> swap_gds{};
+    swap_gds[word] = 0x12345678u;
+    auto& swap_wave = swap_group.Waves()[0];
+    swap_wave.m0 = (base << 16) | size;
+    swap_wave.m0_defined = true;
+    swap_wave.exec = LaneBit(5) | LaneBit(6);
+    swap_wave.SetVector(1, 5, 0xabcdef01u);
+    swap_wave.SetVector(1, 6, 0x11111111u);
+    const Word swap_flags = GdsWrite | GdsAtomic | GdsReturn |
+                            (Word(AtomicFunction::Swap) << GdsFunctionShift);
+    const Instruction swap_code[]{
+        {Op::GdsAccess32, 9, 1, 0,
+         ordered(offset | swap_flags, true, true, true)},
+        {Op::Halt},
+    };
+    RawBufferView swap_resource{{}, swap_gds, 0, ResourceKind::GdsAtomicSnapshot};
+    std::array swap_resources{swap_resource};
+    assert(swap_group.Run(swap_code, 8, swap_resources) == Status::Halted);
+    assert(swap_gds[word] == 0xabcdef01u);
+    assert(swap_wave.vgpr[9][5] == 0x12345678u && swap_wave.vgpr[9][6] == 0x12345678u);
+
+    WorkgroupState empty_group(64, 0);
+    std::array<Word, 16> empty_gds{};
+    empty_gds[word] = 55;
+    auto& empty_wave = empty_group.Waves()[0];
+    empty_wave.exec = 0;
+    empty_wave.m0 = (base << 16) | size;
+    empty_wave.m0_defined = true;
+    RawBufferView empty_resource{{}, empty_gds, 0, ResourceKind::GdsAtomicSnapshot};
+    std::array empty_resources{empty_resource};
+    assert(empty_group.Run(swap_code, 8, empty_resources) == Status::Halted);
+    assert(empty_gds[word] == 55 && empty_wave.vector_defined[9] == 0);
+}
+
 static void TestPackedImageCodec() {
     constexpr Word identity = 4u | (5u << 3) | (6u << 6) | (7u << 9);
     // Every narrow integer encoding must survive the canonical snapshot.
@@ -697,6 +778,7 @@ int main() {
     TestConditionalExchange128Preflight();
     TestGdsConditionalExchange128();
     TestGdsConditionalExchange128LaneOrderAndPreflight();
+    TestOrderedGdsCountWaveOrderReleaseAndSwap();
     TestFormattedStoreConversions();
     TestFormattedStoreTransactions();
     TestBoundedImageAtomics();

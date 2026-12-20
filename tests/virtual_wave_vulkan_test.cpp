@@ -272,6 +272,42 @@ Raster(Device& device, Vulkan::VirtualFragmentRaster& raster,
     return quads;
 }
 
+static void RasterLine(Device& device, Vulkan::VirtualFragmentRaster& raster,
+                       const Shader::Fragment::Triangle& interpolation_triangle,
+                       Shader::Fragment::QuadContext context,
+                       const Shader::Fragment::SampleLine& line,
+                       Shader::Fragment::Scissor clip,
+                       std::span<const Shader::Fragment::Point> samples, Word sample_mask,
+                       std::span<const Shader::Fragment::Gpu::QuadOrigin> origins,
+                       std::uint64_t& checks) {
+    namespace F = Shader::Fragment;
+    namespace G = Shader::Fragment::Gpu;
+    const auto input = G::PackLineInput(line, clip, samples, origins);
+    assert(!input.empty());
+    std::vector<Word> output(origins.size() * G::QuadWords, ~Word{0});
+    Buffer in(device, input);
+    Buffer out(device, output);
+    assert(raster.BindBuffers(in.Descriptor(), out.Descriptor()));
+    G::Dispatch dispatch{G::AbiVersion, static_cast<Word>(origins.size()),
+                         static_cast<Word>(samples.size()), sample_mask};
+    dispatch.coverage_mode = static_cast<Word>(G::CoverageMode::DiamondExitLine);
+    device.ExecuteKernel([&](VkCommandBuffer cmd) { return raster.Record(cmd, dispatch); });
+    const auto words = std::span<const Word>{out.mapped, output.size()};
+    for (Word q = 0; q < origins.size(); ++q) {
+        const auto ref = F::RasterizeQuad(interpolation_triangle, context, origins[q].x,
+            origins[q].y, clip, samples, sample_mask, {}, F::AllQuadSamples, nullptr, false,
+            nullptr, &line);
+        const auto got = G::ReadQuad(words, q, dispatch, interpolation_triangle, context,
+                                     origins[q]);
+        assert(ref.status == got.status && got.status != F::RasterStatus::InvalidInput);
+        assert(ref.quad.covered == got.quad.covered && ref.quad.helpers == got.quad.helpers);
+        for (Word lane = 0; lane < 4; ++lane) {
+            assert(ref.quad.lanes[lane].coverage == got.quad.lanes[lane].coverage);
+            checks += samples.size();
+        }
+    }
+}
+
 static void TestRaster(Device& device, Vulkan::VirtualFragmentRaster& raster) {
     namespace F = Shader::Fragment;
     namespace G = Shader::Fragment::Gpu;
@@ -307,6 +343,32 @@ static void TestRaster(Device& device, Vulkan::VirtualFragmentRaster& raster) {
                                      {-2, 524286}, {0, 524286}, {524286, 524286}};
     Raster(device, raster, *huge, {}, {-524288, -524288, 524288, 524288},
            samples, 31, extreme, checks);
+
+    const auto interpolation_triangle = F::SetupTriangle({
+        v(-4096, -4096), v(4096, -4096), v(0, 4096)}, 0);
+    assert(interpolation_triangle);
+    const F::Point line_samples[] = {{128, 128}, {0, 0}, {255, 255}, {64, 192}};
+    const G::QuadOrigin line_origins[] = {{-2, -2}, {0, -2}, {2, -2}, {4, -2},
+                                          {-2, 0}, {0, 0}, {2, 0}, {4, 0},
+                                          {-2, 2}, {0, 2}, {2, 2}, {4, 2}};
+    const F::SampleLine endpoint_lines[] = {
+        {{128, 128}, {4 * F::Subpixel + 128, 128}, false},
+        {{128, 128}, {4 * F::Subpixel + 128, 128}, true},
+        {{0, F::Subpixel}, {6 * F::Subpixel, F::Subpixel}, true},
+        {{0, F::Subpixel / 2}, {F::Subpixel, F::Subpixel / 2}, true},
+        {{-F::CoordLimit, 128}, {F::CoordLimit, 128}, false},
+    };
+    for (const auto& line : endpoint_lines) {
+        RasterLine(device, raster, *interpolation_triangle, {}, line, {0, 0, 6, 4},
+                   line_samples, 15, line_origins, checks);
+    }
+    const F::SampleLine wide_line{{-F::Subpixel, 128}, {5 * F::Subpixel, 128},
+                                  true, 3 * F::Subpixel / 2};
+    RasterLine(device, raster, *interpolation_triangle, {}, wide_line, {0, 0, 6, 4},
+               line_samples, 15, line_origins, checks);
+    F::SampleLine stippled_line = endpoint_lines[0];
+    stippled_line.stipple = {true, 0xffffu, 1, false};
+    assert(G::PackLineInput(stippled_line, {0, 0, 6, 4}, line_samples, line_origins).empty());
     std::cout << "Vulkan raster sample comparisons: " << checks << '\n';
 }
 
@@ -5572,6 +5634,124 @@ static unsigned TestLdsConditionalExchange128(Device& device,
             assert(wave.vgpr[8 + i][0] == 0x80000030u + i);
         }
     }
+    // Every source component is part of the transaction preflight. A missing
+    // fourth replacement must leave both LDS and all four return registers
+    // untouched, even when the first three components are defined.
+    {
+        WorkgroupState group(64, 16);
+        constexpr std::array<Word, 4> initial{0x11111111u, 0x22222222u,
+                                               0x33333333u, 0x44444444u};
+        for (Word i = 0; i < initial.size(); ++i)
+            assert(group.InitializeLds(i * sizeof(Word), initial[i]));
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(31) | LaneBit(32);
+        wave.SetVector(0, 31, 0);
+        wave.SetVector(0, 32, 0);
+        for (Word i = 0; i < 4; ++i) {
+            wave.SetVector(8 + i, 31, 0xdead0031u + i);
+            wave.SetVector(8 + i, 32, 0xdead0032u + i);
+        }
+        wave.vector_defined[11] &= ~LaneBit(32);
+        checks += Compare(device, vm, 64, code, group, budgets, Status::UndefinedInput);
+        for (Word i = 0; i < initial.size(); ++i) {
+            assert(group.LdsValue(i) == initial[i]);
+            assert(wave.vgpr[8 + i][31] == 0xdead0031u + i);
+            assert(wave.vgpr[8 + i][32] == 0xdead0032u + i);
+        }
+    }
+    // A structurally valid operation with an empty EXEC does not read LDS or
+    // require address/source registers to be defined.
+    {
+        WorkgroupState group(1, 16);
+        auto& wave = group.Waves()[0];
+        wave.exec = 0;
+        for (Word i = 0; i < 4; ++i) wave.SetVector(8 + i, 0, 0xbeef0000u + i);
+        checks += Compare(device, vm, 1, code, group, budgets, Status::Halted);
+        for (Word i = 0; i < 4; ++i) {
+            assert(!group.LdsDefined(i));
+            assert(wave.vgpr[8 + i][0] == 0xbeef0000u + i);
+        }
+    }
+    return checks;
+}
+
+static unsigned TestGdsConditionalExchange128(Device& device,
+                                              Vulkan::VirtualWaveReference& vm) {
+    constexpr Word budgets[] = {1, 2, 8};
+    constexpr Word sentinel = 0xdeadbeefu;
+    const Mask extension = GdsWideTransfer | GdsWide128 |
+                           DataShareAtomicExtension(AtomicFunction::ConditionalExchange);
+    const Instruction code[] = {
+        {Op::GdsAccess64, 8, 0, 4,
+         GdsWrite | GdsAtomic | GdsReturn |
+             (EncodeDataShareAtomic(AtomicFunction::ConditionalExchange) << GdsFunctionShift) |
+             (extension << 32)},
+        {Op::Halt},
+    };
+    unsigned checks = 0;
+    for (Word failure = 0; failure < 3; ++failure) {
+        WorkgroupState group(64, 0);
+        std::vector<Word> data(16, sentinel);
+        constexpr std::array<Word, 4> initial{0x11111111u, 0x22222222u,
+                                               0x33333333u, 0x44444444u};
+        std::copy(initial.begin(), initial.end(), data.begin() + 4);
+        auto& wave = group.Waves()[0];
+        wave.exec = LaneBit(31) | LaneBit(32);
+        wave.m0 = (16u << 16u) | 32u;
+        wave.m0_defined = true;
+        wave.SetVector(0, 31, 0);
+        wave.SetVector(0, 32, failure == 1 ? 4u : 0u);
+        constexpr std::array<Word, 4> lane31{0x80000031u, 0x00000031u,
+                                              0x80000033u, 0x00000033u};
+        constexpr std::array<Word, 4> lane32{0x80000032u, 0x80000042u,
+                                              0x00000032u, 0x80000043u};
+        for (Word i = 0; i < 4; ++i) {
+            wave.SetVector(4 + i, 31, lane31[i]);
+            wave.SetVector(4 + i, 32, lane32[i]);
+            wave.SetVector(8 + i, 31, sentinel);
+            wave.SetVector(8 + i, 32, sentinel);
+        }
+        if (failure == 2) wave.vector_defined[6] &= ~LaneBit(32);
+
+        const Status expected = failure == 1 ? Status::MemoryFault :
+                                failure == 2 ? Status::UndefinedInput : Status::Halted;
+        const auto expected_initial_data = data;
+        const auto kind = ResourceKind::GdsAtomicSnapshot;
+        const Gpu::RawBinding binding{{}, 0, Word(data.size()), 0, kind, false, true};
+        RawBufferView view{{}, data, 0, kind};
+        auto initial_state = Gpu::PackWorkgroup(64, group, Status::Advanced);
+        assert(Gpu::AppendRawBuffers(initial_state, std::span{&binding, 1}, data));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, initial_state);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+
+        Status status = Status::Advanced;
+        for (const Word budget : budgets) {
+            status = group.Run(code, budget, &view);
+            device.Execute(vm, {Gpu::AbiVersion, 1, 64, 0, Word(std::size(code)), budget,
+                                Word(data.size()), 0, 1});
+            auto cpu = Gpu::PackWorkgroup(64, group, status);
+            assert(Gpu::AppendRawBuffers(cpu, std::span{&binding, 1}, data));
+            assert(std::equal(cpu.begin(), cpu.end(), state.mapped));
+            ++checks;
+            if (status != Status::BudgetExhausted) break;
+        }
+        assert(status == expected);
+        if (failure == 0) {
+            constexpr std::array<Word, 4> after31{lane31[0], initial[1], lane31[2], initial[3]};
+            constexpr std::array<Word, 4> after32{lane32[0], lane32[1], lane31[2], lane32[3]};
+            for (Word i = 0; i < 4; ++i) {
+                assert(wave.vgpr[8 + i][31] == initial[i]);
+                assert(wave.vgpr[8 + i][32] == after31[i]);
+                assert(data[4 + i] == after32[i]);
+            }
+        } else {
+            assert(data == expected_initial_data);
+            for (Word i = 0; i < 4; ++i) {
+                assert(wave.vgpr[8 + i][31] == sentinel);
+                assert(wave.vgpr[8 + i][32] == sentinel);
+            }
+        }
+    }
     return checks;
 }
 
@@ -8385,6 +8565,151 @@ static unsigned TestGdsWaveCounters(Device& device,Vulkan::VirtualWaveReference&
     return checks;
 }
 
+static unsigned TestOrderedGdsCount(Device& device, Vulkan::VirtualWaveReference& vm) {
+    constexpr Word base = 16, size = 32, offset = 8, counter = (base + offset) / 4;
+    constexpr Word add = GdsWrite | GdsAtomic | GdsReturn |
+                         (Word(AtomicFunction::Add) << GdsFunctionShift);
+    constexpr Word swap = GdsWrite | GdsAtomic | GdsReturn |
+                          (Word(AtomicFunction::Swap) << GdsFunctionShift);
+    const auto encoded = [](Word flags, bool release, bool done, bool is_swap = false) {
+        return flags | (Mask{GdsOrderedCount |
+                             GdsOrderedControl(release, done, 0, is_swap)} << 32);
+    };
+    unsigned checks = 0;
+    const auto compare = [&](Word invocations, WorkgroupState& group,
+                             std::span<const Instruction> code, std::span<Word> data,
+                             Status expected_final = Status::Halted) {
+        RawBufferView view{{}, data, 0, ResourceKind::GdsAtomicSnapshot};
+        const Gpu::RawBinding binding{{}, 0, Word(data.size()), 0,
+                                      ResourceKind::GdsAtomicSnapshot, false, true};
+        auto packed = Gpu::PackWorkgroup(invocations, group, Status::Advanced);
+        assert(Gpu::AppendRawBuffers(packed, std::span{&binding, 1}, data));
+        Buffer program(device, Gpu::PackProgram(code)), state(device, packed);
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        Status status = Status::Advanced;
+        for (Word budget : {1u, 2u, 4u, 8u, 16u, 32u, 64u}) {
+            status = group.Run(code, budget, std::span{&view, 1});
+            device.Execute(vm, {Gpu::AbiVersion, 1, invocations, 0,
+                                Word(code.size()), budget, Word(data.size()), 0, 1});
+            auto expected = Gpu::PackWorkgroup(invocations, group, status);
+            assert(Gpu::AppendRawBuffers(expected, std::span{&binding, 1}, data));
+            assert(std::equal(expected.begin(), expected.end(), state.mapped));
+            ++checks;
+            if (status != Status::BudgetExhausted)
+                break;
+        }
+        assert(status == expected_final);
+    };
+
+    const Instruction add_code[] = {
+        {Op::GdsAccess32, 10, 1, 0, encoded(offset | add, true, false)},
+        {Op::GdsAccess32, 11, 2, 0, encoded(offset | add, true, false)},
+        {Op::GdsAccess32, 12, 3, 0, encoded(offset | add, true, true)},
+        {Op::Halt},
+    };
+    WorkgroupState waves(128, 0);
+    std::array<Word, 16> gds{};
+    gds[counter] = 7;
+    auto& first = waves.Waves()[0];
+    auto& second = waves.Waves()[1];
+    for (auto* wave : {&first, &second}) {
+        wave->m0 = (base << 16) | size;
+        wave->m0_defined = true;
+    }
+    first.exec = LaneBit(31) | LaneBit(32);
+    second.exec = LaneBit(0) | LaneBit(31);
+    for (Word reg = 1; reg <= 3; ++reg) {
+        first.SetVector(reg, 31, reg == 1 ? 1u : reg == 2 ? 2u : 4u);
+        first.SetVector(reg, 32, 0xdead0000u + reg);
+        second.SetVector(reg, 0, reg == 1 ? 100u : reg == 2 ? 200u : 400u);
+        second.SetVector(reg, 31, 0xbeef0000u + reg);
+    }
+    compare(128, waves, add_code, gds);
+    assert(gds[counter] == 714u);
+    constexpr std::array first_old{7u, 8u, 10u};
+    constexpr std::array second_old{14u, 114u, 314u};
+    for (Word operation = 0; operation < 3; ++operation) {
+        for (Word lane : {31u, 32u})
+            assert(first.vgpr[10 + operation][lane] == first_old[operation]);
+        for (Word lane : {0u, 31u})
+            assert(second.vgpr[10 + operation][lane] == second_old[operation]);
+    }
+
+    WorkgroupState swap_group(64, 0);
+    std::array<Word, 16> swap_data{};
+    swap_data[counter] = 0x12345678u;
+    auto& swap_wave = swap_group.Waves()[0];
+    swap_wave.m0 = (base << 16) | size;
+    swap_wave.m0_defined = true;
+    swap_wave.exec = LaneBit(5) | LaneBit(6);
+    swap_wave.SetVector(1, 5, 0xabcdef01u);
+    swap_wave.SetVector(1, 6, 0x11111111u);
+    const Instruction swap_code[] = {
+        {Op::GdsAccess32, 9, 1, 0, encoded(offset | swap, true, true, true)},
+        {Op::Halt},
+    };
+    compare(64, swap_group, swap_code, swap_data);
+    assert(swap_data[counter] == 0xabcdef01u);
+    assert(swap_wave.vgpr[9][5] == 0x12345678u &&
+           swap_wave.vgpr[9][6] == 0x12345678u);
+
+    WorkgroupState empty(64, 0);
+    std::array<Word, 16> empty_data{};
+    empty_data[counter] = 55;
+    auto& empty_wave = empty.Waves()[0];
+    empty_wave.exec = 0;
+    empty_wave.m0 = (base << 16) | size;
+    empty_wave.m0_defined = true;
+    const Instruction empty_code[] = {
+        {Op::GdsAccess32, 9, 1, 0, encoded(offset | add, true, true)},
+        {Op::Halt},
+    };
+    compare(64, empty, empty_code, empty_data);
+    assert(empty_data[counter] == 55 && empty_wave.vector_defined[9] == 0);
+
+    // Invalid controls, undefined selected-lane input and bad M0 bounds must
+    // leave both the counter and every destination lane untouched.
+    for (Word failure = 0; failure < 6; ++failure) {
+        WorkgroupState invalid(64, 0);
+        auto& wave = invalid.Waves()[0];
+        wave.exec = LaneBit(5) | LaneBit(6);
+        wave.m0 = (base << 16) | size;
+        wave.m0_defined = failure != 0;
+        if (failure == 5)
+            wave.m0 = (base << 16) | 4u;
+        if (failure != 1)
+            wave.SetVector(1, 5, 0xabcdef01u);
+        wave.SetVector(1, 6, 0x11111111u);
+        for (Word lane = 0; lane < Width; ++lane)
+            wave.SetVector(9, lane, 0xdeadbeefu);
+        std::array<Word, 16> invalid_data{};
+        invalid_data[counter] = 0x12345678u;
+        const auto before = invalid_data;
+        auto operation = encoded(offset | add, true, true);
+        Status expected = Status::UndefinedInput;
+        if (failure == 2) {
+            operation = encoded((offset + 1u) | add, true, true);
+            expected = Status::InvalidProgram;
+        } else if (failure == 3) {
+            operation = encoded(offset | add, false, true);
+            expected = Status::InvalidProgram;
+        } else if (failure == 4) {
+            operation = encoded(offset | add, true, true, true);
+            expected = Status::InvalidProgram;
+        } else if (failure == 5) {
+            expected = Status::MemoryFault;
+        }
+        const Instruction invalid_code[] = {
+            {Op::GdsAccess32, 9, 1, 0, operation}, {Op::Halt},
+        };
+        compare(64, invalid, invalid_code, invalid_data, expected);
+        assert(invalid_data == before);
+        for (Word lane = 0; lane < Width; ++lane)
+            assert(wave.vgpr[9][lane] == 0xdeadbeefu);
+    }
+    return checks;
+}
+
 static unsigned TestGuestPcOperations(Device& device, Vulkan::VirtualWaveReference& vm) {
     constexpr Mask base=0x00000030fffffff8ull;
     constexpr Word steps[]={1,2,4,16};
@@ -9545,8 +9870,10 @@ int main(int argc, char** argv) {
     checks += TestFloatAtomicMemory(device, vm);
     checks += TestGuestPcOperations(device, vm);
     checks += TestGdsWaveCounters(device, vm);
+    checks += TestOrderedGdsCount(device, vm);
     checks += TestPairedGdsTransactions(device, vm);
     checks += TestExtendedGdsTransfers(device, vm);
+    checks += TestGdsConditionalExchange128(device, vm);
     checks += TestLdsSourceTwo(device, vm);
     checks += TestLdsConditionalExchange128(device, vm);
     checks += TestGdsSourceTwo(device, vm);
