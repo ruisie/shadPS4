@@ -2221,7 +2221,8 @@ bool fp_division_fixup(uint quotient,uint denominator,uint numerator,uint mode,o
     quotient=fp_flush(quotient,mode);
     denominator=fp_flush(denominator,mode);
     numerator=fp_flush(numerator,mode);
-    uint sign_bit=(denominator^numerator)&0x80000000u;
+    uint quotient_denominator_sign=(quotient^denominator)&0x80000000u;
+    uint operand_sign=(denominator^numerator)&0x80000000u;
     result=0u;
     uint d=denominator&0x7fffffffu,n=numerator&0x7fffffffu,q=quotient&0x7fffffffu;
     if(n>0x7f800000u&&(n&0x00400000u)==0u){result=fp_flush_output(numerator|0x00400000u,mode);return true;}
@@ -2230,10 +2231,14 @@ bool fp_division_fixup(uint quotient,uint denominator,uint numerator,uint mode,o
     if((d==0u&&n==0u)||(d==0x7f800000u&&n==0x7f800000u)){
         result=0xffc00000u;return true;
     }
-    if(d==0u||n==0x7f800000u){result=sign_bit|0x7f800000u;return true;}
-    if(d==0x7f800000u||n==0u){result=sign_bit;return true;}
-    uint magnitude=q>0x7f800000u?fp_divide(numerator,denominator,mode):q;
-    result=fp_flush_output(magnitude|sign_bit,mode);
+    if(d==0u||n==0x7f800000u){
+        result=(d==0u?quotient_denominator_sign:operand_sign)|0x7f800000u;return true;
+    }
+    if(d==0x7f800000u||n==0u){
+        result=d==0x7f800000u?quotient_denominator_sign:operand_sign;return true;
+    }
+    result=q>0x7f800000u?fp_divide(numerator,denominator,mode):quotient;
+    result=fp_flush_output(result,mode);
     return true;
 }
 
@@ -3838,8 +3843,9 @@ bool fp64_div_fixup(uvec2 quotient, uvec2 denominator, uvec2 numerator, uint mod
     quotient=fp64_flush(quotient,mode);
     denominator=fp64_flush(denominator,mode);
     numerator=fp64_flush(numerator,mode);
-    uint sign_bit = (denominator.y ^ numerator.y) & 0x80000000u;
-    result = uvec2(0u, sign_bit);
+    uint quotient_denominator_sign = (quotient.y ^ denominator.y) & 0x80000000u;
+    uint operand_sign = (denominator.y ^ numerator.y) & 0x80000000u;
+    result = uvec2(0u, quotient_denominator_sign);
     bool dz = fp64_zero(denominator), nz = fp64_zero(numerator);
     bool di = fp64_infinity(denominator), ni = fp64_infinity(numerator);
     if(fp64_signaling_nan(numerator)){
@@ -3853,13 +3859,12 @@ bool fp64_div_fixup(uvec2 quotient, uvec2 denominator, uvec2 numerator, uint mod
     }
     if((dz&&nz)||(di&&ni)){result=uvec2(0u,0xfff80000u);return true;}
     if (dz || ni) {
-        result.y |= 0x7ff00000u;
+        result.y = (dz ? quotient_denominator_sign : operand_sign) | 0x7ff00000u;
         return true;
     }
-    if(di||nz){result=uvec2(0u,sign_bit);return true;}
-    uvec2 magnitude=fp64_nan(quotient)?fp64_divide(numerator,denominator,mode):
-                                      uvec2(quotient.x,quotient.y&0x7fffffffu);
-    result=fp64_flush_output(uvec2(magnitude.x,magnitude.y|sign_bit),mode);
+    if(di||nz){result=uvec2(0u,di?quotient_denominator_sign:operand_sign);return true;}
+    result=fp64_nan(quotient)?fp64_divide(numerator,denominator,mode):quotient;
+    result=fp64_flush_output(result,mode);
     return true;
 }
 bool fp64_fma_admissible(uvec2 a, uvec2 b, uvec2 c, uint mode) {

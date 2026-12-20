@@ -750,19 +750,21 @@ rules. This follows public GCN/Vega descriptions plus the IEEE exceptional
 behavior of the existing FMA evaluator; it is not confirmed PS4 behavior.
 Denormal and nonfinite DIV_SCALE inputs, and scaled results that leave the
 normal range, remain rejected.
-ABI 71 implements the signed zero and infinity results of DIV_FIXUP for
-exactly zero or infinite operands. The sign comes from the denominator and
-numerator, and each active lane is validated before results are published.
-NaN inputs, NaN-producing pairs, denormal inputs and the remaining
-overflow/underflow rules still reject private replay. Verify the exception
-status and trap behavior on guest hardware before exposing those effects.
+DIV_FIXUP now uses the public operand-sign distinction: denominator-zero and
+denominator-infinity results use `sign(S0) XOR sign(S1)`; numerator-infinity
+and numerator-zero results use `sign(S1) XOR sign(S2)`. For finite nonzero
+inputs the S0 candidate, including its sign, is retained; a NaN candidate is
+repaired by the integer divider. CPU and GLSL apply the same rule after MODE
+input flush. The NaN priority and canonical invalid-pair result are also
+implemented. These are public-GCN candidates, not PS4 observations. Guest
+exception status and trap behavior remain unverified.
 See the [Vega DIV_FIXUP operand and result rules](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=169).
 
-ABI 86 accepts normal operands with a normal mathematical quotient in
-`V_DIV_FIXUP_F64`, retaining the normal candidate quotient's magnitude.
-The public Vega and GCN descriptions agree on the large-gap denominator
-adjustment. Other finite-normal scale branches follow the GCN reference
-formula and remain PS4-unconfirmed; exceptional inputs remain outside
+The FP64 DIV_FIXUP path uses the same signed zero/infinity and candidate
+selection rules as FP32 while retaining 64-bit NaN payload width. The public
+Vega and GCN descriptions agree on the large-gap denominator adjustment in
+DIV_SCALE. Other finite-normal scale branches follow the GCN reference formula
+and remain PS4-unconfirmed; exceptional DIV_SCALE inputs remain outside
 admission.
 [Vega scale rule](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=171)
 [GCN 1.0/1.1 scale description](https://github.com/CLRX/CLRX-mirror/wiki/GcnInstrsVop3#v_div_scale_f64)

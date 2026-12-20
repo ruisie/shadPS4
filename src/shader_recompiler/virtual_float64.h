@@ -563,7 +563,8 @@ constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bit
     quotient = Flush(quotient, mode);
     denominator = Flush(denominator, mode);
     numerator = Flush(numerator, mode);
-    const Bits sign = (denominator ^ numerator) & Sign;
+    const Bits quotient_denominator_sign = (quotient ^ denominator) & Sign;
+    const Bits operand_sign = (denominator ^ numerator) & Sign;
     // Preserve the selected guest NaN payload and only set its quiet bit.
     // Host floating-point exception results are not a stable substitute.
     if (IsSignalingNaN(numerator))
@@ -577,15 +578,14 @@ constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bit
     if ((dz && nz) || (di && ni))
         return 0xfff8000000000000ull;
     if (dz || ni)
-        return sign | Infinity;
+        return (dz ? quotient_denominator_sign : operand_sign) | Infinity;
     if (di || nz)
-        return sign;
+        return di ? quotient_denominator_sign : operand_sign;
     // DIV_FMAS supplies the rounded magnitude for finite nonzero operands,
     // including subnormals retained by MODE. Repair a NaN candidate with the
     // integer-only divider so every defined finite ratio has a result.
-    const Bits magnitude = IsNaN(quotient) ? Divide(numerator, denominator, mode)
-                                            : quotient & ~Sign;
-    return FlushOutput(magnitude | sign, mode);
+    const Bits result = IsNaN(quotient) ? Divide(numerator, denominator, mode) : quotient;
+    return FlushOutput(result, mode);
 }
 constexpr bool FmaAdmissible(Bits, Bits, Bits, Word) {
     return true;

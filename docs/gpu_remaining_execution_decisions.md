@@ -38,7 +38,7 @@
 
 1. `SCALE` は既存の対応ケースを先に処理する。有限非ゼロの分母/分子で、S0 がそのどちらかと raw bit で一致する場合の拡張は、既存[候補の指数規則](gpu_candidate_execution_design.md#divfp-と-wave-状態)と ±32/±128 を採用する。複数条件が成立した場合は subnormal／低側の判定を先にする。scale 後の値を一度丸め、SDST は shift が非ゼロの lane を立てる。入力が 0/∞/NaN で既存 evaluator が結果を持たない形は、S0 を入力 MODE 適用後に渡し、NaN なら quiet 化して SDST をクリアする。この形の最終値は FIXUP が決める。未定義源や S0 の選択制約違反は拒否する。
 2. `FMAS` は S0×S1+S2 の未丸め値を作り、VCC=1 の lane は既存 evaluator と同じ指数補正をしてから一度だけ丸める。VCC が未定義なら宛先を更新しない。SCALE の出力フラグを書いた SGPR pair を自動で読み替えない。
-3. `FIXUP` は F32 の [ISA 優先順](gpu_guest_semantics_resolution.md#divide例外と-kill)を使う。F64 も同じ分類順をこのモデルで採用し、quiet bit/payload 幅は F64 のものを使う。NaN の優先は denominator。ただし numerator が sNaN なら numerator が優先。0/0 と ∞/∞ は canonical negative qNaN。分母 0 からの∞と分母∞からの 0 は `sign(S0) XOR sign(S1)`。分子∞は符号付き∞、分子0は符号付き0。後二形の符号は元の分子/分母の XOR。有限の nonzero 同士は S0 の値を使い、S0 が NaN の場合のみ soft division の結果で補正する。出力 MODE と例外 bits を一度適用する。
+3. `FIXUP` は F32 の [ISA 優先順](gpu_guest_semantics_resolution.md#divide例外と-kill)を使う。F64 も同じ分類順をこのモデルで採用し、quiet bit/payload 幅は F64 のものを使う。NaN の優先は denominator。ただし numerator が sNaN なら numerator が優先。0/0 と ∞/∞ は canonical negative qNaN。分母 0 からの∞と分母∞からの 0 は `sign(S0) XOR sign(S1)`。分子∞は符号付き∞、分子0は符号付き0。後二形の符号は元の分子/分母の XOR。有限の nonzero 同士は S0 の値と符号を使い、S0 が NaN の場合のみ soft division の結果で補正する。出力 MODE と例外 bits を一度適用する。
 4. 固定入力は alternate SDST と VCC に逆の mask、`S0=-1,S1=+0,S2=1`、分母/分子の異なる NaN payload、最小 subnormal、指数差の直前/直後、F32/F64 それぞれの VCC=0/1。PS4 との測定差は特殊値表の行で記録できるようにする。
 
 ## 3. メモリの順序、所有とアドレス

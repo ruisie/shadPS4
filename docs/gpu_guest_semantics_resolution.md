@@ -79,8 +79,10 @@ carry/exception の観測範囲が一致した後。
   独立オラクルとして使う。denominator NaN かつ numerator 非 sNaN は denominator
   を quiet、次いで numerator NaN を quiet、0/0 と inf/inf は `0xffc00000`。
   次に denominator zero、denominator inf、quotient NaN の補正。
-  ISA の zero/inf 説明は結果符号に quotient の符号を記載しており、現 CPU が使う
-  `sign(denominator) XOR sign(numerator)` と異なる入力がある。
+  ISA の zero/inf 説明に従う候補では、分母 0/∞の符号は
+  `sign(quotient) XOR sign(denominator)`、分子 0/∞の符号は
+  `sign(denominator) XOR sign(numerator)` とする。後者は以前の CPU/Vulkan 実装と
+  一致するが、前者は異なる入力がある。この候補は公開 ISA 由来で PS4 未照合。
   `S0=-1,S1=+0,S2=+1` と `S0=-1,S1=+inf,S2=+1` で両解釈を判別する。
   通常値の結果を無条件に符号修正する現処理も raw 入力で比較。F64 の同項は
   独立に確認し、F32 の NaN payload を上位へ合成しない。

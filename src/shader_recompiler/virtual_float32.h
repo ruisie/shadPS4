@@ -412,7 +412,8 @@ constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Wor
     quotient = FlushInput(quotient, mode);
     denominator = FlushInput(denominator, mode);
     numerator = FlushInput(numerator, mode);
-    const Word sign = (denominator ^ numerator) & Sign;
+    const Word quotient_denominator_sign = (quotient ^ denominator) & Sign;
+    const Word operand_sign = (denominator ^ numerator) & Sign;
     // FIXUP selects and quiets an input NaN before considering the ordinary
     // zero/infinity cases. Preserve that source payload instead of relying on
     // a host exception result.
@@ -426,16 +427,14 @@ constexpr std::optional<Word> DivisionFixup(Word quotient, Word denominator, Wor
     if ((!d && !n) || (d == Infinity && n == Infinity))
         return 0xffc00000u;
     if (!d || n == Infinity)
-        return sign | Infinity;
+        return (d ? operand_sign : quotient_denominator_sign) | Infinity;
     if (d == Infinity || !n)
-        return sign;
-    // For finite nonzero operands DIV_FMAS supplies the rounded magnitude,
-    // including subnormal inputs. If that candidate is NaN, repair it with
+        return d == Infinity ? quotient_denominator_sign : operand_sign;
+    // The public FIXUP rule retains the quotient candidate, including its
+    // sign. A NaN candidate has no useful finite magnitude, so repair it with
     // the same integer-only divider used by the virtual arithmetic profile.
-    const Word magnitude = IsNan(quotient)
-                               ? Divide(numerator, denominator, mode)
-                               : (quotient & ~Sign);
-    return FlushOutput(magnitude | sign, mode);
+    const Word result = IsNan(quotient) ? Divide(numerator, denominator, mode) : quotient;
+    return FlushOutput(result, mode);
 }
 
 constexpr Word RoundIntegral(Function f, Word value) {
