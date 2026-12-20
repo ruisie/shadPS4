@@ -109,6 +109,19 @@ bool diamond_exit_line(ivec2 a, ivec2 b, ivec2 sample,
     return include_last && abs(last_u) < half_width && abs(last_v) < half_width;
 }
 
+bool stipple_passes(ivec2 a, ivec2 b, ivec2 sample,
+                    uint pattern, uint repeat_count, bool reverse_bit_order) {
+    ivec2 delta = b - a;
+    bool x_major = abs(delta.x) >= abs(delta.y);
+    int major_delta = x_major ? delta.x : delta.y;
+    int major_position = x_major ? sample.x - a.x : sample.y - a.y;
+    int progress = major_delta < 0 ? -major_position : major_position;
+    uint major_steps = uint(max(progress, 0) / 256);
+    uint phase = (major_steps / repeat_count) & 15u;
+    uint bit = reverse_bit_order ? 15u - phase : phase;
+    return (pattern & (1u << bit)) != 0u;
+}
+
 ivec2 point_at(uint offset) {
     return ivec2(int(data[offset]), int(data[offset + 1u]));
 }
@@ -119,18 +132,19 @@ void main() {
     uint dst = index * 6u;
     result[dst] = 2u;
     for (uint i = 1u; i < 6u; ++i) result[dst + i] = 0u;
-    if (params.version != 1u || params.samples == 0u || params.samples > 16u ||
+    if (params.version != 2u || params.samples == 0u || params.samples > 16u ||
         params.coverage_mode > 1u || params.reserved1 != 0u) return;
-    uint header = 10u + params.samples * 2u;
+    uint header = 13u + params.samples * 2u;
     if (uint(data.length()) < header || index >= (uint(data.length()) - header) / 2u) return;
     ivec2 a = point_at(0u), b = point_at(2u), c = point_at(4u);
     if (!valid_point(a) || !valid_point(b)) return;
     if (params.coverage_mode == 0u) {
-        if (!valid_point(c)) return;
+        if (!valid_point(c) || data[10] != 0u || data[11] != 0u || data[12] != 0u) return;
         uvec2 area = edge(a, b, c);
         if (negative(area) || zero(area)) return;
-    } else if (c.x <= 0 || c.x > coord_limit / 2 || (c.y != 0 && c.y != 1)) {
-        return;
+    } else {
+        if (c.x <= 0 || c.x > coord_limit / 2 || (c.y != 0 && c.y != 1) ||
+            data[10] > 0xffffu || data[11] == 0u || data[12] > 1u) return;
     }
     ivec2 clip_min = point_at(6u), clip_max = point_at(8u);
     if (any(greaterThan(clip_min, clip_max))) return;
@@ -139,7 +153,7 @@ void main() {
         any(lessThan(quad, ivec2(-pixel_limit))) ||
         any(greaterThan(quad, ivec2(pixel_limit - 2)))) return;
     for (uint s = 0u; s < params.samples; ++s) {
-        ivec2 sample_pos = point_at(10u + s * 2u);
+        ivec2 sample_pos = point_at(13u + s * 2u);
         if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, ivec2(256))))
             return;
     }
@@ -151,10 +165,12 @@ void main() {
             ivec2 origin = pixel * 256;
             for (uint s = 0u; s < params.samples; ++s) {
                 if ((params.sample_mask & (1u << s)) == 0u) continue;
-                ivec2 p = origin + point_at(10u + s * 2u);
+                ivec2 p = origin + point_at(13u + s * 2u);
                 bool covered_sample = params.coverage_mode == 0u
                     ? accepts(a, b, p) && accepts(b, c, p) && accepts(c, a, p)
                     : diamond_exit_line(a, b, p, c.x, c.y != 0);
+                if (covered_sample && params.coverage_mode == 1u)
+                    covered_sample = stipple_passes(a, b, p, data[10], data[11], data[12] != 0u);
                 if (covered_sample)
                     mask |= 1u << s;
             }

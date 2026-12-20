@@ -7,8 +7,8 @@
 
 namespace Shader::Fragment::Gpu {
 
-constexpr Word AbiVersion = 1;
-constexpr Word HeaderWords = 10;
+constexpr Word AbiVersion = 2;
+constexpr Word HeaderWords = 13;
 constexpr Word QuadWords = 6;
 constexpr Word LocalSize = 64;
 
@@ -60,6 +60,10 @@ inline std::vector<Word> PackInput(const Triangle& triangle, Scissor scissor,
     push(scissor.top);
     push(scissor.right);
     push(scissor.bottom);
+    // Reserve the line-only stipple fields in the shared triangle/line ABI.
+    push(0);
+    push(0);
+    push(0);
     for (const auto& sample : samples) {
         if (sample.x < 0 || sample.x >= Subpixel || sample.y < 0 || sample.y >= Subpixel) {
             return {};
@@ -86,7 +90,10 @@ inline std::vector<Word> PackLineInput(const SampleLine& line, Scissor scissor,
                                        std::span<const QuadOrigin> quads) {
     if (!ValidPoint(line.first) || !ValidPoint(line.last) ||
         (line.first.x == line.last.x && line.first.y == line.last.y) || line.half_width <= 0 ||
-        line.half_width > CoordLimit / 2 || line.stipple.enabled || scissor.left > scissor.right ||
+        line.half_width > CoordLimit / 2 ||
+        (line.stipple.enabled &&
+         (!line.stipple.repeat_count || line.stipple.repeat_count > 0xffu)) ||
+        scissor.left > scissor.right ||
         scissor.top > scissor.bottom || samples.empty() || samples.size() > 16 || quads.empty() ||
         quads.size() > (std::numeric_limits<Word>::max() - HeaderWords - samples.size() * 2) / 2) {
         return {};
@@ -104,6 +111,9 @@ inline std::vector<Word> PackLineInput(const SampleLine& line, Scissor scissor,
     push(scissor.top);
     push(scissor.right);
     push(scissor.bottom);
+    push(line.stipple.enabled ? line.stipple.pattern : 0xffffu);
+    push(line.stipple.enabled ? line.stipple.repeat_count : 1u);
+    push(line.stipple.enabled && line.stipple.reverse_bit_order ? 1u : 0u);
     for (const auto& sample : samples) {
         if (sample.x < 0 || sample.x >= Subpixel || sample.y < 0 || sample.y >= Subpixel)
             return {};

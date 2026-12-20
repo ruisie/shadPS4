@@ -587,7 +587,8 @@ restart and provoking vertex selection. The experimental direct VS renderer admi
 single-sample profile: point sizes use the `PA_SU_POINT_SIZE` minimum/maximum fields in candidate
 eighth-pixel units, line width uses the `PA_SU_LINE_CNTL` eighth-pixel value up to 64 pixels,
 subpixel point and line endpoints. The implemented stipple candidate decodes the GFX7 16-bit
-pattern, repeat count and bit-order fields. A line sample uses its directed major-axis pixel step,
+pattern, repeat count and bit-order fields, carries them through a versioned CPU/Vulkan raster ABI,
+and masks CPU and GLSL coverage identically. A line sample uses its directed major-axis pixel step,
 with the clipped segment start as phase zero; all-zero and all-one patterns naturally produce no
 coverage and solid coverage. `AUTO_RESET_CNTL=EACH_PRIMITIVE` is the only admitted phase mode;
 `NEVER`, `EACH_PACKET` and the reserved value remain rejected. Fractional accumulation, nonzero

@@ -148,7 +148,7 @@ struct SampleLine {
     bool StipplePasses(Point sample) const {
         if (!stipple.enabled)
             return true;
-        if (!stipple.repeat_count)
+        if (!stipple.repeat_count || stipple.repeat_count > 0xffu)
             return false;
         const auto dx = last.x - first.x;
         const auto dy = last.y - first.y;
@@ -422,14 +422,16 @@ inline QuadResult RasterizeQuad(const Triangle& triangle, QuadContext context, s
         (line && (!ValidPoint(line->first) || !ValidPoint(line->last) ||
                   (line->first.x == line->last.x && line->first.y == line->last.y) ||
                   line->half_width <= 0 || line->half_width > CoordLimit / 2 ||
-                  (line->stipple.enabled && !line->stipple.repeat_count))) ||
+                  (line->stipple.enabled && (!line->stipple.repeat_count ||
+                                             line->stipple.repeat_count > 0xffu)))) ||
         (stipple_line && (!ValidPoint(stipple_line->first) || !ValidPoint(stipple_line->last) ||
                           (stipple_line->first.x == stipple_line->last.x &&
                            stipple_line->first.y == stipple_line->last.y) ||
                           stipple_line->half_width <= 0 ||
                           stipple_line->half_width > CoordLimit / 2 ||
                           (stipple_line->stipple.enabled &&
-                           !stipple_line->stipple.repeat_count)))) {
+                           (!stipple_line->stipple.repeat_count ||
+                            stipple_line->stipple.repeat_count > 0xffu))))) {
         return result;
     }
     for (Word lane = 0; lane < 4; ++lane) {

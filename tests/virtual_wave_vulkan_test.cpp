@@ -296,7 +296,7 @@ static void RasterLine(Device& device, Vulkan::VirtualFragmentRaster& raster,
     for (Word q = 0; q < origins.size(); ++q) {
         const auto ref = F::RasterizeQuad(interpolation_triangle, context, origins[q].x,
             origins[q].y, clip, samples, sample_mask, {}, F::AllQuadSamples, nullptr, false,
-            nullptr, &line);
+            nullptr, &line, &line);
         const auto got = G::ReadQuad(words, q, dispatch, interpolation_triangle, context,
                                      origins[q]);
         assert(ref.status == got.status && got.status != F::RasterStatus::InvalidInput);
@@ -366,9 +366,27 @@ static void TestRaster(Device& device, Vulkan::VirtualFragmentRaster& raster) {
                                   true, 3 * F::Subpixel / 2};
     RasterLine(device, raster, *interpolation_triangle, {}, wide_line, {0, 0, 6, 4},
                line_samples, 15, line_origins, checks);
-    F::SampleLine stippled_line = endpoint_lines[0];
-    stippled_line.stipple = {true, 0xffffu, 1, false};
-    assert(G::PackLineInput(stippled_line, {0, 0, 6, 4}, line_samples, line_origins).empty());
+    for (const F::LineStipple stipple : {
+             F::LineStipple{true, 0xaaaau, 1, false},
+             F::LineStipple{true, 0x0001u, 2, false},
+             F::LineStipple{true, 0x8001u, 1, true},
+             F::LineStipple{true, 0x0000u, 3, false},
+             F::LineStipple{true, 0xffffu, 0xffu, true},
+         }) {
+        F::SampleLine stippled_line = endpoint_lines[0];
+        stippled_line.stipple = stipple;
+        assert(!G::PackLineInput(stippled_line, {0, 0, 6, 4}, line_samples, line_origins).empty());
+        RasterLine(device, raster, *interpolation_triangle, {}, stippled_line, {0, 0, 6, 4},
+                   line_samples, 15, line_origins, checks);
+        std::swap(stippled_line.first, stippled_line.last);
+        RasterLine(device, raster, *interpolation_triangle, {}, stippled_line, {0, 0, 6, 4},
+                   line_samples, 15, line_origins, checks);
+    }
+    F::SampleLine invalid_stipple_line = endpoint_lines[0];
+    invalid_stipple_line.stipple = {true, 0xaaaa, 0, false};
+    assert(G::PackLineInput(invalid_stipple_line, {0, 0, 6, 4}, line_samples, line_origins).empty());
+    invalid_stipple_line.stipple.repeat_count = 0x100;
+    assert(G::PackLineInput(invalid_stipple_line, {0, 0, 6, 4}, line_samples, line_origins).empty());
     std::cout << "Vulkan raster sample comparisons: " << checks << '\n';
 }
 
