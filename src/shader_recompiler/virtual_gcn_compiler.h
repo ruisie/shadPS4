@@ -274,6 +274,11 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
         switch (inst.opcode) {
         case Opcode::S_NOP:
             break;
+        case Opcode::S_TRAP:
+            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm == 0 ||
+                (inst.control.sopp.simm & 0xff00u))
+                return std::nullopt;
+            break;
         case Opcode::S_WAITCNT:
             if (!Gcn::IsGcnWaitcntEncodingValid(inst))
                 return std::nullopt;
@@ -1323,6 +1328,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
         case Opcode::V_NOP:
         case Opcode::S_NOP:
             // All operations admitted here complete synchronously.
+            op.op = Op::Nop;
+            break;
+        case Opcode::S_TRAP:
+            // Retail execution has no installed shader trap handler. Sea
+            // Islands converts S_TRAP to a NOP when STATUS.TRAP_EN is clear.
+            if (inst.encoding != Gcn::InstEncoding::SOPP ||
+                inst.control.sopp.simm == 0 || (inst.control.sopp.simm & 0xff00u))
+                return bad();
             op.op = Op::Nop;
             break;
         case Opcode::S_CBRANCH_CDBGSYS:

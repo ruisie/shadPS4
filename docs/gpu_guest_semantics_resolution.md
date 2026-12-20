@@ -92,6 +92,7 @@ carry/exception の観測範囲が一致した後。
   ISA の TRAPSTS register code 3 と EXCP[8:0] を実装対象にする。例外源ごとの sticky bit
   記録は未実装なので FP/メモリ演算後の読み出しは拒否し、CLREXCP 後だけ既知の 0 を返す。
   TRAPSTS.EXCP_EN[18:12] と EXCP_CYCLE、trap handler は backing を持たず、対応する register field は拒否する。
+  Retail profile は `STATUS.TRAP_EN=0` とし、`S_TRAP` を NOP にする。trap ID 0 と上位予約 bits は拒否する。
 
 ## CD と Graphics 実機データ
 

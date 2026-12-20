@@ -61,6 +61,7 @@ spin は使わず既存 GWS dispatcher へ戻す。予算切れでは未公開�
   `CLREXCP` は public Sea Islands ISA の `TRAPSTS.EXCP[8:0]` に限定して wave backing を持つ。
   例外源ごとの記録は未実装なので、FP/メモリ演算後の read は拒否し、clear で既知のゼロへ戻す。
   `TRAPSTS.EXCP_EN[18:12]`、`EXCP_CYCLE` と trap handler は未実装で、対応する register field は受理しない。
+  Retail profile の `STATUS.TRAP_EN=0` では `S_TRAP` を NOP にする。trap handler の遷移は依然未対応。
 - **残りの宣言**。GCN 台帳の一行ごとに decoder、operands、modes、state、backend、
   verification の六欄を埋める。エンコード別名は同一意味へ対応付け、空欄は受理しない。
   特権/debug/予約は PS4 shader の実行レベルと観測手段を確認できた行だけ再分類。

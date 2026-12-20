@@ -31,7 +31,12 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // native Vulkan path does not carry.
         return LogMissingOpcode(inst);
     case Opcode::S_TRAP:
-        return LogMissingOpcode(inst);
+        // Native guest shaders run without a trap handler. Sea Islands
+        // converts S_TRAP to a NOP when STATUS.TRAP_EN is clear.
+        if (inst.encoding != InstEncoding::SOPP || inst.control.sopp.simm == 0 ||
+            (inst.control.sopp.simm & 0xff00u))
+            return LogMissingOpcode(inst);
+        return;
     case Opcode::S_SLEEP:
         return LogMissingOpcode(inst);
     case Opcode::S_GETREG_B32:
