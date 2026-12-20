@@ -161,6 +161,7 @@ bool Rasterizer::FilterDraw() {
         const bool can_promote =
             color && destination && color.Address() != destination.Address() &&
             color.FmaskAddress() && color.FmaskSizeBytes() && color.NumSamples() > 1 &&
+            color.attrib.num_samples_log2 == color.attrib.num_fragments_log2 &&
             destination.NumSamples() == 1 && color.GetDataFmt() == destination.GetDataFmt() &&
             color.GetNumberFmt() == destination.GetNumberFmt() &&
             color.BaseSlice() == destination.BaseSlice() &&

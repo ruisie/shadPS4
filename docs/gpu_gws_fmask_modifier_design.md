@@ -20,7 +20,7 @@ draw を越える仮想 semaphore、legacy CMASK の raw code、VOP3/VOP3P は
 
 ## 2. FMASK・CMASK・色の所有と圧縮処理
 
-`Rasterizer::FilterDraw` の既存 `FmaskDecompress` は条件付きで `Resolve()` を呼び、FMASK の raw 有効範囲を無効化する。これは FMASK を復号して書き戻す処理ではない。`EliminateFastClear` は既知の clear 値を色に materialize する手がかりになるが、通常 virtual draw の事前処理に直接呼ぶと transaction の外で cache と色を変える。以下の規則を共通入口にする。
+`Rasterizer::FilterDraw` の `FmaskDecompress` は、coverage 数と fragment 数が同じ bijective map の場合だけ `Resolve()` に転用する。異なる EQAA 数では sample weighting を維持できないため通常 resolve に流さず拒否する。これは依然として FMASK を復号して書き戻す処理ではない。`EliminateFastClear` は既知の clear 値を色に materialize する手がかりになるが、通常 virtual draw の事前処理に直接呼ぶと transaction の外で cache と色を変える。以下の規則を共通入口にする。
 
 | 入力時に権威がある状態 | import | commit と後続 read |
 | --- | --- | --- |
