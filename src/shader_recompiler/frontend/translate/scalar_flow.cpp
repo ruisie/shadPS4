@@ -125,6 +125,10 @@ void Translator::S_GETREG_B32(const GcnInst& inst) {
         SetDst(inst.dst[0], ir.Imm32(*mode));
         return;
     }
+    if (IsLodClampedModeField(field)) {
+        // The bit is sticky state produced by virtual texture sampling.
+        return LogMissingOpcode(inst);
+    }
     if (IsKnownZeroModeField(field)) {
         SetDst(inst.dst[0], ir.Imm32(0u));
         return;

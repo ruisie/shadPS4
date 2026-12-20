@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 185;
+constexpr Word AbiVersion = 186;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -57,9 +57,10 @@ constexpr Word Priority = SleepTicks + 1;
 constexpr Word GwsExportMask = Priority + 1;
 constexpr Word ExceptionStatus = GwsExportMask + 1;
 constexpr Word ExceptionStatusKnown = ExceptionStatus + 1;
-constexpr Word WaveWords = ExceptionStatusKnown + 1;
+constexpr Word LodClamped = ExceptionStatusKnown + 1;
+constexpr Word WaveWords = LodClamped + 1;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34591);
+static_assert(WaveWords == 34592);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -131,6 +132,8 @@ static_assert(static_cast<Word>(Op::Sleep) == 106);
 static_assert(static_cast<Word>(Op::SetPriority) == 107);
 static_assert(static_cast<Word>(Op::ScalarReadTrapStatus) == 108);
 static_assert(static_cast<Word>(Op::ClearExceptions) == 109);
+static_assert(static_cast<Word>(Op::ScalarReadModeStatus) == 110);
+static_assert(static_cast<Word>(Op::ScalarWriteModeStatus) == 111);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
@@ -228,6 +231,7 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
         dest[GwsExportMask] = source.gws_export_mask;
         dest[ExceptionStatus] = source.exception_status;
         dest[ExceptionStatusKnown] = source.exception_status_known;
+        dest[LodClamped] = source.lod_clamped;
         dest[InterpM0] = source.interp_m0;
         dest[InterpContextDefined] = source.interp_context_defined;
         for (Word c = 0; c < InterpComponents; ++c) {

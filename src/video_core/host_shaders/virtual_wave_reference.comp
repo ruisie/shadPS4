@@ -76,6 +76,7 @@ const uint FORK = 100u, JOIN = 101u, FORK_GLOBAL = 102u;
 const uint SCALAR_READ_FLOAT_MODE = 103u, SCALAR_WRITE_FLOAT_MODE = 104u;
 const uint SCALAR_READ_STATUS = 105u, SLEEP = 106u, SET_PRIORITY = 107u;
 const uint SCALAR_READ_TRAP_STATUS = 108u, CLEAR_EXCEPTIONS = 109u;
+const uint SCALAR_READ_MODE_STATUS = 110u, SCALAR_WRITE_MODE_STATUS = 111u;
 const uint STATUS_SCC = 1u, STATUS_EXECZ = 1u << 9u, STATUS_VCCZ = 1u << 10u;
 const uint STATUS_IN_TG = 1u << 11u;
 const uint STATUS_WAVE_PRIORITY = 3u << 3u;
@@ -195,9 +196,9 @@ const uint EXPORT_LANES = 34575u, EXPORT_VALID = 34577u;
 const uint MEMTIME = 34579u, MEMTIME_DEFINED = 34581u, VSKIP = 34582u, KILLED = 34583u;
 const uint CSP = 34584u, FLOAT_MODE_OVERRIDE = 34585u, SLEEP_TICKS = 34586u,
            PRIORITY = 34587u, GWS_EXPORT_MASK = 34588u, EXCEPTION_STATUS = 34589u,
-           EXCEPTION_STATUS_KNOWN = 34590u;
+           EXCEPTION_STATUS_KNOWN = 34590u, LOD_CLAMPED = 34591u;
 const uint EXPORT_DONE_BIT = 1u, EXPORT_VALID_MASK_BIT = 2u;
-const uint WAVE_WORDS = 34591u;
+const uint WAVE_WORDS = 34592u;
 const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
@@ -4946,6 +4947,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     }
     bool select_texel_filter=linear_mag!=linear_min&&min_lod==0u&&max_lod!=0u;
     bool needs_implicit_lod=implicit_lod&&(lod_query||(levels>1u&&mip_filter!=0u)||select_texel_filter);
+    bool any_lod_clamped = false;
     uint trace_offsets[64];
     uint trace, cursor;
     uint trace_status = draw_trace_for_access(0u, binding_header, false, trace, cursor);
@@ -5035,9 +5037,11 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                     return UNDEFINED_INPUT;
                 lower = max(lower, shader_min);
             }
-            int biased_lod = clamp(lod + lod_bias, lower, int(max_lod));
+            int requested_lod = lod + lod_bias;
+            int biased_lod = clamp(requested_lod, lower, int(max_lod));
             linear=gather||(biased_lod>0?linear_min:linear_mag);
             uint q=min(uint(biased_lod),(levels-1u)*256u);
+            any_lod_clamped = any_lod_clamped || biased_lod != requested_lod || q != uint(biased_lod);
             if(mip_filter==1u)lo=hi=min((q+128u)/256u,levels-1u);
             else if(mip_filter==2u){lo=q/256u;hi=min(lo+1u,levels-1u);blend=q%256u;}
         }
@@ -5094,6 +5098,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                     draw_image_trace_record(trace, cursor, binding_header, trace_offsets[lane], 1u);
         }
     }
+    if (any_lod_clamped) words[base + LOD_CLAMPED] = 1u;
     for(uint lane=0u;lane<64u;++lane)if(lane_set(exec_mask,lane)) {
         uint dest=dst;
         for(uint component=0u;component<4u;++component)
@@ -6264,6 +6269,7 @@ uint step_wave(uint w) {
         words[base + EXCEPTION_STATUS_KNOWN] = 0u;
     if (words[base + FLOAT_MODE_OVERRIDE] != 0u && op != SCALAR_READ_FLOAT_MODE &&
         op != SCALAR_WRITE_FLOAT_MODE && op != SCALAR_READ_TRAP_STATUS &&
+        op != SCALAR_READ_MODE_STATUS && op != SCALAR_WRITE_MODE_STATUS &&
         op != CLEAR_EXCEPTIONS)
         imm.x = apply_float_mode(op, imm.x, words[base + FLOAT_MODE_OVERRIDE], imm.y);
     if (op == GWS) {
@@ -6368,6 +6374,22 @@ uint step_wave(uint w) {
         if (words[base + EXCEPTION_STATUS_KNOWN] == 0u) return UNDEFINED_INPUT;
         uint mask = 0xffffffffu >> (32u - b);
         write_s(base, dst, (words[base + EXCEPTION_STATUS] >> a) & mask);
+        break;
+    }
+    case SCALAR_READ_MODE_STATUS: {
+        if (dst >= 104u || a != 10u || b != 1u || imm.x != 0u || imm.y != 0u ||
+            words[base + LOD_CLAMPED] > 1u)
+            return INVALID;
+        write_s(base, dst, words[base + LOD_CLAMPED]);
+        break;
+    }
+    case SCALAR_WRITE_MODE_STATUS: {
+        bool from_sgpr = imm.x == 1u;
+        if (dst != 10u || b != 1u || imm.x > 1u || imm.y != 0u ||
+            (from_sgpr && a >= 104u))
+            return INVALID;
+        if (from_sgpr && !s_defined(base, a)) return UNDEFINED_INPUT;
+        words[base + LOD_CLAMPED] = (from_sgpr ? words[base + SGPR + a] : a) & 1u;
         break;
     }
     case CLEAR_EXCEPTIONS:
@@ -8994,7 +9016,7 @@ void main() {
     for (uint slot = 0u; slot < ORDERED_COUNTER_SLOTS; ++slot)
         ordered_cursors_valid = ordered_cursors_valid &&
             words[group_base + ORDERED_COUNTER_HEADER + slot] < wave_count;
-    if (params.version != 185u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 186u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

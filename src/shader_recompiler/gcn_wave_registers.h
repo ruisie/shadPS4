@@ -30,6 +30,7 @@ constexpr HardwareRegisterField DecodeHardwareRegisterField(std::uint32_t select
 }
 
 inline constexpr std::uint32_t ModeRegister = 1u;
+inline constexpr std::uint32_t ModeLodClampedBit = 10;
 inline constexpr std::uint32_t ModeDebugBit = 11;
 inline constexpr std::uint32_t StatusRegister = 2u;
 inline constexpr std::uint32_t TrapStatusRegister = 3u;
@@ -57,6 +58,10 @@ inline constexpr std::uint32_t LogicalWaveStatus =
 
 constexpr bool IsFloatModeField(HardwareRegisterField field) {
     return field.reg == ModeRegister && field.Within(0, 8);
+}
+
+constexpr bool IsLodClampedModeField(HardwareRegisterField field) {
+    return field.reg == ModeRegister && field.Within(ModeLodClampedBit, ModeLodClampedBit + 1);
 }
 
 constexpr bool IsKnownZeroModeField(HardwareRegisterField field) {

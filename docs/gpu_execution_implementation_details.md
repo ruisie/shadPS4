@@ -63,6 +63,7 @@ spin は使わず既存 GWS dispatcher へ戻す。予算切れでは未公開�
   `TRAPSTS.EXCP_EN[18:12]`、`EXCP_CYCLE` と trap handler は未実装で、対応する register field は受理しない。
   Retail profile の `STATUS.TRAP_EN=0` では `S_TRAP` を NOP にする。trap handler の遷移は依然未対応。
   `MODE.DEBUG=0`、`STATUS.TTRACE_EN=0` も固定し、`S_TTRACEDATA` は無視する。
+  `MODE.LOD_CLAMPED` は texture sample の有効 LOD が sampler 範囲または mip 数で丸められた時に立つ sticky wave bit とする。shader の LOD minimum clamp も含め、成功した sample のみ反映する。`IMAGE_GET_LOD` は texel access ではないので更新しない。bit 10 単独の `S_SETREG` は書込み/clear を許し、`S_GETREG` は現在値を返す。
 - **残りの宣言**。GCN 台帳の一行ごとに decoder、operands、modes、state、backend、
   verification の六欄を埋める。エンコード別名は同一意味へ対応付け、空欄は受理しない。
   特権/debug/予約は PS4 shader の実行レベルと観測手段を確認できた行だけ再分類。

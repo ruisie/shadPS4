@@ -1480,6 +1480,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             if (const auto mode = Gcn::ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
                 op = {Op::ScalarReadFloatMode, dst.code, field.offset, field.width, *mode};
+            } else if (Gcn::IsLodClampedModeField(field)) {
+                op = {Op::ScalarReadModeStatus, dst.code, field.offset, field.width, 0};
             } else if (Gcn::IsKnownZeroModeField(field)) {
                 op = {Op::SImm, dst.code, 0, 0, 0};
             } else if (Gcn::IsLogicalWaveStatusField(field)) {
@@ -1498,12 +1500,14 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             const Word selector = static_cast<std::uint16_t>(inst.control.sopk.simm);
             const auto field = Gcn::DecodeHardwareRegisterField(selector);
             const bool from_sgpr = inst.opcode == Opcode::S_SETREG_B32;
-            if (!Gcn::IsFloatModeField(field) ||
+            const bool float_mode = Gcn::IsFloatModeField(field);
+            const bool lod_status = Gcn::IsLodClampedModeField(field);
+            if ((!float_mode && !lod_status) ||
                 (from_sgpr ? !Scalar(dst) :
                              (a.field != F::LiteralConst || !Plain(a))))
                 return bad();
-            op = {Op::ScalarWriteFloatMode, field.offset, from_sgpr ? dst.code : a.code,
-                  field.width, Mask{from_sgpr}};
+            op = {lod_status ? Op::ScalarWriteModeStatus : Op::ScalarWriteFloatMode,
+                  field.offset, from_sgpr ? dst.code : a.code, field.width, Mask{from_sgpr}};
             break;
         }
         case Opcode::S_GETPC_B64:

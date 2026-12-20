@@ -67,6 +67,7 @@ struct WaveState {
     Word sleep_ticks{};
     Word priority{};
     bool in_thread_group{};
+    bool lod_clamped{};
     // Only TRAPSTS.EXCP[8:0] is represented. Any operation that can raise an
     // exception or memory trap invalidates the snapshot until V_CLREXCP.
     Word exception_status{};
@@ -230,6 +231,8 @@ enum class Op : std::uint8_t {
     SetPriority,
     ScalarReadTrapStatus,
     ClearExceptions,
+    ScalarReadModeStatus,
+    ScalarWriteModeStatus,
 };
 
 constexpr bool MayChangeExceptionStatus(Op op) {
@@ -1694,6 +1697,7 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         s.exception_status_known = false;
     if (s.float_mode_override && i.op != Op::ScalarReadFloatMode &&
         i.op != Op::ScalarWriteFloatMode && i.op != Op::ScalarReadTrapStatus &&
+        i.op != Op::ScalarReadModeStatus && i.op != Op::ScalarWriteModeStatus &&
         i.op != Op::ClearExceptions)
         i.imm = ApplyInstructionFloatMode(i.op, i.imm, s.float_mode_override);
     const auto target = [&] {
@@ -1774,6 +1778,25 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         if (!s.exception_status_known)
             return Status::UndefinedInput;
         s.SetScalar(i.dst, field.Read(s.exception_status));
+        return next();
+    }
+    case Op::ScalarReadModeStatus: {
+        const Gcn::HardwareRegisterField field{Gcn::ModeRegister, i.a, i.b};
+        if (i.dst >= OrdinaryScalarRegisters || i.imm ||
+            !Gcn::IsLodClampedModeField(field))
+            return Status::InvalidProgram;
+        s.SetScalar(i.dst, s.lod_clamped ? 1u : 0u);
+        return next();
+    }
+    case Op::ScalarWriteModeStatus: {
+        const Gcn::HardwareRegisterField field{Gcn::ModeRegister, i.dst, i.b};
+        const bool from_sgpr = i.imm == 1;
+        if (i.imm > 1 || (from_sgpr && i.a >= OrdinaryScalarRegisters) ||
+            !Gcn::IsLodClampedModeField(field))
+            return Status::InvalidProgram;
+        if (from_sgpr && !s.scalar_defined[i.a])
+            return Status::UndefinedInput;
+        s.lod_clamped = ((from_sgpr ? s.sgpr[i.a] : i.a) & 1u) != 0u;
         return next();
     }
     case Op::ScalarPcImmediate:

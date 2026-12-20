@@ -3104,6 +3104,7 @@ private:
                                      !DrawTraceSkipRead(*draw_trace, binding_index));
         std::array<Word, Width> trace_offsets{};
         std::array<std::array<Word, 4>, Width> values{};
+        bool any_lod_clamped = false;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
@@ -3207,12 +3208,15 @@ private:
                         return Status::UndefinedInput;
                     lower = std::max(lower, *shader_min);
                 }
-                const auto biased_lod =
-                    std::clamp(*lod + lod_bias, lower, static_cast<std::int32_t>(max_lod));
+                const auto requested_lod = *lod + lod_bias;
+                const auto biased_lod = std::clamp(
+                    requested_lod, lower, static_cast<std::int32_t>(max_lod));
                 // Gather always addresses a 2x2 footprint. Mip selection is
                 // independent of the sampler's point/linear texel filter.
                 linear = gather || (biased_lod > 0 ? linear_min : linear_mag);
                 const Word q = std::min(static_cast<Word>(biased_lod), (levels - 1) * 256);
+                any_lod_clamped |= biased_lod != requested_lod ||
+                                   q != static_cast<Word>(biased_lod);
                 if (mip_filter == 1)
                     lo_mip = hi_mip = std::min((q + 128) / 256, levels - 1);
                 else if (mip_filter == 2) {
@@ -3382,6 +3386,7 @@ private:
             if (recorded != Status::Advanced)
                 return recorded;
         }
+        wave.lod_clamped |= any_lod_clamped;
         for (Word lane = 0; lane < Width; ++lane) {
             if (!(active & LaneBit(lane)))
                 continue;
