@@ -267,7 +267,7 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
         return (ka < kb) == minimum ? a : b;
     }
     if (f == Function::Reciprocal || f == Function::ReciprocalClamp) {
-        const Bits result = IsInfinity(a) ? a & Sign :
+        const Bits result = IsNaN(a) ? QuietNaN(a) : IsInfinity(a) ? a & Sign :
                             IsZero(a) ? a | Infinity : Divide(Bits{1023} << 52, a, mode);
         return f == Function::ReciprocalClamp ? ClampInfinity(result) : result;
     }
@@ -470,7 +470,8 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
     if (f >= Function::Fract && f <= Function::Ldexp)
         return Finite(a);
     b = Flush(b, mode);
-    const bool root = f == Function::ReciprocalSqrt ||
+    const bool root = f == Function::Reciprocal || f == Function::ReciprocalClamp ||
+                      f == Function::ReciprocalSqrt ||
                       f == Function::ReciprocalSqrtClamp || f == Function::Sqrt;
     if ((IsNaN(a) && !root) || IsNaN(b)) return false;
     switch (f) {
@@ -479,9 +480,9 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
     case Function::Mul:
         return !(IsInfinity(a) && IsZero(b)) && !(IsInfinity(b) && IsZero(a));
     case Function::Reciprocal:
-        return IsZero(a) || IsInfinity(a) || ReciprocalAdmissible(a);
+        return IsNaN(a) || IsZero(a) || IsInfinity(a) || ReciprocalAdmissible(a);
     case Function::ReciprocalClamp:
-        return IsZero(a) || IsInfinity(a) || Normal(a);
+        return IsNaN(a) || IsZero(a) || IsInfinity(a) || Normal(a);
     case Function::ReciprocalSqrt:
     case Function::ReciprocalSqrtClamp:
         return SqrtAdmissible(a, mode);
