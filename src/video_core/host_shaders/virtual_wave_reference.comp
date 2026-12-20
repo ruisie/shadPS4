@@ -2611,6 +2611,13 @@ bool texture_coordinate(uint bits,uint scale,out int value) {
     value=(bits>>31u)!=0u?-int(magnitude)-int(lost):int(magnitude);
     return true;
 }
+int saturating_lod_add(int lhs,int rhs) {
+    const int maximum = 2147483647;
+    const int minimum = -2147483647 - 1;
+    if (rhs > 0 && lhs > maximum - rhs) return maximum;
+    if (rhs < 0 && lhs < minimum - rhs) return minimum;
+    return lhs + rhs;
+}
 int gradient_lod_q8(uint x,uint y,uint z) {
     uint peak=max(max(x,y),z);
     if(peak==0u)return -8192;
@@ -4998,7 +5005,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                                                 valid, raw);
             if (!lod_valid || raw == -8192)
                 return UNDEFINED_INPUT;
-            int biased = raw + lod_bias;
+            int biased = saturating_lod_add(raw, lod_bias);
             uint level = min(uint(clamp(biased, int(min_lod), int(max_lod))), (levels - 1u) * 256u);
             if (mip_filter == 0u) level = 0u;
             else if (mip_filter == 1u) level = min((level + 128u) / 256u, levels - 1u) * 256u;
@@ -5027,7 +5034,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
             if(sample_bias) {
                 int bias;
                 if(!texture_coordinate(read_v(base,modifiers,lane),1u,bias))return UNDEFINED_INPUT;
-                lod+=bias;
+                lod=saturating_lod_add(lod,bias);
             }
             int lower = int(min_lod);
             if (lod_clamp) {
@@ -5037,7 +5044,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
                     return UNDEFINED_INPUT;
                 lower = max(lower, shader_min);
             }
-            int requested_lod = lod + lod_bias;
+            int requested_lod = saturating_lod_add(lod, lod_bias);
             int biased_lod = clamp(requested_lod, lower, int(max_lod));
             linear=gather||(biased_lod>0?linear_min:linear_mag);
             uint q=min(uint(biased_lod),(levels-1u)*256u);

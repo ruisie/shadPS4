@@ -2281,6 +2281,16 @@ private:
         return bits >> 31 ? -v - static_cast<std::int32_t>(lost) : v;
     }
 
+    static std::int32_t SaturatingLodAdd(std::int32_t lhs, std::int32_t rhs) {
+        constexpr auto min = std::numeric_limits<std::int32_t>::min();
+        constexpr auto max = std::numeric_limits<std::int32_t>::max();
+        if (rhs > 0 && lhs > max - rhs)
+            return max;
+        if (rhs < 0 && lhs < min - rhs)
+            return min;
+        return lhs + rhs;
+    }
+
     // Candidate deterministic isotropic LOD in Q8: log2 of the larger
     // horizontal/vertical gradient length, calculated without host FP log.
     static std::int32_t GradientLodQ8(Word x, Word y, Word z = 0) {
@@ -3160,7 +3170,7 @@ private:
                 // profile, not a certified guest-visible log(0) result.
                 if (!raw || *raw == -8192)
                     return Status::UndefinedInput;
-                const auto biased = *raw + lod_bias;
+                const auto biased = SaturatingLodAdd(*raw, lod_bias);
                 const auto clamped = std::clamp(biased, static_cast<std::int32_t>(min_lod),
                                                 static_cast<std::int32_t>(max_lod));
                 Word level = std::min(static_cast<Word>(clamped), (levels - 1) * 256);
@@ -3195,7 +3205,7 @@ private:
                     const auto bias = TextureCoordinate(wave.vgpr[modifiers][lane], 1);
                     if (!bias)
                         return Status::UndefinedInput;
-                    *lod += *bias;
+                    *lod = SaturatingLodAdd(*lod, *bias);
                 }
                 // LLVM/Mesa model the shader clamp as a minimum LOD.
                 // The older ISA prose is ambiguous; require a nonnegative
@@ -3208,7 +3218,7 @@ private:
                         return Status::UndefinedInput;
                     lower = std::max(lower, *shader_min);
                 }
-                const auto requested_lod = *lod + lod_bias;
+                const auto requested_lod = SaturatingLodAdd(*lod, lod_bias);
                 const auto biased_lod = std::clamp(
                     requested_lod, lower, static_cast<std::int32_t>(max_lod));
                 // Gather always addresses a 2x2 footprint. Mip selection is
