@@ -518,12 +518,18 @@ constexpr bool ExtendedApproximationAdmissible(Function f, Word input, Word mode
         return ApproximationAdmissible(Function::Reciprocal, a, mode);
     if (f == Function::ReciprocalSqrtClamp || f == Function::ReciprocalSqrtLegacy)
         return ApproximationAdmissible(Function::ReciprocalSqrt, a, mode);
-    if ((mode & 3u) || IsNan(a))
+    if (IsNan(a))
+        return true;
+    if ((f == Function::Log2 || f == Function::Log2Clamp) && (a & Sign) && magnitude)
+        return true;
+    if ((f == Function::SinTurns || f == Function::CosTurns) && magnitude == Infinity)
+        return true;
+    if (mode & 3u)
         return false;
     if (f == Function::Exp2)
         return true;
     if (f == Function::Log2 || f == Function::Log2Clamp)
-        return magnitude == 0 || !(a & Sign);
+        return true;
     // Only the documented bounded-turn profile. Larger inputs need an
     // observation of the specific GCN generation.
     return magnitude <= 0x43800000u; // 256 turns
@@ -601,6 +607,14 @@ constexpr Word SfuTrig(Word a, Word mode, bool cosine) {
 }
 constexpr Word EvalExtendedApproximation(Function f, Word a, Word mode) {
     a = FlushInput(a, mode);
+    if (IsNan(a))
+        return QuietNan(a);
+    if ((f == Function::Log2 || f == Function::Log2Clamp) &&
+        (a & Sign) && (a & ~Sign))
+        return QuietNan(Infinity);
+    if ((f == Function::SinTurns || f == Function::CosTurns) &&
+        (a & ~Sign) == Infinity)
+        return QuietNan(Infinity);
     switch (f) {
     case Function::Exp2: return SfuExp2(a, mode);
     case Function::Log2: case Function::Log2Clamp:

@@ -2297,10 +2297,13 @@ bool fp_extended_approximation_valid(uint f,uint input_value,uint mode) {
         return fp_approximation_admissible(FP_RCP,a,mode);
     if(f==FP_RSQ_CLAMP||f==FP_RSQ_LEGACY)
         return fp_approximation_admissible(FP_RSQ,a,mode);
-    if((mode&3u)!=0u||fp_nan(a))return false;
+    if(fp_nan(a))return true;
+    if((f==FP_LOG2||f==FP_LOG2_CLAMP)&&(a&0x80000000u)!=0u&&magnitude!=0u)return true;
+    if((f==FP_SIN_TURNS||f==FP_COS_TURNS)&&magnitude==0x7f800000u)return true;
+    if((mode&3u)!=0u)return false;
     if(f==FP_EXP2)return true;
     if(f==FP_LOG2||f==FP_LOG2_CLAMP)
-        return magnitude==0u||(a&0x80000000u)==0u;
+        return true;
     return magnitude<=0x43800000u;
 }
 uint fp_sfu_exp2(uint a,uint mode) {
@@ -2372,6 +2375,11 @@ uint fp_sfu_trig(uint a,uint mode,bool cosine) {
 }
 uint fp_eval_extended_approximation(uint f,uint a,uint mode) {
     a=fp_flush(a,mode);
+    if((a&0x7fffffffu)>0x7f800000u)return a|0x00400000u;
+    if((f==FP_LOG2||f==FP_LOG2_CLAMP)&&(a&0x80000000u)!=0u&&
+       (a&0x7fffffffu)!=0u)return 0x7fc00000u;
+    if((f==FP_SIN_TURNS||f==FP_COS_TURNS)&&(a&0x7fffffffu)==0x7f800000u)
+        return 0x7fc00000u;
     if(f==FP_EXP2)return fp_sfu_exp2(a,mode);
     if(f==FP_LOG2||f==FP_LOG2_CLAMP)return fp_sfu_log2(a,mode,f==FP_LOG2_CLAMP);
     if(f==FP_SIN_TURNS||f==FP_COS_TURNS)return fp_sfu_trig(a,mode,f==FP_COS_TURNS);
