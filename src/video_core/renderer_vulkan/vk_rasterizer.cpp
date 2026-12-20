@@ -66,7 +66,7 @@ namespace Vulkan {
 // Virtual graphics replay is bounded by DrawLimits and the staging/storage
 // limits below. Keep shader decoding at the executor's scale rather than
 // imposing a renderer-only 4096-instruction cap on valid game shaders.
-static constexpr std::size_t MaxVirtualGraphicsInstructions = 65536;
+static constexpr std::size_t MaxVirtualShaderCodeWords = 65536;
 static constexpr u32 MaxVirtualGraphicsInputCount = 65536;
 static constexpr u32 MaxVirtualGraphicsInstances = 256;
 
@@ -3651,7 +3651,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return {};
         }
         const auto params = AmdGpu::GetParams(pgm);
-        if (params.code.empty() || params.code.size() > MaxVirtualGraphicsInstructions) {
+        if (params.code.empty() || params.code.size() > MaxVirtualShaderCodeWords) {
             return {};
         }
         Shader::Gcn::GcnCodeSlice slice(params.code.data(),
@@ -3772,7 +3772,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         }
         const auto copy = AmdGpu::GetParams(regs.vs_program);
-        if (copy.code.empty() || copy.code.size() > MaxVirtualGraphicsInstructions)
+        if (copy.code.empty() || copy.code.size() > MaxVirtualShaderCodeWords)
             return false;
         Shader::Gcn::GcnCodeSlice slice(copy.code.data(), copy.code.data() + copy.code.size());
         Shader::Gcn::GcnDecodeContext decoder;
@@ -6837,7 +6837,7 @@ bool Rasterizer::TryVirtualCompute(VAddr indirect_address, bool native_rejected,
     }
     std::array<u32, 3> dimensions{cs.dim_x, cs.dim_y, cs.dim_z};
     const auto params = AmdGpu::GetParams(cs);
-    if (params.code.empty() || params.code.size() > 4096) {
+    if (params.code.empty() || params.code.size() > MaxVirtualShaderCodeWords) {
         return false;
     }
     const u32 fp32_mode = static_cast<u32>(cs.settings.fp_round_mode32) |
