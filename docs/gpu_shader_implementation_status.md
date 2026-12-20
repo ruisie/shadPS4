@@ -1,6 +1,6 @@
 # GPU shader implementation status
 
-Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
+Updated 2026-12-20 on `refactor/gpu-shader-architecture`.
 
 ## Opcode inventory
 
@@ -18,7 +18,10 @@ Updated 2026-12-14 on `refactor/gpu-shader-architecture`.
 - Packed `Format11_11_10` FLOAT storage images now use the existing raw 32-bit snapshot and guest-specific 10/11/11 field codec despite the Vulkan `B10G11R11` host view. The admission check requires the exact host format, guest remap, three-component identity view, and FLOAT number format; stores retain fields outside the component mask. No build, SPIR-V validation, CPU/Vulkan differential, or game check was run.
 - Virtual depth sampling now admits 1D and 3D depth images alongside the existing 2D/array/cube paths. Comparison taps are evaluated before filtering, including border values outside the 1D/3D extent. CPU and Vulkan validators accept depth-tagged snapshots for these layouts. This is an inferred path; no build, shader/SPIR-V validation, test, differential, or game check was run.
 - Native `V_PK_FMA_F16` now routes to the virtual FP16 evaluator because FP32 fused rounding followed by a pack cannot establish the guest's single final FP16 rounding. The virtual path already has the packed half operation and mode handling. No build, SPIR-V validation, test, differential, or game check was run.
-- Virtual GS `S_SENDMSG` keeps the encoded stream selector for streams 0–3. Renderer replay now uses the selected stream's `VGT_GS_VERT_ITEMSIZE` and `VGT_GS_OUT_PRIM_TYPE`, so one-hot `RAST_STREAM`/`RAST_STREAM_MASK` can rasterize a configured point, line, or triangle stream 0–3. The common virtual export ring retains every emitted stream; zero or multiple mask bits still reject. Stream-out buffer writes and filled-size/query effects still fail closed. No build, shader/SPIR-V validation, test, differential, or game check was run.
+- Virtual GS `S_SENDMSG` keeps the encoded stream selector for streams 0–3. Renderer replay now uses the selected stream's `VGT_GS_VERT_ITEMSIZE` and `VGT_GS_OUT_PRIM_TYPE`, so one-hot `RAST_STREAM`/`RAST_STREAM_MASK` can rasterize a configured point, line, or triangle stream 0–3. The common virtual export ring retains every emitted stream; zero or multiple mask bits still reject.
+- GS stream-out now returns every emitted stream's raw exports and cut flag in primitive/lane/stream/emit order; direct VS/TES outputs carry stream zero. Renderer admission packs the enabled target components in target/component order, pads records to the configured dword stride, and uploads them to mapped guest buffers through the Vulkan buffer cache. It checks capacity, addressability, overlap with shader writeback, and buffer aliases before recording the upload; filled-size counters change only after the draw transaction finishes. Export packing order and PM4 append units are inferred and need PS4 comparison. No build, shader/SPIR-V validation, test, differential, or game check was run.
+- Virtual line coverage now uses one fixed-point open-diamond exit test for CPU replay and the Vulkan raster kernel. Horizontal and vertical clipped lines use the same test, terminal coverage follows the last-pixel flag, and the GPU input packer rejects stippled lines until that mode is implemented. This is an inferred raster profile; no build, shader/SPIR-V validation, test, differential, or game check was run.
+- B128 conditional-exchange CPU/Vulkan differential cases now cover LDS replacement definedness, empty EXEC, GDS lane 31/32 contention, alignment faults and undefined-source atomicity. The Vulkan LDS/GDS implementation itself was already present. The new cases were not run.
 - Virtual Graphics no longer rejects every draw above 4096 indices, 16 instances, or 4096 shader-code words before replay admission. It now accepts up to 65536 direct input indices, 256 instances, and 65536 code words, then applies the shared replay limits (65536 vertices/primitives, 1,048,576 quads, 4,194,304 ordered events/samples, and 65536 guest instructions) plus existing wave, attachment, snapshot, and Vulkan storage-buffer budgets. Large draws can still reject when their derived replay state exceeds those limits. No build, tests, shader/SPIR-V validation, differential, or game check was run.
 - Virtual Compute shader-code admission now uses the same 65536-word ceiling as Graphics instead of rejecting at 4096 words. Existing workgroup, wave-budget, descriptor, snapshot and Vulkan storage-buffer bounds still determine whether a dispatch is admitted. No build, tests, shader/SPIR-V validation, differential, or game check was run.
 - Native vector-ALU admission now rejects all six `V_DIV_{SCALE,FMAS,FIXUP}_{F32,F64}` opcodes, `V_TRIG_PREOP_F64`, and `V_SQRT_F64` before typed-SSA lowering. The frontend marks both translation failure and virtual-execution requirement; `CompileModule` observes that state and returns before SPIR-V emission, and pipeline callers pass the rejection to `TryVirtualGraphics` or `TryVirtualCompute`. The virtual compiler has the division, trig-preop and FP64 sqrt cases and rejects operands it cannot encode. This establishes routing, not PS4 numerical equivalence; unsupported virtual variants still fail admission. No build or tests were run.
@@ -169,8 +172,13 @@ gates listed below.
 The remaining blank native entries in the opcode ledger are intentional fallback gates, not
 unhandled ordinary arithmetic: dynamic SGPR/REGRD and MOVREL/FED debug-register access,
 debug-conditional branches and `S_SETHALT` require guest wave state; `V_TRIG_PREOP_F64` has a
-full-range virtual 2/pi table but lacks guest numerical validation; `DS_ORDERED_COUNT` has bounded dispatch and Graphics creation-order
-profiles. Graphics carries VMID-mapped GDS data through ordered stages and shares ordinary-GDS snapshots
+full-range virtual 2/pi table but lacks guest numerical validation; `DS_ORDERED_COUNT` preserves
+the source operand, M0 interval, add/swap selector, shader stage and release/done flags. CPU and
+Vulkan reference differential cases now cover two-wave ordered updates, first-active-lane source
+selection, return broadcast, swap, empty EXEC, invalid controls, undefined input and M0 bounds;
+GCN lowering checks the encoded stage and controls. These tests were added but not run. The
+workgroup and Graphics creation-order schedules remain inferred compatibility profiles. Graphics
+carries VMID-mapped GDS data through ordered stages and shares ordinary-GDS snapshots
 across stages through the exact coherence domain, using reduction certificates and ownership tracking. A
 single stage can combine GWS with ordinary GDS through the dispatch-local ledger when no other stage uses
 GDS. A single ordered stage can mix ordinary GDS operations with ordered count; ordinary-only stages cannot
